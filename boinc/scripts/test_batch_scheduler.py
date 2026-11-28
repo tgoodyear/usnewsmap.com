@@ -3816,10 +3816,10 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
             claim.pop("lease_until")
         held = self.fake.file_claimed_at
         self.feed.sibling_claimed = {
-            "queue-feed-13": {self.page(1): {(message(1)["message_sha256"], held)},
+            "queue-feed-13": {self.page(1): {(message(1)["message_sha256"], held, False)},
                               # Another claim of page 3's message (an earlier claimed_at): not this file.
-                              self.page(3): {(message(3)["message_sha256"], "2026-11-20T00:00:00.000000Z")}},
-            self.config["plan"]: {self.page(2): {(message(2)["message_sha256"], held)}}}
+                              self.page(3): {(message(3)["message_sha256"], "2026-11-20T00:00:00.000000Z", False)}},
+            self.config["plan"]: {self.page(2): {(message(2)["message_sha256"], held, False)}}}
         self.feed.renew_held({}, NOW)
         claims = self.state["claims"]
         yielded = claims[self.page(1)]
@@ -3867,6 +3867,43 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.assertEqual(first_state["claims"][self.page(1)]["claimed_at"], self.fake.file_claimed_at)
         self.assertEqual(second_state["claims"][self.page(1)]["lease_lost"]["why"], "claimed_elsewhere")
 
+    def test_two_legacy_holders_that_read_each_other_first_settle_on_one(self):
+        # Review: plan-scoped ticks can each read the other's state before either renews, so
+        # both adopt the claim. Each records it as adopted; on the next renewal the one whose
+        # plan name sorts later yields, whichever renews first.
+        def plan(name):
+            state = {}
+            feed = batch.QueueFeed(dict(self.config, plan=name), state, self.fake, lambda: None)
+            feed.record([message(1)], 1, now=NOW)
+            for key in ("lease_from", "lease_until"):
+                state["claims"][self.page(1)].pop(key)
+            return feed, state
+
+        for order in (("native-feed-8", "native-feed-9"), ("native-feed-9", "native-feed-8")):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as root:
+                plans = {name: plan(name) for name in order}
+                dirs = {name: Path(root, name) for name in order}
+
+                def siblings(own):
+                    for name, (_, state) in plans.items():
+                        dirs[name].mkdir(exist_ok=True)
+                        (dirs[name] / "state.json").write_text(json.dumps({**state, "plan": name}))
+                    return batch.sibling_claim_times(dirs[own], [d for n, d in dirs.items() if n != own], NOW)
+
+                snapshots = {name: siblings(name) for name in order}  # both read before either renews
+                for name in order:
+                    plans[name][0].sibling_claimed = snapshots[name]
+                    plans[name][0].renew_held({}, NOW)
+                for name in order:
+                    claim = plans[name][1]["claims"][self.page(1)]
+                    self.assertEqual((claim["claimed_at_from"], "lease_lost" in claim), ("renew", False))
+                later = NOW + 30 * self.HOUR
+                for name in order:
+                    plans[name][0].sibling_claimed = siblings(name)
+                    plans[name][0].renew_held({}, later)
+                kept = {name: "lease_lost" not in plans[name][1]["claims"][self.page(1)] for name in order}
+                self.assertEqual(kept, {"native-feed-8": True, "native-feed-9": False})
+
     def test_sibling_claim_times_leave_out_let_go_expired_and_unnamed_claims(self):
         sha = message(1)["message_sha256"]
         claims = {"live": {"message": sha, "claimed_at": "a", "lease_until": NOW + 1},
@@ -3879,13 +3916,13 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
             other.mkdir()
             (other / "state.json").write_text(json.dumps({"plan": "queue-feed-13", "claims": claims}))
             self.assertEqual(batch.sibling_claim_times(own, [other], NOW),
-                             {"queue-feed-13": {"live": {(sha, "a")}}})
+                             {"queue-feed-13": {"live": {(sha, "a", False)}}})
 
     def test_a_claim_with_its_claimed_at_is_renewed_whatever_other_plans_hold(self):
         # Named by claimed_at, the step renews only this plan's own claim file: no yielding.
         self.claim([leased(1, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR)])
         self.feed.sibling_claimed = {"queue-feed-13": {self.page(1): {(message(1)["message_sha256"],
-                                                                      iso(NOW - 20 * self.HOUR))}}}
+                                                                      iso(NOW - 20 * self.HOUR), False)}}}
         self.feed.renew_held({self.page(1): record(self.page(1), 1, "submitted")}, NOW)
         claim = self.state["claims"][self.page(1)]
         self.assertNotIn("lease_lost", claim)

@@ -2465,7 +2465,7 @@ def stand_down(owned, conflicts, state, server_jobs):
 BATCH = re.compile(r"[a-z]{2,10}_[A-Za-z0-9_]+")
 # A claim's lease as the controller keeps it (#2146): which claim it is, the lease's start and end,
 # and why the plan no longer holds it.
-LEASE_KEYS = ("claimed_at", "lease_from", "lease_until", "lease_lost")
+LEASE_KEYS = ("claimed_at", "claimed_at_from", "lease_from", "lease_until", "lease_lost")
 
 
 class QueueFeed:
@@ -2497,7 +2497,7 @@ class QueueFeed:
         # hidden here too rather than claimed as new work.
         self.sibling_archived = sibling_archived or {}
         # Other plans' live claims by identity (sibling_claim_times, --check-state-dir): plan ->
-        # page -> {(message sha256, claimed_at)}. A claim recorded without claimed_at can't tell
+        # page -> {(message sha256, claimed_at, adopted)}. A claim recorded without claimed_at can't tell
         # its own claim file from another plan's later claim of the same message, so renew_held
         # yields it to a plan that holds the very claim the step renewed.
         self.sibling_claimed = sibling_claimed or {}
@@ -2710,15 +2710,17 @@ class QueueFeed:
             if until is None:
                 continue
             claim = self.claims[page]
-            if not isinstance(claim.get("claimed_at"), str) and self.claimed_elsewhere(
-                    page, claim, entry.get("claimed_at")):
-                # Renewed by its message alone, the step found a claim file that another plan
-                # holds as its own (the same message and claimed_at, unexpired): that file is the
-                # other plan's later claim (this one's lease ran out before renewals existed).
-                # A sibling that is legacy too names no claimed_at, so it never counts: the first
-                # of two legacy holders to renew takes the claim, and the second then yields to it.
-                # Adopting it would leave two plans renewing one claim, neither ever losing it,
-                # and the page an ownership conflict for good (28 Nov). This claim yields.
+            legacy = not isinstance(claim.get("claimed_at"), str)
+            adopted = claim.get("claimed_at_from") == "renew"
+            if (legacy or adopted) and self.claimed_elsewhere(
+                    page, claim, entry.get("claimed_at") if legacy else claim["claimed_at"]):
+                # A claim recorded without claimed_at took (or would take) its claimed_at from the
+                # claim file a renewal by message alone found, and another plan holds that very
+                # claim: the file is the other plan's later claim (this one's lease ran out before
+                # renewals existed). Adopting it would leave two plans renewing one claim, neither
+                # ever losing it, and the page an ownership conflict for good (28 Nov). This claim
+                # yields, to a plan that pulled the claim, or, between two that adopted it (their
+                # ticks read each other's state before either renewed), to the first by name.
                 claim["lease_lost"] = {"at": int(now), "why": "claimed_elsewhere"}
                 lost.append({"page": page, "why": "claimed_elsewhere"})
                 continue
@@ -2726,8 +2728,9 @@ class QueueFeed:
             claim.pop("renew_retry_at", None)
             # A claim recorded before claimed_at existed learns it here, so from now on it is
             # renewed as this claim only, not by its message sha256 alone.
-            if not isinstance(claim.get("claimed_at"), str) and isinstance(entry.get("claimed_at"), str):
+            if legacy and isinstance(entry.get("claimed_at"), str):
                 claim["claimed_at"] = entry["claimed_at"]
+                claim["claimed_at_from"] = "renew"  # adopted, not pulled: checked again each renewal
             renewed.append(page)
         for entry in summary.get("lost") or []:
             page = by_doc.get(entry.get("doc_id")) if isinstance(entry, dict) else None
@@ -2749,12 +2752,16 @@ class QueueFeed:
 
     def claimed_elsewhere(self, page, claim, claimed_at):
         """Whether another plan's state (sibling_claimed) holds the claim of `page` with this
-        claim's message and the renewed claim file's `claimed_at`."""
+        claim's message and `claimed_at`, and wins it: it pulled the claim, or adopted it too and
+        its plan name sorts first. Deterministic without a lock: both sides apply the same rule
+        to the same states, so exactly one keeps the claim."""
         if not isinstance(claimed_at, str):
             return False
         own = self.config["plan"]
-        return any(plan != own and (claim["message"], claimed_at) in pages.get(page, ())
-                   for plan, pages in self.sibling_claimed.items())
+        return any(plan != own and message == claim["message"] and at == claimed_at
+                   and (not adopted or plan < own)
+                   for plan, pages in self.sibling_claimed.items()
+                   for message, at, adopted in pages.get(page, ()))
 
     def deadline_retry(self, page, claim, owned):
         """A newer message for a page whose job failed for good and was dead-lettered, which an
@@ -3291,9 +3298,10 @@ def sibling_live_claims(own_dir, dirs):
 
 
 def sibling_claim_times(own_dir, dirs, now):
-    """Plan -> page -> {(message sha256, claimed_at)}: each --check-state-dir state's claims that
+    """Plan -> page -> {(message sha256, claimed_at, adopted)}: each --check-state-dir state's claims that
     name their claim (`claimed_at`), aren't let go of (`lease_lost`, `release`) and whose recorded
-    lease hasn't run out. What QueueFeed.renew_held checks a legacy claim's renewal against."""
+    lease hasn't run out; `adopted` when the claim took its claimed_at from a renewal
+    (`claimed_at_from`). What QueueFeed.renew_held checks a legacy claim's renewal against."""
     own = Path(own_dir).resolve()
     found = {}
     for directory in dirs:
@@ -3315,7 +3323,7 @@ def sibling_claim_times(own_dir, dirs, now):
                 continue
             if type(until) is int and until <= now:
                 continue
-            held.setdefault(page, set()).add((message, claimed_at))
+            held.setdefault(page, set()).add((message, claimed_at, claim.get("claimed_at_from") == "renew"))
     return found
 
 
