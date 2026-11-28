@@ -11,7 +11,7 @@ not imported to the lake (BOINC VLM results still in hand-off, study runs) are n
   python3 language_reads.py --release /data/lake/reference/pages-v20261120-1 --lake /data/lake/curated \
     --out language-reads.json [--markdown language-reads.md]
 
-The JSON is what the dashboard serves at /api/languages.json (crates/usnm-ocr-dash/src/languages.rs). Needs pyarrow.
+The JSON is what the OCR dashboard reads (its --languages setting) and serves at /api/languages.json. Needs pyarrow.
 """
 import argparse
 import collections
@@ -31,17 +31,26 @@ NAMES = {
 COLUMNS = ["doc_id", "lccn", "ocr_engine", "text_sha256", "text_status"]
 
 
-def our_reads(dirs):
-    """doc_id -> set of (engine, sha256) over every parquet file under dirs."""
+def _read_one(f):
     import pyarrow.parquet as pq
 
+    t = pq.read_table(f, columns=COLUMNS).to_pydict()
+    return [(doc, (eng or "", bytes(sha) if sha is not None else b""))
+            for doc, eng, sha, st in zip(t["doc_id"], t["ocr_engine"], t["text_sha256"], t["text_status"])
+            if st == "ok"]
+
+
+def our_reads(dirs, jobs=16):
+    """doc_id -> set of (engine, sha256) over every parquet file under dirs, read `jobs` files at a time
+    (over NFS the time is in opening files, not in reading them)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    files = [f for d in dirs for f in glob.glob(os.path.join(d, "**", "*.parquet"), recursive=True)]
     reads = collections.defaultdict(set)
-    for d in dirs:
-        for f in glob.glob(os.path.join(d, "**", "*.parquet"), recursive=True):
-            t = pq.read_table(f, columns=COLUMNS).to_pydict()
-            for doc, eng, sha, st in zip(t["doc_id"], t["ocr_engine"], t["text_sha256"], t["text_status"]):
-                if st == "ok":
-                    reads[doc].add((eng or "", bytes(sha) if sha is not None else b""))
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        for rows in ex.map(_read_one, files, chunksize=1):
+            for doc, key in rows:
+                reads[doc].add(key)
     return reads
 
 
@@ -111,13 +120,14 @@ def main():
     ap.add_argument("--lake", required=True, help="the lake's curated folder (ocr-local/pages, ocr-ja)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--markdown")
+    ap.add_argument("--jobs", type=int, default=16, help="files read at once")
     a = ap.parse_args()
 
     def load(name):
         with open(os.path.join(a.release, name), encoding="utf-8") as fh:
             return json.load(fh)
 
-    reads = our_reads([os.path.join(a.lake, "ocr-local", "pages"), os.path.join(a.lake, "ocr-ja", "pages")])
+    reads = our_reads([os.path.join(a.lake, "ocr-local", "pages"), os.path.join(a.lake, "ocr-ja", "pages")], a.jobs)
     missing = loc_missing(os.path.join(a.lake, "ocr-ja"))
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = build(load("titles.json"), load("title_pages.json"), load("title_dates.json"), reads, missing,
