@@ -106,19 +106,89 @@ def root_of(qwen, path):
     return qwen / path.relative_to(qwen).parts[0]
 
 
+# Each root's held pages, cached beside it: walking every root's jobs over the share took 9 to
+# 34 minutes on 28 Nov 2026 (30,000 jobs on NFS), on every staging pass and feed inventory.
+# Staging and submitting a root remove its index; a root whose subdirectories have changed, or
+# whose index is older than HELD_INDEX_MAX_AGE, is walked again.
+HELD_INDEX = ".held-index.json"
+HELD_INDEX_VERSION = 1
+HELD_INDEX_MAX_AGE = 6 * 3600
+
+
+def qwen_roots(qwen):
+    """The Qwen roots under `qwen` (<share>/qwen), in name order."""
+    try:
+        return sorted(p for p in qwen.iterdir() if p.is_dir())
+    except FileNotFoundError:
+        return []
+
+
+def held_signature(root):
+    """What a change to the pages `root` holds changes: each subdirectory's name and mtime.
+    Staging a page or a unit adds an entry to units/ or pages/, which moves that directory's
+    mtime; the index file itself sits in the root, so writing it doesn't."""
+    return sorted([entry.name, entry.stat().st_mtime_ns] for entry in os.scandir(root)
+                  if entry.is_dir(follow_symlinks=False))
+
+
+def walk_held(root):
+    """The pages `root` holds, read from its jobs, and those it rejected as too large."""
+    docs = set()
+    for _, job in jobs(root):
+        docs.update(documents(job))
+    too_large = set()
+    for marker in root.glob("*/*/too_large"):
+        evidence = marker.parent / "rejected-qwen.json"
+        if evidence.exists():
+            too_large.update(documents(json.loads(evidence.read_text())))
+    return docs, too_large
+
+
+def root_held(root, now=None):
+    """`walk_held(root)`, from the root's index while it is current."""
+    now = time.time() if now is None else now
+    path = root / HELD_INDEX
+    signature = held_signature(root)
+    try:
+        index = json.loads(path.read_text())
+        if (index["v"] == HELD_INDEX_VERSION and index["signature"] == signature
+                and 0 <= now - index["built_at"] < HELD_INDEX_MAX_AGE):
+            return set(index["docs"]), set(index["too_large"])
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        pass
+    docs, too_large = walk_held(root)
+    if held_signature(root) == signature:
+        # Not if the root changed during the walk: the next reader walks it again.
+        tmp = root / f"{HELD_INDEX}.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps({"v": HELD_INDEX_VERSION, "built_at": now, "signature": signature,
+                                       "docs": sorted(docs), "too_large": sorted(too_large)}))
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+    return docs, too_large
+
+
+def invalidate_held(root):
+    """Drop `root`'s index after a run changes what it holds."""
+    try:
+        (root / HELD_INDEX).unlink()
+    except FileNotFoundError:
+        pass
+
+
 def held_elsewhere(share, root, reread_half=False):
     """The pages another Qwen root than `root` already holds, which a run never stages again.
     With `reread_half` (a full-resolution re-read, #968 A/B), pages held only by roots that cut
     their crops at half resolution don't count: those are the pages being read again. Pages in
     any full-resolution root still do, so the ordinary duplicate protection stands."""
-    qwen = share / "qwen"
     elsewhere = set()
-    for path, job in jobs(qwen):
-        if root in path.parents:
+    for other in qwen_roots(share / "qwen"):
+        if other == root:
             continue
-        if reread_half and root_crop_res(root_of(qwen, path)) == "half":
+        if reread_half and root_crop_res(other) == "half":
             continue
-        elsewhere.update(documents(job))
+        elsewhere.update(root_held(other)[0])
     return elsewhere
 
 
@@ -131,18 +201,11 @@ def inventory(share, project, batch=8, documents_held=False):
     holds the bridge step lock, which kept every other step on the server waiting."""
     qwen = share / "qwen"
     seen, full = set(), set()
-    for path, job in (jobs(qwen) if documents_held else ()):
-        docs = documents(job)
-        seen.update(docs)
-        if root_crop_res(root_of(qwen, path)) == "full":
-            full.update(docs)
-    for marker in (qwen.glob("*/*/*/too_large") if documents_held else ()):
-        evidence = marker.parent / "rejected-qwen.json"
-        if evidence.exists():
-            docs = documents(json.loads(evidence.read_text()))
-            seen.update(docs)
-            if root_crop_res(root_of(qwen, marker)) == "full":
-                full.update(docs)
+    for root in (qwen_roots(qwen) if documents_held else ()):
+        docs, too_large = root_held(root)
+        seen.update(docs | too_large)
+        if root_crop_res(root) == "full":
+            full.update(docs | too_large)
     php = """
 chdir(%s);
 require_once("boinc_db.inc");
@@ -950,9 +1013,12 @@ def run_transaction(a):
             raise SystemExit(75)
         receipt.update(phase="native_submit", publication_attempted=True)
         shipment.save(record_path, receipt)
-        subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
-                        "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
-                        "--members", str(members_path)], check=True)
+        try:
+            subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
+                            "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
+                            "--members", str(members_path)], check=True)
+        finally:
+            invalidate_held(root)
         native_rows = reconcile(a.project, native, "usnm_qwen", batch)
         if set(native_rows) != {job["id"] for _, job in native}:
             raise RuntimeError("native publication incomplete")
@@ -1082,7 +1148,11 @@ def _stage_root(a, root, quality, new_pages):
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
-    subprocess.run(stage, check=True)
+    try:
+        subprocess.run(stage, check=True)
+    finally:
+        # Also after a failed or killed stage, which may have staged some pages.
+        invalidate_held(root)
 
 
 def crop_args(a):
@@ -1252,7 +1322,10 @@ def main():
     if a.phase == "publish" and submit_binary == a.stage_binary:
         # Only the stage binary knows the flag; the image's usnm-boinc hashes the models again.
         submit.append("--models-prechecked")
-    subprocess.run(submit, check=True)
+    try:
+        subprocess.run(submit, check=True)
+    finally:
+        invalidate_held(root)
     assert_submitted(root)
     print(json.dumps(audit(root, a.project, batch), sort_keys=True))
     if a.sample:
