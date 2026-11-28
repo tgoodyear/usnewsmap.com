@@ -1222,11 +1222,12 @@ require $argv[1];
 $xml = file_get_contents($argv[2]);
 function refused($call) { try { $call(); } catch (RuntimeException $e) { return true; } return false; }
 assert(native_qwen_class_batches($xml, "nvidia_vulkan_8b") === [8, 9]);
-assert(native_qwen_class_batches($xml, "intel_vulkan_8b") === [8, 8]);
+assert(native_qwen_class_batches($xml, "intel_vulkan_8b") === [8, 9]);
 foreach ([8, 9] as $batch) native_qwen_live_batch_validate($xml, "nvidia_vulkan_8b", $batch);
-native_qwen_live_batch_validate($xml, "intel_vulkan_8b", 8);
-native_qwen_live_batch_validate($xml, "shared_8b", 8);
-foreach (["intel_vulkan_8b", "amd_vulkan_8b", "apple_gpu_8b", "shared_8b", "nvidia_vulkan_6gb_8b"] as $class) {
+foreach (["intel_vulkan_8b", "shared_8b"] as $class) {
+    foreach ([8, 9] as $batch) native_qwen_live_batch_validate($xml, $class, $batch);
+}
+foreach (["amd_vulkan_8b", "apple_gpu_8b", "nvidia_vulkan_6gb_8b"] as $class) {
     assert(refused(fn() => native_qwen_live_batch_validate($xml, $class, 9)));
 }
 assert(refused(fn() => native_qwen_class_batches($xml, "no_such_class")));

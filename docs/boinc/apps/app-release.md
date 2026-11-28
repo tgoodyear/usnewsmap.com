@@ -244,7 +244,7 @@ php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr --plan-class
   --expected-policy-sha256 BEFORE_SHA256 --apply
 ```
 
-**Full-resolution 8B work stays off 6 GB cards (#2168).** A Qwen root staged with `--crop-res full` submits as `--target native-8b-full`, batch 9 (`qwen_submit.py` picks it from the root's `crop-res`, and `qwen submit` refuses either target with the other kind of root). `nvidia_cuda_8b` and `nvidia_vulkan_8b` take batches 8 and 9. `apple_gpu_8b`, `intel_vulkan_8b` and `amd_vulkan_8b` keep `<max_batch>8</max_batch>` until each class's `usnm_qwen` 1.21 qualifies, because 1.20's 4,096-token context fails a whole unit on a capped full-resolution crop; each reopens to 9 with its own release.
+**Full-resolution 8B work stays off 6 GB cards (#2168).** A Qwen root staged with `--crop-res full` submits as `--target native-8b-full`, batch 9 (`qwen_submit.py` picks it from the root's `crop-res`, and `qwen submit` refuses either target with the other kind of root). `nvidia_cuda_8b`, `nvidia_vulkan_8b` and `intel_vulkan_8b` take batches 8 and 9. Intel reopened on 28 November 2026, when its `usnm_qwen` 1.22 (8,192-token context) went live. `apple_gpu_8b` and `amd_vulkan_8b` keep `<max_batch>8</max_batch>` until each class's 1.22 is released, because 1.20's 4,096-token context fails a whole unit on a capped full-resolution crop; each reopens to 9 with its own release.
 
 Before deploying a change to any class's batch range, check the Qwen refill controller
 (`usnm-qwen-cohort-auto.service`, `qwen-auto-cohort.py`). Its saved state fingerprints every
