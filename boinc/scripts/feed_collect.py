@@ -456,6 +456,8 @@ def validate_tick(tick, now, fresh_s=900):
         natural(tick.get("maintenance_failure_at"))
     if tick.get("last_ok_at") is not None and natural(tick["last_ok_at"]) > now:
         raise ValueError("future controller success")
+    if tick.get("skipped_at") is not None and natural(tick["skipped_at"]) > now:
+        raise ValueError("future controller skip")
     rates = tick.get("cap_rates", {})
     if not isinstance(rates, dict) or len(rates) > MAX_CAPS or any(
             not isinstance(name, str) or not NAME.fullmatch(name) or type(rate) not in (int, float)
@@ -1336,6 +1338,10 @@ def controller(unit, maintenance=(), fresh_s=900):
     # Each cap's warnings in the window, (time, count), for its rate of growth (CAP_RATE_MIN_SPAN_S).
     cap_points = {}
     reported = False
+    # The newest run that skipped on purpose (controller-tick.sh's boinc_batch_skipped: a held-page
+    # archive runs): nothing ran, so it is neither a failure nor a success. feed_status.no_success
+    # doesn't count a plan skipped since its newest failure as having had no success.
+    skipped_at = None
 
     def record(at, failed, invocation, joins=False, error=None):
         key = invocation
@@ -1379,6 +1385,11 @@ def controller(unit, maintenance=(), fresh_s=900):
         try:
             event = json.loads(entry.get("MESSAGE", ""))
         except (ValueError, TypeError):
+            continue
+        if (isinstance(event, dict) and event.get("event") == "boinc_batch_skipped"
+                and entry.get("_SYSTEMD_UNIT", unit) == unit):
+            at = int(entry["__REALTIME_TIMESTAMP"]) // 1000000
+            skipped_at = at if skipped_at is None else max(skipped_at, at)
             continue
         if not isinstance(event, dict) or event.get("event") not in (
                 *TICK_EVENTS, "boinc_batch_failure", "boinc_batch_cap_warning"):
@@ -1474,7 +1485,7 @@ def controller(unit, maintenance=(), fresh_s=900):
                 "controller_failure_at": controller_failure, "maintenance_failure_at": maintenance_failure,
                 "failed_in_a_row": streak, "failed_last_hour": failed_last_hour,
                 "last_hour_reason": last_hour_reason, "step": step, "last_hour_step": last_hour_step,
-                "last_ok_at": max(ok_runs, default=None),
+                "last_ok_at": max(ok_runs, default=None), "skipped_at": skipped_at,
                 "reason": reason, "same_error_in_a_row": repeats,
                 "caps": caps, "cap_rates": cap_rates, "cap_latest": cap_latest,
                 # None: no tick line in the window reports it (a scheduler from before #1685).
@@ -1724,7 +1735,7 @@ def plan_journal(unit, now):
 
 PLAN_TICK_FIELDS = ("ok", "seconds", "finished_at", "failed_in_a_row", "failed_last_hour", "last_hour_reason",
                     "reason", "same_error_in_a_row", "last_failure_at", "controller_failure_at",
-                    "maintenance_failure_at", "last_ok_at", "step", "last_hour_step")
+                    "maintenance_failure_at", "last_ok_at", "skipped_at", "step", "last_hour_step")
 
 
 def plan_ticks(main_unit):

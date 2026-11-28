@@ -562,10 +562,19 @@ def plan_row(check):
 
 def no_success(tick, now):
     """No tick has succeeded for NO_SUCCESS_S: the newest succeeded that long ago, or none did in
-    feed_collect's two-hour read. A collector from before `last_ok_at` can't say."""
+    feed_collect's two-hour read. A collector from before `last_ok_at` can't say.
+
+    A run skipped on purpose (`skipped_at`, a held-page archive running) is not a tick: a plan
+    skipped since its newest failure hasn't had the chance to succeed, so that failure waits for
+    the plan's next real tick (one that fails again counts as before). An older skip starts the
+    clock like a success would: the time the plan sat skipped isn't time without success."""
     if "last_ok_at" not in tick:
         return False
-    return tick["last_ok_at"] is None or now - tick["last_ok_at"] >= NO_SUCCESS_S
+    skipped = tick.get("skipped_at")
+    if skipped is not None and skipped >= tick.get("controller_failure_at", 0):
+        return False
+    start = max((at for at in (tick["last_ok_at"], skipped) if at is not None), default=None)
+    return start is None or now - start >= NO_SUCCESS_S
 
 
 def tick_fires(tick, now):
