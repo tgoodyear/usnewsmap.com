@@ -1,0 +1,32 @@
+# The OCR dashboard's language table (docs/operations/onprem-ocr.md, "Languages table"), once a
+# day on a host with the lake mounted and a Python with pyarrow: language-reads.sh and
+# language_reads.py (scripts/corpus/) installed in /opt/usnm-language-reads. The lake is read-only
+# to the service except the output directory, <lake>/ocrdash, which the dashboard's container
+# mounts read-only and reads as USNM_OCRDASH_LANGUAGES=<mount>/language-reads.json. About 20 to
+# 30 minutes over NFS. Settings in /etc/usnm/language-reads.env (optional):
+# USNM_LANGUAGES_PYTHON (a python3 with pyarrow; default python3).
+[Unit]
+Description=usnewsmap pages and OCR reads per language for the OCR dashboard
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/usnm-lake
+ConditionFileIsExecutable=/opt/usnm-language-reads/language-reads.sh
+
+[Service]
+Type=oneshot
+User=usnm
+Group=usnm
+Environment=USNM_LANGUAGES_PYTHON=python3
+EnvironmentFile=-/etc/usnm/language-reads.env
+ExecStart=/opt/usnm-language-reads/language-reads.sh --lake /srv/usnm-lake --out /srv/usnm-lake/ocrdash --python ${USNM_LANGUAGES_PYTHON}
+TimeoutStartSec=2h
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=8G
+UMask=0022
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadOnlyPaths=/srv/usnm-lake
+ReadWritePaths=/srv/usnm-lake/ocrdash
