@@ -281,6 +281,38 @@ class EligibilityTests(unittest.TestCase):
         db["units"] = db["units"][2:]
         self.assertEqual(C.supply(db, [h], "cpu"), {"idle": 2, "eligible": 0})
 
+    def test_an_idle_cpu_that_no_loaded_version_can_reach_has_no_slot(self):
+        # 28 Nov: host 10 (no Docker, one idle CPU) had only 106/docker installed, and every
+        # usnm_ocr class the server loads needs Docker. That is no slot, not unknown: cpu_shortage
+        # had gone unknown and the collection check fired for it.
+        import xml.etree.ElementTree as ET
+        live = {p.findtext("name"): {c.tag: c.text or "" for c in p}
+                for p in ET.parse(ROOT / "boinc/project/plan_class_spec.xml").findall("plan_class")}
+        db = database()
+        db["plans"] = {"docker": live["docker"], "docker_lines": live["docker_lines"], "intel": db["plans"]["intel"]}
+        docker = dict(version("usnm_ocr", "docker", None), version_num=106)
+        lines = dict(version("usnm_ocr", "docker_lines", None), version_num=108)
+        db["versions"] = [version(), docker, lines]
+        db["units"] = [{"id": 20, "app": "usnm_ocr", "batch": 0, "app_version_num": 0, "hr_class": 0,
+                        "assignments": 0, "hosts": [], "unsent": 3, "rsc_memory_bound": 10, "rsc_disk_bound": 10}]
+        busy = host()
+        busy.update(versions=[version(), docker], docker=True, client_version=80213, idle_cpu=1, cpus=1)
+        bare = host(10)
+        bare.update(versions=[version(), docker], docker=False, client_version=80213, idle_cpu=1, cpus=1)
+        self.assertTrue(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
+        self.assertEqual(C.supply(db, [busy, bare], "cpu"), {"idle": 1, "eligible": 1})
+        # A loaded class it could take stays unknown: a non-Docker class the host doesn't have yet.
+        db["plans"]["plain"] = {"avg_ncpus": "1"}
+        db["versions"].append(dict(version("usnm_ocr", "plain", None), version_num=109))
+        self.assertFalse(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
+        with self.assertRaisesRegex(ValueError, "eligibility unavailable for idle device"):
+            C.supply(db, [busy, bare], "cpu")
+        # So does a host with no installed CPU version to name its platform.
+        db["versions"].pop()
+        bare["versions"] = [version()]
+        with self.assertRaisesRegex(ValueError, "eligibility unavailable for idle device"):
+            C.supply(db, [busy, bare], "cpu")
+
     def test_policy_validation_cannot_be_bypassed_by_empty_or_rejected_stock(self):
         for resource, plan_name in (("cpu", "docker"), ("gpu", "intel")):
             for key, value in (("project_prefs_tag", "opt_in"), ("unmodeled_gate", "1"),

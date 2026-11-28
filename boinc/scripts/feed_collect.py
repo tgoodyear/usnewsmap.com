@@ -1926,6 +1926,30 @@ def eligible(unit, host, version, bounds):
             and bounds[0] <= unit["id"] <= bounds[1] and bounds[2] <= unit["batch"] <= bounds[3])
 
 
+def cpu_work_ruled_out(host, app, database):
+    """Whether no CPU version of `app` the server has loaded can go to `host`: for each platform
+    the host has an installed CPU version of the app on, every plan class the server has for that
+    app and platform is gated off the host (host_profile returns None). Anything host_profile can't
+    decide, or a platform with no installed version to name it, is not ruled out."""
+    platforms = {v["platform"] for v in host["versions"] if v["app"] == app and not v["gpu"]}
+    if not platforms:
+        return False
+    classes = {(v["platform"], v["plan_class"]) for v in database["versions"]
+               if v["app"] == app and v["platform"] in platforms}
+    if not classes:
+        return False
+    for platform, plan_class in classes:
+        probe = {"app": app, "platform": platform, "plan_class": plan_class, "gpu": None, "cpus": 0}
+        try:
+            # A class the host passes reaches the CPU demand check, which a probe of 0 CPUs never
+            # passes: it raises, so the host is not ruled out.
+            if host_profile(host, probe, database) is not None:
+                return False
+        except (ValueError, KeyError, TypeError, SupplyUnknown):
+            return False
+    return True
+
+
 def supply(database, hosts, resource, resource_usage=None):
     """Maximum matching: a replica and a host/workunit pair can each be used once.
 
@@ -1957,6 +1981,11 @@ def supply(database, hosts, resource, resource_usage=None):
             if bounds is not None:
                 profiles.append((version, bounds))
         if devices - {v["gpu"] or "cpu" for v, _ in profiles}:
+            if resource == "cpu" and not profiles and cpu_work_ruled_out(host, app, database):
+                # Every CPU version the server sends this host's platforms is gated off it (no
+                # Docker on a host where every usnm_ocr plan class needs it, 28 Nov): its idle CPU
+                # takes no work, so it has no slot to fill. Not unknown.
+                continue
             raise ValueError("host application eligibility unavailable for idle device")
         versions = [v for v, _ in profiles]
         if len({v["cpus"] for v in versions}) > 1 and resource == "cpu":
