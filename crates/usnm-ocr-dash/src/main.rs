@@ -138,6 +138,9 @@ struct Cli {
     /// Atomic aggregate BOINC feed monitor output, read-only.
     #[arg(long, env = "USNM_OCRDASH_FEED_HEALTH")]
     feed_health: Option<PathBuf>,
+    /// The language table `scripts/corpus/language_reads.py` writes, read-only.
+    #[arg(long, env = "USNM_OCRDASH_LANGUAGES")]
+    languages: Option<PathBuf>,
     /// Maximum age of source evidence in seconds (not the snapshot generation time).
     #[arg(
         long,
@@ -253,6 +256,7 @@ async fn main() -> anyhow::Result<()> {
         seed_plan: Mutex::new(None),
         settings: Settings {
             feed_health_path: cli.feed_health.clone(),
+            languages_path: cli.languages.clone(),
             guest_prefix: cli.guest_prefix.clone(),
             next_n: cli.rows.clamp(1, 200),
             workbook_url: cli.workbook_url.clone(),

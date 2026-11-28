@@ -663,6 +663,46 @@ fn throughput(v: &View, o: &mut String) {
     o.push_str("</tbody></table></section>");
 }
 
+/// Pages and OCR reads per language, from the table `--languages` names.
+/// Nothing is shown when no table is configured.
+fn languages(v: &View, o: &mut String) {
+    let l = &v.languages;
+    if !l.configured {
+        return;
+    }
+    open(o, "languages", "Languages");
+    let Some(t) = &l.table else {
+        o.push_str("<p class=\"stale\">The language table can't be read right now.</p></section>");
+        return;
+    };
+    let _ = write!(
+        o,
+        "<p>Each page counts under its newspaper's first catalog language. A read is one OCR text of a page: \
+         the Library's, where it has one, and each distinct reading of ours. Release {}, counted {}.</p>\
+         <table class=\"languages\"><thead><tr><th>Language</th><th class=\"r\">Pages</th>\
+         <th class=\"r\">Pages with more than one read</th><th class=\"r\">Reads per page</th>\
+         <th class=\"r\">First year</th><th class=\"r\">Last year</th></tr></thead><tbody>",
+        esc(&t.release),
+        esc(&t.generated_at),
+    );
+    let year = |y: Option<i32>| y.map(|y| y.to_string()).unwrap_or_default();
+    for r in &t.languages {
+        let _ =
+            write!(
+            o,
+            "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td>\
+             <td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+            esc(&r.language),
+            int(r.pages),
+            int(r.pages_multi),
+            r.reads_per_page.map(|x| format!("{x:.3}")).unwrap_or_default(),
+            year(r.first_year),
+            year(r.last_year),
+        );
+    }
+    o.push_str("</tbody></table><p>JSON: <a href=\"/api/languages.json\">/api/languages.json</a>.</p></section>");
+}
+
 pub(super) fn sections(v: &View) -> String {
     let mut o = String::with_capacity(64 * 1024);
     collection(v, &mut o);
@@ -670,6 +710,7 @@ pub(super) fn sections(v: &View) -> String {
     volunteers(v, &mut o);
     results(v, &mut o);
     accuracy(&mut o);
+    languages(v, &mut o);
     throughput(v, &mut o);
     o
 }

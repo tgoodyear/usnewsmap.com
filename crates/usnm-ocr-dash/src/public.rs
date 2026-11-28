@@ -170,6 +170,10 @@ pub fn manifest_name(path: &str) -> String {
 /// Take out of the view everything the public page doesn't show.
 pub fn redact(v: &mut View) {
     v.public = true;
+    // The reader's error can name the file's path.
+    if v.languages.error.is_some() {
+        v.languages.error = Some("unreadable".into());
+    }
 
     // Hosts: the one with the scans' datasets is the scan server.
     let mut lab = 0;

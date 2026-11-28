@@ -1,0 +1,45 @@
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import language_reads as lr  # noqa: E402
+
+TITLES = [
+    {"lccn": "sn1", "languages": ["pol"]},
+    {"lccn": "sn2", "languages": ["eng", "pol"]},
+    {"lccn": "sn3", "languages": ["jpn", "eng"]},
+]
+PAGES = {"sn1": 10, "sn2": 5, "sn3": 4}
+DATES = {"sn1": {"first": "1890-01-02", "last": "1920-05-01"}, "sn2": {"first": "1900-01-01", "last": "1950-01-01"},
+         "sn3": {"first": "1915-01-01", "last": "1941-12-01"}}
+
+
+class Build(unittest.TestCase):
+    def test_rows(self):
+        reads = {
+            "sn1_1900-01-01_ed-1_seq-1": {("tess", b"a"), ("qwen", b"b")},
+            "sn1_1900-01-01_ed-1_seq-2": {("tess", b"c")},
+            "sn3_1920-01-01_ed-1_seq-1": {("ja", b"d")},
+        }
+        missing = {"sn3_1920-01-01_ed-1_seq-1"}
+        doc = lr.build(TITLES, PAGES, DATES, reads, missing, "pages-v1", "2026-11-28T00:00:00Z")
+        rows = {r["code"]: r for r in doc["languages"]}
+        pol = rows["pol"]
+        self.assertEqual((pol["pages"], pol["titles"], pol["pages_multi"]), (10, 1, 2))
+        self.assertAlmostEqual(pol["reads_per_page"], (10 + 3) / 10)
+        self.assertEqual((pol["first_year"], pol["last_year"]), (1890, 1920))
+        self.assertEqual(rows["eng"]["pages"], 5)  # a bilingual title counts under its first language only
+        jpn = rows["jpn"]
+        # LoC has no text for that page, so ours alone is one read, not two
+        self.assertEqual((jpn["loc_reads"], jpn["our_reads"], jpn["pages_multi"]), (3, 1, 0))
+        self.assertEqual([r["code"] for r in doc["languages"]], ["pol", "eng", "jpn"])
+
+    def test_markdown(self):
+        doc = lr.build(TITLES, PAGES, DATES, {}, set(), "pages-v1", "t")
+        md = lr.markdown(doc)
+        self.assertIn("| Polish | 10 | 0 | 1.000 | 1890 | 1920 |", md)
+
+
+if __name__ == "__main__":
+    unittest.main()
