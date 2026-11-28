@@ -106,19 +106,221 @@ def root_of(qwen, path):
     return qwen / path.relative_to(qwen).parts[0]
 
 
+# Each root's held pages, cached beside it: walking every root's jobs over the share took 9 to
+# 34 minutes on 28 Nov 2026 (30,000 jobs on NFS), on every staging pass and feed inventory.
+# Staging and submitting a root change its generation (a random token) before and after they run;
+# an index counts only while it carries the generation that was current before its walk began,
+# so one built while a run changed the root is never trusted. A root whose subdirectories have
+# changed, or whose index is older than HELD_INDEX_MAX_AGE, is walked again too. When in doubt,
+# walk: a duplicate check that misses a held page is worse than a slow one.
+HELD_INDEX = ".held-index.json"
+HELD_GENERATION = ".held-generation"
+HELD_INDEX_VERSION = 2
+HELD_INDEX_MAX_AGE = 6 * 3600
+
+
+def qwen_roots(qwen):
+    """The Qwen roots under `qwen` (<share>/qwen), in name order."""
+    try:
+        return sorted(p for p in qwen.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except FileNotFoundError:
+        return []
+
+
+def held_signature(root):
+    """What a change to the pages `root` holds changes: each subdirectory's name and mtime.
+    Staging a page or a unit adds an entry to units/ or pages/, which moves that directory's
+    mtime; the index file itself sits in the root, so writing it doesn't."""
+    return sorted([entry.name, entry.stat().st_mtime_ns] for entry in os.scandir(root)
+                  if entry.is_dir(follow_symlinks=False))
+
+
+def walk_held(root):
+    """The pages `root` holds, read from its jobs, and those it rejected as too large."""
+    docs = set()
+    for _, job in jobs(root):
+        docs.update(documents(job))
+    too_large = set()
+    for marker in root.glob("*/*/too_large"):
+        evidence = marker.parent / "rejected-qwen.json"
+        if evidence.exists():
+            too_large.update(documents(json.loads(evidence.read_text())))
+    return docs, too_large
+
+
+UNREADABLE = object()  # a generation that exists but can't be read, or is empty: never cache
+HELD_ACTIVE = ".held-active"  # <share>/qwen/.held-active/<root>.<pid>.<token>.json, one per run
+RUNNING = set()  # this process's markers whose held_run hasn't ended
+
+
+def held_generation(root):
+    """`root`'s generation token; None only when the root has none yet (never invalidated), and
+    UNREADABLE when the file exists but can't be read or is empty."""
+    try:
+        token = (root / HELD_GENERATION).read_text().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return UNREADABLE
+    return token or UNREADABLE
+
+
+def proc_start(pid):
+    """A process's start time in clock ticks since boot, or None once it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return int(stat.rsplit(")", 1)[1].split()[19])
+
+
+def held_runs(root):
+    """The run markers for `root`: (path, record). An unreadable marker directory counts as one
+    unreadable marker, so the cache is bypassed."""
+    try:
+        entries = list(os.scandir(root.parent / HELD_ACTIVE))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return [(None, None)]
+    runs = []
+    for entry in entries:
+        name = entry.name
+        if not name.endswith(".json") or name.count(".") < 3:
+            continue
+        if name[:-5].rsplit(".", 2)[0] != root.name:
+            continue
+        try:
+            runs.append((Path(entry.path), json.loads(Path(entry.path).read_text())))
+        except (OSError, ValueError):
+            runs.append((Path(entry.path), None))
+    return runs
+
+
+def begin_held_run(root):
+    """Mark a run that may change `root` as active. Raises if it can't, so the run doesn't start
+    unmarked."""
+    directory = root.parent / HELD_ACTIVE
+    directory.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    marker = directory / f"{root.name}.{pid}.{os.urandom(4).hex()}.json"
+    tmp = marker.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"root": root.name, "pid": pid, "start": proc_start(pid),
+                               "started_at": time.time()}))
+    os.replace(tmp, marker)
+    return marker
+
+
+def end_held_run(root, marker):
+    """After a clean finish: drop this run's marker and those of runs that are provably gone (a
+    readable marker whose pid is dead or was reused, or an ended run of this process). A live
+    run's marker stays, and so does any other marker that can't be read or is malformed: it may
+    belong to a live run, so it keeps forcing walks until someone looks at it. Best-effort: a
+    marker left behind only forces walks."""
+    for path, record in held_runs(root):
+        if path is None:
+            continue
+        if path == marker:
+            gone = True
+        elif not isinstance(record, dict) or not isinstance(record.get("pid"), int) \
+                or isinstance(record.get("pid"), bool) or record.get("root") != root.name:
+            gone = False
+        else:
+            gone = (proc_start(record["pid"]) != record.get("start")
+                    or (record["pid"] == os.getpid() and path not in RUNNING))
+        if gone:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def held_run(root):
+    """Around anything that may change what `root` holds (a stage or a submit). While the run's
+    marker exists no reader reads or writes `root`'s index. A run that fails, or is killed and
+    never reaches this code again, leaves its marker, so readers walk until a later run on the
+    root finishes cleanly and clears it."""
+    marker = begin_held_run(root)
+    RUNNING.add(marker)
+    clean = False
+    try:
+        invalidate_held(root)
+        yield
+        clean = True
+    finally:
+        RUNNING.discard(marker)
+        invalidate_held(root)
+        if clean:
+            end_held_run(root, marker)
+
+
+def root_held(root, now=None):
+    """`walk_held(root)`, from the root's index while it is current. Walks, and caches nothing,
+    while any run on the root is marked active (or a killed one left its marker) or the root's
+    generation is unreadable."""
+    now = time.time() if now is None else now
+    path = root / HELD_INDEX
+    generation = held_generation(root)
+    active = bool(held_runs(root))
+    signature = held_signature(root)
+    if not active and generation is not UNREADABLE:
+        try:
+            index = json.loads(path.read_text())
+            if (index["v"] == HELD_INDEX_VERSION and index["generation"] == generation
+                    and index["signature"] == signature and 0 <= now - index["built_at"] < HELD_INDEX_MAX_AGE):
+                return set(index["docs"]), set(index["too_large"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    docs, too_large = walk_held(root)
+    # The index records the generation read before the walk. If a run started or changed the root
+    # during the walk, the generation has moved on and no reader trusts this index.
+    after = held_generation(root)
+    if (not active and generation is not UNREADABLE and after is not UNREADABLE and after == generation
+            and not held_runs(root) and held_signature(root) == signature):
+        tmp = root / f"{HELD_INDEX}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        try:
+            tmp.write_text(json.dumps({"v": HELD_INDEX_VERSION, "built_at": now, "generation": generation,
+                                       "signature": signature, "docs": sorted(docs),
+                                       "too_large": sorted(too_large)}))
+            os.replace(tmp, path)
+        except OSError:
+            # An unwritable root, or a failed write: the walk's answer stands, uncached.
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return docs, too_large
+
+
+def invalidate_held(root):
+    """Move `root` to a new generation, before and after a run changes what it holds, so no index
+    built before or during the run is used. Raises if the root can't be marked, so a run that
+    can't invalidate doesn't go on. A root that doesn't exist yet has no index to distrust; its
+    run's active marker covers it until the run ends."""
+    if not root.is_dir():
+        return
+    tmp = root / f"{HELD_GENERATION}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    tmp.write_text(os.urandom(16).hex() + "\n")
+    os.replace(tmp, root / HELD_GENERATION)
+    try:
+        (root / HELD_INDEX).unlink()
+    except FileNotFoundError:
+        pass
+
+
 def held_elsewhere(share, root, reread_half=False):
     """The pages another Qwen root than `root` already holds, which a run never stages again.
     With `reread_half` (a full-resolution re-read, #968 A/B), pages held only by roots that cut
     their crops at half resolution don't count: those are the pages being read again. Pages in
     any full-resolution root still do, so the ordinary duplicate protection stands."""
-    qwen = share / "qwen"
     elsewhere = set()
-    for path, job in jobs(qwen):
-        if root in path.parents:
+    for other in qwen_roots(share / "qwen"):
+        if other == root:
             continue
-        if reread_half and root_crop_res(root_of(qwen, path)) == "half":
+        if reread_half and root_crop_res(other) == "half":
             continue
-        elsewhere.update(documents(job))
+        elsewhere.update(root_held(other)[0])
     return elsewhere
 
 
@@ -131,18 +333,11 @@ def inventory(share, project, batch=8, documents_held=False):
     holds the bridge step lock, which kept every other step on the server waiting."""
     qwen = share / "qwen"
     seen, full = set(), set()
-    for path, job in (jobs(qwen) if documents_held else ()):
-        docs = documents(job)
-        seen.update(docs)
-        if root_crop_res(root_of(qwen, path)) == "full":
-            full.update(docs)
-    for marker in (qwen.glob("*/*/*/too_large") if documents_held else ()):
-        evidence = marker.parent / "rejected-qwen.json"
-        if evidence.exists():
-            docs = documents(json.loads(evidence.read_text()))
-            seen.update(docs)
-            if root_crop_res(root_of(qwen, marker)) == "full":
-                full.update(docs)
+    for root in (qwen_roots(qwen) if documents_held else ()):
+        docs, too_large = root_held(root)
+        seen.update(docs | too_large)
+        if root_crop_res(root) == "full":
+            full.update(docs | too_large)
     php = """
 chdir(%s);
 require_once("boinc_db.inc");
@@ -904,13 +1099,14 @@ def run_transaction(a):
         engine = value["recipe"]["native_engine"]
         shipment.freeze(tx / "engine.json", engine)
         transaction_quality(a, value, input_dir, quality)
-        subprocess.run([
-            a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
-            "--engine-image", engine["image"], "--engine-llama", engine["llama"],
-            "--engine-weights", engine["weights"], "--max-pages", str(len(docs)),
-            "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", "1",
-            "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version),
-            *crop_args(a), "--members", str(members_path)], check=True)
+        with held_run(root):
+            subprocess.run([
+                a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
+                "--engine-image", engine["image"], "--engine-llama", engine["llama"],
+                "--engine-weights", engine["weights"], "--max-pages", str(len(docs)),
+                "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", "1",
+                "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version),
+                *crop_args(a), "--members", str(members_path)], check=True)
         states = transaction_native_sources(root, value)
         native = selected_jobs(root, "qwen.json", docs)
         quality_jobs = selected_jobs(quality, "quality.json", docs)
@@ -950,9 +1146,10 @@ def run_transaction(a):
             raise SystemExit(75)
         receipt.update(phase="native_submit", publication_attempted=True)
         shipment.save(record_path, receipt)
-        subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
-                        "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
-                        "--members", str(members_path)], check=True)
+        with held_run(root):
+            subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
+                            "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
+                            "--members", str(members_path)], check=True)
         native_rows = reconcile(a.project, native, "usnm_qwen", batch)
         if set(native_rows) != {job["id"] for _, job in native}:
             raise RuntimeError("native publication incomplete")
@@ -1082,7 +1279,8 @@ def _stage_root(a, root, quality, new_pages):
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
-    subprocess.run(stage, check=True)
+    with held_run(root):
+        subprocess.run(stage, check=True)
 
 
 def crop_args(a):
@@ -1252,7 +1450,8 @@ def main():
     if a.phase == "publish" and submit_binary == a.stage_binary:
         # Only the stage binary knows the flag; the image's usnm-boinc hashes the models again.
         submit.append("--models-prechecked")
-    subprocess.run(submit, check=True)
+    with held_run(root):
+        subprocess.run(submit, check=True)
     assert_submitted(root)
     print(json.dumps(audit(root, a.project, batch), sort_keys=True))
     if a.sample:
