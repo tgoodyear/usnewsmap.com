@@ -2,9 +2,9 @@
 # Daily language table for the OCR dashboard (docs/operations/onprem-ocr.md, "Languages table"):
 # runs scripts/corpus/language_reads.py over the release the lake's reference/current.json names
 # (index_version, read on every run, so a new release is picked up without editing the unit).
-# Writes <out>/language-reads.json (the script replaces it atomically) and language-reads.md
-# (written beside it under a temporary name, then renamed). If the counts don't reconcile the
-# script exits non-zero and neither file changes. Reads the lake only.
+# Writes <out>/language-reads.json and language-reads.md: both are generated beside them under
+# temporary names and renamed into place only when both are complete, so a run that fails (counts
+# that don't reconcile, a write error) changes neither. Reads the lake only.
 #   language-reads.sh [--lake /srv/usnm-lake] [--out /srv/usnm-lake/ocrdash]
 #     [--python python3] [--script /opt/usnm-language-reads/language_reads.py]
 set -eu
@@ -30,7 +30,12 @@ esac
 release=$LAKE/reference/$version
 [ -f "$release/titles.json" ] || { echo "error: $release has no titles.json" >&2; exit 1; }
 echo "release $version"
-tmp_md=$OUT/.language-reads.md.tmp
+# Both files are generated under temporary names and published by rename only once both exist,
+# Markdown first, so a failed run leaves the previous JSON (what the dashboard reads) in place.
+tmp_json=$OUT/.language-reads.json.new
+tmp_md=$OUT/.language-reads.md.new
 "$PY" -I "$SCRIPT" --release "$release" --lake "$LAKE/curated" \
-  --out "$OUT/language-reads.json" --markdown "$tmp_md"
+  --out "$tmp_json" --markdown "$tmp_md"
+[ -s "$tmp_json" ] && [ -s "$tmp_md" ] || { echo "error: the generator left no output" >&2; exit 1; }
 mv -f "$tmp_md" "$OUT/language-reads.md"
+mv -f "$tmp_json" "$OUT/language-reads.json"

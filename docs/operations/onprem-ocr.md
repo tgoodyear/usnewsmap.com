@@ -433,7 +433,22 @@ python3 -I scripts/corpus/language_reads.py --release /data/lake/reference/$(jq 
 
 It took 30 minutes over NFS on 28 November 2026 (16 files at a time, `--jobs`) and writes the file atomically. `language-reads.md` is the same table in Markdown, to paste. Point the dashboard at the JSON with `--languages FILE` / `USNM_OCRDASH_LANGUAGES`; it reads the file on each view (256 KiB, schema 1, at most 64 rows, plain names only) and serves it at `/api/languages.json`. Unset, the section is hidden; unreadable, it says so.
 
-Daily, `usnm-language-reads.timer` (`scripts/ocr-node/`) runs it on a host with the lake mounted and a Python with pyarrow: `language-reads.sh` reads `index_version` from `reference/current.json` on each run and writes `language-reads.json` and `language-reads.md` to `<lake>/ocrdash/`, the only lake path the service may write. Install `language-reads.sh` and `scripts/corpus/language_reads.py` in `/opt/usnm-language-reads/`; set `USNM_LANGUAGES_PYTHON` in `/etc/usnm/language-reads.env` if `python3` lacks pyarrow. The dashboard's container mounts `<lake>/ocrdash` read-only (the directory, not the file, so each replacement is seen), and its environment points `USNM_OCRDASH_LANGUAGES` at `language-reads.json` there. A run that fails leaves the previous table in place; the table's `generated_at` and `release` say which run and release it is.
+Daily, `usnm-language-reads.timer` (`scripts/ocr-node/`) runs it on a host with the lake mounted and a Python with pyarrow: `language-reads.sh` reads `index_version` from `reference/current.json` on each run and writes `language-reads.json` and `language-reads.md` to `<lake>/ocrdash/`, the only lake path the service may write. To install it, as root on that host (the unit runs as `usnm`):
+
+```sh
+install -d -m 0755 -o usnm -g usnm /srv/usnm-lake/ocrdash   # over an all_squash NFS export, create it on the server, owned by the export's anonymous user
+install -d -m 0755 /opt/usnm-language-reads
+install -m 0755 scripts/ocr-node/language-reads.sh /opt/usnm-language-reads/
+install -m 0644 scripts/corpus/language_reads.py /opt/usnm-language-reads/
+install -m 0644 scripts/ocr-node/usnm-language-reads.service scripts/ocr-node/usnm-language-reads.timer /etc/systemd/system/
+# only if python3 lacks pyarrow:
+echo 'USNM_LANGUAGES_PYTHON=/path/to/venv/bin/python3' > /etc/usnm/language-reads.env
+systemctl daemon-reload
+systemctl enable --now usnm-language-reads.timer
+systemctl start usnm-language-reads.service   # a first run now; journalctl -u usnm-language-reads shows the release it used
+```
+
+`ReadWritePaths` doesn't create the output directory, and the wrapper stops if it is missing, so make it first and check `usnm` can write it. The dashboard's container mounts `<lake>/ocrdash` read-only (the directory, not the file, so each replacement is seen), and its environment points `USNM_OCRDASH_LANGUAGES` at `language-reads.json` there. Both files are generated under temporary names and renamed into place only when both are complete, so a run that fails leaves the previous table in place; the table's `generated_at` and `release` say which run and release it is.
 
 ### Public view
 
