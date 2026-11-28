@@ -307,8 +307,20 @@ class EligibilityTests(unittest.TestCase):
         self.assertFalse(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
         with self.assertRaisesRegex(ValueError, "eligibility unavailable for idle device"):
             C.supply(db, [busy, bare], "cpu")
-        # So does a host with no installed CPU version to name its platform.
         db["versions"].pop()
+        # Nothing loaded proves nothing: every version below the app's minimum, or a second
+        # installed platform the server has no usnm_ocr version for.
+        db["minimum_versions"]["usnm_ocr"] = 200
+        self.assertFalse(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
+        db["minimum_versions"]["usnm_ocr"] = 0
+        other = dict(docker, platform="windows_x86_64")
+        bare["versions"].append(other)
+        self.assertFalse(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
+        with self.assertRaisesRegex(ValueError, "eligibility unavailable for idle device"):
+            C.supply(db, [busy, bare], "cpu")
+        bare["versions"].remove(other)
+        self.assertTrue(C.cpu_work_ruled_out(bare, "usnm_ocr", db))
+        # So does a host with no installed CPU version to name its platform.
         bare["versions"] = [version()]
         with self.assertRaisesRegex(ValueError, "eligibility unavailable for idle device"):
             C.supply(db, [busy, bare], "cpu")

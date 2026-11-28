@@ -1927,16 +1927,20 @@ def eligible(unit, host, version, bounds):
 
 
 def cpu_work_ruled_out(host, app, database):
-    """Whether no CPU version of `app` the server has loaded can go to `host`: for each platform
-    the host has an installed CPU version of the app on, every plan class the server has for that
-    app and platform is gated off the host (host_profile returns None). Anything host_profile can't
-    decide, or a platform with no installed version to name it, is not ruled out."""
+    """Whether no CPU version of `app` the server has loaded can go to `host`: each platform the
+    host has an installed CPU version of the app on has a loaded version, and every plan class
+    loaded for that app and platform is gated off the host (host_profile returns None). Anything
+    host_profile can't decide, a platform with nothing loaded, or a host with no installed version
+    to name its platform, is not ruled out."""
     platforms = {v["platform"] for v in host["versions"] if v["app"] == app and not v["gpu"]}
     if not platforms:
         return False
+    # Only loaded versions (at or above the app's minimum, as host_profile serves them), and every
+    # platform must have one: a platform with none says nothing about what the host can take.
+    minimum = database["minimum_versions"][app]
     classes = {(v["platform"], v["plan_class"]) for v in database["versions"]
-               if v["app"] == app and v["platform"] in platforms}
-    if not classes:
+               if v["app"] == app and v["platform"] in platforms and v["version_num"] >= minimum}
+    if {platform for platform, _ in classes} != platforms:
         return False
     for platform, plan_class in classes:
         probe = {"app": app, "platform": platform, "plan_class": plan_class, "gpu": None, "cpus": 0}
