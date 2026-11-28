@@ -78,5 +78,15 @@ class ReleaseFiles(unittest.TestCase):
         self.assertIn("Up to 1 Japanese-OCR pages", lr.markdown(doc))
 
 
+    def test_release_batches(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(lr.release_batches(d))
+            with open(os.path.join(d, "manifest.json"), "w") as fh:
+                json.dump({"built_from": {"batches": [{"batch": "iune_azalea", "version": 1}]}}, fh)
+            self.assertEqual(lr.release_batches(d), {"iune_azalea"})
+
+
 if __name__ == "__main__":
     unittest.main()

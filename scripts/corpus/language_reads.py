@@ -6,7 +6,8 @@ counts once and the rows add up to the release's pages. A bilingual title counts
 Reads of a page: LoC's OCR (one read where LoC has text),
 plus each distinct reading of ours in the files the release itself read: `ocr_local.json`'s `inputs`
 (curated/ocr-local/pages: Tesseract and the other local and BOINC engines) and `ocr_ja.json`'s `parts`
-(curated/ocr-ja/pages), one per distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
+(curated/ocr-ja/pages), rows from the release's batches only (manifest.json `built_from.batches`), one per
+distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
 the same release: a reading imported after it counts from the next release. Readings held from publication (a
 revoked engine, a gate) still count, as readings we have. Readings never imported to the lake (BOINC VLM results
 still in hand-off, study runs) are not counted. LoC has no text for a Japanese part row with `loc_text` "missing",
@@ -33,20 +34,33 @@ NAMES = {
     "nav": "Navajo", "nor": "Norwegian", "pol": "Polish", "rum": "Romanian", "rus": "Russian", "slo": "Slovak",
     "slv": "Slovenian", "spa": "Spanish", "srp": "Serbian", "swe": "Swedish", "yid": "Yiddish",
 }
-COLUMNS = ["doc_id", "ocr_engine", "text_sha256", "text_status", "loc_text"]
+COLUMNS = ["doc_id", "batch", "ocr_engine", "text_sha256", "text_status", "loc_text"]
 
 
-def _read_one(f):
+def _read_one(f, batches=None):
+    """A file's ok readings and its rows marked without LoC text, from the release's batches only (the
+    release skips a part's rows from other batches, `ocr_ja::load`)."""
     import pyarrow.parquet as pq
 
     cols = [c for c in COLUMNS if c in pq.read_schema(f).names]
     t = pq.read_table(f, columns=cols).to_pydict()
     n = len(t["doc_id"])
     loc = t.get("loc_text") or [None] * n
+    keep = [batches is None or b in batches for b in (t.get("batch") or [None] * n)]
     rows = [(doc, (eng or "", bytes(sha) if sha is not None else b""))
-            for doc, eng, sha, st in zip(t["doc_id"], t["ocr_engine"], t["text_sha256"], t["text_status"])
-            if st == "ok"]
-    return rows, {doc for doc, lt in zip(t["doc_id"], loc) if lt == "missing"}
+            for doc, eng, sha, st, k in zip(t["doc_id"], t["ocr_engine"], t["text_sha256"], t["text_status"], keep)
+            if st == "ok" and k]
+    return rows, {doc for doc, lt, k in zip(t["doc_id"], loc, keep) if lt == "missing" and k}
+
+
+def release_batches(release):
+    """The batch names the release was built from (manifest.json), or None if it doesn't say."""
+    path = os.path.join(release, "manifest.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        got = (json.load(fh).get("built_from") or {}).get("batches")
+    return {b["batch"] for b in got} if got else None
 
 
 def release_files(release, lake):
@@ -72,7 +86,7 @@ def release_files(release, lake):
     return files, added
 
 
-def our_reads(files, jobs=16):
+def our_reads(files, jobs=16, batches=None):
     """(doc_id -> set of (engine, sha256), doc ids LoC has no text for) over files, `jobs` at a time
     (over NFS the time is in opening files, not in reading them)."""
     from concurrent.futures import ThreadPoolExecutor
@@ -80,7 +94,7 @@ def our_reads(files, jobs=16):
     reads = collections.defaultdict(set)
     missing = set()
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        for rows, miss in ex.map(_read_one, files):
+        for rows, miss in ex.map(lambda f: _read_one(f, batches), files):
             for doc, key in rows:
                 reads[doc].add(key)
             missing |= miss
@@ -161,7 +175,7 @@ def main():
             return json.load(fh)
 
     files, loc_added = release_files(a.release, a.lake)
-    reads, missing = our_reads(files, a.jobs)
+    reads, missing = our_reads(files, a.jobs, release_batches(a.release))
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = build(load("titles.json"), load("title_pages.json"), load("title_dates.json"), reads, missing,
                 os.path.basename(os.path.normpath(a.release)), now, loc_added)
