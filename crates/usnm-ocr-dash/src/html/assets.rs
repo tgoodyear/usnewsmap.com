@@ -403,7 +403,8 @@ const setPosition = (el, top, left) => {
   positions.set(el, [top, left]);
 };
 // Sortable tables: a heading's button sorts by its column, first click largest first (A to Z for
-// text), the next click the other way. Empty cells go last either way. The order a table was sorted
+// text), the next click the other way; the column the table arrived sorted by (its `aria-sort`) counts
+// as already clicked, so its first click reverses it. Empty cells go last either way. The order a table was sorted
 // in is kept by its id, so the page's refresh, which swaps in fresh rows, sorts them the same.
 const sorts = new Map();
 const sortTable = (table, col, dir) => {
@@ -452,6 +453,8 @@ const swap = (old, fresh) => {
   const focusedChart = old.contains(document.activeElement) ? document.activeElement.dataset?.chart : null;
   const focusedDetail = [...old.querySelectorAll('details')].findIndex(d => d.querySelector(':scope > summary') === document.activeElement);
   const focusedKey = focusedDetail < 0 ? null : rowKeys(old)[focusedDetail];
+  const sortButton = old.contains(document.activeElement) && document.activeElement.matches('table.sortable[id] th button')
+    ? [document.activeElement.closest('table').id, document.activeElement.closest('th').cellIndex] : null;
   const left = old.scrollLeft;
   const node = document.importNode(fresh, true);
   localTimes(node);
@@ -472,6 +475,7 @@ const swap = (old, fresh) => {
   if (focus) focus.focus({preventScroll:true});
   if (focusedChart) node.querySelector(`[data-chart="${focusedChart}"]`)?.focus({preventScroll:true});
   if (focusedKey) node.querySelectorAll('details')[keys.indexOf(focusedKey)]?.querySelector(':scope > summary')?.focus({preventScroll:true});
+  if (sortButton) node.querySelector(`table.sortable[id="${CSS.escape(sortButton[0])}"]`)?.tHead.rows[0].cells[sortButton[1]]?.querySelector('button')?.focus({preventScroll:true});
   requestAnimationFrame(() => { if (node.isConnected && node.checkVisibility()) restore(); });
   return node;
 };
