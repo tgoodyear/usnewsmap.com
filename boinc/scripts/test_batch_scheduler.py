@@ -3805,34 +3805,87 @@ class ClaimLeaseRenewalTests(unittest.TestCase):
         self.feed.renew_held({}, NOW + 30 * self.HOUR)
         self.assertEqual(self.fake.renewals[-1], [(self.doc(1), message(1)["message_sha256"], self.fake.file_claimed_at)])
 
-    def test_a_legacy_claim_yields_when_another_plan_holds_the_same_message(self):
+    def test_a_legacy_claim_yields_when_another_plan_holds_the_renewed_claim(self):
         # 28 Nov: a claim recorded before claimed_at, whose lease had run out, was renewed by its
         # message alone and took on another plan's later claim of the same message, so two plans
         # renewed one claim and the page stayed an ownership conflict. It yields instead.
-        self.claim([message(1), message(2)])
-        for number in (1, 2):
+        self.claim([message(1), message(2), message(3)])
+        for number in (1, 2, 3):
             claim = self.state["claims"][self.page(number)]
             claim.pop("lease_from")
             claim.pop("lease_until")
-        sibling = {"queue-feed-13": {self.page(1): {message(1)["message_sha256"]}},
-                   self.config["plan"]: {self.page(2): {message(2)["message_sha256"]}}}
-        self.feed.sibling_live = sibling
+        held = self.fake.file_claimed_at
+        self.feed.sibling_claimed = {
+            "queue-feed-13": {self.page(1): {(message(1)["message_sha256"], held)},
+                              # Another claim of page 3's message (an earlier claimed_at): not this file.
+                              self.page(3): {(message(3)["message_sha256"], "2026-11-20T00:00:00.000000Z")}},
+            self.config["plan"]: {self.page(2): {(message(2)["message_sha256"], held)}}}
         self.feed.renew_held({}, NOW)
-        yielded, kept = self.state["claims"][self.page(1)], self.state["claims"][self.page(2)]
+        claims = self.state["claims"]
+        yielded = claims[self.page(1)]
         self.assertEqual(yielded["lease_lost"], {"at": NOW, "why": "claimed_elsewhere"})
         self.assertNotIn("claimed_at", yielded)
         self.assertNotIn("lease_until", yielded)
-        # Its own plan's name in the siblings is no other plan: that claim learns its claimed_at.
-        self.assertNotIn("lease_lost", kept)
-        self.assertEqual(kept["claimed_at"], self.fake.file_claimed_at)
+        # Its own plan's name is no other plan, and another claim of the message is no match:
+        # those claims learn their claimed_at.
+        for number in (2, 3):
+            self.assertNotIn("lease_lost", claims[self.page(number)])
+            self.assertEqual(claims[self.page(number)]["claimed_at"], held)
         # A lost claim is never renewed again.
         self.feed.renew_held({}, NOW + 30 * self.HOUR)
-        self.assertEqual([doc for doc, _, _ in self.fake.renewals[-1]], [self.doc(2)])
+        self.assertEqual(sorted(doc for doc, _, _ in self.fake.renewals[-1]), [self.doc(2), self.doc(3)])
+
+    def test_two_legacy_holders_of_one_claim_never_both_yield(self):
+        # A sibling that is legacy too names no claimed_at, so it is never matched: the first to
+        # renew takes the claim, and the second, seeing it held by that claimed_at, yields.
+        def plan(name):
+            state = {}
+            feed = batch.QueueFeed(dict(self.config, plan=name), state, self.fake, lambda: None)
+            feed.record([message(1)], 1, now=NOW)
+            for key in ("lease_from", "lease_until"):
+                state["claims"][self.page(1)].pop(key)
+            return feed, state
+
+        first, first_state = plan("native-feed-8")
+        second, second_state = plan("native-feed-9")
+        with tempfile.TemporaryDirectory() as root:
+            dirs = {}
+            for name, state in (("native-feed-8", first_state), ("native-feed-9", second_state)):
+                dirs[name] = Path(root, name)
+                dirs[name].mkdir()
+
+            def siblings(own):
+                for name, state in (("native-feed-8", first_state), ("native-feed-9", second_state)):
+                    (dirs[name] / "state.json").write_text(json.dumps({**state, "plan": name}))
+                return batch.sibling_claim_times(dirs[own], [d for n, d in dirs.items() if n != own], NOW)
+
+            first.sibling_claimed = siblings("native-feed-8")
+            first.renew_held({}, NOW)
+            second.sibling_claimed = siblings("native-feed-9")
+            second.renew_held({}, NOW)
+        self.assertNotIn("lease_lost", first_state["claims"][self.page(1)])
+        self.assertEqual(first_state["claims"][self.page(1)]["claimed_at"], self.fake.file_claimed_at)
+        self.assertEqual(second_state["claims"][self.page(1)]["lease_lost"]["why"], "claimed_elsewhere")
+
+    def test_sibling_claim_times_leave_out_let_go_expired_and_unnamed_claims(self):
+        sha = message(1)["message_sha256"]
+        claims = {"live": {"message": sha, "claimed_at": "a", "lease_until": NOW + 1},
+                  "expired": {"message": sha, "claimed_at": "b", "lease_until": NOW},
+                  "lost": {"message": sha, "claimed_at": "c", "lease_lost": {"at": 1, "why": "ended"}},
+                  "legacy": {"message": sha}}
+        with tempfile.TemporaryDirectory() as root:
+            own, other = Path(root, "own"), Path(root, "other")
+            own.mkdir()
+            other.mkdir()
+            (other / "state.json").write_text(json.dumps({"plan": "queue-feed-13", "claims": claims}))
+            self.assertEqual(batch.sibling_claim_times(own, [other], NOW),
+                             {"queue-feed-13": {"live": {(sha, "a")}}})
 
     def test_a_claim_with_its_claimed_at_is_renewed_whatever_other_plans_hold(self):
         # Named by claimed_at, the step renews only this plan's own claim file: no yielding.
         self.claim([leased(1, NOW - 20 * self.HOUR, NOW + 16 * self.HOUR)])
-        self.feed.sibling_live = {"queue-feed-13": {self.page(1): {message(1)["message_sha256"]}}}
+        self.feed.sibling_claimed = {"queue-feed-13": {self.page(1): {(message(1)["message_sha256"],
+                                                                      iso(NOW - 20 * self.HOUR))}}}
         self.feed.renew_held({self.page(1): record(self.page(1), 1, "submitted")}, NOW)
         claim = self.state["claims"][self.page(1)]
         self.assertNotIn("lease_lost", claim)

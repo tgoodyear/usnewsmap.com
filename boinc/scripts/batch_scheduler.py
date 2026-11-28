@@ -2481,7 +2481,7 @@ class QueueFeed:
     published: its journal belongs to this plan, and `owned_records` refuses a journal for a
     page the plan doesn't know."""
 
-    def __init__(self, config, state, transport, persist, sibling_archived=None, sibling_live=None):
+    def __init__(self, config, state, transport, persist, sibling_archived=None, sibling_claimed=None):
         self.config = config
         self.transport = transport
         self.persist = persist
@@ -2496,10 +2496,11 @@ class QueueFeed:
         # exports the same job id, which BOINC already has, so their messages are kept
         # hidden here too rather than claimed as new work.
         self.sibling_archived = sibling_archived or {}
-        # Other plans' live claims (sibling_live_claims, --check-state-dir): plan -> page -> message
-        # sha256s. A claim recorded without claimed_at can't tell its own claim file from another
-        # plan's later claim of the same message, so renew_held yields it to a plan that holds one.
-        self.sibling_live = sibling_live or {}
+        # Other plans' live claims by identity (sibling_claim_times, --check-state-dir): plan ->
+        # page -> {(message sha256, claimed_at)}. A claim recorded without claimed_at can't tell
+        # its own claim file from another plan's later claim of the same message, so renew_held
+        # yields it to a plan that holds the very claim the step renewed.
+        self.sibling_claimed = sibling_claimed or {}
         # Messages whose job, in any plan, is settled for good now: published, or kept by a held
         # scope (doc id -> message sha256s). The tick sets them from the journals before it fills.
         self.settled_messages = {}
@@ -2709,10 +2710,13 @@ class QueueFeed:
             if until is None:
                 continue
             claim = self.claims[page]
-            if not isinstance(claim.get("claimed_at"), str) and self.claimed_elsewhere(page, claim):
-                # Renewed by its message alone, the step found a claim file, but another plan
-                # holds a live claim of the same page and message: that file is the other plan's
-                # later claim (this one's lease ran out before renewals existed), not this one.
+            if not isinstance(claim.get("claimed_at"), str) and self.claimed_elsewhere(
+                    page, claim, entry.get("claimed_at")):
+                # Renewed by its message alone, the step found a claim file that another plan
+                # holds as its own (the same message and claimed_at, unexpired): that file is the
+                # other plan's later claim (this one's lease ran out before renewals existed).
+                # A sibling that is legacy too names no claimed_at, so it never counts: the first
+                # of two legacy holders to renew takes the claim, and the second then yields to it.
                 # Adopting it would leave two plans renewing one claim, neither ever losing it,
                 # and the page an ownership conflict for good (28 Nov). This claim yields.
                 claim["lease_lost"] = {"at": int(now), "why": "claimed_elsewhere"}
@@ -2743,12 +2747,14 @@ class QueueFeed:
                    "failed": len(failed) if isinstance(failed, list) else None,
                    **({"error": summary["step_failed"][:500]} if summary.get("step_failed") else {})})
 
-    def claimed_elsewhere(self, page, claim):
-        """Whether another plan's state (sibling_live) holds a live claim of `page` with this
-        claim's message."""
+    def claimed_elsewhere(self, page, claim, claimed_at):
+        """Whether another plan's state (sibling_claimed) holds the claim of `page` with this
+        claim's message and the renewed claim file's `claimed_at`."""
+        if not isinstance(claimed_at, str):
+            return False
         own = self.config["plan"]
-        return any(plan != own and claim["message"] in pages.get(page, ())
-                   for plan, pages in self.sibling_live.items())
+        return any(plan != own and (claim["message"], claimed_at) in pages.get(page, ())
+                   for plan, pages in self.sibling_claimed.items())
 
     def deadline_retry(self, page, claim, owned):
         """A newer message for a page whose job failed for good and was dead-lettered, which an
@@ -3281,6 +3287,35 @@ def sibling_live_claims(own_dir, dirs):
             message = claim.get("message")
             if isinstance(message, str) and ID.fullmatch(message):
                 live.setdefault(page, set()).add(message)
+    return found
+
+
+def sibling_claim_times(own_dir, dirs, now):
+    """Plan -> page -> {(message sha256, claimed_at)}: each --check-state-dir state's claims that
+    name their claim (`claimed_at`), aren't let go of (`lease_lost`, `release`) and whose recorded
+    lease hasn't run out. What QueueFeed.renew_held checks a legacy claim's renewal against."""
+    own = Path(own_dir).resolve()
+    found = {}
+    for directory in dirs:
+        directory = Path(directory).resolve()
+        require(directory != own, "--check-state-dir names this plan's own state directory")
+        state = json.loads((directory / "state.json").read_text())
+        claims = state.get("claims", {})
+        require(isinstance(claims, dict) and len(claims) <= MAX_JOBS,
+                f"{directory}/state.json has no valid claims")
+        plan = state.get("plan")
+        if not isinstance(plan, str) or not plan:
+            continue
+        held = found.setdefault(plan, {})
+        for page, claim in claims.items():
+            if not isinstance(claim, dict) or "lease_lost" in claim or claim.get("release"):
+                continue
+            message, claimed_at, until = claim.get("message"), claim.get("claimed_at"), claim.get("lease_until")
+            if not (isinstance(message, str) and ID.fullmatch(message) and isinstance(claimed_at, str)):
+                continue
+            if type(until) is int and until <= now:
+                continue
+            held.setdefault(page, set()).add((message, claimed_at))
     return found
 
 
@@ -4794,7 +4829,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          refill_cap=None, other_app_budget=None, sibling_archived=None, sibling_claims=None,
          resume_native=False, release_spot_hold=None, release_container_hold=None, pair_log=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
-         gold_refill_when_empty=False, backlog_refill_when_empty=False, sibling_live=None,
+         gold_refill_when_empty=False, backlog_refill_when_empty=False, sibling_live=None, sibling_claimed=None,
          journal_high=None, journal_low=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
@@ -4827,7 +4862,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # Claims, exports and submits per tick (#1447). Collection still takes up to batch_size, so a
     # shorter tick doesn't leave held results that stop the next refill.
     refill = config["batch_size"] if refill_cap is None else min(config["batch_size"], refill_cap)
-    feed = (QueueFeed(config, state, transport, persist, sibling_archived, sibling_live)
+    feed = (QueueFeed(config, state, transport, persist, sibling_archived, sibling_claimed)
             if config.get("source") == "queue" else None)
     if feed:
         feed.restore()
@@ -6161,6 +6196,8 @@ def main(argv=None):
                         tick_kwargs["sibling_archived"] = sibling_archived_held(args.state_dir, args.check_state_dir)
                         tick_kwargs["sibling_claims"] = sibling_claim_messages(args.state_dir, args.check_state_dir)
                         tick_kwargs["sibling_live"] = sibling_live_claims(args.state_dir, args.check_state_dir)
+                        tick_kwargs["sibling_claimed"] = sibling_claim_times(
+                            args.state_dir, args.check_state_dir, time.time())
                     event = tick(config, state, transport, lambda: save(path, state), **tick_kwargs)
             finally:
                 if admission is not None:
