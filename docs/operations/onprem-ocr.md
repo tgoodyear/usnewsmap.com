@@ -431,7 +431,7 @@ python3 -I scripts/corpus/language_reads.py --release /data/lake/reference/$(jq 
   --lake /data/lake/curated --out language-reads.json --markdown language-reads.md
 ```
 
-It takes about 15 minutes over NFS and writes the file atomically. `language-reads.md` is the same table in Markdown, to paste. Point the dashboard at the JSON with `--languages FILE` / `USNM_OCRDASH_LANGUAGES`; it reads the file on each view (256 KiB, schema 1, at most 64 rows, plain names only) and serves it at `/api/languages.json`. Unset, the section is hidden; unreadable, it says so.
+It took 30 minutes over NFS on 28 November 2026 (16 files at a time, `--jobs`) and writes the file atomically. `language-reads.md` is the same table in Markdown, to paste. Point the dashboard at the JSON with `--languages FILE` / `USNM_OCRDASH_LANGUAGES`; it reads the file on each view (256 KiB, schema 1, at most 64 rows, plain names only) and serves it at `/api/languages.json`. Unset, the section is hidden; unreadable, it says so.
 
 ### Public view
 
