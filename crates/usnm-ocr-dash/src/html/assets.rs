@@ -149,6 +149,11 @@ td.msg { width:100%; max-width:0; white-space:normal; color:var(--ink2); font-si
 table { border-collapse:collapse; width:100%; font-variant-numeric: tabular-nums; }
 th, td { text-align:left; padding:3px 8px 3px 0; border-bottom:1px solid var(--grid); vertical-align:top; white-space:nowrap; }
 th { color:var(--ink2); font-weight:600; }
+/* A sortable table's headings are buttons; the sorted one shows its direction. */
+table.sortable th button { all:unset; cursor:pointer; color:inherit; font:inherit; }
+table.sortable th button:focus-visible { outline:2px solid var(--fill); outline-offset:2px; border-radius:2px; }
+table.sortable th[aria-sort="ascending"] button::after { content:" \25B2"; }
+table.sortable th[aria-sort="descending"] button::after { content:" \25BC"; }
 td.r, th.r { text-align:right; }
 .muted, .note { color:var(--ink2); } .note { white-space:normal; font-size:13px; }
 code { font-size:12.5px; overflow-wrap:anywhere; } a { color:var(--fill); }
@@ -397,6 +402,50 @@ const setPosition = (el, top, left) => {
   el.scrollLeft = left;
   positions.set(el, [top, left]);
 };
+// Sortable tables: a heading's button sorts by its column, first click largest first (A to Z for
+// text), the next click the other way; the column the table arrived sorted by (its `aria-sort`) counts
+// as already clicked, so its first click reverses it. Empty cells go last either way. The order a table was sorted
+// in is kept by its id, so the page's refresh, which swaps in fresh rows, sorts them the same.
+const sorts = new Map();
+const sortTable = (table, col, dir) => {
+  const th = table.tHead.rows[0].cells[col];
+  const text = th.querySelector('button')?.dataset.sort === 'text';
+  const key = (row) => {
+    const c = row.cells[col];
+    if (!c) return null;
+    if (text) return c.textContent.trim() || null;
+    const v = c.dataset.v;
+    return v === undefined || v === '' ? null : Number(v);
+  };
+  const body = table.tBodies[0];
+  const rows = [...body.rows].map((r, i) => [r, key(r), i]);
+  rows.sort((a, b) => {
+    if (a[1] === null || b[1] === null) return (a[1] === null) - (b[1] === null) || a[2] - b[2];
+    const d = text ? a[1].localeCompare(b[1]) : a[1] - b[1];
+    return d * dir || a[2] - b[2];
+  });
+  for (const [r] of rows) body.append(r);
+  for (const h of table.tHead.rows[0].cells) h.removeAttribute('aria-sort');
+  th.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending');
+};
+const applySorts = (root) => {
+  for (const table of root.querySelectorAll('table.sortable[id]')) {
+    const s = sorts.get(table.id);
+    if (s) sortTable(table, s[0], s[1]);
+  }
+};
+document.addEventListener('click', (e) => {
+  const button = e.target.closest?.('table.sortable th button');
+  if (!button) return;
+  const th = button.closest('th'), table = th.closest('table');
+  const col = th.cellIndex;
+  const was = sorts.get(table.id) || [...table.tHead.rows[0].cells].reduce((a, h, i) =>
+    h.getAttribute('aria-sort') ? [i, h.getAttribute('aria-sort') === 'ascending' ? 1 : -1] : a, null);
+  const first = button.dataset.sort === 'text' ? 1 : -1;
+  const dir = was && was[0] === col ? -was[1] : first;
+  sorts.set(table.id, [col, dir]);
+  sortTable(table, col, dir);
+});
 const swap = (old, fresh) => {
   const scrolls = [...old.querySelectorAll('.scroll, .table-wide')].map((e) => [e.getAttribute('aria-label'), e.scrollTop, e.scrollLeft]);
   const open = rowKeys(old).filter((k, i) => old.querySelectorAll('details')[i].open).filter(Boolean);
@@ -404,9 +453,12 @@ const swap = (old, fresh) => {
   const focusedChart = old.contains(document.activeElement) ? document.activeElement.dataset?.chart : null;
   const focusedDetail = [...old.querySelectorAll('details')].findIndex(d => d.querySelector(':scope > summary') === document.activeElement);
   const focusedKey = focusedDetail < 0 ? null : rowKeys(old)[focusedDetail];
+  const sortButton = old.contains(document.activeElement) && document.activeElement.matches('table.sortable[id] th button')
+    ? [document.activeElement.closest('table').id, document.activeElement.closest('th').cellIndex] : null;
   const left = old.scrollLeft;
   const node = document.importNode(fresh, true);
   localTimes(node);
+  applySorts(node);
   const keys = rowKeys(node);
   node.querySelectorAll('details').forEach((d, i) => { if (open.includes(keys[i])) d.open = true; });
   old.replaceWith(node);
@@ -423,6 +475,7 @@ const swap = (old, fresh) => {
   if (focus) focus.focus({preventScroll:true});
   if (focusedChart) node.querySelector(`[data-chart="${focusedChart}"]`)?.focus({preventScroll:true});
   if (focusedKey) node.querySelectorAll('details')[keys.indexOf(focusedKey)]?.querySelector(':scope > summary')?.focus({preventScroll:true});
+  if (sortButton) node.querySelector(`table.sortable[id="${CSS.escape(sortButton[0])}"]`)?.tHead.rows[0].cells[sortButton[1]]?.querySelector('button')?.focus({preventScroll:true});
   requestAnimationFrame(() => { if (node.isConnected && node.checkVisibility()) restore(); });
   return node;
 };
@@ -466,7 +519,7 @@ const update = async () => {
         if (current && (raw.get(current) === fresh.outerHTML || selecting(current) || reading)) return current;
         const node = current ? swap(current, fresh) : document.importNode(fresh, true);
         raw.set(node, fresh.outerHTML);
-        if (!current) localTimes(node);
+        if (!current) { localTimes(node); applySorts(node); }
         return node;
       });
       let cursor = grid.firstElementChild;
