@@ -176,9 +176,9 @@ class HeldIndexTest(unittest.TestCase):
             self.assertEqual(qwen_submit.held_elsewhere(self.share, self.mine), {"a", "b", "c", "d"})
         self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
 
-    def test_every_stage_and_submit_call_invalidates_its_root_before_and_after(self):
-        """Thread 3: each `qwen stage` / `qwen submit` subprocess sits in a try whose finally
-        invalidates the root, right after an invalidation, so no run leaves a trusted index."""
+    def test_every_stage_and_submit_call_runs_inside_held_run(self):
+        """Each `qwen stage` / `qwen submit` subprocess is inside `with held_run(root)`, which marks
+        the run active and invalidates before and after."""
         import ast
         tree = ast.parse((HERE / "qwen_submit.py").read_text())
 
@@ -188,25 +188,91 @@ class HeldIndexTest(unittest.TestCase):
             words = {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
             names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
             return ("qwen" in words and words & {"stage", "submit"}) or names & {"stage", "submit"}
-
-        def invalidates(stmts):
-            return any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "invalidate_held"
-                       for s in stmts for n in ast.walk(s))
-        guarded, found = 0, 0
-        for parent in ast.walk(tree):
-            body = getattr(parent, "body", None)
-            if not isinstance(body, list):
-                continue
-            for i, stmt in enumerate(body):
-                if isinstance(stmt, ast.Try) and any(isinstance(b, ast.Expr) and runs_qwen(b.value) for b in stmt.body):
-                    self.assertTrue(invalidates(stmt.finalbody), ast.unparse(stmt)[:120])
-                    self.assertTrue(i > 0 and invalidates([body[i - 1]]), ast.unparse(stmt)[:120])
-                    guarded += 1
+        guarded = []
         for node in ast.walk(tree):
-            if runs_qwen(node) and "--models-only" not in ast.unparse(node):
-                found += 1
-        self.assertEqual(found, guarded)
-        self.assertEqual(guarded, 4)
+            if isinstance(node, ast.With) and any(
+                    isinstance(item.context_expr, ast.Call) and getattr(item.context_expr.func, "id", "") == "held_run"
+                    for item in node.items):
+                guarded += [n for b in node.body for n in ast.walk(b) if runs_qwen(n)]
+        every = [n for n in ast.walk(tree) if runs_qwen(n) and "--models-only" not in ast.unparse(n)]
+        self.assertEqual(len(every), 4)
+        self.assertEqual({id(n) for n in every}, {id(n) for n in guarded})
+
+    def test_a_walk_between_the_two_invalidations_caches_nothing(self):
+        """Thread 1 at :176: a walk entirely inside a run sees an unfinished unit."""
+        with qwen_submit.held_run(self.half):
+            write_job(self.half / "units/bundle-00001-b/qwen.json", "b", "c", "mid")
+            self.assertIn("mid", qwen_submit.root_held(self.half)[0])
+            self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+        self.assertFalse(qwen_submit.held_runs(self.half))
+        qwen_submit.root_held(self.half)
+        self.assertTrue((self.half / qwen_submit.HELD_INDEX).exists())
+
+    def test_a_killed_run_forces_walks_until_a_run_finishes_cleanly(self):
+        """A SIGKILL'd run never reaches its finally: its marker stays and readers keep walking."""
+        qwen_submit.root_held(self.half)
+        cached = (self.half / qwen_submit.HELD_INDEX).read_text()
+        dead = self.qwen / qwen_submit.HELD_ACTIVE / f"{self.half.name}.999999.dead0000.json"
+        dead.parent.mkdir(parents=True, exist_ok=True)
+        dead.write_text(json.dumps({"root": self.half.name, "pid": 999999, "start": 1, "started_at": 0}))
+        write_job(self.half / "units/bundle-00001-b/qwen.json", "b", "c", "killed")
+        calls, patch = self.counting_walks()
+        with patch:
+            for _ in range(2):
+                self.assertIn("killed", qwen_submit.root_held(self.half)[0])
+        self.assertEqual(calls, ["bundle-half", "bundle-half"])
+        # The index from before the marker is ignored, not rewritten.
+        self.assertEqual((self.half / qwen_submit.HELD_INDEX).read_text(), cached)
+        # A failed run leaves its marker too.
+        with self.assertRaises(RuntimeError), qwen_submit.held_run(self.half):
+            raise RuntimeError("stage failed")
+        self.assertEqual(len(qwen_submit.held_runs(self.half)), 2)
+        # A clean run clears its own marker and those of runs that are gone.
+        with qwen_submit.held_run(self.half):
+            pass
+        self.assertFalse(qwen_submit.held_runs(self.half))
+        qwen_submit.root_held(self.half)
+        self.assertTrue((self.half / qwen_submit.HELD_INDEX).exists())
+
+    def test_a_live_runs_marker_survives_another_runs_clean_finish(self):
+        # Another process's run: the test's parent is alive, with this start time.
+        parent = os.getppid()
+        live = self.qwen / qwen_submit.HELD_ACTIVE / f"{self.half.name}.{parent}.11ve0000.json"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text(json.dumps({"root": self.half.name, "pid": parent,
+                                    "start": qwen_submit.proc_start(parent), "started_at": 0}))
+        with qwen_submit.held_run(self.half):
+            pass
+        self.assertEqual([p for p, _ in qwen_submit.held_runs(self.half)], [live])
+        qwen_submit.root_held(self.half)
+        self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+        live.unlink()
+        self.assertFalse(qwen_submit.held_runs(self.half))
+
+    def test_an_unreadable_or_empty_generation_is_never_cached(self):
+        """Thread 2 at :157: None only when the token is missing."""
+        self.assertIsNone(qwen_submit.held_generation(self.half))
+        for broken in ("empty", "directory"):
+            token = self.half / qwen_submit.HELD_GENERATION
+            if broken == "empty":
+                token.write_text("\n")
+            else:
+                token.mkdir()
+            self.assertIs(qwen_submit.held_generation(self.half), qwen_submit.UNREADABLE)
+            calls, patch = self.counting_walks()
+            with patch:
+                qwen_submit.root_held(self.half)
+                qwen_submit.root_held(self.half)
+            self.assertEqual(calls, ["bundle-half", "bundle-half"])
+            self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+            token.unlink() if broken == "empty" else token.rmdir()
+
+    def test_a_marker_for_a_root_with_a_longer_name_is_not_this_roots(self):
+        other = self.qwen / qwen_submit.HELD_ACTIVE / f"{self.half.name}-2.1.abcd.json"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_text("{}")
+        self.assertFalse(qwen_submit.held_runs(self.half))
+        self.assertNotIn(qwen_submit.HELD_ACTIVE, [r.name for r in qwen_submit.qwen_roots(self.qwen)])
 
     def test_a_root_the_stage_is_about_to_create_needs_no_mark(self):
         new = self.qwen / "not-yet"
