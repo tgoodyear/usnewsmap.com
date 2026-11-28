@@ -40,6 +40,25 @@ class Build(unittest.TestCase):
         md = lr.markdown(doc)
         self.assertIn("| Polish | 10 | 0 | 1.000 | 1890 | 1920 |", md)
 
+    def test_reads_of_pages_outside_the_release_are_refused(self):
+        with self.assertRaises(ValueError):
+            lr.build(TITLES, PAGES, DATES, {}, {f"sn3_x_{i}" for i in range(5)}, "pages-v1", "t")
+
+
+class ReleaseFiles(unittest.TestCase):
+    def test_inputs_and_parts(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "ocr_local.json"), "w") as fh:
+                json.dump({"inputs": [{"path": "ocr-local/pages/sn1/a.parquet"}]}, fh)
+            with open(os.path.join(d, "ocr_ja.json"), "w") as fh:
+                json.dump({"parts": [{"path": "ocr-ja/pages/sn3_1920.parquet"}]}, fh)
+            self.assertEqual(lr.release_files(d, "/lake"),
+                             ["/lake/ocr-local/pages/sn1/a.parquet", "/lake/ocr-ja/pages/sn3_1920.parquet"])
+            os.remove(os.path.join(d, "ocr_ja.json"))
+            self.assertEqual(len(lr.release_files(d, "/lake")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

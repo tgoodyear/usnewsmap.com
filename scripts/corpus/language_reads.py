@@ -3,10 +3,13 @@
 A page's language is its title's first-listed catalog language (titles.json of the release), so every page
 counts once and the rows add up to the release's pages. A bilingual title counts under its first language only.
 
-Reads of a page: LoC's OCR (one read, except a Japanese-OCR target LoC has no text for, `loc_text` "missing"),
-plus each distinct reading of ours imported to the lake: curated/ocr-local/pages (Tesseract and the other local and
-BOINC engines) and curated/ocr-ja/pages, one per distinct (engine, text sha256) with text_status "ok". Readings
-not imported to the lake (BOINC VLM results still in hand-off, study runs) are not counted.
+Reads of a page: LoC's OCR (one read where LoC has text),
+plus each distinct reading of ours in the files the release itself read: `ocr_local.json`'s `inputs`
+(curated/ocr-local/pages: Tesseract and the other local and BOINC engines) and `ocr_ja.json`'s `parts`
+(curated/ocr-ja/pages), one per distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
+the same release: a reading imported after it counts from the next release. Readings held from publication (a
+revoked engine, a gate) still count, as readings we have. Readings never imported to the lake (BOINC VLM results
+still in hand-off, study runs) are not counted. LoC has no text for a Japanese part row with `loc_text` "missing".
 
   python3 language_reads.py --release /data/lake/reference/pages-v20261120-1 --lake /data/lake/curated \
     --out language-reads.json [--markdown language-reads.md]
@@ -16,7 +19,6 @@ The JSON is what the OCR dashboard reads (its --languages setting) and serves at
 import argparse
 import collections
 import datetime
-import glob
 import json
 import os
 
@@ -28,42 +30,46 @@ NAMES = {
     "nav": "Navajo", "nor": "Norwegian", "pol": "Polish", "rum": "Romanian", "rus": "Russian", "slo": "Slovak",
     "slv": "Slovenian", "spa": "Spanish", "srp": "Serbian", "swe": "Swedish", "yid": "Yiddish",
 }
-COLUMNS = ["doc_id", "lccn", "ocr_engine", "text_sha256", "text_status"]
+COLUMNS = ["doc_id", "ocr_engine", "text_sha256", "text_status", "loc_text"]
 
 
 def _read_one(f):
     import pyarrow.parquet as pq
 
-    t = pq.read_table(f, columns=COLUMNS).to_pydict()
-    return [(doc, (eng or "", bytes(sha) if sha is not None else b""))
+    cols = [c for c in COLUMNS if c in pq.read_schema(f).names]
+    t = pq.read_table(f, columns=cols).to_pydict()
+    n = len(t["doc_id"])
+    loc = t.get("loc_text") or [None] * n
+    rows = [(doc, (eng or "", bytes(sha) if sha is not None else b""))
             for doc, eng, sha, st in zip(t["doc_id"], t["ocr_engine"], t["text_sha256"], t["text_status"])
             if st == "ok"]
+    return rows, {doc for doc, lt in zip(t["doc_id"], loc) if lt == "missing"}
 
 
-def our_reads(dirs, jobs=16):
-    """doc_id -> set of (engine, sha256) over every parquet file under dirs, read `jobs` files at a time
+def release_files(release, lake):
+    """The curated files the release read: ocr-local inputs and Japanese parts, as absolute paths."""
+    files = []
+    for name, key in (("ocr_local.json", "inputs"), ("ocr_ja.json", "parts")):
+        path = os.path.join(release, name)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                files += [os.path.join(lake, e["path"]) for e in json.load(fh).get(key, [])]
+    return files
+
+
+def our_reads(files, jobs=16):
+    """(doc_id -> set of (engine, sha256), doc ids LoC has no text for) over files, `jobs` at a time
     (over NFS the time is in opening files, not in reading them)."""
     from concurrent.futures import ThreadPoolExecutor
 
-    files = [f for d in dirs for f in glob.glob(os.path.join(d, "**", "*.parquet"), recursive=True)]
     reads = collections.defaultdict(set)
+    missing = set()
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        for rows in ex.map(_read_one, files, chunksize=1):
+        for rows, miss in ex.map(_read_one, files):
             for doc, key in rows:
                 reads[doc].add(key)
-    return reads
-
-
-def loc_missing(ja_dir):
-    """doc ids of the Japanese-OCR targets LoC has no text for."""
-    out = set()
-    for f in glob.glob(os.path.join(ja_dir, "targets*.jsonl")):
-        with open(f, encoding="utf-8") as fh:
-            for line in fh:
-                r = json.loads(line)
-                if r.get("loc_text") == "missing":
-                    out.add(r["doc_id"])
-    return out
+            missing |= miss
+    return reads, missing
 
 
 def build(titles, title_pages, title_dates, reads, missing, release, now):
@@ -95,6 +101,10 @@ def build(titles, title_pages, title_dates, reads, missing, release, now):
         if len(rs) + (0 if doc in missing else 1) > 1:
             r["pages_multi"] += 1
     out = []
+    for r in rows.values():
+        if r["loc_reads"] < 0 or r["pages_multi"] > r["pages"]:
+            raise ValueError(f"{r['code']}: readings of pages the release doesn't count (loc_reads {r['loc_reads']}, "
+                             f"pages_multi {r['pages_multi']} of {r['pages']})")
     for r in sorted(rows.values(), key=lambda r: -r["pages"]):
         reads_total = r["loc_reads"] + r["our_reads"]
         out.append({**r, "reads_per_page": round(reads_total / r["pages"], 4) if r["pages"] else None,
@@ -127,8 +137,7 @@ def main():
         with open(os.path.join(a.release, name), encoding="utf-8") as fh:
             return json.load(fh)
 
-    reads = our_reads([os.path.join(a.lake, "ocr-local", "pages"), os.path.join(a.lake, "ocr-ja", "pages")], a.jobs)
-    missing = loc_missing(os.path.join(a.lake, "ocr-ja"))
+    reads, missing = our_reads(release_files(a.release, a.lake), a.jobs)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = build(load("titles.json"), load("title_pages.json"), load("title_dates.json"), reads, missing,
                 os.path.basename(os.path.normpath(a.release)), now)
