@@ -262,10 +262,9 @@
         <gpu_ram_used_mb>6500</gpu_ram_used_mb>
         <ngpus>1</ngpus>
         <min_batch>8</min_batch>
-        <max_batch>8</max_batch>
-        <!-- 8 until Windows amd_vulkan_8b's usnm_qwen 1.22 (#2217) is released: batch 9 is per class, and
-             Windows AMD still runs 1.20's 4,096-token context, which fails a whole unit on a capped
-             full-resolution crop (#2168). Linux AMD 1.22 (144) is live but waits for the same PR. -->
+        <max_batch>9</max_batch>
+        <!-- 9 since usnm_qwen 1.22 (8,192-token context) is live for this class on Linux (144) and
+             Windows (146): capped full-resolution work (#2168) fits. Deploy only once 146 is released. -->
         <avg_ncpus>2</avg_ncpus>
     </plan_class>
     <plan_class>

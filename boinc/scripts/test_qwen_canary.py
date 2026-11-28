@@ -303,8 +303,8 @@ class PlanPolicyRefresh(unittest.TestCase):
                                       if f[0] not in ("min_wu_id", "max_wu_id")])
         self.assertEqual(amd.findtext("gpu_type"), "ati")
         self.assertIsNotNone(amd.find("opencl"))
-        # Batch 8 only until AMD's usnm_qwen 1.21 qualifies (#2168).
-        self.assertEqual((amd.findtext("min_batch"), amd.findtext("max_batch")), ("8", "8"))
+        # Batches 8 and 9: capped full-resolution work (#2168) with usnm_qwen 1.22 on Linux and Windows.
+        self.assertEqual((amd.findtext("min_batch"), amd.findtext("max_batch")), ("8", "9"))
         self.assertEqual(amd.findtext("min_gpu_ram_mb"), "7000")
         self.assertEqual(amd.findtext("ngpus"), "1")
         self.assertNotIn("project_prefs_tag", [f[0] for f in fields(amd)])
@@ -1224,10 +1224,10 @@ function refused($call) { try { $call(); } catch (RuntimeException $e) { return 
 assert(native_qwen_class_batches($xml, "nvidia_vulkan_8b") === [8, 9]);
 assert(native_qwen_class_batches($xml, "intel_vulkan_8b") === [8, 9]);
 foreach ([8, 9] as $batch) native_qwen_live_batch_validate($xml, "nvidia_vulkan_8b", $batch);
-foreach (["intel_vulkan_8b", "apple_gpu_8b", "shared_8b"] as $class) {
+foreach (["intel_vulkan_8b", "apple_gpu_8b", "amd_vulkan_8b", "shared_8b"] as $class) {
     foreach ([8, 9] as $batch) native_qwen_live_batch_validate($xml, $class, $batch);
 }
-foreach (["amd_vulkan_8b", "nvidia_vulkan_6gb_8b"] as $class) {
+foreach (["nvidia_vulkan_6gb_8b"] as $class) {
     assert(refused(fn() => native_qwen_live_batch_validate($xml, $class, 9)));
 }
 assert(refused(fn() => native_qwen_class_batches($xml, "no_such_class")));
