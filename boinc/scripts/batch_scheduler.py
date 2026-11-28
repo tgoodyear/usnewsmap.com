@@ -2481,7 +2481,7 @@ class QueueFeed:
     published: its journal belongs to this plan, and `owned_records` refuses a journal for a
     page the plan doesn't know."""
 
-    def __init__(self, config, state, transport, persist, sibling_archived=None):
+    def __init__(self, config, state, transport, persist, sibling_archived=None, sibling_live=None):
         self.config = config
         self.transport = transport
         self.persist = persist
@@ -2496,6 +2496,10 @@ class QueueFeed:
         # exports the same job id, which BOINC already has, so their messages are kept
         # hidden here too rather than claimed as new work.
         self.sibling_archived = sibling_archived or {}
+        # Other plans' live claims (sibling_live_claims, --check-state-dir): plan -> page -> message
+        # sha256s. A claim recorded without claimed_at can't tell its own claim file from another
+        # plan's later claim of the same message, so renew_held yields it to a plan that holds one.
+        self.sibling_live = sibling_live or {}
         # Messages whose job, in any plan, is settled for good now: published, or kept by a held
         # scope (doc id -> message sha256s). The tick sets them from the journals before it fills.
         self.settled_messages = {}
@@ -2705,6 +2709,15 @@ class QueueFeed:
             if until is None:
                 continue
             claim = self.claims[page]
+            if not isinstance(claim.get("claimed_at"), str) and self.claimed_elsewhere(page, claim):
+                # Renewed by its message alone, the step found a claim file, but another plan
+                # holds a live claim of the same page and message: that file is the other plan's
+                # later claim (this one's lease ran out before renewals existed), not this one.
+                # Adopting it would leave two plans renewing one claim, neither ever losing it,
+                # and the page an ownership conflict for good (28 Nov). This claim yields.
+                claim["lease_lost"] = {"at": int(now), "why": "claimed_elsewhere"}
+                lost.append({"page": page, "why": "claimed_elsewhere"})
+                continue
             claim["lease_from"], claim["lease_until"] = int(min(now, until)), int(until)
             claim.pop("renew_retry_at", None)
             # A claim recorded before claimed_at existed learns it here, so from now on it is
@@ -2729,6 +2742,13 @@ class QueueFeed:
                    "asked": len(pages), "renewed": len(renewed), "lost": lost,
                    "failed": len(failed) if isinstance(failed, list) else None,
                    **({"error": summary["step_failed"][:500]} if summary.get("step_failed") else {})})
+
+    def claimed_elsewhere(self, page, claim):
+        """Whether another plan's state (sibling_live) holds a live claim of `page` with this
+        claim's message."""
+        own = self.config["plan"]
+        return any(plan != own and claim["message"] in pages.get(page, ())
+                   for plan, pages in self.sibling_live.items())
 
     def deadline_retry(self, page, claim, owned):
         """A newer message for a page whose job failed for good and was dead-lettered, which an
@@ -4807,7 +4827,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # Claims, exports and submits per tick (#1447). Collection still takes up to batch_size, so a
     # shorter tick doesn't leave held results that stop the next refill.
     refill = config["batch_size"] if refill_cap is None else min(config["batch_size"], refill_cap)
-    feed = (QueueFeed(config, state, transport, persist, sibling_archived)
+    feed = (QueueFeed(config, state, transport, persist, sibling_archived, sibling_live)
             if config.get("source") == "queue" else None)
     if feed:
         feed.restore()
