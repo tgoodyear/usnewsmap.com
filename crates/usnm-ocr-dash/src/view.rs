@@ -18,6 +18,8 @@ use crate::sset::{SsetStatus, Ssets};
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     pub feed_health_path: Option<std::path::PathBuf>,
+    /// The language table (`scripts/corpus/language_reads.py`), read-only.
+    pub languages_path: Option<std::path::PathBuf>,
     /// Guests whose names start with this are shown.
     pub guest_prefix: String,
     /// Rows in each "what's next" list and each node's latest pages.
@@ -34,6 +36,7 @@ pub struct View {
     pub pipeline: crate::pipeline::PipelineView,
     pub throughput: crate::throughput::ThroughputView,
     pub boinc_week: crate::boinc_week::WeekView,
+    pub languages: crate::languages::LanguagesView,
     pub generated_at: DateTime<Utc>,
     pub refresh_secs: u64,
     /// While the dashboard's first read of the fetcher's files after a
@@ -671,6 +674,7 @@ pub fn build(
         pipeline: crate::pipeline::PipelineView::default(),
         throughput: crate::throughput::ThroughputView::default(),
         boinc_week: crate::boinc_week::WeekView::default(),
+        languages: crate::languages::LanguagesView::default(),
         generated_at: now,
         refresh_secs: s.refresh_secs,
         warming: fetch.warming.clone(),

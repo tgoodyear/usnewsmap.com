@@ -422,9 +422,20 @@ The optional "Corpus data flow" panel polls a local metadata-only `corpus-catalo
 
 The home-infra v2 transport reads five properties by typed `busctl get-property` (not `GetAll` or `systemctl show`), never invoking the publisher or reading its environment or journal: `Unit.LoadState`, `Unit.ActiveState` (`s`), `Service.Result` (`s`), `Service.ExecMainStatus` (`i`), `Service.ExecMainExitTimestamp` (`t`). `busctl --json=short` returns scalar `data` (Debian 12: `{"type":"t","data":1793191480159818}`), UTC microseconds, zero for none. The timestamp is read before and after the others and active state rechecked; disagreement is unknown. The [collector](https://github.com/tgoodyear/home-infra/blob/d14176e9ba9798930244dfd2716e1fb7d2ff3d51/scripts/lab/ocrdash-source-status-v2.py) and [tests](https://github.com/tgoodyear/home-infra/blob/d14176e9ba9798930244dfd2716e1fb7d2ff3d51/scripts/lab/test_ocrdash_sources.py) need home-infra access; the dashboard checks only the record, so review the collector, run its tests and confirm the API on the source host before deploying.
 
+### Languages table
+
+The "Languages" section of the overview (public and LAN) shows, per language, the pages, the pages with more than one OCR read, the reads per page and the first and last year. `scripts/corpus/language_reads.py` writes it from one release: its catalog (`titles.json`, `title_pages.json`, `title_dates.json`) and the lake files that release read (`ocr_local.json` inputs, `ocr_ja.json` parts), so pages and reads describe the same release and a reading imported later counts from the next one. Its docstring defines each column. A page counts under its title's first catalog language. LoC's OCR is one read wherever LoC has text; each distinct reading of ours (engine and text hash, `text_status` ok) is another, held readings included. Readings never imported to the lake are not counted. To regenerate, on any host or dev container with the lake mounted read-only and pyarrow:
+
+```sh
+python3 -I scripts/corpus/language_reads.py --release /data/lake/reference/$(jq -r .index_version /data/lake/reference/current.json) \
+  --lake /data/lake/curated --out language-reads.json --markdown language-reads.md
+```
+
+It took 30 minutes over NFS on 28 November 2026 (16 files at a time, `--jobs`) and writes the file atomically. `language-reads.md` is the same table in Markdown, to paste. Point the dashboard at the JSON with `--languages FILE` / `USNM_OCRDASH_LANGUAGES`; it reads the file on each view (256 KiB, schema 1, at most 64 rows, plain names only) and serves it at `/api/languages.json`. Unset, the section is hidden; unreadable, it says so.
+
 ### Public view
 
-The public page is the six-section overview only (12 §12.2.5); the operational panels are on the LAN page, under the same overview. `--public-listen` / `USNM_OCRDASH_PUBLIC_LISTEN` (unset by default) adds a plain-HTTP listener for a Cloudflare Tunnel serving only GET and HEAD of `/`, `/healthz`, `/api/view.json`, `/api/pipeline.json` and `/api/fetch.json`, redacted (no workbook link, host, node or guest names, container numbers, paths, addresses or seed plan), with `Cache-Control: public, max-age=60`. No pushes, no `--allow` check: bind it to loopback or an address only cloudflared reaches.
+The public page is the overview only (12 §12.2.5); the operational panels are on the LAN page, under the same overview. `--public-listen` / `USNM_OCRDASH_PUBLIC_LISTEN` (unset by default) adds a plain-HTTP listener for a Cloudflare Tunnel serving only GET and HEAD of `/`, `/healthz`, `/api/view.json`, `/api/pipeline.json`, `/api/fetch.json` and `/api/languages.json`, redacted (no workbook link, host, node or guest names, container numbers, paths, addresses or seed plan), with `Cache-Control: public, max-age=60`. No pushes, no `--allow` check: bind it to loopback or an address only cloudflared reaches.
 
 ### Physical cache stock (#368)
 

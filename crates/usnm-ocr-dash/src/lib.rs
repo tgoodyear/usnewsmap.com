@@ -10,6 +10,7 @@ pub mod feed;
 pub mod fetch;
 pub mod hosts;
 pub mod html;
+pub mod languages;
 pub mod net;
 pub mod nodes;
 pub mod pipeline;
@@ -150,6 +151,7 @@ impl App {
         v.pipeline = self.pipeline.lock().expect("pipeline lock").view(now);
         v.boinc_week = self.boinc_week.lock().expect("boinc week lock").view(now);
         v.feed = feed::read(self.settings.feed_health_path.as_deref(), now);
+        v.languages = languages::read(self.settings.languages_path.as_deref());
         v.throughput = throughput::view(
             &self.throughput.lock().expect("throughput lock"),
             &fetch.hourly,
@@ -254,7 +256,7 @@ async fn og_image() -> Response {
 const OG_CACHE: &str = "public, max-age=86400";
 
 /// The JSON parts the public listener serves.
-pub const PUBLIC_PARTS: &[&str] = &["view", "pipeline", "fetch"];
+pub const PUBLIC_PARTS: &[&str] = &["view", "pipeline", "fetch", "languages"];
 
 async fn api_as(app: Arc<App>, part: &str, public: bool) -> Response {
     let Some(part) = part.strip_suffix(".json") else {
@@ -277,6 +279,7 @@ async fn api_as(app: Arc<App>, part: &str, public: bool) -> Response {
         "next" => serde_json::to_value(&v.next),
         "ocred" => serde_json::to_value(&v.ocred),
         "throughput" => serde_json::to_value(&v.throughput),
+        "languages" => serde_json::to_value(&v.languages),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     let cache = if public { PUBLIC_CACHE } else { LAN_CACHE };
@@ -584,6 +587,7 @@ mod tests {
                 guest_prefix: "usnm-".into(),
                 workbook_url: None,
                 feed_health_path: None,
+                languages_path: None,
             },
             allow: Allow::new(vec!["198.51.100.0/24".parse().unwrap()]),
             throughput_pushers: [(
@@ -1342,6 +1346,7 @@ mod tests {
                 guest_prefix: "usnm-".into(),
                 workbook_url: Some(workbook),
                 feed_health_path: None,
+                languages_path: None,
             },
             allow: Allow::new(vec!["198.51.100.0/24".parse().unwrap()]),
             pushers: BTreeMap::new(),
