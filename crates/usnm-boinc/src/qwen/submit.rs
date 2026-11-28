@@ -771,17 +771,16 @@ mod tests {
             block[tag..tag + block[tag..].find('<').unwrap()].to_owned()
         };
         assert_eq!(max_batch(SIX_GB_8B_PLAN), "8");
-        // NVIDIA, Intel and Apple take batch 9 with usnm_qwen 1.22. AMD stays on 8 until
-        // Windows AMD's 1.22 is released: batch 9 is per class, and Windows AMD still runs 1.20.
+        // Every 8B class but the 6 GB one takes batch 9 with usnm_qwen 1.22.
         for class in [
             "apple_gpu_8b",
             "nvidia_cuda_8b",
             "nvidia_vulkan_8b",
             "intel_vulkan_8b",
+            "amd_vulkan_8b",
         ] {
             assert_eq!(max_batch(class), "9", "{class}");
         }
-        assert_eq!(max_batch("amd_vulkan_8b"), "8");
     }
 
     #[test]
