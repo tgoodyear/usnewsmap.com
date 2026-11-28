@@ -700,7 +700,15 @@ fn languages(v: &View, o: &mut String) {
             year(r.last_year),
         );
     }
-    o.push_str("</tbody></table><p>JSON: <a href=\"/api/languages.json\">/api/languages.json</a>.</p></section>");
+    o.push_str("</tbody></table>");
+    if let Some(n) = t.loc_text_uncertain.filter(|&n| n > 0) {
+        let _ = write!(
+            o,
+            "<p>Up to {} Japanese pages counted without the Library's text may have it from another batch.</p>",
+            int(n)
+        );
+    }
+    o.push_str("<p>JSON: <a href=\"/api/languages.json\">/api/languages.json</a>.</p></section>");
 }
 
 pub(super) fn sections(v: &View) -> String {

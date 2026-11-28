@@ -9,7 +9,10 @@ plus each distinct reading of ours in the files the release itself read: `ocr_lo
 (curated/ocr-ja/pages), one per distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
 the same release: a reading imported after it counts from the next release. Readings held from publication (a
 revoked engine, a gate) still count, as readings we have. Readings never imported to the lake (BOINC VLM results
-still in hand-off, study runs) are not counted. LoC has no text for a Japanese part row with `loc_text` "missing".
+still in hand-off, study runs) are not counted. LoC has no text for a Japanese part row with `loc_text` "missing",
+unless another batch of the release has the page with text; the receipt doesn't name those, so the table reports
+how many there can be (`loc_text_uncertain`: marked pages less the release's `added_to_baselines`). A release that
+carried pages of ours forward from an earlier one is refused, since its `inputs` list only what it read itself.
 
   python3 language_reads.py --release /data/lake/reference/pages-v20261120-1 --lake /data/lake/curated \
     --out language-reads.json [--markdown language-reads.md]
@@ -47,14 +50,26 @@ def _read_one(f):
 
 
 def release_files(release, lake):
-    """The curated files the release read: ocr-local inputs and Japanese parts, as absolute paths."""
-    files = []
-    for name, key in (("ocr_local.json", "inputs"), ("ocr_ja.json", "parts")):
-        path = os.path.join(release, name)
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                files += [os.path.join(lake, e["path"]) for e in json.load(fh).get(key, [])]
-    return files
+    """(the curated files the release read: ocr-local inputs and Japanese parts, as absolute paths;
+    the Japanese pages the release added for want of LoC text, or None). `inputs` lists only what the
+    run read, so a release that carried pages forward from an earlier one is refused: its readings
+    can't all be found from its own receipt."""
+    files, added = [], None
+    path = os.path.join(release, "ocr_local.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        carried = (d.get("version") or {}).get("carried", 0)
+        if carried:
+            raise ValueError(f"{release} carried {carried} pages of ours forward; count a release that read them all")
+        files += [os.path.join(lake, e["path"]) for e in d.get("inputs", [])]
+    path = os.path.join(release, "ocr_ja.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+        files += [os.path.join(lake, e["path"]) for e in d.get("parts", [])]
+        added = d.get("added_to_baselines")
+    return files, added
 
 
 def our_reads(files, jobs=16):
@@ -72,7 +87,7 @@ def our_reads(files, jobs=16):
     return reads, missing
 
 
-def build(titles, title_pages, title_dates, reads, missing, release, now):
+def build(titles, title_pages, title_dates, reads, missing, release, now, loc_added=None):
     lang_of = {t["lccn"]: (t["languages"][0] if t["languages"] else "und") for t in titles}
     rows = {}
     for lccn, n in title_pages.items():
@@ -110,11 +125,19 @@ def build(titles, title_pages, title_dates, reads, missing, release, now):
         out.append({**r, "reads_per_page": round(reads_total / r["pages"], 4) if r["pages"] else None,
                     "first_year": int(r["first"][:4]) if r["first"] else None,
                     "last_year": int(r["last"][:4]) if r["last"] else None})
-    return {"schema": SCHEMA, "generated_at": now, "release": release, "languages": out}
+    # A page marked missing can have LoC text from another batch of the release, which then counts it
+    # with that text: the release adds only the rest (`added_to_baselines`). The receipt doesn't say which
+    # pages those are, so the difference is reported, not resolved: up to that many pages' LoC reads are
+    # left out above.
+    uncertain = max(0, len(missing) - loc_added) if loc_added is not None else None
+    return {"schema": SCHEMA, "generated_at": now, "release": release, "loc_text_uncertain": uncertain,
+            "languages": out}
 
 
 def markdown(doc) -> str:
-    lines = [f"Release `{doc['release']}`, generated {doc['generated_at']}.", "",
+    note = (f" Up to {doc['loc_text_uncertain']:,} Japanese-OCR pages marked without LoC text may have it from another"
+            " batch; their LoC read is not counted." if doc.get("loc_text_uncertain") else "")
+    lines = [f"Release `{doc['release']}`, generated {doc['generated_at']}.{note}", "",
              "| Language | Pages | Pages with >1 OCR read | Avg OCR reads per page | First year | Last year |",
              "|---|---:|---:|---:|---:|---:|"]
     for r in doc["languages"]:
@@ -137,10 +160,11 @@ def main():
         with open(os.path.join(a.release, name), encoding="utf-8") as fh:
             return json.load(fh)
 
-    reads, missing = our_reads(release_files(a.release, a.lake), a.jobs)
+    files, loc_added = release_files(a.release, a.lake)
+    reads, missing = our_reads(files, a.jobs)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = build(load("titles.json"), load("title_pages.json"), load("title_dates.json"), reads, missing,
-                os.path.basename(os.path.normpath(a.release)), now)
+                os.path.basename(os.path.normpath(a.release)), now, loc_added)
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=1)

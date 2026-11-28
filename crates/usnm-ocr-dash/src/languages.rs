@@ -33,6 +33,10 @@ pub struct Table {
     pub schema: u32,
     pub generated_at: String,
     pub release: String,
+    /// Japanese-OCR pages marked without LoC text that may have it from
+    /// another batch: their LoC read is not counted.
+    #[serde(default)]
+    pub loc_text_uncertain: Option<u64>,
     pub languages: Vec<Row>,
 }
 

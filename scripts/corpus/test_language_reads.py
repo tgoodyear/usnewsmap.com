@@ -54,10 +54,28 @@ class ReleaseFiles(unittest.TestCase):
                 json.dump({"inputs": [{"path": "ocr-local/pages/sn1/a.parquet"}]}, fh)
             with open(os.path.join(d, "ocr_ja.json"), "w") as fh:
                 json.dump({"parts": [{"path": "ocr-ja/pages/sn3_1920.parquet"}]}, fh)
-            self.assertEqual(lr.release_files(d, "/lake"),
-                             ["/lake/ocr-local/pages/sn1/a.parquet", "/lake/ocr-ja/pages/sn3_1920.parquet"])
+            with open(os.path.join(d, "ocr_ja.json"), "w") as fh:
+                json.dump({"parts": [{"path": "ocr-ja/pages/sn3_1920.parquet"}], "added_to_baselines": 4}, fh)
+            files, added = lr.release_files(d, "/lake")
+            self.assertEqual(files, ["/lake/ocr-local/pages/sn1/a.parquet", "/lake/ocr-ja/pages/sn3_1920.parquet"])
+            self.assertEqual(added, 4)
             os.remove(os.path.join(d, "ocr_ja.json"))
-            self.assertEqual(len(lr.release_files(d, "/lake")), 1)
+            self.assertEqual(lr.release_files(d, "/lake"), (["/lake/ocr-local/pages/sn1/a.parquet"], None))
+
+    def test_a_release_that_carried_pages_forward_is_refused(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "ocr_local.json"), "w") as fh:
+                json.dump({"inputs": [], "version": {"carried": 12}}, fh)
+            with self.assertRaises(ValueError):
+                lr.release_files(d, "/lake")
+
+    def test_uncertain_loc_text_is_reported(self):
+        missing = {"sn3_1920-01-01_ed-1_seq-1", "sn3_1920-01-01_ed-1_seq-2"}
+        doc = lr.build(TITLES, PAGES, DATES, {}, missing, "pages-v1", "t", loc_added=1)
+        self.assertEqual(doc["loc_text_uncertain"], 1)
+        self.assertIn("Up to 1 Japanese-OCR pages", lr.markdown(doc))
 
 
 if __name__ == "__main__":
