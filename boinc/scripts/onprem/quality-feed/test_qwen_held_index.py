@@ -267,6 +267,27 @@ class HeldIndexTest(unittest.TestCase):
             self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
             token.unlink() if broken == "empty" else token.rmdir()
 
+    def test_an_unreadable_or_malformed_marker_is_kept_by_a_clean_finish(self):
+        """Thread at :222: only provably gone runs' markers are removed."""
+        directory = self.qwen / qwen_submit.HELD_ACTIVE
+        directory.mkdir(parents=True, exist_ok=True)
+        broken = {"garbled": "{not json", "no-pid": json.dumps({"root": self.half.name, "start": 1}),
+                  "pid-text": json.dumps({"root": self.half.name, "pid": "12", "start": 1}),
+                  "list": json.dumps([1, 2])}
+        paths = []
+        for i, (label, body) in enumerate(broken.items()):
+            path = directory / f"{self.half.name}.{1000 + i}.{label.replace('-', '')}.json"
+            path.write_text(body)
+            paths.append(path)
+        with qwen_submit.held_run(self.half):
+            pass
+        self.assertEqual(sorted(p for p, _ in qwen_submit.held_runs(self.half)), sorted(paths))
+        calls, patch = self.counting_walks()
+        with patch:
+            qwen_submit.root_held(self.half)
+        self.assertEqual(calls, ["bundle-half"])
+        self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+
     def test_a_marker_for_a_root_with_a_longer_name_is_not_this_roots(self):
         other = self.qwen / qwen_submit.HELD_ACTIVE / f"{self.half.name}-2.1.abcd.json"
         other.parent.mkdir(parents=True, exist_ok=True)

@@ -212,15 +212,23 @@ def begin_held_run(root):
 
 
 def end_held_run(root, marker):
-    """After a clean finish: drop this run's marker and those of runs that are gone (killed or
-    failed). A live run's marker stays. Best-effort: a marker left behind only forces walks."""
+    """After a clean finish: drop this run's marker and those of runs that are provably gone (a
+    readable marker whose pid is dead or was reused, or an ended run of this process). A live
+    run's marker stays, and so does any other marker that can't be read or is malformed: it may
+    belong to a live run, so it keeps forcing walks until someone looks at it. Best-effort: a
+    marker left behind only forces walks."""
     for path, record in held_runs(root):
         if path is None:
             continue
-        gone = (record is None or not isinstance(record.get("pid"), int)
-                or proc_start(record["pid"]) != record.get("start")
-                or (record["pid"] == os.getpid() and path not in RUNNING))
-        if path == marker or gone:
+        if path == marker:
+            gone = True
+        elif not isinstance(record, dict) or not isinstance(record.get("pid"), int) \
+                or isinstance(record.get("pid"), bool) or record.get("root") != root.name:
+            gone = False
+        else:
+            gone = (proc_start(record["pid"]) != record.get("start")
+                    or (record["pid"] == os.getpid() and path not in RUNNING))
+        if gone:
             try:
                 path.unlink()
             except OSError:
