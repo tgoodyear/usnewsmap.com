@@ -143,6 +143,81 @@ class HeldIndexTest(unittest.TestCase):
                 qwen_submit._stage_root(a, self.mine, quality, 1)
         self.assertFalse((self.mine / qwen_submit.HELD_INDEX).exists())
 
+    def test_a_stage_during_the_walk_never_leaves_a_trusted_index(self):
+        """Thread 1: the feed walks a root while a shipper stages into an existing unit there."""
+        real = qwen_submit.walk_held
+
+        def walk_with_a_concurrent_stage(root):
+            result = real(root)
+            if root == self.half:
+                # The stage writes inside an existing unit, which moves no directory mtime, then
+                # invalidates, after this walk has already listed the unit.
+                write_job(self.half / "units/bundle-00001-b/qwen.json", "b", "c", "late")
+                qwen_submit.invalidate_held(self.half)
+            return result
+        with mock.patch.object(qwen_submit, "walk_held", walk_with_a_concurrent_stage):
+            self.assertNotIn("late", qwen_submit.root_held(self.half)[0])
+        self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+        self.assertIn("late", qwen_submit.root_held(self.half)[0])
+
+    def test_an_index_that_lands_after_an_invalidation_is_not_trusted(self):
+        before = qwen_submit.held_generation(self.half)
+        stale = {"v": qwen_submit.HELD_INDEX_VERSION, "built_at": time.time(), "generation": before,
+                 "signature": qwen_submit.held_signature(self.half), "docs": [], "too_large": []}
+        qwen_submit.invalidate_held(self.half)
+        (self.half / qwen_submit.HELD_INDEX).write_text(json.dumps(stale))
+        self.assertEqual(qwen_submit.root_held(self.half)[0], {"a", "b", "c"})
+
+    def test_an_unwritable_root_falls_back_to_the_walk(self):
+        def refuse(*args, **kwargs):
+            raise PermissionError("read-only root")
+        with mock.patch.object(Path, "write_text", refuse), mock.patch.object(Path, "unlink", refuse):
+            self.assertEqual(qwen_submit.root_held(self.half), ({"a", "b", "c"}, set()))
+            self.assertEqual(qwen_submit.held_elsewhere(self.share, self.mine), {"a", "b", "c", "d"})
+        self.assertFalse((self.half / qwen_submit.HELD_INDEX).exists())
+
+    def test_every_stage_and_submit_call_invalidates_its_root_before_and_after(self):
+        """Thread 3: each `qwen stage` / `qwen submit` subprocess sits in a try whose finally
+        invalidates the root, right after an invalidation, so no run leaves a trusted index."""
+        import ast
+        tree = ast.parse((HERE / "qwen_submit.py").read_text())
+
+        def runs_qwen(node):
+            if not (isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "run"):
+                return False
+            words = {n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+            return ("qwen" in words and words & {"stage", "submit"}) or names & {"stage", "submit"}
+
+        def invalidates(stmts):
+            return any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "invalidate_held"
+                       for s in stmts for n in ast.walk(s))
+        guarded, found = 0, 0
+        for parent in ast.walk(tree):
+            body = getattr(parent, "body", None)
+            if not isinstance(body, list):
+                continue
+            for i, stmt in enumerate(body):
+                if isinstance(stmt, ast.Try) and any(isinstance(b, ast.Expr) and runs_qwen(b.value) for b in stmt.body):
+                    self.assertTrue(invalidates(stmt.finalbody), ast.unparse(stmt)[:120])
+                    self.assertTrue(i > 0 and invalidates([body[i - 1]]), ast.unparse(stmt)[:120])
+                    guarded += 1
+        for node in ast.walk(tree):
+            if runs_qwen(node) and "--models-only" not in ast.unparse(node):
+                found += 1
+        self.assertEqual(found, guarded)
+        self.assertEqual(guarded, 4)
+
+    def test_a_root_the_stage_is_about_to_create_needs_no_mark(self):
+        new = self.qwen / "not-yet"
+        qwen_submit.invalidate_held(new)
+        self.assertFalse(new.exists())
+        write_job(new / "pages/q/qwen.json", "q")
+        qwen_submit.root_held(new)
+        qwen_submit.invalidate_held(new)
+        self.assertIsNotNone(qwen_submit.held_generation(new))
+        self.assertFalse((new / qwen_submit.HELD_INDEX).exists())
+
     def test_the_index_is_not_a_root_or_a_job(self):
         qwen_submit.held_elsewhere(self.share, self.mine)
         self.assertEqual([r.name for r in qwen_submit.qwen_roots(self.qwen)],

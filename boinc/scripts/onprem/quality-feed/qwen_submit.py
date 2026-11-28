@@ -108,10 +108,14 @@ def root_of(qwen, path):
 
 # Each root's held pages, cached beside it: walking every root's jobs over the share took 9 to
 # 34 minutes on 28 Nov 2026 (30,000 jobs on NFS), on every staging pass and feed inventory.
-# Staging and submitting a root remove its index; a root whose subdirectories have changed, or
-# whose index is older than HELD_INDEX_MAX_AGE, is walked again.
+# Staging and submitting a root change its generation (a random token) before and after they run;
+# an index counts only while it carries the generation that was current before its walk began,
+# so one built while a run changed the root is never trusted. A root whose subdirectories have
+# changed, or whose index is older than HELD_INDEX_MAX_AGE, is walked again too. When in doubt,
+# walk: a duplicate check that misses a held page is worse than a slow one.
 HELD_INDEX = ".held-index.json"
-HELD_INDEX_VERSION = 1
+HELD_GENERATION = ".held-generation"
+HELD_INDEX_VERSION = 2
 HELD_INDEX_MAX_AGE = 6 * 3600
 
 
@@ -144,33 +148,57 @@ def walk_held(root):
     return docs, too_large
 
 
+def held_generation(root):
+    """`root`'s current generation token, or None when it has none (never invalidated) or it
+    can't be read."""
+    try:
+        return (root / HELD_GENERATION).read_text().strip() or None
+    except OSError:
+        return None
+
+
 def root_held(root, now=None):
     """`walk_held(root)`, from the root's index while it is current."""
     now = time.time() if now is None else now
     path = root / HELD_INDEX
+    generation = held_generation(root)
     signature = held_signature(root)
     try:
         index = json.loads(path.read_text())
-        if (index["v"] == HELD_INDEX_VERSION and index["signature"] == signature
-                and 0 <= now - index["built_at"] < HELD_INDEX_MAX_AGE):
+        if (index["v"] == HELD_INDEX_VERSION and index["generation"] == generation
+                and index["signature"] == signature and 0 <= now - index["built_at"] < HELD_INDEX_MAX_AGE):
             return set(index["docs"]), set(index["too_large"])
-    except (FileNotFoundError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError):
         pass
     docs, too_large = walk_held(root)
-    if held_signature(root) == signature:
-        # Not if the root changed during the walk: the next reader walks it again.
-        tmp = root / f"{HELD_INDEX}.{os.getpid()}.tmp"
+    # The index records the generation read before the walk. If a run changed the root during the
+    # walk, the generation has moved on and no reader trusts this index, however late it lands.
+    if held_generation(root) == generation and held_signature(root) == signature:
+        tmp = root / f"{HELD_INDEX}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
         try:
-            tmp.write_text(json.dumps({"v": HELD_INDEX_VERSION, "built_at": now, "signature": signature,
-                                       "docs": sorted(docs), "too_large": sorted(too_large)}))
+            tmp.write_text(json.dumps({"v": HELD_INDEX_VERSION, "built_at": now, "generation": generation,
+                                       "signature": signature, "docs": sorted(docs),
+                                       "too_large": sorted(too_large)}))
             os.replace(tmp, path)
         except OSError:
-            tmp.unlink(missing_ok=True)
+            # An unwritable root, or a failed write: the walk's answer stands, uncached.
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     return docs, too_large
 
 
 def invalidate_held(root):
-    """Drop `root`'s index after a run changes what it holds."""
+    """Move `root` to a new generation, before and after a run changes what it holds, so no index
+    built before or during the run is used. Raises if the root can't be marked, so a run that
+    can't invalidate doesn't go on. A root that doesn't exist yet has no index to distrust; the
+    stage that creates it marks it afterwards."""
+    if not root.is_dir():
+        return
+    tmp = root / f"{HELD_GENERATION}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    tmp.write_text(os.urandom(16).hex() + "\n")
+    os.replace(tmp, root / HELD_GENERATION)
     try:
         (root / HELD_INDEX).unlink()
     except FileNotFoundError:
@@ -967,13 +995,17 @@ def run_transaction(a):
         engine = value["recipe"]["native_engine"]
         shipment.freeze(tx / "engine.json", engine)
         transaction_quality(a, value, input_dir, quality)
-        subprocess.run([
-            a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
-            "--engine-image", engine["image"], "--engine-llama", engine["llama"],
-            "--engine-weights", engine["weights"], "--max-pages", str(len(docs)),
-            "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", "1",
-            "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version),
-            *crop_args(a), "--members", str(members_path)], check=True)
+        invalidate_held(root)
+        try:
+            subprocess.run([
+                a.stage_binary, "qwen", "stage", "--quality-root", str(quality), "--root", str(root),
+                "--engine-image", engine["image"], "--engine-llama", engine["llama"],
+                "--engine-weights", engine["weights"], "--max-pages", str(len(docs)),
+                "--gpu-timeout-secs", "14400", "--cpu-timeout-secs", "7200", "--bundle-size", "1",
+                "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version),
+                *crop_args(a), "--members", str(members_path)], check=True)
+        finally:
+            invalidate_held(root)
         states = transaction_native_sources(root, value)
         native = selected_jobs(root, "qwen.json", docs)
         quality_jobs = selected_jobs(quality, "quality.json", docs)
@@ -1013,6 +1045,7 @@ def run_transaction(a):
             raise SystemExit(75)
         receipt.update(phase="native_submit", publication_attempted=True)
         shipment.save(record_path, receipt)
+        invalidate_held(root)
         try:
             subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
                             "--target", target, "--model-dir", str(a.models), "--max-units", str(len(docs)),
@@ -1148,6 +1181,7 @@ def _stage_root(a, root, quality, new_pages):
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
+    invalidate_held(root)
     try:
         subprocess.run(stage, check=True)
     finally:
@@ -1322,6 +1356,7 @@ def main():
     if a.phase == "publish" and submit_binary == a.stage_binary:
         # Only the stage binary knows the flag; the image's usnm-boinc hashes the models again.
         submit.append("--models-prechecked")
+    invalidate_held(root)
     try:
         subprocess.run(submit, check=True)
     finally:
