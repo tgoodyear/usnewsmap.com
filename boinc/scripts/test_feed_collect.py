@@ -31,7 +31,7 @@ def core(tick):
     """A controller tick without its failure reason and signals (#1698), which have their own tests."""
     return {key: value for key, value in tick.items()
             if key not in (*C.SIGNAL_FIELDS, "reason", "same_error_in_a_row", "failed_last_hour",
-                          "last_hour_reason", "step", "last_hour_step", "last_ok_at", "tick_p50_s", "tick_n", "cap_rates", "cap_latest")}
+                          "last_hour_reason", "step", "last_hour_step", "last_ok_at", "skipped_at", "tick_p50_s", "tick_n", "cap_rates", "cap_latest")}
 
 
 @contextlib.contextmanager
@@ -753,6 +753,29 @@ class ControllerTests(unittest.TestCase):
                 document, _ = F.evaluate({"tick": tick}, {}, NOW, 1000 + elapsed, "boot", "cfg")
                 self.assertEqual(next(c for c in document["checks"]
                                       if c["code"] == "controller_tick")["state"], expected)
+
+    def test_a_plan_skipped_since_its_failure_waits_for_its_next_real_tick(self):
+        # 28 Nov: native-feed-7 failed once, then every run was skipped for a held-page archive.
+        # Those runs exited 0 without a tick line: the failure stayed newest, none succeeded in the
+        # window, and plan_tick fired for hours on a plan that had not run since.
+        failure = {"event": "boinc_batch_failure", "schema_version": 1, "at": NOW - 800,
+                   "error": "uncertain server submission blocks fresh allocation",
+                   "timings": {"tick_seconds": 57}}
+        skipped = {"event": "boinc_batch_skipped", "schema_version": 1, "at": NOW - 60,
+                   "plan": "native-feed-7", "reason": "held_archive_running"}
+        failed = self.observe([(NOW - 800, failure)])
+        self.assertIsNone(failed["skipped_at"])
+        tick = self.observe([(NOW - 800, failure), (NOW - 60, skipped)])
+        self.assertEqual((tick["failed_in_a_row"], tick["last_ok_at"], tick["skipped_at"]), (1, None, NOW - 60))
+        for facts_tick, expected in ((failed, "firing"), (tick, "healthy")):
+            document, _ = F.evaluate({"tick": facts_tick}, {}, NOW, 1000, "boot", "cfg")
+            self.assertEqual(next(c for c in document["checks"] if c["code"] == "controller_tick")["state"],
+                             expected)
+        # The plan's next real tick that fails again counts: no success since the skip, for 30 minutes.
+        again = self.observe([(NOW - 4000, failure), (NOW - 3000, skipped), (NOW - 10, failure)])
+        self.assertEqual((again["failed_in_a_row"], again["skipped_at"]), (2, NOW - 3000))
+        document, _ = F.evaluate({"tick": again}, {}, NOW, 1000, "boot", "cfg")
+        self.assertEqual(next(c for c in document["checks"] if c["code"] == "controller_tick")["state"], "firing")
 
     def test_failure_without_timings_survives_systemd_fallback_and_recovery(self):
         events = [(NOW - 10, {"event": "boinc_batch_failure", "schema_version": 1,
