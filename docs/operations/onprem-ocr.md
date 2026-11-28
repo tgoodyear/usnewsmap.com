@@ -448,7 +448,7 @@ systemctl enable --now usnm-language-reads.timer
 systemctl start usnm-language-reads.service   # a first run now; journalctl -u usnm-language-reads shows the release it used
 ```
 
-`ReadWritePaths` doesn't create the output directory, and the wrapper stops if it is missing, so make it first and check `usnm` can write it. The dashboard's container mounts `<lake>/ocrdash` read-only (the directory, not the file, so each replacement is seen), and its environment points `USNM_OCRDASH_LANGUAGES` at `language-reads.json` there. Both files are generated under temporary names and renamed into place only when both are complete, so a run that fails leaves the previous table in place; the table's `generated_at` and `release` say which run and release it is.
+`ReadWritePaths` doesn't create the output directory, and the wrapper stops if it is missing, so make it first and check `usnm` can write it. The dashboard's container mounts `<lake>/ocrdash` read-only (the directory, not the file, so each replacement is seen), and its environment points `USNM_OCRDASH_LANGUAGES` at `language-reads.json` there. Each run generates both files in its own staging directory inside `<lake>/ocrdash` and then renames them into place, Markdown first; a lock file there keeps runs from overlapping (a second run exits 0). A run whose generation fails keeps the previous pair and leaves its staging directory. If the final rename fails (very unlikely), the Markdown can be one run ahead of the JSON; the JSON the dashboard reads is always a complete file; the table's `generated_at` and `release` say which run and release it is.
 
 ### Public view
 

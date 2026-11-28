@@ -2,9 +2,12 @@
 # Daily language table for the OCR dashboard (docs/operations/onprem-ocr.md, "Languages table"):
 # runs scripts/corpus/language_reads.py over the release the lake's reference/current.json names
 # (index_version, read on every run, so a new release is picked up without editing the unit).
-# Writes <out>/language-reads.json and language-reads.md: both are generated beside them under
-# temporary names and renamed into place only when both are complete, so a run that fails (counts
-# that don't reconcile, a write error) changes neither. Reads the lake only.
+# Writes <out>/language-reads.json and language-reads.md. Both are generated in a staging directory
+# of this run's own inside <out>, then renamed into place, Markdown first. A run whose generation
+# fails (counts that don't reconcile, a write error) changes neither file and leaves its staging
+# directory for inspection. If the final JSON rename fails (very unlikely), the Markdown can be one
+# run ahead of the JSON; the JSON the dashboard reads is always a complete file. One run at a time
+# (flock on <out>/.language-reads.lock); a run that finds another running exits 0. Reads the lake only.
 #   language-reads.sh [--lake /srv/usnm-lake] [--out /srv/usnm-lake/ocrdash]
 #     [--python python3] [--script /opt/usnm-language-reads/language_reads.py]
 set -eu
@@ -30,12 +33,16 @@ esac
 release=$LAKE/reference/$version
 [ -f "$release/titles.json" ] || { echo "error: $release has no titles.json" >&2; exit 1; }
 echo "release $version"
-# Both files are generated under temporary names and published by rename only once both exist,
-# Markdown first, so a failed run leaves the previous JSON (what the dashboard reads) in place.
-tmp_json=$OUT/.language-reads.json.new
-tmp_md=$OUT/.language-reads.md.new
+exec 9>"$OUT/.language-reads.lock"
+if ! flock -n 9; then
+  echo "another run holds $OUT/.language-reads.lock; leaving it to finish"
+  exit 0
+fi
+stage=$(mktemp -d "$OUT/.language-reads.XXXXXX")
 "$PY" -I "$SCRIPT" --release "$release" --lake "$LAKE/curated" \
-  --out "$tmp_json" --markdown "$tmp_md"
-[ -s "$tmp_json" ] && [ -s "$tmp_md" ] || { echo "error: the generator left no output" >&2; exit 1; }
-mv -f "$tmp_md" "$OUT/language-reads.md"
-mv -f "$tmp_json" "$OUT/language-reads.json"
+  --out "$stage/language-reads.json" --markdown "$stage/language-reads.md"
+[ -s "$stage/language-reads.json" ] && [ -s "$stage/language-reads.md" ] ||
+  { echo "error: the generator left no output in $stage" >&2; exit 1; }
+mv -f "$stage/language-reads.md" "$OUT/language-reads.md"
+mv -f "$stage/language-reads.json" "$OUT/language-reads.json"
+rmdir "$stage"
