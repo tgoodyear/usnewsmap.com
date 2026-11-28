@@ -678,26 +678,56 @@ fn languages(v: &View, o: &mut String) {
     let _ = write!(
         o,
         "<p>Each page counts under its newspaper's first catalog language. A read is one OCR text of a page: \
-         the Library's, where it has one, and each distinct reading of ours. Release {}, counted {}.</p>\
-         <table class=\"languages\"><thead><tr><th>Language</th><th class=\"r\">Pages</th>\
-         <th class=\"r\">Pages with more than one read</th><th class=\"r\">Reads per page</th>\
-         <th class=\"r\">First year</th><th class=\"r\">Last year</th></tr></thead><tbody>",
+         the Library's, where it has one, and each distinct reading of ours. Release {}, counted {}. \
+         Select a column's heading to sort by it.</p>\
+         <table class=\"languages sortable\" id=\"languages-table\"><thead><tr>",
         esc(&t.release),
         esc(&t.generated_at),
     );
-    let year = |y: Option<i32>| y.map(|y| y.to_string()).unwrap_or_default();
-    for r in &t.languages {
-        let _ =
-            write!(
+    // The page's script sorts on each cell's `data-v`; the rows come in by pages, most first.
+    for (i, (label, text)) in [
+        ("Language", true),
+        ("Pages", false),
+        ("Pages with more than one read", false),
+        ("Reads per page", false),
+        ("First year", false),
+        ("Last year", false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = write!(
             o,
-            "<tr><td>{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td><td class=\"r\">{}</td>\
-             <td class=\"r\">{}</td><td class=\"r\">{}</td></tr>",
+            "<th{}{}><button type=\"button\" data-sort=\"{}\">{label}</button></th>",
+            if *text { "" } else { " class=\"r\"" },
+            if i == 1 {
+                " aria-sort=\"descending\""
+            } else {
+                ""
+            },
+            if *text { "text" } else { "number" },
+        );
+    }
+    o.push_str("</tr></thead><tbody>");
+    let num = |v: Option<String>| v.unwrap_or_default();
+    for r in &t.languages {
+        let rpp = r.reads_per_page.map(|x| format!("{x:.3}"));
+        let _ = write!(
+            o,
+            "<tr><td>{}</td><td class=\"r\" data-v=\"{}\">{}</td><td class=\"r\" data-v=\"{}\">{}</td>\
+             <td class=\"r\" data-v=\"{}\">{}</td><td class=\"r\" data-v=\"{}\">{}</td>\
+             <td class=\"r\" data-v=\"{}\">{}</td></tr>",
             esc(&r.language),
+            r.pages,
             int(r.pages),
+            r.pages_multi,
             int(r.pages_multi),
-            r.reads_per_page.map(|x| format!("{x:.3}")).unwrap_or_default(),
-            year(r.first_year),
-            year(r.last_year),
+            num(r.reads_per_page.map(|x| x.to_string())),
+            num(rpp),
+            num(r.first_year.map(|y| y.to_string())),
+            num(r.first_year.map(|y| y.to_string())),
+            num(r.last_year.map(|y| y.to_string())),
+            num(r.last_year.map(|y| y.to_string())),
         );
     }
     o.push_str("</tbody></table>");
@@ -726,6 +756,25 @@ pub(super) fn sections(v: &View) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_language_table_has_sort_buttons_and_values() {
+        let mut v = super::super::tests::summary_view();
+        let doc = crate::languages::tests::document();
+        v.languages = crate::languages::LanguagesView {
+            configured: true,
+            table: Some(crate::languages::parse(&serde_json::to_vec(&doc).unwrap()).unwrap()),
+            error: None,
+            modified: None,
+        };
+        let mut o = String::new();
+        languages(&v, &mut o);
+        assert!(o.contains("<table class=\"languages sortable\" id=\"languages-table\">"));
+        assert_eq!(o.matches("<button type=\"button\" data-sort=").count(), 6);
+        assert!(o.contains("<th class=\"r\" aria-sort=\"descending\"><button type=\"button\" data-sort=\"number\">Pages</button></th>"));
+        assert!(o.contains("data-v=\"115334\">115,334</td>"));
+        assert!(o.contains("data-v=\"1886\">1886</td>"));
+    }
 
     #[test]
     fn lists_read_as_a_sentence() {
