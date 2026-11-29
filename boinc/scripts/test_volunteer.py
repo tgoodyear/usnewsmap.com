@@ -732,6 +732,19 @@ class SetupTest(unittest.TestCase):
         _, normal, _, _ = setup.profile("boinc-client.service", Path("/var/lib/boinc"), IMAGE, 999)
         self.assertNotIn("Slice=", normal)
 
+    def test_own_nodes_retry_a_failed_start_and_volunteers_fail_closed(self):
+        _, normal, _, _ = setup.profile("boinc-client.service", Path("/var/lib/boinc"), IMAGE, 999)
+        for name in ("Restart=", "RestartSec=", "StartLimitIntervalSec="):
+            self.assertNotIn(name, normal)
+        for flags in ({"ocr_node": True}, {"dedicated_node": True}):
+            _, dropin, _, _ = setup.profile(
+                "boinc-client.service", Path("/var/lib/boinc"), IMAGE, 999, **flags)
+            unit, service = dropin.split("[Service]")
+            self.assertIn("StartLimitIntervalSec=0\n", unit)
+            self.assertIn("Restart=on-failure\n", service)
+            self.assertIn("RestartSec=60\n", service)
+            self.assertNotIn("Restart", unit.replace("StartLimitIntervalSec", ""))
+
     def test_dedicated_node_profile_replaces_ocr_cap_but_stays_bounded(self):
         _, dropin, _, _ = setup.profile(
             "boinc-client.service", Path("/var/lib/boinc"), IMAGE, 999, dedicated_node=True)
