@@ -2504,7 +2504,18 @@ class QueueModeTests(unittest.TestCase):
         self.state, self.fake = {}, QueueFake([message(number) for number in range(1, 8)])
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
         self.assertEqual(event["refill_cap"], 50)
-        self.assertGreater(self.fake.actions[0][1], self.config["batch_size"])
+        claimed = self.fake.actions[0][1]
+        self.assertGreater(claimed, self.config["batch_size"])
+        # Its results all come in: the next tick collects them all, more than batch_size, so
+        # nothing is left held to stop the refill, and it claims again.
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        self.fake.actions.clear()
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
+        actions = [action[0] for action in self.fake.actions]
+        self.assertGreater(actions.count("collect"), self.config["batch_size"])
+        self.assertEqual(event["collection_backlog"], 0)
+        self.assertIn("claim", actions)
 
     def journal_soft_cap_setup(self):
         # Two pages out, each with a journal; then both results come in.
