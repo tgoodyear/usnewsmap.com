@@ -4490,6 +4490,27 @@ class BatchedStepsTests(unittest.TestCase):
                     self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply", *bad]), 1)
                 self.assertIn(message, err.getvalue())
 
+    def test_export_sends_each_execution_only_its_pages_journals(self):
+        # 29 Nov: with a {job: page} map, each execution reads its own pages' journals, and a
+        # multi-batch one names each journal's page so each base batch's run reads only its own.
+        pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
+                 {"page": "sn2/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "scan": "/tank/ocr/scans/keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"}]
+        journals = {"a" * 64: pages[0]["page"], "b" * 64: pages[1]["page"]}
+        cfg = queue_config()
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), batch_export=False)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        self.assertEqual({c.kwargs["HANDOFF_BATCH"]: c.kwargs["HANDOFF_JOBS"] for c in step.call_args_list},
+                         {"dlc_aaa": "b" * 64, "dlc_bbb": "a" * 64})
+        self.assertFalse(any("HANDOFF_JOB_PAGES" in c.kwargs for c in step.call_args_list))
+        t = batch.Transport(cfg, Path("."), batch_export=True)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        sent = step.call_args.kwargs
+        self.assertEqual(sent["HANDOFF_JOBS"].split(","), ["a" * 64, "b" * 64])
+        self.assertEqual(sent["HANDOFF_JOB_PAGES"].split(","), [pages[0]["page"], pages[1]["page"]])
+
     def test_batch_export_sends_every_batch_in_one_execution(self):
         pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
                  {"page": "sn2/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "scan": "/tank/ocr/scans/keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"},

@@ -1784,7 +1784,9 @@ class Transport:
         """Export `pages`, pushing again first any whose scan is not where this export reads it.
         Returns {page: why its JP2 is cut short at LoC} for the pages that push found cut short
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
-        and the caller settles them like a first push's."""
+        and the caller settles them like a first push's. `job_ids` may be a {job id: page} map:
+        each execution then reads only its own pages' journals, and a multi-batch one names each
+        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own."""
         queue = self.config.get("source") == "queue"
         truncated_pages = {}
         if queue:
@@ -1832,15 +1834,22 @@ class Transport:
                       for i in range(0, len(groups), EXPORT_BATCHES)]
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
+        job_pages = job_ids if isinstance(job_ids, dict) else None
         for batch, group in groups:
+            ids = list(job_ids)
+            if job_pages is not None:
+                in_group = {page["page"] for _, page in group}
+                ids = [job for job in ids if job_pages[job] in in_group]
             variables = dict(
                 HANDOFF_PAGES=",".join(page["page"] for _, page in group),
                 HANDOFF_PLAN=self.config["plan"],
                 HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=self.config["image"],
                 HANDOFF_SCANS=",".join(page["scan"][root:] for _, page in group),
-                HANDOFF_JOBS=",".join(job_ids))
+                HANDOFF_JOBS=",".join(ids))
             if batch is None:
                 variables["HANDOFF_BATCHES"] = ",".join(b for b, _ in group)
+                if job_pages is not None and ids:
+                    variables["HANDOFF_JOB_PAGES"] = ",".join(job_pages[job] for job in ids)
             else:
                 variables["HANDOFF_BATCH"] = batch
             if queue:
@@ -5539,8 +5548,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             export = export[:min(refill, journal_room())]
             for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
                 pages = {page["page"] for page in group}
-                journals = [record["job"]["id"] for record in records
-                            if record["job"]["message"]["page"] in pages]
+                # Each journal's page, so each execution reads only its own pages' journals.
+                journals = {record["job"]["id"]: record["job"]["message"]["page"] for record in records
+                            if record["job"]["message"]["page"] in pages}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)

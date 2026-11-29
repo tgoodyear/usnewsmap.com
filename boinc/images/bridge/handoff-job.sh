@@ -215,16 +215,30 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
     [[ $b =~ ^[a-z]{2,10}_[A-Za-z0-9_]+$ ]] || fail "HANDOFF_BATCHES names base batches"
     [[ " ${order[*]-} " == *" $b "* ]] || order+=("$b")
   done
+  # HANDOFF_JOB_PAGES names each of HANDOFF_JOBS' pages: each batch's run then reads only the
+  # journals of its own pages. Without it, every run reads them all.
+  IFS=, read -r -a all_jobs <<< "${HANDOFF_JOBS:-}"
+  IFS=, read -r -a all_job_pages <<< "${HANDOFF_JOB_PAGES:-}"
+  [ -z "${HANDOFF_JOB_PAGES:-}" ] || [ "${#all_job_pages[@]}" -eq "${#all_jobs[@]}" ] ||
+    fail "HANDOFF_JOB_PAGES names one page for each of HANDOFF_JOBS"
   failed=0
   for b in "${order[@]}"; do
-    pages=() scans=()
+    pages=() scans=() jobs=()
     for i in "${!all_pages[@]}"; do
       [ "${all_batches[i]}" = "$b" ] || continue
       pages+=("${all_pages[i]}") scans+=("${all_scans[i]}")
     done
+    if [ -n "${HANDOFF_JOB_PAGES:-}" ]; then
+      for i in "${!all_jobs[@]}"; do
+        [[ " ${pages[*]} " == *" ${all_job_pages[i]} "* ]] && jobs+=("${all_jobs[i]}")
+      done
+    else
+      jobs=(${all_jobs[@]+"${all_jobs[@]}"})
+    fi
     log "export $b (${#pages[@]} pages)"
     HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
-      HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") bash "${BASH_SOURCE[0]}" ||
+      HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
+      HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
       { log "export failed for $b"; failed=$((failed + 1)); }
   done
   [ "$failed" -eq 0 ] || fail "export failed for $failed of ${#order[@]} batches"
@@ -374,8 +388,8 @@ case "${HANDOFF_STEP:-}" in
     fi
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
-      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] ||
-        fail "HANDOFF_DEADLINE_RETRIES is 1 to 100 comma-separated job ids"
+      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,499}$ ]] ||
+        fail "HANDOFF_DEADLINE_RETRIES is 1 to 500 comma-separated job ids"
       IFS=, read -r -a retried <<< "$HANDOFF_DEADLINE_RETRIES"
       for id in "${retried[@]}"; do
         # Before the stamp: neither is written back.
