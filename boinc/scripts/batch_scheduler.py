@@ -840,6 +840,8 @@ ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collec
 # The local expiring lock (--local-lock, #1367): the BOINC host holds the record, the controller
 # renews it every LOCK_HEARTBEAT_SECS, and a record unrenewed for LOCK_TTL_SECS is free.
 LOCK_HEARTBEAT_SECS = 30
+# How long the end of a tick waits for a renewal in flight before giving the lock up anyway.
+LOCK_HEARTBEAT_JOIN_SECS = 5
 LOCK_TTL_SECS = 300
 # The controller stops dispatching this long before the lease could lapse, covering a step
 # already in flight and clock rounding; the host's clock decides, this one is conservative.
@@ -1271,6 +1273,10 @@ class Transport:
         # from when the acquire or renewal was sent, so a slow reply never lengthens it.
         self.lock_deadline = acquire_started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
         stop = threading.Event()
+        # Guards lock_deadline between the heartbeat and the tick's teardown (29 Nov: a renewal that
+        # outlasted the join read the deadline after the teardown cleared it). The renew step
+        # itself runs outside it.
+        guard = threading.Lock()
 
         def heartbeat():
             while not stop.wait(LOCK_HEARTBEAT_SECS):
@@ -1279,7 +1285,13 @@ class Transport:
                     "handoff", "lock-renew",
                     {"LOCK_HOLDER": holder, "LOCK_GENERATION": generation, "LOCK_TTL": LOCK_TTL_SECS})
                 # An attempt may not outlast the lease: cap it by the time left on it.
-                lease_end = self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS
+                # None once the tick has given the lock up: a renewal that ran past the tick's
+                # join must not touch it again.
+                with guard:
+                    deadline = self.lock_deadline
+                if deadline is None:
+                    return
+                lease_end = deadline + LOCK_DISPATCH_MARGIN_SECS
                 timeout = max(1, min(timeout, int(lease_end - started)))
                 try:
                     done = subprocess.run(argv, check=False, text=True, stdout=subprocess.PIPE,
@@ -1287,14 +1299,17 @@ class Transport:
                     ok, why = done.returncode == 0, done.stderr
                 except (OSError, subprocess.SubprocessError) as error:
                     ok, why = False, str(error)
-                if ok:
-                    self.lock_deadline = started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
-                elif "lock moved on" in why or "lock expired" in why:
-                    self.lock_lost = "the controller lock was taken or expired"
-                    return
-                elif time.monotonic() >= self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS:
-                    self.lock_lost = f"no lock renewal for {LOCK_TTL_SECS} s"
-                    return
+                with guard:
+                    if self.lock_deadline is None:
+                        return
+                    if ok:
+                        self.lock_deadline = started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
+                    elif "lock moved on" in why or "lock expired" in why:
+                        self.lock_lost = "the controller lock was taken or expired"
+                        return
+                    elif time.monotonic() >= self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS:
+                        self.lock_lost = f"no lock renewal for {LOCK_TTL_SECS} s"
+                        return
 
         thread = threading.Thread(target=heartbeat, name="lock-heartbeat", daemon=True)
         thread.start()
@@ -1302,9 +1317,10 @@ class Transport:
             yield
         finally:
             stop.set()
-            thread.join(timeout=5)
-            self.lock_fence = None
-            self.lock_deadline = None
+            thread.join(timeout=LOCK_HEARTBEAT_JOIN_SECS)
+            with guard:
+                self.lock_fence = None
+                self.lock_deadline = None
             try:
                 with self.timings.phase("unlock"):
                     # LOCK_CLEAN only when every fenced step is known to have ended: the next acquire
@@ -5119,14 +5135,26 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Saved now: a collect that fails on a held result would otherwise leave the marker on
         # disk, and every later run would skip gold, the one thing that can admit the host.
         persist()
+    def others_submitting(inventory, journals):
+        """The job ids `inventory` has mid-submission, all another plan's (see the allocation
+        check below): this plan's own, or one no journal names, is the uncertainty error."""
+        jobs = inventory.get("jobs") if isinstance(inventory.get("jobs"), dict) else {}
+        plans_of = {record["job"]["id"]: record.get("plan") for record in journals}
+        found = sorted(job_id for job_id, job in jobs.items()
+                       if isinstance(job, dict) and job.get("stage") == "submitting")
+        require(not any(plans_of.get(job_id) in (None, config["plan"]) for job_id in found),
+                "uncertain server submission blocks fresh allocation")
+        return found
+
     gold_demand = gold_inventory = None
+    gold_records = records
     gold_admitted = admission is None
     if admission is not None and not drain and not after_gold and config.get("gold_onboarding"):
         # Gold units take room under the global cap as a refill does: one plan at a time (#1836),
         # counted from every plan's work as it stands once the lock is held.
         gold_admitted = admission.acquire()
         if gold_admitted:
-            gold_demand, _, _, _, gold_inventory = fresh_room()
+            gold_demand, _, _, gold_records, gold_inventory = fresh_room()
     if gold_admitted and not drain and not after_gold and config.get("gold_onboarding"):
         # The same caps and the same retained backlog the refill below counts, from the same
         # status. Without status there is no room for gold units (promotion still runs); the
@@ -5144,12 +5172,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             else:
                 demand, counted = gold_demand, gold_inventory
             room = global_room(caps, demand, other_app_workunits(counted, caps["app"]) or 0)
+            # Gold units are new workunits too: while another plan's submit is in flight the cap's
+            # view is short, so none are issued (promotion, and a native cleanup pass, go on).
+            if others_submitting(counted, gold_records):
+                room = 0
 
             def recount():
                 # After a native cleanup-only pass at the cap (#1780): the room as a fresh
                 # inventory has it, once the superseded units it cancelled are out of it.
                 try:
                     fresh = transport.inventory()
+                    if others_submitting(fresh, gold_records):
+                        return 0
                     fresh_pending = set(fresh["pending_jobs"])
                     left, lost = retained_backlog(config, records, owned, selected, fresh_pending, conflicts)
                     flying = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])
@@ -5349,8 +5383,16 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # app unsent; the room the retained backlog takes is counted either way.
     backlog_open = bool(backlog_refill_when_empty and has_ocr_attribution and ocr_unsent == 0)
 
-    uncertain = any(job["stage"] == "submitting" for job in server.values())
-    require(not uncertain, "uncertain server submission blocks fresh allocation")
+    # A job mid-submission (#661): this plan's, or one no journal names, is an uncertain
+    # submission and stops the tick. Another plan's is that plan's submit in flight while this
+    # one read the inventory (plans tick side by side, #1690): its workunits may not be counted
+    # yet, so the global cap's view is short, but nothing of this plan's is uncertain. This tick
+    # allocates nothing fresh then, unless the admission lock's fresh inventory (taken after that
+    # submit, #1836) shows none in flight (29 Nov: native-feed-7 failed on queue-feed-13's submits).
+    journal_plans = {record["job"]["id"]: record.get("plan") for record in records}
+    submitting = sorted(job_id for job_id, job in server.items() if job["stage"] == "submitting")
+    require(not any(journal_plans.get(job_id) in (None, config["plan"]) for job_id in submitting),
+            "uncertain server submission blocks fresh allocation")
     kept_out = native_spot_kept_out(config, state)
     held = sum(not settled(record) and record["job"]["id"] not in kept_out and
                bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
@@ -5417,11 +5459,33 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
+    # Another plan's submit in flight (above): checked again on the admission lock's fresh
+    # inventory and journals when there are, whatever the first read showed, since another
+    # plan may have begun submitting since. This plan's own or an unnamed job submitting there is
+    # the uncertainty it always was; another plan's defers every new workunit this tick (claims,
+    # exports, submits and spot replays), and collection and the reports go on.
+    plans_of, deferred = journal_plans, submitting
+    if admission is not None and admitted and isinstance(room_inventory.get("jobs"), dict):
+        plans_of = {record["job"]["id"]: record.get("plan") for record in records}
+        deferred = sorted(job_id for job_id, job in room_inventory["jobs"].items()
+                          if isinstance(job, dict) and job.get("stage") == "submitting")
+        require(not any(plans_of.get(job_id) in (None, config["plan"]) for job_id in deferred),
+                "uncertain server submission blocks fresh allocation")
+    if submitting or deferred:
+        print(json.dumps({"event": "boinc_batch_other_plan_submitting", "schema_version": 1,
+                          "plan": config["plan"], "jobs": len(submitting), "still": len(deferred),
+                          "plans": sorted({str(plans_of.get(job_id, journal_plans.get(job_id)))[:64]
+                                           for job_id in (deferred or submitting)}),
+                          "message": "another plan's submit was in flight at the inventory: "
+                                     + ("no new work this tick" if deferred else
+                                        "the admission inventory shows it done, allocation goes on")},
+                         sort_keys=True), file=sys.stderr, flush=True)
+    allocating = admitted and not deferred
     if feed and admitted:
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
-    if admitted and target and (not held or backlog_open) and not drain and not gold_holds and not native_paused:
+    if allocating and target and (not held or backlog_open) and not drain and not gold_holds and not native_paused:
         if free > 0 and not journal_capped:
             if feed:
                 feed.settled_messages = settled_messages(
@@ -5645,7 +5709,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         spot_retained = max(0, retained + len(reserved)
                             - sum(not settled(record) and record["job"]["id"] in kept_out_now
                                   and record["job"]["id"] not in room_pending for record in records))
-        spot_room = 0 if drain or not admitted or state.get("native_paused") else (
+        spot_room = 0 if drain or not allocating or state.get("native_paused") else (
             100 if spot_cap is None else spot_cap - room_workunits - spot_retained)
         try:
             # The other plans' units as the inventory the room is counted from has them (the one
@@ -5688,7 +5752,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Retained work as the pre-submit inventory has it: what this tick submitted was part of it,
         # so it is counted once, and a tick that submitted nothing still counts what waits.
         uncollected, missing = retained_backlog(config, records, owned, selected, room_pending, conflicts)
-        room = 0 if drain or not admitted else max(0, global_room(
+        room = 0 if drain or not allocating else max(0, global_room(
             cohort_info, room_in_flight + uncollected + len(missing), room_other))
         try:
             container_step = container_spot_step(config, state, transport, now, submit_room=room,
