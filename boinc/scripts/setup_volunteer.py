@@ -174,11 +174,15 @@ def profile(service, data_dir, image, uid, job_toml=None, job_tomls=None, ocr_no
         job_args += f" --ocr-node-uid={uid}"
     if dedicated_node:
         job_args += f" --dedicated-node-uid={uid}"
+    # Our own nodes retry a failed start instead of staying down: on 28 Nov 2026 a slow rootless
+    # Podman at boot made the preflight time out and left a GPU node idle for 6.5 h. A
+    # volunteer's client still fails closed and waits for its owner.
+    retry_unit = "StartLimitIntervalSec=0\n" if ocr_node or dedicated_node else ""
     dropin = f"""# Managed by boinc/scripts/setup_volunteer.py. See docs/boinc/volunteer/README.md.
 [Unit]
 Requires=user@{uid}.service
 After=user@{uid}.service
-
+{retry_unit}
 [Service]
 Environment=HOME={data_dir}
 Environment=XDG_RUNTIME_DIR=/run/{runtime}
@@ -200,7 +204,7 @@ UnsetEnvironment=INVOCATION_ID
 ExecStartPre=/usr/bin/python3 {preflight} --data-dir={data_dir} --image={image} --service={service}{job_args}
 """
     if ocr_node or dedicated_node:
-        dropin += f"Slice=user-{uid}.slice\nNice=19\nIOSchedulingClass=idle\n"
+        dropin += f"Slice=user-{uid}.slice\nNice=19\nIOSchedulingClass=idle\nRestart=on-failure\nRestartSec=60\n"
     # Separate, service-selected config; do not replace a user's global Podman configuration.
     containers = f'[engine]\ncgroup_manager="systemd"\nconmon_cgroup="pod"\nimage_copy_tmp_dir="{data_dir}/usnm-podman-tmp"\n'
     storage = f'[storage]\ndriver="overlay"\nrunroot="/run/{runtime}/containers"\ngraphroot="{data_dir}/usnm-podman-storage"\n'
