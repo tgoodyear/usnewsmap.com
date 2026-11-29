@@ -25,7 +25,7 @@ import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 
-from feed_status import APP_NAMES, MAX_AGE, NO_PROVEN_CLIENTS, TICK_FAILURE_SAME_S, atomic_json
+from feed_status import APP_NAMES, MAX_AGE, NO_PROVEN_CLIENTS, NO_SUCCESS_S, TICK_FAILURE_SAME_S, atomic_json
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 8000
@@ -1514,7 +1514,10 @@ def controller(unit, maintenance=(), fresh_s=900):
     # failures leave the journal window and its count fall, so stale history is unknown, not healthy.
     last_run = max((t for t, _ in runs.values()), default=None)
     failed = status.get("Result") != "success"
-    if failed and last_run is not None and time.time() - last_run <= fresh_s:
+    # A failed newest run stays evidence through the evaluator's recovery wait (feed_status.
+    # failed_and_waited: NO_SUCCESS_S from the failure) and a quarter of an hour past it, so a
+    # failure nothing follows fires controller_tick rather than going unknown at fresh_s.
+    if failed and last_run is not None and time.time() - last_run <= max(fresh_s, FAILURE_EVIDENCE_S):
         return {"ok": False, "seconds": max(0, end - start), "finished_at": int(time.time())} | failures
     if failed or latest is None or time.time() - latest["finished_at"] > fresh_s:
         paused = paused_by(maintenance, unit)
@@ -1526,6 +1529,7 @@ def controller(unit, maintenance=(), fresh_s=900):
     return latest | failures
 
 
+FAILURE_EVIDENCE_S = NO_SUCCESS_S + 900
 # A file here pauses the controller checks on purpose (a deploy, a hand-run upkeep). /run is cleared
 # on reboot, so a forgotten marker cannot pause them for good; it counts for MAINTENANCE_MARKER_S.
 MAINTENANCE_MARKER = Path("/run/usnm-controller-maintenance")

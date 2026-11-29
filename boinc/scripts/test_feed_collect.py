@@ -798,6 +798,26 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(next(c for c in document["checks"]
                                       if c["code"] == "controller_tick")["state"], expected)
 
+    def test_a_failure_nothing_follows_stays_evidence_through_the_wait_and_then_fires(self):
+        # Review: one failed main tick and no run after it. Past the 900 s freshness the source
+        # used to go unknown (controller_tick unknown, `collection` alerting during the wait);
+        # it is kept through the 30-minute wait and fires when that runs out, then goes unknown.
+        failure = {"event": "boinc_batch_failure", "schema_version": 1, "error": "handoff/claim failed",
+                   "timings": {"tick_seconds": 572}}
+        status = {"SubState": "failed", "Result": "exit-code"}
+        for age, expected in ((1000, "healthy"), (1799, "healthy"), (1800, "firing"), (2699, "firing")):
+            with self.subTest(age=age):
+                tick = self.observe([(NOW - age, {**failure, "at": NOW - age})], **status)
+                self.assertEqual((tick["ok"], tick["failed_in_a_row"]), (False, 1))
+                document = {"schema_version": 1, "source": "controller", "observed_at": NOW, "tick": tick}
+                C.fresh(document, NOW, "controller")
+                checks, _ = F.evaluate({"tick": tick}, {}, NOW, 1000, "boot", "cfg")
+                # Judged, never unknown, so the controller adds nothing to `collection`.
+                state = {c["code"]: c["state"] for c in checks["checks"]}
+                self.assertEqual(state["controller_tick"], expected)
+        with self.assertRaises(C.NoRecentTick):
+            self.observe([(NOW - 2701, {**failure, "at": NOW - 2701})], **status)
+
     def test_a_plan_skipped_since_its_failure_waits_for_its_next_real_tick(self):
         # 28 Nov: native-feed-7 failed once, then every run was skipped for a held-page archive.
         # Those runs exited 0 without a tick line: the failure stayed newest, none succeeded in the
