@@ -840,6 +840,8 @@ ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collec
 # The local expiring lock (--local-lock, #1367): the BOINC host holds the record, the controller
 # renews it every LOCK_HEARTBEAT_SECS, and a record unrenewed for LOCK_TTL_SECS is free.
 LOCK_HEARTBEAT_SECS = 30
+# How long the end of a tick waits for a renewal in flight before giving the lock up anyway.
+LOCK_HEARTBEAT_JOIN_SECS = 5
 LOCK_TTL_SECS = 300
 # The controller stops dispatching this long before the lease could lapse, covering a step
 # already in flight and clock rounding; the host's clock decides, this one is conservative.
@@ -1279,7 +1281,12 @@ class Transport:
                     "handoff", "lock-renew",
                     {"LOCK_HOLDER": holder, "LOCK_GENERATION": generation, "LOCK_TTL": LOCK_TTL_SECS})
                 # An attempt may not outlast the lease: cap it by the time left on it.
-                lease_end = self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS
+                # None once the tick has given the lock up: a renewal that ran past the tick's
+                # join must not touch it again (29 Nov: a TypeError here after a slow lock-renew).
+                deadline = self.lock_deadline
+                if deadline is None:
+                    return
+                lease_end = deadline + LOCK_DISPATCH_MARGIN_SECS
                 timeout = max(1, min(timeout, int(lease_end - started)))
                 try:
                     done = subprocess.run(argv, check=False, text=True, stdout=subprocess.PIPE,
@@ -1287,6 +1294,8 @@ class Transport:
                     ok, why = done.returncode == 0, done.stderr
                 except (OSError, subprocess.SubprocessError) as error:
                     ok, why = False, str(error)
+                if self.lock_deadline is None:
+                    return
                 if ok:
                     self.lock_deadline = started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
                 elif "lock moved on" in why or "lock expired" in why:
@@ -1302,7 +1311,7 @@ class Transport:
             yield
         finally:
             stop.set()
-            thread.join(timeout=5)
+            thread.join(timeout=LOCK_HEARTBEAT_JOIN_SECS)
             self.lock_fence = None
             self.lock_deadline = None
             try:
@@ -5349,8 +5358,16 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # app unsent; the room the retained backlog takes is counted either way.
     backlog_open = bool(backlog_refill_when_empty and has_ocr_attribution and ocr_unsent == 0)
 
-    uncertain = any(job["stage"] == "submitting" for job in server.values())
-    require(not uncertain, "uncertain server submission blocks fresh allocation")
+    # A job mid-submission (#661): this plan's, or one no journal names, is an uncertain
+    # submission and stops the tick. Another plan's is that plan's submit in flight while this
+    # one read the inventory (plans tick side by side, #1690): its workunits may not be counted
+    # yet, so the global cap's view is short, but nothing of this plan's is uncertain. This tick
+    # allocates nothing fresh then, unless the admission lock's fresh inventory (taken after that
+    # submit, #1836) shows none in flight (29 Nov: native-feed-7 failed on queue-feed-13's submits).
+    journal_plans = {record["job"]["id"]: record.get("plan") for record in records}
+    submitting = sorted(job_id for job_id, job in server.items() if job["stage"] == "submitting")
+    require(not any(journal_plans.get(job_id) in (None, config["plan"]) for job_id in submitting),
+            "uncertain server submission blocks fresh allocation")
     kept_out = native_spot_kept_out(config, state)
     held = sum(not settled(record) and record["job"]["id"] not in kept_out and
                bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
@@ -5417,6 +5434,19 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
+    if submitting:
+        fresh_jobs = room_inventory.get("jobs") if admission is not None and admitted else None
+        still = (sorted(job_id for job_id, job in fresh_jobs.items() if job.get("stage") == "submitting")
+                 if isinstance(fresh_jobs, dict) else submitting)
+        if still:
+            free = 0
+        print(json.dumps({"event": "boinc_batch_other_plan_submitting", "schema_version": 1,
+                          "plan": config["plan"], "jobs": len(submitting), "still": len(still),
+                          "plans": sorted({str(journal_plans.get(job_id))[:64] for job_id in submitting}),
+                          "message": "another plan's submit was in flight at the inventory: "
+                                     + ("no fresh allocation this tick" if still else
+                                        "the admission inventory shows it done, allocation goes on")},
+                         sort_keys=True), file=sys.stderr, flush=True)
     if feed and admitted:
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))

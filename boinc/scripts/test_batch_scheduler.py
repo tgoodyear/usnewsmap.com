@@ -524,6 +524,50 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(self.fake.actions), actions)
         self.assertEqual(len(self.state["selected"]), 2)
 
+    def other_plan_submitting(self):
+        row = record("sibling-page", 900, "submitting")
+        row["plan"] = "queue-feed-13"
+        self.fake.rows.append(row)
+        self.fake.jobs[row["job"]["id"]] = {"stage": "submitting", "spool": None}
+        return row
+
+    def test_another_plans_submit_in_flight_defers_allocation_without_failing(self):
+        # 29 Nov: native-feed-7 read the inventory while queue-feed-13 was submitting, and failed
+        # with "uncertain server submission". Another plan's submit isn't this plan's uncertainty:
+        # the tick goes on and allocates nothing fresh, as the global cap's view is short.
+        self.other_plan_submitting()
+        event = self.tick()
+        self.assertEqual([a for a in self.fake.actions if a[0] in ("export", "submit")], [])
+        self.assertEqual(event["plan"], self.config["plan"])
+        # Once it is submitted, the next tick allocates as usual.
+        for job in self.fake.jobs.values():
+            job["stage"] = "submitted"
+        self.tick()
+        self.assertTrue(any(a[0] == "export" for a in self.fake.actions))
+
+    def test_the_admission_inventory_lets_allocation_go_on_once_the_other_submit_is_done(self):
+        row = self.other_plan_submitting()
+        fake = self.fake
+
+        class Admitted:
+            waited = 0.0
+
+            def acquire(self):
+                fake.jobs[row["job"]["id"]]["stage"] = "submitted"  # the other plan's submit finished
+                row["stage"] = "submitted"
+                return True
+
+            def release(self):
+                pass
+
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=Admitted())
+        self.assertTrue(any(a[0] == "export" for a in self.fake.actions))
+
+    def test_a_submitting_job_no_journal_names_is_still_uncertain(self):
+        self.fake.jobs["0" * 63 + "9"] = {"stage": "submitting", "spool": None}
+        with self.assertRaisesRegex(ValueError, "uncertain server submission"):
+            self.tick()
+
     def test_interrupted_pull_reserved_server_record_can_resume(self):
         self.fake.rows = [record(self.config["pages"][0]["page"], 1)]
         self.fake.jobs["0" * 63 + "1"] = {"stage": "reserved", "spool": None}
@@ -6744,6 +6788,40 @@ class PlanScopeTransportTests(unittest.TestCase):
         names = {args[args.index("--blob-name") + 1] for args in calls if args[0] == "lease"}
         self.assertEqual(names, {"scheduler/plans/native-feed-9/controller.lock"})
         self.assertEqual([args[1] for args in calls if args[0] == "lease"], ["acquire", "release"])
+
+    def test_a_renewal_still_running_when_the_lock_is_given_up_ends_quietly(self):
+        # 29 Nov: a lock-renew outlasted the tick's join; the tick then gave the lock up, and the
+        # renewal's failure read the cleared deadline: a TypeError in the heartbeat thread.
+        transport = self.transport(local_lock=True, ssh_reads=True)
+        renewing, finish = threading.Event(), threading.Event()
+        errors = []
+
+        def run(argv, label, **kwargs):
+            return json.dumps({"generation": 4}) if label == "handoff/lock-acquire" else ""
+
+        def slow_renew(argv, **kwargs):
+            renewing.set()
+            finish.wait(5)
+            return subprocess.CompletedProcess(argv, 1, "", "renew timed out")
+
+        hook = threading.excepthook
+        threading.excepthook = lambda args: errors.append(args.exc_value)
+        try:
+            with patch.object(transport, "run", side_effect=run), \
+                    patch.object(batch, "LOCK_HEARTBEAT_SECS", 0.01), \
+                    patch.object(batch, "LOCK_HEARTBEAT_JOIN_SECS", 0.05), \
+                    patch.object(batch.subprocess, "run", side_effect=slow_renew):
+                with transport.lock():
+                    renewing.wait(5)
+                threads = [t for t in threading.enumerate() if t.name == "lock-heartbeat"]
+                finish.set()
+                for thread in threads:
+                    thread.join(5)
+        finally:
+            threading.excepthook = hook
+        self.assertTrue(threads)
+        self.assertEqual(errors, [])
+        self.assertIsNone(transport.lock_deadline)
 
     def test_local_lock_and_ssh_reads_keep_each_plans_own_lock_record(self):
         transport = self.transport(local_lock=True, ssh_reads=True)
