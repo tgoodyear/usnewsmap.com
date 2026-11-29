@@ -23,6 +23,10 @@ pub struct Row {
     pub loc_reads: u64,
     pub our_reads: u64,
     pub pages_multi: u64,
+    /// Pages with a check-site line or word reading of ours; null when not
+    /// looked up.
+    #[serde(default)]
+    pub line_pages: Option<u64>,
     pub reads_per_page: Option<f64>,
     pub first_year: Option<i32>,
     pub last_year: Option<i32>,
@@ -33,6 +37,11 @@ pub struct Table {
     pub schema: u32,
     pub generated_at: String,
     pub release: String,
+    /// `page_language` (each page under each language detected on it) or
+    /// `title_language` (its title's catalog languages); absent in older
+    /// tables, which counted the title's first language.
+    #[serde(default)]
+    pub counted_by: Option<String>,
     /// Japanese-OCR pages marked without LoC text that may have it from
     /// another batch: their LoC read is not counted.
     #[serde(default)]
@@ -61,6 +70,12 @@ pub fn parse(body: &[u8]) -> anyhow::Result<Table> {
     ensure!(t.languages.len() <= MAX_ROWS, "too many languages");
     ensure!(plain(&t.release, 64), "release name");
     ensure!(plain(&t.generated_at, 32), "generated_at");
+    ensure!(
+        t.counted_by
+            .as_deref()
+            .is_none_or(|c| c == "page_language" || c == "title_language"),
+        "counted_by"
+    );
     for r in &t.languages {
         ensure!(
             r.code.len() == 3 && r.code.bytes().all(|b| b.is_ascii_lowercase()),
@@ -70,6 +85,11 @@ pub fn parse(body: &[u8]) -> anyhow::Result<Table> {
         ensure!(
             r.pages_multi <= r.pages,
             "{}: more pages read twice than pages",
+            r.code
+        );
+        ensure!(
+            r.line_pages.is_none_or(|n| n <= r.pages),
+            "{}: more pages with line readings than pages",
             r.code
         );
         if let Some(x) = r.reads_per_page {
@@ -149,6 +169,20 @@ pub(crate) mod tests {
         assert!(parse(&serde_json::to_vec(&d).unwrap()).is_err());
         let mut d = document();
         d["schema"] = serde_json::json!(2);
+        assert!(parse(&serde_json::to_vec(&d).unwrap()).is_err());
+    }
+
+    #[test]
+    fn line_pages_and_counted_by_are_checked() {
+        let mut d = document();
+        d["counted_by"] = serde_json::json!("page_language");
+        d["languages"][0]["line_pages"] = serde_json::json!(52);
+        let t = parse(&serde_json::to_vec(&d).unwrap()).unwrap();
+        assert_eq!(t.languages[0].line_pages, Some(52));
+        d["languages"][0]["line_pages"] = serde_json::json!(200000);
+        assert!(parse(&serde_json::to_vec(&d).unwrap()).is_err());
+        let mut d = document();
+        d["counted_by"] = serde_json::json!("<b>");
         assert!(parse(&serde_json::to_vec(&d).unwrap()).is_err());
     }
 

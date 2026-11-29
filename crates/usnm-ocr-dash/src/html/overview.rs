@@ -677,10 +677,19 @@ fn languages(v: &View, o: &mut String) {
     };
     let _ = write!(
         o,
-        "<p>Each page counts under its newspaper's first catalog language. A read is one OCR text of a page: \
-         the Library's, where it has one, and each distinct reading of ours. Release {}, counted {}. \
+        "<p>{} A read is one OCR text of a whole page: the Library's, where it has one, and each distinct \
+         reading of ours. Line readings are lines and words of ours that volunteers check on \
+         check.usnewsmap.com, not whole-page reads. Release {}, counted {}. \
          Select a column's heading to sort by it.</p>\
          <table class=\"languages sortable\" id=\"languages-table\"><thead><tr>",
+        match t.counted_by.as_deref() {
+            Some("page_language") => {
+                "Each page counts under each language found on it, so a bilingual page counts twice \
+                 and the rows add up to more than the collection."
+            }
+            Some("title_language") => "Each page counts under each of its newspaper's catalog languages.",
+            _ => "Each page counts under its newspaper's first catalog language.",
+        },
         esc(&t.release),
         esc(&t.generated_at),
     );
@@ -690,6 +699,7 @@ fn languages(v: &View, o: &mut String) {
         ("Pages", false),
         ("Pages with more than one read", false),
         ("Reads per page", false),
+        ("Pages with line readings", false),
         ("First year", false),
         ("Last year", false),
     ]
@@ -716,7 +726,7 @@ fn languages(v: &View, o: &mut String) {
             o,
             "<tr><td>{}</td><td class=\"r\" data-v=\"{}\">{}</td><td class=\"r\" data-v=\"{}\">{}</td>\
              <td class=\"r\" data-v=\"{}\">{}</td><td class=\"r\" data-v=\"{}\">{}</td>\
-             <td class=\"r\" data-v=\"{}\">{}</td></tr>",
+             <td class=\"r\" data-v=\"{}\">{}</td><td class=\"r\" data-v=\"{}\">{}</td></tr>",
             esc(&r.language),
             r.pages,
             int(r.pages),
@@ -724,6 +734,8 @@ fn languages(v: &View, o: &mut String) {
             int(r.pages_multi),
             num(r.reads_per_page.map(|x| x.to_string())),
             num(rpp),
+            num(r.line_pages.map(|n| n.to_string())),
+            num(r.line_pages.map(int)),
             num(r.first_year.map(|y| y.to_string())),
             num(r.first_year.map(|y| y.to_string())),
             num(r.last_year.map(|y| y.to_string())),
@@ -770,7 +782,7 @@ mod tests {
         let mut o = String::new();
         languages(&v, &mut o);
         assert!(o.contains("<table class=\"languages sortable\" id=\"languages-table\">"));
-        assert_eq!(o.matches("<button type=\"button\" data-sort=").count(), 6);
+        assert_eq!(o.matches("<button type=\"button\" data-sort=").count(), 7);
         assert!(o.contains("<th class=\"r\" aria-sort=\"descending\"><button type=\"button\" data-sort=\"number\">Pages</button></th>"));
         assert!(o.contains("data-v=\"115334\">115,334</td>"));
         assert!(o.contains("data-v=\"1886\">1886</td>"));
