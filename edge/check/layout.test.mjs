@@ -631,7 +631,8 @@ test("Neither matches puts the cursor in the suggestion box, and key 3 doesn't t
 
 test("the suggestion box offers fraction buttons that insert at the cursor and keep the box focused", () => {
   assert.match(appJs, /const INSERT_CHARS = \["½", "¼", "¾", "⅓", "⅔", "⅛", "⅜", "⅝", "⅞"\];/);
-  assert.match(appJs, /const chars = Array\.isArray\(cfg\.insert_chars\) \? cfg\.insert_chars : INSERT_CHARS;/);
+  // a set served inside another language's page without a list of its own (en-read on /en) takes the page's
+  assert.match(appJs, /const chars = Array\.isArray\(cfg\.insert_chars\) \? cfg\.insert_chars\s*: pageCfg && Array\.isArray\(pageCfg\.insert_chars\) \? pageCfg\.insert_chars : INSERT_CHARS;/);
   assert.match(appJs, /b\.addEventListener\("pointerdown", \(e\) => e\.preventDefault\(\)\);/, "the box keeps focus (and a phone its keyboard)");
   assert.match(appJs, /input\.setRangeText\(ch, at, to, "end"\);\s*suggestDraft = input\.value;/, "inserted at the cursor and kept through a re-render");
   // a save in flight locks the box, even one drawn again during it (letter names toggled)

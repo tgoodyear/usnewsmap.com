@@ -866,7 +866,9 @@ function suggestBox(t) {
   // several code points (a letter with its points), and one that starts with a combining mark is drawn on a dotted circle and
   // named from `marks`. The buttons stay hidden behind a keyboard button until asked for, and this browser remembers the choice.
   // pointerdown is cancelled on every one, so the box keeps focus and a phone keeps its keyboard up.
-  const chars = Array.isArray(cfg.insert_chars) ? cfg.insert_chars : INSERT_CHARS;
+  // A set served inside another language's page (en-read on /en, de-read on /de) without a list of its own takes the page's.
+  const chars = Array.isArray(cfg.insert_chars) ? cfg.insert_chars
+    : pageCfg && Array.isArray(pageCfg.insert_chars) ? pageCfg.insert_chars : INSERT_CHARS;
   let pad = null, toggle = null;
   if (chars.length) {
     pad = document.createElement("div"); pad.className = "suggest-chars"; pad.id = "suggest-chars"; pad.setAttribute("role", "group"); pad.setAttribute("aria-label", "Insert a character");

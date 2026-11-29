@@ -50,7 +50,14 @@
     "ת",
     "׳",
     "״",
-    "־"
+    "־",
+    "¢",
+    "½",
+    "¼",
+    "¾",
+    "⅓",
+    "⅔",
+    "⅛"
   ],
   "intro": "These words come from Yiddish dailies printed in New York from 1910 to 1953: Der Morgen Zshurnal, the Yidishes Tageblatt and Der Tog. Yiddish is written in Hebrew letters, right to left. Marks on a letter count, so אַ and א are different letters. The joined letter װ prints the same as two letters וו, so they count as the same and are never highlighted (likewise ײ and ױ). Our quality check rated these pages heavily damaged, so many words are worn or badly printed.",
   "marks": {
