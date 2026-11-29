@@ -736,14 +736,14 @@ class ControllerSignalsTest(unittest.TestCase):
             self.assertEqual((checks[code]["state"], checks[code]["cause"]), ("unknown", "source:controller"))
         self.assertEqual(checks["collection"]["uncovered"], 0)
 
-    def test_a_cap_fires_at_85_percent_and_names_the_worst(self):
-        self.tick["caps"] = {"claims": {"count": 8100, "limit": 10000},
-                             "dispatch_journals": {"count": 8499, "limit": 10000}}
+    def test_a_cap_fires_at_92_percent_and_names_the_worst(self):
+        self.tick["caps"] = {"claims": {"count": 8800, "limit": 10000},
+                             "dispatch_journals": {"count": 9199, "limit": 10000}}
         checked = self.checks()["controller_cap"]
-        self.assertEqual((checked["state"], checked["cap"], checked["percent"]), ("healthy", "dispatch_journals", 85.0))
-        self.tick["caps"]["dispatch_journals"]["count"] = 8500
+        self.assertEqual((checked["state"], checked["cap"], checked["percent"]), ("healthy", "dispatch_journals", 92.0))
+        self.tick["caps"]["dispatch_journals"]["count"] = 9200
         checked = self.checks(60)["controller_cap"]
-        self.assertEqual((checked["state"], checked["percent"]), ("firing", 85.0))
+        self.assertEqual((checked["state"], checked["percent"]), ("firing", 92.0))
         self.tick["caps"]["bridge_journals"] = {"count": 9608, "limit": 10000}
         checked = self.checks(120)["controller_cap"]
         self.assertEqual((checked["state"], checked["cap"], checked["percent"]), ("firing", "bridge_journals", 96.1))
