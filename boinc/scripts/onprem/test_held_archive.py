@@ -530,6 +530,43 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
         self.assertEqual(subprocess.run(["flock", "-n", str(tick), "true"]).returncode, 0)
 
+    def test_bridge_unpaused_lets_the_controller_go_before_each_bridge(self):
+        # 29 Nov: the bridge step was about two thirds of a batch's pause. With --bridge-unpaused
+        # only the dispatch runs paused; the bridge runs while the controller ticks.
+        (self.root / "left").write_text("5")
+        tick = self.root / "tick.lock"
+        done = self.run_archive("--max-batches", "2", "--gap-mins", "1", "--bridge-unpaused",
+                                "--tick-lock", str(tick), FAKE_PROBE="1", FAKE_TICK_LOCK=str(tick),
+                                USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        log = self.log()
+        timer, service = ("systemctl stop usnm-boinc-priority-controller@main.timer",
+                          "systemctl start --no-block usnm-boinc-priority-controller@main.service")
+        applies = [i for i, line in enumerate(log) if line.startswith("tool ") and "--apply" in line]
+        steps = [i for i, line in enumerate(log) if line.startswith("step ")]
+        stops = [i for i, line in enumerate(log) if line == timer]
+        starts = [i for i, line in enumerate(log) if line == service]
+        # A pause for each dispatch and one for the closing dry run; the controller starts after
+        # each dispatch, before its bridge, and once at the end.
+        self.assertEqual((len(stops), len(starts)), (3, 3), log)
+        for n in range(2):
+            self.assertLess(stops[n], applies[n], log)
+            self.assertLess(applies[n], starts[n], log)
+            self.assertLess(starts[n], steps[n], log)
+            # Only the run lock is held while the bridge runs, and the gap file says so.
+            self.assertEqual(log[starts[n] + 1:starts[n] + 5],
+                             ["gap file present", "archive lock free", "run lock held", "tick lock free"], log)
+        self.assertLess(steps[1], stops[2], log)
+        self.assertFalse(Path(f"{self.root / 'lock'}.gap").exists())
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        self.assertEqual(subprocess.run(["flock", "-n", str(tick), "true"]).returncode, 0)
+
+    def test_bridge_unpaused_needs_a_gap(self):
+        done = self.run_archive("--bridge-unpaused")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("--bridge-unpaused needs --gap-mins", done.stderr)
+
     TICK = "systemctl start usnm-boinc-priority-controller@main.service"
     STOP = "systemctl stop usnm-boinc-priority-controller@main.timer"
 
