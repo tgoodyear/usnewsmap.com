@@ -925,6 +925,36 @@ impl ObjectStore for ObservedStore {
 }
 
 #[tokio::test]
+async fn an_export_of_500_pages_from_one_batch_reserves_them_all() {
+    // 29 Nov: an export step takes up to 500 pages; its cohort reservation takes them all.
+    let fx = Fixture::new("eng").await;
+    fx.cohort(500, 0);
+    let ids = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 500);
+    assert_eq!(
+        ledger::load(fx.stores.curated.as_ref())
+            .await
+            .unwrap()
+            .queued
+            .len(),
+        500
+    );
+    for id in ids {
+        assert_eq!(
+            usnm_boinc::load(&fx.options.root, &id).unwrap().stage,
+            Stage::Reserved
+        );
+    }
+}
+
+#[tokio::test]
 async fn cohort_filters_unrelated_pages_and_reads_snapshot_and_ledger_once() {
     let fx = Fixture::new("eng").await;
     fx.cohort(3, 1000);
