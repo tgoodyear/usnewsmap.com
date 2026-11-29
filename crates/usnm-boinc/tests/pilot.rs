@@ -2944,6 +2944,90 @@ mod queue_feed {
         assert!(queue.peek(PRIORITY, 32).await.unwrap().is_empty());
     }
 
+    /// Forwards to a queue and records each lease [`claim::pull`] asks `extend` for.
+    #[derive(Debug)]
+    struct RecordingQueue {
+        inner: Arc<dyn usnm_store::queue::Queue>,
+        extends: std::sync::Mutex<Vec<Duration>>,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for RecordingQueue {
+        async fn receive(
+            &self,
+            queue: &str,
+            visibility: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            self.inner.receive(queue, visibility).await
+        }
+        async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.delete(msg).await
+        }
+        async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+            self.inner.send(queue, text).await
+        }
+        async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+            self.inner.approximate_count(queue).await
+        }
+        async fn peek(&self, queue: &str, n: u32) -> anyhow::Result<Vec<String>> {
+            self.inner.peek(queue, n).await
+        }
+        async fn release(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.release(msg).await
+        }
+        async fn extend(
+            &self,
+            msg: &usnm_store::queue::Received,
+            visibility: Duration,
+        ) -> anyhow::Result<usnm_store::queue::Received> {
+            self.extends.lock().unwrap().push(visibility);
+            self.inner.extend(msg, visibility).await
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_hides_ask_for_five_minutes_or_an_hour() {
+        // The lease each wait asks for, not only that the message is hidden: it was received
+        // with an hour's lease, so a missing extend would look the same from the queue.
+        assert_eq!(claim::PRIORITY_NO_SCAN_HIDE, Duration::from_secs(300));
+        assert_eq!(claim::PRIORITY_UNTRUSTED_HIDE, Duration::from_secs(3600));
+        let eng: BTreeSet<String> = ["eng".to_string()].into();
+        for (cached, languages, why, secs) in [
+            (false, None, "no_cached_scan", 300),
+            (true, Some(&eng), "untrusted_language", 3600),
+        ] {
+            let mut f = fed(cached).await;
+            let recording = Arc::new(RecordingQueue {
+                inner: f.fx.stores.queue.clone(),
+                extends: Default::default(),
+            });
+            f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
+            f.fx.stores
+                .queue
+                .send(PRIORITY, &f.message.encode())
+                .await
+                .unwrap();
+            let report = pull_options(
+                &f,
+                &f.fx.tmp.path().join("claims"),
+                languages,
+                &claim::Options {
+                    queues: vec![PRIORITY.into()],
+                    max: 1,
+                    max_receives: 1,
+                    lease: Duration::from_secs(3600),
+                },
+            )
+            .await;
+            assert_eq!((report.hidden, report.released), (1, 0), "{why}");
+            assert_eq!(report.skipped.get(why), Some(&1), "{why}");
+            assert_eq!(
+                *recording.extends.lock().unwrap(),
+                vec![Duration::from_secs(secs)],
+                "{why}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn priority_does_not_claim_pages_without_cached_scans() {
         let f = fed(false).await;
