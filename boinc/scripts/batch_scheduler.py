@@ -797,8 +797,9 @@ STEP_IDS = 100
 # A tick's claim goes on past a step that took fewer pages than it asked for when that step read
 # a queue to its receive budget (the queue may hold usable pages further back: settled held pages
 # and unusable ones are read past, not claimed), but starts no new step after this many seconds
-# of claiming, so the tick stays well inside its 15 minutes.
-CLAIM_SECONDS = 300
+# of claiming. A claim step takes 30-40 s for up to STEP_IDS pages (29 Nov), so 600 s is room
+# for about MAX_TICK_PAGES; at 300 s a tick never claimed much past 450, whatever its refill cap.
+CLAIM_SECONDS = 600
 # Held claims whose lease a tick renews at most (#2146): one renew step, so a tick spends about
 # a step on it. A plan holds a few hundred claims at a time; with a lease of a day or more and a
 # tick every few minutes, every due claim is renewed long before its lease runs out.
@@ -815,7 +816,10 @@ HELD_PAGES_PREFIX = "scheduler/held-pages/"
 # Pages in one part of a plan's held-pages list: about 7 MB, well inside the reader's 64 MiB a
 # part, so the 200,000 archived pages of each of several plans never make a part it refuses.
 HELD_PAGES_PER_PART = 50000
-MAX_TICK_PAGES = 500
+# 1000 (29 Nov): with the hand-off scans on NVMe a page costs about 2 s of a tick (claim, push,
+# export, submit), so 1000 pages stay well inside controller_tick's hour for a running tick,
+# and the journal soft cap's 1000-journal margin under MAX_JOBS still holds one such tick.
+MAX_TICK_PAGES = 1000
 # --rest-journals: requests at once, and the most changed journals a tick fetches one by one
 # before it takes one az download-batch of all of them (at this rate, a minute's work).
 JOURNAL_REQUESTS = 16
@@ -4883,9 +4887,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 f"--release-container-spot-hold is for {OCR_APP_NAME} plans with {CONTAINER_SPOT_KEY}")
         release_container_spot_hold(state, *release_container_hold, time.time() if now is None else now)
         persist()
-    # Claims, exports and submits per tick (#1447). Collection still takes up to batch_size, so a
-    # shorter tick doesn't leave held results that stop the next refill.
-    refill = config["batch_size"] if refill_cap is None else min(config["batch_size"], refill_cap)
+    # Claims, exports and submits per tick (#1447): batch_size, or --refill-cap, which may also be
+    # larger (up to MAX_TICK_PAGES) without changing the plan's allocation, since batch_size is
+    # in its digest. Collection takes at least as many, so a bigger refill isn't held up by its
+    # own results (collection_backlog), and a smaller one leaves no held results behind.
+    refill = config["batch_size"] if refill_cap is None else refill_cap
+    collect_size = max(config["batch_size"], refill)
     feed = (QueueFeed(config, state, transport, persist, sibling_archived, sibling_claimed)
             if config.get("source") == "queue" else None)
     if feed:
@@ -5213,7 +5220,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     to_collect = []
     # A gold tick collects one step's worth (STEP_IDS): a slow collect on top of gold (615 s on
     # 10 Nov, with blob-store timeouts) would take it past 15 minutes. The next tick takes the rest.
-    collect_limit = min(config["batch_size"], STEP_IDS) if gold_ran else config["batch_size"]
+    collect_limit = min(collect_size, STEP_IDS) if gold_ran else collect_size
     for page, record in owned.items():
         job_id = record["job"]["id"]
         remote = server.get(job_id)
@@ -5975,8 +5982,9 @@ def main(argv=None):
     parser.add_argument("--max-global-pending", type=int, default=None,
                         help="global safety cap on total unassimilated work across all BOINC apps")
     parser.add_argument("--refill-cap", type=int, default=None,
-                        help="claim, export and submit at most this many pages a tick (1-500, in steps of at most 100; never more than "
-                             "batch_size, the default); collection still takes up to batch_size (#1447)")
+                        help=f"claim, export and submit this many pages a tick (1-{MAX_TICK_PAGES}, in steps of at most 100; "
+                             "default batch_size, and above it too without an allocation change); collection takes at "
+                             "least as many, and at least batch_size (#1447)")
     parser.add_argument("--gold-refill-when-empty", action="store_true",
                         help="refill on a gold tick too while BOINC has none of the plan's app unsent "
                              "(per-app server status needed); a gold tick otherwise only collects")
@@ -6162,8 +6170,7 @@ def main(argv=None):
                 "local_lock": args.local_lock, "ssh_reads": args.ssh_reads,
                 "plan_scope": args.plan_scope,
                 "batch_size": config["batch_size"],
-                "refill_cap": (config["batch_size"] if args.refill_cap is None
-                               else min(config["batch_size"], args.refill_cap)),
+                "refill_cap": config["batch_size"] if args.refill_cap is None else args.refill_cap,
             }
             if args.low_watermark is not None or "low_watermark" in config:
                 plan_event["low_watermark"] = (args.low_watermark if args.low_watermark is not None

@@ -2499,10 +2499,23 @@ class QueueModeTests(unittest.TestCase):
                     self.assertEqual(self.fake.actions[collects:],
                                      [("claim", 1), ("export", "test_batch", [message(3)["page"]]),
                                       ("submit", self.fake.rows[-1]["job"]["id"])])
-        # Never more than batch_size.
+        # Above batch_size too (29 Nov): batch_size is in the plan's allocation digest, so the
+        # cap is how a running plan's ticks grow. The cohort's target still bounds the claim.
         self.state, self.fake = {}, QueueFake([message(number) for number in range(1, 8)])
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
-        self.assertEqual((self.fake.actions[0], event["refill_cap"]), (("claim", 2), 2))
+        self.assertEqual(event["refill_cap"], 50)
+        claimed = self.fake.actions[0][1]
+        self.assertGreater(claimed, self.config["batch_size"])
+        # Its results all come in: the next tick collects them all, more than batch_size, so
+        # nothing is left held to stop the refill, and it claims again.
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        self.fake.actions.clear()
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
+        actions = [action[0] for action in self.fake.actions]
+        self.assertGreater(actions.count("collect"), self.config["batch_size"])
+        self.assertEqual(event["collection_backlog"], 0)
+        self.assertIn("claim", actions)
 
     def journal_soft_cap_setup(self):
         # Two pages out, each with a journal; then both results come in.
@@ -5495,12 +5508,12 @@ class QueueTransportTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f, \
                 tempfile.TemporaryDirectory() as state:
             json.dump(config(), f); f.flush()
-            for flags, shown in (([], 2), (["--refill-cap", "1"], 1), (["--refill-cap", "9"], 2)):
+            for flags, shown in (([], 2), (["--refill-cap", "1"], 1), (["--refill-cap", "9"], 9)):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state, *flags]), 0)
                 self.assertEqual(json.loads(out.getvalue())["refill_cap"], shown)
-            for bad in ("0", "501"):
+            for bad in ("0", str(batch.MAX_TICK_PAGES + 1)):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,
@@ -6618,12 +6631,13 @@ class StepChunkingTests(unittest.TestCase):
             call()
         return sent
 
-    def test_batch_size_goes_up_to_500(self):
+    def test_batch_size_goes_up_to_max_tick_pages(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = directory / "plan.json"
-        path.write_text(json.dumps(dict(config(), batch_size=500)))
-        self.assertEqual(batch.load_config(path)["batch_size"], 500)
-        path.write_text(json.dumps(dict(config(), batch_size=501)))
+        top = batch.MAX_TICK_PAGES
+        path.write_text(json.dumps(dict(config(), batch_size=top)))
+        self.assertEqual(batch.load_config(path)["batch_size"], top)
+        path.write_text(json.dumps(dict(config(), batch_size=top + 1)))
         with self.assertRaisesRegex((ValueError, RuntimeError), "batch_size"):
             batch.load_config(path)
 
