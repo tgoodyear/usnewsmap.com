@@ -563,6 +563,45 @@ class SchedulerTests(unittest.TestCase):
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, admission=Admitted())
         self.assertTrue(any(a[0] == "export" for a in self.fake.actions))
 
+    def test_preselected_pages_are_not_exported_while_another_plan_submits(self):
+        # Review: pages selected on an earlier tick (an export that broke off) wait too.
+        self.fake.crash_export = True
+        with self.assertRaises(RuntimeError):
+            self.tick()
+        self.fake.crash_export = False
+        self.assertEqual(len(self.state["selected"]), 2)
+        self.other_plan_submitting()
+        self.fake.actions.clear()
+        self.tick()
+        self.assertEqual([a for a in self.fake.actions if a[0] in ("claim", "export", "submit")], [])
+
+    def test_a_submit_that_began_after_the_first_read_is_seen_under_the_admission_lock(self):
+        # Review: the first inventory shows nothing in flight; the admission lock's fresh one does.
+        for plan, raises in (("queue-feed-13", False), ("batch-test", True)):
+            with self.subTest(plan=plan):
+                self.setUp()
+                fake, page = self.fake, self.config["pages"][0]["page"]
+
+                class Admitted:
+                    waited = 0.0
+
+                    def acquire(self):
+                        row = record("late-page" if plan != "batch-test" else page, 901, "submitting")
+                        row["plan"] = plan
+                        fake.rows.append(row)
+                        fake.jobs[row["job"]["id"]] = {"stage": "submitting", "spool": None}
+                        return True
+
+                    def release(self):
+                        pass
+
+                if raises:
+                    with self.assertRaisesRegex(ValueError, "uncertain server submission"):
+                        batch.tick(self.config, self.state, fake, lambda: None, NOW, admission=Admitted())
+                else:
+                    batch.tick(self.config, self.state, fake, lambda: None, NOW, admission=Admitted())
+                    self.assertEqual([a for a in fake.actions if a[0] in ("export", "submit")], [])
+
     def test_a_submitting_job_no_journal_names_is_still_uncertain(self):
         self.fake.jobs["0" * 63 + "9"] = {"stage": "submitting", "spool": None}
         with self.assertRaisesRegex(ValueError, "uncertain server submission"):

@@ -1273,6 +1273,10 @@ class Transport:
         # from when the acquire or renewal was sent, so a slow reply never lengthens it.
         self.lock_deadline = acquire_started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
         stop = threading.Event()
+        # Guards lock_deadline between the heartbeat and the tick's teardown (29 Nov: a renewal that
+        # outlasted the join read the deadline after the teardown cleared it). The renew step
+        # itself runs outside it.
+        guard = threading.Lock()
 
         def heartbeat():
             while not stop.wait(LOCK_HEARTBEAT_SECS):
@@ -1282,8 +1286,9 @@ class Transport:
                     {"LOCK_HOLDER": holder, "LOCK_GENERATION": generation, "LOCK_TTL": LOCK_TTL_SECS})
                 # An attempt may not outlast the lease: cap it by the time left on it.
                 # None once the tick has given the lock up: a renewal that ran past the tick's
-                # join must not touch it again (29 Nov: a TypeError here after a slow lock-renew).
-                deadline = self.lock_deadline
+                # join must not touch it again.
+                with guard:
+                    deadline = self.lock_deadline
                 if deadline is None:
                     return
                 lease_end = deadline + LOCK_DISPATCH_MARGIN_SECS
@@ -1294,16 +1299,17 @@ class Transport:
                     ok, why = done.returncode == 0, done.stderr
                 except (OSError, subprocess.SubprocessError) as error:
                     ok, why = False, str(error)
-                if self.lock_deadline is None:
-                    return
-                if ok:
-                    self.lock_deadline = started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
-                elif "lock moved on" in why or "lock expired" in why:
-                    self.lock_lost = "the controller lock was taken or expired"
-                    return
-                elif time.monotonic() >= self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS:
-                    self.lock_lost = f"no lock renewal for {LOCK_TTL_SECS} s"
-                    return
+                with guard:
+                    if self.lock_deadline is None:
+                        return
+                    if ok:
+                        self.lock_deadline = started + LOCK_TTL_SECS - LOCK_DISPATCH_MARGIN_SECS
+                    elif "lock moved on" in why or "lock expired" in why:
+                        self.lock_lost = "the controller lock was taken or expired"
+                        return
+                    elif time.monotonic() >= self.lock_deadline + LOCK_DISPATCH_MARGIN_SECS:
+                        self.lock_lost = f"no lock renewal for {LOCK_TTL_SECS} s"
+                        return
 
         thread = threading.Thread(target=heartbeat, name="lock-heartbeat", daemon=True)
         thread.start()
@@ -1312,8 +1318,9 @@ class Transport:
         finally:
             stop.set()
             thread.join(timeout=LOCK_HEARTBEAT_JOIN_SECS)
-            self.lock_fence = None
-            self.lock_deadline = None
+            with guard:
+                self.lock_fence = None
+                self.lock_deadline = None
             try:
                 with self.timings.phase("unlock"):
                     # LOCK_CLEAN only when every fenced step is known to have ended: the next acquire
@@ -5434,24 +5441,33 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             global_free = max(0, global_room(cohort_info, global_pending + admission_extra, room_other)
                               - replay_reserve)
             free = min(cohort_free, global_free)
-    if submitting:
-        fresh_jobs = room_inventory.get("jobs") if admission is not None and admitted else None
-        still = (sorted(job_id for job_id, job in fresh_jobs.items() if job.get("stage") == "submitting")
-                 if isinstance(fresh_jobs, dict) else submitting)
-        if still:
-            free = 0
+    # Another plan's submit in flight (above): checked again on the admission lock's fresh
+    # inventory and journals when there are, whatever the first read showed, since another
+    # plan may have begun submitting since. This plan's own or an unnamed job submitting there is
+    # the uncertainty it always was; another plan's defers every new workunit this tick (claims,
+    # exports, submits and spot replays), and collection and the reports go on.
+    plans_of, deferred = journal_plans, submitting
+    if admission is not None and admitted and isinstance(room_inventory.get("jobs"), dict):
+        plans_of = {record["job"]["id"]: record.get("plan") for record in records}
+        deferred = sorted(job_id for job_id, job in room_inventory["jobs"].items()
+                          if isinstance(job, dict) and job.get("stage") == "submitting")
+        require(not any(plans_of.get(job_id) in (None, config["plan"]) for job_id in deferred),
+                "uncertain server submission blocks fresh allocation")
+    if submitting or deferred:
         print(json.dumps({"event": "boinc_batch_other_plan_submitting", "schema_version": 1,
-                          "plan": config["plan"], "jobs": len(submitting), "still": len(still),
-                          "plans": sorted({str(journal_plans.get(job_id))[:64] for job_id in submitting}),
+                          "plan": config["plan"], "jobs": len(submitting), "still": len(deferred),
+                          "plans": sorted({str(plans_of.get(job_id, journal_plans.get(job_id)))[:64]
+                                           for job_id in (deferred or submitting)}),
                           "message": "another plan's submit was in flight at the inventory: "
-                                     + ("no fresh allocation this tick" if still else
+                                     + ("no new work this tick" if deferred else
                                         "the admission inventory shows it done, allocation goes on")},
                          sort_keys=True), file=sys.stderr, flush=True)
+    allocating = admitted and not deferred
     if feed and admitted:
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
         feed.publish_settled()
-    if admitted and target and (not held or backlog_open) and not drain and not gold_holds and not native_paused:
+    if allocating and target and (not held or backlog_open) and not drain and not gold_holds and not native_paused:
         if free > 0 and not journal_capped:
             if feed:
                 feed.settled_messages = settled_messages(
@@ -5675,7 +5691,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         spot_retained = max(0, retained + len(reserved)
                             - sum(not settled(record) and record["job"]["id"] in kept_out_now
                                   and record["job"]["id"] not in room_pending for record in records))
-        spot_room = 0 if drain or not admitted or state.get("native_paused") else (
+        spot_room = 0 if drain or not allocating or state.get("native_paused") else (
             100 if spot_cap is None else spot_cap - room_workunits - spot_retained)
         try:
             # The other plans' units as the inventory the room is counted from has them (the one
@@ -5718,7 +5734,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Retained work as the pre-submit inventory has it: what this tick submitted was part of it,
         # so it is counted once, and a tick that submitted nothing still counts what waits.
         uncollected, missing = retained_backlog(config, records, owned, selected, room_pending, conflicts)
-        room = 0 if drain or not admitted else max(0, global_room(
+        room = 0 if drain or not allocating else max(0, global_room(
             cohort_info, room_in_flight + uncollected + len(missing), room_other))
         try:
             container_step = container_spot_step(config, state, transport, now, submit_room=room,
