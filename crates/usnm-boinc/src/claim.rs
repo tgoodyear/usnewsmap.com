@@ -39,7 +39,7 @@ use usnm_ocr_contract::{
 use usnm_ocr_local::{boinc::Snapshot, ledger::Ledger};
 use usnm_ocr_worker::engine;
 use usnm_store::{
-    queue::{LeaseLost, Queue, Received, DEADLETTER, PRIORITY},
+    queue::{ExtendRefused, LeaseLost, Queue, Received, DEADLETTER, PRIORITY},
     ObjectStore,
 };
 
@@ -370,16 +370,25 @@ pub async fn pull(
                         report.tally(Event::Hidden);
                     } else if let Some(hide) = priority_hide(why) {
                         // Hidden for a while, not the lease, then back in line where it was.
-                        // A queue that can't move a lease sends it back as before.
+                        // Only a queue that said it can't move the lease (ExtendRefused) sends
+                        // it back, as before. Any other failure may have moved it with the
+                        // response lost: a send-back then would make a second copy, so it is
+                        // counted hidden and comes back when the lease it holds runs out.
                         match src.queue.extend(&msg, hide).await {
-                            Ok(_) => report.tally(Event::Hidden),
-                            Err(e) if e.downcast_ref::<LeaseLost>().is_some() => {
-                                report.tally(Event::Hidden)
-                            }
-                            Err(_) => {
+                            Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => {
                                 send_back(src.queue, &msg).await?;
                                 sent_back.insert(msg.text.clone());
                                 report.tally(Event::Released);
+                            }
+                            Ok(_) => report.tally(Event::Hidden),
+                            Err(e) => {
+                                if e.downcast_ref::<LeaseLost>().is_none() {
+                                    eprintln!(
+                                        "warning: hiding a priority message failed ({e:#}); \
+                                         it comes back when its lease runs out"
+                                    );
+                                }
+                                report.tally(Event::Hidden)
                             }
                         }
                     } else {

@@ -2944,11 +2944,23 @@ mod queue_feed {
         assert!(queue.peek(PRIORITY, 32).await.unwrap().is_empty());
     }
 
+    /// How [`RecordingQueue`]'s `extend` ends.
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    enum ExtendEnds {
+        #[default]
+        Forwarded,
+        /// The queue says it can't move the lease, and changes nothing.
+        Refused,
+        /// The update is made, then the response is lost.
+        ResponseLost,
+    }
+
     /// Forwards to a queue and records each lease [`claim::pull`] asks `extend` for.
     #[derive(Debug)]
     struct RecordingQueue {
         inner: Arc<dyn usnm_store::queue::Queue>,
         extends: std::sync::Mutex<Vec<Duration>>,
+        ends: ExtendEnds,
     }
     #[async_trait::async_trait]
     impl usnm_store::queue::Queue for RecordingQueue {
@@ -2980,7 +2992,14 @@ mod queue_feed {
             visibility: Duration,
         ) -> anyhow::Result<usnm_store::queue::Received> {
             self.extends.lock().unwrap().push(visibility);
-            self.inner.extend(msg, visibility).await
+            match self.ends {
+                ExtendEnds::Forwarded => self.inner.extend(msg, visibility).await,
+                ExtendEnds::Refused => Err(usnm_store::queue::ExtendRefused(msg.id.clone()).into()),
+                ExtendEnds::ResponseLost => {
+                    self.inner.extend(msg, visibility).await?;
+                    anyhow::bail!("update message: connection reset")
+                }
+            }
         }
     }
 
@@ -2999,6 +3018,7 @@ mod queue_feed {
             let recording = Arc::new(RecordingQueue {
                 inner: f.fx.stores.queue.clone(),
                 extends: Default::default(),
+                ends: ExtendEnds::Forwarded,
             });
             f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
             f.fx.stores
@@ -3024,6 +3044,50 @@ mod queue_feed {
                 *recording.extends.lock().unwrap(),
                 vec![Duration::from_secs(secs)],
                 "{why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_priority_hide_with_an_unknown_outcome_is_not_sent_back() {
+        // An update that may have been made (its response lost) must not be followed by a
+        // send-back, which would leave a second copy: it counts as hidden, and the message
+        // comes back when its lease runs out. Only a queue that refused to move the lease
+        // sends the message back.
+        for (ends, released, hidden) in [
+            (ExtendEnds::ResponseLost, 0, 1),
+            (ExtendEnds::Refused, 1, 0),
+        ] {
+            let mut f = fed(false).await;
+            let inner = f.fx.stores.queue.clone();
+            f.fx.stores.queue = Arc::new(RecordingQueue {
+                inner: inner.clone(),
+                extends: Default::default(),
+                ends,
+            }) as Arc<dyn usnm_store::queue::Queue>;
+            inner.send(PRIORITY, &f.message.encode()).await.unwrap();
+            let report = pull_options(
+                &f,
+                &f.fx.tmp.path().join("claims"),
+                None,
+                &claim::Options {
+                    queues: vec![PRIORITY.into()],
+                    max: 1,
+                    max_receives: 1,
+                    lease: Duration::from_secs(3600),
+                },
+            )
+            .await;
+            assert_eq!(
+                (report.released, report.hidden),
+                (released, hidden),
+                "{ends:?}"
+            );
+            // One copy either way.
+            assert_eq!(
+                inner.approximate_count(PRIORITY).await.unwrap(),
+                1,
+                "{ends:?}"
             );
         }
     }
