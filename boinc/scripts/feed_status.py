@@ -579,11 +579,27 @@ def no_success(tick, now):
     return start is None or now - start >= NO_SUCCESS_S
 
 
-def tick_fires(tick, now):
+def failed_and_waited(tick, now, hold=NO_SUCCESS_S):
+    """The newest run failed and the unit has had `hold` since then to succeed and didn't: the
+    clock starts at the newest failure, not at the last success, so one failed tick never fires
+    on the time the ticks before it took (29 Nov: main's 11:19 failure fired at 11:27, 30 minutes
+    after its last success at 10:56, while its next tick hadn't started). A run in progress, or
+    a pause, is waited for: a hung one is TICK_HANG_S's (and PLAN_HANG_S's) to fire."""
+    if tick["ok"] is None:
+        return False
+    if not no_success(tick, now):
+        return False
+    failure = tick.get("controller_failure_at")
+    return not failure or now - failure >= hold
+
+
+def tick_fires(tick, now, hold=NO_SUCCESS_S):
     """controller_tick's and plan_tick's rule: TICK_FAILURES_TO_FIRE failed ticks in a row, or the
-    newest failed and none succeeded for NO_SUCCESS_S. One failed tick fires nothing."""
+    newest failed, none succeeded, and `hold` (NO_SUCCESS_S, or a plan's tick window) has passed
+    since that failure with no run in progress. One failed tick that the next run recovers fires
+    nothing."""
     streak = tick["failed_in_a_row"]
-    return streak >= TICK_FAILURES_TO_FIRE or (streak >= 1 and no_success(tick, now))
+    return streak >= TICK_FAILURES_TO_FIRE or (streak >= 1 and failed_and_waited(tick, now, hold))
 
 
 def plan_checks(check, facts, now):
@@ -616,7 +632,10 @@ def plan_checks(check, facts, now):
         elif tick is None:
             check(code, False, **shown)
         else:
-            fires = (tick_fires(tick, now)
+            # A plan on a slow timer gets its next run and five minutes to recover from one
+            # failure (its window is two runs and five minutes): 30 minutes is a 30-minute plan's
+            # very next run (29 Nov).
+            fires = (tick_fires(tick, now, max(NO_SUCCESS_S, (plan["window_s"] - 300) // 2 + 300))
                      or (tick["ok"] is None and tick["seconds"] > PLAN_HANG_S))
             step = tick.get("step") if tick["reason"] else tick.get("last_hour_step")
             if step is not None:

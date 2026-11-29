@@ -811,15 +811,19 @@ class ControllerTests(unittest.TestCase):
         self.assertIsNone(failed["skipped_at"])
         tick = self.observe([(NOW - 800, failure), (NOW - 60, skipped)])
         self.assertEqual((tick["failed_in_a_row"], tick["last_ok_at"], tick["skipped_at"]), (1, None, NOW - 60))
+        # 30 minutes after the failure (evaluated then, on the same reading), only the unskipped fires.
         for facts_tick, expected in ((failed, "firing"), (tick, "healthy")):
-            document, _ = F.evaluate({"tick": facts_tick}, {}, NOW, 1000, "boot", "cfg")
+            document, _ = F.evaluate({"tick": facts_tick}, {}, NOW + 1000, 1000, "boot", "cfg")
             self.assertEqual(next(c for c in document["checks"] if c["code"] == "controller_tick")["state"],
                              expected)
-        # The plan's next real tick that fails again counts: no success since the skip, for 30 minutes.
+        # The plan's next real tick that fails again counts: no success since the skip, and 30
+        # minutes since that failure.
         again = self.observe([(NOW - 4000, failure), (NOW - 3000, skipped), (NOW - 10, failure)])
         self.assertEqual((again["failed_in_a_row"], again["skipped_at"]), (2, NOW - 3000))
-        document, _ = F.evaluate({"tick": again}, {}, NOW, 1000, "boot", "cfg")
-        self.assertEqual(next(c for c in document["checks"] if c["code"] == "controller_tick")["state"], "firing")
+        for at, expected in ((NOW, "healthy"), (NOW + 1790, "firing")):
+            document, _ = F.evaluate({"tick": again}, {}, at, 1000, "boot", "cfg")
+            self.assertEqual(next(c for c in document["checks"] if c["code"] == "controller_tick")["state"],
+                             expected)
 
     def test_failure_without_timings_survives_systemd_fallback_and_recovery(self):
         events = [(NOW - 10, {"event": "boinc_batch_failure", "schema_version": 1,
@@ -2958,12 +2962,13 @@ class PlanTickTests(unittest.TestCase):
         self.assertEqual(len(self.observe(units, main=self.MAIN, listed=listed)), 3)
 
     def test_a_plan_on_a_slow_timer_keeps_alerting_between_its_ticks(self):
-        # A drain on a 30-minute timer, failing: the last failure is 28 minutes old, then 48.
+        # A drain on a 30-minute timer, failing: the last failure is 38 minutes old, then 48. One
+        # failure waits for the next run and five minutes (35 minutes); these have had it.
         drain = self.failing(runs=3, timer=TIMER_30MIN)
         drain["entries"] = self.failed_runs(NOW - 3500, NOW - 1700)
         drain["events"] = [(NOW - 5000, self.tick(draining=True, pending=4))]
         state = {}
-        for elapsed in (0, 1200):
+        for elapsed in (600, 1200):
             plans = self.observe({self.DRAIN: drain}, at=NOW + elapsed)
             self.assertEqual(plans[0]["window_s"], 3900)
             checks, state = self.evaluate(plans, state, elapsed=elapsed)
