@@ -2898,6 +2898,7 @@ mod queue_feed {
             lease: Duration::from_secs(3600),
         };
         let dir = f.fx.tmp.path().join("claims");
+        // Pages with no ledger row: unusable for a reason that can't only wait, so sent back.
         let first = pull_options(&f, &dir, None, &opts).await;
         assert_eq!(
             (first.claims.len(), first.received, first.released),
@@ -2913,7 +2914,7 @@ mod queue_feed {
     }
 
     #[tokio::test]
-    async fn priority_does_not_hide_untrusted_pages_or_loop_on_send_back() {
+    async fn priority_hides_untrusted_pages_for_a_while_instead_of_sending_them_back() {
         let f = fed(true).await;
         let queue = f.fx.stores.queue.as_ref();
         queue.send(PRIORITY, &f.message.encode()).await.unwrap();
@@ -2930,14 +2931,17 @@ mod queue_feed {
             },
         )
         .await;
+        // Hidden for PRIORITY_UNTRUSTED_HIDE (29 Nov): read once, not again on every step.
         assert_eq!(
-            (report.claims.len(), report.received, report.released),
-            (0, 2, 2)
+            (
+                report.claims.len(),
+                report.received,
+                report.released,
+                report.hidden
+            ),
+            (0, 1, 0, 1)
         );
-        assert_eq!(
-            queue.peek(PRIORITY, 32).await.unwrap(),
-            vec![f.message.encode()]
-        );
+        assert!(queue.peek(PRIORITY, 32).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2957,17 +2961,31 @@ mod queue_feed {
             },
         )
         .await;
+        // Hidden for a few minutes (PRIORITY_NO_SCAN_HIDE), not claimed and not sent back.
         assert_eq!(
-            (report.claims.len(), report.received, report.released),
-            (0, 1, 1)
+            (
+                report.claims.len(),
+                report.received,
+                report.released,
+                report.hidden
+            ),
+            (0, 1, 0, 1)
         );
-        let visible = queue
+        assert!(queue
             .receive(PRIORITY, Duration::from_secs(60))
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(visible.text, f.message.encode());
-        assert_eq!(visible.dequeue_count, 1);
+            .is_none());
+        assert_eq!(
+            claim::priority_hide("no_cached_scan"),
+            Some(claim::PRIORITY_NO_SCAN_HIDE)
+        );
+        assert_eq!(
+            claim::priority_hide("untrusted_language"),
+            Some(claim::PRIORITY_UNTRUSTED_HIDE)
+        );
+        // Anything else unusable still goes back for the next reader.
+        assert_eq!(claim::priority_hide("ledger_mismatch"), None);
     }
 
     /// Queue pages `seqs` of the fixture's title on `queue`, each with a ledger row,
@@ -3063,10 +3081,10 @@ mod queue_feed {
                     queue: PRIORITY.into(),
                     claimed: 0,
                     received: 300,
-                    released: 300,
+                    released: 0,
                     stale: 0,
                     held: 0,
-                    hidden: 0,
+                    hidden: 300,
                 },
                 claim::QueueReport {
                     queue: BULK.into(),
@@ -3081,9 +3099,10 @@ mod queue_feed {
         );
         assert_eq!(
             (report.received, report.released, report.stale),
-            (400, 300, 0)
+            (400, 0, 0)
         );
-        // Every unclaimable request is still on the queue, none of them hidden.
+        // Every unclaimable request is still on the queue: the 300 read are hidden for
+        // PRIORITY_NO_SCAN_HIDE (29 Nov), so the next step reads the others, not these again.
         let queue = f.fx.stores.queue.as_ref();
         assert_eq!(queue.approximate_count(PRIORITY).await.unwrap(), 500);
         assert_eq!(queue.peek(PRIORITY, 32).await.unwrap().len(), 32);
@@ -3113,10 +3132,14 @@ mod queue_feed {
         // The fixture's own bulk page was sent first, so it is among the 70.
         assert_eq!(claimed_from(&report, BULK), 70);
         assert!(report.claims[..30].iter().all(|c| c.queue == PRIORITY));
-        // The 51st receive meets a copy sent back this run, puts it back, and stops.
+        // The 20 unfetched ones are hidden for a few minutes, none sent back (29 Nov).
         assert_eq!(
-            (report.queues[0].received, report.queues[0].released),
-            (51, 21)
+            (
+                report.queues[0].received,
+                report.queues[0].released,
+                report.queues[0].hidden
+            ),
+            (50, 0, 20)
         );
         assert_eq!(report.queues[1].received, 70);
 
@@ -3159,11 +3182,21 @@ mod queue_feed {
         assert_eq!(
             (
                 report.queues[0].received,
-                report.queues[0].released,
+                report.queues[0].hidden,
                 report.queues[0].claimed
             ),
             (15, 15, 0)
         );
+        // Hidden for a few minutes, so the next step reads past them to the fetched ones.
+        let next = pull_options(
+            &f,
+            &f.fx.tmp.path().join("claims2"),
+            None,
+            &priority_first(5),
+        )
+        .await;
+        assert_eq!(claimed_from(&next, PRIORITY), 0);
+        assert_eq!(next.queues[0].hidden, 15);
         assert_eq!(
             (report.queues[1].received, report.queues[1].claimed),
             (1, 1)
