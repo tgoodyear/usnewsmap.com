@@ -10,7 +10,7 @@ The aim is about three times the pages an hour of the hand-off pipeline (claim, 
 
 ## 1. Where the time goes today
 
-Measured from the CT 211 controller journals and the CT 230 `usnm-boinc-step` container logs, 28 Nov 18:00 to 29 Nov 18:00 UTC.
+Measured from the controller host's journals and the BOINC host's `usnm-boinc-step` container logs, 28 Nov 18:00 to 29 Nov 18:00 UTC.
 
 The main plan (`queue-feed-13`) published 8,170 pages in that window, about 340 an hour, in 43 full ticks. That figure includes the hours its timer was stopped for the held archive.
 
@@ -26,7 +26,7 @@ The main plan (`queue-feed-13`) published 8,170 pages in that window, about 340 
 | submit    | 41    | 1.08 h | 72 s   | 143 s  | 340 s   |
 | journals  | 1,374 | 0.83 h | 1.4 s  | 4.1 s  | 30 s    |
 
-The main plan's step containers on CT 230 ran for:
+The main plan's step containers on the BOINC host ran for:
 
 | Step          | Runs | Total  | Median | p90   |
 | ------------- | ---- | ------ | ------ | ----- |
@@ -41,12 +41,12 @@ These times count from a container's first log line to its last, so they leave o
 Three things follow:
 
 - **One plan's tick is serial, so a single plan has a ceiling.** Its phases run one after another, and every phase pays an ssh, podman and start-up cost of 15–20 s. #2236 and #2237 cut the claim and export costs. Even so, a plan that ticked without a break would top out near 1,600 pages an hour at about 2.2 s a page. That figure is an estimate built from the per-page costs above.
-- **More pages an hour needs plans or batches that run side by side.** The locks below are what stop that today.
+- **More pages an hour needs plans that run side by side (section 3, L3).** The locks below are what stop that today.
 - **The held archive pauses the main plan.** Its dispatch (about 0.3 s a page) and its bridge (about 0.6 s a page) both run with the controller paused. At 4,500 pages an hour, the archive alone would need more than the hour.
 
 ## 2. Inventory of the locks and what they protect
 
-### Locks on the BOINC host (CT 230, `/run`)
+### Locks on the BOINC host (`/run`)
 
 **`usnm-boinc-step.lock`**, always exclusive. It is taken by:
 
@@ -82,7 +82,7 @@ Hold times: export is 69 s at the median, collect 75 s (p90 209 s), claim 39 s. 
 
 **`usnm-boinc-stage.lock`** is used by `bridge:quality-stage` only.
 
-### Locks on the controller host (CT 211)
+### Locks on the controller host
 
 **The admission lock** (`Admission`, #1836):
 
@@ -105,70 +105,134 @@ The rule: **lock the resource a step changes, for as long as it changes it, and 
 
 ### L1. Admission becomes a short reservation
 
-Replace the admission lock's minutes-long hold with a **reservation ledger** on CT 211: `scheduler/reservations.json`, written atomically under a short flock.
+Replace the admission lock's minutes-long hold with a **reservation ledger** on the controller host: `scheduler/reservations.json`, written atomically under a short flock. A reservation carries its plan, its lease generation and three amounts:
 
-1. A plan reserves pages and workunit room in one critical section of well under a second. Inside it, the plan:
-   - reads the latest inventory;
-   - subtracts every live reservation;
-   - writes its own reservation, which carries a TTL and its lease generation.
-2. It then claims, exports and submits with no lock held.
-3. It settles the reservation, by count, as each submit lands. An unsettled reservation expires with the plan's lease.
+- **Pages**, for claim.
+- **Journal slots**, for export, counted against the soft cap and the 10,000 cap.
+- **Workunit room**, for submit, gold, spot replays and Qwen shipments, counted against the cohort watermark and the global hard cap.
 
-**Page de-duplication without admission.** A queue message is leased to one reader, and a claim file is created with an exclusive create (`put_new`). Export refuses a page whose claim file names another plan. Today this is checked under admission; with the ledger it is checked in the export step itself. Two plans therefore cannot export one page.
+In one critical section of well under a second, a plan reads the latest inventory and journal count, subtracts every live charge, and writes its own reservation. It then claims, exports and submits with no lock held.
 
-**The cap.** It can be passed only by work created outside any reservation. Every creator of workunits takes a reservation first: submit, gold, spot replays and Qwen shipments.
+**Charges move; they do not vanish.** A slot or room unit stays charged to the reservation until the count that sees it has taken it over:
 
-### L2. Split `usnm-boinc-step.lock` by resource
+- **Journal slots** move to the live journal count once the export that wrote the journals has finished. On recovery, an export without a receipt keeps its whole charge until the hand-off is read again.
+- **Workunit room** stays charged after `Submitted`, and while a record is `Submitting` (uncertain), until an inventory taken after the submit counts that workunit. Only then is it released.
+
+**An expired reservation is not freed by its TTL alone.** Before its charge is reclaimed:
+
+1. Its owner's lease is fenced (the existing generation check), so a late write is refused.
+2. The owner's running steps are drained. An ssh step whose fence has expired still finishes its `create_work`, so this waits for the step's own timeout.
+3. The owner's `Submitting` records are reconciled.
+
+Until all three are done, the reservation stays charged in full.
+
+**Prerequisites for page ownership, missing today.** Admission is what keeps two plans from exporting one page today. The pieces that would take its place do not exist yet:
+
+- Claim upload uses an overwriting `handoff put` (`handoff-job.sh`).
+- `Claim` (`claim.rs`) has no owner field.
+- A queue lease excludes other readers of one message, but not a second message for the same page.
+
+So, before admission can be dropped (stage 2), these must land:
+
+- **A per-page ownership file**, `owners/<doc>.json`. It is created with an exclusive create, and carries the plan, its lease generation and the claim's message sha256. A plan that loses the create drops its claim of that page and releases the message.
+- **Owner and fence checks in export.** Export refuses a page unless the ownership file names this plan and generation, and the generation is still current.
+- **Reclaiming ownership.** An ownership file whose plan's lease has expired and been reconciled (as above) may be taken over by another plan. That is a compare-and-replace under the page's claim shard lock (L3), never a blind overwrite.
+
+### L2. Split `usnm-boinc-step.lock` and the state-directory lock by resource
+
+**Two locks serialize the bridge today:**
+
+- `/run/usnm-boinc-step.lock`.
+- **The bridge state directory's own `.lock`.** `Lock::take` (`lib.rs`) takes it exclusive and nonblocking, and it is taken by submit (`submit.rs`), bundle submit (`bundle/submit.rs`), the hand-off pull (`handoff.rs`) and the archive bridge.
+
+Splitting only the first would let concurrent steps start, then fail on the second. Both are replaced together.
 
 | New lock                                                      | Mode                                                                                                                                       | Taken by                                                          |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
 | `project-config` (read/write)                                 | Shared by `submit-remote`, the spot replays and Qwen create. Exclusive by `register-apps`, `gold-promote`, app releases and feeder refresh | Every step that reads or changes app versions or templates        |
-| `job/<shard>` (256 shards by job id hash), exclusive          | `submit-remote` per job, `spool-out` per job, the archive bridge per job                                                                   | The bridge job record and staged inputs of the jobs in that shard |
+| `state` (read/write), replacing `<state dir>/.lock`           | Shared by every per-job writer. Exclusive only for whole-directory work: migrations and repairs                                            | The state directory as a whole                                    |
+| `job/<shard>` (256 shards by job id hash), exclusive          | `submit-remote` and bundle submit per job, `spool-out` per job, the hand-off pull per job, the archive bridge per job                      | The bridge job record and staged inputs of the jobs in that shard |
 | `bundle/<id>`, exclusive                                      | Collect and spool-out of a bundle, archive drain of a bundle                                                                               | A bundle's results and spool                                      |
 | `mysql-writers`, a counting semaphore of N slots (start at 3) | Each `create_work` batch                                                                                                                   | Not correctness: a bound on MySQL load                            |
 
-Ordering: `project-config` first, then `job/<shard>` in ascending order, then `bundle/<id>`. A step never waits for a lower-ordered lock while it holds a higher one. This order rules out deadlock.
+Ordering: `project-config`, then `state`, then `job/<shard>` in ascending order, then `bundle/<id>`. A step never waits for an earlier lock in this order while it holds a later one. This order rules out deadlock.
+
+**Mixed versions (stage 3).** A new-style step takes the old global locks shared:
+
+- `/run/usnm-boinc-step.lock` with `flock -s`.
+- The state directory's `.lock` with a shared `flock`, in place of `try_lock`.
+
+It then takes the new locks. An old-style step still takes both exclusively, so it never overlaps a new one. New-style steps overlap only each other. The switch back is the same setting.
 
 The quality feed keeps its own internal locks. It takes `project-config` shared, plus an L1 reservation, in place of the global step lock.
 
 ### L3. Hand-off locks
 
-- Keep the shared hand-off lock and the per-plan lock for scoped steps.
-- `renew` takes per-claim-file locks (sharded like `job/<shard>`), not the exclusive hand-off lock.
+- Keep the shared hand-off lock for scoped steps.
+- **Claim files get shard locks**, `claim/<shard>`, by doc id. **Every** claim mutator holds the page's shard lock across both its queue operation (receive, update or delete) and the claim-file update. That covers claim upload, renew, `finish`, release and dead-letter.
+  - The file update is a compare-and-replace on the message sha256 and the stage the mutator read.
+  - So renew cannot overwrite a terminal marker, and claim upload cannot replace a renewed receipt.
+  - With that in place, `renew` no longer needs the exclusive hand-off lock.
 - `write-held-pages` writes one file per plan, atomically (write and rename). Its readers already tolerate a whole-file swap. It then needs only its own plan's lock.
 - The exclusive hand-off lock remains only for maintenance and migrations.
+- **The per-plan lock stays exclusive for a plan's whole step.** It also protects the plan's state, report and summary writes. So **one plan's steps stay serial.** Concurrency comes from running more plans, for example the main queue split into partitions, not from overlapping one plan's batches. A narrower per-plan design is out of scope here.
 
 ### What can now overlap, and why it is safe
 
-| Running together                                   | Why it is safe                                                                                                                                                                                                                                                        |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Export for batch A and batch B, in one plan or two | Disjoint pages: claim files are exclusive. Disjoint jobs: each job belongs to one page. They share nothing locked except the shared hand-off lock                                                                                                                     |
-| Submit for batches A and B                         | Each job takes its `job/<shard>` lock. The write-ahead `Submitting` record is saved before `create_work`. Workunit names are unique in MySQL, so a second `create_work` for the same job fails instead of creating a duplicate. Room comes from separate reservations |
-| Collect for A while B submits                      | Collect reads `accepted/` results and writes hand-off `accepted/` stamps for its own jobs. Submit writes other jobs' records. Shared bundles are guarded by `bundle/<id>`                                                                                             |
-| Two plans' ticks                                   | Each has its own lease and its own per-plan hand-off lock, and its own reservation instead of the admission hold. Inventory is a read                                                                                                                                 |
-| Archive bridge and any tick                        | The bridge takes one job's or bundle's locks at a time (section 4). Dispatch has already taken those jobs out of every plan's hand-off                                                                                                                                |
+| Running together                           | Why it is safe                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Export for batches of **different plans**  | Disjoint pages: each page's ownership file names one plan, and export checks it and the plan's fence. Disjoint jobs: each job belongs to one page. Journal slots come from separate reservations. They share nothing locked except the shared hand-off lock                                                                                              |
+| Submit for batches of different plans      | Each job takes its `job/<shard>` lock under a shared `state` lock. The write-ahead `Submitting` record is saved before `create_work`. Workunit names are unique in MySQL, so a second `create_work` for the same job fails instead of creating a duplicate. Room comes from separate reservations, and stays charged until inventory counts the workunit |
+| Collect for one plan while another submits | Collect reads `accepted/` results and writes hand-off `accepted/` stamps for its own jobs. Submit writes other jobs' records. Shared bundles are guarded by `bundle/<id>`                                                                                                                                                                                |
+| Two plans' ticks                           | Each has its own lease, its own per-plan hand-off lock and its own reservation, instead of the admission hold. Inventory is a read                                                                                                                                                                                                                       |
+| Archive bridge and any tick                | The bridge takes one job's or bundle's locks at a time (section 4). Dispatch has already taken those jobs out of every plan's hand-off                                                                                                                                                                                                                   |
+| Two batches of one plan                    | Not overlapped: the per-plan lock keeps them serial (L3)                                                                                                                                                                                                                                                                                                 |
 
 ## 4. The archive bridge, rewritten
 
-The archive bridge today plans the batch, then moves every job's journals and every spool entry, all inside one exclusive hold of both host locks. It is already resumable: the plan is written to disk before any move, and `move()` checks each entry's size.
+The archive bridge today plans the batch, then moves every job's journals and every spool entry, all inside one exclusive hold of both host locks. It is already resumable: the plan is written to disk before any move. The plan records each file's size and sha256, and `move()` checks each file against those before it unlinks the source.
 
-The new shape has three parts.
+**The marker lives outside the moved files.** The plan hashes every file under a job's directory, `record.json` included. A mark written into the record after planning would make `move()` refuse it, and would break the unsliced rollback. So the mark is a separate per-batch file, `archiving/<batch>.json` in the state directory:
 
-**Plan step.** It holds the job shards for the batch's jobs, in order, for a few seconds at most, while it does three things:
+- It lists the batch's job ids and the plan's sha256.
+- It is written atomically before the plan is used.
+- It is read by submit, spool-out, the hand-off pull and collect, which refuse any job it lists.
+- The old code ignores it, because it lives outside every job directory.
 
-- Builds the plan, as today.
-- Marks each job in its bridge record as `archiving: <batch>` (write-ahead).
-- Records the bundles to drain.
+**Plan step.** The plan step holds the `job/<shard>` locks of the batch's jobs, in ascending order, for a few seconds at most. It writes in this order:
 
-A job whose record is `Submitting`, or that has no settled result, is refused and left in place. It goes into the batch's `absent_jobs`, and a later batch retries it. An uncertain submission is therefore never moved.
+1. `plan.json`, as today. It already refuses a job whose record is not in a drained stage, and so never moves an uncertain submission.
+2. The marker file.
 
-**Move slices.** These run per job: take the job's shard lock, check the record still says `archiving: <batch>`, move its files, remove the directory, release the lock. A bundle drains under its `bundle/<id>` lock once every one of its jobs has moved. Each slice holds its lock for milliseconds to seconds.
+A kill before step 2 leaves a plan with no marker. The rerun takes the shard locks again, checks every planned file's sha256, and writes the marker. If a file changed in the meantime, it replans instead.
 
-**Receipt.** Once every job is moved, counts and digests are checked as today and the receipt is written.
+**A job that is not ready stops the batch; it is not skipped.** A planned job that is still `Submitting`, or has no settled result:
 
-**Crash.** A rerun reads the plan, skips the jobs already moved (their files are already at the target with the right sizes) and goes on. A job marked `archiving` is refused by submit, spool-out and collect, so no step works on a job halfway out.
+- keeps the batch **incomplete**. The receipt is not written, so `held-archive.sh` retries the batch first on its next run, as it does today for an unbridged batch;
+- is reported in a `waiting_jobs` count.
 
-**Dispatch.** It still changes the plan's controller state, so it keeps its pause. That pause is per plan. With L1, only the plan being archived pauses; the others go on ticking. Dispatch is about 0.3 s a page.
+It does **not** go into `absent_jobs`. Dispatch has already removed the job from the controller and the hand-off, so no later batch could find it again.
+
+**Move slices.** One slice per job:
+
+1. Take the job's shard lock.
+2. Check that the marker lists the job.
+3. Move its files in the plan's order. Each move is copy, fsync, verify against the plan's sha256, then unlink the source.
+4. Remove the job directory, then release the lock.
+
+A bundle drains under its `bundle/<id>` lock once every one of its jobs has moved. Each slice holds its lock for milliseconds to seconds.
+
+**A crash inside a slice.** A kill can leave a job half-moved: some files at the target, some still at the source, and perhaps `record.json` already gone from the source. Recovery does not need the record at the source. For each planned file, the rerun checks the source first, then the target:
+
+- **At the source, matching the plan:** move it.
+- **At the target, matching the plan, with no source:** already moved.
+- **Anything else:** refuse the batch, and leave every file where it is.
+
+A job is done when every planned file is at its target. The marker keeps every other step away from the job the whole time.
+
+**Receipt.** Once every planned job has fully moved, counts and digests are checked as today and the receipt is written. Then the marker file is removed.
+
+**Dispatch.** It still changes the plan's controller state, so it keeps its pause. That pause is per plan: with L1, only the plan being archived pauses, and the others go on ticking. Dispatch is about 0.3 s a page.
 
 ## 5. Expected pages an hour
 
@@ -181,13 +245,13 @@ These are estimates. Stage 1 measures them before anything else changes.
 
 The limits that remain:
 
-| Bottleneck                     | Evidence on 29 Nov                                                                                                                          | What it means                                                                                                                                                                                                         |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CT 230 I/O over NFS to pve-big | Load average 45 on 12 cores, mostly processes in D state. I/O pressure "full" averaged 1.9 % over 60 s. CPU pressure was low (3–4 % "some") | Collect and export copy scans and results, so concurrency mostly adds NFS traffic. Watch I/O pressure at each stage                                                                                                   |
-| MySQL on CT 230                | `mysqld` at 75 % of one core during ticks                                                                                                   | The `mysql-writers` semaphore caps `create_work` concurrency. Raise it only while lock waits stay low                                                                                                                 |
-| CT 230 CPU                     | 12 cores, low CPU pressure                                                                                                                  | Not the bound today                                                                                                                                                                                                   |
-| Journal cap                    | 10,000. Main had 3,000–8,000 journals during the day                                                                                        | **At 4,500 pages an hour the archive must move 4,500 journals an hour.** At its 29 Nov pace of 900–1,300 an hour, the cap fills in about 2–3 hours. The archive rewrite (section 4) must land before throughput rises |
-| Archive dispatch pause         | About 0.3 s a page                                                                                                                          | 4,500 pages an hour costs about 22 minutes of pause an hour, spread across plans. One plan alone stays near its serial ceiling                                                                                        |
+| Bottleneck                                  | Evidence on 29 Nov                                                                                                                          | What it means                                                                                                                                                                                                         |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| BOINC host I/O over NFS to the storage host | Load average 45 on 12 cores, mostly processes in D state. I/O pressure "full" averaged 1.9 % over 60 s. CPU pressure was low (3–4 % "some") | Collect and export copy scans and results, so concurrency mostly adds NFS traffic. Watch I/O pressure at each stage                                                                                                   |
+| MySQL on the BOINC host                     | `mysqld` at 75 % of one core during ticks                                                                                                   | The `mysql-writers` semaphore caps `create_work` concurrency. Raise it only while lock waits stay low                                                                                                                 |
+| BOINC host CPU                              | 12 cores, low CPU pressure                                                                                                                  | Not the bound today                                                                                                                                                                                                   |
+| Journal cap                                 | 10,000. Main had 3,000–8,000 journals during the day                                                                                        | **At 4,500 pages an hour the archive must move 4,500 journals an hour.** At its 29 Nov pace of 900–1,300 an hour, the cap fills in about 2–3 hours. The archive rewrite (section 4) must land before throughput rises |
+| Archive dispatch pause                      | About 0.3 s a page                                                                                                                          | 4,500 pages an hour costs about 22 minutes of pause an hour, spread across plans. One plan alone stays near its serial ceiling                                                                                        |
 
 ## 6. Staged rollout
 
@@ -207,17 +271,19 @@ Each stage ships on its own, behind a flag or a config key, and has its own roll
 **Stage 2. Admission becomes reservation-only, for two native plans.**
 
 - Then for the main plan split into two queue partitions.
-- Rollback: re-enable the admission lock by config. Any open reservations expire with their leases.
+- Prerequisite: page ownership files and the export owner check (L1) are deployed and have run for 24 hours with zero ownership refusals between plans.
+- Rollback: re-enable the admission lock by config. Open reservations are not dropped. They stay charged until each one's work is counted by inventory, or until its owner has been fenced, drained and reconciled (L1). Only then does admission alone decide room again.
 
 **Stage 3. Split the step lock, behind a host setting `USNM_BOINC_LOCKS=split`.**
 
 - The old global lock is still taken shared by every new-style step and exclusive by old-style ones, so mixed versions are safe.
-- Rollback: `USNM_BOINC_LOCKS=global`.
+- Both global locks (the step lock and the state directory's `.lock`) are taken shared by new-style steps and exclusively by old-style ones (L2).
+- Rollback: `USNM_BOINC_LOCKS=global`, once the new-style steps running have ended.
 
 **Stage 4. Archive bridge in slices, behind `--sliced`.**
 
 - First batch is run by hand with the controller paused, then unpaused.
-- Rollback: the unsliced bridge. It resumes a sliced plan, because the plan format is unchanged and `archiving` marks are ignored by the old code.
+- Rollback: the unsliced bridge. It resumes a sliced batch because the plan format is unchanged and the marker lives outside the moved files. It must also accept a job that is already partly at the target, so that recovery check goes into the unsliced code first, in stage 3.
 
 **Stage 5. Three main partitions.**
 
@@ -232,25 +298,34 @@ Each stage ships on its own, behind a flag or a config key, and has its own roll
 - Uncertain submissions: `Submitting` records older than one tick, which must be 0 after reconcile.
 - Duplicate workunit names refused by `create_work`, which must be 0. Any refusal means a submit race.
 - Journals against the cap.
-- I/O and CPU pressure on CT 230.
+- I/O and CPU pressure on the BOINC host.
 
 ### Failure modes and how each is prevented
 
-| Failure                                       | Prevented by                                                                                                                                                                                   | Detected by                                                                                                                                 |
-| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Double submission**                         | The `job/<shard>` lock around the record's `Submitting` write and `create_work`. Unique workunit names in MySQL as a backstop. A reservation is settled only after the record says `Submitted` | `create_work` duplicate-name refusals. Inventory counts workunits per job                                                                   |
-| **Lost journal**                              | The archive moves a job only under its shard lock, only when marked `archiving`, and only after checking size and digest. No step deletes a journal it did not move to a verified target       | The receipt's digest. A `files_still_in_place` count greater than 0 refuses the receipt. A daily count of journals against hand-off records |
-| **Uncertain submission moved or resubmitted** | The archive refuses `Submitting` records. Submit reconciles any `Submitting` record (checking the server for its workunit name) before touching the job, under the same lock                   | The age of `Submitting` records                                                                                                             |
-| **Cap overshoot**                             | Every creator reserves first. The ledger's check and write happen in one critical section                                                                                                      | Inventory's global pending count against 4,096                                                                                              |
-| **Deadlock**                                  | The fixed lock order, and no lock held across an ssh round trip                                                                                                                                | Lock-wait telemetry, and step timeouts that log what they held                                                                              |
-| **Stale lease writes**                        | The existing fence check before launch and before each slice                                                                                                                                   | Fence refusals                                                                                                                              |
+| Failure                                       | Prevented by                                                                                                                                                                                                                                                                                    | Detected by                                                                                                                                 |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Double submission**                         | The `job/<shard>` lock around the record's `Submitting` write and `create_work`. Unique workunit names in MySQL as a backstop. A reservation is settled only after the record says `Submitted`                                                                                                  | `create_work` duplicate-name refusals. Inventory counts workunits per job                                                                   |
+| **Lost journal**                              | The archive moves a job only under its shard lock, only when the batch's marker file lists it, and each file only after copy, fsync and a sha256 check against the plan. A half-moved job is finished or refused, never skipped. No step deletes a journal it did not move to a verified target | The receipt's digest. A `files_still_in_place` count greater than 0 refuses the receipt. A daily count of journals against hand-off records |
+| **Uncertain submission moved or resubmitted** | The archive refuses `Submitting` records. Submit reconciles any `Submitting` record (checking the server for its workunit name) before touching the job, under the same lock                                                                                                                    | The age of `Submitting` records                                                                                                             |
+| **Cap overshoot**                             | Every creator reserves first. The ledger's check and write happen in one critical section                                                                                                                                                                                                       | Inventory's global pending count against 4,096                                                                                              |
+| **Deadlock**                                  | The fixed lock order, and no lock held across an ssh round trip                                                                                                                                                                                                                                 | Lock-wait telemetry, and step timeouts that log what they held                                                                              |
+| **Stale lease writes**                        | The existing fence check before launch and before each slice                                                                                                                                                                                                                                    | Fence refusals                                                                                                                              |
 
 ### Tests
 
-- **Unit:** the reservation ledger's arithmetic and expiry, the lock order, and the archive's refusal of `Submitting` and unsettled jobs.
-- **Concurrency harness:** a test that runs two or three fake plans' export, submit, collect and archive loops against a local hand-off root and a MySQL container, at random interleavings, with kills (SIGKILL) injected between write-ahead and `create_work` and between archive slices. After each run it checks:
+- **Unit:** the reservation ledger's arithmetic, its charge transfers and its fenced reclaim; ownership-file create and takeover; the lock order, and the archive's refusal of `Submitting` and unsettled jobs.
+- **Concurrency harness:** a test that runs two or three fake plans' export, submit, collect and archive loops against a local hand-off root and a MySQL container, at random interleavings, with kills (SIGKILL) injected at these points:
+  - between write-ahead and `create_work`;
+  - between the archive's plan and marker writes;
+  - between archive slices;
+  - between individual file moves inside a slice;
+  - between a claim mutator's queue operation and its claim-file update.
+
+  After each run it checks:
+
   - no duplicate workunits;
   - every journal is either in place or in the archive with a matching digest;
   - no `Submitting` record is left after reconcile;
   - global pending never exceeds the cap.
-- **Host acceptance:** each stage runs on CT 230 against a test plan before production plans get the flag.
+
+- **Host acceptance:** each stage runs on the BOINC host against a test plan before production plans get the flag.
