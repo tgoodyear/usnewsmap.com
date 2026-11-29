@@ -8,7 +8,7 @@
 #
 # The storage host runs usnm-scan-confirm.timer (scan_confirm.py as the scans' owner, ocrdata),
 # which writes the sha256 of every scan with a confirmed copy to
-# /tank/boinc-bulk/handoff-scans/scan-confirmed/, a share the CT mounts; the retention step
+# /nvme-serving/handoff-scans/scan-confirmed/, a share the CT mounts; the retention step
 # frees nothing without a fresh list. Start that timer and wait for the list first:
 #   systemctl start usnm-scan-confirm.service (on the storage host), then in the CT
 #   /opt/usnm-handoff-retention/handoff-retention.sh --what-if before --enable.
@@ -61,7 +61,7 @@ set -euo pipefail
 stage=$1 enable=$2
 install -d -m 0755 /opt/usnm-scan-confirm
 install -m 0644 "$stage/scan_confirm.py" /opt/usnm-scan-confirm/scan_confirm.py
-install -d -m 0755 -o ocrdata -g ocrdata /tank/boinc-bulk/handoff-scans/scan-confirmed
+install -d -m 0755 -o ocrdata -g ocrdata /nvme-serving/handoff-scans/scan-confirmed
 install -m 0644 "$stage/usnm-scan-confirm.service" /etc/systemd/system/usnm-scan-confirm.service
 install -m 0644 "$stage/usnm-scan-confirm.timer" /etc/systemd/system/usnm-scan-confirm.timer
 systemctl daemon-reload

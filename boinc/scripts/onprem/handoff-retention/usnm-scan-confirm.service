@@ -10,7 +10,7 @@ User=ocrdata
 Group=ocrdata
 ExecStart=/usr/bin/python3 -I /opt/usnm-scan-confirm/scan_confirm.py publish \
   --index /tank/ocr/scans/index-full.jsonl --root /tank/ocr/scans --root /cold/ocr-scans \
-  --out /tank/boinc-bulk/handoff-scans/scan-confirmed/confirmed-sha256.txt
+  --out /nvme-serving/handoff-scans/scan-confirmed/confirmed-sha256.txt
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=3h
@@ -19,4 +19,4 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 ReadOnlyPaths=/tank/ocr/scans /cold/ocr-scans
-ReadWritePaths=/tank/boinc-bulk/handoff-scans/scan-confirmed
+ReadWritePaths=/nvme-serving/handoff-scans/scan-confirmed
