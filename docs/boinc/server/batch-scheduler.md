@@ -738,7 +738,7 @@ So each tick counts every plan's dispatch journals (the `dispatch_journals` it a
 
 A tick can still overshoot the high mark by what plans export in the same minute (at most each plan's refill cap), which is why it sits 1,000 journals under the cap. Only above `MAX_JOBS` does `read-journals` fail.
 
-The feed evaluator's `controller_cap` check fires at 85% of the worst lifetime cap (`CAP_FIRE_PERCENT` in `feed_status.py`), before the soft cap: the feed-condition alert splits on its `Check` dimension, so it arrives as its own `controller_cap` alert, separate from the other checks.
+The feed evaluator's `controller_cap` check fires at 92% of the worst lifetime cap (`CAP_FIRE_PERCENT` in `feed_status.py`; 85% until 29 Nov 2026). That is above the soft cap's default high mark (90%), so with the default marks the count normally stays below it while the soft cap holds; a `--journal-high-mark` above 9,200 would put the alert below the mark. The check also covers claims and bridge journals, which the soft cap doesn't measure. The feed-condition alert splits on its `Check` dimension, so the feed-condition alert splits on its `Check` dimension, it arrives as its own `controller_cap` alert, separate from the other checks.
 
 Follow-up: a tick that finds journals past `MAX_JOBS` still can't collect, since collecting needs the journals of the jobs it collects. Reading only the plan's own unsettled journals would let it, but that changes the hand-off read step and its cache; until then, the soft cap and the archive keep the count away from it.
 

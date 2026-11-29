@@ -38,7 +38,8 @@ PLAN_STATES_SEEN = ("active", "paused", "draining", "drained", "idle", "unknown"
 CONTROLLER_SIGNAL_CHECKS = ("controller_cap", "ownership_conflict", "controller_progress", "tick_trend")
 SIGNAL_FIELDS = ("caps", "ownership_conflicts", "progress", "tick_p90_s")  # feed_collect.SIGNAL_FIELDS
 CAP_FIRE_PERCENT = 92              # of any lifetime cap the controller warns about (it warns past 80); above the
-                                   # journal soft cap (batch_scheduler JOURNAL_HIGH_PERCENT, 90), so it fires only when that brake fails
+                                   # journal soft cap's default high mark (batch_scheduler JOURNAL_HIGH_PERCENT, 90),
+                                   # so the soft cap's normal 85-90% band doesn't fire it with the default marks
 PROGRESS_STALL_S = 2 * 3600        # nothing published by a live plan with pending work
 # The controller source reads two hours of journal; a window that starts later than this can't
 # prove two hours without a publication (a controller that only just started, or a full journal).
