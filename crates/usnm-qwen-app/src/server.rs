@@ -767,7 +767,7 @@ impl Server {
         if let Some(n) = image_min_tokens {
             cmd.args(["--image-min-tokens", &n.to_string()]);
         }
-        if gpu.partial_offload {
+        if gpu.cpu_projector {
             cmd.arg("--no-mmproj-offload");
         }
         cmd.stdin(Stdio::null())
@@ -780,11 +780,11 @@ impl Server {
         usnm_ocr_quality::slot::apply_gpu_cache_env(&mut cmd, work);
         // --device takes the names --list-devices printed. GGML_VK_VISIBLE_DEVICES would index
         // the unfiltered physical-device list instead, which can include llvmpipe.
-        // GPU projectors select their backend separately; the partial profile keeps it on CPU.
+        // GPU projectors select their backend separately; a CPU-projector profile keeps it on CPU.
         if let Some(dev) = gpu.vulkan_device {
             let name = format!("Vulkan{dev}");
             cmd.args(["--device", &name]);
-            if gpu.partial_offload {
+            if gpu.cpu_projector {
                 cmd.env_remove("MTMD_BACKEND_DEVICE");
             } else {
                 cmd.env("MTMD_BACKEND_DEVICE", &name);
@@ -1237,7 +1237,7 @@ mod completion_tests {
 
     #[cfg(unix)]
     #[test]
-    fn server_launch_uses_partial_layers_and_cpu_projector_only_for_the_explicit_profile() {
+    fn server_launch_uses_partial_layers_and_cpu_projector_only_for_the_explicit_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path();
         let bin = work.join("llama-server");
@@ -1248,7 +1248,9 @@ mod completion_tests {
         )
         .unwrap();
         let control = BoincControl::start(work);
-        for partial in [false, true] {
+        // (partial offload, CPU projector): full offload; the NVIDIA 6 GB profile; Intel 8B, whose
+        // layers all stay on the GPU while the projector runs on the CPU.
+        for (partial, cpu_projector) in [(false, false), (true, true), (false, true)] {
             let gpu = GpuState {
                 cuda_device: None,
                 vulkan_device: Some(3),
@@ -1256,6 +1258,7 @@ mod completion_tests {
                 used_before_mb: None,
                 use_gpu: true,
                 partial_offload: partial,
+                cpu_projector,
                 nvidia_2b: false,
                 device_label: "vulkan".into(),
                 probe_timed_out: false,
@@ -1285,10 +1288,10 @@ mod completion_tests {
             assert_eq!(value("-ngl"), if partial { "24" } else { "99" });
             assert_eq!(value("--ctx-size"), if partial { "4096" } else { "16384" });
             assert_eq!(value("--device"), "Vulkan3");
-            assert_eq!(args.contains(&"--no-mmproj-offload"), partial);
+            assert_eq!(args.contains(&"--no-mmproj-offload"), cpu_projector);
             assert_eq!(
                 std::fs::read_to_string(bin.with_extension("device")).unwrap(),
-                if partial { "unset" } else { "Vulkan3" }
+                if cpu_projector { "unset" } else { "Vulkan3" }
             );
         }
     }

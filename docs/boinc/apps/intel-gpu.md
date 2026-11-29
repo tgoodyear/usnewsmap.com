@@ -277,6 +277,15 @@ refused by the app.
 | Arc A-series (A750 8 GB, A770 16 GB)   |                                   | Not measured; no Arc hardware was available for #829                                          |
 | AMD GPUs through the same Vulkan build |                                   | [Separate automatic AMD admission](amd-gpu.md); RX 9070 XT hardware acceptance pending (#885) |
 
+### The vision projector runs on the CPU (usnm_qwen 1.23)
+
+From usnm_qwen 1.23, `intel_vulkan_8b` starts `llama-server` with `--no-mmproj-offload`. The model's layers all stay on the GPU (`-ngl 99`), but the vision projector runs on the CPU.
+
+On 28 Nov 2026, 1.22 on an Iris Xe (Mesa 25.0.7 ANV, i915) returned empty readings for capped full-resolution crops.
+- **The failure:** once a crop reached about 880 prompt tokens, its image encoding on the GPU outlasted i915's 10 s fence timeout (`CONFIG_DRM_I915_FENCE_TIMEOUT`, fixed when the kernel is built). The kernel logged `Fence expiration time out … llama-server`. The model then ended its reply on the first token, without an error.
+- **Smaller crops,** such as half-resolution ones, finished in time.
+- **With `--no-mmproj-offload`,** the same crops gave non-empty readings with no fence timeouts, at about 35–50% more time per crop.
+
 ## Measured on Computer 9 (#787)
 
 The production `usnm_qwen` app, with plan class `intel_vulkan_8b`, read the 100 crops of

@@ -58,6 +58,10 @@ struct VulkanDevice {
 /// Software rasterizers Mesa and others expose as Vulkan devices; never a GPU class's device.
 const SOFTWARE_VULKAN: [&str; 3] = ["llvmpipe", "lavapipe", "swiftshader"];
 pub(crate) const NVIDIA_6GB_PLAN: &str = "nvidia_vulkan_6gb_8b";
+/// The Intel 8B class. Its integrated GPUs run the vision projector on the CPU: on an Iris Xe
+/// (Mesa ANV, i915), a capped full-resolution crop's image encoding outlasts i915's 10 s fence
+/// timeout, and the reading then comes back empty (28 Nov 2026, app_version 142).
+pub(crate) const INTEL_8B_PLAN: &str = "intel_vulkan_8b";
 /// 5,120 MiB at a 4,096-token context, plus 384 MiB for the 8,192-token one (#968, 26 Nov 2026):
 /// the 8B's KV cache is 16 MiB a layer per 4,096 tokens (8 KV heads x 128 x K and V in f16),
 /// and this class offloads 24 layers. An estimate: the first canary must record the peak.
@@ -313,6 +317,10 @@ pub(crate) struct GpuState {
     pub(crate) used_before_mb: Option<u64>,
     pub(crate) use_gpu: bool,
     pub(crate) partial_offload: bool,
+    /// Run the vision projector on the CPU (`--no-mmproj-offload`): the NVIDIA 6 GB profile, for
+    /// memory, and the Intel 8B class, for i915's fence timeout. The model's layers stay as
+    /// `partial_offload` sets them.
+    pub(crate) cpu_projector: bool,
     /// The NVIDIA Vulkan 2B class: one reviewed 2B model and at least [`NVIDIA_2B_FREE_MIB`] free.
     pub(crate) nvidia_2b: bool,
     pub(crate) device_label: String,
@@ -335,6 +343,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             used_before_mb: None,
             use_gpu: false,
             partial_offload: false,
+            cpu_projector: false,
             nvidia_2b: false,
             device_label: "cpu".into(),
             probe_timed_out: false,
@@ -399,6 +408,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
         };
         let _ = writeln!(body, "Vulkan via plan_class, device {vulkan_device:?}");
         let partial_offload = plan == NVIDIA_6GB_PLAN;
+        let cpu_projector = partial_offload || plan == INTEL_8B_PLAN;
         let nvidia_2b = plan == NVIDIA_2B_PLAN;
         if partial_offload {
             let _ = writeln!(
@@ -406,6 +416,9 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                 "NVIDIA 6 GB profile: {NVIDIA_6GB_LAYERS} GPU layers, CPU projector, \
                  minimum {NVIDIA_6GB_FREE_MIB} MiB free GPU memory"
             );
+        }
+        if plan == INTEL_8B_PLAN {
+            let _ = writeln!(body, "Intel 8B profile: full offload, CPU projector");
         }
         if nvidia_2b {
             let _ = writeln!(
@@ -421,6 +434,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             used_before_mb: None,
             use_gpu: vulkan_device.is_some(),
             partial_offload,
+            cpu_projector,
             nvidia_2b,
             device_label: "vulkan".into(),
             probe_timed_out: probe_timeout,
@@ -465,6 +479,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
                     used_before_mb,
                     use_gpu: true,
                     partial_offload: false,
+                    cpu_projector: false,
                     nvidia_2b: false,
                     device_label: "cuda".into(),
                     probe_timed_out: false,
@@ -487,6 +502,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
             used_before_mb: None,
             use_gpu: true,
             partial_offload: false,
+            cpu_projector: false,
             nvidia_2b: false,
             device_label: "metal".into(),
             probe_timed_out: false,
@@ -502,6 +518,7 @@ pub(crate) fn detect_gpu(work: &Path, host: &mut Host, diag: &mut Diag) -> GpuSt
         used_before_mb: None,
         use_gpu: false,
         partial_offload: false,
+        cpu_projector: false,
         nvidia_2b: false,
         device_label: "cpu".into(),
         probe_timed_out: false,
@@ -730,6 +747,8 @@ mod tests {
         boinc_info(&slot, &mut host, &mut diag);
         let gpu = detect_gpu(&slot, &mut host, &mut diag);
         assert!(gpu.use_gpu);
+        // Intel 8B: every layer on the GPU, the vision projector on the CPU (i915's fence timeout).
+        assert!(gpu.cpu_projector && !gpu.partial_offload);
         assert_eq!(gpu.device_label, "vulkan");
         assert_eq!((gpu.vulkan_device, gpu.free_mb), (Some(0), Some(6000)));
         assert_eq!(host.gpu_mem_total_mib, Some(7917));
@@ -814,11 +833,11 @@ mod tests {
         };
         let mut diag = Diag::new();
         let full = detect_gpu(slot, &mut host, &mut diag);
-        assert!(!full.partial_offload);
+        assert!(!full.partial_offload && !full.cpu_projector);
         assert!(vulkan_refusal(&full, &job).unwrap().contains("7000 MiB"));
         host.plan_class = Some(NVIDIA_6GB_PLAN.into());
         let mut partial = detect_gpu(slot, &mut host, &mut diag);
-        assert!(partial.partial_offload && partial.use_gpu);
+        assert!(partial.partial_offload && partial.cpu_projector && partial.use_gpu);
         assert_eq!(partial.vulkan_device, Some(1));
         assert!(vulkan_refusal(&partial, &job).is_none());
         let mut single_model = job.clone();
