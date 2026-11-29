@@ -587,10 +587,15 @@ def failed_and_waited(tick, now, hold=NO_SUCCESS_S):
     a pause, is waited for: a hung one is TICK_HANG_S's (and PLAN_HANG_S's) to fire."""
     if tick["ok"] is None:
         return False
-    if not no_success(tick, now):
-        return False
     failure = tick.get("controller_failure_at")
-    return not failure or now - failure >= hold
+    if not failure or "last_ok_at" not in tick:
+        return no_success(tick, now)  # a collector from before either: the old rule
+    skipped = tick.get("skipped_at")
+    if skipped is not None and skipped >= failure:
+        return False  # skipped since the failure: nothing ran (no_success)
+    if tick["last_ok_at"] is not None and tick["last_ok_at"] >= failure:
+        return False
+    return now - failure >= hold
 
 
 def tick_fires(tick, now, hold=NO_SUCCESS_S):
@@ -632,10 +637,13 @@ def plan_checks(check, facts, now):
         elif tick is None:
             check(code, False, **shown)
         else:
-            # A plan on a slow timer gets its next run and five minutes to recover from one
-            # failure (its window is two runs and five minutes): 30 minutes is a 30-minute plan's
-            # very next run (29 Nov).
-            fires = (tick_fires(tick, now, max(NO_SUCCESS_S, (plan["window_s"] - 300) // 2 + 300))
+            # A plan gets its next run and five minutes to recover from one failure
+            # (feed_collect.plan_recovery, from its timer; 30 minutes was a 30-minute plan's very
+            # next run, 29 Nov). A collector from before it: half the window and five minutes.
+            recovery = tick.get("recovery_s")
+            if type(recovery) is not int:
+                recovery = (plan["window_s"] - 300) // 2 + 300
+            fires = (tick_fires(tick, now, recovery)
                      or (tick["ok"] is None and tick["seconds"] > PLAN_HANG_S))
             step = tick.get("step") if tick["reason"] else tick.get("last_hour_step")
             if step is not None:

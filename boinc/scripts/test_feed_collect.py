@@ -2961,6 +2961,25 @@ class PlanTickTests(unittest.TestCase):
         # The same host read with the old main name finds @main as one more plan.
         self.assertEqual(len(self.observe(units, main=self.MAIN, listed=listed)), 3)
 
+    def test_one_failure_waits_for_the_plans_next_run_and_fires_within_its_window(self):
+        # Review: the wait comes from the timer (cadence + 5 minutes), never past the window, so a
+        # plan that fails once and then doesn't run is still alerted on before its tick leaves the
+        # window, and a slow timer isn't alerted on before its next run.
+        TIMER_90MIN = "{ OnBootUSec=90min ; next_elapse=x } { OnUnitInactiveUSec=90min ; next_elapse=x }"
+        for timer, recovery, healthy_at, firing_at in ((TIMER_5MIN, 600, 500, 700),
+                                                       (TIMER_30MIN, 2100, 2000, 2200),
+                                                       (TIMER_90MIN, 5700, 5600, 5800)):
+            with self.subTest(recovery=recovery):
+                plan = self.failing(runs=1, timer=timer)
+                plan["entries"] = self.failed_runs(NOW)
+                plan["events"] = [(NOW - 100, self.tick(draining=True, pending=4))]
+                for elapsed, state in ((healthy_at, "healthy"), (firing_at, "firing")):
+                    plans = self.observe({self.DRAIN: plan}, at=NOW + elapsed)
+                    self.assertEqual(plans[0]["tick"]["recovery_s"], recovery)
+                    checks, _ = self.evaluate(plans, elapsed=elapsed)
+                    (check,) = [c for code, c in checks.items() if code.startswith("plan_tick:")]
+                    self.assertEqual((elapsed, check["state"], check["failed_in_a_row"]), (elapsed, state, 1))
+
     def test_a_plan_on_a_slow_timer_keeps_alerting_between_its_ticks(self):
         # A drain on a 30-minute timer, failing: the last failure is 38 minutes old, then 48. One
         # failure waits for the next run and five minutes (35 minutes); these have had it.
