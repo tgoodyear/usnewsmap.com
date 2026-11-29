@@ -237,6 +237,20 @@ class DurationTest(unittest.TestCase):
                             (300, {"failed_in_a_row": 0, "failed_last_hour": 5, "last_ok_at": NOW + 300}))
         self.assertEqual([c["state"] for c in checks], ["healthy", "healthy"])
 
+    def test_one_failure_after_a_long_tick_waits_thirty_minutes_from_the_failure(self):
+        # 29 Nov: main's last good tick ended 10:56:40, the next failed at 11:19:24, and the one
+        # after started 11:32 and succeeded 11:42. controller_tick fired 11:27-11:44, on the time
+        # the failed tick itself took. The clock now starts at the failure; a run in progress waits.
+        failed = {"ok": False, "seconds": 572, "failed_in_a_row": 1, "last_ok_at": NOW - 1364,
+                  "controller_failure_at": NOW}
+        checks = self.ticks((0, failed), (440, failed), (780, {**failed, "ok": None, "seconds": 5}),
+                            (1380, {**failed, "ok": None, "seconds": 600}),
+                            (1400, {**failed, "ok": True, "failed_in_a_row": 0, "last_ok_at": NOW + 1394}))
+        self.assertEqual([c["state"] for c in checks], ["healthy"] * 5)
+        # No run recovers it: 30 minutes after the failure it fires, as before.
+        self.assertEqual([c["state"] for c in self.ticks((0, failed), (1799, failed), (1800, failed))],
+                         ["healthy", "healthy", "firing"])
+
     def test_a_maintenance_failure_fires_only_when_the_controller_stopped_ticking(self):
         checks = self.ticks((0, {"maintenance_failure_at": NOW - 30, "last_ok_at": NOW - 120}))
         self.assertEqual(checks[0]["state"], "healthy")

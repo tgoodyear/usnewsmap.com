@@ -25,7 +25,7 @@ import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 
-from feed_status import APP_NAMES, MAX_AGE, NO_PROVEN_CLIENTS, TICK_FAILURE_SAME_S, atomic_json
+from feed_status import APP_NAMES, MAX_AGE, NO_PROVEN_CLIENTS, NO_SUCCESS_S, TICK_FAILURE_SAME_S, atomic_json
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 8000
@@ -458,6 +458,8 @@ def validate_tick(tick, now, fresh_s=900):
         raise ValueError("future controller success")
     if tick.get("skipped_at") is not None and natural(tick["skipped_at"]) > now:
         raise ValueError("future controller skip")
+    if tick.get("recovery_s") is not None and not 60 <= natural(tick["recovery_s"]) <= PLAN_MAX_WINDOW_S:
+        raise ValueError("invalid plan recovery")
     rates = tick.get("cap_rates", {})
     if not isinstance(rates, dict) or len(rates) > MAX_CAPS or any(
             not isinstance(name, str) or not NAME.fullmatch(name) or type(rate) not in (int, float)
@@ -1512,7 +1514,10 @@ def controller(unit, maintenance=(), fresh_s=900):
     # failures leave the journal window and its count fall, so stale history is unknown, not healthy.
     last_run = max((t for t, _ in runs.values()), default=None)
     failed = status.get("Result") != "success"
-    if failed and last_run is not None and time.time() - last_run <= fresh_s:
+    # A failed newest run stays evidence through the evaluator's recovery wait (feed_status.
+    # failed_and_waited: NO_SUCCESS_S from the failure) and a quarter of an hour past it, so a
+    # failure nothing follows fires controller_tick rather than going unknown at fresh_s.
+    if failed and last_run is not None and time.time() - last_run <= max(fresh_s, FAILURE_EVIDENCE_S):
         return {"ok": False, "seconds": max(0, end - start), "finished_at": int(time.time())} | failures
     if failed or latest is None or time.time() - latest["finished_at"] > fresh_s:
         paused = paused_by(maintenance, unit)
@@ -1524,6 +1529,7 @@ def controller(unit, maintenance=(), fresh_s=900):
     return latest | failures
 
 
+FAILURE_EVIDENCE_S = NO_SUCCESS_S + 900
 # A file here pauses the controller checks on purpose (a deploy, a hand-run upkeep). /run is cleared
 # on reboot, so a forgotten marker cannot pause them for good; it counts for MAINTENANCE_MARKER_S.
 MAINTENANCE_MARKER = Path("/run/usnm-controller-maintenance")
@@ -1687,6 +1693,16 @@ def timer_cadence(unit):
     return min(spans) if spans else None
 
 
+def plan_recovery(unit, window):
+    """How long one failed run of a plan waits for its next run to succeed before plan_tick fires
+    (feed_status.tick_fires): the timer's cadence and five minutes, from the timer itself, not
+    from the capped window. Never past the window, by a minute, so the failure is still in the
+    plan's tick when the wait ends; without a cadence, half the window and five minutes."""
+    cadence = timer_cadence(unit)
+    recovery = cadence + 300 if cadence is not None else (window - 300) // 2 + 300
+    return int(max(60, min(recovery, window - 60)))
+
+
 def plan_window(unit):
     """How old a plan's tick may be and still count (see PLAN_FALLBACK_WINDOW_S)."""
     cadence = timer_cadence(unit)
@@ -1772,7 +1788,9 @@ def plan_ticks(main_unit):
                 except NoRecentTick:
                     tick = None
                 entry.update(kind=kind or entry["kind"], state=state, paused_at=paused_at, error=None,
-                             tick=None if tick is None else {key: tick[key] for key in PLAN_TICK_FIELDS})
+                             tick=None if tick is None else {
+                                 **{key: tick[key] for key in PLAN_TICK_FIELDS},
+                                 "recovery_s": plan_recovery(unit, window)})
             except Exception:
                 pass
             plans.append(entry)
