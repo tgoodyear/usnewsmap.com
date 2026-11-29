@@ -794,6 +794,11 @@ EXPORT_BATCHES = 20
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
+# podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
+# hand-off job and usnm-boinc accept as many (claim's CLAIM_MAX, export's HANDOFF_PAGES/SCANS/
+# JOBS and its per-batch page list). An export of 500 pages runs about 8 minutes of the job's 30.
+WIDE_STEP_IDS = 500
 # A tick's claim goes on past a step that took fewer pages than it asked for when that step read
 # a queue to its receive budget (the queue may hold usable pages further back: settled held pages
 # and unusable ones are read past, not claimed), but starts no new step after this many seconds
@@ -1848,13 +1853,13 @@ class Transport:
 
     @timed("claim")
     def claim(self, count):
-        """Take up to `count` usable pages off the work queues: one claim step per STEP_IDS,
+        """Take up to `count` usable pages off the work queues: one claim step per WIDE_STEP_IDS,
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all)."""
         claims = []
         started = time.monotonic()
         while len(claims) < count:
-            want = min(STEP_IDS, count - len(claims))
+            want = min(WIDE_STEP_IDS, count - len(claims))
             self.last_claim_summary = None
             try:
                 got = self.claim_step(want)
@@ -1947,7 +1952,7 @@ class Transport:
         return True
 
     def claim_step(self, count):
-        """Take up to `count` (at most STEP_IDS) pages: one hand-off claim step."""
+        """Take up to `count` (at most WIDE_STEP_IDS) pages: one hand-off claim step."""
         nonce = uuid.uuid4().hex
         failure = None
         languages = self.config.get("claim_languages")
@@ -5532,11 +5537,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            for group in chunks(export):  # an export step takes STEP_IDS pages and journals
+            for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
                 pages = {page["page"] for page in group}
                 journals = [record["job"]["id"] for record in records
                             if record["job"]["message"]["page"] in pages]
-                require(len(journals) <= STEP_IDS,
+                require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)
                 if truncated and feed:

@@ -828,8 +828,8 @@ pub async fn export(
         .map(str::to_owned)
         .collect();
     ensure!(
-        !selected.is_empty() && selected.len() <= 100,
-        "select 1 to 100 canonical page keys"
+        !selected.is_empty() && selected.len() <= 500,
+        "select 1 to 500 canonical page keys"
     );
     for s in &selected {
         let k: PageKey = s.parse()?;

@@ -282,8 +282,8 @@ pub async fn pull(
     report: &mut Report,
 ) -> anyhow::Result<()> {
     ensure!(
-        (1..=100).contains(&opts.max) && opts.max_receives >= opts.max,
-        "claim 1 to 100 pages, from at least that many receives"
+        (1..=500).contains(&opts.max) && opts.max_receives >= opts.max,
+        "claim 1 to 500 pages, from at least that many receives"
     );
     ensure!(
         opts.lease <= Duration::from_secs(7 * 24 * 3600),
