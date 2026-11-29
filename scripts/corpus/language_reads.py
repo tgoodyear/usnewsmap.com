@@ -1,22 +1,28 @@
 """Pages and OCR reads per language, for the OCR dashboard's language table (ocr.usnewsmap.com).
 
-A page's language is its title's first-listed catalog language (titles.json of the release), so every page
-counts once and the rows add up to the release's pages. A bilingual title counts under its first language only.
+A page counts under each of its languages: the languages the release detected on it (`page_language_baselines.json`,
+and `page_languages.json` for the pages whose languages differ from their title's), so a bilingual page counts under
+both and the rows add up to more than the release's pages. A release built without page languages has neither file;
+its pages then take their title's catalog languages (`language_baselines.json`). The JSON's `counted_by` says which.
 
-Reads of a page: LoC's OCR (one read where LoC has text),
-plus each distinct reading of ours in the files the release itself read: `ocr_local.json`'s `inputs`
-(curated/ocr-local/pages: Tesseract and the other local and BOINC engines) and `ocr_ja.json`'s `parts`
-(curated/ocr-ja/pages), rows from the release's batches only (manifest.json `built_from.batches`), one per
-distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
+Reads of a page: LoC's OCR (one read where LoC has text), plus each distinct reading of ours in the files the release
+itself read: `ocr_local.json`'s `inputs` (curated/ocr-local/pages: Tesseract and the other local and BOINC engines)
+and `ocr_ja.json`'s `parts` (curated/ocr-ja/pages), rows from the release's batches only (manifest.json
+`built_from.batches`), one per distinct (engine, text sha256) with text_status "ok". Pages and reads thus describe
 the same release: a reading imported after it counts from the next release. Readings held from publication (a
-revoked engine, a gate) still count, as readings we have. Readings never imported to the lake (BOINC VLM results
-still in hand-off, study runs) are not counted. LoC has no text for a Japanese part row with `loc_text` "missing",
-unless another batch of the release has the page with text; the receipt doesn't name those, so the table reports
-how many there can be (`loc_text_uncertain`: marked pages less the release's `added_to_baselines`). A release that
-carried pages of ours forward from an earlier one is refused, since its `inputs` list only what it read itself.
+revoked engine, a gate) still count, as readings we have. LoC has no text for a Japanese part row with `loc_text`
+"missing", unless another batch of the release has the page with text; the receipt doesn't name those, so the table
+reports how many there can be (`loc_text_uncertain`: marked pages less the release's `added_to_baselines`). A
+release that carried pages of ours forward from an earlier one is refused, since its `inputs` list only what it read.
+
+Line readings: pages with at least one check.usnewsmap.com task whose readings include one of ours (a reader in
+OUR_READERS; for a blind set's unsettled task, its set's settled readers), from the site's public CC0 export
+(`--check-site`). Those are readings of single lines or
+words, made to build volunteer tasks (the Yiddish `yidj2` lines, for one), not whole-page readings, so they are a
+separate column and add nothing to the read counts. Without `--check-site` the column is left empty.
 
   python3 language_reads.py --release /data/lake/reference/pages-v20261120-1 --lake /data/lake/curated \
-    --out language-reads.json [--markdown language-reads.md]
+    --out language-reads.json [--markdown language-reads.md] [--check-site https://check.usnewsmap.com]
 
 The JSON is what the OCR dashboard reads (its --languages setting) and serves at /api/languages.json. Needs pyarrow.
 """
@@ -24,9 +30,13 @@ import argparse
 import collections
 import datetime
 import json
+import http.client
 import os
+import sys
+import urllib.request
 
 SCHEMA = 1
+EPOCH = datetime.date(1700, 1, 1)  # usnm_core::time::epoch: baselines count by day number from it
 NAMES = {
     "cho": "Choctaw", "chr": "Cherokee", "cze": "Czech", "dak": "Dakota", "dan": "Danish", "eng": "English",
     "fin": "Finnish", "fre": "French", "ger": "German", "haw": "Hawaiian", "heb": "Hebrew", "hrv": "Croatian",
@@ -101,73 +111,172 @@ def our_reads(files, jobs=16, batches=None):
     return reads, missing
 
 
-def build(titles, title_pages, title_dates, reads, missing, release, now, loc_added=None):
-    lang_of = {t["lccn"]: (t["languages"][0] if t["languages"] else "und") for t in titles}
+def page_key(doc_id):
+    """`lccn_date_ed-N_seq-N` -> (lccn, date, edition, seq)."""
+    lccn, date, ed, seq = doc_id.split("_")
+    return lccn, date, int(ed.split("-")[1]), int(seq.split("-")[1])
+
+
+def moved_sets(page_languages):
+    """(lccn, date, edition, seq) -> its language set, for pages whose set differs from their title's."""
+    out = {}
+    for titles in ((page_languages or {}).get("batches") or {}).values():
+        for lccn, sets in titles.items():
+            for key, dates in sets.items():
+                langs = tuple(key.split("_"))
+                for date, pages in dates.items():
+                    for ed, seq in pages:
+                        out[(lccn, date, ed, seq)] = langs
+    return out
+
+
+def build(titles, baselines, reads, missing, release, now, loc_added=None, moves=None, line_pages=None,
+          counted_by="page_language", title_dates=None):
+    """`baselines` is page_language_baselines.json (or language_baselines.json): pages by language set, place and day.
+    `line_pages` is the set of page keys with a check-site line reading of ours, or None when not looked up."""
+    title_set = {t["lccn"]: tuple(sorted(set(t["languages"]))) for t in titles}
+    moves = moves or {}
+
+    def langs_of(key):
+        return moves.get(key) or title_set.get(key[0]) or ()
+
     rows = {}
-    for lccn, n in title_pages.items():
-        code = lang_of.get(lccn, "und")
-        r = rows.setdefault(code, {"code": code, "language": NAMES.get(code, "Unknown" if code == "und" else code),
-                                   "titles": 0, "pages": 0, "loc_reads": 0, "our_reads": 0, "pages_multi": 0,
-                                   "first": None, "last": None})
-        r["titles"] += 1
-        r["pages"] += n
-        r["loc_reads"] += n
-        d = title_dates.get(lccn) or {}
-        if d.get("first") and (r["first"] is None or d["first"] < r["first"]):
-            r["first"] = d["first"]
-        if d.get("last") and (r["last"] is None or d["last"] > r["last"]):
-            r["last"] = d["last"]
+
+    def row(code):
+        return rows.setdefault(code, {"code": code, "language": NAMES.get(code, code), "pages": 0, "loc_reads": 0,
+                                      "our_reads": 0, "pages_multi": 0, "line_pages": 0 if line_pages is not None else None,
+                                      "first_day": None, "last_day": None})
+
+    for st in baselines["sets"]:
+        n, first, last = 0, None, None
+        for days in st["baselines"].values():
+            for day, c in days:
+                if c > 0:
+                    n += c
+                    first = day if first is None else min(first, day)
+                    last = day if last is None else max(last, day)
+        for code in sorted(set(st["languages"])):
+            r = row(code)
+            r["pages"] += n
+            r["loc_reads"] += n
+            if first is not None:
+                r["first_day"] = first if r["first_day"] is None else min(r["first_day"], first)
+                r["last_day"] = last if r["last_day"] is None else max(r["last_day"], last)
     for doc in missing:
-        code = lang_of.get(doc.split("_")[0])
-        if code in rows:
-            rows[code]["loc_reads"] -= 1
+        for code in langs_of(page_key(doc)):
+            if code in rows:
+                rows[code]["loc_reads"] -= 1
     for doc, rs in reads.items():
-        code = lang_of.get(doc.split("_")[0])
-        if code not in rows:
-            continue
-        r = rows[code]
-        r["our_reads"] += len(rs)
-        if len(rs) + (0 if doc in missing else 1) > 1:
-            r["pages_multi"] += 1
-    out = []
+        multi = len(rs) + (0 if doc in missing else 1) > 1
+        for code in langs_of(page_key(doc)):
+            if code in rows:
+                rows[code]["our_reads"] += len(rs)
+                rows[code]["pages_multi"] += multi
+    # The release lists no pages one by one; a check-site page counts only if its title is in the release and
+    # its date is within the title's first and last page there (title_dates.json).
+    def in_release(key):
+        d = (title_dates or {}).get(key[0])
+        return key[0] in title_set and (title_dates is None or (d and d["first"] <= key[1] <= d["last"]))
+
+    for key in filter(in_release, line_pages or ()):
+        for code in langs_of(key):
+            if code in rows:
+                rows[code]["line_pages"] += 1
     for r in rows.values():
-        if r["loc_reads"] < 0 or r["pages_multi"] > r["pages"]:
+        if r["loc_reads"] < 0 or r["pages_multi"] > r["pages"] or (r["line_pages"] or 0) > r["pages"]:
             raise ValueError(f"{r['code']}: readings of pages the release doesn't count (loc_reads {r['loc_reads']}, "
-                             f"pages_multi {r['pages_multi']} of {r['pages']})")
-    for r in sorted(rows.values(), key=lambda r: -r["pages"]):
+                             f"pages_multi {r['pages_multi']}, line_pages {r['line_pages']} of {r['pages']})")
+
+    def year(day):
+        return (EPOCH + datetime.timedelta(days=day)).year if day is not None else None
+
+    titles_with = collections.Counter(c for langs in title_set.values() for c in langs)
+    out = []
+    for r in sorted(rows.values(), key=lambda r: (-r["pages"], r["code"])):
+        if not r["pages"]:
+            continue
         reads_total = r["loc_reads"] + r["our_reads"]
-        out.append({**r, "reads_per_page": round(reads_total / r["pages"], 4) if r["pages"] else None,
-                    "first_year": int(r["first"][:4]) if r["first"] else None,
-                    "last_year": int(r["last"][:4]) if r["last"] else None})
+        out.append({k: v for k, v in r.items() if k not in ("first_day", "last_day")} | {"titles": titles_with[r["code"]],
+            "reads_per_page": round(reads_total / r["pages"], 4),
+            "first_year": year(r["first_day"]), "last_year": year(r["last_day"])})
     # A page marked missing can have LoC text from another batch of the release, which then counts it
     # with that text: the release adds only the rest (`added_to_baselines`). The receipt doesn't say which
-    # pages those are, so the difference is reported, not resolved: up to that many pages' LoC reads are
-    # left out above.
+    # pages those are, so the difference is reported, not resolved.
     uncertain = max(0, len(missing) - loc_added) if loc_added is not None else None
-    return {"schema": SCHEMA, "generated_at": now, "release": release, "loc_text_uncertain": uncertain,
-            "languages": out}
+    return {"schema": SCHEMA, "generated_at": now, "release": release, "counted_by": counted_by,
+            "loc_text_uncertain": uncertain, "languages": out}
+
+
+# Check-site reader names that are OCR of ours. Others are LoC (`loc`) or not OCR at all: Cherokee's New Testament
+# text (`reference`), spelling and letter variants made for a task (`word_list`, `confusion`, `na`, `nah`), and
+# chr-rare's `ocr`, which doesn't say whose OCR it is. A new engine's name goes here when its tasks are loaded.
+OUR_READERS = {"tesseract", "yidj2", "chr_phoenix", "xiaomi", "qwen"}
+
+
+def line_pages_from_exports(exports):
+    """Page keys with a task that shows a reading of ours. `exports` yields the export rows of every language.
+    A blind set hides `a_is` and `b_is` until a task settles; such a task counts when its set's settled tasks
+    show a reader of ours (a blind set pairs the same two readers throughout). A page id that isn't a
+    Chronicling America page (`lccn/date/ed-N/seq-N`), or a task without both readings, is left out."""
+    rows = [t for t in exports if t.get("a") and t.get("b")]
+    revealed = collections.defaultdict(set)
+    for t in rows:
+        revealed[(t.get("lang"), t.get("set"))] |= {t.get("a_is"), t.get("b_is")} - {None}
+    pages = set()
+    for t in rows:
+        readers = {t.get("a_is"), t.get("b_is")} - {None}
+        if not readers:
+            readers = revealed[(t.get("lang"), t.get("set"))]
+        parts = (t.get("page") or "").split("/")
+        if not readers & OUR_READERS or len(parts) != 4 or not parts[2].startswith("ed-") or not parts[3].startswith("seq-"):
+            continue
+        try:
+            pages.add((parts[0], parts[1], int(parts[2][3:]), int(parts[3][4:])))
+        except ValueError:
+            continue
+    return pages
+
+
+def check_line_pages(base, timeout=120):
+    """line_pages_from_exports over every language the check site lists."""
+    def get(path):
+        req = urllib.request.Request(base.rstrip("/") + path, headers={"user-agent": "usnm-language-reads"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8")
+
+    def exports():
+        for lang in json.loads(get("/api/languages")):
+            for line in get(f"/api/export?lang={lang['code']}").splitlines():
+                if line.strip():
+                    yield {**json.loads(line), "lang": lang["code"]}
+
+    return line_pages_from_exports(exports())
 
 
 def markdown(doc) -> str:
     note = (f" Up to {doc['loc_text_uncertain']:,} Japanese-OCR pages marked without LoC text may have it from another"
             " batch; their LoC read is not counted." if doc.get("loc_text_uncertain") else "")
-    lines = [f"Release `{doc['release']}`, generated {doc['generated_at']}.{note}", "",
-             "| Language | Pages | Pages with >1 OCR read | Avg OCR reads per page | First year | Last year |",
-             "|---|---:|---:|---:|---:|---:|"]
+    basis = ("Each page counts under each language detected on it, so the rows add up to more than the pages."
+             if doc.get("counted_by") == "page_language" else "Each page counts under each of its title's catalog languages.")
+    lines = [f"Release `{doc['release']}`, generated {doc['generated_at']}. {basis}{note}", "",
+             "| Language | Pages | Pages with >1 OCR read | Avg OCR reads per page | Pages with check-site line readings | First year | Last year |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
     for r in doc["languages"]:
         rpp = f"{r['reads_per_page']:.3f}" if r["reads_per_page"] is not None else ""
-        lines.append(f"| {r['language']} | {r['pages']:,} | {r['pages_multi']:,} | {rpp} | "
+        lp = f"{r['line_pages']:,}" if r.get("line_pages") is not None else ""
+        lines.append(f"| {r['language']} | {r['pages']:,} | {r['pages_multi']:,} | {rpp} | {lp} | "
                      f"{r['first_year'] or ''} | {r['last_year'] or ''} |")
     return "\n".join(lines) + "\n"
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--release", required=True, help="the release's reference folder (titles.json, title_pages.json, title_dates.json)")
+    ap.add_argument("--release", required=True, help="the release's reference folder (titles.json, page_language_baselines.json, page_languages.json)")
     ap.add_argument("--lake", required=True, help="the lake's curated folder (ocr-local/pages, ocr-ja)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--markdown")
     ap.add_argument("--jobs", type=int, default=16, help="files read at once")
+    ap.add_argument("--check-site", help="the check site to count line readings from, e.g. https://check.usnewsmap.com")
     a = ap.parse_args()
 
     def load(name):
@@ -176,9 +285,20 @@ def main():
 
     files, loc_added = release_files(a.release, a.lake)
     reads, missing = our_reads(files, a.jobs, release_batches(a.release))
+    if os.path.exists(os.path.join(a.release, "page_language_baselines.json")):
+        baselines, counted_by = load("page_language_baselines.json"), "page_language"
+        moves = moved_sets(load("page_languages.json")) if os.path.exists(os.path.join(a.release, "page_languages.json")) else {}
+    else:
+        baselines, counted_by, moves = load("language_baselines.json"), "title_language", {}
+    line_pages = None
+    if a.check_site:
+        try:
+            line_pages = check_line_pages(a.check_site)
+        except (OSError, ValueError, http.client.HTTPException) as e:  # unreachable, or an export cut short: column empty
+            print(f"warning: no line readings from {a.check_site}: {e}", file=sys.stderr)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    doc = build(load("titles.json"), load("title_pages.json"), load("title_dates.json"), reads, missing,
-                os.path.basename(os.path.normpath(a.release)), now, loc_added)
+    doc = build(load("titles.json"), baselines, reads, missing, os.path.basename(os.path.normpath(a.release)), now,
+                loc_added, moves, line_pages, counted_by, load("title_dates.json"))
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=1)
