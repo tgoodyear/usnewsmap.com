@@ -5135,14 +5135,26 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Saved now: a collect that fails on a held result would otherwise leave the marker on
         # disk, and every later run would skip gold, the one thing that can admit the host.
         persist()
+    def others_submitting(inventory, journals):
+        """The job ids `inventory` has mid-submission, all another plan's (see the allocation
+        check below): this plan's own, or one no journal names, is the uncertainty error."""
+        jobs = inventory.get("jobs") if isinstance(inventory.get("jobs"), dict) else {}
+        plans_of = {record["job"]["id"]: record.get("plan") for record in journals}
+        found = sorted(job_id for job_id, job in jobs.items()
+                       if isinstance(job, dict) and job.get("stage") == "submitting")
+        require(not any(plans_of.get(job_id) in (None, config["plan"]) for job_id in found),
+                "uncertain server submission blocks fresh allocation")
+        return found
+
     gold_demand = gold_inventory = None
+    gold_records = records
     gold_admitted = admission is None
     if admission is not None and not drain and not after_gold and config.get("gold_onboarding"):
         # Gold units take room under the global cap as a refill does: one plan at a time (#1836),
         # counted from every plan's work as it stands once the lock is held.
         gold_admitted = admission.acquire()
         if gold_admitted:
-            gold_demand, _, _, _, gold_inventory = fresh_room()
+            gold_demand, _, _, gold_records, gold_inventory = fresh_room()
     if gold_admitted and not drain and not after_gold and config.get("gold_onboarding"):
         # The same caps and the same retained backlog the refill below counts, from the same
         # status. Without status there is no room for gold units (promotion still runs); the
@@ -5160,12 +5172,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             else:
                 demand, counted = gold_demand, gold_inventory
             room = global_room(caps, demand, other_app_workunits(counted, caps["app"]) or 0)
+            # Gold units are new workunits too: while another plan's submit is in flight the cap's
+            # view is short, so none are issued (promotion, and a native cleanup pass, go on).
+            if others_submitting(counted, gold_records):
+                room = 0
 
             def recount():
                 # After a native cleanup-only pass at the cap (#1780): the room as a fresh
                 # inventory has it, once the superseded units it cancelled are out of it.
                 try:
                     fresh = transport.inventory()
+                    if others_submitting(fresh, gold_records):
+                        return 0
                     fresh_pending = set(fresh["pending_jobs"])
                     left, lost = retained_backlog(config, records, owned, selected, fresh_pending, conflicts)
                     flying = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])

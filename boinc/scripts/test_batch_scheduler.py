@@ -1606,6 +1606,32 @@ class GoldOnboardingTests(unittest.TestCase):
                          {"gold-onboard": batch.GOLD_SKIPPED_AT_CAP, "gold-promote": "ok"})
         self.assertFalse([a for a in event["alerts"] if a["code"] == "gold_onboarding_failed"])
 
+    def test_another_plans_submit_in_flight_issues_no_gold_units(self):
+        # Review: gold units are new workunits under the same cap the allocation deferral protects.
+        # While another plan is submitting, gold-onboard issues none; promotion still runs, and
+        # the cleanup pass's recount leaves no room either.
+        row = record("sibling-page", 900, "submitting")
+        row["plan"] = "queue-feed-13"
+        self.fake.rows.append(row)
+        self.fake.jobs[row["job"]["id"]] = {"stage": "submitting", "spool": None}
+        passed = {}
+        real = batch.gold_onboarding
+
+        def spy(*args, **kwargs):
+            passed.update(kwargs)
+            return real(*args, **kwargs)
+
+        with patch.object(batch, "gold_onboarding", side_effect=spy):
+            event = self.tick()
+        self.assertEqual(passed["room"], 0)
+        self.assertEqual([s for _, s, _ in self.fake.steps], ["gold-promote"])
+        self.assertEqual(event["gold_onboarding"][0]["steps"],
+                         {"gold-onboard": batch.GOLD_SKIPPED_AT_CAP, "gold-promote": "ok"})
+        self.assertEqual(passed["recount"](), 0)
+        # Once that submit is done, the recount (and the next tick) has room again.
+        self.fake.jobs[row["job"]["id"]]["stage"] = "submitted"
+        self.assertGreater(passed["recount"](), 0)
+
     def test_drain_and_plans_without_it_run_no_gold_steps(self):
         self.tick(drain=True)
         self.assertEqual(self.fake.steps, [])
