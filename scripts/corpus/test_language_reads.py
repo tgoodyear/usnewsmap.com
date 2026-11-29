@@ -59,6 +59,14 @@ class Build(unittest.TestCase):
         self.assertEqual((jpn["loc_reads"], jpn["our_reads"], jpn["pages_multi"], jpn["last_year"]), (3, 1, 0, 1920))
         self.assertEqual([r["code"] for r in self.build()["languages"]], ["pol", "eng", "jpn", "yid"])
 
+    def test_line_pages_outside_the_release_are_left_out(self):
+        dates = {"sn1": {"first": "1890-01-02", "last": "1920-05-01"}, "sn2": {"first": "1900-01-01", "last": "1950-01-01"},
+                 "sn3": {"first": "1920-01-01", "last": "1930-01-01"}}
+        lines = {("sn2", "1950-01-01", 1, 2), ("sn2", "1960-01-01", 1, 1), ("sn9", "1950-01-01", 1, 1)}
+        rows = {r["code"]: r for r in self.build(line_pages=lines, title_dates=dates)["languages"]}
+        self.assertEqual(rows["yid"]["line_pages"], 1)
+        self.assertEqual(sum(r["line_pages"] for r in rows.values()), 1)  # moved to yid alone; 1960 and sn9 left out
+
     def test_line_pages_unknown_without_the_check_site(self):
         doc = self.build(line_pages=None)
         self.assertTrue(all(r["line_pages"] is None for r in doc["languages"]))

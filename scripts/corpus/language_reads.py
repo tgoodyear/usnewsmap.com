@@ -30,6 +30,7 @@ import argparse
 import collections
 import datetime
 import json
+import http.client
 import os
 import sys
 import urllib.request
@@ -130,7 +131,7 @@ def moved_sets(page_languages):
 
 
 def build(titles, baselines, reads, missing, release, now, loc_added=None, moves=None, line_pages=None,
-          counted_by="page_language"):
+          counted_by="page_language", title_dates=None):
     """`baselines` is page_language_baselines.json (or language_baselines.json): pages by language set, place and day.
     `line_pages` is the set of page keys with a check-site line reading of ours, or None when not looked up."""
     title_set = {t["lccn"]: tuple(sorted(set(t["languages"]))) for t in titles}
@@ -171,7 +172,13 @@ def build(titles, baselines, reads, missing, release, now, loc_added=None, moves
             if code in rows:
                 rows[code]["our_reads"] += len(rs)
                 rows[code]["pages_multi"] += multi
-    for key in line_pages or ():
+    # The release lists no pages one by one; a check-site page counts only if its title is in the release and
+    # its date is within the title's first and last page there (title_dates.json).
+    def in_release(key):
+        d = (title_dates or {}).get(key[0])
+        return key[0] in title_set and (title_dates is None or (d and d["first"] <= key[1] <= d["last"]))
+
+    for key in filter(in_release, line_pages or ()):
         for code in langs_of(key):
             if code in rows:
                 rows[code]["line_pages"] += 1
@@ -287,11 +294,11 @@ def main():
     if a.check_site:
         try:
             line_pages = check_line_pages(a.check_site)
-        except (OSError, ValueError) as e:  # the site unreachable or an export cut short: the column stays empty
+        except (OSError, ValueError, http.client.HTTPException) as e:  # unreachable, or an export cut short: column empty
             print(f"warning: no line readings from {a.check_site}: {e}", file=sys.stderr)
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     doc = build(load("titles.json"), baselines, reads, missing, os.path.basename(os.path.normpath(a.release)), now,
-                loc_added, moves, line_pages, counted_by)
+                loc_added, moves, line_pages, counted_by, load("title_dates.json"))
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=1)
