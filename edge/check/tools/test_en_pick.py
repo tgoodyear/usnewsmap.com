@@ -149,7 +149,7 @@ class Build(unittest.TestCase):
 
 
     def test_a_reading_with_an_at_inside_a_word_is_never_a_task(self):
-        # Trevor, 27 Nov 2026: "@ourse" against "course" (SN84020107, 1895-03-15) is plainly wrong, not a question
+        # Reported 27 Nov 2026: "@ourse" against "course" (SN84020107, 1895-03-15) is plainly wrong, not a question
         from PIL import Image
         with tempfile.TemporaryDirectory() as d:
             Image.new("L", (1000, 500), 255).save(os.path.join(d, "p.jpg"))
