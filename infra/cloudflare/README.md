@@ -28,10 +28,11 @@ A ruleset resource owns every rule in its phase, so an apply would delete a live
 `modules/entrypoint` checks for that, and the plan fails instead, naming each rule's `ref`. To keep such a
 rule, read it from the zone and add it to `rules/cache-other.json` or `rules/config-other.json` with its
 `ref`, `description`, `expression`, `action`, `action_parameters` and `enabled`, in the order the zone has
-them:
+them. The token goes to curl in a header it reads from a pipe, never as an argument
+([ADR-0024](../../docs/design/adr/0024-cloudflare-tunnel-and-r2-credentials.md)):
 
 ```bash
-curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN") \
   https://api.cloudflare.com/client/v4/zones/5c88f07cb8d4b5d2857cf5bd9dc7ab19/rulesets/phases/http_request_cache_settings/entrypoint |
   jq '[.result.rules[] | {ref, description, expression, action, action_parameters, enabled}]'
 ```
