@@ -47,6 +47,8 @@ CREATE TABLE credit_user (userid int NOT NULL, appid int NOT NULL, njobs int NOT
   expavg double NOT NULL, expavg_time double NOT NULL, credit_type int NOT NULL,
   PRIMARY KEY (userid, appid, credit_type)) ENGINE=InnoDB;
 CREATE TABLE profile (userid int NOT NULL PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE forum_preferences (userid int NOT NULL PRIMARY KEY, posts int NOT NULL DEFAULT 0,
+  signature varchar(254) NOT NULL DEFAULT '') ENGINE=InnoDB;
 CREATE TABLE team_admin (teamid int NOT NULL, userid int NOT NULL) ENGINE=InnoDB;
 """
 DAY = 86400
@@ -82,6 +84,7 @@ INSERT INTO assignment VALUES (1, 3, 2), (2, 3, 1), (3, 8, 2);
 INSERT INTO credit_user VALUES (2, 1, 10, 100, 10, {self.now}, 0), (3, 1, 4, 40, 8, {self.now - 7 * DAY}, 0),
   (3, 2, 1, 10, 0, 0, 0), (8, 1, 1, 1, 1, {self.now}, 0);
 INSERT INTO profile VALUES (3);
+INSERT INTO forum_preferences VALUES (2, 1, 'sig2'), (3, 5, 'sig3'), (6, 1, ''), (8, 1, '');
 """)
         patcher = mock.patch.object(merge_users, "tls_args", lambda args: [])
         patcher.start()
@@ -98,9 +101,9 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
 
-    def run_tool(self, *extra):
+    def run_tool(self, *extra, defaults=None):
         argv = ["--into", "2", "--from", "3", "--from", "5", "--from", "6",
-                "--mysql-defaults-file", str(self.defaults), "--database", self.database, *extra]
+                "--mysql-defaults-file", str(defaults or self.defaults), "--database", self.database, *extra]
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = merge_users.main(argv)
@@ -146,6 +149,9 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(q("SELECT owner FROM thread"), ["2"])
         self.assertEqual(q("SELECT user FROM post ORDER BY id"), ["2", "2", "8"])
         self.assertEqual(q("SELECT userid FROM profile"), ["3"])
+        # recounted from post rows, as forum_repair.php does; other preferences are untouched
+        self.assertEqual(q("SELECT userid, posts, signature FROM forum_preferences ORDER BY userid"),
+                         ["2", "2", "sig2", "3", "0", "sig3", "6", "0", "8", "1"])
         # user 2's own rating of post 1 wins; user 3's is a duplicate and is deleted
         self.assertEqual(q("SELECT post, user, rating FROM post_ratings ORDER BY post"),
                          ["1", "2", "1", "2", "2", "1", "3", "8", "1"])
@@ -169,6 +175,7 @@ INSERT INTO profile VALUES (3);
                          [{"id": "2", "userid": "3", "type": "1", "opaque": "1"}])
         self.assertEqual(saved["into_rows_before"]["subscriptions.userid"], [{"userid": "2", "threadid": "1"}])
         self.assertFalse(receipt.with_name("receipt.json.new").exists())
+        self.assertIn({"userid": "3", "posts": "5"}, saved["forum_posts_before"])
 
     def test_apply_needs_the_project_stopped(self):
         self.assert_refused("--confirm-project-stopped", "--apply", "--receipt", str(self.dir / "r.json"))
@@ -210,6 +217,45 @@ INSERT INTO profile VALUES (3);
     def test_refuses_an_unknown_table_referring_to_a_source(self):
         self.sql("CREATE TABLE usnm_custom (userid int NOT NULL); INSERT INTO usnm_custom VALUES (6)")
         self.assert_refused("usnm_custom.userid", "--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"))
+
+    def test_refuses_an_unknown_tinyint_user_column(self):
+        self.sql("CREATE TABLE usnm_tiny (userid TINYINT UNSIGNED NOT NULL); INSERT INTO usnm_tiny VALUES (6)")
+        self.assert_refused("usnm_tiny.userid", "--apply", "--confirm-project-stopped",
+                            "--receipt", str(self.dir / "r.json"))
+
+    def restricted_account(self):
+        """An account like the project's admin: every privilege on the BOINC database only."""
+        name, password = "m" + uuid.uuid4().hex[:10], uuid.uuid4().hex
+        self.sql(f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'; "
+                 f"GRANT ALL PRIVILEGES ON {self.database}.* TO '{name}'@'%'", database=None)
+        self.addCleanup(self.sql, f"DROP USER '{name}'@'%'", None)
+        defaults = self.dir / f"{name}.cnf"
+        defaults.write_text(f"[client]\nhost=127.0.0.1\nport={PORT}\nuser={name}\npassword={password}\n")
+        return defaults
+
+    def test_refuses_an_account_that_cannot_see_other_connections(self):
+        restricted = self.restricted_account()
+        before = self.snapshot()
+        code, report = self.run_tool("--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"),
+                                     defaults=restricted)
+        self.assertEqual(code, 2, report)
+        self.assertIn("PROCESS", report["refused"])
+        self.assertEqual(self.snapshot(), before)
+        code, report = self.run_tool(defaults=restricted)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(any("PROCESS" in w for w in report["warnings"]))
+
+    def test_sees_a_daemon_connected_as_another_account(self):
+        restricted = self.restricted_account()
+        holder = subprocess.Popen(["mysql", f"--defaults-extra-file={restricted}", f"--database={self.database}",
+                                   "-e", "SELECT SLEEP(30)"], stdout=subprocess.DEVNULL)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        deadline = time.time() + 10
+        while "SLEEP" not in self.sql("SHOW PROCESSLIST") and time.time() < deadline:
+            time.sleep(0.1)
+        self.assert_refused("other connection", "--apply", "--confirm-project-stopped",
+                            "--receipt", str(self.dir / "r.json"))
 
     def test_apply_needs_a_receipt(self):
         self.assert_refused("--receipt", "--apply")

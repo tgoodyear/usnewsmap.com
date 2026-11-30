@@ -27,7 +27,10 @@ Every run is a dry run unless --apply is given, and the dry run only reads. It r
 --apply also needs the project stopped (bin/stop) and --confirm-project-stopped: the validator
 and update_stats write user and credit_user averages computed from values they read earlier, so
 one running across the merge could overwrite the merged credit. As a check, it refuses while any
-other connection to the database is visible in the process list.
+other connection to the database is visible in the process list. That list shows other
+accounts' connections only with the global PROCESS privilege, and the daemons connect as their
+own account, so --apply refuses unless the account it runs as has PROCESS on *.* (root has it;
+the project's admin account, granted only on the BOINC database, does not).
 
 --apply needs --receipt: a 0600 JSON file, written before COMMIT, with the accounts' old credit
 rows, the IDs of every row moved, and the full rows of every duplicate deleted and of the --into
@@ -211,7 +214,7 @@ def plan(db, into, sources, quiet_hours, now, *, lock=False):
         "JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA "
         "AND t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE' "
         f"WHERE c.TABLE_SCHEMA = DATABASE() AND c.COLUMN_NAME IN ({', '.join(repr(n) for n in USER_COLUMNS)}) "
-        "AND c.DATA_TYPE IN ('int', 'bigint', 'mediumint', 'smallint') ORDER BY 1, 2")
+        "AND c.DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') ORDER BY 1, 2")
     present = {(row["t"], row["c"]) for row in columns}
     unknown = []
     for table, column in sorted(present - known):
@@ -280,9 +283,25 @@ def write_receipt(path, receipt):
         os.close(directory)
 
 
+GLOBAL_GRANT = re.compile(r"^GRANT (.+) ON \*\.\* TO ")
+
+
+def sees_every_connection(db):
+    """Whether this account has global PROCESS, without which the process list shows only its
+    own account's connections and a daemon's would be missed."""
+    for row in db.rows("SHOW GRANTS FOR CURRENT_USER()"):
+        grant = GLOBAL_GRANT.match(next(iter(row.values()), ""))
+        if grant and re.search(r"\b(PROCESS|ALL PRIVILEGES)\b", grant.group(1)):
+            return True
+    return False
+
+
 def apply(db, args, now):
     into, sources, src = args.into, args.sources, ids(args.sources)
     db.rows("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    require(sees_every_connection(db),
+            "the database account lacks the global PROCESS privilege, so a daemon's connection "
+            "wouldn't show in the process list; run as an account that has it (such as root)")
     others = db.rows("SELECT ID, USER, COMMAND FROM information_schema.PROCESSLIST "
                      "WHERE DB = DATABASE() AND ID != CONNECTION_ID()")
     require(not others, f"{len(others)} other connection(s) to the database are open; stop the "
@@ -314,6 +333,18 @@ def apply(db, args, now):
     require(count == merged["move"]["assignment.target_id"] == len(moved["assignment.target_id"]),
             "assignment.target_id: row count changed under the lock")
 
+    # The forum shows forum_preferences.posts, which BOINC keeps as the user's count of post rows
+    # (html/ops/forum_repair.php); recount it for every account involved.
+    counters = []
+    if ("forum_preferences", "userid") in present:
+        everyone = ids([into, *sources])
+        counters = db.rows(f"SELECT userid, posts FROM forum_preferences WHERE userid IN ({everyone}) FOR UPDATE")
+        db.write("UPDATE forum_preferences f SET posts = (SELECT COUNT(*) FROM post p WHERE p.user = f.userid) "
+                 f"WHERE f.userid IN ({everyone})")
+        if not any(int(row["userid"]) == into for row in counters) and merged["move"].get("post.user"):
+            merged["warnings"].append(f"user {into} has no forum preferences row yet, so its forum post "
+                                      "count shows 0 until ops/forum_repair.php runs")
+
     after = merged["credit_after"]
     db.write(f"UPDATE user SET total_credit = {after['total_credit']!r}, expavg_credit = {after['expavg_credit']!r}, "
              f"expavg_time = {now!r}, posts = {int(after['posts'])} WHERE id = {into}")
@@ -331,7 +362,8 @@ def apply(db, args, now):
         require(int(db.value(f"SELECT COUNT(*) FROM `{table}` WHERE {where}")) == 0, f"{name} still holds a --from user")
 
     receipt = {"event": "boinc_merge_users", "apply": True, "committed": False, **merged, "moved_rows": moved,
-               "duplicates_deleted": deleted, "into_rows_before": into_before}
+               "duplicates_deleted": deleted, "into_rows_before": into_before,
+               "forum_posts_before": counters}
     write_receipt(args.receipt, receipt)
     db.rows("COMMIT")
     receipt["committed"] = True
@@ -371,10 +403,14 @@ def main(argv=None):
             if args.apply:
                 result = apply(db, args, now)
                 result = {k: v for k, v in result.items()
-                          if k not in ("moved_rows", "credit_user_before", "duplicates_deleted", "into_rows_before")}
+                          if k not in ("moved_rows", "credit_user_before", "duplicates_deleted", "into_rows_before",
+                                       "forum_posts_before")}
             else:
                 result = plan(db, args.into, args.sources, args.quiet_hours, now)
                 result.pop("present")
+                if not sees_every_connection(db):
+                    result["warnings"].append("this account lacks the global PROCESS privilege; "
+                                              "--apply will refuse to run as it")
                 result = {"event": "boinc_merge_users", "apply": False, **result}
         finally:
             db.close()
