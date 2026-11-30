@@ -11,6 +11,9 @@ param secretNames array = [
   'usnm-prod-edge-drift-token'
   // check.usnewsmap.com's /admin token: edge/check/deploy.sh sends the language configurations with it.
   'usnm-prod-check-admin-token'
+  // The Cloudflare Terraform token and its id (.github/workflows/cloudflare.yml, infra/cloudflare/README.md).
+  'usnm-prod-cloudflare-tf-token'
+  'usnm-prod-cloudflare-tf-token-id'
 ]
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
