@@ -27,22 +27,26 @@ override_data {
 run "rules_from_files" {
   command = plan
 
+  # Whatever the *-other.json files hold, they come first and the site's rules keep their order after them.
   assert {
-    condition = tolist(cloudflare_ruleset.cache.rules[*].ref) == tolist([
-      "usnm_versioned_basemap", "usnm_static_assets", "usnm_versioned_lookups", "usnm_pinned_searches",
-      "usnm_dynamic_bypass",
-    ])
-    error_message = "Cache Rules: the basemap rule first, then cache-rules.json in order, the bypass last."
+    condition = tolist(cloudflare_ruleset.cache.rules[*].ref) == tolist(concat(
+      jsondecode(file("rules/cache-other.json"))[*].ref,
+      ["usnm_versioned_basemap", "usnm_static_assets", "usnm_versioned_lookups", "usnm_pinned_searches",
+      "usnm_dynamic_bypass"],
+    ))
+    error_message = "Cache Rules: cache-other.json, then the basemap rule, then cache-rules.json in order."
   }
 
   assert {
-    condition     = tolist(cloudflare_ruleset.config.rules[*].ref) == tolist(["usnm_azure_proxy"])
-    error_message = "Configuration Rules: the Azure proxy rule."
+    condition = tolist(cloudflare_ruleset.config.rules[*].ref) == tolist(concat(
+      jsondecode(file("rules/config-other.json"))[*].ref, ["usnm_azure_proxy"],
+    ))
+    error_message = "Configuration Rules: config-other.json, then the Azure proxy rule."
   }
 
   assert {
-    condition     = cloudflare_ruleset.cache.rules[4].action_parameters.cache == false
-    error_message = "The dynamic bypass turns caching off."
+    condition     = cloudflare_ruleset.cache.rules[length(cloudflare_ruleset.cache.rules) - 1].action_parameters.cache == false
+    error_message = "The last Cache Rule is the dynamic bypass, which turns caching off."
   }
 
   assert {
