@@ -32,7 +32,9 @@ Then the quality checks (off with --no-quality-checks). Up to 20 candidates per 
 other page of the issue and each other issue of the title (sha256 order) are pooled, at most 60 (page first). Each is ink-snapped (ink_snap: its
 LSTM box refitted to the connected components of the word's ink, dilated a pixel vertically so broken strokes join; dropped when
 cut at the edge, joined to a neighbour, crowded by foreign ink, too small or too dark), then dropped when its size is
-outside --min-size..--max-size times the pool's median, then when its normalised shape (binarised, centred, 20 x 20) is
+outside --min-size..--max-size times the pool's median, then (twin checks, off with --no-twin-checks) when a marked letter is
+wider than 1.35 times its base letter's median width (Ż against Z: the box took in a neighbour) or a letter's height is nearer
+its other case's median than its own (З cut where з was printed), medians over the whole build, then when its normalised shape (binarised, centred, 20 x 20) is
 further from the pool's medoid than median + --mad-k x MAD. A passing picture shows the letter's own ink only (its
 components, grown a pixel): anything else in its rectangle is set to the paper. The glyph takes up to --per-glyph of the survivors, closest
 to the medoid first, from the first level that has any; with none it is drawn in the typeface. The report counts each
@@ -380,14 +382,15 @@ def ikey(x: dict) -> tuple:
 
 
 def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, seed: str, font, snaps=None,
-           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5) -> list:
+           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5, sizes=None, twin_drops=None) -> list:
     """For the task page `page`: [{g, level, picks: [instance]}] in `glyphs` order. `pool` maps a page to its
     instances by glyph; `pages` maps a page to its record (only pages in it are sources).
 
     Without `snaps`, a glyph takes its first --per-glyph candidates (sha256 order) from the first level that has any.
     With `snaps` (key -> snap(), see ink_snap), the candidates of all three levels are pooled: those whose ink snap
     failed are dropped, then those whose size (against the line's type height) is outside `size_band` times the
-    pool's median, then those whose shape is further from the pool's medoid than median + mad_k x MAD (shape_filter).
+    pool's median, then (with `sizes`) those that hold more than the letter against its base letter or other case
+    (twin_filter), then those whose shape is further from the pool's medoid than median + mad_k x MAD (shape_filter).
     The glyph then takes up to --per-glyph survivors, closest to the medoid first, from the first level that has any;
     none at all, and it is drawn in the typeface."""
     out = []
@@ -403,6 +406,10 @@ def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, see
             # page first, then issue, then title, at most POOL_MAX: the shape matrix stays small however many issues a title has
             pooled = [(level, x) for level, cand in lv for x in cand if snaps.get(ikey(x), {}).get("ok")][:POOL_MAX]
             pooled = size_filter(pooled, snaps, size_band)
+            if sizes:
+                pooled, d = twin_filter(g, pooled, snaps, sizes)
+                if twin_drops is not None:
+                    twin_drops.update(d)
             dist = shape_filter([x for _, x in pooled], snaps, mad_k)
             for level in ("page", "issue", "title"):
                 keep = sorted((x for lvl, x in pooled if lvl == level and ikey(x) in dist), key=lambda x: (dist[ikey(x)], rank(seed, x)))
@@ -568,6 +575,46 @@ def size_filter(pooled: list, snaps: dict, band: tuple) -> list:
     mh = _median([snaps[ikey(x)]["rel"][1] for _, x in pooled])
     return [(lv, x) for lv, x in pooled
             if band[0] * mw <= snaps[ikey(x)]["rel"][0] <= band[1] * mw and band[0] * mh <= snaps[ikey(x)]["rel"][1] <= band[1] * mh]
+
+
+def base_letter(g: str) -> str:
+    """The letter without its marks (Ż -> Z, ì -> i), or g itself."""
+    b = "".join(c for c in unicodedata.normalize("NFD", g) if not unicodedata.combining(c))
+    return unicodedata.normalize("NFC", b) if b else g
+
+
+def glyph_sizes(cands: dict, snaps: dict, min_n: int = 5) -> dict:
+    """{glyph: (median width, median height)} in type heights, over every candidate whose ink snap passed, for glyphs
+    with at least min_n: the reference sizes twin_filter compares a letter with its base letter or its other case."""
+    by = {}
+    for x in cands:
+        sn = snaps.get(ikey(x))
+        if sn and sn.get("ok"):
+            by.setdefault(x["g"], []).append(sn["rel"])
+    return {g: (_median([r[0] for r in v]), _median([r[1] for r in v])) for g, v in by.items() if len(v) >= min_n}
+
+
+def twin_filter(g: str, pooled: list, snaps: dict, sizes: dict, width: float = 1.35, case_gap: float = 0.15) -> tuple:
+    """Drop candidates that hold more than the letter (pooled, Counter of drops):
+      * a marked letter (Ż, ì, ù) wider than `width` times its base letter's median width (Z, i, u) took in a neighbour;
+      * a letter whose other case differs in height (by more than case_gap of the taller) is dropped when its height is
+        nearer the other case's median than its own: З cut where з was printed, or the reverse.
+    Medians come from all of the build's candidates (`sizes`), so a pool that is mostly wrong can't move them much."""
+    drops = Counter()
+    base = base_letter(g)
+    if base != g and base in sizes:
+        lim = width * sizes[base][0]
+        keep = [(lv, x) for lv, x in pooled if snaps[ikey(x)]["rel"][0] <= lim]
+        drops["wider_than_base"] += len(pooled) - len(keep)
+        pooled = keep
+    other = g.swapcase()
+    if len(other) == 1 and other != g and g in sizes and other in sizes:
+        own, twin = sizes[g][1], sizes[other][1]
+        if abs(own - twin) > case_gap * max(own, twin):
+            keep = [(lv, x) for lv, x in pooled if abs(snaps[ikey(x)]["rel"][1] - own) <= abs(snaps[ikey(x)]["rel"][1] - twin)]
+            drops["other_case_height"] += len(pooled) - len(keep)
+            pooled = keep
+    return pooled, drops
 
 
 def shape_distance(a: bytes, b: bytes) -> float:
@@ -833,8 +880,11 @@ def build(args) -> None:
                 quality.update(why)
                 snaps.update(sn)
                 tiles.update({k: Image.open(io.BytesIO(v)) for k, v in tl.items()})
+    sizes = glyph_sizes([x for c in cands.values() for x in c.values()], snaps) if args.quality_checks and args.twin_checks else None
+    twin_drops = Counter()
     chosen = {page: choose(page, pool, pages, glyphs, args.per_glyph, args.seed, font, snaps, CAPS,
-                           (args.min_size, args.max_size), args.mad_k) for page in sorted(needed)}
+                           (args.min_size, args.max_size), args.mad_k, sizes, twin_drops) for page in sorted(needed)}
+    quality.update(twin_drops)
     if not args.quality_checks:
         picks_by_source = {}
         for entries in chosen.values():
@@ -912,6 +962,8 @@ def main(argv=None) -> None:
     ap.add_argument("--min-size", type=float, default=0.6, help="a crop's width and height at least this times the glyph's median")
     ap.add_argument("--max-size", type=float, default=1.6, help="and at most this times it")
     ap.add_argument("--mad-k", type=float, default=1.5, help="shape cutoff: median + this x MAD of the distances to the medoid")
+    ap.add_argument("--no-twin-checks", dest="twin_checks", action="store_false",
+                    help="build: skip twin_filter (a marked letter against its base letter's width, a letter against its other case's height)")
     ap.add_argument("--line-from-id", action="store_true",
                     help="build: a task without private.loc_word names its LoC line in its id (<doc>_l<line>~<word>, the line-based "
                          "sets); its line is left out, and the build stops unless that line holds the task's LoC reading")
