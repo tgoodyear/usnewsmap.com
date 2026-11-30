@@ -250,6 +250,11 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_qwen_publication_db.py
         env:
           USNM_QWEN_MYSQL_PORT: '3307'
+      - name: Merging BOINC user accounts moves their history in one transaction
+        working-directory: .
+        run: python3 -m unittest -v boinc/scripts/test_merge_users.py
+        env:
+          USNM_MERGE_MYSQL_PORT: '3307'
       # The app version's signature checks and the installer (no server needed).
       - name: Install scheduler gate test headers
         run: |
