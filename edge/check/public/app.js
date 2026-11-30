@@ -525,7 +525,8 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
       }
       return el;
     }
-    const level = KEY_LEVELS[crops[0].level] || where;
+    // A key names where its page's pictures came from; a guide merges the paper's pages, so it says "this paper".
+    const level = where === "this page" ? KEY_LEVELS[crops[0].level] || where : where;
     el.dataset.label = `${g}, as printed, from ${level}`; el.setAttribute("aria-label", el.dataset.label); el.title = `${g}: printed, from ${level}`;
     for (const { m, scale, c: [x, y, w] } of crops) {
       const im = document.createElement("span"); im.className = "kc"; im.setAttribute("aria-hidden", "true");
