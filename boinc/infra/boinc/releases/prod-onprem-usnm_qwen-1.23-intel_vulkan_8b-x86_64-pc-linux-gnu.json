@@ -3,6 +3,7 @@
   "env": "prod",
   "host": "usnm2.tjg.fyi",
   "images": {
+    "appver": "sha256:972f419d5a078179a1cc5c88667b46811a7732f44deb64bcb48ba6accdb31d2a",
     "base": "sha256:2baebfb17c4e6077458efe82a45cd1ca4bf868ec60b886f0eeb1a64daaf17363",
     "bin": "sha256:b7e476df8df3e09eed11bfa2c52dbd093831695cb9333f36772cb8e8f74071da",
     "bridge": "sha256:ed22b568bc20d27fb342041c3ec59c9bb5a04e83ea2c4b711bb832f4e8ce75da",
@@ -17,6 +18,7 @@
     "version": "1.23"
   },
   "schema": 1,
+  "signing_source": "f6f051828050d58574c20d54b2d886c7fa078417",
   "source_commit": "e0533ce768692bd0104029ecc8d187a96858cc67",
   "worker": {
     "extra_files": {
