@@ -10,6 +10,7 @@
     ]
   ],
   "drop_examples": "Ꮛ",
+  "glyph_font": "Noto Sans Cherokee",
   "includes": [
     "chr-lines",
     "chr-rare"
