@@ -8,16 +8,19 @@ Terraform for the `usnewsmap.com` zone's settings that the Worker deploys don't 
   `rules/cache-other.json`.
 - **Configuration Rules** (`http_config_settings`): `scripts/onprem/serving/azure-proxy-config-rule.json`
   ([ADR-0028](../../docs/design/adr/0028-cloudflare-with-azure-origin.md)), after any in `rules/config-other.json`.
-- **The `usnm-serving` tunnel's ingress**: `scripts/onprem/serving/tunnel-ingress.json` (#955).
 - **Request tracing**: off, since traces would carry the search words.
 
-The rule and ingress files stay in `scripts/onprem/serving/`, next to the tests that check them. Terraform
+The rule files stay in `scripts/onprem/serving/`, next to the tests that check them. Terraform
 reads them from there. To change one, edit the file and open a pull request.
 
 The Workers, and the routes, custom domains, observability and route failure mode their deploys set, stay
 with `wrangler` and the deploy scripts (`edge/*/`). `edge-drift` still checks those against
 `edge/fallback-worker/zone-expected.json`. `southernblackout.usnewsmap.com` belongs to the
 great-southern-blackout repository's Terraform.
+
+Tunnels aren't here. Their ingress is in the private home-infra repository
+(`scripts/lab/apply-tunnel-ingress.sh`), applied by an operator with the home-address-only token, so this
+public repository's CI holds no token that can change a tunnel.
 
 ## Rules other services own
 
@@ -59,20 +62,19 @@ State is in the R2 bucket `usnm-tfstate`.
    Give it:
    - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Read, and the
      observability permission request tracing needs (Zone Observability Edit)
-   - Account: Cloudflare Tunnel Edit
    - R2: Object Read & Write on `usnm-tfstate` only
 
-   Tunnel Edit is account-wide: Cloudflare can't limit it to one tunnel.
+   Nothing else: in particular no Cloudflare Tunnel permission.
 
 3. Store its value and id in the vault as `usnm-prod-cloudflare-tf-token` and `usnm-prod-cloudflare-tf-token-id`,
    then grant the CI identity read on them with `infra/modules/edge-worker-ci.bicep`
    (`scripts/onprem/serving/README.md`, "Deploys").
-4. Run the workflow by hand. The first plan imports the existing rulesets, ingress and tracing setting
+4. Run the workflow by hand. The first plan imports the existing rulesets and tracing setting
    (`imports.tf`, which looks their ids up), and should change nothing else. If it stops on rules no file
    names, copy them in as above.
 
-Once the first apply has gone through, `apply-cache-rules.py` and `apply-tunnel-ingress.sh` in
-`scripts/onprem/serving/` are no longer needed, and running them would only be undone by the next apply.
+Once the first apply has gone through, `scripts/onprem/serving/apply-cache-rules.py` is no longer needed,
+and running it would only be undone by the next apply.
 
 ### Locally
 
@@ -81,7 +83,6 @@ With the token in `CLOUDFLARE_API_TOKEN`, its id in `TOKEN_ID` and the account i
 ```bash
 export AWS_ACCESS_KEY_ID="$TOKEN_ID"
 export AWS_SECRET_ACCESS_KEY=$(printf %s "$CLOUDFLARE_API_TOKEN" | sha256sum | cut -d' ' -f1)
-export TF_VAR_account_id="$ACCOUNT"
 printf 'endpoints = { s3 = "https://%s.r2.cloudflarestorage.com" }\n' "$ACCOUNT" > backend.hcl
 terraform init -backend-config=backend.hcl
 terraform plan
@@ -103,6 +104,5 @@ means reading them from the zone first:
 - zone settings ([ADR-0027](../../docs/design/adr/0027-onprem-serving-behind-cloudflare.md) decision 3)
 - the redirects (`www` to the apex, `usnm_boinc_models_r2`), the leaked-credential rate-limit rule and the
   managed WAF settings
-- the `usnm-boinc` and `usnm-ocrdash` tunnels' ingress
 - R2 buckets, the `usnm-check` D1 database and Turnstile widget
 - Worker routes and custom domains, which are still `wrangler`'s

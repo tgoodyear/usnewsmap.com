@@ -1,14 +1,3 @@
-# The account id is kept out of the repository (Key Vault secret usnm-prod-cloudflare-account-id); the
-# workflow passes it as TF_VAR_account_id.
-variable "account_id" {
-  type = string
-
-  validation {
-    condition     = can(regex("^[0-9a-f]{32}$", var.account_id))
-    error_message = "account_id: the Cloudflare account id, 32 hex digits."
-  }
-}
-
 locals {
   # usnewsmap.com, as in scripts/azure/origin_tls.py.
   zone_id = "5c88f07cb8d4b5d2857cf5bd9dc7ab19"
@@ -35,8 +24,6 @@ locals {
     for r in data.cloudflare_rulesets.zone.rulesets : r.phase => r
     if r.kind == "zone" && contains(["http_request_cache_settings", "http_config_settings"], r.phase)
   }
-
-  tunnel_ingress = jsondecode(file("${local.serving}/tunnel-ingress.json")).config.ingress
 }
 
 data "cloudflare_rulesets" "zone" {
@@ -87,29 +74,6 @@ resource "cloudflare_ruleset" "config" {
 
   # Not before the guard has checked the live rules.
   depends_on = [module.config_entrypoint]
-}
-
-# The remotely managed tunnel the on-prem site is served through (#955). Its ingress is
-# scripts/onprem/serving/tunnel-ingress.json: each hostname to Caddy on loopback, 404 for anything else.
-data "cloudflare_zero_trust_tunnel_cloudflared" "serving" {
-  account_id = var.account_id
-  filter = {
-    name       = "usnm-serving"
-    is_deleted = false
-  }
-}
-
-resource "cloudflare_zero_trust_tunnel_cloudflared_config" "serving" {
-  account_id = var.account_id
-  tunnel_id  = data.cloudflare_zero_trust_tunnel_cloudflared.serving.id
-  config     = { ingress = local.tunnel_ingress }
-
-  lifecycle {
-    precondition {
-      condition     = length(local.tunnel_ingress) > 0 && !can(local.tunnel_ingress[length(local.tunnel_ingress) - 1].hostname)
-      error_message = "tunnel-ingress.json needs one catch-all rule, last."
-    }
-  }
 }
 
 # Request tracing stays off: traces would carry the search words in the query string

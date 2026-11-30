@@ -1,7 +1,7 @@
 name: cloudflare
 
 # Terraform for the usnewsmap.com zone's settings that the Worker deploys don't own (infra/cloudflare): Cache
-# Rules, Configuration Rules, the usnm-serving tunnel's ingress and request tracing. Pull requests are
+# Rules, Configuration Rules and request tracing. Tunnels are home-infra's. Pull requests are
 # checked offline (format, validate, tests with the provider mocked). Pushes to main, a daily run and a run by
 # hand plan against Cloudflare and apply. The daily run puts back anything changed in the dashboard.
 on:
@@ -87,8 +87,8 @@ jobs:
           client-id: ${{ vars.USNM_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      # The token (ADR-0024 item 6) and the account id come from Key Vault into this job's environment only.
-      # R2's S3 API takes the token's id as the access key and the SHA-256 of its value as the secret.
+      # The token (ADR-0024 item 6) and the account id, for the state endpoint, come from Key Vault into this
+      # job's environment only. R2's S3 API takes the token's id as the access key and the SHA-256 of its value as the secret.
       - name: Credentials
         run: |
           vault=usnmtlskvprodffapzy
@@ -106,7 +106,6 @@ jobs:
             echo "CLOUDFLARE_API_TOKEN=$token"
             echo "AWS_ACCESS_KEY_ID=$token_id"
             echo "AWS_SECRET_ACCESS_KEY=$secret"
-            echo "TF_VAR_account_id=$account"
           } >> "$GITHUB_ENV"
           printf 'endpoints = { s3 = "https://%s.r2.cloudflarestorage.com" }\n' "$account" > backend.hcl
       - run: terraform fmt -check -recursive

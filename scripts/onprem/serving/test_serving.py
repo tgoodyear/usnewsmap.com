@@ -881,13 +881,6 @@ class Static(unittest.TestCase):
         self.assertIn("--stop-timeout 40", unit)
         self.assertIn("--network host", unit)
 
-    def test_tunnel_ingress_routes_only_the_site_to_caddy(self):
-        rules = json.loads(self.read("tunnel-ingress.json"))["config"]["ingress"]
-        self.assertEqual(rules[-1], {"service": "http_status:404"})
-        for rule in rules[:-1]:
-            self.assertRegex(rule["hostname"], r"^([a-z0-9-]+\.)?usnewsmap\.com$")
-            self.assertEqual(rule["service"], "http://127.0.0.1:8080")
-
     def test_edge_flood_limit_covers_exactly_the_searches(self):
         # #1541, ADR-0027 settled decision 9: the fallback Worker's rate-limiting binding,
         # not a zone rule (the Free zone's one rate-limit slot holds the leaked-credential

@@ -4,8 +4,8 @@
 # in /etc/cloudflared/usnm-serving.env (TUNNEL_TOKEN=..., root only, mode
 # 0600), which home-infra's scripts/lab/serving-ct.sh --tunnel writes from
 # Key Vault (ADR-0024); systemd reads it before dropping to a dynamic user.
-# The ingress (tunnel-ingress.json, applied by apply-tunnel-ingress.sh)
-# sends each hostname to Caddy on 127.0.0.1:8080.
+# The ingress (home-infra's scripts/lab/usnm-serving-ingress.json, applied by
+# its apply-tunnel-ingress.sh) sends each hostname to Caddy on 127.0.0.1:8080.
 #
 # run-cloudflared.sh runs it at log level info (debug logs every URI) and
 # cuts query strings from the error lines that carry a failed request's

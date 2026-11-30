@@ -14,11 +14,6 @@ import {
 }
 
 import {
-  to = cloudflare_zero_trust_tunnel_cloudflared_config.serving
-  id = "${var.account_id}/${data.cloudflare_zero_trust_tunnel_cloudflared.serving.id}"
-}
-
-import {
   to = cloudflare_zone_tracing.usnewsmap
   id = local.zone_id
 }
