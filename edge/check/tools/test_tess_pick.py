@@ -31,6 +31,20 @@ def page(**kw):
     return dict({"page": "sn1/1900-01-01/ed-1/seq-1", "page_id": "sn1_1900-01-01_ed-1_seq-1", "date": "1900-01-01"}, **kw)
 
 
+class TessAlto(unittest.TestCase):
+    def test_held_alto_words_scale_to_the_scan_and_keep_confidence(self):
+        xml = (b'<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Layout><Page WIDTH="1000" HEIGHT="2000">'
+               b'<PrintSpace><TextBlock><TextLine><String HPOS="100" VPOS="200" WIDTH="50" HEIGHT="20" WC="0.93" CONTENT="Wiarus"/>'
+               b'<SP/><String HPOS="160" VPOS="200" WIDTH="40" HEIGHT="20" CONTENT="dnia"/><HYP CONTENT="-"/></TextLine>'
+               b'<TextLine><String HPOS="100" VPOS="240" WIDTH="30" HEIGHT="20" WC="0.5" CONTENT="  "/></TextLine>'
+               b'</TextBlock></PrintSpace></Page></Layout></alto>')
+        words = tp.parse_tess_alto(xml, (2000, 4000))
+        self.assertEqual([w["text"] for w in words], ["Wiarus", "dnia-"])
+        self.assertEqual(words[0]["box"], [200.0, 400.0, 100.0, 40.0])
+        self.assertEqual((words[0]["conf"], words[1]["conf"]), (93.0, -1.0))
+        self.assertEqual(words[0]["line_box"], words[1]["line_box"])
+
+
 class Normalise(unittest.TestCase):
     def test_as_score2122(self):
         self.assertEqual(tp.normalise("The,"), "the")
