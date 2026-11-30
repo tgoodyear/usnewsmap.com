@@ -34,7 +34,8 @@ LSTM box refitted to the connected components of the word's ink, dilated a pixel
 cut at the edge, joined to a neighbour, crowded by foreign ink, too small or too dark), then dropped when its size is
 outside --min-size..--max-size times the pool's median, then (twin checks, off with --no-twin-checks) when a marked letter is
 wider than 1.35 times its base letter's median width (Ż against Z: the box took in a neighbour) or a letter's height is nearer
-its other case's median than its own (З cut where з was printed), medians over the whole build, then when its normalised shape (binarised, centred, 20 x 20) is
+its other case's median than its own (З cut where з was printed), medians over the task's title, else the whole build,
+then when its normalised shape (binarised, centred, 20 x 20) is
 further from the pool's medoid than median + --mad-k x MAD. A passing picture shows the letter's own ink only (its
 components, grown a pixel): anything else in its rectangle is set to the paper. The glyph takes up to --per-glyph of the survivors, closest
 to the medoid first, from the first level that has any; with none it is drawn in the typeface. The report counts each
@@ -407,7 +408,7 @@ def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, see
             pooled = [(level, x) for level, cand in lv for x in cand if snaps.get(ikey(x), {}).get("ok")][:POOL_MAX]
             pooled = size_filter(pooled, snaps, size_band)
             if sizes:
-                pooled, d = twin_filter(g, pooled, snaps, sizes)
+                pooled, d = twin_filter(g, pooled, snaps, sizes_for(page, sizes))
                 if twin_drops is not None:
                     twin_drops.update(d)
             dist = shape_filter([x for _, x in pooled], snaps, mad_k)
@@ -592,6 +593,22 @@ def glyph_sizes(cands: dict, snaps: dict, min_n: int = 5) -> dict:
         if sn and sn.get("ok"):
             by.setdefault(x["g"], []).append(sn["rel"])
     return {g: (_median([r[0] for r in v]), _median([r[1] for r in v])) for g, v in by.items() if len(v) >= min_n}
+
+
+def title_sizes(cands: list, snaps: dict, min_n: int = 5) -> dict:
+    """{title: {glyph: sizes}} plus "" for the whole build. A key takes pictures from its own title only, and titles set
+    type in different proportions, so a title's own medians come first; the build's stand in for glyphs it has too few of."""
+    by = {}
+    for x in cands:
+        by.setdefault(title_of(x["page"]), []).append(x)
+    out = {t: glyph_sizes(xs, snaps, min_n) for t, xs in by.items()}
+    out[""] = glyph_sizes(cands, snaps, min_n)
+    return out
+
+
+def sizes_for(page: str, sizes: dict) -> dict:
+    """The reference sizes for a task page: its title's, else the build's, per glyph."""
+    return {**sizes.get("", {}), **sizes.get(title_of(page), {})} if sizes else {}
 
 
 def twin_filter(g: str, pooled: list, snaps: dict, sizes: dict, width: float = 1.35, case_gap: float = 0.15) -> tuple:
@@ -880,7 +897,7 @@ def build(args) -> None:
                 quality.update(why)
                 snaps.update(sn)
                 tiles.update({k: Image.open(io.BytesIO(v)) for k, v in tl.items()})
-    sizes = glyph_sizes([x for c in cands.values() for x in c.values()], snaps) if args.quality_checks and args.twin_checks else None
+    sizes = title_sizes([x for c in cands.values() for x in c.values()], snaps) if args.quality_checks and args.twin_checks else None
     twin_drops = Counter()
     chosen = {page: choose(page, pool, pages, glyphs, args.per_glyph, args.seed, font, snaps, CAPS,
                            (args.min_size, args.max_size), args.mad_k, sizes, twin_drops) for page in sorted(needed)}
