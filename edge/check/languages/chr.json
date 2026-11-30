@@ -1,4 +1,14 @@
 {
+  "confusions": [
+    [
+      "Ꭺ",
+      "Ꮩ"
+    ],
+    [
+      "Ꮎ",
+      "Ꮐ"
+    ]
+  ],
   "drop_examples": "Ꮛ",
   "includes": [
     "chr-lines",
