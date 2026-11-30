@@ -603,6 +603,18 @@ edge/check/set-secrets.sh --vault usnmtlskvprodffapzy --token-secret usnm-prod-w
 
 Changing `SESSION_KEY` (`--rotate`) signs everyone out; their earlier answers stay.
 
+## Running the site locally
+
+`dev/local.sh` runs the Worker on this machine with `wrangler dev --local` and loads one Serbian line, drawn by `dev/fixture.py` and turned into two word tasks by `tools/build_tasks.py`. With `--smoke` it then opens `/sr` in headless Chromium, answers one word and checks that the answer reached `/api/export` (`dev/smoke.mjs`), then stops; without it the site stays up at `http://127.0.0.1:8787/sr` until Ctrl-C.
+
+```sh
+CHROMIUM=/usr/bin/chromium edge/check/dev/local.sh --smoke   # PYTHON names a Python with Pillow; --port, --state DIR, --keep
+```
+
+The deployed site's Turnstile check can't be passed by a headless browser, so this uses [Cloudflare's test keys](https://developers.cloudflare.com/turnstile/troubleshooting/testing/): site key `1x00000000000000000000BB` (invisible, always passes) and secret `1x0000000000000000000000000000000AA`. They are set only on the local Worker, through `--var` and a `dev.vars` file in the state folder. The deployed Worker keeps its real site key (`wrangler.jsonc`) and secret, and has no bypass. D1, R2 and the rate limiter are Wrangler's local stand-ins in the state folder (a new temporary one by default), the session key and admin token are random for each run, and nothing reads a Cloudflare login. The Worker's own check still calls Cloudflare's `siteverify`, so the machine needs to reach `challenges.cloudflare.com`. The smoke needs Node, `playwright` or `playwright-core`, and a Chromium (`CHROMIUM` names its binary), and Pillow with a Cyrillic font (DejaVu Sans, or `dev/fixture.py --font`).
+
+The local runtime starts from `dev/entry.mjs`, which re-exports only the Worker's default handler: `worker.mjs` also exports SQL strings and helpers for its tests, and the local runtime refuses named exports that aren't handlers.
+
 ## Tests
 
 ```sh

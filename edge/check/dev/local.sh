@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Runs the check site on this machine with Cloudflare's Turnstile test keys, loads a small Serbian fixture,
+# and (with --smoke) answers one word in headless Chromium. README.md, "Running the site locally".
+#
+#   edge/check/dev/local.sh [--port N] [--state DIR] [--smoke] [--keep]
+#
+# --state: where the local D1 and R2 live (default: a new temporary folder, removed on exit unless --keep).
+# --smoke: run dev/smoke.mjs against the local site, then stop. Without it the site stays up until Ctrl-C.
+#
+# Everything is local: `wrangler dev --local` simulates D1, R2 and the rate limiter, and nothing here reads
+# a Cloudflare login or the production secrets. The Turnstile keys are Cloudflare's published test keys
+# (an invisible widget that always passes, and a secret that accepts its dummy token), so a headless browser
+# gets a session. They are never set on the deployed Worker: wrangler.jsonc holds the real site key and
+# TURNSTILE_SECRET is a Worker secret (README.md, "Secrets").
+set -euo pipefail
+PORT=8787 STATE="" SMOKE=false KEEP=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) PORT=$2; shift 2 ;;
+    --state) STATE=$2; shift 2 ;;
+    --smoke) SMOKE=true; shift ;;
+    --keep) KEEP=true; shift ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port takes a number" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+PY=${PYTHON:-python3}
+WRANGLER=(npx --yes wrangler@4.154.0)
+SITE_KEY=1x00000000000000000000BB             # test key: invisible, always passes
+SECRET=1x0000000000000000000000000000000AA    # test secret: accepts the test widget's token
+
+if [ -z "$STATE" ]; then STATE=$(mktemp -d); $KEEP || trap 'kill "${pid:-}" 2>/dev/null || true; rm -rf "$STATE"' EXIT
+else mkdir -p "$STATE"; trap 'kill "${pid:-}" 2>/dev/null || true' EXIT; fi
+STATE=$(cd "$STATE" && pwd)
+admin=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+(umask 077; printf 'TURNSTILE_SECRET=%s\nSESSION_KEY=%s\nADMIN_TOKEN=%s\n' "$SECRET" \
+  "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" "$admin" > "$STATE/dev.vars")
+
+cd "$here"
+"${WRANGLER[@]}" d1 execute usnm-check --local --persist-to "$STATE/wrangler" --file schema.sql >/dev/null
+"${WRANGLER[@]}" dev dev/entry.mjs --local --persist-to "$STATE/wrangler" --port "$PORT" --ip 127.0.0.1 \
+  --env-file "$STATE/dev.vars" --var "TURNSTILE_SITE_KEY:$SITE_KEY" >"$STATE/wrangler.log" 2>&1 &
+pid=$!
+BASE=http://127.0.0.1:$PORT
+for _ in $(seq 60); do curl -fsS -o /dev/null "$BASE/api/languages" 2>/dev/null && break; sleep 1; done
+curl -fsS -o /dev/null "$BASE/api/languages" || { echo "the local Worker didn't start; see $STATE/wrangler.log" >&2; tail -20 "$STATE/wrangler.log" >&2; exit 1; }
+
+# The fixture: one printed line drawn here, run through the real task builder.
+"$PY" dev/fixture.py --out "$STATE/fixture" >/dev/null
+"$PY" tools/build_tasks.py --lines "$STATE/fixture/lines.jsonl" --images "$STATE/fixture" --lang sr --set local-v1 \
+  --a-is loc --b-is tesseract --language-config languages/sr.json --out-dir "$STATE/fixture/out" >/dev/null
+auth=(-H "authorization: Bearer $admin")
+( cd "$STATE/fixture/out"
+  find clips -type f -name '*.jpg' -print0 | while IFS= read -r -d '' f; do
+    curl -fsS -X PUT "${auth[@]}" -H "content-type: image/jpeg" --data-binary "@$f" "$BASE/admin/clips/${f#clips/}" >/dev/null
+  done
+  curl -fsS -X PUT "${auth[@]}" -H "content-type: application/json" --data-binary @language.json "$BASE/admin/languages/sr" >/dev/null
+  curl -fsS -X POST "${auth[@]}" --data-binary @tasks.jsonl "$BASE/admin/tasks"; echo )
+
+if $SMOKE; then
+  node dev/smoke.mjs "$BASE"
+else
+  echo "The check site is at $BASE/sr (Ctrl-C stops it). State: $STATE"
+  wait "$pid"
+fi

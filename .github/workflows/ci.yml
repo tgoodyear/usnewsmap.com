@@ -470,8 +470,8 @@ jobs:
         run: npx --yes wrangler@4.154.0 deploy --dry-run --outdir "$RUNNER_TEMP/check-build"
         env:
           WRANGLER_SEND_METRICS: "false"
-      - run: shellcheck -x -S warning edge/check/*.sh edge/check/backup/backup.sh
-      - run: python3 -m py_compile edge/check/tools/*.py
+      - run: shellcheck -x -S warning edge/check/*.sh edge/check/dev/*.sh edge/check/backup/backup.sh
+      - run: python3 -m py_compile edge/check/tools/*.py edge/check/dev/*.py
       - run: |
           for attempt in 1 2 3; do
             sudo apt-get -o Acquire::Retries=3 update -qq \
