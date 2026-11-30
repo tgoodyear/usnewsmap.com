@@ -80,7 +80,15 @@ resource "cloudflare_ruleset" "config" {
 
 # Request tracing stays off: traces would carry the search words in the query string
 # (edge/fallback-worker/README.md). The edge-drift workflow checks it too.
+#
+# The API takes the whole settings object: a field left out reaches it as null and the update fails (400).
+# These are the zone's own values, read on 30 November 2026; with tracing off they have no effect.
 resource "cloudflare_zone_tracing" "usnewsmap" {
-  zone_id = local.zone_id
-  enabled = false
+  zone_id            = local.zone_id
+  enabled            = false
+  persist            = true
+  sampling_ratio     = 1
+  destinations       = []
+  propagation_policy = "reject"
+  forward_context    = true
 }
