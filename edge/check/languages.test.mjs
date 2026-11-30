@@ -114,7 +114,8 @@ test("a synced configuration keeps the site's examples and drops the build optio
   assert.equal(canonical(desired({ intro: "old", name: "Cherokee", title: "T" }, live)), canonical(live));
   // The Worker keeps the stored examples itself, so sync never sends a copy of them.
   assert.deepEqual(sent({ drop_examples: "Ꮛ", examples: {}, intro: "new", name: "Cherokee" }), { intro: "new", name: "Cherokee" });
-  assert.deepEqual(sent({ glyph_font: "UnifrakturMaguntia", glyph_ligatures: ["ch"], glyphs: ["a"], intro: "new", name: "German" }), { intro: "new", name: "German" });
+  // glyph_font is served: a letter key or guide with no picture of a letter draws it in the language's typeface
+  assert.deepEqual(sent({ glyph_font: "UnifrakturMaguntia", glyph_ligatures: ["ch"], glyphs: ["a"], intro: "new", name: "German" }), { glyph_font: "UnifrakturMaguntia", intro: "new", name: "German" });
 });
 
 test("Serbian labels give the Latin equivalent of every Cyrillic letter, both cases", () => {
