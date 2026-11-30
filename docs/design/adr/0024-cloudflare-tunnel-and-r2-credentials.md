@@ -4,7 +4,7 @@
 - **Amendment 2026-10-27 (maintainer):** renewable public DNS-01 TLS for
   Cloudflare-proxied Azure Container Apps (item 5), explicitly authorized with
   the Cloudflare/Azure cutover.
-- **Amendment 2026-11-30 (proposed, awaiting the maintainer):** a Terraform token for the zone's
+- **Amendment 2026-11-30 (maintainer):** a Terraform token for the zone's
   rulesets and tracing, read by CI from Key Vault (item 6).
 - **Date:** 2026-10
 - **Relates to:** ADR-0009, ADR-0023; #942, #955; `docs/boinc/server/onprem.md`
@@ -57,7 +57,7 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    covers only the DNS token and ACME state. The home vault retains its
    operator-only IP firewall, and no workload may read its operator token.
 
-6. **The Terraform token** `usnm-terraform` (proposed 30 November 2026), for
+6. **The Terraform token** `usnm-terraform` (added 30 November 2026), for
    [`infra/cloudflare`](../../../infra/cloudflare/README.md). It has Cache Rules Edit, Config Rules
    Edit, Zone Settings Read and Zone Observability Edit on `usnewsmap.com`, and object read and
    write on the R2 bucket `usnm-tfstate` only. It has no tunnel permission: Cloudflare Tunnel Edit
