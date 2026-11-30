@@ -228,6 +228,18 @@ class Caps(unittest.TestCase):
         self.assertEqual(len(got[0]["picks"]), 5, "without checks, the caps don't apply")
 
 
+class LineFromId(unittest.TestCase):
+    def test_line_based_ids_give_the_loc_line_and_reading(self):
+        t = {"id": "sr/loc-boinc-tess-v1/sn85055101_1906-01-18_ed-1_seq-1_l42~3", "a": "Срби", "b": "Cрби", "a_is": "loc", "b_is": "tesseract"}
+        self.assertEqual(lk.task_line_from_id(t), (t["id"], 42, "Срби"))
+        t2 = dict(t, a_is="yidj2", b_is="loc", b="loc-word")
+        self.assertEqual(lk.task_line_from_id(t2)[2], "loc-word")
+
+    def test_no_line_or_no_loc_side_gives_none(self):
+        self.assertIsNone(lk.task_line_from_id({"id": "it/tess-loc-v1/x_ed-1_seq-1~12", "a": "x", "a_is": "loc"}))
+        self.assertIsNone(lk.task_line_from_id({"id": "sr/s/x_l4~1", "a": "x", "b": "y", "a_is": "tesseract", "b_is": "yidj2"}))
+
+
 class Reading(unittest.TestCase):
     def test_parse_hocr(self):
         words = lk.parse_hocr(HOCR)
