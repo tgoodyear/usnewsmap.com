@@ -14,6 +14,26 @@ Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/
 
 ## Install (pve-big)
 
+The backups have their own ZFS dataset, `tank/backups-usnm-check` (mounted at `/tank/backups/usnm-check`), with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot:
+
+```sh
+zfs create -o mountpoint=/tank/backups/usnm-check -o compression=lz4 -o atime=off tank/backups-usnm-check
+cat >> /etc/sanoid/sanoid.conf <<'CONF'
+
+[tank/backups-usnm-check]
+	hourly = 0
+	daily = 30
+	weekly = 0
+	monthly = 0
+	yearly = 0
+	autosnap = yes
+	autoprune = yes
+	recursive = no
+CONF
+```
+
+Then:
+
 ```sh
 install -d -m 755 /opt/usnm-check-backup /tank/backups/usnm-check
 install -m 755 backup.sh /opt/usnm-check-backup/
