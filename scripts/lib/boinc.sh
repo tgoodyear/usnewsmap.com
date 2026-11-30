@@ -49,14 +49,14 @@ boinc_clean_check() {
 }
 
 # Checks the settings against the rules in schema.json, with jq, and reads them into
-# ASSESSMENT, GOLD_BUNDLE, QUALITY_WAVE_SCRIPT, QUALITY_WAVE_SHA256, SUBSCRIPTION, LOCATION, PROJECT_URL, MASTER_HOST, OPERATOR_ID, OPERATOR_LOGIN,
+# ASSESSMENT, GOLD_BUNDLE, KV_HOME_ACCESS, QUALITY_WAVE_SCRIPT, QUALITY_WAVE_SHA256, SUBSCRIPTION, LOCATION, PROJECT_URL, MASTER_HOST, OPERATOR_ID, OPERATOR_LOGIN,
 # SERVER_IMAGE, BRIDGE_IMAGE, WORKER_IMAGE and APPVER_IMAGE.
 boinc_load_settings() {
   local err
   err=$(jq -r '
     def guid: test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$");
     def acr: test("^$|^[a-z0-9.-]+\\.azurecr\\.io/[a-z0-9/_.-]+@sha256:[0-9a-f]{64}$");
-    [ (keys - ["$schema", "assessment", "codeSignPublicKey", "goldBundle", "images", "keyVaultAllowedIps", "location", "onPremGroupId", "operator", "projectShare", "projectUrl", "qualityWave", "requireSecureTransport", "server", "subscriptionId"]
+    [ (keys - ["$schema", "assessment", "codeSignPublicKey", "goldBundle", "images", "keyVaultHomeAccess", "location", "onPremGroupId", "operator", "projectShare", "projectUrl", "qualityWave", "requireSecureTransport", "server", "subscriptionId"]
         | if length > 0 then "unknown keys: \(join(", "))" else empty end),
       (if keys_unsorted != keys then "keys are not sorted" else empty end),
       (if (.assessment | type) != "boolean" then "assessment must be true or false" else empty end),
@@ -69,7 +69,8 @@ boinc_load_settings() {
       (if has("requireSecureTransport") and (.requireSecureTransport | type) != "boolean" then "requireSecureTransport must be true or false" else empty end),
       (if has("server") and (.server != "azure" and .server != "onprem") then "server must be azure or onprem" else empty end),
       (if has("projectShare") and ([.projectShare] | inside(["standard", "copy", "provisioned", "provisioned-final"]) | not) then "projectShare must be standard, copy, provisioned or provisioned-final" else empty end),
-      (if has("keyVaultAllowedIps") and ((.keyVaultAllowedIps | type) != "array" or (.keyVaultAllowedIps | length) > 4 or any(.keyVaultAllowedIps[]; type != "string" or (test("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$") | not))) then "keyVaultAllowedIps must be up to 4 public IPv4 addresses" else empty end),
+      (if has("keyVaultHomeAccess") and (.keyVaultHomeAccess | type) != "boolean" then "keyVaultHomeAccess must be true or false" else empty end),
+      (if .server == "onprem" and .keyVaultHomeAccess != true then "server onprem needs keyVaultHomeAccess true: the on-prem server reads the vault through its public endpoint, which is closed without it" else empty end),
       (if has("onPremGroupId") and ((.onPremGroupId | type) != "string" or (.onPremGroupId | test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$") | not)) then "onPremGroupId must be an object id" else empty end),
       (if (.images | type) != "object" or ((.images | keys) - ["web"]) != ["appver", "bridge", "server", "worker"] then "images must have appver, bridge, server and worker, with optional web" else empty end),
       (if has("images") and (.images | has("web")) and (.images.web | type) != "string" then "images.web must be a string" else empty end),
@@ -89,6 +90,7 @@ boinc_load_settings() {
   [ -z "$err" ] || die "$BOINC_SETTINGS: $(printf '%s; ' "$err" | sed 's/; $//')"
   ASSESSMENT=$(jq -r .assessment "$BOINC_SETTINGS")
   GOLD_BUNDLE=$(jq -r .goldBundle "$BOINC_SETTINGS")
+  KV_HOME_ACCESS=$(jq -r '.keyVaultHomeAccess // false' "$BOINC_SETTINGS")
   QUALITY_WAVE_SCRIPT=$(jq -r '.qualityWave.script // ""' "$BOINC_SETTINGS")
   QUALITY_WAVE_SHA256=$(jq -r '.qualityWave.sha256 // ""' "$BOINC_SETTINGS")
   REQUIRE_SECURE_TRANSPORT=$(jq -r '.requireSecureTransport // false' "$BOINC_SETTINGS")
@@ -109,6 +111,35 @@ boinc_load_settings() {
     *) die "projectUrl $PROJECT_URL is not $ENV_NAME's master URL" ;;
   esac
   case "$SUBSCRIPTION" in "$FORBIDDEN_SUBSCRIPTION_PREFIX"-*) die "refusing subscription $SUBSCRIPTION: it holds other production resources" ;; esac
+}
+
+# The home network's public address, which the BOINC vault's firewall admits when the settings have
+# keyVaultHomeAccess true. It is kept out of the repository: it is the secret usnm-prod-home-egress-ip in
+# the production CI vault, or USNM_BOINC_KV_ALLOWED_IPS for this run, either one to four IPv4 addresses
+# separated by commas or spaces. Sets KV_ALLOWED_IPS_JSON (a JSON array) and never prints the addresses.
+# A missing or bad value stops the run: an empty list would close the vault's public endpoint.
+BOINC_HOME_IP_VAULT=usnmtlskvprodffapzy
+BOINC_HOME_IP_SECRET=usnm-prod-home-egress-ip
+boinc_kv_allowed_ips() {
+  local raw source
+  if [ "$KV_HOME_ACCESS" != true ]; then
+    KV_ALLOWED_IPS_JSON='[]'
+    return 0
+  fi
+  if [ -n "${USNM_BOINC_KV_ALLOWED_IPS:-}" ]; then
+    raw=$USNM_BOINC_KV_ALLOWED_IPS source=USNM_BOINC_KV_ALLOWED_IPS
+  else
+    source="secret $BOINC_HOME_IP_SECRET in $BOINC_HOME_IP_VAULT"
+    raw=$(az keyvault secret show --vault-name "$BOINC_HOME_IP_VAULT" -n "$BOINC_HOME_IP_SECRET" \
+      --query value -o tsv --only-show-errors 2> /dev/null) ||
+      die "keyVaultHomeAccess is true but the $source can't be read (sign in with read on it, or set USNM_BOINC_KV_ALLOWED_IPS)"
+  fi
+  KV_ALLOWED_IPS_JSON=$(jq -cn --arg raw "$raw" '
+    [$raw | splits("[,[:space:]]+") | select(length > 0)]
+    | if length >= 1 and length <= 4 and all(test("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])([.](25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$"))
+      then . else empty end') || KV_ALLOWED_IPS_JSON=""
+  [ -n "$KV_ALLOWED_IPS_JSON" ] ||
+    die "keyVaultHomeAccess is true but the $source is not one to four IPv4 addresses (the value is not shown)"
 }
 
 # Every az call names the subscription; the default one is never used.

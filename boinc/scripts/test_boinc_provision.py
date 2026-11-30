@@ -110,6 +110,8 @@ class Provision(unittest.TestCase):
             **os.environ, "PATH": str(directory) + os.pathsep + os.environ["PATH"],
             "STUB_LOG": str(self.log), "STUB_SUB": SUB,
             "USNM_BOINC_SETTINGS_FILE": str(self.settings), "USNM_BOINC_TEST": "1",
+            # The vault firewall's address, a documentation one (RFC 5737), instead of the secret.
+            "USNM_BOINC_KV_ALLOWED_IPS": "192.0.2.10",
             # The storage name /project's jobs mount follows the settings' projectShare stage.
             "STUB_PROJECT_STORAGE": "project-v2" if settings.get("projectShare", "standard").startswith("provisioned") else "project",
             "USNM_BOINC_LOCK_DIR": str(directory / "provision.lock"),
@@ -518,6 +520,7 @@ class TlsSettings(unittest.TestCase):
                     'GOLD_BUNDLE=false; DNS_ZONE=example.org; REGISTRY_RG=rg; REGISTRY_NAME=registry; '
                     'ENV_NAME=prod; LOCATION=westus2; SERVER_IMAGE=; BRIDGE_IMAGE=; PUBLISH_IMAGE=; '
                     'MASTER_HOST=boinc.usnewsmap.com; OPERATOR_ID=x; WEB_IMAGE=immutable-web; '
+                    'KV_ALLOWED_IPS_JSON=\'["192.0.2.10"]\'; '
                     'BOINC_SETTINGS=boinc/infra/boinc/env/prod.json; '
                     'work="$1"; REQUIRE_SECURE_TRANSPORT="$2"; '
                 )
@@ -528,6 +531,7 @@ class TlsSettings(unittest.TestCase):
                 parameters = json.loads((Path(directory) / "params.json").read_text())["parameters"]
                 self.assertIs(parameters["requireSecureTransport"]["value"], value == "true")
                 self.assertEqual(parameters["webImage"]["value"], "immutable-web")
+                self.assertEqual(parameters["keyVaultAllowedIps"]["value"], ["192.0.2.10"])
 
 
 class ProductionReconciliation(unittest.TestCase):
@@ -628,8 +632,84 @@ class ProductionReconciliation(unittest.TestCase):
         self.assertIn("publicNetworkAccess: open ? 'Enabled' : 'Disabled'", vault)
         self.assertIn("defaultAction: 'Deny', bypass: 'None', ipRules: [for ip in allowedIps: { value: ip }]", vault)
         self.assertIn("usnm-boinc-kv-home-ip", vault)  # the exemption is on this vault alone
+        # The address is not in the repository: the settings only say whether the vault opens to it.
         settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
-        self.assertTrue(all(re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip) for ip in settings.get("keyVaultAllowedIps", [])))
+        self.assertNotIn("keyVaultAllowedIps", settings)
+        self.assertIs(settings["keyVaultHomeAccess"], True)
+        self.assertNotRegex(json.dumps(settings), r"\b\d{1,3}(\.\d{1,3}){3}\b")
+        provision = (ROOT / "boinc/scripts/provision-boinc.sh").read_text()
+        self.assertIn("keyVaultAllowedIps: {value: $kvips}", provision)
+        self.assertLess(provision.index("\nboinc_kv_allowed_ips\n"), provision.index("write_params() {"))
+
+    def allowed_ips(self, home_access, override=None, az_status=1, az_value=""):
+        """Runs boinc_kv_allowed_ips with a stub az; returns (result, az calls)."""
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "az.log"
+            stub = Path(directory) / "az"
+            stub.write_text('#!/bin/sh\necho "$*" >> "$AZ_LOG"\nprintf "%s\\n" "$AZ_VALUE"\nexit "$AZ_STATUS"\n')
+            stub.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k != "USNM_BOINC_KV_ALLOWED_IPS"}
+            env.update(PATH=directory + os.pathsep + os.environ["PATH"], AZ_LOG=str(log),
+                       AZ_STATUS=str(az_status), AZ_VALUE=az_value)
+            if override is not None:
+                env["USNM_BOINC_KV_ALLOWED_IPS"] = override
+            result = subprocess.run(
+                ["bash", "-c", 'set -eu; ENV_NAME=prod; die() { echo "error: $*" >&2; exit 1; }; '
+                 '. scripts/lib/boinc.sh; KV_HOME_ACCESS="$1"; boinc_kv_allowed_ips; '
+                 'printf "%s" "$KV_ALLOWED_IPS_JSON"', "fixture", home_access],
+                cwd=ROOT, env=env, capture_output=True, text=True)
+            return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_vault_addresses_come_from_the_secret_or_the_override(self):
+        result, calls = self.allowed_ips("true", az_status=0, az_value="192.0.2.10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["192.0.2.10"])
+        [call] = calls
+        self.assertIn("keyvault secret show --vault-name usnmtlskvprodffapzy -n usnm-prod-home-egress-ip", call)
+        result, calls = self.allowed_ips("true", override="192.0.2.10, 192.0.2.11")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["192.0.2.10", "192.0.2.11"])
+        self.assertEqual(calls, [])
+
+    def test_home_access_without_good_addresses_stops_the_run(self):
+        # An empty list would close the vault's public endpoint, which the on-prem server reads through.
+        result, _ = self.allowed_ips("true", az_status=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("can't be read", result.stderr)
+        for value in ("", " , ", "192.0.2.10 or true", "192.0.2.256", "*", "0.0.0.0/0",
+                      "192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 192.0.2.5"):
+            with self.subTest(value=value):
+                result, _ = self.allowed_ips("true", az_status=0, az_value=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("not one to four IPv4 addresses", result.stderr)
+                self.assertEqual(result.stdout, "")
+                if value.strip(" ,"):
+                    self.assertNotIn(value, result.stderr)
+
+    def test_no_home_access_keeps_the_vault_private_without_reading_the_secret(self):
+        result, calls = self.allowed_ips("false", override="192.0.2.10")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.assertEqual(calls, [])
+
+    def test_onprem_server_needs_home_access(self):
+        settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
+        self.assertEqual(settings["server"], "onprem")
+        for value in ("absent", False, "yes"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+                candidate = dict(settings)
+                if value == "absent":
+                    candidate.pop("keyVaultHomeAccess")
+                else:
+                    candidate["keyVaultHomeAccess"] = value
+                path = Path(directory) / "settings.json"
+                path.write_text(json.dumps(candidate, sort_keys=True))
+                result = subprocess.run(
+                    ["bash", "-c", 'ENV_NAME=prod; die() { echo "$*" >&2; exit 1; }; '
+                     '. scripts/lib/boinc.sh; BOINC_SETTINGS="$1"; boinc_load_settings', "fixture", str(path)],
+                    cwd=ROOT, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("keyVaultHomeAccess", result.stderr)
 
     def test_live_iris_settings_quota_and_additive_endpoint_are_preserved(self):
         source = (ROOT / "boinc/infra/boinc/main.bicep").read_text()

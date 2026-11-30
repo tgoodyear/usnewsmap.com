@@ -10,9 +10,7 @@
     "web": "crusnmprodffapzy.azurecr.io/usnm-boinc-bridge@sha256:9b40bb510243097dcb09b5392d9b96c1ca10b0c9534c2951aa5c2d73492042d1",
     "worker": "ghcr.io/tgoodyear/usnm-boinc-worker@sha256:e23798d7f91712b42ba6bfeab05583012fa0997bf188dad32ae9e76b6c3ea22c"
   },
-  "keyVaultAllowedIps": [
-    "107.205.227.23"
-  ],
+  "keyVaultHomeAccess": true,
   "location": "westus2",
   "onPremGroupId": "40effb39-70a4-4d15-bb36-ea9b45e2f80f",
   "operator": {
