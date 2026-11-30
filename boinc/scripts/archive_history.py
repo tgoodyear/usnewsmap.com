@@ -200,6 +200,28 @@ def progress(message):
     emit({"event": "boinc_archive_progress", "message": message}, sys.stderr)
 
 
+def lock_event(phase, path, secs, step="archive"):
+    """Lock telemetry (host locking design, stage 0), as onprem-step.sh writes it: one JSON line
+    to the host journal (`logger -t usnm-boinc-lock`), or appended to USNM_BOINC_LOCK_LOG (tests).
+    USNM_BOINC_LOCK_TELEMETRY=0 turns it off. Never to stdout, whose last line is the step's
+    receipt, and best effort: a failing sink never fails the step."""
+    if os.environ.get("USNM_BOINC_LOCK_TELEMETRY", "1") == "0":
+        return
+    line = json.dumps({"event": "boinc_lock", "phase": phase, "lock": Path(path).name,
+                       "path": str(path), "mode": "exclusive", "target": "archive", "step": step,
+                       "plan": "", "pid": os.getpid(), "secs": round(secs, 3)})
+    try:
+        log = os.environ.get("USNM_BOINC_LOCK_LOG")
+        if log:
+            with open(log, "a") as handle:
+                handle.write(line + "\n")
+        else:
+            subprocess.run(["logger", "-t", "usnm-boinc-lock", "--", line], check=False, timeout=10,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 @contextlib.contextmanager
 def flocked(paths, existing=(), wait_secs=0):
     """Holds a non-blocking exclusive flock on every path: a running holder makes this refuse.
@@ -207,7 +229,8 @@ def flocked(paths, existing=(), wait_secs=0):
     lock held lets go of the ones it took, so between tries a waiting step holds none of them.
     Every holder creates its lock file as it takes it, so a missing one is created, except one
     in `existing`: its absence means the path isn't the one its holder uses."""
-    deadline = time.monotonic() + wait_secs
+    started = time.monotonic()
+    deadline = started + wait_secs
     waited_before = False
     while True:
         with contextlib.ExitStack() as stack:
@@ -224,9 +247,18 @@ def flocked(paths, existing=(), wait_secs=0):
                     break
                 stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
             if busy is None:
-                yield
+                taken = time.monotonic()
+                for path in paths:
+                    lock_event("acquired", path, taken - started)
+                try:
+                    yield
+                finally:
+                    held = time.monotonic() - taken
+                    for path in paths:
+                        lock_event("released", path, held)
                 return
         if time.monotonic() >= deadline:
+            lock_event("refused", busy, time.monotonic() - started)
             raise Refused(f"{busy} is locked: a controller tick or bridge step is running")
         if not waited_before:
             progress(f"{busy} is locked; waiting up to {wait_secs / 60:g} minutes")

@@ -260,6 +260,7 @@ Each stage ships on its own, behind a flag or a config key, and has its own roll
 **Stage 0. Lock telemetry only.**
 
 - `onprem-step.sh` and `archive_history.py` log, per step: each lock taken, its mode, how long it waited for it and how long it held it.
+- As built: one JSON line per lock `acquired`, `refused` and `released` (event `boinc_lock`, with `lock`, `mode`, `target`, `step`, `plan`, `pid` and `secs`: the wait for `acquired` and `refused`, the hold for `released`) to the host journal under the tag `usnm-boinc-lock`. The hand-off gate's release is logged when the gate goes, the other locks' when the run ends. `archive_history.py` writes the same lines for the locks it takes itself, never to stdout. `USNM_BOINC_LOCK_TELEMETRY=0` turns it off; a sink that fails never fails the step. Read it with `journalctl -t usnm-boinc-lock -o cat --since …`.
 - Rollback: the previous image.
 
 **Stage 1. Reservation ledger, behind `--reservations`.**

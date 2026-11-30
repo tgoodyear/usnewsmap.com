@@ -695,7 +695,8 @@ class OnpremStep(unittest.TestCase):
         for tool in ("podman", "flock"):
             (bin_dir / tool).chmod(0o755)
         env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "USNM_BOINC_CONF": self.conf.name,
-               "USNM_BOINC_STEP_RUN": str(run_dir)}
+               "USNM_BOINC_STEP_RUN": str(run_dir),
+               "USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "locks.jsonl"))}
         if lock_wait is not None:
             env["USNM_BOINC_STEP_LOCK_WAIT_SECS"] = lock_wait
         env.update(extra_env or {})
@@ -842,6 +843,67 @@ class OnpremStep(unittest.TestCase):
             done, captured = self.run_for_real(*claim, flock_script=script)
             self.assertIn("another bridge step is running", done.stderr)
             self.assertIsNone(captured)
+
+    def lock_events(self):
+        log = Path(self.conf.name, "locks.jsonl")
+        events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        log.unlink(missing_ok=True)
+        return events
+
+    def test_lock_telemetry_logs_each_lock_taken_and_let_go(self):
+        # Host locking design, stage 0: a line per lock taken, refused and let go, with the
+        # wait and the hold, and no change to the locks themselves.
+        args = ("--env", "prod", "--step", "submit-remote", "--wait-mins", "5")
+        done, captured = self.run_for_real(*args, lock_wait="2", flock_script="sleep 0.2\nexit 0\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIsNotNone(captured)
+        events = self.lock_events()
+        self.assertEqual([(e["phase"], e["lock"], e["mode"]) for e in events],
+                         [("acquired", "usnm-boinc-step.lock", "exclusive"),
+                          ("released", "usnm-boinc-step.lock", "exclusive")])
+        for e in events:
+            self.assertEqual((e["event"], e["target"], e["step"]), ("boinc_lock", "bridge", "submit-remote"))
+            self.assertIsInstance(e["secs"], float)
+        self.assertGreaterEqual(events[0]["secs"], 0.2)
+        # A refused lock is logged, and nothing was taken, so nothing is let go.
+        Path(self.conf.name, "envfile").unlink()
+        done, captured = self.run_for_real(*args, lock_wait="2", flock_script="exit 1\n")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIsNone(captured)
+        self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()],
+                         [("refused", "usnm-boinc-step.lock")])
+        # Off, and a sink that can't be written: the step runs all the same.
+        for extra in ({"USNM_BOINC_LOCK_TELEMETRY": "0"},
+                      {"USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "missing", "locks.jsonl"))}):
+            with self.subTest(extra=extra):
+                Path(self.conf.name, "envfile").unlink(missing_ok=True)
+                done, captured = self.run_for_real(*args, extra_env=extra)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIsNotNone(captured)
+                self.assertEqual(self.lock_events(), [])
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_lock_telemetry_names_the_gate_the_shared_lock_and_the_plans_own(self):
+        import shlex
+
+        self.write_handoff_env()
+        Path(self.conf.name, "run").mkdir()
+        script = f'exec {shlex.quote(shutil.which("flock"))} "$@"\n'
+        done, captured = self.run_for_real(
+            "--env", "prod", "--target", "handoff", "--step", "collect", "--wait-mins", "1",
+            "--var", "JOB_IDS=" + "a" * 64, "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        events = self.lock_events()
+        taken = [(e["phase"], e["lock"], e["mode"]) for e in events]
+        # The gate goes as soon as the hand-off lock is held; the other two go at the end.
+        self.assertEqual(taken[:3], [("acquired", "usnm-boinc-handoff.lock.gate", "exclusive"),
+                                     ("acquired", "usnm-boinc-handoff.lock", "shared"),
+                                     ("released", "usnm-boinc-handoff.lock.gate", "exclusive")])
+        self.assertEqual(sorted(taken[3:]), [
+            ("acquired", "usnm-boinc-handoff.plan-native-feed-9.lock", "exclusive"),
+            ("released", "usnm-boinc-handoff.lock", "shared"),
+            ("released", "usnm-boinc-handoff.plan-native-feed-9.lock", "exclusive")])
+        self.assertEqual({e["plan"] for e in events}, {"native-feed-9"})
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_plan_scoped_steps_share_the_handoff_lock_and_take_their_plans_own(self):

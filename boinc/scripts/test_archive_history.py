@@ -1134,6 +1134,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
 
 
+def setUpModule():
+    # No lock telemetry to this machine's journal from the other tests.
+    patcher = mock.patch.dict(os.environ, {"USNM_BOINC_LOCK_TELEMETRY": "0"})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class LockWaitTests(unittest.TestCase):
     """The bridge step waits for a lock another step holds, then takes all of them (#835)."""
 
@@ -1141,6 +1148,11 @@ class LockWaitTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.locks = [Path(tmp.name) / "step.lock", Path(tmp.name) / "handoff.lock"]
+        self.lock_log = Path(tmp.name) / "locks.jsonl"
+        env = mock.patch.dict(os.environ, {"USNM_BOINC_LOCK_TELEMETRY": "1",
+                                           "USNM_BOINC_LOCK_LOG": str(self.lock_log)})
+        env.start()
+        self.addCleanup(env.stop)
         retry = mock.patch.object(archive, "LOCK_RETRY_SECS", 0.05)
         retry.start()
         self.addCleanup(retry.stop)
@@ -1192,6 +1204,44 @@ class LockWaitTests(unittest.TestCase):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         thread.join()
         self.assertEqual(seen, ["free"])
+
+    def lock_events(self):
+        if not self.lock_log.exists():
+            return []
+        return [json.loads(line) for line in self.lock_log.read_text().splitlines()]
+
+    def test_lock_telemetry_logs_the_wait_and_the_hold(self):
+        # Host locking design, stage 0: each lock's wait and hold, never on stdout.
+        held = self.hold(self.locks[1])
+        timer = threading.Timer(0.2, held.close)
+        timer.start()
+        with archive.flocked(self.locks, wait_secs=5):
+            time.sleep(0.1)
+        timer.join()
+        events = self.lock_events()
+        self.assertEqual([(e["phase"], e["lock"]) for e in events],
+                         [("acquired", "step.lock"), ("acquired", "handoff.lock"),
+                          ("released", "step.lock"), ("released", "handoff.lock")])
+        self.assertGreaterEqual(events[0]["secs"], 0.2)
+        self.assertGreaterEqual(events[2]["secs"], 0.1)
+        self.assertEqual({(e["event"], e["mode"], e["target"]) for e in events},
+                         {("boinc_lock", "exclusive", "archive")})
+        # A refusal is logged; a sink that can't be written, or telemetry off, changes nothing.
+        self.lock_log.unlink()
+        held = self.hold(self.locks[0])
+        self.addCleanup(held.close)
+        with self.assertRaises(archive.Refused):
+            with archive.flocked(self.locks):
+                self.fail("took a held lock")
+        self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()], [("refused", "step.lock")])
+        held.close()
+        for extra in ({"USNM_BOINC_LOCK_TELEMETRY": "0"},
+                      {"USNM_BOINC_LOCK_LOG": str(self.lock_log.parent / "missing" / "locks.jsonl")}):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
+                self.lock_log.unlink(missing_ok=True)
+                with archive.flocked(self.locks):
+                    pass
+                self.assertEqual(self.lock_events(), [])
 
     def test_refuses_when_the_wait_runs_out(self):
         held = self.hold(self.locks[0])
