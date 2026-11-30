@@ -1,1 +1,22 @@
-[]
+[
+  {
+    "ref": "c3f023747e5d43caa86b92e3f1f2d4d0",
+    "description": "BOINC: no browser integrity check for our own hosts' scripts (the controller), #942",
+    "expression": "(http.host eq \"boinc.usnewsmap.com\" and ip.src eq HOME_EGRESS_IP)",
+    "action": "set_config",
+    "action_parameters": {
+      "bic": false
+    },
+    "enabled": true
+  },
+  {
+    "ref": "5ec70db0aa124860997317722707c02c",
+    "description": "cloud-boinc dev: stream upload bodies to the Worker so interrupted uploads can resume (cloud-boinc #3)",
+    "expression": "(http.host eq \"boinc-dev.usnewsmap.com\" and starts_with(http.request.uri.path, \"/upload/\"))",
+    "action": "set_config",
+    "action_parameters": {
+      "request_body_buffering": "none"
+    },
+    "enabled": true
+  }
+]
