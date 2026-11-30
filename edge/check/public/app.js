@@ -516,7 +516,8 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
     const el = document.createElement("span"); el.className = "kg"; el.dataset.g = g; el.setAttribute("role", "group");
     const l = document.createElement("span"); l.className = "kl"; l.lang = lang; l.textContent = g; l.setAttribute("aria-hidden", "true"); el.appendChild(l);
     if (!crops.length) {
-      el.setAttribute("aria-label", font ? `${g}, drawn in a period typeface; no clean print of it here yet` : `${g}; no clean print of it here yet`);
+      el.dataset.label = font ? `${g}, drawn in a period typeface; no clean print of it here yet` : `${g}; no clean print of it here yet`;
+      el.setAttribute("aria-label", el.dataset.label);
       el.title = font ? `${g}: a period typeface (no clean print of it here yet)` : `${g}: no clean print of it here yet`;
       if (font) {
         const f = document.createElement("span"); f.className = "kf"; f.lang = lang; f.textContent = g; f.setAttribute("aria-hidden", "true");
@@ -525,7 +526,7 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
       return el;
     }
     const level = KEY_LEVELS[crops[0].level] || where;
-    el.setAttribute("aria-label", `${g}, as printed, from ${level}`); el.title = `${g}: printed, from ${level}`;
+    el.dataset.label = `${g}, as printed, from ${level}`; el.setAttribute("aria-label", el.dataset.label); el.title = `${g}: printed, from ${level}`;
     for (const { m, scale, c: [x, y, w] } of crops) {
       const im = document.createElement("span"); im.className = "kc"; im.setAttribute("aria-hidden", "true");
       Object.assign(im.style, { width: w * scale + "px", backgroundImage: `url("/clips/${m.sprite}")`, backgroundPosition: `${-x * scale}px ${-y * scale}px`, backgroundSize: `${(m.w || 0) * scale}px auto` });
@@ -556,12 +557,13 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
     const boxes = [];
     for (const [key, label, sec] of lists) {
       const lab = document.createElement("label"); lab.className = "toggle";
-      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = want.has(key); cb.setAttribute("aria-controls", (sec.id = idBase + "-" + key));
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = want.has(key); cb.dataset.list = key; cb.setAttribute("aria-controls", (sec.id = idBase + "-" + key));
       sec.hidden = !cb.checked; boxes.push(cb);
       cb.addEventListener("change", () => {
         if (!boxes.some((c) => c.checked)) cb.checked = true; // keep one list showing
-        lists.forEach(([, , sc], i) => { sc.hidden = !boxes[i].checked; });
-        store(GUIDEVIEW, boxes.every((c) => c.checked) ? "both" : boxes[0].checked ? "pairs" : "abc");
+        const view = boxes.every((c) => c.checked) ? "both" : boxes[0].checked ? "pairs" : "abc";
+        store(GUIDEVIEW, view);
+        showLists(view); // the key and the guide, when both are open, follow the same choice
       });
       lab.append(cb, " " + label); bar.appendChild(lab);
     }
@@ -576,10 +578,29 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
   }
 }
 
-// Outlines the letters in question in the word shown (and their equivalents), in a letter key or guide.
+// Shows the lists `view` names ("pairs", "abc" or "both") in every letter key and guide on the page.
+function showLists(view) {
+  const want = new Set(view === "both" ? ["pairs", "abc"] : [view === "abc" ? "abc" : "pairs"]);
+  for (const panel of document.querySelectorAll(".letterkey")) {
+    const boxes = [...panel.querySelectorAll(".guide-views input[data-list]")];
+    if (boxes.length < 2) continue;
+    for (const cb of boxes) {
+      cb.checked = want.has(cb.dataset.list);
+      const sec = document.getElementById(cb.getAttribute("aria-controls"));
+      if (sec) sec.hidden = !cb.checked;
+    }
+  }
+}
+
+// Outlines the letters in question in the word shown (and their equivalents), in a letter key or guide, and says so to a
+// screen reader.
 function markLetters(panel, t) {
   const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
-  for (const el of panel.querySelectorAll(".kg")) el.classList.toggle("disputed", hot.has(el.dataset.g));
+  for (const el of panel.querySelectorAll(".kg")) {
+    const on = hot.has(el.dataset.g);
+    el.classList.toggle("disputed", on);
+    if (el.dataset.label) el.setAttribute("aria-label", el.dataset.label + (on ? ", a letter in question" : ""));
+  }
 }
 
 function toggleKey() {

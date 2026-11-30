@@ -708,7 +708,8 @@ test("the letter guide shows the mixed-up pairs, every letter A to Z, or both, b
   assert.match(appJs, /lists\.push\(\["abc", "Every letter, A to Z", sec\]\)/);
   assert.match(appJs, /want = new Set\(saved === "both" \? \["pairs", "abc"\] : \[saved === "abc" \? "abc" : "pairs"\]\)/, "a check box per list; the pairs alone at first");
   assert.match(appJs, /if \(!boxes\.some\(\(c\) => c\.checked\)\) cb\.checked = true;/, "one list always shows");
-  assert.match(appJs, /store\(GUIDEVIEW, boxes\.every\(\(c\) => c\.checked\) \? "both" : boxes\[0\]\.checked \? "pairs" : "abc"\)/, "the choice is kept");
+  assert.match(appJs, /const view = boxes\.every\(\(c\) => c\.checked\) \? "both" : boxes\[0\]\.checked \? "pairs" : "abc";\s*store\(GUIDEVIEW, view\);\s*showLists\(view\);/, "the choice is kept, and every open key and guide follows it");
+  assert.match(appJs, /el\.setAttribute\("aria-label", el\.dataset\.label \+ \(on \? ", a letter in question" : ""\)\)/, "a screen reader hears which letters are in question");
   const c = new Intl.Collator("de", { caseFirst: "lower" });
   assert.deepEqual(["B", "a", "s", "ä", "A", "S", "b"].sort(c.compare), ["a", "A", "ä", "b", "B", "s", "S"]);
 });
