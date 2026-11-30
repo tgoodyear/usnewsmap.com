@@ -24,8 +24,14 @@ Every run is a dry run unless --apply is given, and the dry run only reads. It r
   - any user involved is assignment-only (seti_id set), such as the dedicated acceptance account
   - a table this tool doesn't know has a user column holding a --from user's ID
 
+--apply also needs the project stopped (bin/stop) and --confirm-project-stopped: the validator
+and update_stats write user and credit_user averages computed from values they read earlier, so
+one running across the merge could overwrite the merged credit. As a check, it refuses while any
+other connection to the database is visible in the process list.
+
 --apply needs --receipt: a 0600 JSON file, written before COMMIT, with the accounts' old credit
-rows and the IDs of every row moved, so the merge can be undone by hand.
+rows, the IDs of every row moved, and the full rows of every duplicate deleted and of the --into
+user's rows in those tables beforehand, so the merge can be undone by hand.
 """
 from __future__ import annotations
 
@@ -243,34 +249,53 @@ def plan(db, into, sources, quiet_hours, now, *, lock=False):
 
 def write_receipt(path, receipt):
     staged = path.with_name(path.name + ".new")
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    # O_EXCL: never reuse a leftover file whose permissions may be wider than 0600.
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as stream:
         json.dump(receipt, stream, indent=1)
         stream.flush()
         os.fsync(stream.fileno())
     staged.replace(path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def apply(db, args, now):
     into, sources, src = args.into, args.sources, ids(args.sources)
     db.rows("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    others = db.rows("SELECT ID, USER, COMMAND FROM information_schema.PROCESSLIST "
+                     "WHERE DB = DATABASE() AND ID != CONNECTION_ID()")
+    require(not others, f"{len(others)} other connection(s) to the database are open; stop the "
+                        "project (bin/stop) so no daemon writes credit during the merge")
     db.rows("START TRANSACTION")
     merged = plan(db, into, sources, args.quiet_hours, now, lock=True)
     present = {tuple(name) for name in merged.pop("present")}
-    moved = {}
+    moved, deleted, into_before = {}, {}, {}
     for table, column, keys, collide in MOVE:
         if (table, column) not in present:
             continue
         name = f"{table}.{column}"
         moved[name] = db.rows(f"SELECT `{column}` AS from_user, {', '.join(keys)} FROM `{table}` "
                               f"WHERE `{column}` IN ({src}) FOR UPDATE")
+        if collide:
+            into_before[name] = db.rows(f"SELECT * FROM `{table}` WHERE `{column}` = {into} FOR UPDATE")
         count = db.write(f"UPDATE {'IGNORE ' if collide else ''}`{table}` SET `{column}` = {into} "
                          f"WHERE `{column}` IN ({src})")
-        duplicates = db.write(f"DELETE FROM `{table}` WHERE `{column}` IN ({src})") if collide else 0
-        require(count + duplicates == merged["move"][name], f"{name}: row count changed under the lock")
+        duplicates = 0
+        if collide:
+            deleted[name] = db.rows(f"SELECT * FROM `{table}` WHERE `{column}` IN ({src})")
+            duplicates = db.write(f"DELETE FROM `{table}` WHERE `{column}` IN ({src})")
+            require(duplicates == len(deleted[name]), f"{name}: duplicate count changed under the lock")
+        require(count + duplicates == merged["move"][name] == len(moved[name]),
+                f"{name}: row count changed under the lock")
     moved["assignment.target_id"] = db.rows(
         f"SELECT target_id AS from_user, id FROM assignment WHERE target_type = 2 AND target_id IN ({src}) FOR UPDATE")
-    db.write(f"UPDATE assignment SET target_id = {into} WHERE target_type = 2 AND target_id IN ({src})")
+    count = db.write(f"UPDATE assignment SET target_id = {into} WHERE target_type = 2 AND target_id IN ({src})")
+    require(count == merged["move"]["assignment.target_id"] == len(moved["assignment.target_id"]),
+            "assignment.target_id: row count changed under the lock")
 
     after = merged["credit_after"]
     db.write(f"UPDATE user SET total_credit = {after['total_credit']!r}, expavg_credit = {after['expavg_credit']!r}, "
@@ -288,7 +313,8 @@ def apply(db, args, now):
         where = f"target_type = 2 AND target_id IN ({src})" if name == "assignment.target_id" else f"`{column}` IN ({src})"
         require(int(db.value(f"SELECT COUNT(*) FROM `{table}` WHERE {where}")) == 0, f"{name} still holds a --from user")
 
-    receipt = {"event": "boinc_merge_users", "apply": True, "committed": False, **merged, "moved_rows": moved}
+    receipt = {"event": "boinc_merge_users", "apply": True, "committed": False, **merged, "moved_rows": moved,
+               "duplicates_deleted": deleted, "into_rows_before": into_before}
     write_receipt(args.receipt, receipt)
     db.rows("COMMIT")
     receipt["committed"] = True
@@ -309,19 +335,26 @@ def main(argv=None):
                         help="refuse if a --from computer contacted the scheduler this recently (default 24)")
     parser.add_argument("--apply", action="store_true", help="make the change (default: dry run)")
     parser.add_argument("--receipt", type=Path, help="with --apply: where to write the undo receipt")
+    parser.add_argument("--confirm-project-stopped", action="store_true",
+                        help="with --apply: the project's daemons and scheduler are stopped (bin/stop)")
     args = parser.parse_args(argv)
     args.sources = sorted(set(args.sources))
     try:
         require(args.into > 0 and all(s > 0 for s in args.sources), "user IDs are positive")
         require(args.into not in args.sources, "--into is also a --from user")
         require(not args.apply or args.receipt, "--apply needs --receipt")
-        require(not args.receipt or not args.receipt.exists(), "--receipt already exists; pick a new path")
+        require(not args.apply or args.confirm_project_stopped,
+                "--apply needs --confirm-project-stopped: run bin/stop first so the validator and "
+                "update_stats can't overwrite the merged credit")
+        require(not args.receipt or not (args.receipt.exists() or args.receipt.with_name(args.receipt.name + ".new").exists()),
+                "--receipt (or its .new staging file) already exists; pick a new path")
         now = time.time()
         db = MysqlSession(args)
         try:
             if args.apply:
                 result = apply(db, args, now)
-                result = {k: v for k, v in result.items() if k not in ("moved_rows", "credit_user_before")}
+                result = {k: v for k, v in result.items()
+                          if k not in ("moved_rows", "credit_user_before", "duplicates_deleted", "into_rows_before")}
             else:
                 result = plan(db, args.into, args.sources, args.quiet_hours, now)
                 result.pop("present")

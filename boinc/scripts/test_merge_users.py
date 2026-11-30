@@ -125,7 +125,7 @@ INSERT INTO profile VALUES (3);
 
     def test_apply_moves_everything_and_writes_receipt(self):
         receipt = self.dir / "receipt.json"
-        code, report = self.run_tool("--apply", "--receipt", str(receipt))
+        code, report = self.run_tool("--apply", "--confirm-project-stopped", "--receipt", str(receipt))
         self.assertEqual(code, 0, report)
         self.assertTrue(report["committed"])
         q = lambda s: self.sql(s).split()
@@ -154,6 +154,28 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(oct(receipt.stat().st_mode & 0o777), "0o600")
         self.assertEqual({r["id"] for r in saved["moved_rows"]["host.userid"]}, {"30", "31", "50"})
         self.assertEqual(saved["users"]["3"]["total_credit"], "50")
+        self.assertEqual(saved["duplicates_deleted"]["notify.userid"],
+                         [{"id": "2", "userid": "3", "type": "1", "opaque": "1"}])
+        self.assertEqual(saved["into_rows_before"]["subscriptions.userid"], [{"userid": "2", "threadid": "1"}])
+        self.assertFalse(receipt.with_name("receipt.json.new").exists())
+
+    def test_apply_needs_the_project_stopped(self):
+        self.assert_refused("--confirm-project-stopped", "--apply", "--receipt", str(self.dir / "r.json"))
+
+    def test_refuses_while_another_connection_is_open(self):
+        holder = subprocess.Popen(["mysql", f"--defaults-extra-file={self.defaults}", f"--database={self.database}",
+                                   "-e", "SELECT SLEEP(30)"], stdout=subprocess.DEVNULL)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        deadline = time.time() + 10
+        while "SLEEP" not in self.sql("SHOW PROCESSLIST") and time.time() < deadline:
+            time.sleep(0.1)
+        self.assert_refused("other connection", "--apply", "--confirm-project-stopped",
+                            "--receipt", str(self.dir / "r.json"))
+
+    def test_refuses_a_leftover_staging_file(self):
+        (self.dir / "r.json.new").write_text("")
+        self.assert_refused(".new", "--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"))
 
     def assert_refused(self, fragment, *extra):
         before = self.snapshot()
@@ -164,11 +186,11 @@ INSERT INTO profile VALUES (3);
 
     def test_refuses_a_computer_still_attached_with_an_old_key(self):
         self.sql(f"UPDATE host SET rpc_time = {self.now - 3600} WHERE id = 50")
-        self.assert_refused("host 50", "--apply", "--receipt", str(self.dir / "r.json"))
+        self.assert_refused("host 50", "--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"))
 
     def test_refuses_results_in_progress(self):
         self.sql("UPDATE result SET server_state = 4 WHERE id = 2")
-        self.assert_refused("in progress", "--apply", "--receipt", str(self.dir / "r.json"))
+        self.assert_refused("in progress", "--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"))
 
     def test_refuses_the_assignment_only_account(self):
         self.sql("UPDATE user SET seti_id = 1 WHERE id = 5")
@@ -176,7 +198,7 @@ INSERT INTO profile VALUES (3);
 
     def test_refuses_an_unknown_table_referring_to_a_source(self):
         self.sql("CREATE TABLE usnm_custom (userid int NOT NULL); INSERT INTO usnm_custom VALUES (6)")
-        self.assert_refused("usnm_custom.userid", "--apply", "--receipt", str(self.dir / "r.json"))
+        self.assert_refused("usnm_custom.userid", "--apply", "--confirm-project-stopped", "--receipt", str(self.dir / "r.json"))
 
     def test_apply_needs_a_receipt(self):
         self.assert_refused("--receipt", "--apply")
@@ -194,7 +216,7 @@ INSERT INTO profile VALUES (3);
 
         before = self.snapshot()
         with mock.patch.object(merge_users.MysqlSession, "write", failing):
-            code, report = self.run_tool("--apply", "--receipt", str(receipt))
+            code, report = self.run_tool("--apply", "--confirm-project-stopped", "--receipt", str(receipt))
         self.assertEqual(code, 2, report)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(receipt.exists())
