@@ -42,7 +42,7 @@
 #                         ocr-sync lease in Cosmos, the native ledger reservation) and writes
 #                         back the journal entries it touched; prints the job ids
 #   HANDOFF_STEP=claim    HANDOFF_MANIFEST=<as for export> CLAIM_NONCE=<8 to 64 letters or digits>
-#                         [CLAIM_MAX=<1 to 100, default 10>] [CLAIM_QUEUES=ocr-bulk[,ocr-priority]]
+#                         [CLAIM_MAX=<1 to 500, default 10>] [CLAIM_QUEUES=ocr-bulk[,ocr-priority]]
 #                         [CLAIM_LEASE_HOURS=<1 to 168, default 96>] [CLAIM_LANGUAGES=eng[,...]]
 #                         takes usable pages off the work queues, as a second consumer beside
 #                         the on-prem nodes (docs/boinc/server/batch-scheduler.md#queue-fed-work):
@@ -202,7 +202,7 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
   IFS=, read -r -a all_pages <<< "$HANDOFF_PAGES"
   IFS=, read -r -a all_batches <<< "$HANDOFF_BATCHES"
   IFS=, read -r -a all_scans <<< "${HANDOFF_SCANS:-}"
-  [ "${#all_pages[@]}" -le 100 ] || fail "HANDOFF_PAGES is at most 100 pages"
+  [ "${#all_pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 pages"
   [ "${#all_batches[@]}" -eq "${#all_pages[@]}" ] && [ "${#all_scans[@]}" -eq "${#all_pages[@]}" ] ||
     fail "HANDOFF_BATCHES and HANDOFF_SCANS name one batch and one scan for each of HANDOFF_PAGES"
   for scan in "${all_scans[@]}"; do
@@ -215,16 +215,30 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
     [[ $b =~ ^[a-z]{2,10}_[A-Za-z0-9_]+$ ]] || fail "HANDOFF_BATCHES names base batches"
     [[ " ${order[*]-} " == *" $b "* ]] || order+=("$b")
   done
+  # HANDOFF_JOB_PAGES names each of HANDOFF_JOBS' pages: each batch's run then reads only the
+  # journals of its own pages. Without it, every run reads them all.
+  IFS=, read -r -a all_jobs <<< "${HANDOFF_JOBS:-}"
+  IFS=, read -r -a all_job_pages <<< "${HANDOFF_JOB_PAGES:-}"
+  [ -z "${HANDOFF_JOB_PAGES:-}" ] || [ "${#all_job_pages[@]}" -eq "${#all_jobs[@]}" ] ||
+    fail "HANDOFF_JOB_PAGES names one page for each of HANDOFF_JOBS"
   failed=0
   for b in "${order[@]}"; do
-    pages=() scans=()
+    pages=() scans=() jobs=()
     for i in "${!all_pages[@]}"; do
       [ "${all_batches[i]}" = "$b" ] || continue
       pages+=("${all_pages[i]}") scans+=("${all_scans[i]}")
     done
+    if [ -n "${HANDOFF_JOB_PAGES:-}" ]; then
+      for i in "${!all_jobs[@]}"; do
+        [[ " ${pages[*]} " == *" ${all_job_pages[i]} "* ]] && jobs+=("${all_jobs[i]}")
+      done
+    else
+      jobs=(${all_jobs[@]+"${all_jobs[@]}"})
+    fi
     log "export $b (${#pages[@]} pages)"
     HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
-      HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") bash "${BASH_SOURCE[0]}" ||
+      HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
+      HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
       { log "export failed for $b"; failed=$((failed + 1)); }
   done
   [ "$failed" -eq 0 ] || fail "export failed for $failed of ${#order[@]} batches"
@@ -280,7 +294,7 @@ case "${HANDOFF_STEP:-}" in
     fi
     if [ -n "${HANDOFF_SCANS:-}" ]; then
       IFS=, read -r -a scans <<< "$HANDOFF_SCANS"
-      [ "${#scans[@]}" -le 100 ] || fail "HANDOFF_SCANS is at most 100 cached scans"
+      [ "${#scans[@]}" -le 500 ] || fail "HANDOFF_SCANS is at most 500 cached scans"
       for scan in "${scans[@]}"; do
         [[ "$scan" =~ ^keep/[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$scan" != *..* ]] ||
           fail "HANDOFF_SCANS must name cached scans under keep/"
@@ -302,7 +316,7 @@ case "${HANDOFF_STEP:-}" in
       done
       if [ -n "${HANDOFF_JOBS:-}" ]; then
         IFS=, read -r -a jobs <<< "$HANDOFF_JOBS"
-        [ "${#jobs[@]}" -le 100 ] || fail "HANDOFF_JOBS is at most 100 existing jobs"
+        [ "${#jobs[@]}" -le 500 ] || fail "HANDOFF_JOBS is at most 500 existing jobs"
         for id in "${jobs[@]}"; do
           [[ "$id" =~ ^[0-9a-f]{64}$ ]] || fail "HANDOFF_JOBS must be 64 hex job ids"
           usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "dispatch/jobs/$id/record.json" \
@@ -334,7 +348,7 @@ case "${HANDOFF_STEP:-}" in
       # Each page's LoC ALTO, as usnm-boinc's lines::loc_alto_path names it, or for a GHN page
       # (#1622, its wire key: ghn before its LCCN) its boxes, as lines::boxes::path names them.
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
-      [ "${#pages[@]}" -le 100 ] || fail "HANDOFF_PAGES is at most 100 pages"
+      [ "${#pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 pages"
       ghn="" loc=""
       for page in "${pages[@]}"; do
         [[ $page =~ ^([a-z0-9]+)/([0-9]{4})-([0-9]{2})-([0-9]{2})/(ed-[0-9]{1,4})/(seq-[0-9]{1,5})$ ]] ||
@@ -364,7 +378,7 @@ case "${HANDOFF_STEP:-}" in
     fi
     if [ "${HANDOFF_CLAIMS:-}" = 1 ]; then
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
-      [ "${#pages[@]}" -le 100 ] || fail "HANDOFF_PAGES is at most 100 queue-fed pages"
+      [ "${#pages[@]}" -le 500 ] || fail "HANDOFF_PAGES is at most 500 queue-fed pages"
       for page in "${pages[@]}"; do
         doc=${page//\//_}
         usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "claims/$doc.json" \
@@ -374,8 +388,8 @@ case "${HANDOFF_STEP:-}" in
     fi
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
-      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] ||
-        fail "HANDOFF_DEADLINE_RETRIES is 1 to 100 comma-separated job ids"
+      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,499}$ ]] ||
+        fail "HANDOFF_DEADLINE_RETRIES is 1 to 500 comma-separated job ids"
       IFS=, read -r -a retried <<< "$HANDOFF_DEADLINE_RETRIES"
       for id in "${retried[@]}"; do
         # Before the stamp: neither is written back.
@@ -417,7 +431,7 @@ case "${HANDOFF_STEP:-}" in
     version=${HANDOFF_MANIFEST%/manifest.parquet}
     [[ ${CLAIM_NONCE:-} =~ ^[A-Za-z0-9]{8,64}$ ]] || fail "CLAIM_NONCE is 8 to 64 letters or digits"
     max=${CLAIM_MAX:-10}
-    [[ $max =~ ^[0-9]+$ ]] && [ "$max" -ge 1 ] && [ "$max" -le 100 ] || fail "CLAIM_MAX is 1 to 100"
+    [[ $max =~ ^[0-9]+$ ]] && [ "$max" -ge 1 ] && [ "$max" -le 500 ] || fail "CLAIM_MAX is 1 to 500"
     hours=${CLAIM_LEASE_HOURS:-96}
     [[ $hours =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 168 ] || fail "CLAIM_LEASE_HOURS is 1 to 168"
     queue_args=()

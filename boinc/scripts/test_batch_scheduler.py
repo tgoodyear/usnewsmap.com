@@ -4490,6 +4490,27 @@ class BatchedStepsTests(unittest.TestCase):
                     self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply", *bad]), 1)
                 self.assertIn(message, err.getvalue())
 
+    def test_export_sends_each_execution_only_its_pages_journals(self):
+        # 29 Nov: with a {job: page} map, each execution reads its own pages' journals, and a
+        # multi-batch one names each journal's page so each base batch's run reads only its own.
+        pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
+                 {"page": "sn2/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "scan": "/tank/ocr/scans/keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"}]
+        journals = {"a" * 64: pages[0]["page"], "b" * 64: pages[1]["page"]}
+        cfg = queue_config()
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), batch_export=False)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        self.assertEqual({c.kwargs["HANDOFF_BATCH"]: c.kwargs["HANDOFF_JOBS"] for c in step.call_args_list},
+                         {"dlc_aaa": "b" * 64, "dlc_bbb": "a" * 64})
+        self.assertFalse(any("HANDOFF_JOB_PAGES" in c.kwargs for c in step.call_args_list))
+        t = batch.Transport(cfg, Path("."), batch_export=True)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        sent = step.call_args.kwargs
+        self.assertEqual(sent["HANDOFF_JOBS"].split(","), ["a" * 64, "b" * 64])
+        self.assertEqual(sent["HANDOFF_JOB_PAGES"].split(","), [pages[0]["page"], pages[1]["page"]])
+
     def test_batch_export_sends_every_batch_in_one_execution(self):
         pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
                  {"page": "sn2/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "scan": "/tank/ocr/scans/keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"},
@@ -6681,6 +6702,26 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(batch.unit_steps([ids[:60], ids[60:110], ids[110:]]),
                          [[ids[:60]], [ids[60:110], ids[110:]]])
 
+    def test_claim_and_export_steps_take_up_to_wide_step_ids(self):
+        # 29 Nov: each step's ssh, podman and start-up cost 15-20 s whatever it took, so claim and
+        # export take WIDE_STEP_IDS (500) a step; the other steps keep STEP_IDS.
+        self.assertEqual((batch.WIDE_STEP_IDS, batch.STEP_IDS), (500, 100))
+        t = batch.Transport(queue_config(), Path("."))
+        asked = []
+
+        def step_claim(count):
+            asked.append(count)
+            return [message(len(asked) * 1000 + i) for i in range(count)]
+
+        with patch.object(t, "claim_step", side_effect=step_claim):
+            self.assertEqual(len(t.claim(1200)), 1200)
+        self.assertEqual(asked, [500, 500, 200])
+        script = (batch.REPO / "boinc/images/bridge/handoff-job.sh").read_text()
+        for limit in ('[ "$max" -le 500 ]', '[ "${#all_pages[@]}" -le 500 ]', '[ "${#jobs[@]}" -le 500 ]',
+                      '[ "${#scans[@]}" -le 500 ]', 'HANDOFF_PAGES is at most 500 queue-fed pages'):
+            self.assertIn(limit, script)
+
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_claim_takes_up_to_100_a_step_and_stops_when_the_queue_runs_dry(self):
         t = batch.Transport(queue_config(), Path("."))
         asked = []
@@ -6698,6 +6739,7 @@ class StepChunkingTests(unittest.TestCase):
             self.assertEqual(len(t.claim(30)), 30)
         self.assertEqual(asked, [30])
 
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_claim_goes_on_past_a_step_that_spent_its_receive_budget(self):
         # #1751: a step that reads past settled held or unusable messages to its budget takes
         # fewer pages than asked for while the queue still holds usable ones further back.
@@ -6771,6 +6813,7 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (root / "scheduler/held-pages").glob("*.json")),
                          [f"{plan}.0000.json"])
 
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_a_later_claim_failure_keeps_every_earlier_claim(self):
         t = batch.Transport(queue_config(), Path("."))
         first = [message(i) for i in range(1, 101)]
