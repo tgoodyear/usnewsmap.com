@@ -146,14 +146,13 @@ ul.guidance[hidden] { display: none; }
 .keybar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .keybar .muted { font-size: .85rem; }
 .letterkey[hidden] { display: none; }
-.letterkey { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+.letterkey { display: block; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
 .letterkey .kg { display: inline-flex; align-items: center; gap: 3px; padding: 2px 4px; border-radius: 4px; border: 1px solid transparent; }
 .letterkey .kg.disputed { border-color: var(--mark); background: color-mix(in srgb, var(--mark) 25%, transparent); }
 .letterkey .kl { font-family: var(--font-script); font-size: .95rem; min-width: 1.1em; text-align: center; font-weight: 600; }
 .letterkey .kc { display: inline-block; height: 34px; background-repeat: no-repeat; border-radius: 2px; background-color: #fff; }
 .letterkey .kf { font-size: 1.6rem; line-height: 34px; height: 34px; padding: 0 3px; background: #fff; color: #1f2328; border-radius: 2px; }
 .letterkey .klevel { font-size: .7rem; color: var(--muted); }
-.letterkey .kgap { flex-basis: 100%; height: 0; }
 .card-rules { margin: 0 0 8px; }
 .card-guidance { margin: 0 0 10px; color: var(--muted); }
 .card-guidance ul { margin: 6px 0 0; padding-left: 20px; }
@@ -193,13 +192,12 @@ ul.guidance[hidden] { display: none; }
 .paperrow .muted { font-size: .85rem; }
 .paperrow select { max-width: 100%; font: inherit; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--paper); color: inherit; }
 .paperrow label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }
-.letterkey.guide { display: block; }
 .letterkey.guide[hidden] { display: none; }
-.guide .guide-h { margin: 0 0 6px; font-size: .85rem; color: var(--muted); }
-.guide .guide-pairs, .guide .guide-letters { display: flex; flex-wrap: wrap; gap: 6px; }
-.guide .guide-pair { display: inline-flex; gap: 2px; padding: 2px; border: 1px dashed var(--line); border-radius: 6px; }
-.guide .guide-views { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 6px; font-size: .85rem; }
-.guide .guide-sec + .guide-sec { margin-top: 8px; }
+.letterkey .guide-h { margin: 0 0 6px; font-size: .85rem; color: var(--muted); }
+.letterkey .guide-pairs, .letterkey .guide-letters { display: flex; flex-wrap: wrap; gap: 6px; }
+.letterkey .guide-pair { display: inline-flex; gap: 2px; padding: 2px; border: 1px dashed var(--line); border-radius: 6px; }
+.letterkey .guide-views { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 6px; font-size: .85rem; }
+.letterkey .guide-sec + .guide-sec { margin-top: 8px; }
 .guide .guide-off { display: none; margin: 0; font-size: .85rem; }
 .guide[data-off="1"] > :not(.guide-off) { display: none; }
 .guide[data-off="1"] > .guide-off { display: block; }

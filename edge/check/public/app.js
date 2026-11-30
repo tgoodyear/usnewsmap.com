@@ -479,36 +479,108 @@ async function fillKey(panel, t) {
   try { map = await keyMap(t.key); } catch { delete panel.dataset.filled; if (task === t) panel.textContent = "The letter key didn't load."; return; }
   if (task !== t || !panel.isConnected) return;
   panel.textContent = "";
-  if (!map || typeof map.sprite !== "string" || !/^[A-Za-z0-9._\-/]{1,300}$/.test(map.sprite) || map.sprite.includes("..")) { panel.textContent = "The letter key didn't load."; return; }
-  const hot = disputed(t), scale = 34 / (map.h || 34);
-  const glyphs = Array.isArray(map.glyphs) ? map.glyphs : [];
-  const first = glyphs.filter((g) => hot.has(g.g)), rest = glyphs.filter((g) => !hot.has(g.g));
-  const item = (g) => {
-    const level = KEY_LEVELS[g.level] || "";
-    const el = document.createElement("span"); el.className = "kg" + (hot.has(g.g) ? " disputed" : ""); el.title = `${g.g}: from ${level}`;
-    el.setAttribute("role", "group"); el.setAttribute("aria-label", `${g.g}${hot.has(g.g) ? ", a letter in question" : ""}, from ${level}`);
-    const l = document.createElement("span"); l.className = "kl"; l.lang = lang; l.textContent = g.g; l.setAttribute("aria-hidden", "true"); el.appendChild(l);
-    if (g.level === "font") {
-      const f = document.createElement("span"); f.className = "kf"; f.lang = lang; f.textContent = g.g; f.setAttribute("role", "img");
-      f.setAttribute("aria-label", `${g.g} drawn in a period typeface`);
-      if (KEY_FONTS.includes(map.font)) f.style.fontFamily = `"${map.font}", var(--font-script)`;
-      el.appendChild(f);
-    } else {
-      for (const c of (g.crops || []).slice(0, 3)) {
-        if (!Array.isArray(c) || c.length < 3) continue;
-        const [x, y, w] = c.map(Number);
-        const im = document.createElement("span"); im.className = "kc"; im.setAttribute("role", "img"); im.setAttribute("aria-label", `printed ${g.g}, from ${level}`);
-        Object.assign(im.style, { width: w * scale + "px", backgroundImage: `url("/clips/${map.sprite}")`, backgroundPosition: `${-x * scale}px ${-y * scale}px`, backgroundSize: `${(map.w || 0) * scale}px auto` });
-        el.appendChild(im);
+  if (!validMap(map)) { panel.textContent = "The letter key didn't load."; return; }
+  letterLists(panel, [map], { pairsCfg: cfg && Array.isArray(cfg.confusions) ? cfg : pageCfg, fontCfg: cfg, where: "this page" });
+  markLetters(panel, t);
+}
+// A map may name only a sprite under /clips/, and gives glyphs as {g, level, crops}.
+function validMap(m) {
+  return !!m && typeof m.sprite === "string" && /^[A-Za-z0-9._\-/]{1,300}$/.test(m.sprite) && !m.sprite.includes("..") && Array.isArray(m.glyphs);
+}
+
+// The letter key and the letter guide draw the same thing (README.md, "Letter key"): two lists, each behind a check box,
+// the letter pairs the machines mix up (`confusions`) and every letter A to Z (small letter before its capital), each letter
+// with up to three pictures of it as printed, taken in turn from the maps given (a key has its page's map, a guide its
+// paper's pages'), a page's own print first. A letter with no picture is drawn in a period typeface: the map's, else the
+// language's `glyph_font`; a language with neither shows the letter's name alone. Which lists show is one choice, kept in
+// this browser for every language and both panels. The pairs show alone at first.
+function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
+  const order = [], pics = new Map(); // glyph -> {page: [[...from map 0], [...map 1]], other: same}
+  let font = maps.map((m) => m.font).find((f) => KEY_FONTS.includes(f)) || null;
+  if (!font && fontCfg && KEY_FONTS.includes(fontCfg.glyph_font)) font = fontCfg.glyph_font;
+  maps.forEach((m, mi) => {
+    const scale = 34 / (m.h || 34);
+    for (const g of m.glyphs) {
+      if (!g || typeof g.g !== "string") continue;
+      if (!pics.has(g.g)) { pics.set(g.g, { page: [], other: [] }); order.push(g.g); }
+      const crops = (Array.isArray(g.crops) ? g.crops : []).filter((c) => Array.isArray(c) && c.length >= 3).map((c) => ({ m, scale, level: g.level, c: c.map(Number) }));
+      if (!crops.length) continue;
+      const side = pics.get(g.g)[g.level === "page" ? "page" : "other"];
+      side[mi] = (side[mi] || []).concat(crops);
+    }
+  });
+  // In turn from each page: the first picture of every page, then the second, so three pictures show three pages where they can.
+  const pick = (lists) => { const out = [], ls = lists.filter(Boolean); for (let i = 0; out.length < 3 && ls.some((l) => i < l.length); i++) for (const l of ls) if (i < l.length && out.length < 3) out.push(l[i]); return out; };
+  const cell = (g) => {
+    const got = pics.get(g), crops = got ? (pick(got.page).length ? pick(got.page) : pick(got.other)) : [];
+    const el = document.createElement("span"); el.className = "kg"; el.dataset.g = g; el.setAttribute("role", "group");
+    const l = document.createElement("span"); l.className = "kl"; l.lang = lang; l.textContent = g; l.setAttribute("aria-hidden", "true"); el.appendChild(l);
+    if (!crops.length) {
+      el.setAttribute("aria-label", font ? `${g}, drawn in a period typeface; no clean print of it here yet` : `${g}; no clean print of it here yet`);
+      el.title = font ? `${g}: a period typeface (no clean print of it here yet)` : `${g}: no clean print of it here yet`;
+      if (font) {
+        const f = document.createElement("span"); f.className = "kf"; f.lang = lang; f.textContent = g; f.setAttribute("aria-hidden", "true");
+        f.style.fontFamily = `"${font}", var(--font-script)`; el.appendChild(f);
       }
+      return el;
+    }
+    const level = KEY_LEVELS[crops[0].level] || where;
+    el.setAttribute("aria-label", `${g}, as printed, from ${level}`); el.title = `${g}: printed, from ${level}`;
+    for (const { m, scale, c: [x, y, w] } of crops) {
+      const im = document.createElement("span"); im.className = "kc"; im.setAttribute("aria-hidden", "true");
+      Object.assign(im.style, { width: w * scale + "px", backgroundImage: `url("/clips/${m.sprite}")`, backgroundPosition: `${-x * scale}px ${-y * scale}px`, backgroundSize: `${(m.w || 0) * scale}px auto` });
+      el.appendChild(im);
     }
     return el;
   };
-  for (const g of first) panel.appendChild(item(g));
-  if (first.length && rest.length) { const gap = document.createElement("span"); gap.className = "kgap"; gap.setAttribute("aria-hidden", "true"); panel.appendChild(gap); }
-  for (const g of rest) panel.appendChild(item(g));
-  if (!glyphs.length) panel.textContent = "No letters of this paper to show.";
+  const pairs = (pairsCfg && Array.isArray(pairsCfg.confusions) ? pairsCfg.confusions : []).filter((x) => Array.isArray(x) && x.length === 2);
+  const lists = [];
+  if (pairs.length) {
+    const sec = document.createElement("div"); sec.className = "guide-sec"; sec.dataset.list = "pairs";
+    const box = document.createElement("div"); box.className = "guide-pairs";
+    for (const [x, y] of pairs) { const pr = document.createElement("span"); pr.className = "guide-pair"; pr.append(cell(x), cell(y)); box.appendChild(pr); }
+    sec.appendChild(box); lists.push(["pairs", "Letters the machines mix up", sec]);
+  }
+  if (order.length || pairs.length) {
+    let coll; try { coll = new Intl.Collator(lang, { caseFirst: "lower" }); } catch { coll = new Intl.Collator(undefined, { caseFirst: "lower" }); }
+    const abc = [...new Set([...order, ...pairs.flat()])].sort(coll.compare);
+    const sec = document.createElement("div"); sec.className = "guide-sec"; sec.dataset.list = "abc";
+    const box = document.createElement("div"); box.className = "guide-letters";
+    for (const g of abc) box.appendChild(cell(g));
+    sec.appendChild(box); lists.push(["abc", "Every letter, A to Z", sec]);
+  }
+  const idBase = panel.id || "letters";
+  if (lists.length > 1) {
+    const saved = store(GUIDEVIEW), want = new Set(saved === "both" ? ["pairs", "abc"] : [saved === "abc" ? "abc" : "pairs"]);
+    const bar = document.createElement("div"); bar.className = "guide-views"; bar.setAttribute("role", "group"); bar.setAttribute("aria-label", "Letter lists");
+    const boxes = [];
+    for (const [key, label, sec] of lists) {
+      const lab = document.createElement("label"); lab.className = "toggle";
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = want.has(key); cb.setAttribute("aria-controls", (sec.id = idBase + "-" + key));
+      sec.hidden = !cb.checked; boxes.push(cb);
+      cb.addEventListener("change", () => {
+        if (!boxes.some((c) => c.checked)) cb.checked = true; // keep one list showing
+        lists.forEach(([, , sc], i) => { sc.hidden = !boxes[i].checked; });
+        store(GUIDEVIEW, boxes.every((c) => c.checked) ? "both" : boxes[0].checked ? "pairs" : "abc");
+      });
+      lab.append(cb, " " + label); bar.appendChild(lab);
+    }
+    panel.appendChild(bar);
+  } else if (lists.length) {
+    const h = document.createElement("p"); h.className = "guide-h"; h.textContent = lists[0][1] + ":"; panel.appendChild(h);
+  }
+  for (const [, , sec] of lists) panel.appendChild(sec);
+  if (!order.length) {
+    const n = document.createElement("p"); n.className = "muted"; n.textContent = font ? "No pictures from this paper yet: the letters above are drawn in a period typeface." : "No pictures from this paper yet.";
+    panel.appendChild(n);
+  }
 }
+
+// Outlines the letters in question in the word shown (and their equivalents), in a letter key or guide.
+function markLetters(panel, t) {
+  markLetters(panel, t);
+}
+
 function toggleKey() {
   if (!task || !task.key) return;
   keyOpen = !keyShown(); store(KEYOPEN, keyOpen ? "1" : "0");
@@ -622,89 +694,14 @@ async function fillGuide(panel) {
   for (const k of (info ? info.keys : []).slice(0, 12)) {
     try {
       const m = await keyMap(k);
-      if (m && typeof m.sprite === "string" && /^[A-Za-z0-9._\-/]{1,300}$/.test(m.sprite) && !m.sprite.includes("..") && Array.isArray(m.glyphs)) maps.push(m);
+      if (validMap(m)) maps.push(m);
     } catch { /* a page whose map didn't load gives no pictures */ }
   }
   if (paper !== p || !panel.isConnected) return;
-  const order = [], pics = new Map(); // glyph -> {page: [[...from map 0], [...map 1]], other: same}
-  let font = null;
-  maps.forEach((m, mi) => {
-    if (!font && KEY_FONTS.includes(m.font)) font = m.font;
-    const scale = 34 / (m.h || 34);
-    for (const g of m.glyphs) {
-      if (!g || typeof g.g !== "string") continue;
-      if (!pics.has(g.g)) { pics.set(g.g, { page: [], other: [] }); order.push(g.g); }
-      const crops = (Array.isArray(g.crops) ? g.crops : []).filter((c) => Array.isArray(c) && c.length >= 3).map((c) => ({ m, scale, c: c.map(Number) }));
-      if (!crops.length) continue;
-      const side = pics.get(g.g)[g.level === "page" ? "page" : "other"];
-      side[mi] = (side[mi] || []).concat(crops);
-    }
-  });
-  // In turn from each page: the first picture of every page, then the second, so three pictures show three pages where they can.
-  const pick = (lists) => { const out = [], ls = lists.filter(Boolean); for (let i = 0; out.length < 3 && ls.some((l) => i < l.length); i++) for (const l of ls) if (i < l.length && out.length < 3) out.push(l[i]); return out; };
-  const cell = (g) => {
-    const got = pics.get(g), crops = got ? (pick(got.page).length ? pick(got.page) : pick(got.other)) : [];
-    const el = document.createElement("span"); el.className = "kg"; el.dataset.g = g;
-    el.setAttribute("role", "group"); el.setAttribute("aria-label", crops.length ? `${g}, as printed in this paper` : `${g}, drawn in a period typeface; no clean print of it in this paper yet`);
-    const l = document.createElement("span"); l.className = "kl"; l.lang = lang; l.textContent = g; l.setAttribute("aria-hidden", "true"); el.appendChild(l);
-    if (!crops.length) {
-      const f = document.createElement("span"); f.className = "kf"; f.lang = lang; f.textContent = g; f.setAttribute("aria-hidden", "true");
-      f.style.fontFamily = `"${font || "UnifrakturMaguntia"}", var(--font-script)`; el.appendChild(f);
-      el.title = `${g}: a period typeface (no clean print of it in this paper yet)`;
-      return el;
-    }
-    for (const { m, scale, c: [x, y, w] } of crops) {
-      const im = document.createElement("span"); im.className = "kc"; im.setAttribute("aria-hidden", "true");
-      Object.assign(im.style, { width: w * scale + "px", backgroundImage: `url("/clips/${m.sprite}")`, backgroundPosition: `${-x * scale}px ${-y * scale}px`, backgroundSize: `${(m.w || 0) * scale}px auto` });
-      el.appendChild(im);
-    }
-    el.title = `${g}: printed in this paper`;
-    return el;
-  };
   panel.textContent = "";
   const off = document.createElement("p"); off.className = "guide-off muted";
   off.textContent = "The letter guide is off for this word: it comes from a blind test, where the guide could lean toward one reading."; panel.appendChild(off);
-  const pairs = (Array.isArray(pageCfg.confusions) ? pageCfg.confusions : []).filter((x) => Array.isArray(x) && x.length === 2);
-  // Two lists, each behind a check box: the pairs the machines mix up, and every letter A to Z (small letter before its capital,
-  // pair letters included) so a volunteer can look up the letter they suspect. The pairs show alone at first; the choice is kept.
-  const lists = [];
-  if (pairs.length) {
-    const sec = document.createElement("div"); sec.className = "guide-sec"; sec.dataset.list = "pairs";
-    const box = document.createElement("div"); box.className = "guide-pairs";
-    for (const [x, y] of pairs) { const pr = document.createElement("span"); pr.className = "guide-pair"; pr.append(cell(x), cell(y)); box.appendChild(pr); }
-    sec.appendChild(box); lists.push(["pairs", "Letters the machines mix up", sec]);
-  }
-  if (order.length) {
-    let coll; try { coll = new Intl.Collator(lang, { caseFirst: "lower" }); } catch { coll = new Intl.Collator(undefined, { caseFirst: "lower" }); }
-    const abc = [...new Set([...order, ...pairs.flat()])].sort(coll.compare);
-    const sec = document.createElement("div"); sec.className = "guide-sec"; sec.dataset.list = "abc";
-    const box = document.createElement("div"); box.className = "guide-letters";
-    for (const g of abc) box.appendChild(cell(g));
-    sec.appendChild(box); lists.push(["abc", "Every letter, A to Z", sec]);
-  }
-  if (lists.length > 1) {
-    const saved = store(GUIDEVIEW), want = new Set(saved === "both" ? ["pairs", "abc"] : [saved === "abc" ? "abc" : "pairs"]);
-    const bar = document.createElement("div"); bar.className = "guide-views"; bar.setAttribute("role", "group"); bar.setAttribute("aria-label", "Letter guide lists");
-    const boxes = [];
-    for (const [key, label, sec] of lists) {
-      const lab = document.createElement("label"); lab.className = "toggle";
-      const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = want.has(key); cb.setAttribute("aria-controls", (sec.id = "guide-" + key));
-      sec.hidden = !cb.checked; boxes.push(cb);
-      cb.addEventListener("change", () => {
-        if (!boxes.some((c) => c.checked)) cb.checked = true; // keep one list showing
-        lists.forEach(([, , sc], i) => { sc.hidden = !boxes[i].checked; });
-        store(GUIDEVIEW, boxes.every((c) => c.checked) ? "both" : boxes[0].checked ? "pairs" : "abc");
-      });
-      lab.append(cb, " " + label); bar.appendChild(lab);
-    }
-    panel.appendChild(bar);
-  } else if (lists.length) {
-    const h = document.createElement("p"); h.className = "guide-h"; h.textContent = lists[0][1] + ":"; panel.appendChild(h);
-  }
-  for (const [, , sec] of lists) panel.appendChild(sec);
-  if (!order.length) {
-    const n = document.createElement("p"); n.className = "muted"; n.textContent = "No pictures from this paper yet: the letters above are drawn in a period typeface."; panel.appendChild(n);
-  }
+  letterLists(panel, maps, { pairsCfg: pageCfg, fontCfg: pageCfg, where: "this paper" });
   if (task) markGuide(task);
 }
 
