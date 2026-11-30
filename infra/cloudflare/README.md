@@ -47,19 +47,24 @@ provider mocked, so it needs no token. Pushes to main, a daily run and a run by 
 and then apply. The daily run puts back anything changed in the dashboard. A plan that deletes or replaces
 anything isn't applied unless the workflow is run by hand with `allow-destroy`.
 
-The workflow runs in the `prod` environment and reads three secrets from the vault `usnmtlskvprodffapzy`
+The workflow runs in the `prod` environment and reads four secrets from the vault `usnmtlskvprodffapzy`
 with the CI identity ([ADR-0024](../../docs/design/adr/0024-cloudflare-tunnel-and-r2-credentials.md) item 6):
 
 - `usnm-prod-cloudflare-tf-token`: the API token `usnm-terraform`
 - `usnm-prod-cloudflare-tf-token-id`: that token's id, used as the R2 access key for the state
 - `usnm-prod-cloudflare-account-id`: already there for the Worker deploy
+- `usnm-prod-home-egress-ip`: the home network's public address. The BOINC rule in `rules/config-other.json`
+  names it as `HOME_EGRESS_IP`, and Terraform puts it in from the variable `home_egress_ip`
+  (`TF_VAR_home_egress_ip`), so the address is never in this repository. When you copy in a rule that names
+  it, write `HOME_EGRESS_IP` instead.
 
 State is in the R2 bucket `usnm-tfstate`.
 
 ### One-time setup
 
 1. Create the private R2 bucket `usnm-tfstate`.
-2. Create the account API token `usnm-terraform`, allowing GitHub-hosted runners' addresses, with an expiry.
+2. Create the account API token `usnm-terraform` with an expiry and no client IP condition, since it's used
+   from GitHub-hosted runners.
    Give it:
    - Zone `usnewsmap.com`: Zone Read, Cache Rules Edit, Config Rules Edit, Zone Settings Read, and the
      observability permission request tracing needs (Zone Observability Edit)
@@ -68,7 +73,7 @@ State is in the R2 bucket `usnm-tfstate`.
    Nothing else: in particular no Cloudflare Tunnel permission.
 
 3. Store its value and id in the vault as `usnm-prod-cloudflare-tf-token` and `usnm-prod-cloudflare-tf-token-id`,
-   then grant the CI identity read on them with `infra/modules/edge-worker-ci.bicep`
+   and the home address as `usnm-prod-home-egress-ip`, then grant the CI identity read on them with `infra/modules/edge-worker-ci.bicep`
    (`scripts/onprem/serving/README.md`, "Deploys").
 4. Run the workflow by hand. The first plan imports the existing rulesets and tracing setting
    (`imports.tf`, which looks their ids up), and should change nothing else. If it stops on rules no file
@@ -79,7 +84,8 @@ and running it would only be undone by the next apply.
 
 ### Locally
 
-With the token in `CLOUDFLARE_API_TOKEN`, its id in `TOKEN_ID` and the account id in `ACCOUNT`:
+With the token in `CLOUDFLARE_API_TOKEN`, its id in `TOKEN_ID`, the account id in `ACCOUNT` and the home
+address in `TF_VAR_home_egress_ip` (from the vault, not typed on a command line):
 
 ```bash
 export AWS_ACCESS_KEY_ID="$TOKEN_ID"

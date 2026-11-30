@@ -14,8 +14,10 @@ locals {
   )
 
   # Configuration Rules: the Azure proxy settings for the apex, www and api (ADR-0028).
+  # HOME_EGRESS_IP in a rule's expression is the home address (variables.tf).
   config_rules = concat(
-    jsondecode(file("${path.module}/rules/config-other.json")),
+    [for r in jsondecode(file("${path.module}/rules/config-other.json")) :
+    merge(r, { expression = replace(r.expression, "HOME_EGRESS_IP", var.home_egress_ip) })],
     [jsondecode(file("${local.serving}/azure-proxy-config-rule.json"))],
   )
 

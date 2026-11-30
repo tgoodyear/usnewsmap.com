@@ -11,6 +11,11 @@ override_resource {
   target = cloudflare_zone_tracing.usnewsmap
 }
 
+# A documentation address (RFC 5737), not the real one.
+variables {
+  home_egress_ip = "192.0.2.10"
+}
+
 run "rules_from_files" {
   command = plan
 
@@ -31,6 +36,16 @@ run "rules_from_files" {
     error_message = "Configuration Rules: config-other.json, then the Azure proxy rule."
   }
 
+  # The home address goes into the rule that names it, and no placeholder reaches Cloudflare.
+  assert {
+    condition = (
+      length([for r in cloudflare_ruleset.config.rules : r if strcontains(r.expression, "ip.src eq 192.0.2.10")]) ==
+      length([for r in jsondecode(file("rules/config-other.json")) : r if strcontains(r.expression, "HOME_EGRESS_IP")]) &&
+      alltrue([for r in cloudflare_ruleset.config.rules : !strcontains(r.expression, "HOME_EGRESS_IP")])
+    )
+    error_message = "HOME_EGRESS_IP in config-other.json is replaced with home_egress_ip."
+  }
+
   assert {
     condition     = cloudflare_ruleset.cache.rules[length(cloudflare_ruleset.cache.rules) - 1].action_parameters.cache == false
     error_message = "The last Cache Rule is the dynamic bypass, which turns caching off."
@@ -40,4 +55,14 @@ run "rules_from_files" {
     condition     = cloudflare_zone_tracing.usnewsmap.enabled == false
     error_message = "Request tracing stays off."
   }
+}
+
+run "home_egress_ip_is_an_address" {
+  command = plan
+
+  variables {
+    home_egress_ip = "192.0.2.10 or true"
+  }
+
+  expect_failures = [var.home_egress_ip]
 }

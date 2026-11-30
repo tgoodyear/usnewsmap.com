@@ -14,6 +14,8 @@ param secretNames array = [
   // The Cloudflare Terraform token and its id (.github/workflows/cloudflare.yml, infra/cloudflare/README.md).
   'usnm-prod-cloudflare-tf-token'
   'usnm-prod-cloudflare-tf-token-id'
+  // The home network's address for the BOINC config rule (infra/cloudflare/variables.tf).
+  'usnm-prod-home-egress-ip'
 ]
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
