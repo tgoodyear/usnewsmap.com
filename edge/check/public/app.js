@@ -578,7 +578,8 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
 
 // Outlines the letters in question in the word shown (and their equivalents), in a letter key or guide.
 function markLetters(panel, t) {
-  markLetters(panel, t);
+  const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
+  for (const el of panel.querySelectorAll(".kg")) el.classList.toggle("disputed", hot.has(el.dataset.g));
 }
 
 function toggleKey() {
@@ -712,8 +713,7 @@ function markGuide(t) {
   const panel = $("guide");
   if (!panel) return;
   panel.dataset.off = t && Array.isArray(pageCfg.guide_skip) && pageCfg.guide_skip.includes(taskLang(t)) ? "1" : "";
-  const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
-  for (const el of panel.querySelectorAll(".kg")) el.classList.toggle("disputed", hot.has(el.dataset.g));
+  markLetters(panel, t);
 }
 
 function toggleLine() {
