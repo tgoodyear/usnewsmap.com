@@ -7,6 +7,7 @@
 - **Supersedes:** the end state of #917, in which Azure kept the searcher, the API and the web app
 - **Relates to:** #955, #283, #917, #942, #944, #967, #969
 - **Amended by:** [ADR-0029](0029-onprem-primary-azure-failover.md): health-driven on-prem primary, retained single-release Azure cold standby rather than Phase 4 deletion, and separate stateful authority gates.
+- **Amendment 2026-11-30 (maintainer):** decision 3. The tunnels' ingress moved to the private home-infra repository (`scripts/lab/tunnels/`), still applied by an operator with the IP-limited token. The zone's Cache Rules, Configuration Rules and tracing are Terraform in [`infra/cloudflare`](../../../infra/cloudflare/README.md), applied from main by CI with the narrow token of [ADR-0024](0024-cloudflare-tunnel-and-r2-credentials.md) item 6.
 
 ## Context
 
@@ -117,7 +118,7 @@ The container reaches them with its own Arc identity.
 The ADR-0009 rules stay. Everything on the Azure side is Entra-only, through the container's Arc identity.
 
 - The `usnm-serving` tunnel token follows ADR-0024's rules: kept in Key Vault and read through Entra RBAC, with one root-only environment file in the container, and no `cert.pem` anywhere. ADR-0024 already expects a serving tunnel under the same rules.
-- The tunnel's ingress is mirrored in the repository (ADR-0005 decision 3) and applied by an operator script with ADR-0024's IP-limited API token.
+- The tunnel's ingress is mirrored in a repository (ADR-0005 decision 3) and applied by an operator script with ADR-0024's IP-limited API token. Since 30 November 2026 that repository is the private home-infra, not this one (amendment above).
 - The fallback Worker in decision 10 needs a token with Workers scope. A leaked one could put a Worker in front of every page, so it is a separate IP-pinned token, used only by hand. It stays after Phase 4, because the Worker does (settled decision 2).
 - No R2 or S3 keys for serving data, and no public image registry.
 
@@ -164,6 +165,7 @@ This amends ADR-0005 decisions 1 and 2.
 This amends ADR-0005 decisions 3 and 4.
 
 - **Decision 3:** the tunnel's ingress is mirrored in the repository, and the zone settings are applied by an operator-run script that reads its token from Key Vault, never from GitHub. Until that script exists, the zone settings live in the dashboard, and their recorded values are the reference.
+  - **Amended 30 November 2026:** the ingress of all three tunnels is in home-infra (`scripts/lab/tunnels/`, `apply-tunnel-ingress.sh`), applied by an operator as before. The Cache Rules, Configuration Rules and tracing are Terraform (`infra/cloudflare`), applied by CI from main with a token read from Key Vault through the `prod` OIDC identity (ADR-0024 item 6), which can't touch a tunnel. The other zone settings stay in the dashboard, with their recorded values as the reference.
 - **Decision 4:** the Cloudflare account gets a second member, and a second person can operate the host. Today the account has one admin.
 
 ### 13. Cold off-site copy in Azure

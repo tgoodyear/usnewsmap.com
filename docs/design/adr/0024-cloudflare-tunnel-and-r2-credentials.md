@@ -4,6 +4,8 @@
 - **Amendment 2026-10-27 (maintainer):** renewable public DNS-01 TLS for
   Cloudflare-proxied Azure Container Apps (item 5), explicitly authorized with
   the Cloudflare/Azure cutover.
+- **Amendment 2026-11-30 (maintainer):** a Terraform token for the zone's
+  rulesets and tracing, read by CI from Key Vault (item 6).
 - **Date:** 2026-10
 - **Relates to:** ADR-0009, ADR-0023; #942, #955; `docs/boinc/server/onprem.md`
 
@@ -54,6 +56,21 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
    secret-level Entra RBAC; its resource-scoped public-network policy exception
    covers only the DNS token and ACME state. The home vault retains its
    operator-only IP firewall, and no workload may read its operator token.
+
+6. **The Terraform token** `usnm-terraform` (added 30 November 2026), for
+   [`infra/cloudflare`](../../../infra/cloudflare/README.md). It has Cache Rules Edit, Config Rules
+   Edit, Zone Settings Read and Zone Observability Edit on `usnewsmap.com`, and object read and
+   write on the R2 bucket `usnm-tfstate` only. It has no tunnel permission: Cloudflare Tunnel Edit
+   is account-wide, and a holder could point any tunnel's connector at any address it can reach
+   on the home network. Tunnel ingress stays with the operator token (item 3), in home-infra's
+   `scripts/lab/apply-tunnel-ingress.sh`. Like the DNS-01
+   token it permits GitHub-hosted runner IPs and has an expiry. Its value and id are stored as
+   `usnm-prod-cloudflare-tf-token` and `usnm-prod-cloudflare-tf-token-id` in `usnmtlskvprodffapzy`,
+   and the production CI identity has Secrets User on those two secrets alone
+   (`infra/modules/edge-worker-ci.bicep`). The `cloudflare` workflow reads them only in its `prod`
+   job on main; pull requests run without them. A leaked token could change the site's cache and
+   configuration rules until the next daily apply puts them back. `scripts/ci/no-shared-keys.sh`
+   allows exactly the two lines that name it.
 
 Rules for all applicable credentials:
 
