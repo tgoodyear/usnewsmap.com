@@ -200,18 +200,49 @@ def progress(message):
     emit({"event": "boinc_archive_progress", "message": message}, sys.stderr)
 
 
+def lock_event(phase, path, secs, step="archive", plan=""):
+    """Lock telemetry (host locking design, stage 0), as onprem-step.sh writes it: one JSON line
+    to the host journal (`logger -t usnm-boinc-lock`), or appended to USNM_BOINC_LOCK_LOG (tests).
+    USNM_BOINC_LOCK_TELEMETRY=0 turns it off. Never to stdout, whose last line is the step's
+    receipt, and best effort: a failing sink never fails the step."""
+    if os.environ.get("USNM_BOINC_LOCK_TELEMETRY", "1") == "0":
+        return
+    line = json.dumps({"event": "boinc_lock", "phase": phase, "lock": Path(path).name,
+                       "path": str(path), "mode": "exclusive", "target": "archive", "step": step,
+                       "plan": plan or "", "pid": os.getpid(), "secs": round(secs, 3)})
+    try:
+        log = os.environ.get("USNM_BOINC_LOCK_LOG")
+        if log:
+            with open(log, "a") as handle:
+                handle.write(line + "\n")
+        else:
+            subprocess.run(["logger", "-t", "usnm-boinc-lock", "--", line], check=False, timeout=2,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 @contextlib.contextmanager
-def flocked(paths, existing=(), wait_secs=0):
+def flocked(paths, existing=(), wait_secs=0, step="archive", plan=""):
     """Holds a non-blocking exclusive flock on every path: a running holder makes this refuse.
     With wait_secs, a held lock is tried again every few seconds until then. A try that finds a
     lock held lets go of the ones it took, so between tries a waiting step holds none of them.
     Every holder creates its lock file as it takes it, so a missing one is created, except one
-    in `existing`: its absence means the path isn't the one its holder uses."""
-    deadline = time.monotonic() + wait_secs
+    in `existing`: its absence means the path isn't the one its holder uses.
+
+    Telemetry (lock_event, named by `step` and `plan`): each lock taken, with the time since it
+    was first found held (0 for one that was free), and each let go, after its unlock, with how
+    long it was held, so a try that lets go of the locks it took logs those too; a lock still
+    held at the deadline is refused, with the time since it was first found held."""
+    started = time.monotonic()
+    deadline = started + wait_secs
     waited_before = False
+    first_busy = {}
     while True:
-        with contextlib.ExitStack() as stack:
-            busy = None
+        stack = contextlib.ExitStack()
+        taken = []
+        busy = None
+        try:
             for path in paths:
                 require(path.parent.is_dir(), f"{path.parent} is missing: is {path} the right lock?")
                 require(path not in existing or path.is_file(),
@@ -221,12 +252,23 @@ def flocked(paths, existing=(), wait_secs=0):
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     busy = path
+                    first_busy.setdefault(path, time.monotonic())
                     break
                 stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+                now = time.monotonic()
+                taken.append((path, now))
+                lock_event("acquired", path, now - first_busy.get(path, now), step, plan)
             if busy is None:
                 yield
                 return
+        finally:
+            # Unlocked first, so the events' own time is not held under the locks.
+            stack.close()
+            now = time.monotonic()
+            for path, at in taken:
+                lock_event("released", path, now - at, step, plan)
         if time.monotonic() >= deadline:
+            lock_event("refused", busy, time.monotonic() - first_busy[busy], step, plan)
             raise Refused(f"{busy} is locked: a controller tick or bridge step is running")
         if not waited_before:
             progress(f"{busy} is locked; waiting up to {wait_secs / 60:g} minutes")
@@ -975,7 +1017,7 @@ def dispatch(args):
     require(archive is not None, "--apply needs --archive-dir")
     require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
     lock = args.state_dir / "controller.lock"
-    with flocked([lock], existing=[lock]), leased(container, LEASE_BLOB):
+    with flocked([lock], existing=[lock], step="dispatch", plan=config["plan"]), leased(container, LEASE_BLOB):
         state = read_json(state_path)
         batch, planned = open_batch(archive)
         if planned:
@@ -1125,7 +1167,7 @@ def restore_held(args):
     require_apply(args, units)
     require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
     lock = args.state_dir / "controller.lock"
-    with flocked([lock], existing=[lock]), leased(container, LEASE_BLOB):
+    with flocked([lock], existing=[lock], step="restore-held", plan=config["plan"]), leased(container, LEASE_BLOB):
         state = read_json(state_path)
         pages, done, blobs = restore_plan(manifest, batch, state, args.page)
         live = list_job_blobs(container)
@@ -1487,7 +1529,7 @@ def reconcile(args):
     missing = sorted(f"--expect-{kind}" for kind in args.kinds if expected[kind] is None)
     require(not missing, f"--apply needs the dry run's counts: {', '.join(missing)}")
     locks = [plan.state_dir / "controller.lock" for plan in plans]
-    with flocked(locks, existing=locks), leased(container, LEASE_BLOB):
+    with flocked(locks, existing=locks, step="reconcile", plan=target.config["plan"]), leased(container, LEASE_BLOB):
         for plan in plans:
             plan.reload(scheduler)
         batch, planned = open_reconcile(archive)
@@ -1765,7 +1807,8 @@ def bridge(args):
     require_apply(args)
     locks = [Path(path) for path in (args.lock_file or DEFAULT_BRIDGE_LOCKS)] + [handoff_dir / ".lock"]
     # /run is emptied at boot, but the bridge has created its state directory's lock.
-    with flocked(locks, existing=[handoff_dir / ".lock"], wait_secs=args.lock_wait_mins * 60):
+    with flocked(locks, existing=[handoff_dir / ".lock"], wait_secs=args.lock_wait_mins * 60,
+                 step="bridge", plan=manifest.get("plan", "")):
         if plan_path.is_file():
             plan = planned()
             progress(f"resuming bridge step of batch {batch.name}")
