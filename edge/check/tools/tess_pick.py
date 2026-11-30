@@ -12,7 +12,9 @@ Paths are relative to --root (default: the folder of --pages). `regions` is for 
 of some boxes, in scan pixels): a page with regions gives only tasks inside them, each with which reading matches it.
 
 Words. LoC's words are the ALTO's Strings in reading order with a line's HYP kept on its last word, mapped onto the
-scan by proportion (en_pick.parse_alto). Tesseract's are the TSV's level-5 rows in its output order.
+scan by proportion (en_pick.parse_alto). Tesseract's are the TSV's level-5 rows in its output order, or, when a page
+gives "tess_alto" in place of "tsv" (a held production reading, as for Italian and Polish), that ALTO's Strings placed
+the same way as LoC's, with WC times 100 as the confidence.
 
 Alignment, by box overlap (scan pixels). A LoC word i and a Tesseract word j are paired when
   * j is the Tesseract word with the largest intersection over union (IoU) with i, and i is the LoC word with the
@@ -71,6 +73,7 @@ import os
 import re
 import sys
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from difflib import SequenceMatcher
 
@@ -126,6 +129,33 @@ def parse_tsv(tsv: str) -> list:
             line_of[key] = len(line_of)
         x, y, w, h = (int(v) for v in f[6:10])
         words.append({"text": f[11], "box": [x, y, w, h], "line": line_of[key], "conf": float(f[10])})
+    _line_boxes(words)
+    return words
+
+
+def parse_tess_alto(xml: bytes, image_size: tuple) -> list:
+    """Our Tesseract's words from its ALTO (a held production reading), in the TSV's shape: {text, box, line, conf,
+    line_box}. Boxes are mapped onto the scan by proportion of the ALTO's page extent, as LoC's are
+    (en_pick.parse_alto); `conf` is the String's WC times 100, or -1 without one. A line's HYP stays on its last word."""
+    root = ET.fromstring(xml)
+    page = next(e for e in root.iter() if en_pick._local(e.tag) == "Page")
+    sx = image_size[0] / float(page.get("WIDTH"))
+    sy = image_size[1] / float(page.get("HEIGHT"))
+    words, line_no = [], -1
+    for line in root.iter():
+        if en_pick._local(line.tag) != "TextLine":
+            continue
+        line_no += 1
+        first = len(words)
+        for el in line:
+            tag = en_pick._local(el.tag)
+            if tag == "String" and (el.get("CONTENT") or "").strip():
+                x, y, w, h = (float(el.get(k)) for k in ("HPOS", "VPOS", "WIDTH", "HEIGHT"))
+                wc = el.get("WC")
+                words.append({"text": el.get("CONTENT"), "box": [x * sx, y * sy, w * sx, h * sy], "line": line_no,
+                              "conf": round(float(wc) * 100, 1) if wc else -1.0})
+            elif tag == "HYP" and len(words) > first and el.get("CONTENT"):
+                words[-1]["text"] += el.get("CONTENT")
     _line_boxes(words)
     return words
 
@@ -511,7 +541,10 @@ def main(argv=None) -> None:
         with Image.open(img_path) as im:
             size = im.size
         loc = en_pick.parse_alto(open(os.path.join(root, page["alto"]), "rb").read(), size)
-        tess = parse_tsv(open(os.path.join(root, page["tsv"]), encoding="utf-8").read())
+        if page.get("tess_alto"):  # a held production reading (it/pl, #835), not a fresh Tesseract run
+            tess = parse_tess_alto(open(os.path.join(root, page["tess_alto"]), "rb").read(), size)
+        else:
+            tess = parse_tsv(open(os.path.join(root, page["tsv"]), encoding="utf-8").read())
         rows, c = page_candidates(page, loc, tess, args, stats)
         all_rows[page["page"]] = rows
         per_page.append({"page": page["page"], "page_id": page.get("page_id"), "date": page["date"],

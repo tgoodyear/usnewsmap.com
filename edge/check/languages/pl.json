@@ -1,0 +1,101 @@
+{
+  "confusions": [
+    [
+      "c",
+      "e"
+    ],
+    [
+      "n",
+      "u"
+    ],
+    [
+      "i",
+      "l"
+    ],
+    [
+      "l",
+      "ł"
+    ],
+    [
+      "a",
+      "ą"
+    ],
+    [
+      "e",
+      "ę"
+    ],
+    [
+      "o",
+      "ó"
+    ],
+    [
+      "z",
+      "ż"
+    ],
+    [
+      "z",
+      "ź"
+    ],
+    [
+      "ż",
+      "ź"
+    ],
+    [
+      "s",
+      "ś"
+    ],
+    [
+      "c",
+      "ć"
+    ],
+    [
+      "n",
+      "ń"
+    ],
+    [
+      "h",
+      "b"
+    ],
+    [
+      "r",
+      "t"
+    ]
+  ],
+  "insert_chars": [
+    "ą",
+    "ć",
+    "ę",
+    "ł",
+    "ń",
+    "ó",
+    "ś",
+    "ź",
+    "ż",
+    "Ą",
+    "Ć",
+    "Ę",
+    "Ł",
+    "Ń",
+    "Ó",
+    "Ś",
+    "Ź",
+    "Ż",
+    "„",
+    "”",
+    "½",
+    "¢",
+    "¼",
+    "¾",
+    "⅓",
+    "⅔",
+    "⅛"
+  ],
+  "intro": "These words come from Polish-language newspapers printed in the United States, from the 1880s to the 1970s. Polish letters with marks are different letters: ą and a, ę and e, ł and l, ó and o, ś and s, ż, ź and z are never the same, so look closely at the tail, stroke, dot or accent. Pick the reading that matches the print, marks included.",
+  "marks": {
+    "́": "acute accent",
+    "̇": "dot above",
+    "̨": "ogonek"
+  },
+  "name": "Polish",
+  "title": "Polish newspapers"
+}
