@@ -399,8 +399,10 @@ fn page_mode_reads_regions_concurrently_on_one_server() {
     let manifest = result.load_ms + result.engine_ms;
     assert!(ms + 100 >= manifest, "{ms} against {manifest}");
     assert!(ms < result.load_ms + result.engine_ms + 3000, "{ms}");
-    // Three at a time over nine 0.3 s requests is well under nine in a row.
-    assert!(result.engine_ms < 2400, "{}", result.engine_ms);
+    // Concurrency is proven by the stub's peak of three requests in flight (above), not by
+    // timing: a loaded CI runner took 2452 ms here (29 Nov 2026), against about 900 ms ideal.
+    // This only checks that nothing stalled: nine 0.3 s requests in a row, plus margin.
+    assert!(result.engine_ms < 9 * 300 + 5000, "{}", result.engine_ms);
     let diag = std::fs::read_to_string(slot.join(DIAG_FILE)).unwrap();
     assert!(diag.contains("r008 block=P1_TB00008"), "{diag}");
     // The result passes the server's own checks.
