@@ -214,6 +214,54 @@ class Consensus(unittest.TestCase):
         self.assertEqual(got["b"]["level"], "font", "no b passed anywhere")
 
 
+class Twins(unittest.TestCase):
+    def snaps(self, sizes):
+        return {("p", i, 0): {"ok": True, "rel": r} for i, r in enumerate(sizes)}
+
+    def test_base_letter(self):
+        self.assertEqual([lk.base_letter(g) for g in "ŻìùłЗa"], ["Z", "i", "u", "ł", "З", "a"])
+
+    def test_a_marked_letter_wider_than_its_base_is_dropped(self):
+        sn = self.snaps([(0.5, 1.0), (1.2, 1.0), (0.55, 1.0)])
+        pooled = [("page", {"page": "p", "word": i, "char": 0, "g": "Ż"}) for i in range(3)]
+        kept, drops = lk.twin_filter("Ż", pooled, sn, {"Z": (0.5, 1.0)})
+        self.assertEqual([x["word"] for _, x in kept], [0, 2])
+        self.assertEqual(drops["wider_than_base"], 1)
+
+    def test_a_crop_nearer_the_other_case_height_is_dropped(self):
+        sn = self.snaps([(0.5, 0.95), (0.5, 0.66), (0.5, 0.9)])
+        pooled = [("page", {"page": "p", "word": i, "char": 0, "g": "З"}) for i in range(3)]
+        kept, drops = lk.twin_filter("З", pooled, sn, {"З": (0.5, 0.92), "з": (0.45, 0.65)})
+        self.assertEqual([x["word"] for _, x in kept], [0, 2])
+        self.assertEqual(drops["other_case_height"], 1)
+        # cases of the same height (o/O in some faces): no case check
+        kept, _ = lk.twin_filter("o", pooled, sn, {"o": (0.5, 0.9), "O": (0.5, 0.92)})
+        self.assertEqual(len(kept), 3)
+
+    def test_sizes_are_per_title_with_the_build_as_fallback(self):
+        sn = {("a/1/ed-1/seq-1", i, 0): {"ok": True, "rel": (0.4, 1.0)} for i in range(5)}
+        sn.update({("b/1/ed-1/seq-1", i, 0): {"ok": True, "rel": (0.8, 1.0)} for i in range(5)})
+        cands = [{"page": p, "word": i, "char": 0, "g": "Z"} for p in ("a/1/ed-1/seq-1", "b/1/ed-1/seq-1") for i in range(5)]
+        cands += [{"page": "a/1/ed-1/seq-1", "word": 9, "char": 0, "g": "z"}]
+        sn[("a/1/ed-1/seq-1", 9, 0)] = {"ok": True, "rel": (0.3, 0.6)}
+        sizes = lk.title_sizes(cands, sn)
+        self.assertEqual(lk.sizes_for("b/2/ed-1/seq-3", sizes)["Z"], (0.8, 1.0), "title b's own Z, not the build's")
+        self.assertEqual(lk.sizes_for("a/2/ed-1/seq-3", sizes)["Z"], (0.4, 1.0))
+        w, h = lk.sizes_for("c/2/ed-1/seq-3", sizes)["Z"]
+        self.assertAlmostEqual(w, 0.6, msg="an unknown title falls back to the build")
+        self.assertEqual(h, 1.0)
+        # a wide Ż on title b passes against b's Z, though it would fail against the build's or title a's
+        pooled = [("page", {"page": "b/1/ed-1/seq-1", "word": 7, "char": 0, "g": "Ż"})]
+        sn[("b/1/ed-1/seq-1", 7, 0)] = {"ok": True, "rel": (0.95, 1.1)}
+        kept, _ = lk.twin_filter("Ż", pooled, sn, lk.sizes_for("b/1/ed-1/seq-1", sizes))
+        self.assertEqual(len(kept), 1)
+
+    def test_glyph_sizes_need_enough_candidates(self):
+        sn = self.snaps([(0.5, 1.0)] * 5 + [(0.3, 0.6)] * 2)
+        cands = [{"page": "p", "word": i, "char": 0, "g": "Z" if i < 5 else "z"} for i in range(7)]
+        self.assertEqual(lk.glyph_sizes(cands, sn), {"Z": (0.5, 1.0)})
+
+
 class Caps(unittest.TestCase):
     def test_caps_apply_per_source_page_and_issue_and_only_with_checks(self):
         inst = lambda page, w: {"g": "a", "page": page, "word": w, "char": 0}
