@@ -332,6 +332,16 @@ def task_line_from_id(t: dict):
     return None
 
 
+def line_holds(reading: str, words: list, equivalents: dict) -> bool:
+    """Whether LoC's reading is on the line: equal to one of its words, or inside one, after the key's normalisation with
+    invisible format characters (Cf: LoC's left-to-right marks after Yiddish words) removed. A task's reading can be part
+    of an ALTO word (Cherokee `1(ᏜᎯᏰᏃ` read as `ᏜᎯᏰᏃ`); a wrong line almost never holds the exact word."""
+    def n(x):
+        return normalise("".join(c for c in x if unicodedata.category(c) != "Cf"), equivalents)
+    r = n(reading)
+    return bool(r) and any(r == n(w) or r in n(w) for w in words)
+
+
 def alto_line_ids(xml: bytes) -> list:
     """The ALTO's TextLine IDs in document order: index i is en_pick.parse_alto's line i."""
     return [el.get("ID") for el in ET.fromstring(xml).iter() if en_pick._local(el.tag) == "TextLine"]
@@ -782,7 +792,7 @@ def build(args) -> None:
                 n = line_ids.index(n)
             on_line = [k for k, w in enumerate(loc) if w["line"] == n]
             # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
-            if loc_text is not None and not any(normalise(loc[k]["text"], equivalents) == normalise(loc_text, equivalents) for k in on_line):
+            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents):
                 raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
             if not on_line:
                 raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")

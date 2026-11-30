@@ -246,6 +246,11 @@ class LineFromId(unittest.TestCase):
                b'</TextLine><TextLine ID="B"/></TextBlock></Page></Layout></alto>')
         self.assertEqual(lk.alto_line_ids(xml), ["A", "B"])
 
+    def test_line_holds_ignores_format_marks_and_accepts_part_of_a_word(self):
+        self.assertTrue(lk.line_holds("חג", ["מיטווארן", "חג\u200e"], {}))
+        self.assertTrue(lk.line_holds("ᏜᎯᏰᏃ", ["-", "1(ᏜᎯᏰᏃ", "ᎾᏍᎩ"], {}))
+        self.assertFalse(lk.line_holds("Срби", ["другo", "нешто"], {}))
+
     def test_no_line_or_no_loc_side_gives_none(self):
         self.assertIsNone(lk.task_line_from_id({"id": "it/tess-loc-v1/x_ed-1_seq-1~12", "a": "x", "a_is": "loc"}))
         self.assertIsNone(lk.task_line_from_id({"id": "sr/s/x_l4~1", "a": "x", "b": "y", "a_is": "tesseract", "b_is": "yidj2"}))
