@@ -18,7 +18,7 @@ with `wrangler` and the deploy scripts (`edge/*/`). `edge-drift` still checks th
 `edge/fallback-worker/zone-expected.json`. `southernblackout.usnewsmap.com` belongs to the
 great-southern-blackout repository's Terraform.
 
-Tunnels aren't here. Their ingress is in the private home-infra repository
+Tunnels aren't here. The ingress of all three (`usnm-serving`, `usnm-boinc`, `usnm-ocrdash`) is in the private home-infra repository
 (`scripts/lab/apply-tunnel-ingress.sh`), applied by an operator with the home-address-only token, so this
 public repository's CI holds no token that can change a tunnel.
 

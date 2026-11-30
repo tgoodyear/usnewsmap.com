@@ -66,7 +66,7 @@ Every script takes named flags and has a `--dry-run`.
 Terraform in [`infra/cloudflare`](../../../infra/cloudflare/README.md) applies `cache-rules.json`,
 `basemap-cache-rule.json` and `azure-proxy-config-rule.json` from main. Change the files and open a pull
 request. The script below is for the time before its first apply. The tunnel's ingress is in the private
-home-infra repository (`scripts/lab/usnm-serving-ingress.json` and `apply-tunnel-ingress.sh`).
+home-infra repository (`scripts/lab/tunnels/usnm-serving.json` and `apply-tunnel-ingress.sh`).
 
 Staging Cache Rules does not enable proxying or prove a cache HIT.
 [ADR-0028](../../../docs/design/adr/0028-cloudflare-with-azure-origin.md) allows
@@ -135,7 +135,7 @@ retain `Content-Length`/`Content-Range` without `Content-Encoding`.
 5. Create the tunnel `usnm-serving` in Cloudflare, put its token in Key Vault, and install it with `serving-ct.sh --tunnel`. Then, from the operator's machine and a home-infra checkout, route the test hostname:
 
    ```bash
-   scripts/lab/apply-tunnel-ingress.sh --account-id <id> --tunnel-id <id> --vault <vault> --token-secret <secret> --hostname <test hostname>
+   scripts/lab/apply-tunnel-ingress.sh --tunnel usnm-serving --account-id <id> --tunnel-id <id> --vault <vault> --token-secret <secret> --hostname <test hostname>
    ```
 
 6. The timer's first run deploys the image prod runs to blue.
