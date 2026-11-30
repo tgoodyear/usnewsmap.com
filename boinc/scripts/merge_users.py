@@ -99,6 +99,20 @@ def decayed(avg, avg_time, now):
     return avg * math.exp(-max(now - avg_time, 0.0) * math.log(2) / HALF_LIFE)
 
 
+ESCAPES = {"t": "\t", "n": "\n", "0": "\0", "\\": "\\"}
+
+
+def unescape(field):
+    out, chars = [], iter(field)
+    for char in chars:
+        if char == "\\":
+            code = next(chars, "")
+            require(code in ESCAPES, "unexpected database output: escape")
+            char = ESCAPES[code]
+        out.append(char)
+    return "".join(out)
+
+
 def tls_args(args):
     return ["--ssl", "--ssl-verify-server-cert", f"--ssl-ca={args.mysql_ca}"]
 
@@ -111,7 +125,7 @@ class MysqlSession:
     def __init__(self, args):
         require(re.fullmatch(r"[A-Za-z0-9_]+", args.database), "invalid database name")
         argv = [args.mysql, f"--defaults-extra-file={args.mysql_defaults_file}", *tls_args(args),
-                "--batch", "--raw", "--unbuffered", f"--database={args.database}"]
+                "--batch", "--unbuffered", f"--database={args.database}"]
         try:
             self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=subprocess.PIPE, encoding="utf-8",
@@ -137,7 +151,10 @@ class MysqlSession:
                 break
             lines.append(line)
         require(lines and lines[-1] == "marker", "unexpected database output")
-        lines = [line.split("\t") for line in lines[:-1]]
+        # Batch mode (not --raw) escapes tab, newline, NUL and backslash inside values, so a
+        # field never spans a separator; anything else is refused rather than misread.
+        lines = [[unescape(field) for field in line.split("\t")] for line in lines[:-1]]
+        require(all(len(row) == len(lines[0]) for row in lines), "unexpected database output: column count")
         return [dict(zip(lines[0], row)) for row in lines[1:]] if lines else []
 
     def value(self, sql):

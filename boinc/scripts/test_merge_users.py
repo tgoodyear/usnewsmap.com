@@ -35,6 +35,8 @@ CREATE TABLE credited_job (userid int NOT NULL, workunitid bigint NOT NULL,
 CREATE TABLE team (id int NOT NULL PRIMARY KEY, userid int NOT NULL) ENGINE=InnoDB;
 CREATE TABLE thread (id int NOT NULL PRIMARY KEY, owner int NOT NULL) ENGINE=InnoDB;
 CREATE TABLE post (id int NOT NULL PRIMARY KEY, user int NOT NULL) ENGINE=InnoDB;
+CREATE TABLE post_ratings (post int NOT NULL, user int NOT NULL, rating tinyint NOT NULL,
+  PRIMARY KEY (post, user)) ENGINE=InnoDB;
 CREATE TABLE subscriptions (userid int NOT NULL, threadid int NOT NULL,
   UNIQUE KEY sub_unique (userid, threadid)) ENGINE=InnoDB;
 CREATE TABLE private_messages (id int NOT NULL PRIMARY KEY, userid int NOT NULL, senderid int NOT NULL) ENGINE=InnoDB;
@@ -62,7 +64,7 @@ class MergeUsers(unittest.TestCase):
         self.now = time.time()
         old = self.now - 30 * DAY
         self.sql(f"""
-INSERT INTO user VALUES (2, 'keep', 7, 0, 100, 10, {self.now}, 1), (3, 'a', 7, 0, 50, 8, {self.now - 7 * DAY}, 2),
+INSERT INTO user VALUES (2, 'keep', 7, 0, 100, 10, {self.now}, 1), (3, 'a\\t0', 7, 0, 50, 8, {self.now - 7 * DAY}, 2),
   (5, 'b', 0, 0, 25, 0, 0, 0), (6, 'c', 9, 0, 0, 0, 0, 3), (8, 'other', 0, 0, 1, 1, {self.now}, 0);
 INSERT INTO host VALUES (20, 2, 'h2', {self.now}), (30, 3, 'h3', {old}), (31, 3, 'h3b', {old}),
   (50, 5, 'h5', {old}), (80, 8, 'h8', {self.now});
@@ -72,6 +74,7 @@ INSERT INTO credited_job VALUES (2, 100), (3, 100), (5, 100), (3, 101);
 INSERT INTO team VALUES (9, 6);
 INSERT INTO thread VALUES (1, 3);
 INSERT INTO post VALUES (1, 3), (2, 6), (3, 8);
+INSERT INTO post_ratings VALUES (1, 2, 1), (1, 3, -1), (2, 5, 1), (3, 8, 1);
 INSERT INTO subscriptions VALUES (2, 1), (3, 1), (6, 1), (6, 2);
 INSERT INTO private_messages VALUES (1, 3, 8), (2, 8, 5);
 INSERT INTO notify VALUES (1, 2, 1, 1), (2, 3, 1, 1), (3, 5, 1, 2);
@@ -118,6 +121,8 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(report["move"]["subscriptions.userid"], 3)
         self.assertEqual(report["move"]["private_messages.senderid"], 1)
         self.assertEqual(report["move"]["assignment.target_id"], 1)
+        self.assertEqual(report["move"]["post_ratings.user"], 2)
+        self.assertEqual(report["users"]["3"]["name"], "a\t0")
         self.assertEqual(report["leave_with_old_account"]["profile.userid"], 1)
         self.assertEqual(report["credit_after"]["total_credit"], 175)
         self.assertTrue(any("team 9" in w for w in report["warnings"]))
@@ -141,6 +146,9 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(q("SELECT owner FROM thread"), ["2"])
         self.assertEqual(q("SELECT user FROM post ORDER BY id"), ["2", "2", "8"])
         self.assertEqual(q("SELECT userid FROM profile"), ["3"])
+        # user 2's own rating of post 1 wins; user 3's is a duplicate and is deleted
+        self.assertEqual(q("SELECT post, user, rating FROM post_ratings ORDER BY post"),
+                         ["1", "2", "1", "2", "2", "1", "3", "8", "1"])
         total, expavg, posts = map(float, q("SELECT total_credit, expavg_credit, posts FROM user WHERE id = 2"))
         self.assertEqual((total, posts), (175, 6))
         self.assertAlmostEqual(expavg, 10 + 4, delta=0.01)  # user 3's 8 is one half-life old
@@ -154,6 +162,9 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(oct(receipt.stat().st_mode & 0o777), "0o600")
         self.assertEqual({r["id"] for r in saved["moved_rows"]["host.userid"]}, {"30", "31", "50"})
         self.assertEqual(saved["users"]["3"]["total_credit"], "50")
+        self.assertEqual(saved["users"]["3"]["name"], "a\t0")
+        self.assertEqual(saved["duplicates_deleted"]["post_ratings.user"],
+                         [{"post": "1", "user": "3", "rating": "-1"}])
         self.assertEqual(saved["duplicates_deleted"]["notify.userid"],
                          [{"id": "2", "userid": "3", "type": "1", "opaque": "1"}])
         self.assertEqual(saved["into_rows_before"]["subscriptions.userid"], [{"userid": "2", "threadid": "1"}])
@@ -220,6 +231,13 @@ INSERT INTO profile VALUES (3);
         self.assertEqual(code, 2, report)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(receipt.exists())
+
+
+class Unescape(unittest.TestCase):
+    def test_batch_escapes(self):
+        self.assertEqual(merge_users.unescape("a\\tb\\\\c\\n"), "a\tb\\c\n")
+        with self.assertRaises(merge_users.Refused):
+            merge_users.unescape("a\\x")
 
 
 class Decay(unittest.TestCase):
