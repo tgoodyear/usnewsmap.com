@@ -247,7 +247,9 @@ class Twins(unittest.TestCase):
         sizes = lk.title_sizes(cands, sn)
         self.assertEqual(lk.sizes_for("b/2/ed-1/seq-3", sizes)["Z"], (0.8, 1.0), "title b's own Z, not the build's")
         self.assertEqual(lk.sizes_for("a/2/ed-1/seq-3", sizes)["Z"], (0.4, 1.0))
-        self.assertEqual(lk.sizes_for("c/2/ed-1/seq-3", sizes)["Z"], (0.6, 1.0), "an unknown title falls back to the build")
+        w, h = lk.sizes_for("c/2/ed-1/seq-3", sizes)["Z"]
+        self.assertAlmostEqual(w, 0.6, msg="an unknown title falls back to the build")
+        self.assertEqual(h, 1.0)
         # a wide Ż on title b passes against b's Z, though it would fail against the build's or title a's
         pooled = [("page", {"page": "b/1/ed-1/seq-1", "word": 7, "char": 0, "g": "Ż"})]
         sn[("b/1/ed-1/seq-1", 7, 0)] = {"ok": True, "rel": (0.95, 1.1)}
