@@ -58,6 +58,8 @@ cd "$(dirname "$0")/../.."
 boinc_clean_check
 boinc_load_settings
 boinc_az_check
+# The vault firewall's addresses, before anything is previewed or deployed.
+boinc_kv_allowed_ips
 # The publish job (main.bicep) runs the last published app version, images.appver.
 PUBLISH_IMAGE=${PUBLISH_OVERRIDE:-$APPVER_IMAGE}
 
@@ -130,7 +132,7 @@ domain_stage() {
 # write_params STAGE: the deployment parameters, with the custom domain stage.
 write_params() {
 jq -n --arg runtime "$runtime_principal" --arg secrets "$secrets_principal" --argjson assess "$ASSESSMENT" --argjson gold "$GOLD_BUNDLE" --arg qws "${QUALITY_WAVE_SCRIPT:-}" --arg qwh "${QUALITY_WAVE_SHA256:-}" --argjson tls "$REQUIRE_SECURE_TRANSPORT" --arg zone "$DNS_ZONE" --arg zrg "$REGISTRY_RG" --argjson stage "$1" --arg rn "$REGISTRY_NAME" --arg rg "$REGISTRY_RG" --arg env "$ENV_NAME" --arg l "$LOCATION" --arg i "$SERVER_IMAGE" --arg b "$BRIDGE_IMAGE" --arg p "$PUBLISH_IMAGE" \
-  --arg web "${WEB_IMAGE:-}" --arg h "$MASTER_HOST" --arg o "$OPERATOR_ID" --rawfile s "$BOINC_SETTINGS" '{
+  --arg web "${WEB_IMAGE:-}" --arg h "$MASTER_HOST" --arg o "$OPERATOR_ID" --argjson kvips "$KV_ALLOWED_IPS_JSON" --rawfile s "$BOINC_SETTINGS" '{
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
   contentVersion: "1.0.0.0",
   parameters: {
@@ -139,7 +141,7 @@ jq -n --arg runtime "$runtime_principal" --arg secrets "$secrets_principal" --ar
     masterHost: {value: $h}, operatorPrincipalIds: {value: [$o]},
     codeSignPublicKey: {value: ($s | fromjson | .codeSignPublicKey)},
     projectShare: {value: ($s | fromjson | .projectShare // "standard")},
-    keyVaultAllowedIps: {value: ($s | fromjson | .keyVaultAllowedIps // [])},
+    keyVaultAllowedIps: {value: $kvips},
     onPremGroupId: {value: ($s | fromjson | .onPremGroupId // "")},
     serverOnPrem: {value: (($s | fromjson | .server // "azure") == "onprem")},
     dnsZoneName: {value: $zone}, dnsZoneResourceGroup: {value: $zrg}, customDomainStage: {value: $stage}

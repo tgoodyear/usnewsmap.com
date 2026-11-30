@@ -4,6 +4,14 @@
   "description": "Public settings that boinc/scripts/provision-boinc.sh deploys as the stack usnm-boinc-<env> into usnm-boinc-rg-<env>, and boinc/scripts/build-boinc-images.sh updates with the images it builds. Nothing secret belongs here: the secrets are made in Azure (boinc/infra/boinc/modules/keyvault.bicep). Keys sorted. provision-boinc.sh checks the same rules with jq.",
   "type": "object",
   "additionalProperties": false,
+  "if": {
+    "properties": { "server": { "const": "onprem" } },
+    "required": ["server"]
+  },
+  "then": {
+    "properties": { "keyVaultHomeAccess": { "const": true } },
+    "required": ["keyVaultHomeAccess"]
+  },
   "required": [
     "assessment",
     "codeSignPublicKey",
@@ -65,14 +73,9 @@
         }
       }
     },
-    "keyVaultAllowedIps": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}$"
-      },
-      "maxItems": 4,
-      "description": "Public IPv4 addresses (the home network) the BOINC Key Vault admits on its public endpoint, behind its firewall and a policy exemption for that vault alone (#917, 20 October 2026). Empty or absent: private-only. main.bicep's keyVaultAllowedIps parameter."
+    "keyVaultHomeAccess": {
+      "type": "boolean",
+      "description": "Open the BOINC Key Vault's public endpoint to the home network only, behind its firewall and a policy exemption for that vault alone (#917, 20 October 2026). The address is not in the repository: provision-boinc.sh reads it from the secret usnm-prod-home-egress-ip in usnmtlskvprodffapzy (or USNM_BOINC_KV_ALLOWED_IPS) and stops if it is missing or not one to four IPv4 addresses. False or absent: private-only. Required true with server onprem. main.bicep's keyVaultAllowedIps parameter."
     },
     "location": {
       "type": "string",
