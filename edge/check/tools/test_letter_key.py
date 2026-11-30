@@ -281,9 +281,10 @@ class Build(unittest.TestCase):
         for box in ((12, 12, 17, 27), (22, 16, 27, 27), (12, 62, 17, 77), (22, 66, 27, 77), (32, 66, 37, 77)):
             dr.rectangle(box, outline="black", width=2)  # a letter's ink inside each char box
         im.save(os.path.join(d, "p.png"))
+        line = lambda n: f"<TextLine ID='P1_TL0000{n}'>" if alto_ids else "<TextLine>"
         alto = ("<alto><Layout><Page WIDTH='200' HEIGHT='100'><PrintSpace><TextBlock>"
-                ("<TextLine ID='P1_TL00001'>" if alto_ids else "<TextLine>") + "<String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
-                ("<TextLine ID='P1_TL00002'>" if alto_ids else "<TextLine>") + "<String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(1) + "<String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(2) + "<String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
                 "</TextBlock></PrintSpace></Page></Layout></alto>")
         open(os.path.join(d, "p.xml"), "w").write(alto)
         hocr = os.path.join(d, "hocr")
