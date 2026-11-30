@@ -18,7 +18,8 @@ An instance (one printed letter) qualifies only when
     punctuation removed; case is kept, so a key never shows a capital under a small letter's label);
   * Tesseract's confidence in the letter (hOCR x_conf of its ocrx_cinfo) is at least --min-conf;
   * it is not on a line that holds a task's word: for every task on the page, the ALTO line of its word (`loc_word` in
-    its private part; a task without one, or one outside the page's ALTO, stops the build) and every Tesseract line that overlaps that line's box are left out whole, so no key shows the
+    its private part; with --line-from-id, a task without it names its ALTO line in its id instead, and that line must
+    hold the task's LoC reading; a task with neither, or one outside the page's ALTO, stops the build) and every Tesseract line that overlaps that line's box are left out whole, so no key shows the
     disputed word or its neighbours. A page's key serves all its tasks, so all their lines are left out;
   * its line is set in the page's body type: the line's type height (below) within --min-line-height..--max-line-height
     times the page's median (no headlines, no lines that ran into each other);
@@ -74,6 +75,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -310,6 +312,40 @@ def rank(seed: str, inst: dict) -> str:
 def issue_of(page: str) -> str:
     """'<lccn>/<date>/ed-N/seq-N' -> '<lccn>/<date>/ed-N'."""
     return page.rsplit("/", 1)[0]
+
+
+def task_line_from_id(t: dict):
+    """(task id, line, LoC's reading or None) for a task built from a LoC line, or None. The line is an int, the line's
+    index among the ALTO's TextLines in document order as en_pick.parse_alto numbers them (serbian_lines.py,
+    yiddish_lines.py, german_lines.py: ids `<doc>_l<line>~<word>`; these need LoC's reading, the side whose `a_is`/`b_is`
+    is `loc`, to check the numbering), or a str, the TextLine's ALTO ID (phoenix_lines.py: `<doc>_P4_TL00082~<word>`,
+    exact, so LoC's reading is checked when the task has one and not required)."""
+    tid = t.get("id", "")
+    side = "a" if t.get("a_is") == "loc" else "b" if t.get("b_is") == "loc" else None
+    loc_text = t.get(side) if side else None
+    m = re.search(r"_l(\d+)~\d+$", tid)
+    if m:
+        return (tid, int(m.group(1)), loc_text) if loc_text else None
+    m = re.search(r"_(P\d+_TL\d+)~\d+$", tid)
+    if m:
+        return tid, m.group(1), loc_text or None
+    return None
+
+
+def line_holds(reading: str, words: list, equivalents: dict, part_of_word: bool = False) -> bool:
+    """Whether LoC's reading is on the line: equal to one of its words after the key's normalisation with invisible format
+    characters (Cf: LoC's left-to-right marks after Yiddish words) removed. With part_of_word (lines named by their exact
+    ALTO TextLine ID, where a Cherokee reading can be part of an ALTO word, `1(ᏜᎯᏰᏃ` read as `ᏜᎯᏰᏃ`), inside one also
+    counts. Lines named by number need the whole word, since a near-miss there could be a wrong line."""
+    def n(x):
+        return normalise("".join(c for c in x if unicodedata.category(c) != "Cf"), equivalents)
+    r = n(reading)
+    return bool(r) and any(r == n(w) or (part_of_word and r in n(w)) for w in words)
+
+
+def alto_line_ids(xml: bytes) -> list:
+    """The ALTO's TextLine IDs in document order: index i is en_pick.parse_alto's line i."""
+    return [el.get("ID") for el in ET.fromstring(xml).iter() if en_pick._local(el.tag) == "TextLine"]
 
 
 def title_of(page: str) -> str:
@@ -713,13 +749,18 @@ def build(args) -> None:
         root = args.root or os.path.dirname(os.path.abspath(f))
         for p in read_jsonl(f):
             pages.setdefault(p["page"], dict(p, _root=root))
-    task_words = {}
+    task_words, task_lines = {}, {}
     for t in tasks:
         i = (t.get("private") or {}).get("loc_word")
-        if not isinstance(i, int):
-            # Without the ALTO word the task's line can't be left out of its key: refuse rather than risk showing it.
-            raise SystemExit(f"{t['id']}: no private.loc_word, so its line can't be left out of the key")
-        task_words.setdefault(t["page"], []).append(i)
+        if isinstance(i, int):
+            task_words.setdefault(t["page"], []).append(i)
+            continue
+        line = task_line_from_id(t) if args.line_from_id else None
+        if line is None:
+            # Without the ALTO word or line the task's line can't be left out of its key: refuse rather than risk showing it.
+            raise SystemExit(f"{t['id']}: no private.loc_word" + ("" if args.line_from_id else " (sets built from LoC lines: --line-from-id)")
+                             + ", so its line can't be left out of the key")
+        task_lines.setdefault(t["page"], []).append(line)
     stats = Counter()
     pool = {}
     gset = set(glyphs)
@@ -740,9 +781,24 @@ def build(args) -> None:
         with Image.open(_path(p["_root"], p["image"])) as img:
             size = img.size
         with open(_path(p["_root"], p["alto"]), "rb") as f:
-            loc = en_pick.parse_alto(f.read(), size)
+            alto_xml = f.read()
+        loc = en_pick.parse_alto(alto_xml, size)
+        line_ids = alto_line_ids(alto_xml) if any(isinstance(n, str) for _, n, _ in task_lines.get(page, [])) else []
         with open(hocr, encoding="utf-8") as f:
             tess = parse_hocr(f.read())
+        for tid, n, loc_text in task_lines.get(page, []):
+            by_id = isinstance(n, str)
+            if by_id:
+                if n not in line_ids:
+                    raise SystemExit(f"{tid}: its ALTO has no TextLine {n}; is it the ALTO the set was built from?")
+                n = line_ids.index(n)
+            on_line = [k for k, w in enumerate(loc) if w["line"] == n]
+            # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
+            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents, part_of_word=by_id):
+                raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
+            if not on_line:
+                raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")
+            task_words.setdefault(page, []).extend(on_line)
         bad = [i for i in task_words.get(page, []) if not 0 <= i < len(loc)]
         if bad:
             raise SystemExit(f"{page}: task words {bad} are not in its ALTO ({len(loc)} words); is it the ALTO the set was built from?")
@@ -856,6 +912,9 @@ def main(argv=None) -> None:
     ap.add_argument("--min-size", type=float, default=0.6, help="a crop's width and height at least this times the glyph's median")
     ap.add_argument("--max-size", type=float, default=1.6, help="and at most this times it")
     ap.add_argument("--mad-k", type=float, default=1.5, help="shape cutoff: median + this x MAD of the distances to the medoid")
+    ap.add_argument("--line-from-id", action="store_true",
+                    help="build: a task without private.loc_word names its LoC line in its id (<doc>_l<line>~<word>, the line-based "
+                         "sets); its line is left out, and the build stops unless that line holds the task's LoC reading")
     ap.add_argument("--font-only", action="store_true", help="draw every glyph in the language's glyph_font, with no crops")
     ap.add_argument("--seed", default="letter-key")
     ap.add_argument("--per-glyph", type=int, default=3)
