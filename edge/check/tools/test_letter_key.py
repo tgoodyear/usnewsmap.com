@@ -235,6 +235,17 @@ class LineFromId(unittest.TestCase):
         t2 = dict(t, a_is="yidj2", b_is="loc", b="loc-word")
         self.assertEqual(lk.task_line_from_id(t2)[2], "loc-word")
 
+    def test_phoenix_ids_give_the_textline_id(self):
+        t = {"id": "chr/phoenix-nt-v1/sn83020866_1828-03-06_ed-1_seq-4_P4_TL00082~0", "a": "ref", "b": "ᎤᏓ", "a_is": "reference", "b_is": "loc"}
+        self.assertEqual(lk.task_line_from_id(t), (t["id"], "P4_TL00082", "ᎤᏓ"))
+        t2 = {"id": "chr-rare/nah-v1/sn83020866_1828-03-06_ed-1_seq-1_P1_TL00163~1", "a": "x", "b": "y", "a_is": "na", "b_is": "nah"}
+        self.assertEqual(lk.task_line_from_id(t2), (t2["id"], "P1_TL00163", None))
+
+    def test_alto_line_ids_in_parse_alto_order(self):
+        xml = (b'<alto><Layout><Page WIDTH="10" HEIGHT="10"><TextBlock><TextLine ID="A"><String CONTENT="x" HPOS="0" VPOS="0" WIDTH="1" HEIGHT="1"/>'
+               b'</TextLine><TextLine ID="B"/></TextBlock></Page></Layout></alto>')
+        self.assertEqual(lk.alto_line_ids(xml), ["A", "B"])
+
     def test_no_line_or_no_loc_side_gives_none(self):
         self.assertIsNone(lk.task_line_from_id({"id": "it/tess-loc-v1/x_ed-1_seq-1~12", "a": "x", "a_is": "loc"}))
         self.assertIsNone(lk.task_line_from_id({"id": "sr/s/x_l4~1", "a": "x", "b": "y", "a_is": "tesseract", "b_is": "yidj2"}))

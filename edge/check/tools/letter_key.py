@@ -75,6 +75,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -314,14 +315,26 @@ def issue_of(page: str) -> str:
 
 
 def task_line_from_id(t: dict):
-    """(task id, ALTO line index, LoC's reading) for a task built from a LoC line (serbian_lines.py, yiddish_lines.py,
-    german_lines.py: ids `<doc>_l<line>~<word>`, the line's index among the ALTO's TextLines in document order, as
-    en_pick.parse_alto numbers them), or None. LoC's reading is the side whose `a_is`/`b_is` is `loc`."""
-    m = re.search(r"_l(\d+)~\d+$", t.get("id", ""))
+    """(task id, line, LoC's reading or None) for a task built from a LoC line, or None. The line is an int, the line's
+    index among the ALTO's TextLines in document order as en_pick.parse_alto numbers them (serbian_lines.py,
+    yiddish_lines.py, german_lines.py: ids `<doc>_l<line>~<word>`; these need LoC's reading, the side whose `a_is`/`b_is`
+    is `loc`, to check the numbering), or a str, the TextLine's ALTO ID (phoenix_lines.py: `<doc>_P4_TL00082~<word>`,
+    exact, so LoC's reading is checked when the task has one and not required)."""
+    tid = t.get("id", "")
     side = "a" if t.get("a_is") == "loc" else "b" if t.get("b_is") == "loc" else None
-    if not m or not side or not t.get(side):
-        return None
-    return t["id"], int(m.group(1)), t[side]
+    loc_text = t.get(side) if side else None
+    m = re.search(r"_l(\d+)~\d+$", tid)
+    if m:
+        return (tid, int(m.group(1)), loc_text) if loc_text else None
+    m = re.search(r"_(P\d+_TL\d+)~\d+$", tid)
+    if m:
+        return tid, m.group(1), loc_text or None
+    return None
+
+
+def alto_line_ids(xml: bytes) -> list:
+    """The ALTO's TextLine IDs in document order: index i is en_pick.parse_alto's line i."""
+    return [el.get("ID") for el in ET.fromstring(xml).iter() if en_pick._local(el.tag) == "TextLine"]
 
 
 def title_of(page: str) -> str:
@@ -757,14 +770,22 @@ def build(args) -> None:
         with Image.open(_path(p["_root"], p["image"])) as img:
             size = img.size
         with open(_path(p["_root"], p["alto"]), "rb") as f:
-            loc = en_pick.parse_alto(f.read(), size)
+            alto_xml = f.read()
+        loc = en_pick.parse_alto(alto_xml, size)
+        line_ids = alto_line_ids(alto_xml) if any(isinstance(n, str) for _, n, _ in task_lines.get(page, [])) else []
         with open(hocr, encoding="utf-8") as f:
             tess = parse_hocr(f.read())
         for tid, n, loc_text in task_lines.get(page, []):
+            if isinstance(n, str):
+                if n not in line_ids:
+                    raise SystemExit(f"{tid}: its ALTO has no TextLine {n}; is it the ALTO the set was built from?")
+                n = line_ids.index(n)
             on_line = [k for k, w in enumerate(loc) if w["line"] == n]
-            # The id's line must hold the task's LoC word, or the numbering differs from the build's and the key could show it.
-            if not any(normalise(loc[k]["text"], equivalents) == normalise(loc_text, equivalents) for k in on_line):
+            # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
+            if loc_text is not None and not any(normalise(loc[k]["text"], equivalents) == normalise(loc_text, equivalents) for k in on_line):
                 raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
+            if not on_line:
+                raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")
             task_words.setdefault(page, []).extend(on_line)
         bad = [i for i in task_words.get(page, []) if not 0 <= i < len(loc)]
         if bad:
