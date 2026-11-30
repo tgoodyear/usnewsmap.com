@@ -3,8 +3,8 @@
 Sample: per language, pages rotate over (title, decade) cells in a fixed order, each cell's pages ordered by
 sha256(seed:doc_id), one page per cell per round, until N pages (a cell runs dry and drops out). Writes, per
 language, OUT/<lang>/pages.jsonl (german_lines.py's input: doc_id, page, alto, title, scan relative to /),
-OUT/<lang>/ours/<doc_id>.xml (symlinks to the held ALTO), OUT/<lang>/work/loc/<doc_id>.xml (+ .url: LoC's ALTO,
-extracted from /data/locbulk/ocr/<batch>_verNN.tar.bz2), and OUT/sample-<lang>.txt with its sha256 printed.
+OUT/<lang>/ours/<doc_id>.xml (symlinks to the held ALTO), OUT/<lang>/work/loc/<doc_id>.xml (LoC's ALTO,
+extracted from --locbulk/<batch>_verNN.tar.bz2), and OUT/sample-<lang>.txt with its sha256 printed.
 
   python3 prep_itpl.py --held /data/scratch/held-1415 --titles titles.json --out OUT [--n 150] [--seed 1]
 """
@@ -15,12 +15,18 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tarfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "edge", "check", "tools"))
+from english_pages import canonical, member_doc  # noqa: E402  (archive member names, as en-read reads them)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--held", required=True); ap.add_argument("--titles", required=True); ap.add_argument("--out", required=True)
+ap.add_argument("--locbulk", default="/data/locbulk/ocr", help="folder of LoC's bulk OCR archives")
 ap.add_argument("--n", type=int, default=150); ap.add_argument("--seed", default="1")
 a = ap.parse_args()
+a.held, a.out = os.path.abspath(a.held), os.path.abspath(a.out)
 names = {t["lccn"]: t["name"] for t in json.load(open(a.titles))}
 hdr = open(os.path.join(a.held, "pages.tsv")).readline().rstrip("\n").split("\t")
 rows = [dict(zip(hdr, l.rstrip("\n").split("\t"))) for l in list(open(os.path.join(a.held, "pages.tsv")))[1:]]
@@ -55,21 +61,22 @@ for lang, code in (("ita", "it"), ("pol", "pl")):
             out.write(json.dumps({"doc_id": r["doc_id"], "page": page, "title": names.get(lccn, lccn),
                                   "alto": f"https://chroniclingamerica.loc.gov/lccn/{page}/ocr.xml",
                                   "scan": r["scan"].lstrip("/")}) + "\n")
-            y, m, dd = date.split("-")
-            by_batch[r["loc_batch"]][f"{lccn}/{y}/{m}/{dd}/{ed}/{seq}/ocr.xml"] = r["doc_id"]
-    for batch, members in sorted(by_batch.items()):
-        todo = {m: doc for m, doc in members.items() if not os.path.exists(os.path.join(d, "work", "loc", doc + ".xml"))}
+            by_batch[r["loc_batch"]][canonical(r["doc_id"])] = r["doc_id"]
+    for batch, wanted in sorted(by_batch.items()):
+        todo = {c: doc for c, doc in wanted.items() if not os.path.exists(os.path.join(d, "work", "loc", doc + ".xml"))}
         if not todo:
             continue
-        tb = sorted(glob.glob(f"/data/locbulk/ocr/{batch}_ver*.tar.bz2"))[-1]
+        tb = sorted(glob.glob(os.path.join(a.locbulk, f"{batch}_ver*.tar.bz2")))[-1]
         p = subprocess.Popen(["lbzip2", "-dc", tb], stdout=subprocess.PIPE)
         with tarfile.open(fileobj=p.stdout, mode="r|") as tf:
             for m in tf:
-                key = next((k for k in todo if m.name.endswith(k)), None)
-                if key and m.isfile():
-                    doc = todo.pop(key)
-                    path = os.path.join(d, "work", "loc", doc + ".xml")
-                    open(path, "wb").write(tf.extractfile(m).read())
+                doc = member_doc(m.name)
+                doc = canonical(doc) if doc else None
+                if doc in todo and m.isfile():
+                    path = os.path.join(d, "work", "loc", todo.pop(doc) + ".xml")
+                    with open(path + ".tmp", "wb") as f:  # renamed only once whole, so a rerun never trusts a partial file
+                        f.write(tf.extractfile(m).read())
+                    os.replace(path + ".tmp", path)
                 if not todo:
                     break
         p.kill()
