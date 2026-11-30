@@ -872,6 +872,17 @@ class OnpremStep(unittest.TestCase):
         self.assertIsNone(captured)
         self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()],
                          [("refused", "usnm-boinc-step.lock")])
+        # A journal that blocks doesn't hold the step up: logger is cut off after 2 s a line.
+        logger = Path(self.conf.name, "bin", "logger")
+        logger.write_text("#!/usr/bin/env bash\nsleep 30\n")
+        logger.chmod(0o755)
+        Path(self.conf.name, "envfile").unlink(missing_ok=True)
+        started = time.monotonic()
+        done, captured = self.run_for_real(*args, extra_env={"USNM_BOINC_LOCK_LOG": ""})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIsNotNone(captured)
+        self.assertLess(time.monotonic() - started, 15)
+        logger.unlink()
         # Off, and a sink that can't be written: the step runs all the same.
         for extra in ({"USNM_BOINC_LOCK_TELEMETRY": "0"},
                       {"USNM_BOINC_LOCK_LOG": str(Path(self.conf.name, "missing", "locks.jsonl"))}):

@@ -807,7 +807,8 @@ lock_event() {
   if [ -n "${USNM_BOINC_LOCK_LOG:-}" ]; then
     printf '%s\n' "$line" >> "$USNM_BOINC_LOCK_LOG" 2> /dev/null || true
   else
-    logger -t usnm-boinc-lock -- "$line" 2> /dev/null || true
+    # Bounded: a journal socket that blocks must not hold the step, or its locks, up.
+    timeout -k 1 2 logger -t usnm-boinc-lock -- "$line" 2> /dev/null || true
   fi
 }
 # The locks this run holds, for their release events: name, mode and the moment each was taken.
@@ -824,9 +825,11 @@ lock_released() {
     unset 'held_locks[i]'
   done
 }
-# At exit, every lock still held goes with the process.
+# At exit, every lock still held goes with the process. They are let go first (their file
+# descriptors closed), so the events' own time is never spent holding them.
 locks_released() {
   local entry now name mode taken
+  exec 7>&- 8>&- 9>&-
   now=$(lock_now)
   for entry in "${held_locks[@]+"${held_locks[@]}"}"; do
     read -r name mode taken <<< "$entry"

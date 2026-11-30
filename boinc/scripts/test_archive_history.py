@@ -1219,13 +1219,19 @@ class LockWaitTests(unittest.TestCase):
             time.sleep(0.1)
         timer.join()
         events = self.lock_events()
-        self.assertEqual([(e["phase"], e["lock"]) for e in events],
-                         [("acquired", "step.lock"), ("acquired", "handoff.lock"),
-                          ("released", "step.lock"), ("released", "handoff.lock")])
-        self.assertGreaterEqual(events[0]["secs"], 0.2)
-        self.assertGreaterEqual(events[2]["secs"], 0.1)
-        self.assertEqual({(e["event"], e["mode"], e["target"]) for e in events},
-                         {("boinc_lock", "exclusive", "archive")})
+        phases = [(e["phase"], e["lock"]) for e in events]
+        # Each try that found handoff.lock held took step.lock and let it go: both are logged.
+        retries = phases[:-4]
+        self.assertTrue(retries)
+        self.assertEqual(retries, [("acquired", "step.lock"), ("released", "step.lock")] * (len(retries) // 2))
+        self.assertEqual(phases[-4:], [("acquired", "step.lock"), ("acquired", "handoff.lock"),
+                                       ("released", "step.lock"), ("released", "handoff.lock")])
+        # The wait is the held lock's, not the free one's.
+        self.assertLess(events[-4]["secs"], 0.1)
+        self.assertGreaterEqual(events[-3]["secs"], 0.2)
+        self.assertGreaterEqual(events[-2]["secs"], 0.1)
+        self.assertEqual({(e["event"], e["mode"], e["target"], e["step"]) for e in events},
+                         {("boinc_lock", "exclusive", "archive", "archive")})
         # A refusal is logged; a sink that can't be written, or telemetry off, changes nothing.
         self.lock_log.unlink()
         held = self.hold(self.locks[0])
@@ -1234,7 +1240,13 @@ class LockWaitTests(unittest.TestCase):
             with archive.flocked(self.locks):
                 self.fail("took a held lock")
         self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()], [("refused", "step.lock")])
+        # A caller names its step and plan.
         held.close()
+        self.lock_log.unlink()
+        with archive.flocked(self.locks, step="bridge", plan="main"):
+            pass
+        self.assertEqual({(e["step"], e["plan"]) for e in self.lock_events()}, {("bridge", "main")})
+        self.lock_log.unlink()
         for extra in ({"USNM_BOINC_LOCK_TELEMETRY": "0"},
                       {"USNM_BOINC_LOCK_LOG": str(self.lock_log.parent / "missing" / "locks.jsonl")}):
             with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
