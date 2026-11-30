@@ -441,7 +441,7 @@ Check A's pooled median character-count error is 14.8%, against a target of at m
 
 **Deviations, set before any task was loaded** [7226221506]. The pairing rule was lowered from 50% to 2%, because on blocked pages it removed 42 of 63 pages including every `short` stratum. One stratum is empty (no blocked `cover` page below LoC damage 0.35), so the sample is 8 strata and 64 pages. Our side was re-run with Tesseract 5.5.0 because stored text has no word boxes. One page crashed Tesseract on its JP2 and was skipped. The `lookalike-display-v1` filter removed 127 candidates. The plan said 72 pages. The deviations comment gives a sample of 64 pages and, separately, says the 50% rule removed 42 of 63 pages. The loaded set has 630 tasks on 63 pages [7226424813], one fewer than 64, and one page was skipped for the Tesseract crash.
 
-**Status.** Loaded 2026-11-27 at 19:20Z as `gate1915-v1`. The set is not served first: the site cannot prioritise sets, so these tasks share the queue with the `en-read` sample [7226424813]. The gate is unchanged until the analysis; with fewer than 150 settled tasks the result is descriptive and the gate stays.
+**Status.** Loaded 2026-11-27 at 19:20Z as `gate1915-v1`. The set is not served first: the site cannot prioritise sets, so these tasks share the queue with the `en-read` sample [7226424813]. The gate is unchanged until the analysis; with fewer than 150 settled tasks the result is descriptive and the gate stays. Letter keys (`key-v1`) were added to all 630 tasks at 2026-11-30T03:42:37.9Z, partway through collection, under a waiver; readings, sides and crops are unchanged. The primary estimate uses all answers, and the closing analysis will report answers before and after that moment as a sensitivity check [7268161944].
 
 **Code.** No `study/` tag. Scripts and tables are held outside the repository; see [7224737807].
 
@@ -531,6 +531,7 @@ The `en-read` and `gate1915-v1` sets share one queue, so their settle rates depe
 [7145789797]: https://github.com/tgoodyear/usnewsmap.com/issues/2122#issuecomment-7145789797
 [7140264700]: https://github.com/tgoodyear/usnewsmap.com/issues/2127#issuecomment-7140264700
 [7226424813]: https://github.com/tgoodyear/usnewsmap.com/issues/1915#issuecomment-7226424813
+[7268161944]: https://github.com/tgoodyear/usnewsmap.com/pull/1915#issuecomment-7268161944
 [7082093882]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7082093882
 [7082164041]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7082164041
 [7080812972]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7080812972
