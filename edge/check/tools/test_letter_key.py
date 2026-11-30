@@ -246,10 +246,12 @@ class LineFromId(unittest.TestCase):
                b'</TextLine><TextLine ID="B"/></TextBlock></Page></Layout></alto>')
         self.assertEqual(lk.alto_line_ids(xml), ["A", "B"])
 
-    def test_line_holds_ignores_format_marks_and_accepts_part_of_a_word(self):
+    def test_line_holds_ignores_format_marks_and_needs_the_whole_word_unless_by_id(self):
         self.assertTrue(lk.line_holds("חג", ["מיטווארן", "חג\u200e"], {}))
-        self.assertTrue(lk.line_holds("ᏜᎯᏰᏃ", ["-", "1(ᏜᎯᏰᏃ", "ᎾᏍᎩ"], {}))
-        self.assertFalse(lk.line_holds("Срби", ["другo", "нешто"], {}))
+        self.assertFalse(lk.line_holds("Срби", ["Србија"], {}), "a numbered line needs the whole word")
+        self.assertTrue(lk.line_holds("ᏜᎯᏰᏃ", ["-", "1(ᏜᎯᏰᏃ", "ᎾᏍᎩ"], {}, part_of_word=True))
+        self.assertFalse(lk.line_holds("ᏜᎯᏰᏃ", ["-", "1(ᏜᎯᏰᏃ"], {}))
+        self.assertFalse(lk.line_holds("Срби", ["другo", "нешто"], {}, part_of_word=True))
 
     def test_no_line_or_no_loc_side_gives_none(self):
         self.assertIsNone(lk.task_line_from_id({"id": "it/tess-loc-v1/x_ed-1_seq-1~12", "a": "x", "a_is": "loc"}))
@@ -271,36 +273,75 @@ class Reading(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
-    def test_build_patches_bodies_and_writes_keys(self):
+    def fixture(self, d, task, alto_ids=False):
+        """A one-page set in d: two printed lines, 'To' (line 0) and 'Tas' (line 1); returns (pages, hocr, build dir, cfg)."""
         from PIL import Image, ImageDraw
+        im = Image.new("RGB", (200, 100), "white")
+        dr = ImageDraw.Draw(im)
+        for box in ((12, 12, 17, 27), (22, 16, 27, 27), (12, 62, 17, 77), (22, 66, 27, 77), (32, 66, 37, 77)):
+            dr.rectangle(box, outline="black", width=2)  # a letter's ink inside each char box
+        im.save(os.path.join(d, "p.png"))
+        alto = ("<alto><Layout><Page WIDTH='200' HEIGHT='100'><PrintSpace><TextBlock>"
+                ("<TextLine ID='P1_TL00001'>" if alto_ids else "<TextLine>") + "<String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
+                ("<TextLine ID='P1_TL00002'>" if alto_ids else "<TextLine>") + "<String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
+                "</TextBlock></PrintSpace></Page></Layout></alto>")
+        open(os.path.join(d, "p.xml"), "w").write(alto)
+        hocr = os.path.join(d, "hocr")
+        os.makedirs(hocr)
+        line2 = ("<span class='ocr_line' title='bbox 10 60 120 80'><span class='ocrx_word' title='bbox 10 60 40 80'>"
+                 "<span class='ocrx_cinfo' title='x_bboxes 10 60 20 80; x_conf 99'>T</span>"
+                 "<span class='ocrx_cinfo' title='x_bboxes 20 62 30 80; x_conf 99'>a</span>"
+                 "<span class='ocrx_cinfo' title='x_bboxes 30 62 40 80; x_conf 99'>s</span></span></span>")
+        open(os.path.join(hocr, "t_d_ed-1_seq-1.hocr"), "w").write(HOCR.replace("</div>", line2 + "</div>"))
+        pages = os.path.join(d, "pages.jsonl")
+        open(pages, "w").write(json.dumps({"page": "t/d/ed-1/seq-1", "page_id": "t_d_ed-1_seq-1", "alto": "p.xml", "image": "p.png"}) + "\n")
+        bd = os.path.join(d, "set")
+        os.makedirs(bd)
+        open(os.path.join(bd, "tasks.jsonl"), "w").write(json.dumps(task) + "\n")
+        open(os.path.join(bd, "language.json"), "w").write("{}")
+        open(os.path.join(bd, "side-key.private"), "w").write("secret")
+        cfg = os.path.join(d, "en.json")
+        json.dump({"glyphs": ["T", "o", "a"], "glyph_font": "IM Fell English"}, open(cfg, "w"))
+        return pages, hocr, bd, cfg
+
+    def build(self, d, task, *extra, alto_ids=False):
+        pages, hocr, bd, cfg = self.fixture(d, task, alto_ids)
+        out = os.path.join(d, "set-key")
+        lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", out, "--language-config", cfg,
+                 "--min-conf", "90", "--jobs", "1", *extra])
+        return out
+
+    def glyph_levels(self, out):
+        body = json.loads(open(os.path.join(out, "tasks.jsonl")).read())
+        m = json.load(open(os.path.join(out, "clips", body["key"])))
+        return {g["g"]: g["level"] for g in m["glyphs"]}
+
+    def test_line_from_id_leaves_the_numbered_line_out(self):
+        task = {"id": "s/x_l1~0", "lang": "sr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "Tas", "b": "Tes", "a_is": "loc", "b_is": "tesseract"}
         with tempfile.TemporaryDirectory() as d:
-            im = Image.new("RGB", (200, 100), "white")
-            dr = ImageDraw.Draw(im)
-            for box in ((12, 12, 17, 27), (22, 16, 27, 27), (12, 62, 17, 77), (22, 66, 27, 77), (32, 66, 37, 77)):
-                dr.rectangle(box, outline="black", width=2)  # a letter's ink inside each char box
-            im.save(os.path.join(d, "p.png"))
-            alto = ("<alto><Layout><Page WIDTH='200' HEIGHT='100'><PrintSpace><TextBlock>"
-                    "<TextLine><String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
-                    "<TextLine><String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
-                    "</TextBlock></PrintSpace></Page></Layout></alto>")
-            open(os.path.join(d, "p.xml"), "w").write(alto)
-            hocr = os.path.join(d, "hocr")
-            os.makedirs(hocr)
-            line2 = ("<span class='ocr_line' title='bbox 10 60 120 80'><span class='ocrx_word' title='bbox 10 60 40 80'>"
-                     "<span class='ocrx_cinfo' title='x_bboxes 10 60 20 80; x_conf 99'>T</span>"
-                     "<span class='ocrx_cinfo' title='x_bboxes 20 62 30 80; x_conf 99'>a</span>"
-                     "<span class='ocrx_cinfo' title='x_bboxes 30 62 40 80; x_conf 99'>s</span></span></span>")
-            open(os.path.join(hocr, "t_d_ed-1_seq-1.hocr"), "w").write(HOCR.replace("</div>", line2 + "</div>"))
-            pages = os.path.join(d, "pages.jsonl")
-            open(pages, "w").write(json.dumps({"page": "t/d/ed-1/seq-1", "page_id": "t_d_ed-1_seq-1", "alto": "p.xml", "image": "p.png"}) + "\n")
-            bd = os.path.join(d, "set")
-            os.makedirs(bd)
+            got = self.glyph_levels(self.build(d, task, "--line-from-id"))
+            self.assertEqual(got["T"], "page")  # from "To", line 0
+            self.assertEqual(got["a"], "font", "a is only on the task's line, which is left out")
+
+    def test_line_from_id_takes_a_textline_id(self):
+        task = {"id": "c/x_P1_TL00002~0", "lang": "chr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "ref", "b": "Tas", "a_is": "reference", "b_is": "loc"}
+        with tempfile.TemporaryDirectory() as d:
+            got = self.glyph_levels(self.build(d, task, "--line-from-id", alto_ids=True))
+            self.assertEqual((got["T"], got["a"]), ("page", "font"))
+
+    def test_a_line_set_without_the_flag_or_on_the_wrong_line_stops(self):
+        task = {"id": "s/x_l1~0", "lang": "sr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "Tas", "b": "Tes", "a_is": "loc", "b_is": "tesseract"}
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit):
+                self.build(d, task)  # no loc_word and no --line-from-id
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit):
+                self.build(d, dict(task, id="s/x_l0~0"), "--line-from-id")  # line 0 holds "To", not "Tas"
+
+    def test_build_patches_bodies_and_writes_keys(self):
+        with tempfile.TemporaryDirectory() as d:
             task = {"id": "x~1", "lang": "en-read", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "Tas", "b": "Tes", "private": {"loc_word": 1}}
-            open(os.path.join(bd, "tasks.jsonl"), "w").write(json.dumps(task) + "\n")
-            open(os.path.join(bd, "language.json"), "w").write("{}")
-            open(os.path.join(bd, "side-key.private"), "w").write("secret")
-            cfg = os.path.join(d, "en.json")
-            json.dump({"glyphs": ["T", "o", "a"], "glyph_font": "IM Fell English"}, open(cfg, "w"))
+            pages, hocr, bd, cfg = self.fixture(d, task)
             out = os.path.join(d, "set-key")
             lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", out, "--language-config", cfg, "--min-conf", "90", "--jobs", "1"])
             body = json.loads(open(os.path.join(out, "tasks.jsonl")).read())

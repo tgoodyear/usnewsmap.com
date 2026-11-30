@@ -332,14 +332,15 @@ def task_line_from_id(t: dict):
     return None
 
 
-def line_holds(reading: str, words: list, equivalents: dict) -> bool:
-    """Whether LoC's reading is on the line: equal to one of its words, or inside one, after the key's normalisation with
-    invisible format characters (Cf: LoC's left-to-right marks after Yiddish words) removed. A task's reading can be part
-    of an ALTO word (Cherokee `1(ᏜᎯᏰᏃ` read as `ᏜᎯᏰᏃ`); a wrong line almost never holds the exact word."""
+def line_holds(reading: str, words: list, equivalents: dict, part_of_word: bool = False) -> bool:
+    """Whether LoC's reading is on the line: equal to one of its words after the key's normalisation with invisible format
+    characters (Cf: LoC's left-to-right marks after Yiddish words) removed. With part_of_word (lines named by their exact
+    ALTO TextLine ID, where a Cherokee reading can be part of an ALTO word, `1(ᏜᎯᏰᏃ` read as `ᏜᎯᏰᏃ`), inside one also
+    counts. Lines named by number need the whole word, since a near-miss there could be a wrong line."""
     def n(x):
         return normalise("".join(c for c in x if unicodedata.category(c) != "Cf"), equivalents)
     r = n(reading)
-    return bool(r) and any(r == n(w) or r in n(w) for w in words)
+    return bool(r) and any(r == n(w) or (part_of_word and r in n(w)) for w in words)
 
 
 def alto_line_ids(xml: bytes) -> list:
@@ -786,13 +787,14 @@ def build(args) -> None:
         with open(hocr, encoding="utf-8") as f:
             tess = parse_hocr(f.read())
         for tid, n, loc_text in task_lines.get(page, []):
-            if isinstance(n, str):
+            by_id = isinstance(n, str)
+            if by_id:
                 if n not in line_ids:
                     raise SystemExit(f"{tid}: its ALTO has no TextLine {n}; is it the ALTO the set was built from?")
                 n = line_ids.index(n)
             on_line = [k for k, w in enumerate(loc) if w["line"] == n]
             # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
-            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents):
+            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents, part_of_word=by_id):
                 raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
             if not on_line:
                 raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")
