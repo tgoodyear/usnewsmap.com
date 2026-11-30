@@ -225,12 +225,13 @@ INSERT INTO forum_preferences VALUES (2, 1, 'sig2'), (3, 5, 'sig3'), (6, 1, ''),
 
     def restricted_account(self):
         """An account like the project's admin: every privilege on the BOINC database only."""
-        name, password = "m" + uuid.uuid4().hex[:10], uuid.uuid4().hex
-        self.sql(f"CREATE USER '{name}'@'%' IDENTIFIED BY '{password}'; "
+        # No password: the server is a disposable localhost test database, like root here.
+        name = "m" + uuid.uuid4().hex[:10]
+        self.sql(f"CREATE USER '{name}'@'%'; "
                  f"GRANT ALL PRIVILEGES ON {self.database}.* TO '{name}'@'%'", database=None)
         self.addCleanup(self.sql, f"DROP USER '{name}'@'%'", None)
         defaults = self.dir / f"{name}.cnf"
-        defaults.write_text(f"[client]\nhost=127.0.0.1\nport={PORT}\nuser={name}\npassword={password}\n")
+        defaults.write_text(f"[client]\nhost=127.0.0.1\nport={PORT}\nuser={name}\n")
         return defaults
 
     def test_refuses_an_account_that_cannot_see_other_connections(self):
