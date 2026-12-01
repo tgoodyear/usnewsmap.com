@@ -279,6 +279,22 @@ pub(crate) fn request_json(png: &[u8], prompt_version: u32, max_tokens: u32) -> 
     request_json_with(png, prompt_version, max_tokens, None)
 }
 
+/// #968 guess-prompt A/B harness only (`USNM_QWEN_AB_PROMPT_SUFFIX`): one sentence appended,
+/// after a space, to every crop's prompt. Set once at startup; never set in a release.
+pub(crate) static AB_SUFFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The prompt text: the version's prompt, with the harness's prefix and suffix if set.
+fn request_text(prompt_version: u32, prefix: Option<&str>, suffix: Option<&str>) -> String {
+    let mut text = prompt(prompt_version).to_owned();
+    if let Some(p) = prefix {
+        text = format!("{p} {text}");
+    }
+    if let Some(s) = suffix {
+        text = format!("{text} {s}");
+    }
+    text
+}
+
 /// [`request_json`] with `prefix` (one sentence) and a space before the version's prompt: the
 /// #968 metadata A/B harness only (`USNM_QWEN_AB_PROMPT_PREFIXES`). Never set in a release.
 pub(crate) fn request_json_with(
@@ -289,10 +305,7 @@ pub(crate) fn request_json_with(
 ) -> serde_json::Value {
     let url = format!("data:image/png;base64,{}", BASE64.encode(png));
     let image = serde_json::json!({"type": "image_url", "image_url": {"url": url}});
-    let text = match prefix {
-        Some(p) => format!("{p} {}", prompt(prompt_version)),
-        None => prompt(prompt_version).to_owned(),
-    };
+    let text = request_text(prompt_version, prefix, AB_SUFFIX.get().map(String::as_str));
     let text = serde_json::json!({"type": "text", "text": text});
     let content = if prompt_before_image(prompt_version) {
         [text, image]
@@ -1447,6 +1460,25 @@ mod completion_tests {
             back["messages"][0]["content"][at]["text"] =
                 plain["messages"][0]["content"][at]["text"].clone();
             assert_eq!(back, plain);
+        }
+    }
+
+    #[test]
+    fn the_ab968_suffix_goes_after_each_versions_prompt() {
+        use usnm_ocr_contract::qwen::{
+            PROMPT, PROMPT_VERSION_LOOP_GUARD, PROMPT_VERSION_XIAOMI, XIAOMI_PROMPT,
+        };
+        let g = "If you are unsure of a word, write your best reading as [?word?].";
+        for (v, base) in [
+            (PROMPT_VERSION_LOOP_GUARD, PROMPT),
+            (PROMPT_VERSION_XIAOMI, XIAOMI_PROMPT),
+        ] {
+            assert_eq!(request_text(v, None, None), base);
+            assert_eq!(request_text(v, None, Some(g)), format!("{base} {g}"));
+            assert_eq!(
+                request_text(v, Some("P."), Some(g)),
+                format!("P. {base} {g}")
+            );
         }
     }
 

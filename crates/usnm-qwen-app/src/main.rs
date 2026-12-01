@@ -725,6 +725,46 @@ fn run_crops(
             }
         }
     };
+    // #968 guess-prompt A/B harness (never set in a release): USNM_QWEN_AB_PROMPT_SUFFIX names a
+    // UTF-8 file holding one sentence, appended after a space to every crop's prompt. Its sha256
+    // goes in diag; if it can't be read, or a different sentence is already set, the unit fails.
+    if let Some(path) = std::env::var_os("USNM_QWEN_AB_PROMPT_SUFFIX") {
+        let read = std::fs::read(&path)
+            .with_context(|| format!("reading {}", Path::new(&path).display()))
+            .and_then(|bytes| {
+                let text = String::from_utf8(bytes.clone())
+                    .context("USNM_QWEN_AB_PROMPT_SUFFIX is not UTF-8")?
+                    .trim()
+                    .to_owned();
+                anyhow::ensure!(!text.is_empty(), "USNM_QWEN_AB_PROMPT_SUFFIX is empty");
+                Ok((usnm_ocr_contract::boinc::sha256(&bytes), text))
+            });
+        match read {
+            Ok((sha, text)) => {
+                let set = server::AB_SUFFIX.get_or_init(|| text.clone());
+                if *set != text {
+                    diag.section(
+                        "ab968 harness",
+                        "a different prompt suffix is already set",
+                        1024,
+                    );
+                    return None;
+                }
+                diag.section(
+                    "ab968 harness",
+                    &format!(
+                        "build: #968 guess-prompt A/B harness (1.22 source 6e51a3a4 + prompt prefix and suffix), not a release\n\
+                         suffix file sha256: {sha}\nsuffix: {text}"
+                    ),
+                    1024,
+                );
+            }
+            Err(e) => {
+                diag.section("ab968 harness", &format!("{e:#}"), 1024);
+                return None;
+            }
+        }
+    }
     // A page-mode unit is read by the concurrent loop below instead.
     let sequential: &[Crop] = if l.job.page_mode.is_some() {
         &[]
