@@ -323,6 +323,21 @@ class InventoryTests(unittest.TestCase):
                 inventory.inventory(self.root, self.results, [3, 2], "b" * 32,
                                     existing_limit=limit)
 
+    def test_existing_bundles_have_the_existing_workunit_cap_too(self):
+        # Assimilated bundles wait for db_purge like single-page units do; at about 1,100 bundles
+        # a day, a month of them outgrew MAX_JOBS and stopped every inventory.
+        bundles = [f"{n:064x}" for n in range(1, inventory.MAX_JOBS + 2)]
+        payload = inventory.inventory(self.root, self.results, [3, 2], "b" * 32, (), None,
+                                      (), bundles)
+        self.assertEqual(payload["existing_workunits"], inventory.MAX_JOBS + 1)
+        with self.assertRaisesRegex(ValueError, "existing bundle inventory"):
+            inventory.inventory(self.root, self.results, [3, 2], "b" * 32, (), None, (), bundles,
+                                existing_limit=inventory.MAX_JOBS)
+        # Pending bundles keep the journal cap.
+        with self.assertRaisesRegex(ValueError, "pending bundle inventory"):
+            inventory.inventory(self.root, self.results, [3, 2], "b" * 32, (), None, bundles,
+                                bundles)
+
     def test_the_existing_workunit_cap_is_read_from_the_environment(self):
         self.assertEqual(inventory.max_existing_workunits({}), inventory.DEFAULT_MAX_EXISTING_WORKUNITS)
         self.assertEqual(inventory.max_existing_workunits({"USNM_MAX_EXISTING_WORKUNITS": "75000"}), 75000)
