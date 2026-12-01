@@ -319,9 +319,10 @@ pub(crate) fn request_json_with(
         "top_p": 1.0,
         "seed": 42,
     });
-    if thinking_off(prompt_version) {
-        request["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
-    }
+    // #968 Gemma A/B harness only: thinking off on every request, whatever the version, as the
+    // frozen plan requires. thinking_off() is kept for the production build.
+    let _ = thinking_off(prompt_version);
+    request["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
     request
 }
 
@@ -788,6 +789,9 @@ impl Server {
             &ngl.to_string(),
             "-t",
             &threads.max(1).to_string(),
+            // #968 Gemma A/B harness only: no thinking tokens at all.
+            "--reasoning-budget",
+            "0",
         ]);
         if parallel > 1 {
             // Requests in flight share the server's decoding batches. Current llama.cpp builds
@@ -1504,7 +1508,7 @@ mod completion_tests {
             let content = &r["messages"][0]["content"];
             assert_eq!(content[0]["type"], "image_url");
             assert_eq!(content[1]["text"], PROMPT);
-            assert!(r.get("chat_template_kwargs").is_none());
+            assert_eq!(r["chat_template_kwargs"]["enable_thinking"], false);
             assert_eq!(r["max_tokens"], 300);
         }
         let r = request_json(b"png", PROMPT_VERSION_XIAOMI, 2048);
