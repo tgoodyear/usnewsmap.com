@@ -79,7 +79,7 @@ Production serves on-prem ([ADR-0029](0029-onprem-primary-azure-failover.md)), a
 
 The traffic stays on the Azure backbone. The change gives up one layer of defence. The accounts' public addresses now answer and refuse requests, where before they were closed. dev keeps its endpoints by default. The Azure portal still can't reach the data from outside the allowed addresses.
 
-The index account stays Hot. Moving the spare's index to Cool would save about $0.30 a day, but October's releases came 2 to 12 days apart. Each release costs $0.70 more in writes, and deleting a version early bills the rest of its 30 days in Cool, about $0.36 a day. Cool breaks even at about 18 days between releases, and loses about $0.30 a day at 12 days and about $5 a day at 2. So the maintainer kept Hot ([runbook](../../operations/search-serving.md#the-azure-cold-spare)). `USNM_INDEX_ACCESS_TIER` stays in the settings.
+The index account stays Hot. Moving the spare's index to Cool would save about $0.30 a day, but October's releases came 2 to 12 days apart. Each release costs $0.70 more in writes, and deleting a version early bills the rest of its 30 days in Cool, about $0.36 a day. Cool breaks even at about 18 days between releases, and loses about $0.30 a day at 12 days and about $5 a day at 2. So the maintainer kept Hot ([runbook](../../operations/search-serving.md#the-azure-cold-spare)). `USNM_INDEX_ACCESS_TIER` stays in the settings. Update, 30 November 2026: with serving on-prem and releases further apart, the index moved to Cool.
 
 ## Amendment, November 2026: no VNet for the spare (#308)
 

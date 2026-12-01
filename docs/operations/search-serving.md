@@ -215,7 +215,7 @@ Page images come from the Library of Congress. The site itself is in the API ima
 
 Without private endpoints, snet-cae reaches the lake, the index account and Cosmos through service endpoints and each account's firewall rule for that subnet. Every default stays deny, with no trusted-service bypass. Entra roles remain the only way in, with no keys, no SAS and no anonymous access. The on-prem addresses keep their IP rules, so the search log copy, the OCR output copy, serving and releases are unchanged. The public-network policy lists all three accounts while the setting is off (`infra/public-accounts.bicep`), and `lakeOpen`, `indexOpen` and `cosmosOpen` still decide the IP rules alone.
 
-The maintainer kept the index Hot in November 2026, because October's releases came 2 to 12 days apart and Cool loses money at that pace. `USNM_INDEX_ACCESS_TIER` stays in the settings so this can be revisited. On the 1,086.7 GiB index, Cool saves about $0.30 a day in storage ($0.66 against $0.36). Against that:
+The index moved to Cool on 30 November 2026 (`USNM_INDEX_ACCESS_TIER`). Public serving runs on-prem, so the Azure copy is only the spare, and the last release reached it on 22 November. October's releases came 2 to 12 days apart, and at that pace Cool loses money, so set the tier back to Hot if releases speed up again. On the 1,086.7 GiB index, Cool saves about $0.30 a day in storage ($0.66 against $0.36). Against that:
 
 - Writes cost $0.10 per 10,000 against $0.05, so copying a version in costs $1.40 against $0.70.
 - A blob deleted within 30 days of arriving in Cool is billed for the rest of the 30, about $0.36 a day for the whole index.
