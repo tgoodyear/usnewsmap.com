@@ -231,8 +231,8 @@ def spool_candidates(results, jobs, bundles=()):
     return found, count
 
 
-def _ids(values, message):
-    if len(values) > MAX_JOBS or len(set(values)) != len(values) or \
+def _ids(values, message, limit=MAX_JOBS):
+    if len(values) > limit or len(set(values)) != len(values) or \
             any(not ID.fullmatch(value) for value in values):
         raise ValueError(message)
 
@@ -259,12 +259,15 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("invalid/oversized pending job inventory")
     existing_ids = pending_ids if existing_ids is None else existing_ids
     existing_bundles = pending_bundles if existing_bundles is None else existing_bundles
-    _ids(pending_bundles, "invalid/oversized pending bundle inventory")
-    _ids(existing_bundles, "invalid/oversized existing bundle inventory")
-    if not set(pending_bundles) <= set(existing_bundles):
-        raise ValueError("invalid/oversized existing bundle inventory")
     if type(existing_limit) is not int or not 1 <= existing_limit <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid existing workunit limit")
+    _ids(pending_bundles, "invalid/oversized pending bundle inventory")
+    # Existing bundles include assimilated ones that db_purge hasn't removed yet, so they are
+    # bounded by the existing-workunit cap below, not the pending cap: at about 1,100 bundles a
+    # day, a month of purge retention outgrew MAX_JOBS and stopped every inventory.
+    _ids(existing_bundles, "invalid/oversized existing bundle inventory", existing_limit)
+    if not set(pending_bundles) <= set(existing_bundles):
+        raise ValueError("invalid/oversized existing bundle inventory")
     if len(existing_ids) > existing_limit or len(set(existing_ids)) != len(existing_ids) or \
             any(not ID.fullmatch(job_id) for job_id in existing_ids) or \
             not set(pending_ids) <= set(existing_ids):
