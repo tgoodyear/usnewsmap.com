@@ -146,7 +146,24 @@ it("keeps only the server's eligible search links on the interactive homepage", 
   expect(document.querySelectorAll("ul.examples a.example")).toHaveLength(2);
   expect(screen.queryByRole("button", { name: "Show more examples" })).toBeNull();
   expect(document.querySelector('ul.examples a.example[href="/examples/whigs"]')).not.toBeNull();
-  expect(screen.getByRole("link", { name: /cobalt jubilee/ }).getAttribute("href")).toBe("/search/cobalt-jubilee");
+  expect(document.querySelector('ul.examples a.example[href="/search/cobalt-jubilee"]')?.textContent).toMatch(
+    /cobalt jubilee/,
+  );
+  // The full list below the cards links every eligible search, so the
+  // rendered page links to each one, not only the cards shown so far.
+  const all = screen.getByRole("navigation", { name: "All 2 newspaper searches" });
+  expect([...all.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+    "/search/cobalt-jubilee",
+    "/examples/whigs",
+  ]);
+});
+
+it("lists every eligible search below the cards, not only the first few", () => {
+  const links = Array.from({ length: 20 }, (_, i) => ({ href: `/search/topic-${i}`, label: `topic ${i}` }));
+  show("", links);
+  expect(document.querySelectorAll("ul.examples a.example").length).toBeLessThan(20);
+  const all = screen.getByRole("navigation", { name: "All 20 newspaper searches" });
+  expect(all.querySelectorAll("a")).toHaveLength(20);
 });
 
 it("does not restore curated cards when the server evaluated every search as empty", () => {

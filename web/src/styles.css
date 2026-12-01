@@ -1292,6 +1292,33 @@ select {
   text-align: center;
 }
 
+.empty__about {
+  color: var(--muted);
+}
+
+/* The home page's list of every example search (AllSearches.tsx), below the
+   cards: plain links, so the rendered page links to each example page. */
+#all-searches {
+  margin-top: 32px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+#all-searches h2 {
+  font-size: 1rem;
+  margin: 0 0 8px;
+}
+#all-searches ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  columns: 3 14em;
+  column-gap: 24px;
+}
+#all-searches li {
+  break-inside: avoid;
+  padding: 2px 0;
+}
+
 /* An example page's links to other examples of its era, which the API puts
    at the end of <body>, below the app (site.rs related_links). */
 #related-searches {
