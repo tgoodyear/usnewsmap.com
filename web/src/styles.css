@@ -1297,31 +1297,53 @@ select {
 }
 
 /* The home page's list of every example search (AllSearches.tsx), below the
-   cards: plain links, so the rendered page links to each example page. */
+   cards: plain links grouped by era, so the rendered page links to each
+   example page. */
 #all-searches {
-  margin-top: 32px;
-  font-size: 0.85rem;
-  color: var(--muted);
+  margin-top: 40px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
 }
 #all-searches h2 {
-  font-size: 1rem;
-  margin: 0 0 8px;
+  font-size: 1.1rem;
+  margin: 0 0 16px;
 }
-#all-searches ul {
+.all-searches__eras {
+  display: grid;
+  gap: 24px 32px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr));
+}
+.all-searches__era h3 {
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 0 0 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.all-searches__era ul {
   list-style: none;
   margin: 0;
   padding: 0;
-  columns: 3 14em;
-  column-gap: 24px;
-}
-#all-searches li {
-  break-inside: avoid;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 22px;
+  font-size: 0.9rem;
 }
 /* 24px tall: the WCAG 2.2 minimum target size (axe target-size). */
-#all-searches a {
+.all-searches__era a {
   display: inline-block;
   min-height: 24px;
   line-height: 24px;
+  color: var(--ink);
+  text-decoration: none;
+}
+.all-searches__era a:hover,
+.all-searches__era a:focus-visible {
+  color: var(--accent);
+  text-decoration: underline;
 }
 
 /* An example page's links to other examples of its era, which the API puts

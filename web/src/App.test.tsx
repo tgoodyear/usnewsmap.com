@@ -153,8 +153,8 @@ it("keeps only the server's eligible search links on the interactive homepage", 
   // rendered page links to each one, not only the cards shown so far.
   const all = screen.getByRole("navigation", { name: "All 2 newspaper searches" });
   expect([...all.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-    "/search/cobalt-jubilee",
     "/examples/whigs",
+    "/search/cobalt-jubilee",
   ]);
 });
 
