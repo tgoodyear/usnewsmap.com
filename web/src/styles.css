@@ -1316,7 +1316,12 @@ select {
 }
 #all-searches li {
   break-inside: avoid;
-  padding: 2px 0;
+}
+/* 24px tall: the WCAG 2.2 minimum target size (axe target-size). */
+#all-searches a {
+  display: inline-block;
+  min-height: 24px;
+  line-height: 24px;
 }
 
 /* An example page's links to other examples of its era, which the API puts
