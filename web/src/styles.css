@@ -1292,56 +1292,87 @@ select {
   text-align: center;
 }
 
-.empty__about {
-  color: var(--muted);
+.empty__intro {
+  max-width: 62ch;
 }
 
-/* The home page's list of every example search (AllSearches.tsx), below the
-   cards: plain links grouped by era, so the rendered page links to each
-   example page. */
-#all-searches {
-  margin-top: 40px;
-  padding-top: 24px;
-  border-top: 1px solid var(--line);
+/* "Browse examples by era" below the home page's cards (BrowseExamples.tsx):
+   closed by default; opened, one era's examples at a time. */
+.browse-examples {
+  margin-top: 4px;
 }
-#all-searches h2 {
-  font-size: 1.1rem;
-  margin: 0 0 16px;
-}
-.all-searches__eras {
-  display: grid;
-  gap: 24px 32px;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr));
-}
-.all-searches__era h3 {
-  font-size: 0.8rem;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-  margin: 0 0 6px;
-  padding-bottom: 6px;
-  border-bottom: 1px solid var(--line);
-  font-variant-numeric: tabular-nums;
-}
-.all-searches__era ul {
+.browse-examples summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  color: var(--accent);
+  cursor: pointer;
   list-style: none;
-  margin: 0;
-  padding: 0;
+}
+.browse-examples summary::-webkit-details-marker {
+  display: none;
+}
+.browse-examples summary::after {
+  content: "";
+  width: 0.4em;
+  height: 0.4em;
+  margin: 0 0 0.2em 0.5em;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(45deg);
+}
+.browse-examples[open] summary::after {
+  margin-bottom: -0.2em;
+  transform: rotate(225deg);
+}
+.browse-examples summary:hover {
+  text-decoration: underline;
+}
+.browse-examples__eras {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0;
+}
+.browse-examples__eras button {
+  min-height: 28px;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.browse-examples__eras button[aria-pressed="true"] {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.browse-examples ul {
   display: flex;
   flex-wrap: wrap;
   gap: 0 22px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
   font-size: 0.9rem;
 }
+.browse-examples ul[hidden] {
+  display: none;
+}
 /* 24px tall: the WCAG 2.2 minimum target size (axe target-size). */
-.all-searches__era a {
+.browse-examples li a {
   display: inline-block;
   min-height: 24px;
   line-height: 24px;
   color: var(--ink);
   text-decoration: none;
 }
-.all-searches__era a:hover,
-.all-searches__era a:focus-visible {
+.browse-examples li a:hover,
+.browse-examples li a:focus-visible {
   color: var(--accent);
   text-decoration: underline;
 }

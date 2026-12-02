@@ -6,7 +6,7 @@ import { indexSummary } from "./lib/indexSummary";
 import { alignCube, prefixSums, relative, windowQuantile, windowValues } from "./engine/cube";
 import { EXAMPLE_ORDER } from "./examples";
 import { Examples } from "./components/Examples";
-import { AllSearches } from "./components/AllSearches";
+import { BrowseExamples } from "./components/BrowseExamples";
 import { reportEdgeSearch } from "./edgeSearches";
 import { bucketIndex, bucketLabel, bucketStart, dayNumber } from "./lib/time";
 import { cssColor, cssTimeColor } from "./lib/scale";
@@ -677,14 +677,13 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
       {!view.q ? (
         <main className="empty">
           <h1>Where and when did America's newspapers print it?</h1>
-          <p>Type a word or phrase to map every matching page from Chronicling America, then play it through time.</p>
-          <p className="empty__about">
-            US News Map searches{" "}
+          <p className="empty__intro">
+            Type a word or phrase to search{" "}
             <a href="https://chroniclingamerica.loc.gov/" target="_blank" rel="noopener noreferrer">
               Chronicling America
             </a>
-            , the Library of Congress collection of digitized American newspapers, and maps every matching page by where
-            and when it was printed. Each result links to the full page image at the Library of Congress.
+            , the Library of Congress collection of digitized American newspapers. Every matching page goes on the map
+            by where and when it was printed; play it through time to watch a story spread.
           </p>
           <Examples
             order={EXAMPLE_ORDER}
@@ -693,7 +692,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
             onPick={search}
             searchLinks={searchLinks}
           />
-          {searchLinks && <AllSearches links={searchLinks} />}
+          {searchLinks && <BrowseExamples links={searchLinks} />}
         </main>
       ) : (
         <main
