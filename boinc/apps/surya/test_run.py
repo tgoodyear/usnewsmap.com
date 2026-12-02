@@ -99,7 +99,7 @@ class SuryaVulkanDetectionTest(unittest.TestCase):
             # An argument with no default: the value is the lock's, passed by the build.
             self.assertRegex(containerfile, rf"(?m)^ARG {key}$")
             self.assertNotRegex(containerfile, rf"(?m)^ARG {key}=")
-        self.assertIn("FROM ghcr.io/ggml-org/llama.cpp:server-vulkan@${LLAMA_VULKAN_DIGEST} AS llama-vulkan", containerfile)
+        self.assertIn("FROM ghcr.io/ggml-org/llama.cpp:server-vulkan@${LLAMA_VULKAN_DIGEST} AS apt-surya-vulkan", containerfile)
         self.assertIn("ENV USNM_SURYA_LLAMA_IMAGE=${LLAMA_VULKAN_DIGEST} USNM_SURYA_BACKEND=vulkan", containerfile)
         self.assertIn('surya-ocr=="$SURYA_VERSION"', containerfile)
         self.assertIn("USNM_SURYA_VERSION=${SURYA_VERSION}", containerfile)

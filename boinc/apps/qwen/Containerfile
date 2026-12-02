@@ -9,9 +9,30 @@
 # October 2025, long before this build). Weights come from Hugging Face at pinned revisions and
 # are checked against weights.lock; the image carries the Apache-2.0 text beside them, and NOTICE.
 #
+# The apt base (#1683). The apt-qwen stage is the only one that runs apt: it adds procps to the
+# llama.cpp base from one Ubuntu snapshot (boinc/apps/apt-ubuntu-snapshot.sh), not from the live
+# archive. .github/workflows/tesseract-base.yml builds it once and publishes it to GHCR,
+# boinc/apps/qwen/base.lock pins its digest, and scripts/ci/apt-base.sh --app qwen turns the lock's
+# line into the QWEN_BASE build argument, so a build from the pinned base contacts no Ubuntu
+# mirror. Without it the default names the apt-qwen stage, which installs from the snapshot and
+# is also how the base is rebuilt. The base records SNAPSHOT in its label
+# org.usnewsmap.ubuntu-snapshot and in /etc/apt/usnm-snapshot.list, and in
+# org.usnewsmap.apt-recipe the hash of the apt-qwen stage's text, the install script and
+# LLAMA_DIGEST: the build fails when the file names another snapshot, and scripts/ci/apt-base.sh
+# --check-label when either label differs from these files.
+#
 # Build from the repository root:
 #   docker build --build-arg QWEN_MODEL=2b -f boinc/apps/qwen/Containerfile -t usnm-boinc-qwen-2b .
 ARG LLAMA_DIGEST=sha256:b0baccbe2e00b5d74e63f85f9f023c93d61d0f329475269e1e7002e87eb875ea
+ARG SNAPSHOT=20261101T000000Z
+ARG QWEN_BASE=apt-qwen
+
+# procps for the diagnostics; nothing else is added to the llama.cpp base.
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda@${LLAMA_DIGEST} AS apt-qwen
+ARG SNAPSHOT
+LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
+COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh "$SNAPSHOT" procps
 
 FROM rust:1-bookworm AS build
 ARG BUILD_JOBS=2
@@ -31,14 +52,13 @@ RUN set -eu; case "$QWEN_MODEL" in 2b) pattern='2B';; 8b) pattern='8B';; *) exit
     done; \
     echo "sha256:$(grep -v '^#' /weights.lock | sha256sum | cut -d' ' -f1)" > /weights.digest
 
-FROM ghcr.io/ggml-org/llama.cpp:server-cuda@${LLAMA_DIGEST}
+FROM ${QWEN_BASE}
 ARG LLAMA_DIGEST
+ARG SNAPSHOT
 ARG QWEN_MODEL=2b
 LABEL org.usnewsmap.qwen.model=${QWEN_MODEL} org.usnewsmap.qwen.disk-policy="1"
-# procps for the diagnostics; nothing else is added to the base.
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends procps \
- && rm -rf /var/lib/apt/lists/*
+RUN grep -qF "https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} " /etc/apt/usnm-snapshot.list \
+      || { echo "the base's Ubuntu snapshot is not SNAPSHOT=$SNAPSHOT (boinc/apps/qwen/base.lock)" >&2; exit 1; }
 COPY --from=weights /models/ /opt/qwen/models/
 COPY --from=weights /weights.digest /opt/qwen/weights.digest
 COPY boinc/apps/qwen/weights.lock boinc/apps/qwen/NOTICE /opt/qwen/
