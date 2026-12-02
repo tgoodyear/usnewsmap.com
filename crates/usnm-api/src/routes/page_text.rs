@@ -70,9 +70,10 @@ fn reads_lines_only(key: &str) -> bool {
     let Some((_, profile)) = rest.split_once(' ') else {
         return false;
     };
-    usnm_ocr_route::ENGINES.engine.iter().any(|e| {
-        e.family == family && e.profile.iter().any(|p| p.lines_only && p.id == profile)
-    })
+    usnm_ocr_route::ENGINES
+        .engine
+        .iter()
+        .any(|e| e.family == family && e.profile.iter().any(|p| p.lines_only && p.id == profile))
 }
 
 fn no_reading(id: &usnm_core::page_id::PageId) -> ApiError {

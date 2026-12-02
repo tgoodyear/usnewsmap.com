@@ -3677,6 +3677,7 @@ dependencies = [
  "tracing-subscriber",
  "usnm-alto",
  "usnm-core",
+ "usnm-ocr-route",
  "usnm-search",
  "usnm-state",
  "usnm-store",

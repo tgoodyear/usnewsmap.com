@@ -41,7 +41,13 @@ async fn bytes(
         .await
         .unwrap();
     let (status, headers) = (resp.status(), resp.headers().clone());
-    let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, body)
 }
 
@@ -141,7 +147,10 @@ async fn our_alto_is_served_as_stored() {
     for doc in [LAYOUT_DOC.to_owned(), format!("loc:{LAYOUT_DOC}")] {
         let (status, headers, body) = bytes(&s, &uri(&doc, "alto?source=ours"), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(header_str(&headers, header::CONTENT_TYPE), "application/xml");
+        assert_eq!(
+            header_str(&headers, header::CONTENT_TYPE),
+            "application/xml"
+        );
         assert_eq!(header_of(&headers, "x-usnm-release"), VERSION);
         assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
         assert_eq!(body, stored);

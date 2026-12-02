@@ -640,7 +640,10 @@ fn operation(op: &Op, config: &Config) -> Value {
     }
     if is_page_text(op.path) {
         for (name, description) in [
-            ("X-Usnm-Release", "The index release (`index_version`) the text belongs to."),
+            (
+                "X-Usnm-Release",
+                "The index release (`index_version`) the text belongs to.",
+            ),
             ("X-Usnm-Source", "Whose text it is: `ours`."),
             (
                 "X-Usnm-Engine",
