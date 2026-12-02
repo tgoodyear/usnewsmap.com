@@ -691,6 +691,7 @@ enum Command {
         #[arg(long)]
         index: PathBuf,
         /// The page, as `<lccn>_<yyyy>-<mm>-<dd>_ed-<n>_seq-<m>`.
+        #[arg(long)]
         doc_id: String,
     },
     /// Which software made LoC's OCR (the engine, its version, the wrapper and the vendor),

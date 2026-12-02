@@ -175,7 +175,7 @@ Give `--out` 3.5 TB or more and set `--min-free-gib` so that a wrong estimate st
 ## Checking a page
 
 ```sh
-usnm-ocr-worker loc-alto-get --index <out>/index/<label>.idx sn84026366_1853-12-23_ed-1_seq-3 > page.xml
+usnm-ocr-worker loc-alto-get --index <out>/index/<label>.idx --doc-id sn84026366_1853-12-23_ed-1_seq-3 > page.xml
 ```
 
 `loc-alto-get` writes one page's ALTO from the packs to standard output, and exits non-zero if the index doesn't hold the page. The packs are read from `<out>/packs`. The output is the same bytes as the page's `ocr.xml` in its archive, which `cmp` can check for a few pages after a run.
