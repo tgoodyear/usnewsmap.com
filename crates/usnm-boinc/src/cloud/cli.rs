@@ -69,6 +69,11 @@ pub struct ValidatordArgs {
     /// Per call; the server's `<webhook_timeout_secs>` is 20 by default.
     #[arg(long, default_value_t = 15)]
     timeout_secs: u64,
+    /// How long a gold result for a unit --gold-dir does not know stays a retry, from the first
+    /// call that found it unknown; after that it is invalid. Keep it well above the interval at
+    /// which --gold-dir is synced.
+    #[arg(long, default_value_t = 3600)]
+    unknown_unit_retry_secs: u64,
 }
 
 #[derive(Args)]
@@ -258,6 +263,7 @@ pub async fn run(command: CloudCommands) -> anyhow::Result<()> {
                 fetch,
                 max_body: a.max_body_bytes,
                 call_timeout: Duration::from_secs(a.timeout_secs),
+                unknown_unit_retry: Duration::from_secs(a.unknown_unit_retry_secs),
             };
             let listener = tokio::net::TcpListener::bind(a.listen).await?;
             eprintln!("validatord listening on {}", listener.local_addr()?);
