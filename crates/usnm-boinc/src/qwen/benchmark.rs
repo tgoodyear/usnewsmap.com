@@ -243,6 +243,14 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
                 .is_none_or(|t| t.as_str().is_some_and(|t| t.is_empty()))),
             "an unscored benchmark carries no reference text"
         );
+        // invalid_crops' duplicate check still applies: a repeated crop id would stage two
+        // entries for one reading and fail at collect.
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            rows.iter()
+                .all(|r| seen.insert(r.get("crop_id").map(|c| c.to_string()))),
+            "duplicate crop_id in an unscored benchmark"
+        );
     } else {
         ensure!(
             score::invalid_crops(&rows, true).is_empty(),
@@ -1238,6 +1246,14 @@ mod tests {
             .to_string()
             .contains("reviewed human transcriptions"));
         opts.unscored = true;
+        // A repeated crop id is refused before anything is written.
+        std::fs::write(tmp.path().join("crops.jsonl"), format!("{row}\n{row}\n")).unwrap();
+        assert!(stage(&opts)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate crop_id"));
+        assert!(!opts.root.join(MANIFEST).exists());
+        std::fs::write(tmp.path().join("crops.jsonl"), row.to_string()).unwrap();
         let manifest = staged(&opts);
         assert!(manifest.unscored);
         let job = manifest.entries[0].job.clone();
