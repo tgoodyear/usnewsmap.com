@@ -226,6 +226,38 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             cache: "public, max-age=86400",
         },
         Op {
+            path: "/pages/{doc_id}/alto",
+            id: "page_alto",
+            summary: "A page's ALTO",
+            description: "The ALTO XML of a page that we read ourselves, as stored: the newest \
+                          reading, in pixels of the scan's IIIF full image. `doc_id` is as for \
+                          `/v1/pages/{doc_id}/layout`. `source=current` (the default) answers only \
+                          when the text the served release holds for the page is wholly ours; a \
+                          page whose text there is LoC's, or LoC's with some lines of ours, is a \
+                          404, and `source=ours` gives our stored reading of it. `source=loc` is a \
+                          422: the API holds no copy of LoC's ALTO and doesn't fetch it. \
+                          `X-Usnm-Release`, `X-Usnm-Source` and `X-Usnm-Engine` say where the \
+                          text came from.",
+            kind: Kind::Plain,
+            keys: spec::PAGE_TEXT_KEYS.to_vec(),
+            body: json!({ "type": "string" }),
+            errors: &[400, 404, 422],
+            cache: "public, max-age=86400",
+        },
+        Op {
+            path: "/pages/{doc_id}/words",
+            id: "page_words",
+            summary: "A page's words as compact JSON",
+            description: "The same text as `/v1/pages/{doc_id}/alto`, with the same parameters, \
+                          answers and headers, as lines of words with each `box` \
+                          (`[x, y, width, height]`) in pixels of the scan's IIIF full image.",
+            kind: Kind::Plain,
+            keys: spec::PAGE_TEXT_KEYS.to_vec(),
+            body: spec::page_words(gen).to_value(),
+            errors: &[400, 404, 422],
+            cache: "public, max-age=86400",
+        },
+        Op {
             path: "/status",
             id: "status",
             summary: "The dataset and the ingest pipeline",
@@ -392,6 +424,14 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             "Front pages only. Newspapers only: not with `source=congress`.".into(),
             json!({ "type": "string", "enum": ["true", "false", "1", "0"], "default": "false" }),
         ),
+        "source" if is_page_text(path) => query_param(
+            "source",
+            false,
+            "Whose text: `current` (what the served release holds for the page), `ours` (our \
+             stored reading) or `loc` (LoC's, which the API doesn't hold: a 422)."
+                .into(),
+            json!({ "type": "string", "enum": ["current", "ours", "loc"], "default": "current" }),
+        ),
         "source" => query_param(
             "source",
             false,
@@ -487,6 +527,14 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             "By date, or most mentions first (`relevant`, which needs `q`).".into(),
             json!({ "type": "string", "enum": ["oldest", "newest", "relevant"], "default": "oldest" }),
         ),
+        "release" => query_param(
+            "release",
+            false,
+            "The index release (`index_version`) to answer for. Only the served one is held: \
+             another is a 404."
+                .into(),
+            json!({ "type": "string" }),
+        ),
         other => panic!("`{other}` on {path} has no description in the OpenAPI document"),
     }
 }
@@ -529,7 +577,8 @@ fn responses(problem_schema: &Value) -> Value {
              parse (`/errors/query-syntax`, with the `position`), or a page id isn't one."
         ),
         "NotFound": problem(
-            "An unknown place or newspaper, or a page with no stored layout (`/errors/not-found`)."
+            "An unknown place or newspaper, a page with no stored layout or text, or a release \
+             that isn't the served one (`/errors/not-found`)."
         ),
         "Unprocessable": problem(
             "An option this version or backend doesn't support (`/errors/unsupported`), a \
@@ -546,6 +595,11 @@ fn responses(problem_schema: &Value) -> Value {
     })
 }
 
+/// The routes that answer a page's text (#1907).
+fn is_page_text(path: &str) -> bool {
+    matches!(path, "/pages/{doc_id}/alto" | "/pages/{doc_id}/words")
+}
+
 fn operation(op: &Op, config: &Config) -> Value {
     let mut parameters: Vec<Value> = op.keys.iter().map(|k| param(op.path, k, config)).collect();
     if op.path == "/titles/{lccn}" {
@@ -560,7 +614,7 @@ fn operation(op: &Op, config: &Config) -> Value {
             }),
         );
     }
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         parameters.insert(
             0,
             json!({
@@ -578,11 +632,27 @@ fn operation(op: &Op, config: &Config) -> Value {
         "Cache-Control".into(),
         json!({ "description": op.cache, "schema": { "type": "string" } }),
     );
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         ok_headers.insert(
             "ETag".into(),
-            json!({ "description": "`\"{node}.{stamp}\"` of the ALTO file served.", "schema": { "type": "string" } }),
+            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version.", "schema": { "type": "string" } }),
         );
+    }
+    if is_page_text(op.path) {
+        for (name, description) in [
+            ("X-Usnm-Release", "The index release (`index_version`) the text belongs to."),
+            ("X-Usnm-Source", "Whose text it is: `ours`."),
+            (
+                "X-Usnm-Engine",
+                "The engine the release holds for the page, as `<family>/<version> <profile>`; \
+                 absent when the release doesn't hold our text for it.",
+            ),
+        ] {
+            ok_headers.insert(
+                name.into(),
+                json!({ "description": description, "schema": { "type": "string" } }),
+            );
+        }
     }
     if op.kind == Kind::Versioned {
         ok_headers.insert(
@@ -594,17 +664,22 @@ fn operation(op: &Op, config: &Config) -> Value {
             json!({ "description": "Without `v`: the canonical request with it.", "schema": { "type": "string" } }),
         );
     }
+    let media = if op.path == "/pages/{doc_id}/alto" {
+        "application/xml"
+    } else {
+        "application/json"
+    };
     let mut responses = Map::new();
     responses.insert(
         "200".into(),
         json!({
             "description": op.summary,
             "headers": ok_headers,
-            "content": { "application/json": { "schema": op.body } },
+            "content": { media: { "schema": op.body } },
         }),
     );
     let refer = |name: &str| json!({ "$ref": format!("#/components/responses/{name}") });
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         responses.insert(
             "304".into(),
             json!({

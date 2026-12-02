@@ -15,6 +15,7 @@ mod openapi;
 #[path = "../../../../fixtures/page_language.rs"]
 mod page_language;
 mod page_languages;
+mod page_text;
 mod reference;
 mod serving;
 mod snapshots;

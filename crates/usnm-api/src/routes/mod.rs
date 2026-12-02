@@ -6,6 +6,7 @@ mod hits;
 pub(crate) mod layout;
 pub(crate) use hits::ocr_for_hit;
 mod meta;
+pub(crate) mod page_text;
 mod search_report;
 mod titles;
 mod word_feedback;
@@ -20,6 +21,7 @@ pub use days::days;
 pub use hits::hits;
 pub use layout::layout;
 pub use meta::{meta, places, readyz};
+pub use page_text::{page_alto, page_words};
 pub(crate) use meta::{meta_body, places_in};
 pub use search_report::search_report;
 pub use titles::{title, titles};
@@ -34,6 +36,7 @@ pub(crate) mod spec {
     pub(crate) use super::hits::{schema as hits, EXTRA_KEYS as HITS_KEYS, MAX_LIMIT};
     pub(crate) use super::layout::schema as layout;
     pub(crate) use super::meta::{meta_schema as meta, places_schema as places};
+    pub(crate) use super::page_text::{schema as page_words, KEYS as PAGE_TEXT_KEYS};
     pub(crate) use super::titles::{title_schema as title, titles_schema as titles};
     pub(crate) use super::VERSION_KEYS;
 }
