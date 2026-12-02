@@ -3431,7 +3431,7 @@ pub(super) mod tests {
             out_dir: None,
             ..opts.clone()
         };
-        let error = collect_units(&warm).unwrap_err();
+        let error = collect_units(&warm).err().expect("the error is kept");
         assert!(!is_input_change(&error), "{error:#}");
         assert!(
             format!("{error:#}").contains("canonical result"),
