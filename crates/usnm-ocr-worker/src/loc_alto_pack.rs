@@ -1,0 +1,716 @@
+//! `usnm-ocr-worker loc-alto-pack` (#1907): LoC's ALTO of every page, repacked from the bulk
+//! OCR archives so one page can be read with one seek.
+//!
+//! The archives are `tar.bz2` and can't be read at random. This command streams each one, as
+//! [`crate::loc_alto`] does, and writes `<out>/packs/<archive stem>.pack` (the format is
+//! `usnm_store::pack`, described in `docs/ocr/loc-alto-packs.md`): each page's `ocr.xml`, byte
+//! for byte, as one zstd frame under its doc id. With `--label` it then writes an index over
+//! every pack, `<out>/index/<label>.idx`, and a manifest of counts, `<out>/index/<label>.json`.
+//!
+//! Nothing with a final name is ever replaced. A pack is written to a hidden `.part`, synced
+//! and hard-linked to its name, and it carries its archive's size, so a rerun skips an archive
+//! whose pack exists and fails one whose archive changed since. A label's files are written
+//! once: a rerun with the same label and the same packs changes nothing, and with other packs
+//! it is refused.
+//!
+//! A page whose ALTO has no word is packed and marked ([`KIND_LOC_ALTO_NO_WORDS`]); a page
+//! whose ALTO breaks before its first word, or is over [`MAX_PAGE_BYTES`], is left out and
+//! counted. Pages the archives don't hold at all are counted as absent when `--expect` lists
+//! the pages to look for. None of these fails the run.
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use anyhow::Context;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use usnm_store::pack::{self, key_hash, PackWriter, KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+
+use crate::bulk::hold_lock;
+use crate::loc_alto::{batch_of, doc_id_of};
+
+/// The manifest's `format`.
+pub const MANIFEST_FORMAT: u32 = 1;
+
+/// A page's ALTO over this is left out. The same cap as `loc-alto-stats`.
+pub const MAX_PAGE_BYTES: u64 = 64 << 20;
+
+/// The default zstd level.
+pub const DEFAULT_LEVEL: i32 = 9;
+
+/// What a pack says about its archive, in the pack's tail.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackSummary {
+    /// The archive's file name.
+    pub archive: String,
+    /// The archive's size when it was read.
+    pub archive_bytes: u64,
+    /// Pages packed, those with no word included.
+    pub pages: u64,
+    /// Of `pages`, those whose ALTO has no word.
+    pub no_words: u64,
+    /// Pages left out: the ALTO broke before its first word.
+    pub unreadable: u64,
+    /// Pages left out: the ALTO is over [`MAX_PAGE_BYTES`].
+    pub too_large: u64,
+    /// Entries left out: the archive already gave this page.
+    pub duplicate: u64,
+    /// Bytes of ALTO packed, before compression.
+    pub raw_bytes: u64,
+    pub zstd_level: i32,
+}
+
+/// Whether the ALTO has a `String` element. Stops at the first one.
+pub fn has_words(xml: &[u8]) -> Result<bool, quick_xml::Error> {
+    let mut reader = quick_xml::Reader::from_reader(xml);
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "String" => {
+                return Ok(true)
+            }
+            Event::Eof => return Ok(false),
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// Streams one archive into a pack at `part`.
+pub fn write_pack(path: &Path, part: &Path, level: i32) -> anyhow::Result<PackSummary> {
+    let file = std::fs::File::open(path).with_context(|| path.display().to_string())?;
+    let mut n = PackSummary {
+        archive: path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        archive_bytes: file.metadata()?.len(),
+        zstd_level: level,
+        ..PackSummary::default()
+    };
+    let bz = bzip2::read::MultiBzDecoder::new(BufReader::with_capacity(1 << 20, file));
+    let mut tar = tar::Archive::new(bz);
+    let out = BufWriter::with_capacity(1 << 20, std::fs::File::create(part)?);
+    let mut w = PackWriter::new(out)?;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut xml = Vec::new();
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let p = entry.path()?.to_string_lossy().into_owned();
+        let Some(doc) = doc_id_of(&p) else { continue };
+        if seen.contains(&doc) {
+            n.duplicate += 1;
+            continue;
+        }
+        xml.clear();
+        entry
+            .by_ref()
+            .take(MAX_PAGE_BYTES + 1)
+            .read_to_end(&mut xml)?;
+        if xml.len() as u64 > MAX_PAGE_BYTES {
+            n.too_large += 1;
+            tracing::warn!(archive = %n.archive, doc = %doc, "page left out: ALTO too large");
+            continue;
+        }
+        let kind = match has_words(&xml) {
+            Ok(true) => KIND_LOC_ALTO,
+            Ok(false) => KIND_LOC_ALTO_NO_WORDS,
+            Err(e) => {
+                n.unreadable += 1;
+                tracing::warn!(archive = %n.archive, doc = %doc, error = %e, "page left out");
+                continue;
+            }
+        };
+        // `false` is another page of this archive with the same hash: it stays out, and a
+        // reader that asks for it finds the other page's id in the frame and reports none.
+        if !w.add(&doc, kind, &xml, level)? {
+            n.duplicate += 1;
+            tracing::warn!(archive = %n.archive, doc = %doc, "page left out: its hash is taken");
+            continue;
+        }
+        n.pages += 1;
+        n.no_words += u64::from(kind == KIND_LOC_ALTO_NO_WORDS);
+        n.raw_bytes += xml.len() as u64;
+        seen.insert(doc);
+    }
+    // Tar stops at its end marker, which can be before bzip2's checksum and end of stream.
+    std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
+    let out = w.finish(&serde_json::to_vec(&n)?)?;
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    Ok(n)
+}
+
+/// A label's counts: `<out>/index/<label>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub label: String,
+    /// Whether every archive in the directory had a pack when the index was written.
+    pub complete: bool,
+    /// Archives in the directory.
+    pub archives: usize,
+    /// Packs the index covers.
+    pub packs: usize,
+    /// SHA-256 of the packs' `<name> <bytes>` lines, in the index's order.
+    pub pack_list_sha256: String,
+    /// Pages in the index.
+    pub pages: u64,
+    /// Of `pages`, those whose ALTO has at least one word.
+    pub with_words: u64,
+    /// Of `pages`, those whose ALTO has no word.
+    pub no_words: u64,
+    /// Doc ids `--expect` listed; null without it.
+    pub expected: Option<u64>,
+    /// Of `expected`, those the index doesn't hold (`<label>.absent.txt`); null without it.
+    pub absent: Option<u64>,
+    /// Pages an earlier archive also gave; the later archive's copy is the one indexed.
+    pub superseded: u64,
+    /// Pages left out because another page has the same 64-bit hash.
+    pub hash_collisions: u64,
+    /// Pages left out: the ALTO broke before its first word.
+    pub unreadable: u64,
+    /// Pages left out: the ALTO is over [`MAX_PAGE_BYTES`].
+    pub too_large: u64,
+    /// Entries left out: their archive had already given the page.
+    pub duplicate_in_archive: u64,
+    /// Bytes of ALTO in the packs, before compression.
+    pub raw_bytes: u64,
+    pub pack_bytes: u64,
+    pub index_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub archives: PathBuf,
+    pub out: PathBuf,
+    /// Write the index and manifest under this name once the packs are done.
+    pub label: Option<String>,
+    /// Archives read at once, each on one thread.
+    pub workers: usize,
+    pub limit: Option<usize>,
+    /// Stops starting archives when the output's filesystem has less free than this.
+    pub min_free_bytes: u64,
+    pub level: i32,
+    /// Doc ids to look for, one a line; those the index lacks are the manifest's `absent`.
+    pub expect: Option<PathBuf>,
+    /// Write the index although some archives have no pack.
+    pub allow_partial: bool,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Summary {
+    pub archives: usize,
+    pub packed: usize,
+    pub already: usize,
+    pub failed: usize,
+    /// Of `failed`, archives whose size isn't the one their pack recorded.
+    pub changed: usize,
+    pub stopped_low_disk: bool,
+    /// Pages packed this run.
+    pub pages: u64,
+    pub raw_bytes: u64,
+    pub pack_bytes: u64,
+    /// `written`, `already`, or why there is none.
+    pub index: Option<String>,
+    pub manifest: Option<Manifest>,
+}
+
+/// Gives `part` its final name, replacing nothing.
+fn publish(part: &Path, name: &Path) -> anyhow::Result<()> {
+    std::fs::hard_link(part, name)
+        .with_context(|| format!("{} exists, or can't be linked", name.display()))?;
+    std::fs::remove_file(part).ok();
+    Ok(())
+}
+
+fn pack_name(stem: &str) -> String {
+    format!("{stem}.pack")
+}
+
+fn summary_of(path: &Path) -> anyhow::Result<(PackSummary, u64, usize)> {
+    let tail = pack::read_tail(path).with_context(|| path.display().to_string())?;
+    let s: PackSummary = serde_json::from_slice(&tail.summary)
+        .with_context(|| format!("{}: summary", path.display()))?;
+    Ok((s, tail.bytes, tail.entries.len()))
+}
+
+fn one_archive(
+    opts: &Options,
+    packs: &Path,
+    name: &str,
+    stem: &str,
+) -> anyhow::Result<(PackSummary, u64)> {
+    let part = packs.join(format!(".{stem}.pack.part"));
+    let path = opts.archives.join(name);
+    let got = write_pack(&path, &part, opts.level);
+    let n = match got {
+        Ok(n) => n,
+        Err(e) => {
+            std::fs::remove_file(&part).ok();
+            return Err(e);
+        }
+    };
+    // An archive replaced under us isn't what the pack says.
+    if std::fs::metadata(&path)?.len() != n.archive_bytes {
+        std::fs::remove_file(&part).ok();
+        anyhow::bail!("{name} changed while being read");
+    }
+    let bytes = std::fs::metadata(&part)?.len();
+    publish(&part, &packs.join(pack_name(stem)))?;
+    Ok((n, bytes))
+}
+
+/// Packs every archive in `archives` that has no pack yet, in `workers` threads, then writes
+/// the label's index if one was asked for. A failed archive doesn't stop the others.
+pub fn run(opts: &Options) -> anyhow::Result<Summary> {
+    anyhow::ensure!(opts.workers > 0, "--workers: at least 1");
+    anyhow::ensure!((1..=19).contains(&opts.level), "--level: 1 to 19");
+    if let Some(label) = &opts.label {
+        anyhow::ensure!(
+            usnm_store::is_safe_segment(label),
+            "--label: letters, digits, `.`, `_` and `-`"
+        );
+    }
+    let packs = opts.out.join("packs");
+    std::fs::create_dir_all(&packs)?;
+    // Two runs on one directory would write the same `.part` files.
+    let _lock = hold_lock(&opts.out.join(".pack.lock"))?;
+    let mut names: Vec<String> = std::fs::read_dir(&opts.archives)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".tar.bz2") && !n.starts_with('.') && batch_of(n).is_some())
+        .collect();
+    names.sort();
+    let mut s = Summary {
+        archives: names.len(),
+        ..Summary::default()
+    };
+    let mut jobs = Vec::new();
+    for name in &names {
+        let stem = name.trim_end_matches(".tar.bz2");
+        let pack = packs.join(pack_name(stem));
+        if pack.is_file() {
+            let size = std::fs::metadata(opts.archives.join(name))?.len();
+            match summary_of(&pack) {
+                Ok((p, _, _)) if p.archive_bytes == size => s.already += 1,
+                Ok((p, _, _)) => {
+                    s.failed += 1;
+                    s.changed += 1;
+                    tracing::error!(archive = %name, packed = p.archive_bytes, now = size,
+                        "the archive changed since it was packed; its pack is left as it is");
+                }
+                Err(e) => {
+                    s.failed += 1;
+                    tracing::error!(archive = %name, error = %format!("{e:#}"),
+                        "the pack can't be read; it is left as it is");
+                }
+            }
+            continue;
+        }
+        if opts.limit.is_none_or(|l| jobs.len() < l) {
+            jobs.push((name.as_str(), stem));
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let low_disk = AtomicBool::new(false);
+    let total = Mutex::new(s);
+    std::thread::scope(|scope| {
+        for _ in 0..opts.workers.min(jobs.len()) {
+            scope.spawn(|| loop {
+                let Some((name, stem)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return;
+                };
+                let free = crate::disk::free_bytes(&opts.out);
+                if !free.as_ref().is_ok_and(|f| *f >= opts.min_free_bytes) {
+                    tracing::error!(free = ?free, "stopping: too little disk free, or no reading");
+                    low_disk.store(true, Ordering::Relaxed);
+                    next.store(jobs.len(), Ordering::Relaxed);
+                    return;
+                }
+                let got = one_archive(opts, &packs, name, stem);
+                let mut t = total.lock().expect("no thread panics holding it");
+                match got {
+                    Ok((n, bytes)) => {
+                        t.packed += 1;
+                        t.pages += n.pages;
+                        t.raw_bytes += n.raw_bytes;
+                        t.pack_bytes += bytes;
+                        tracing::info!(archive = %name, pages = n.pages, no_words = n.no_words,
+                            unreadable = n.unreadable, raw_bytes = n.raw_bytes, bytes,
+                            "LoC ALTO packed");
+                    }
+                    Err(e) => {
+                        t.failed += 1;
+                        tracing::error!(archive = %name, error = %format!("{e:#}"),
+                            "archive failed");
+                    }
+                }
+            });
+        }
+    });
+    let mut s = total.into_inner().expect("no thread panicked");
+    s.stopped_low_disk = low_disk.load(Ordering::Relaxed);
+    if let Some(label) = &opts.label {
+        let missing = s.archives - s.already - s.packed;
+        if missing > 0 && !opts.allow_partial {
+            s.index = Some(format!("not written: {missing} archives have no pack"));
+        } else {
+            let (state, manifest) = write_label(opts, &packs, label, &names)?;
+            s.index = Some(state.to_owned());
+            s.manifest = Some(manifest);
+        }
+    }
+    Ok(s)
+}
+
+/// Writes `<out>/index/<label>.idx`, `.absent.txt` (with `--expect`) and `.json`, the manifest
+/// last. If the manifest is already there, it must be of the same packs.
+fn write_label(
+    opts: &Options,
+    packs: &Path,
+    label: &str,
+    archives: &[String],
+) -> anyhow::Result<(&'static str, Manifest)> {
+    let dir = opts.out.join("index");
+    std::fs::create_dir_all(&dir)?;
+    let mut list = Vec::new();
+    let mut sums = Vec::new();
+    let mut hasher = Sha256::new();
+    let mut pack_bytes = 0u64;
+    for name in archives {
+        let pack = pack_name(name.trim_end_matches(".tar.bz2"));
+        let path = packs.join(&pack);
+        if !path.is_file() {
+            continue;
+        }
+        let (sum, bytes, _) = summary_of(&path)?;
+        hasher.update(format!("{pack} {bytes}\n"));
+        pack_bytes += bytes;
+        list.push(pack);
+        sums.push(sum);
+    }
+    let pack_list_sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let json = dir.join(format!("{label}.json"));
+    if let Ok(old) = std::fs::read(&json) {
+        let old: Manifest = serde_json::from_slice(&old)
+            .with_context(|| format!("{}: not a manifest", json.display()))?;
+        anyhow::ensure!(
+            old.pack_list_sha256 == pack_list_sha256,
+            "label `{label}` was written over other packs; choose a new label"
+        );
+        return Ok(("already", old));
+    }
+    let (entries, merged) = pack::merge(packs, &list)?;
+    let idx = dir.join(format!("{label}.idx"));
+    let part = dir.join(format!(".{label}.idx.part"));
+    {
+        let mut out = BufWriter::with_capacity(1 << 20, std::fs::File::create(&part)?);
+        pack::write_index(&mut out, &list, &entries)?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    }
+    let index_bytes = std::fs::metadata(&part)?.len();
+    // An index without a manifest is one an interrupted run left: it is of no published label.
+    if idx.is_file() {
+        std::fs::remove_file(&idx)?;
+    }
+    publish(&part, &idx)?;
+    let (mut expected, mut absent) = (None, None);
+    if let Some(expect) = &opts.expect {
+        let source = BufReader::new(
+            std::fs::File::open(expect).with_context(|| expect.display().to_string())?,
+        );
+        let name = dir.join(format!("{label}.absent.txt"));
+        let part = dir.join(format!(".{label}.absent.txt.part"));
+        let mut out = BufWriter::new(std::fs::File::create(&part)?);
+        let (mut n, mut gone) = (0u64, 0u64);
+        for line in source.lines() {
+            let line = line?;
+            let id = line.trim();
+            if id.is_empty() {
+                continue;
+            }
+            n += 1;
+            if entries
+                .binary_search_by_key(&key_hash(id), |e| e.hash)
+                .is_err()
+            {
+                gone += 1;
+                writeln!(out, "{id}")?;
+            }
+        }
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        if name.is_file() {
+            std::fs::remove_file(&name)?;
+        }
+        publish(&part, &name)?;
+        (expected, absent) = (Some(n), Some(gone));
+    }
+    let no_words = entries
+        .iter()
+        .filter(|e| e.kind == KIND_LOC_ALTO_NO_WORDS)
+        .count() as u64;
+    let manifest = Manifest {
+        format: MANIFEST_FORMAT,
+        label: label.to_owned(),
+        complete: list.len() == archives.len(),
+        archives: archives.len(),
+        packs: list.len(),
+        pack_list_sha256,
+        pages: entries.len() as u64,
+        with_words: entries.len() as u64 - no_words,
+        no_words,
+        expected,
+        absent,
+        superseded: merged.superseded,
+        hash_collisions: merged.collisions,
+        unreadable: sums.iter().map(|s| s.unreadable).sum(),
+        too_large: sums.iter().map(|s| s.too_large).sum(),
+        duplicate_in_archive: sums.iter().map(|s| s.duplicate).sum(),
+        raw_bytes: sums.iter().map(|s| s.raw_bytes).sum(),
+        pack_bytes,
+        index_bytes,
+    };
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&json)?;
+    out.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+    out.write_all(b"\n")?;
+    out.sync_all()?;
+    Ok(("written", manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use usnm_store::pack::PackIndex;
+
+    use super::*;
+
+    const ALTO: &str = r#"<?xml version="1.0"?><alto xmlns="http://www.loc.gov/standards/alto/ns-v2#">
+<Layout><Page><PrintSpace><TextBlock><TextLine>
+<String CONTENT="The" WC="0.9"/><SP/><String CONTENT="mayor" WC="0.3"/>
+</TextLine></TextBlock></PrintSpace></Page></Layout></alto>"#;
+    const NO_WORDS: &str = r#"<?xml version="1.0"?><alto xmlns="http://www.loc.gov/standards/alto/ns-v2#">
+<Layout><Page><PrintSpace/></Page></Layout></alto>"#;
+
+    fn archive(dir: &Path, name: &str, pages: &[(&str, &str)]) {
+        let mut tarbuf = tar::Builder::new(Vec::new());
+        for (p, body) in pages {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tarbuf.append_data(&mut h, p, body.as_bytes()).unwrap();
+        }
+        let raw = tarbuf.into_inner().unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&raw).unwrap();
+        std::fs::write(dir.join(name), bz.finish().unwrap()).unwrap();
+    }
+
+    fn options(dir: &Path) -> Options {
+        Options {
+            archives: dir.join("in"),
+            out: dir.join("out"),
+            label: Some("t1".into()),
+            workers: 2,
+            limit: None,
+            min_free_bytes: 0,
+            level: 3,
+            expect: None,
+            allow_partial: false,
+        }
+    }
+
+    #[test]
+    fn words_are_found_with_or_without_a_prefix() {
+        assert!(has_words(ALTO.as_bytes()).unwrap());
+        assert!(!has_words(NO_WORDS.as_bytes()).unwrap());
+        assert!(has_words(br#"<a:alto xmlns:a="x"><a:String CONTENT="w"/></a:alto>"#).unwrap());
+        assert!(has_words(b"<alto><Layout></Wrong></alto>").is_err());
+    }
+
+    #[test]
+    fn archives_become_packs_and_an_index_that_reads_each_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        let newer = ALTO.replace("mayor", "Mayor");
+        archive(
+            &opts.archives,
+            "b_x_ver01.tar.bz2",
+            &[
+                ("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO),
+                ("sn1/1900/01/02/ed-1/seq-1/ocr.txt", "The mayor"),
+                ("sn1/1900/01/02/ed-1/seq-2/ocr.xml", NO_WORDS),
+                (
+                    "sn1/1900/01/02/ed-1/seq-3/ocr.xml",
+                    "<alto><Layout></Wrong>",
+                ),
+                ("sn1/1900/01/02/ed-1/seq-1/ocr.xml", "<alto>again</alto>"),
+                ("sn1/1900/01/02/ed-1/seq-4/ocr.xml", ALTO),
+            ],
+        );
+        archive(
+            &opts.archives,
+            "b_x_ver02.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-4/ocr.xml", &newer)],
+        );
+        std::fs::write(opts.archives.join("notes.tar.bz2"), b"not a batch").unwrap();
+        let expect = dir.path().join("expect.txt");
+        std::fs::write(
+            &expect,
+            "sn1_1900-01-02_ed-1_seq-1\n\nsn1_1900-01-02_ed-1_seq-2\nghn_1828-02-21_ed-1_seq-1\n",
+        )
+        .unwrap();
+        let opts = Options {
+            expect: Some(expect),
+            ..opts
+        };
+        let s = run(&opts).unwrap();
+        assert_eq!((s.archives, s.packed, s.failed, s.pages), (2, 2, 0, 4));
+        assert_eq!(s.index.as_deref(), Some("written"));
+        let m = s.manifest.unwrap();
+        assert!(m.complete);
+        assert_eq!((m.packs, m.pages, m.with_words, m.no_words), (2, 3, 2, 1));
+        assert_eq!((m.expected, m.absent), (Some(3), Some(1)));
+        assert_eq!((m.superseded, m.hash_collisions), (1, 0));
+        assert_eq!(
+            (m.unreadable, m.too_large, m.duplicate_in_archive),
+            (1, 0, 1)
+        );
+        let index = opts.out.join("index");
+        assert_eq!(
+            std::fs::read_to_string(index.join("t1.absent.txt")).unwrap(),
+            "ghn_1828-02-21_ed-1_seq-1\n"
+        );
+        let on_disk: Manifest =
+            serde_json::from_slice(&std::fs::read(index.join("t1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk, m);
+
+        let idx = PackIndex::open(&index.join("t1.idx"), &opts.out.join("packs")).unwrap();
+        assert_eq!(
+            idx.get("sn1_1900-01-02_ed-1_seq-1", 1 << 20).unwrap(),
+            Some((KIND_LOC_ALTO, ALTO.as_bytes().to_vec())),
+            "byte for byte, and the archive's first copy"
+        );
+        assert_eq!(
+            idx.get("sn1_1900-01-02_ed-1_seq-2", 1 << 20).unwrap(),
+            Some((KIND_LOC_ALTO_NO_WORDS, NO_WORDS.as_bytes().to_vec()))
+        );
+        assert_eq!(idx.get("sn1_1900-01-02_ed-1_seq-3", 1 << 20).unwrap(), None);
+        assert_eq!(
+            idx.get("sn1_1900-01-02_ed-1_seq-4", 1 << 20).unwrap(),
+            Some((KIND_LOC_ALTO, newer.into_bytes())),
+            "the later archive's copy"
+        );
+
+        // A rerun reads no archive and writes nothing.
+        let before = std::fs::read(index.join("t1.idx")).unwrap();
+        let again = run(&opts).unwrap();
+        assert_eq!((again.packed, again.already, again.failed), (0, 2, 0));
+        assert_eq!(again.index.as_deref(), Some("already"));
+        assert_eq!(std::fs::read(index.join("t1.idx")).unwrap(), before);
+    }
+
+    #[test]
+    fn a_label_is_written_once_and_only_over_every_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        let page = [("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)];
+        archive(&opts.archives, "a_x_ver01.tar.bz2", &page);
+        archive(&opts.archives, "b_x_ver01.tar.bz2", &page);
+        let limited = Options {
+            limit: Some(1),
+            workers: 1,
+            ..opts.clone()
+        };
+        let s = run(&limited).unwrap();
+        assert_eq!(s.packed, 1);
+        assert_eq!(
+            s.index.as_deref(),
+            Some("not written: 1 archives have no pack")
+        );
+        assert!(!opts.out.join("index/t1.json").exists());
+        let partial = Options {
+            limit: Some(0),
+            allow_partial: true,
+            label: Some("part".into()),
+            ..opts.clone()
+        };
+        let m = run(&partial).unwrap().manifest.unwrap();
+        assert_eq!((m.complete, m.packs, m.pages), (false, 1, 1));
+        // The rest, then the label; the partial label can't be reused over more packs.
+        let s = run(&opts).unwrap();
+        assert_eq!((s.packed, s.already), (1, 1));
+        assert_eq!(s.manifest.unwrap().superseded, 1);
+        let reuse = Options {
+            label: Some("part".into()),
+            ..opts.clone()
+        };
+        assert!(run(&reuse)
+            .unwrap_err()
+            .to_string()
+            .contains("choose a new label"));
+        assert!(run(&Options {
+            label: Some("../x".into()),
+            ..opts.clone()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn a_changed_archive_fails_and_its_pack_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        run(&opts).unwrap();
+        let pack = opts.out.join("packs/a_x_ver01.pack");
+        let before = std::fs::read(&pack).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[
+                ("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO),
+                ("sn1/1900/01/02/ed-1/seq-2/ocr.xml", ALTO),
+            ],
+        );
+        let s = run(&Options {
+            label: None,
+            ..opts.clone()
+        })
+        .unwrap();
+        assert_eq!((s.packed, s.failed, s.changed), (0, 1, 1));
+        assert_eq!(std::fs::read(&pack).unwrap(), before);
+    }
+
+    #[test]
+    fn an_archive_that_breaks_leaves_no_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        std::fs::write(opts.archives.join("a_x_ver01.tar.bz2"), b"not bzip2").unwrap();
+        let s = run(&opts).unwrap();
+        assert_eq!((s.packed, s.failed), (0, 1));
+        assert_eq!(
+            s.index.as_deref(),
+            Some("not written: 1 archives have no pack")
+        );
+        let left: Vec<_> = std::fs::read_dir(opts.out.join("packs")).unwrap().collect();
+        assert!(left.is_empty());
+    }
+}

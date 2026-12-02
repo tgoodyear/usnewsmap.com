@@ -24,6 +24,8 @@ pub mod ghn;
 pub mod loc;
 /// LoC's word confidence per page from the bulk OCR archives (#962).
 pub mod loc_alto;
+/// LoC's ALTO per page in packs read with one seek, from the bulk OCR archives (#1907).
+pub mod loc_alto_pack;
 pub mod loc_alto_words;
 /// Which software made LoC's OCR, one row per bulk OCR archive.
 pub mod loc_software;
