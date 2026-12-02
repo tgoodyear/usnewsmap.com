@@ -122,8 +122,8 @@ fn main() -> ExitCode {
             // `{:?}` names every cause, and shows the backtrace when RUST_BACKTRACE asks for it.
             eprintln!("{error:?}");
             // Last, where it survives the truncation of `stderr_out` (#1869).
-            if let Some(failure) = usnm_ocr_worker::engine::EngineFailure::from_error(&error) {
-                eprintln!("{}", failure.line());
+            if let Some(line) = native::engine_failure_line(&error) {
+                eprintln!("{line}");
             }
             // A page too slow for its CPU limit exits with its own status, for BOINC's
             // `result.exit_status` (#1919).

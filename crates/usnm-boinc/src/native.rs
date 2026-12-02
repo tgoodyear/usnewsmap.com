@@ -629,6 +629,12 @@ pub struct CpuLimit {
     pub secs: u64,
 }
 
+/// The last line of the unit's stderr for `error` when the engine failed the page: how it
+/// ended, as [`usnm_ocr_worker::engine::EngineFailure::line`] writes it (#1869).
+pub fn engine_failure_line(error: &anyhow::Error) -> Option<String> {
+    usnm_ocr_worker::engine::EngineFailure::from_error(error).map(|failure| failure.line())
+}
+
 /// The status the process exits with for `error`: [`CPU_LIMIT_EXIT`] when it is a
 /// [`CpuLimit`], else failure.
 pub fn exit_code(error: &anyhow::Error) -> u8 {
