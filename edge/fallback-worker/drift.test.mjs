@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { compare } from "./drift.mjs";
+import { compare, read } from "./drift.mjs";
 
 const expected = JSON.parse(readFileSync(new URL("./zone-expected.json", import.meta.url), "utf8"));
 
@@ -12,7 +12,13 @@ function live(change = (s) => s) {
     observability: structuredClone(expected.worker_observability),
     routes: Object.entries(expected.routes).map(([pattern, r]) => ({ id: pattern, pattern, ...r })),
     domains: Object.entries(expected.custom_domains).map(([hostname, service]) => ({ hostname, service })),
+    access_apps: expected.access_required.map((domain) => accessApp(domain)),
   });
+}
+
+/** A self-hosted Access app for `domain` with one allow policy, as `read` returns it. */
+function accessApp(domain, policies = [{ decision: "allow" }]) {
+  return { id: `app-${domain}`, name: domain, type: "self_hosted", domain, policies };
 }
 
 test("matching settings have no drift", () => {
@@ -105,6 +111,148 @@ test("a missing or extra custom domain is drift", () => {
     "custom domain healthcheck.usnewsmap.com: expected usnm-fallback, found nothing",
     "custom domain drill.usnewsmap.com: not in zone-expected.json",
   ]);
+});
+
+test("zone-expected.json requires Access on the development site only", () => {
+  assert.deepEqual(expected.access_required, ["phoenix.usnewsmap.com"]);
+});
+
+test("a wildcard app or a destination that covers the hostname is no drift", () => {
+  const wildcard = live((s) => ({ ...s, access_apps: [accessApp("*.usnewsmap.com")] }));
+  assert.deepEqual(compare(expected, wildcard), []);
+  const destination = live((s) => ({
+    ...s,
+    access_apps: [
+      {
+        name: "phoenix",
+        type: "self_hosted",
+        destinations: [{ type: "public", uri: "https://Phoenix.usnewsmap.com" }],
+        policies: [{ decision: "non_identity" }, { decision: "allow" }],
+      },
+    ],
+  }));
+  assert.deepEqual(compare(expected, destination), []);
+});
+
+test("a required hostname with no Access app is drift", () => {
+  const s = live((x) => ({ ...x, access_apps: [accessApp("southernblackout.usnewsmap.com")] }));
+  assert.deepEqual(compare(expected, s), ["access phoenix.usnewsmap.com: no self-hosted Access app covers it"]);
+});
+
+test("an app of another type, on a path or on a deeper wildcard does not cover the hostname", () => {
+  const s = live((x) => ({
+    ...x,
+    access_apps: [
+      { ...accessApp("phoenix.usnewsmap.com"), type: "bookmark" },
+      accessApp("phoenix.usnewsmap.com/admin"),
+      accessApp("*.phoenix.usnewsmap.com"),
+      accessApp("*.com"),
+    ],
+  }));
+  assert.deepEqual(compare(expected, s), ["access phoenix.usnewsmap.com: no self-hosted Access app covers it"]);
+});
+
+test("an Access app without an allow policy is drift", () => {
+  const none = live((s) => ({ ...s, access_apps: [accessApp("phoenix.usnewsmap.com", [])] }));
+  assert.deepEqual(compare(expected, none), [
+    "access phoenix.usnewsmap.com: Access app phoenix.usnewsmap.com has no allow policy",
+  ]);
+  const others = live((s) => ({
+    ...s,
+    access_apps: [accessApp("phoenix.usnewsmap.com", [{ decision: "deny" }, { decision: "bypass" }])],
+  }));
+  assert.deepEqual(compare(expected, others), [
+    "access phoenix.usnewsmap.com: Access app phoenix.usnewsmap.com has no allow policy",
+  ]);
+});
+
+test("an empty Access app list is drift, not nothing to check", () => {
+  for (const access_apps of [[], undefined]) {
+    assert.deepEqual(compare(expected, live((s) => ({ ...s, access_apps }))), [
+      "access apps: found none (the token needs Access: Apps and Policies Read)",
+    ]);
+  }
+});
+
+test("no access_required means Access is not checked", () => {
+  const { access_required, ...rest } = expected;
+  assert.deepEqual(compare(rest, live((s) => ({ ...s, access_apps: [] }))), []);
+});
+
+/**
+ * Replaces `fetch` for one test with Cloudflare API responses that match
+ * zone-expected.json. `apps` are the account's Access apps, two to a page, and
+ * `policies` maps an app id to its policies. Returns the paths requested.
+ */
+function mockCloudflare(t, apps, policies) {
+  const s = live();
+  const paths = [];
+  const results = {
+    "/zones": [{ id: "z1" }],
+    "/zones/z1/observability/tracing/settings": s.tracing,
+    "/accounts/a1/workers/scripts/usnm-fallback/script-settings": { observability: s.observability },
+    "/zones/z1/workers/routes": s.routes,
+    "/accounts/a1/workers/domains": s.domains,
+  };
+  for (const [id, list] of Object.entries(policies)) results[`/accounts/a1/access/apps/${id}/policies`] = list;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.headers.Authorization, "Bearer t0ken");
+    const path = url.pathname.replace("/client/v4", "");
+    paths.push(path + url.search);
+    if (path === "/accounts/a1/access/apps") {
+      const page = Number(url.searchParams.get("page"));
+      const result = apps.slice((page - 1) * 2, page * 2);
+      return Response.json({ success: true, result, result_info: { total_pages: Math.ceil(apps.length / 2) } });
+    }
+    if (!(path in results)) {
+      return Response.json({ success: false, errors: [{ message: "not found" }] }, { status: 404 });
+    }
+    return Response.json({ success: true, result: results[path] });
+  });
+  return paths;
+}
+
+test("read fetches every page of Access apps and the policies of the covering app", async (t) => {
+  const apps = [
+    { id: "p1", name: "blackout", type: "self_hosted", domain: "southernblackout.usnewsmap.com" },
+    { id: "p2", name: "warp", type: "warp" },
+    { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" },
+  ];
+  const paths = mockCloudflare(t, apps, { p3: [{ decision: "allow" }] });
+  const s = await read("t0ken", "a1", expected);
+  assert.deepEqual(compare(expected, s), []);
+  assert.deepEqual(
+    paths.filter((p) => p.includes("/access/")),
+    [
+      "/accounts/a1/access/apps?page=1&per_page=50",
+      "/accounts/a1/access/apps?page=2&per_page=50",
+      "/accounts/a1/access/apps/p3/policies?page=1&per_page=50",
+    ],
+  );
+});
+
+test("read finds a missing app, an app without policies and an empty app list", async (t) => {
+  const phoenix = { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" };
+  mockCloudflare(t, [{ ...phoenix, domain: "other.usnewsmap.com" }], {});
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), [
+    "access phoenix.usnewsmap.com: no self-hosted Access app covers it",
+  ]);
+  t.mock.restoreAll();
+  mockCloudflare(t, [phoenix], { p3: [] });
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), [
+    "access phoenix.usnewsmap.com: Access app phoenix has no allow policy",
+  ]);
+  t.mock.restoreAll();
+  mockCloudflare(t, [], {});
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), [
+    "access apps: found none (the token needs Access: Apps and Policies Read)",
+  ]);
+});
+
+test("read fails when the policies request is refused", async (t) => {
+  const phoenix = { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" };
+  mockCloudflare(t, [phoenix], {});
+  await assert.rejects(read("t0ken", "a1", expected), /GET \/accounts\/a1\/access\/apps\/p3\/policies: 404 not found/);
 });
 
 test("zone-expected.json keys are sorted", () => {
