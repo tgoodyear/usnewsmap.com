@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import socket
 import sys
@@ -672,6 +673,32 @@ def timed(phase):
     return wrap
 
 
+class Terminated(BaseException):
+    """SIGTERM reached the tick (a unit stop, a timer's timeout, a shutdown). Not an Exception, so
+    no step's own error handling takes it for a failed step and carries on: it unwinds the tick
+    like Ctrl-C does, and the locks are released on the way out (#1698)."""
+
+
+@contextlib.contextmanager
+def terminated_on_sigterm():
+    """Raise Terminated in the main thread on the first SIGTERM, and ignore the later ones so the
+    release of the locks is not cut short. The earlier handler is restored on the way out. Off the
+    main thread, where no handler can be set, this does nothing."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise Terminated()
+
+    earlier = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, earlier)
+
+
 class StepLockTimeout(RuntimeError):
     """A step that never started: the BOINC host's step lock stayed held for the whole lock wait
     (`onprem-step.sh` refused before running anything)."""
@@ -849,6 +876,8 @@ ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collec
 # The local expiring lock (--local-lock, #1367): the BOINC host holds the record, the controller
 # renews it every LOCK_HEARTBEAT_SECS, and a record unrenewed for LOCK_TTL_SECS is free.
 LOCK_HEARTBEAT_SECS = 30
+# The Azure controller lease this state directory's tick holds, kept while it is held (#1698).
+OWN_LEASE_RECORD = "controller-lease.json"
 # How long the end of a tick waits for a renewal in flight before giving the lock up anyway.
 LOCK_HEARTBEAT_JOIN_SECS = 5
 LOCK_TTL_SECS = 300
@@ -1364,11 +1393,13 @@ class Transport:
         # A scoped plan's own lease (#1836): two plans' ticks run side by side, and a second tick of
         # the same plan, or one left by a tick that died, still fails it at once.
         name = self.report_name("controller.lock")
+        record = self.directory / OWN_LEASE_RECORD
         lease = None
         failure = None
         try:
             with self.timings.phase("lock"):
-                lease = self._acquire(name)
+                self._release_own_stale_lease(name, record)
+                lease = self._acquire(name, record)
             yield
         except RuntimeError as error:
             failure = error
@@ -1380,19 +1411,68 @@ class Transport:
                     with self.timings.phase("unlock"):
                         self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
                 except RuntimeError as error:
+                    # The record stays: the next tick releases this lease before it takes its own.
                     if failure is not None:
                         raise_transport_errors([error, failure])
                     raise
+                with contextlib.suppress(OSError):
+                    record.unlink()
 
-    def _acquire(self, name):
+    def _record_own_lease(self, record, name, lease):
+        """Keep the lease id this tick asks for in the state directory, so a tick that dies holding
+        it (a kill, the OOM killer, a reboot) is followed by one that can give it back (#1698).
+        The lease is infinite; without the record only a break by hand frees it. A record that
+        can't be written never fails the tick."""
+        try:
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": lease}) + "\n")
+        except OSError:
+            print("warning: the controller lease record could not be written", file=sys.stderr)
+
+    def _release_own_stale_lease(self, name, record):
+        """Release the lease a dead tick of this state directory left on `name`. main() holds the
+        state directory's lock for the whole run, so a record found here is no live tick's. Only
+        the recorded lease id is released, and the storage service refuses it if the lease is
+        another holder's by now (broken by hand and taken again), so nobody else's lease is
+        touched. A release that fails is logged and the acquire that follows decides the tick."""
+        try:
+            saved = json.loads(record.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            saved = None
+        lease = saved.get("lease") if isinstance(saved, dict) else None
+        released = False
+        if (isinstance(lease, str) and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", lease)
+                and saved.get("blob") == name):
+            try:
+                self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
+                released = True
+            except RuntimeError:
+                pass
+        print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
+                          "released": released}), file=sys.stderr)
+        with contextlib.suppress(OSError):
+            record.unlink()
+
+    def _acquire(self, name, record=None):
         if self.az("exists", "--name", name, "--query", "exists", "-o", "tsv").strip() != "true":
             marker = self.directory / "lease-marker.json"
             marker.write_text('{"schema_version":1}\n')
             self.az("upload", "--name", name, "--file", str(marker), "--overwrite", "false", "-o", "none")
         lease = uuid.uuid4().hex
         lease = str(uuid.UUID(lease))
-        self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
-                "--proposed-lease-id", lease, "-o", "none")
+        if record is not None:
+            # Before the request, so a tick killed while it is in flight is covered too.
+            self._record_own_lease(record, name, lease)
+        try:
+            self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
+                    "--proposed-lease-id", lease, "-o", "none")
+        except RuntimeError:
+            # Refused: nothing of ours is held.
+            if record is not None:
+                with contextlib.suppress(OSError):
+                    record.unlink()
+            raise
         return lease
 
     def step(self, target, step, *, _stdin=None, **variables):
@@ -5983,6 +6063,19 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
 
 def main(argv=None):
+    """Run one tick. SIGTERM stops it the way Ctrl-C does, with the controller lock released, a
+    failure line on stderr and the exit status a killed process has (128 + 15)."""
+    try:
+        with terminated_on_sigterm():
+            return run_main(argv)
+    except Terminated:
+        print(json.dumps({"event": "boinc_batch_failure", "schema_version": 1, "at": int(time.time()),
+                          "error": "terminated by SIGTERM"}),
+              file=sys.stderr)
+        return 128 + signal.SIGTERM
+
+
+def run_main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)

@@ -6,7 +6,9 @@ import importlib.util
 import io
 import json
 import math
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1212,6 +1214,96 @@ class SchedulerTests(unittest.TestCase):
                     raise RuntimeError("tick failure")
             self.assertEqual(az.call_args_list[1].args[:2], ("lease", "acquire"))
             self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+
+    def test_the_lease_a_dead_tick_left_is_released_before_the_next_acquire(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": stale}))
+            err = io.StringIO()
+            with patch.object(transport, "az", return_value="true") as az, contextlib.redirect_stderr(err):
+                with transport.lock():
+                    held = json.loads(record.read_text())
+                self.assertFalse(record.exists())
+            calls = [call.args for call in az.call_args_list]
+            self.assertEqual(calls[0], ("lease", "release", "--blob-name", name, "--lease-id", stale, "-o", "none"))
+            self.assertEqual(calls[2][:2], ("lease", "acquire"))
+            self.assertEqual((held["blob"], held["lease"]), (name, calls[2][calls[2].index("--proposed-lease-id") + 1]))
+            self.assertEqual(calls[-1][:6], ("lease", "release", "--blob-name", name, "--lease-id", held["lease"]))
+            event = json.loads(err.getvalue().splitlines()[0])
+            self.assertEqual((event["event"], event["released"]), ("boinc_batch_stale_lease", True))
+
+    def test_a_stale_lease_record_never_stops_a_tick_and_only_its_own_blob_is_released(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+
+            def refuse_release(*args, **kwargs):
+                if args[:2] == ("lease", "release") and stale in args:
+                    raise RuntimeError("the lease id does not match")
+                return "true"
+
+            for text, released in ((json.dumps({"blob": name, "lease": stale}), [stale]),
+                                   (json.dumps({"blob": "other/controller.lock", "lease": stale}), []),
+                                   (json.dumps({"blob": name, "lease": "--account-name x"}), []),
+                                   ("not json", [])):
+                record.write_text(text)
+                with patch.object(transport, "az", side_effect=refuse_release) as az, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    with transport.lock():
+                        pass
+                first = [call.args for call in az.call_args_list
+                         if call.args[:2] == ("lease", "release")][:-1]
+                self.assertEqual([args[args.index("--lease-id") + 1] for args in first], released)
+                self.assertFalse(json.loads(err.getvalue().splitlines()[0])["released"])
+                self.assertFalse(record.exists())
+
+    def test_the_lease_record_outlives_a_kill_and_a_failed_release_but_not_a_refused_acquire(self):
+        class Killed(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+
+            def killed_in_acquire(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    raise Killed()
+                return "true"
+
+            with patch.object(transport, "az", side_effect=killed_in_acquire):
+                with self.assertRaises(Killed):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            def release_fails(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    raise RuntimeError("no route to the storage service")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=release_fails):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        pass
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            def refused(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    raise RuntimeError("there is already a lease present")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=refused):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertFalse(record.exists())
 
     def test_handoff_bounds_export_and_collect_to_exact_objects(self):
         directory = Path(__file__).parent.resolve() / (".handoff-test-" + uuid.uuid4().hex)
@@ -4991,6 +5083,37 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(set(timings["phases"]), {"lock", "unlock"})
         phases = [json.loads(line)["phase"] for line in err.getvalue().splitlines()]
         self.assertEqual(phases, ["lock", "unlock"])
+
+    def test_sigterm_stops_the_tick_with_the_lease_released_and_a_failure_line(self):
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            # A second one while the first unwinds is ignored.
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        def step_that_swallows_errors(*args, **kwargs):
+            try:
+                terminated()
+            except Exception:
+                self.fail("SIGTERM was taken for a step failure")
+
+        earlier = signal.getsignal(signal.SIGTERM)
+        for tick in (terminated, step_that_swallows_errors):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch.Transport, "az", return_value="true") as az, \
+                    patch.object(batch, "tick", side_effect=tick), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertFalse((Path(d) / batch.OWN_LEASE_RECORD).exists())
+            self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+            self.assertEqual(out.getvalue(), "")
+            failure = json.loads(err.getvalue().splitlines()[-1])
+            self.assertEqual((failure["event"], failure["error"]), ("boinc_batch_failure", "terminated by SIGTERM"))
+            self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
 
     def test_main_prints_phases_and_a_failed_tick_says_how_far_it_got(self):
         class Failing:
