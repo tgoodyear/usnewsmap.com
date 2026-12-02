@@ -716,7 +716,10 @@ mod tests {
             (exit.class.as_str(), exit.exit_status, exit.signal),
             ("exit", Some(1), None)
         );
-        assert_eq!(exit.stderr_tail.as_deref(), Some("Error in pixRead /tmp/page.png"));
+        assert_eq!(
+            exit.stderr_tail.as_deref(),
+            Some("Error in pixRead /tmp/page.png")
+        );
         // A signal as the host reports it, and as a container does (128 + SIGSEGV).
         let killed = of(&exited(11, ""));
         assert_eq!(
