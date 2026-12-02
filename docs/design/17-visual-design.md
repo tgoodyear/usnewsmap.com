@@ -1,6 +1,6 @@
 # 17: Visual design
 
-This is the site's visual design manual: the principles, the tokens in `web/src/styles.css`, and the rules for combining components. It describes the site as it is. [07](07-frontend-design.md) describes how each part behaves (keyboard, focus, URL state, tests), and this document does not repeat it. Where the CSS has drifted from a rule here, §17.8 lists the drift. Bring the CSS to the rule; don't change the rule to fit the drift.
+This is the site's visual design manual: the principles, the tokens in `web/src/styles.css`, and the rules for combining components. It describes the site as it is. [07](07-frontend-design.md) describes how each part behaves (keyboard, focus, URL state, tests), and this document does not repeat it. The deliberate exceptions are in §17.8. When the CSS drifts from a rule here, bring the CSS to the rule; don't change the rule to fit the drift.
 
 ## 17.1 Principles
 
@@ -66,7 +66,7 @@ All pass 4.5:1. `--line` (about 1.5:1) is for borders only, never text. A new to
 
 ## 17.4 Space, shape and depth
 
-**Spacing scale.** 4, 6, 8, 12, 16, 24, 32 and 48px. `--gap` (12px) is the default gap between siblings in a grid or row.
+**Spacing scale.** 2, 4, 6, 8, 12, 16, 24, 32 and 48px, with 2px only for the tightest controls (pill padding, a badge). `--gap` (12px) is the default gap between siblings in a grid or row.
 
 - 4 to 8px inside a control or between a label and its value.
 - 12 to 16px between related items: cards in a grid, rows in a list, a control and the thing it extends.
@@ -123,17 +123,14 @@ What each building block is for. Behaviour and accessibility details are in [07]
 
 **Words.** Sentence case for everything, including buttons and headings. Name things by what a reader knows them as. The project's writing rules (no em dashes, plain headings, no sales voice) are in [`.claude/skills/noslop/SKILL.md`](../../.claude/skills/noslop/SKILL.md).
 
-## 17.8 Drift to fix
+## 17.8 Exceptions
 
-#2265 folded most stray values into the scales. Measured again in `web/src/styles.css` on 2 December 2026, after it merged, five values are still off the scales. Each is a small CSS fix.
-
-- **Font sizes.** `.skew-list h3` uses `0.95rem` and `.throughput__axis` uses `0.82rem`. Move them to `1rem` and `0.8rem`.
-- **Spacing.** `.about__body` pads `16px 20px` and `.privacy h2` has a `22px` top margin. Move them to `16px` and `24px`.
-- **Breakpoints.** `.dataset-facts` stacks at `max-width: 600px`. Move it to 640px.
-
-**Exceptions, on purpose:**
+#2265 and #2266 brought `web/src/styles.css` onto the scales above; measured on 2 December 2026, every font size, spacing value, radius, shadow and breakpoint is on them except these, which are deliberate:
 
 - The dataset page's four step cards go to one row at `min-width: 900px`, a content breakpoint with a comment in the CSS.
 - `.visually-hidden` uses `margin: -1px` and a 1px box, the standard screen-reader-only pattern.
 - `code` on the dataset page is `0.95em`, relative to the text around it.
 - Highlighted search words (`.hit mark`) round their corners by `2px`, so the highlight hugs the word.
+- The page view's fixed paper and ink colours and scan-sized OCR words (§17.2, §17.3).
+
+A new exception needs a comment in the CSS saying why, and a line here.
