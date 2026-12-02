@@ -1344,7 +1344,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_region_s_reading_budget_follows_loc_s_text_and_a_sample_crop_s_does_not() {
-        let mut j = paged(2, None);
+        let mut j = job();
+        j.page_mode = Some(PageMode {
+            regions: Vec::new(),
+            slots: None,
+        });
         let mut budget = |loc: String| {
             j.crops[0].loc_text = loc;
             j.reading_budget(&j.crops[0])
@@ -1356,7 +1360,7 @@ pub(crate) mod tests {
         assert_eq!(budget("é".repeat(100)), 400);
         assert_eq!(budget("a".repeat(MAX_CROP_TEXT)), MAX_CROP_TEXT);
         // A sample crop is not sized by its text.
-        let mut j = job();
+        j.page_mode = None;
         j.crops[0].loc_text = "a".into();
         assert_eq!(j.reading_budget(&j.crops[0]), MAX_CROP_TEXT);
     }
