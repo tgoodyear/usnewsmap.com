@@ -324,6 +324,23 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "branching"):
             batch.owned_records(self.config, [parent, child, branch])
 
+    def test_a_retry_lineage_of_a_page_outside_the_allocation_is_refused(self):
+        # #1981: on 14 Nov a drain plan with no claims was given twelve retry children (and
+        # their parents, written back from an archive). The refusal is the allocation check,
+        # whatever the child's image: a plan owns journals only of pages it holds.
+        page = self.config["pages"][0]["page"]
+        parent = record(page, 1, "failed")
+        child = record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0,
+                          "app_version_num": 27}
+        self.config["pages"] = []  # what a queue-fed plan restores from no claims
+        for image in (self.config["image"], "sha256:" + "b" * 64):
+            child["job"]["engine"]["image"] = image
+            for rows in ([parent, child], [child], [parent]):
+                with self.assertRaisesRegex(ValueError, "different allocation/image"):
+                    batch.owned_records(self.config, rows)
+
     def test_the_bridge_reported_existing_workunit_cap_applies(self):
         # Finished workunits stay in the database for delete_delay_hours, so the bridge reports
         # its own existing-workunit cap (#1483); the controller checks and warns against it.
