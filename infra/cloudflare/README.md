@@ -79,9 +79,6 @@ State is in the R2 bucket `usnm-tfstate`.
    (`imports.tf`, which looks their ids up), and should change nothing else. If it stops on rules no file
    names, copy them in as above.
 
-Once the first apply has gone through, `scripts/onprem/serving/apply-cache-rules.py` is no longer needed,
-and running it would only be undone by the next apply.
-
 ### Locally
 
 With the token in `CLOUDFLARE_API_TOKEN`, its id in `TOKEN_ID`, the account id in `ACCOUNT` and the home
