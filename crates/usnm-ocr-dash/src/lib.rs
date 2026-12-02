@@ -680,6 +680,7 @@ mod tests {
             "collection",
             "feeder_allocation",
             "controller_cap",
+            "general_admission",
         ]
         .map(|code| {
             let mut check = serde_json::json!({
@@ -703,6 +704,10 @@ mod tests {
                 check["state"] = "firing".into();
                 check["cap"] = "dispatch_journals".into();
                 check["percent"] = 96.1.into();
+            } else if code == "general_admission" {
+                check["state"] = "firing".into();
+                check["reason"] = "closed_without_journal".into();
+                check["plan_classes"] = serde_json::json!(["intel_vulkan_8b"]);
             } else if code == "controller_tick" {
                 // Firing on the hourly count across a good tick: a reason, no repeats.
                 check["state"] = "firing".into();
@@ -728,6 +733,7 @@ mod tests {
         assert!(html.contains("not guaranteed scheduler dispatch"));
         assert!(html.contains("gpu_memory_packing"));
         assert!(html.contains("registry_changed: app IDs 3, 7"));
+        assert!(html.contains("closed_without_journal: intel_vulkan_8b"));
         assert!(html.contains("dispatch_journals at 96.1% (alert at 85%)"));
         assert!(html.contains("waits on source:server"));
         assert!(html.contains("handoff_failed"));

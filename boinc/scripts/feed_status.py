@@ -60,6 +60,9 @@ TICK_TREND_MIN_TICKS = 2
 TICK_FAILURE_SAME_S = 60
 # The same drift across two five-minute guard runs: the refresh runbook's first condition (#1462).
 FEEDER_DRIFT_HOLD_S = 10 * 60
+# A generally admitted class found bounded with no journal of it (#1715). The cohort tool writes its
+# journal just before the policy, and a refresh rewrites the policy in place, so two reads agree first.
+ADMISSION_CLOSED_HOLD_S = 10 * 60
 # The native Qwen cohort controller (#1441): its timer runs every minute.
 COHORT_STALL_S = 15 * 60          # no completed run at all
 COHORT_REPORT_MAX_AGE_S = 30 * 60  # runs complete but none reports (the step lock stays busy)
@@ -112,7 +115,7 @@ DRILL_MAX_AGE_S = 35 * 86400      # a monthly drill, with a few days of slack
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
-                "gpu_shortage", "feeder_allocation")),
+                "gpu_shortage", "feeder_allocation", "general_admission")),
     ("controller", ("controller_tick", "plan_discovery") + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
@@ -450,6 +453,14 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
         check("feeder_allocation", drift, FEEDER_DRIFT_HOLD_S,
               generation=guard["reason"] + ":" + ",".join(map(str, guard["app_ids"])),
               reason=guard["reason"], app_ids=guard["app_ids"])
+    admission = facts.get("general_admission")
+    if admission is not None:
+        # Opt-in (#1715): a class the newest cohort journal left generally admitted that the policy
+        # now bounds or lacks. An unreadable journal is unknown.
+        closed = {"match": False, "closed": True}.get(admission["status"])
+        check("general_admission", closed, ADMISSION_CLOSED_HOLD_S,
+              generation=admission["reason"] + ":" + ",".join(admission["plan_classes"]),
+              reason=admission["reason"], plan_classes=admission["plan_classes"])
     errors = [e for e in facts.get("errors", []) if not (excused and e == "controller")]
     unknown = errors or [c["code"] for c in checks if c["state"] == "unknown"
                          and not (excused and c["code"] in ("controller_tick", *CONTROLLER_SIGNAL_CHECKS))]
