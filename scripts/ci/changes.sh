@@ -53,7 +53,7 @@
 # of the dashboard crate, the API's site presentation (src/site.rs and
 # src/site/), and web/ but for web/public/, web/src/examples.json and shell
 # scripts, which scripts read.
-# queue: the live PostgreSQL + pgmq job: the crates usnm-store and usnm-state
+# queue: the live PostgreSQL + pgmq job: the crates usnm-store, usnm-state and usnm-ocr-worker
 # depend on, and the schemas and fixtures of the queue and quality databases.
 # images: the image job's matrix, a JSON list. A pull request builds only the
 # images whose own inputs changed (image_api, image_ingest, image_ja_ocr below);
@@ -253,8 +253,9 @@ image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/c
 rust="$rust|^boinc/images/server/bridge-job\.sh$|^scripts/ci/rust-test-times\.py$"
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
-# loader (#962). No crate reads these scripts, so they are not the rust job's.
-queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality)/)'
+# loader (#962), and usnm-ocr-worker's fetch queue against its schema (#1413). No crate reads
+# these scripts, so they are not the rust job's.
+queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/)'
 # The profile lock and the NDLOCR-Lite pins it hashes: `routes check`'s
 # tests read them (#1481).
 rust="$rust|^ocr/engines/(profiles|ndlocr-lite/models)\.lock$"
@@ -495,7 +496,7 @@ narrow quickwit_pipeline usnm-ingest
 narrow image usnm-api usnm-ingest
 narrow_release image_api usnm-api
 narrow_release image_ingest usnm-ingest
-narrow queue usnm-store usnm-state
+narrow queue usnm-store usnm-state usnm-ocr-worker
 narrow e2e usnm-api
 narrow_release ocr_worker usnm-ocr-worker
 narrow_release ocr_dash usnm-ocr-dash

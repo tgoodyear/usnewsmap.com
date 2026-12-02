@@ -9,15 +9,21 @@
 //! then does it get its final name. [`Engine`] does one download; [`run::run`]
 //! works through a [`JobStore`] with a set number of workers.
 //!
-//! Two things are behind interfaces, so they can move off local files without
+//! Two things are behind interfaces, so where they live can change without
 //! this code changing: request budgets ([`Budget`], from [`Budgets`]) and job
-//! and per-file state ([`JobStore`]). Paths, hosts and limits all come from
-//! the caller's options and the policies.
+//! and per-file state ([`JobStore`]). Each has two homes: local files
+//! ([`FileBudgets`], [`FileJobs`]) and PostgreSQL ([`PgBudgets`], [`PgJobs`]),
+//! where any host can see them and a lost container loses nothing. Paths,
+//! hosts and limits all come from the caller's options and the policies.
 
 mod budget;
 mod daily;
 mod engine;
 mod job;
+mod pg;
+mod pgjobs;
+#[cfg(test)]
+mod pgtests;
 mod policy;
 pub mod run;
 #[cfg(test)]
@@ -27,6 +33,8 @@ pub use budget::{Budget, Budgets, FileBudgets};
 pub use daily::{ByteLedger, Clock, DailyBytes, FileLedger, MemoryLedger};
 pub use engine::{set_aside, Engine, EngineOptions, Fail, Got, Reservation};
 pub use job::{Attempt, FileJobs, HeldBack, Job, JobStore, Status};
+pub use pg::{Db, PgBudget, PgBudgets};
+pub use pgjobs::{NewJob, PgJobs, QueueOptions};
 pub use policy::{Policies, Policy, PushBack, ServingProbe, GHN, LOC};
 
 /// A URL for logs and errors: no query, which on a CDN redirect holds a signature.
