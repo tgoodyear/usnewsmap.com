@@ -1544,11 +1544,15 @@ enum Step {
     Computed,
 }
 
+/// What a test runs between a unit's steps.
+#[cfg(test)]
+type BetweenHook = Box<dyn FnMut(Step)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests rewrite a unit's inputs between the steps of its collection, as a run without the
     /// step lock may find them.
-    static TEST_BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut(Step)>>> =
+    static TEST_BETWEEN: std::cell::RefCell<Option<BetweenHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
