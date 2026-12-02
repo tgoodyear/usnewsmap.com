@@ -1299,13 +1299,19 @@ select {
 /* "Browse examples by era" below the home page's cards (BrowseExamples.tsx):
    closed by default; opened, one era's examples at a time. */
 .browse-examples {
-  margin-top: 4px;
+  margin-top: 32px;
+  border-top: 1px solid var(--line);
 }
+/* A section header, not a second text link under "Show more examples":
+   ink-coloured, full width, with the chevron at the far end. */
 .browse-examples summary {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  min-height: 24px;
-  color: var(--accent);
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  font-weight: 600;
+  color: var(--ink);
   cursor: pointer;
   list-style: none;
 }
@@ -1314,25 +1320,27 @@ select {
 }
 .browse-examples summary::after {
   content: "";
-  width: 0.4em;
-  height: 0.4em;
-  margin: 0 0 0.2em 0.5em;
-  border-right: 2px solid currentColor;
-  border-bottom: 2px solid currentColor;
+  flex: none;
+  width: 0.5em;
+  height: 0.5em;
+  margin: 0 4px 0.25em 0;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
   transform: rotate(45deg);
 }
 .browse-examples[open] summary::after {
-  margin-bottom: -0.2em;
+  margin-bottom: -0.25em;
   transform: rotate(225deg);
 }
-.browse-examples summary:hover {
-  text-decoration: underline;
+.browse-examples summary:hover,
+.browse-examples summary:focus-visible {
+  color: var(--accent);
 }
 .browse-examples__eras {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 12px 0;
+  margin: 4px 0 16px;
 }
 .browse-examples__eras button {
   min-height: 28px;
