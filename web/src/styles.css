@@ -139,7 +139,7 @@ select {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--gap);
-  padding: 10px 16px;
+  padding: 8px 16px;
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
@@ -235,7 +235,7 @@ select {
   align-items: center;
   gap: 8px;
   max-width: calc(100vw - 32px);
-  padding: 10px 12px;
+  padding: 12px;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);
@@ -249,7 +249,7 @@ select {
   flex: 1 0 100%;
   order: 100;
   margin: 0;
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   color: var(--muted);
 }
 /* Last on wide screens, after the Options button; next to the box on phones. */
@@ -290,7 +290,7 @@ select {
 }
 .date-field__text {
   width: 9em;
-  padding-right: 34px;
+  padding-right: 32px;
 }
 .date-field__text[aria-invalid="true"] {
   border-color: var(--danger);
@@ -336,7 +336,7 @@ select {
 }
 .search__error {
   margin: 0;
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   color: var(--danger);
 }
 .search__state input {
@@ -476,7 +476,7 @@ select {
 .papers-filter__detail {
   display: block;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
 }
 .papers-filter__chosen li {
   padding: 6px 0;
@@ -491,8 +491,8 @@ select {
 }
 
 .notice {
-  margin: 10px 16px;
-  padding: 10px 14px;
+  margin: 12px 16px;
+  padding: 12px 16px;
   border-radius: var(--radius);
   background: var(--panel);
   border: 1px solid var(--line);
@@ -503,7 +503,7 @@ select {
 }
 /* A newspaper's pages without a search word (#274), under the search form. */
 .paper-pages {
-  margin: 10px 16px;
+  margin: 12px 16px;
   padding: 12px 16px;
   max-height: 70vh;
   overflow-y: auto;
@@ -567,7 +567,7 @@ select {
 }
 .example span {
   color: var(--muted);
-  font-size: 0.92rem;
+  font-size: 0.9rem;
 }
 .examples__more {
   margin: 0;
@@ -669,7 +669,7 @@ select {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   text-align: center;
   margin: 48px auto;
   padding: 24px 16px;
@@ -712,7 +712,7 @@ select {
 }
 .share-status {
   max-width: 14em;
-  font-size: 0.75rem;
+  font-size: 0.8rem;
   color: var(--muted);
 }
 .share-status:empty {
@@ -769,7 +769,7 @@ select {
 .segmented button {
   border: 0;
   background: var(--panel);
-  padding: 6px 14px;
+  padding: 6px 12px;
   min-height: 36px;
   cursor: pointer;
 }
@@ -831,8 +831,8 @@ select {
   color: var(--ink);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 4px 10px;
-  font-size: 0.85rem;
+  padding: 4px 8px;
+  font-size: 0.9rem;
   font-weight: 400;
   line-height: 1.45;
   white-space: normal;
@@ -903,7 +903,7 @@ select {
   border: 1px solid var(--line);
   border-radius: var(--radius);
   padding: 4px 8px;
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   white-space: nowrap;
 }
 .map-tooltip--wrap {
@@ -922,7 +922,7 @@ select {
   left: 12px;
   bottom: 12px;
   z-index: 1;
-  padding: 8px 10px;
+  padding: 8px 12px;
   font-size: 0.8rem;
   background: var(--panel);
   border: 1px solid var(--line);
@@ -968,7 +968,7 @@ select {
   display: flex;
   justify-content: space-between;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
 }
 .legend__ticks span {
@@ -1001,7 +1001,7 @@ select {
   padding-left: 1.4em;
 }
 .skew-list li {
-  padding: 3px 0;
+  padding: 4px 0;
 }
 .skew-list__value {
   color: var(--muted);
@@ -1011,7 +1011,7 @@ select {
 .skew-list__lang {
   display: block;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
 }
 .info-button {
   display: inline-flex;
@@ -1045,7 +1045,7 @@ select {
 .info-tip {
   display: block;
   margin: 6px 0 2px;
-  padding: 8px 10px;
+  padding: 8px 12px;
   max-width: 34em;
   line-height: 1.4;
   color: var(--ink);
@@ -1067,12 +1067,12 @@ select {
   margin: 4px 0;
 }
 .skew-list__note {
-  margin-top: 14px;
+  margin-top: 16px;
 }
 /* Under each Clearest differences and Pages list: how many there are, and Show more / Show fewer. */
 .skew-list__count {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   margin: 4px 0 0;
 }
 .skew-list__more {
@@ -1138,8 +1138,8 @@ select {
   width: auto;
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
 }
 .panel__toggle {
   white-space: nowrap;
@@ -1157,11 +1157,11 @@ select {
   margin: 0;
 }
 .hit {
-  padding: 10px 0;
+  padding: 12px 0;
   border-top: 1px solid var(--line);
 }
 .hit__meta {
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   color: var(--muted);
 }
 .hit__snippet {
@@ -1171,7 +1171,7 @@ select {
 .hit__demo {
   margin: 0;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   font-style: italic;
 }
 .hit mark {
@@ -1196,7 +1196,7 @@ select {
 .places td,
 .papers th,
 .papers td {
-  padding: 8px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
   text-align: left;
 }
@@ -1221,7 +1221,7 @@ select {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 10px 0;
+  margin: 12px 0;
 }
 .mix {
   color: var(--muted);
@@ -1457,11 +1457,11 @@ select {
   line-height: 1.55;
 }
 .privacy h1 {
-  font-size: clamp(1.4rem, 3vw, 1.9rem);
+  font-size: clamp(1.6rem, 4vw, 2.4rem);
   margin: 8px 0 4px;
 }
 .privacy h2 {
-  font-size: 1.15rem;
+  font-size: 1.1rem;
   margin: 22px 0 6px;
 }
 .privacy ul {
@@ -1480,29 +1480,29 @@ select {
   flex: 1;
 }
 .status h1 {
-  font-size: clamp(1.4rem, 3vw, 1.9rem);
+  font-size: clamp(1.6rem, 4vw, 2.4rem);
   margin: 8px 0 12px;
 }
 .status h2 {
   font-size: 1.25rem;
-  margin: 0 0 10px;
+  margin: 0 0 12px;
 }
 .status h3 {
   font-size: 1rem;
-  margin: 18px 0 8px;
+  margin: 16px 0 8px;
 }
 .status .notice {
-  margin: 10px 0;
+  margin: 12px 0;
 }
 .status-section {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 14px 16px;
+  padding: 16px;
   margin: 16px 0;
 }
 .status-lead {
-  font-size: 1.05rem;
+  font-size: 1.1rem;
   margin: 4px 0 8px;
 }
 .status-meta,
@@ -1517,7 +1517,7 @@ select {
   align-items: center;
   gap: 6px;
   margin: 0;
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-radius: var(--radius);
   border: 1px solid var(--line);
   background: var(--panel);
@@ -1550,7 +1550,7 @@ select {
 .badge {
   display: inline-block;
   padding: 0 6px;
-  border-radius: 4px;
+  border-radius: var(--radius);
   font-size: 0.8rem;
   font-weight: 600;
   border: 1px solid currentColor;
@@ -1575,7 +1575,7 @@ select {
 }
 .progress {
   height: 14px;
-  border-radius: 7px;
+  border-radius: 999px;
   background: color-mix(in srgb, var(--line) 70%, transparent);
   overflow: hidden;
   margin: 6px 0 12px;
@@ -1583,7 +1583,7 @@ select {
 .progress__fill {
   height: 100%;
   background: var(--accent);
-  border-radius: 7px;
+  border-radius: 999px;
   transition: width 300ms;
 }
 .stats {
@@ -1598,7 +1598,7 @@ select {
 }
 .stats dt {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
 }
 .stats dd {
   margin: 2px 0 0;
@@ -1607,7 +1607,7 @@ select {
 }
 .table-scroll {
   overflow-x: auto;
-  margin: 10px 0;
+  margin: 12px 0;
 }
 .status-table caption {
   text-align: left;
@@ -1631,7 +1631,7 @@ select {
   display: inline-block;
   max-width: 40ch;
   overflow-wrap: anywhere;
-  font-size: 0.88rem;
+  font-size: 0.9rem;
 }
 .status details.status-error {
   margin: 0;
@@ -1696,7 +1696,7 @@ details.status-error > summary {
   background: var(--bg);
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  padding: 10px;
+  padding: 12px;
   font-size: 0.8rem;
 }
 /* Status page: "Right now", the headline and the four steps. */
@@ -1727,24 +1727,24 @@ details.status-error > summary {
   line-height: 1.45;
 }
 .status-headline__text {
-  font-size: 1.2rem;
+  font-size: 1.25rem;
 }
 .status-subsection {
-  margin: 18px 0 0;
+  margin: 16px 0 0;
 }
 .steps {
   list-style: none;
   margin: 0;
   padding: 0;
   display: grid;
-  gap: 10px;
+  gap: 12px;
 }
 .step {
   display: grid;
   grid-template-columns: 2.2em 1fr;
-  gap: 10px;
+  gap: 12px;
   align-items: start;
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
 }
@@ -1784,13 +1784,13 @@ details.status-error > summary {
 .step__explain {
   margin: 0;
   color: var(--muted);
-  font-size: 0.92rem;
+  font-size: 0.9rem;
   line-height: 1.45;
 }
 .step-badge {
   display: inline-block;
   padding: 0 6px;
-  border-radius: 4px;
+  border-radius: var(--radius);
   font-size: 0.8rem;
   font-weight: 700;
   border: 1px solid currentColor;
@@ -1858,6 +1858,8 @@ details.status-error > summary {
     margin-bottom: 8px;
   }
 }
+/* A content breakpoint, not one of the two layout ones (640px, 1100px): the
+   four step cards need about 900px to sit in one row without wrapping. */
 @media (min-width: 900px) {
   .steps {
     grid-template-columns: repeat(4, 1fr);
@@ -1877,17 +1879,17 @@ details.status-error > summary {
 }
 @media (max-width: 640px) {
   .status {
-    padding: 10px;
+    padding: 12px;
   }
   .status-section {
-    padding: 10px;
+    padding: 12px;
   }
   .throughput__axis span:nth-child(2) {
     display: none;
   }
   /* The pages tables fit a phone's width: tighter cells, headers may wrap. */
   .pages-table {
-    font-size: 0.88rem;
+    font-size: 0.9rem;
   }
   .pages-table th,
   .pages-table td {
@@ -1905,7 +1907,7 @@ details.status-error > summary {
 .ocr-credit dt {
   font-weight: 600;
 }
-@media (min-width: 801px) {
+@media (min-width: 641px) {
   .states-legend {
     /* Keep the navigation controls clear even when the map is short. */
     max-height: calc(100% - 84px);
@@ -1950,7 +1952,7 @@ details.status-error > summary {
   font-size: 1rem;
 }
 .states-panel p {
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   max-width: 35rem;
 }
 .map-state-tip,
@@ -1962,7 +1964,7 @@ details.status-error > summary {
   color: var(--ink);
   border: 1px solid var(--ink);
   max-width: min(280px, 100%);
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   pointer-events: none;
 }
 .map-state-tip--pinned {
@@ -2107,7 +2109,7 @@ details.status-error > summary {
   border-radius: var(--radius);
   background: var(--panel);
   color: var(--ink);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 0.15);
 }
 .pv-popover p {
   margin: 0 0 0.5rem;
