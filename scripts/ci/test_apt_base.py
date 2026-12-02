@@ -187,7 +187,7 @@ class Script(unittest.TestCase):
         self.assertRegex(same, r"^[0-9a-f]{64}\n$")
         self.assertEqual(recipe("qwen", ("Containerfile", "# procps for the diagnostics", "# procps")), same)
         self.assertEqual(recipe("qwen", ("Containerfile", "COPY . .", "COPY  . .")), same)
-        self.assertNotEqual(recipe("qwen", ("Containerfile", '"$SNAPSHOT" procps', '"$SNAPSHOT" procps curl')), same)
+        self.assertNotEqual(recipe("qwen", ("Containerfile", '--packages "procps"', '--packages "procps curl"')), same)
         self.assertNotEqual(recipe("qwen", ("Containerfile", "ARG LLAMA_DIGEST=sha256:", "ARG LLAMA_DIGEST=sha256:0")), same)
         self.assertNotEqual(recipe("qwen", ("../apt-ubuntu-snapshot.sh", "main universe", "main")), same)
         same = recipe("surya")
@@ -245,7 +245,7 @@ class Containerfiles(unittest.TestCase):
                     continue
                 with self.subTest(app=app, stage=name):
                     self.assertNotIn("apt-get", body)
-                    self.assertIn('RUN /usr/local/sbin/apt-ubuntu-snapshot.sh "$SNAPSHOT" ', body)
+                    self.assertIn('RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "', body)
         script = INSTALL.read_text()
         self.assertIn("https://snapshot.ubuntu.com/ubuntu/$snapshot ", script)
         # Only the snapshot's sources are read, so the live archive isn't contacted.

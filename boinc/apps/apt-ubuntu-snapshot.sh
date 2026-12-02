@@ -2,22 +2,28 @@
 # Installs Ubuntu packages from one snapshot.ubuntu.com timestamp, for the apt-* stages of the
 # usnm_qwen and usnm_surya images (#1683), whose llama.cpp bases are Ubuntu.
 #
-#   apt-ubuntu-snapshot.sh SNAPSHOT PACKAGE...
+#   apt-ubuntu-snapshot.sh --snapshot SNAPSHOT --packages "PACKAGE ..."
 #
-# SNAPSHOT is a timestamp such as 20261101T000000Z. Only the snapshot is read: the base's own
+# SNAPSHOT is a timestamp such as 20261101T000000Z; the packages are one space-separated list. Only the snapshot is read: the base's own
 # sources (Ubuntu's live archive, and NVIDIA's repository on the CUDA base) are left as they are
 # and not contacted, so the same stage installs the same package versions on any day. apt checks
 # the snapshot's signed Release files with Ubuntu's archive key, which the base carries. The
 # sources are kept in /etc/apt/usnm-snapshot.list, outside sources.list.d, so they record the
 # snapshot without becoming a source of the finished image; the final stages check that file.
 set -eu
-snapshot=$1
-shift
+snapshot= packages=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --snapshot) snapshot=${2:-}; shift 2 ;;
+    --packages) packages=${2:-}; shift 2 ;;
+    *) echo "apt-ubuntu-snapshot.sh: unknown argument '$1' (--snapshot SNAPSHOT --packages \"PACKAGE ...\")" >&2; exit 1 ;;
+  esac
+done
 case $snapshot in
   [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
   *) echo "apt-ubuntu-snapshot.sh: SNAPSHOT must look like 20261101T000000Z, not '$snapshot'" >&2; exit 1 ;;
 esac
-[ $# -gt 0 ] || { echo "apt-ubuntu-snapshot.sh: no packages" >&2; exit 1; }
+[ -n "$packages" ] || { echo "apt-ubuntu-snapshot.sh: no packages" >&2; exit 1; }
 . /etc/os-release
 [ "${ID:-}" = ubuntu ] && [ -n "${VERSION_CODENAME:-}" ] ||
   { echo "apt-ubuntu-snapshot.sh: the base is not Ubuntu (ID=${ID:-})" >&2; exit 1; }
@@ -33,5 +39,7 @@ apt() {
     -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 "$@"
 }
 apt update
-apt install -y --no-install-recommends "$@"
+# The list is split into words on purpose.
+# shellcheck disable=SC2086
+apt install -y --no-install-recommends $packages
 rm -rf /var/lib/apt/lists/*

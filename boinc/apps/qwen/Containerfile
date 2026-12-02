@@ -32,7 +32,7 @@ FROM ghcr.io/ggml-org/llama.cpp:server-cuda@${LLAMA_DIGEST} AS apt-qwen
 ARG SNAPSHOT
 LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
 COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
-RUN /usr/local/sbin/apt-ubuntu-snapshot.sh "$SNAPSHOT" procps
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "procps"
 
 FROM rust:1-bookworm AS build
 ARG BUILD_JOBS=2

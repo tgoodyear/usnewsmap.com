@@ -63,7 +63,7 @@ ARG SNAPSHOT
 LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
 ENV USNM_SURYA_LLAMA_IMAGE=${LLAMA_DIGEST} USNM_SURYA_BACKEND=cuda
 COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
-RUN /usr/local/sbin/apt-ubuntu-snapshot.sh "$SNAPSHOT" python3 python3-venv libgl1 libglib2.0-0 procps
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "python3 python3-venv libgl1 libglib2.0-0 procps"
 
 FROM ghcr.io/ggml-org/llama.cpp:server-vulkan@${LLAMA_VULKAN_DIGEST} AS apt-surya-vulkan
 ARG LLAMA_VULKAN_DIGEST
@@ -71,7 +71,7 @@ ARG SNAPSHOT
 LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
 ENV USNM_SURYA_LLAMA_IMAGE=${LLAMA_VULKAN_DIGEST} USNM_SURYA_BACKEND=vulkan
 COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
-RUN /usr/local/sbin/apt-ubuntu-snapshot.sh "$SNAPSHOT" python3 python3-venv libgl1 libglib2.0-0 procps
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "python3 python3-venv libgl1 libglib2.0-0 procps"
 
 # Only the chosen variant's base is built or pulled.
 FROM ${SURYA_CUDA_BASE} AS base-cuda
