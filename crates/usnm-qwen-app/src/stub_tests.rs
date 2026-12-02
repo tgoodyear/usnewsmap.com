@@ -261,7 +261,8 @@ fn a_restarted_server_that_answers_with_text_finishes_the_unit() {
 /// A stand-in for page mode. `__MODE__` is `ok` (every request answers after 0.3 s, and the most
 /// requests in flight at once is kept), `oom` (a launch with more than 2 slots dies out of
 /// memory before it is ready), `crash_blank` or `crash_text` (the first launch dies with
-/// requests in flight; the later ones answer blank or with text).
+/// requests in flight; the later ones answer blank or with text) or `long` (the third request's
+/// answer is far longer than any region's LoC text).
 const PAGE_STUB: &str = r#"#!/usr/bin/env python3
 import http.server, json, os, sys, threading, time
 state, mode = "__STATE__", "__MODE__"
@@ -301,6 +302,8 @@ class H(http.server.BaseHTTPRequestHandler):
         time.sleep(0.3)
         blank = mode == "crash_blank" and n > 1
         text, tokens = ("", 0) if blank else ("region text", 4)
+        if mode == "long" and mine == 3:
+            text, tokens = " ".join("word%d" % i for i in range(120)), 240
         out = json.dumps({"choices": [{"message": {"content": text}, "finish_reason": "stop"}], "usage": {"completion_tokens": tokens}}).encode()
         with lock:
             flight -= 1
@@ -493,4 +496,52 @@ fn page_mode_finishes_after_a_crash_when_the_restarted_server_answers() {
     let readings = page_readings(&slot);
     assert_eq!(readings.readings.len(), 6);
     assert!(readings.readings.iter().all(|r| r.text == "region text"));
+}
+
+#[test]
+fn page_mode_fails_a_region_whose_reading_is_over_its_budget_and_reads_the_rest() {
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged_page("long", 9, 3);
+    let job: usnm_ocr_contract::qwen::Job =
+        serde_json::from_slice(&std::fs::read(slot.join(JOB_FILE)).unwrap()).unwrap();
+    // The longest region's LoC text is 45 bytes: none is sized for an answer of about 800 bytes.
+    assert!(job.crops.iter().all(|c| job.reading_budget(c) < 200));
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(slot.join(FINISH_FILE)).unwrap(),
+        "0\n"
+    );
+    assert_eq!(launches(&state), 1);
+    // The unit finished: eight regions read, and the ninth listed as failed alone, with no
+    // reading, cut or whole.
+    let readings = page_readings(&slot);
+    assert_eq!(readings.outcome, Outcome::Ok);
+    assert_eq!(readings.readings.len(), 8);
+    assert!(readings.readings.iter().all(|r| r.text == "region text"));
+    assert_eq!(readings.refused.len(), 1);
+    assert!(job.crops.iter().any(|c| c.id == readings.refused[0]));
+    assert!(!readings
+        .readings
+        .iter()
+        .any(|r| r.id == readings.refused[0]));
+    assert_eq!(readings.diag["crop_errors"], "1");
+    let diag = std::fs::read_to_string(slot.join(DIAG_FILE)).unwrap();
+    assert!(diag.contains("reading over the region's budget"), "{diag}");
+    assert!(
+        diag.contains(&format!("{}: ", readings.refused[0])),
+        "{diag}"
+    );
+    // The result passes the server's own checks.
+    let result: ResultManifest =
+        serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+    assert_eq!((result.read, result.crops), (8, 9));
+    result
+        .check(
+            &std::fs::read(slot.join(READINGS_FILE)).unwrap(),
+            diag.as_bytes(),
+        )
+        .unwrap();
 }

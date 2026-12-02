@@ -860,7 +860,8 @@ fn run_crops(
         let _ = cp.save(work);
         page_slots = Some((end.slots, end.halvings + start_halvings));
         // A deadline or a stop that came after the last reading changes nothing.
-        let all_read = cp.readings.len() == l.job.crops.len();
+        // A region that failed alone is done too.
+        let all_read = cp.readings.len() + cp.crop_errors.len() == l.job.crops.len();
         match end.ending.filter(|_| !all_read) {
             None => {}
             Some(pagemode::Ending::Exit) => outcome = Outcome::Failed,

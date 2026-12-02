@@ -619,6 +619,32 @@ fn worker(sh: &Shared<'_, '_>) {
         match end {
             CropEnd::Done((text, tokens, metadata)) => {
                 let mut cp = sh.cp.lock().unwrap();
+                // The stager sized readings.json for a reading within the region's budget. One
+                // past it fails alone, like a region the server refused: it has no reading, so
+                // LoC's text for it stays, and the rest of the unit is still read.
+                let budget = sh.job.reading_budget(crop);
+                if text.len() > budget {
+                    sh.diag.lock().unwrap().section(
+                        "reading over the region's budget",
+                        &format!(
+                            "{}: {} bytes read, {budget} allowed for {} bytes of LoC text",
+                            crop.id,
+                            text.len(),
+                            crop.loc_text.len()
+                        ),
+                        256,
+                    );
+                    cp.crop_errors.push(crop.id.clone());
+                    cp.run_ms = sh.load_cost_ms + crate::ms(sh.started);
+                    let _ = cp.save(sh.work);
+                    let done = cp.readings.len() + cp.crop_errors.len();
+                    let frac = done as f64 / sh.total.max(1) as f64;
+                    let _ = write_atomic(
+                        &sh.work.join(FRACTION_FILE),
+                        format!("{frac:.4}\n").as_bytes(),
+                    );
+                    continue;
+                }
                 // The readings file is bounded; a page that would not fit is not a success.
                 let reading = Reading {
                     id: crop.id.clone(),
@@ -655,7 +681,8 @@ fn worker(sh: &Shared<'_, '_>) {
                         *p = Some(p.map_or(delta, |p| p.max(delta)));
                     }
                 }
-                let frac = cp.readings.len() as f64 / sh.total.max(1) as f64;
+                let done = cp.readings.len() + cp.crop_errors.len();
+                let frac = done as f64 / sh.total.max(1) as f64;
                 let _ = write_atomic(
                     &sh.work.join(FRACTION_FILE),
                     format!("{frac:.4}\n").as_bytes(),
@@ -702,7 +729,8 @@ pub(crate) struct PageRun<'a> {
 }
 
 /// Reads the regions the checkpoint does not have, `launch.parallel` at a time, longest first.
-/// Readings are added to the checkpoint as they finish, in completion order.
+/// Readings are added to the checkpoint as they finish, in completion order; a region whose
+/// reading is over its budget is added to the checkpoint's crop errors instead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_regions<'a>(
     run: &PageRun<'a>,
@@ -713,7 +741,13 @@ pub(crate) fn read_regions<'a>(
     cp: &mut QwenCheckpoint,
     diag: &mut Diag,
 ) -> PageEnd {
-    let done: BTreeSet<&str> = cp.readings.iter().map(|r| r.id.as_str()).collect();
+    // Read, or failed alone in an earlier run: neither is asked again.
+    let done: BTreeSet<&str> = cp
+        .readings
+        .iter()
+        .map(|r| r.id.as_str())
+        .chain(cp.crop_errors.iter().map(String::as_str))
+        .collect();
     let pending: VecDeque<usize> = longest_first(&run.job.crops, &done).into();
     let have_bytes: usize = cp.readings.iter().map(reading_json_len).sum();
     let sh = Shared {

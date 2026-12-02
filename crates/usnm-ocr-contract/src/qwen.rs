@@ -38,6 +38,13 @@ pub const MAX_PAGE_SLOTS: u32 = 8;
 pub const MAX_DEADLINE_SECS: u32 = 14_400;
 /// One crop's text, LoC's or the model's.
 pub const MAX_CROP_TEXT: usize = 8 * 1024;
+/// How many times longer than LoC's text a page-mode region's reading may be (#2004). The
+/// stager sizes a unit's `readings.json` with it and the worker holds each region to it, so a
+/// unit of short regions whose readings run long cannot pass [`MAX_READINGS`]. A sample crop
+/// may reach [`MAX_CROP_TEXT`], which 1,024 regions would pass many times over.
+pub const PAGE_READING_GROWTH: usize = 2;
+/// The shortest budget a page-mode region's reading has, in bytes.
+pub const PAGE_READING_FLOOR: usize = 64;
 /// The transcription request version new jobs are staged with. A job's
 /// `prompt_version` fixes the whole request a reading is made with: the
 /// prompt text and how the crop is encoded for the model.
@@ -374,6 +381,19 @@ impl Job {
         let name = self.model.as_deref()?;
         self.engine.models.iter().find(|m| m.name == name)
     }
+    /// The most UTF-8 bytes a crop's reading may be. A page-mode region's follows LoC's text
+    /// for it ([`PAGE_READING_GROWTH`] times as long, [`PAGE_READING_FLOOR`] at least); any
+    /// other crop's is [`MAX_CROP_TEXT`], which bounds both.
+    pub fn reading_budget(&self, crop: &Crop) -> usize {
+        if self.page_mode.is_some() {
+            crop.loc_text
+                .len()
+                .saturating_mul(PAGE_READING_GROWTH)
+                .clamp(PAGE_READING_FLOOR, MAX_CROP_TEXT)
+        } else {
+            MAX_CROP_TEXT
+        }
+    }
     /// Output tokens a crop may use: the request version's fixed cap when it
     /// has one, else the job's allowance by crop area.
     pub fn max_tokens(&self, crop: &Crop) -> u32 {
@@ -633,7 +653,8 @@ pub struct Readings {
     pub prompt_version: u32,
     pub readings: Vec<Reading>,
     /// Crops that failed alone (#2168): the live server refused the request (a 4xx, such as one
-    /// past the context) or the crop could not be cut. They have no reading; a finished
+    /// past the context), the crop could not be cut, or a page-mode region's reading was over
+    /// its budget ([`Job::reading_budget`], #2004). They have no reading; a finished
     /// (`ok`) result lists every crop it did not read here, so its readings and these add up to
     /// the job's crops. Absent (empty) in every result before this, and in every result whose
     /// crops were all read.
@@ -1319,6 +1340,25 @@ pub(crate) mod tests {
         });
         j.crops.truncate(1);
         assert!(reid(j).validate().is_err());
+    }
+
+    #[test]
+    fn a_region_s_reading_budget_follows_loc_s_text_and_a_sample_crop_s_does_not() {
+        let mut j = paged(2, None);
+        let mut budget = |loc: String| {
+            j.crops[0].loc_text = loc;
+            j.reading_budget(&j.crops[0])
+        };
+        // Twice LoC's bytes, 64 at least, and never past what any reading may be.
+        assert_eq!(budget(String::new()), PAGE_READING_FLOOR);
+        assert_eq!(budget("a".repeat(32)), 64);
+        assert_eq!(budget("a".repeat(100)), 200);
+        assert_eq!(budget("é".repeat(100)), 400);
+        assert_eq!(budget("a".repeat(MAX_CROP_TEXT)), MAX_CROP_TEXT);
+        // A sample crop is not sized by its text.
+        let mut j = job();
+        j.crops[0].loc_text = "a".into();
+        assert_eq!(j.reading_budget(&j.crops[0]), MAX_CROP_TEXT);
     }
 
     #[test]

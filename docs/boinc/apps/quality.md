@@ -985,6 +985,8 @@ The throughput was measured with one request in flight (`--parallel 1`, one crop
 
 **Regions.** A region is one LoC `TextBlock`, so the page keeps LoC's geometry and reading order and the model never has to find lines itself. A block over 1,500 LoC characters (about half of Xiaomi's 2,048 output tokens) is split at line boundaries, as is one whose box passes the pixel cap, and a block under 3 characters keeps LoC's text. The CPU class is not used for page mode: at about 20 seconds a crop on three threads, a page of a few hundred regions would take hours. Intel GPUs stay excluded.
 
+**Reading budget (#2004).** A region's reading may be at most twice the UTF-8 bytes of LoC's text for it, 64 bytes at least and 8 KiB at most (`Job::reading_budget` in `crates/usnm-ocr-contract/src/qwen.rs`). The stager sizes a unit's `readings.json` with that budget, which is how 1,024 regions stay under the 4 MiB limit. The client holds each region to it: a reading over its budget is not cut. The region fails alone, as a crop the server refuses does (#2168): it has no reading, its id is in the readings' `refused` list and the diagnostics say how long the reading was, and the rest of the unit is read and returned as `ok`. A region with no reading keeps LoC's text. App versions built before this change don't apply the budget; they fail the whole unit only when `readings.json` as a whole would not fit.
+
 **Parallel slots.** A task holds one GPU and runs one llama-server on it with several slots, so the server batches the decoding of up to 8 regions at once. BOINC's several-tasks-per-GPU setting is not used, since each task would load its own copy of the weights. The client picks the slot count when the server starts from the GPU's free memory:
 
 ```
