@@ -100,12 +100,12 @@
     "view": { "bucket": "month", "from": "1838-01-01", "q": "Mormon*", "to": "1858-12-31" }
   },
   {
-    "aggregate": "q=sucre&mode=phrase&from=1840-01-01&to=1860-12-31&bucket=month&lang=fre",
+    "aggregate": "q=sucre%7Eocr&from=1840-01-01&to=1860-12-31&bucket=month&lang=fre",
     "blurb": "Sucre, French for sugar, in Louisiana's French and bilingual papers.",
     "era": "1828-1860",
     "id": "sucre-louisiana-french",
     "title": "Sucre in French papers",
-    "view": { "bucket": "month", "from": "1840-01-01", "lang": ["fre"], "q": "sucre", "to": "1860-12-31" }
+    "view": { "bucket": "month", "from": "1840-01-01", "lang": ["fre"], "q": "sucre~ocr", "to": "1860-12-31" }
   },
   {
     "aggregate": "q=California+AND+%28%22gold+diggings%22+OR+%22gold+region%22+OR+%22gold+mines%22+OR+%22gold+mine%22%29&from=1848-01-01&to=1850-12-31&bucket=week",
@@ -121,7 +121,7 @@
     }
   },
   {
-    "aggregate": "q=Sklaverei+OR+Sclaverei+OR+Selaverei&from=1850-01-01&to=1860-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Sklaverei%7Eocr+OR+Sclaverei%7Eocr+OR+Selaverei%7Eocr&from=1850-01-01&to=1860-12-31&bucket=month&lang=ger",
     "blurb": "Sklaverei, German for slavery, in German-language papers from Baltimore to Minnesota.",
     "era": "1828-1860",
     "id": "sklaverei-german",
@@ -130,7 +130,7 @@
       "bucket": "month",
       "from": "1850-01-01",
       "lang": ["ger"],
-      "q": "Sklaverei OR Sclaverei OR Selaverei",
+      "q": "Sklaverei~ocr OR Sclaverei~ocr OR Selaverei~ocr",
       "to": "1860-12-31"
     }
   },
@@ -167,12 +167,12 @@
     "view": { "bucket": "week", "from": "1861-07-01", "q": "\"Bull Run\" OR Manassas", "to": "1862-12-31" }
   },
   {
-    "aggregate": "q=Antietam+OR+Sharpsburg&from=1862-09-01&to=1863-03-31&bucket=week",
+    "aggregate": "q=Antietam%7Eocr+OR+Sharpsburg%7Eocr&from=1862-09-01&to=1863-03-31&bucket=week",
     "blurb": "September 17, 1862, in Maryland: the bloodiest single day of the war.",
     "era": "1860-1865",
     "id": "antietam",
     "title": "Antietam, 1862",
-    "view": { "bucket": "week", "from": "1862-09-01", "q": "Antietam OR Sharpsburg", "to": "1863-03-31" }
+    "view": { "bucket": "week", "from": "1862-09-01", "q": "Antietam~ocr OR Sharpsburg~ocr", "to": "1863-03-31" }
   },
   {
     "aggregate": "q=Gettysburg&mode=phrase&from=1863-01-01&to=1863-12-31&bucket=week",
@@ -191,12 +191,12 @@
     "view": { "bucket": "week", "from": "1862-09-01", "q": "\"emancipation proclamation\"", "to": "1863-12-31" }
   },
   {
-    "aggregate": "q=Andersonville&mode=phrase&from=1864-01-01&to=1866-06-30&bucket=month",
+    "aggregate": "q=Andersonville%7Eocr&from=1864-01-01&to=1866-06-30&bucket=month",
     "blurb": "The Confederate prison camp in Georgia, and its commandant's trial in 1865.",
     "era": "1860-1865",
     "id": "andersonville",
     "title": "Andersonville prison",
-    "view": { "bucket": "month", "from": "1864-01-01", "q": "Andersonville", "to": "1866-06-30" }
+    "view": { "bucket": "month", "from": "1864-01-01", "q": "Andersonville~ocr", "to": "1866-06-30" }
   },
   {
     "aggregate": "q=%22Wilkes+Booth%22&from=1865-04-01&to=1865-12-31&bucket=week",
@@ -231,12 +231,17 @@
     "view": { "bucket": "month", "from": "1861-05-01", "q": "\"contraband of war\" OR contrabands", "to": "1865-12-31" }
   },
   {
-    "aggregate": "q=Monitor+AND+%28Merrimac+OR+Merrimack%29&from=1862-01-01&to=1862-12-31&bucket=week",
+    "aggregate": "q=Monitor%7Eocr+AND+%28Merrimac%7Eocr+OR+Merrimack%7Eocr%29&from=1862-01-01&to=1862-12-31&bucket=week",
     "blurb": "The first battle between ironclad warships, fought at Hampton Roads in March 1862.",
     "era": "1860-1865",
     "id": "monitor-merrimac",
     "title": "Monitor and Virginia, 1862",
-    "view": { "bucket": "week", "from": "1862-01-01", "q": "Monitor AND (Merrimac OR Merrimack)", "to": "1862-12-31" }
+    "view": {
+      "bucket": "week",
+      "from": "1862-01-01",
+      "q": "Monitor~ocr AND (Merrimac~ocr OR Merrimack~ocr)",
+      "to": "1862-12-31"
+    }
   },
   {
     "aggregate": "q=copperhead*&from=1862-06-01&to=1865-06-30&bucket=month",
@@ -247,12 +252,12 @@
     "view": { "bucket": "month", "from": "1862-06-01", "q": "copperhead*", "to": "1865-06-30" }
   },
   {
-    "aggregate": "q=Vicksburg&mode=phrase&from=1862-06-01&to=1863-12-31&bucket=week",
+    "aggregate": "q=Vicksburg%7Eocr&from=1862-06-01&to=1863-12-31&bucket=week",
     "blurb": "The Union campaign and siege that took the Mississippi River city in July 1863.",
     "era": "1860-1865",
     "id": "vicksburg",
     "title": "Vicksburg, 1863",
-    "view": { "bucket": "week", "from": "1862-06-01", "q": "Vicksburg", "to": "1863-12-31" }
+    "view": { "bucket": "week", "from": "1862-06-01", "q": "Vicksburg~ocr", "to": "1863-12-31" }
   },
   {
     "aggregate": "q=%22pacific+railroad%22&from=1860-01-01&to=1872-12-31&bucket=month",
@@ -363,7 +368,7 @@
     }
   },
   {
-    "aggregate": "q=Kulturkampf+OR+Culturkampf&from=1871-01-01&to=1887-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Kulturkampf%7Eocr+OR+Culturkampf%7Eocr&from=1871-01-01&to=1887-12-31&bucket=month&lang=ger",
     "blurb": "Kulturkampf, Bismarck's struggle with the Catholic Church, in German-language papers.",
     "era": "1865-1877",
     "id": "kulturkampf",
@@ -372,7 +377,7 @@
       "bucket": "month",
       "from": "1871-01-01",
       "lang": ["ger"],
-      "q": "Kulturkampf OR Culturkampf",
+      "q": "Kulturkampf~ocr OR Culturkampf~ocr",
       "to": "1887-12-31"
     }
   },
@@ -430,12 +435,17 @@
     "view": { "bucket": "month", "from": "1870-01-01", "q": "\"civil service reform\"", "to": "1898-12-31" }
   },
   {
-    "aggregate": "q=Haymarket+AND+%28Chicago+OR+anarchist*%29&from=1886-04-01&to=1887-12-31&bucket=week",
+    "aggregate": "q=Haymarket%7Eocr+AND+%28Chicago%7Eocr+OR+anarchist*%29&from=1886-04-01&to=1887-12-31&bucket=week",
     "blurb": "A bomb at a Chicago labor rally in May 1886, and the executions in November 1887.",
     "era": "1877-1900",
     "id": "haymarket",
     "title": "Haymarket, 1886",
-    "view": { "bucket": "week", "from": "1886-04-01", "q": "Haymarket AND (Chicago OR anarchist*)", "to": "1887-12-31" }
+    "view": {
+      "bucket": "week",
+      "from": "1886-04-01",
+      "q": "Haymarket~ocr AND (Chicago~ocr OR anarchist*)",
+      "to": "1887-12-31"
+    }
   },
   {
     "aggregate": "q=%22pullman+strike%22&from=1894-05-01&to=1894-12-31&bucket=week",
@@ -488,12 +498,12 @@
     "view": { "bucket": "month", "from": "1877-01-01", "lang": ["ger"], "q": "Temperenzler", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=Guiteau&mode=phrase&from=1881-06-01&to=1882-08-31&bucket=week",
+    "aggregate": "q=Guiteau%7Eocr&from=1881-06-01&to=1882-08-31&bucket=week",
     "blurb": "Charles Guiteau, who shot President Garfield in July 1881, from his trial to his hanging.",
     "era": "1877-1900",
     "id": "guiteau-trial",
     "title": "Guiteau trial, 1881-1882",
-    "view": { "bucket": "week", "from": "1881-06-01", "q": "Guiteau", "to": "1882-08-31" }
+    "view": { "bucket": "week", "from": "1881-06-01", "q": "Guiteau~ocr", "to": "1882-08-31" }
   },
   {
     "aggregate": "q=%22Johnstown+flood%22&from=1889-05-01&to=1890-06-30&bucket=week",
@@ -517,12 +527,12 @@
     }
   },
   {
-    "aggregate": "q=Weltausstellung&mode=phrase&from=1892-01-01&to=1894-06-30&bucket=week&lang=ger",
+    "aggregate": "q=Weltausstellung%7Eocr&from=1892-01-01&to=1894-06-30&bucket=week&lang=ger",
     "blurb": "Weltausstellung, German for world's fair, in German papers around the 1893 Chicago fair.",
     "era": "1877-1900",
     "id": "weltausstellung-1893",
     "title": "Weltausstellung in German papers",
-    "view": { "bucket": "week", "from": "1892-01-01", "lang": ["ger"], "q": "Weltausstellung", "to": "1894-06-30" }
+    "view": { "bucket": "week", "from": "1892-01-01", "lang": ["ger"], "q": "Weltausstellung~ocr", "to": "1894-06-30" }
   },
   {
     "aggregate": "q=Coxey&mode=phrase&from=1894-01-01&to=1894-12-31&bucket=week",
@@ -533,12 +543,12 @@
     "view": { "bucket": "week", "from": "1894-01-01", "q": "Coxey", "to": "1894-12-31" }
   },
   {
-    "aggregate": "q=Aguinaldo&mode=phrase&from=1898-01-01&to=1903-12-31&bucket=month",
+    "aggregate": "q=Aguinaldo%7Eocr&from=1898-01-01&to=1903-12-31&bucket=month",
     "blurb": "Emilio Aguinaldo led Filipino forces against the US from 1899 until his capture in 1901.",
     "era": "1900-1929",
     "id": "aguinaldo",
     "title": "Philippine-American War",
-    "view": { "bucket": "month", "from": "1898-01-01", "q": "Aguinaldo", "to": "1903-12-31" }
+    "view": { "bucket": "month", "from": "1898-01-01", "q": "Aguinaldo~ocr", "to": "1903-12-31" }
   },
   {
     "aggregate": "q=%22pure+food+law%22%7E3+OR+%22pure+food+bill%22%7E3+OR+%22pure+food+act%22%7E3&from=1898-01-01&to=1912-12-31&bucket=month",
@@ -570,12 +580,12 @@
     "view": { "bucket": "month", "from": "1912-01-01", "q": "\"federal reserve\"", "to": "1916-12-31" }
   },
   {
-    "aggregate": "q=Lusitania&mode=phrase&from=1915-01-01&to=1916-12-31&bucket=week",
+    "aggregate": "q=Lusitania%7Eocr&from=1915-01-01&to=1916-12-31&bucket=week",
     "blurb": "A German submarine sank the British liner off Ireland in May 1915.",
     "era": "1900-1929",
     "id": "lusitania",
     "title": "Lusitania, 1915",
-    "view": { "bucket": "week", "from": "1915-01-01", "q": "Lusitania", "to": "1916-12-31" }
+    "view": { "bucket": "week", "from": "1915-01-01", "q": "Lusitania~ocr", "to": "1916-12-31" }
   },
   {
     "aggregate": "q=%22Wilson+fourteen+points%22%7E5+OR+%22fourteen+points+peace%22%7E10+OR+%22Wilson+14+points+peace%22%7E10&from=1918-01-01&to=1920-12-31&bucket=month",
@@ -591,12 +601,12 @@
     }
   },
   {
-    "aggregate": "q=Bolshevism&mode=phrase&from=1918-01-01&to=1921-12-31&bucket=month",
+    "aggregate": "q=Bolshevism%7Eocr&from=1918-01-01&to=1921-12-31&bucket=month",
     "blurb": "Fear of Bolshevism after the Russian Revolution, at its height in 1919 and 1920.",
     "era": "1900-1929",
     "id": "bolshevism",
     "title": "Red Scare, 1919",
-    "view": { "bucket": "month", "from": "1918-01-01", "q": "Bolshevism", "to": "1921-12-31" }
+    "view": { "bucket": "month", "from": "1918-01-01", "q": "Bolshevism~ocr", "to": "1921-12-31" }
   },
   {
     "aggregate": "q=%22Volstead+act%22%7E2+OR+%22Volstead+law%22%7E2+OR+%22loi+Volstead%22%7E2&from=1919-01-01&to=1934-12-31&bucket=month",
