@@ -143,6 +143,11 @@ async fn serve(
         .as_deref()
         .map(usnm_store::open)
         .transpose()?;
+    let loc_alto = config
+        .loc_alto_index
+        .as_deref()
+        .map(usnm_api::loc_alto::open)
+        .transpose()?;
     let bind = config.bind.clone();
     let mut state = AppState::with_loader(config, snapshot, Some(loader))
         .with_pipeline(pipeline)
@@ -154,6 +159,14 @@ async fn serve(
     if let Some(store) = alto {
         tracing::info!(store = ?store, "page layouts enabled");
         state = state.with_alto_store(store);
+    }
+    if let Some(index) = loc_alto {
+        tracing::info!(
+            pages = index.len(),
+            packs = index.packs().len(),
+            "LoC ALTO packs enabled"
+        );
+        state = state.with_loc_alto(Arc::new(index));
     }
     if let Some(log) = &search_log {
         state = state.with_search_log(log.clone());

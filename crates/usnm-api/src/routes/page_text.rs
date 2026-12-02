@@ -2,12 +2,13 @@
 //! (06 §6.3.14, #1907): a page's text with its layout, as ALTO XML or as
 //! compact JSON, with the release and the source in response headers.
 //!
-//! Both read the same file as `/v1/pages/{doc_id}/layout` (§6.3.12): the
-//! newest ALTO our own OCR stored for the page. The API holds no copy of
-//! LoC's ALTO (the per-release pack of #1907 isn't built yet) and never
-//! fetches one while answering, so `source=loc` isn't served, and neither
-//! is the `current` text of a page whose text in the release is LoC's, or
-//! LoC's with some lines replaced.
+//! A reading of ours is the same file as `/v1/pages/{doc_id}/layout`
+//! serves (§6.3.12): the newest ALTO our own OCR stored for the page. LoC's
+//! ALTO comes from the packs (`crate::loc_alto`) on a replica that has
+//! them, and is the fallback: `current` gives it only for a page whose text
+//! in the release isn't ours, and it is always labelled `loc`. The API
+//! never fetches from loc.gov while answering. A page whose text in the
+//! release is LoC's with some lines of ours (a merged page) isn't served.
 
 use std::sync::Arc;
 
@@ -17,10 +18,12 @@ use axum::response::{IntoResponse, Response};
 use schemars::JsonSchema;
 use serde::Serialize;
 use usnm_alto::ParseOptions;
+use usnm_core::page_id::{PageId, Source};
 use usnm_core::params::RawParams;
 
-use super::layout::{self, Render, Stored, MAX_ALTO_BYTES, MAX_WORDS};
+use super::layout::{self, Fetch, Render, Stored, MAX_WORDS};
 use crate::error::ApiError;
+use crate::loc_alto::LocPage;
 use crate::telemetry::ServedVersion;
 use crate::AppState;
 
@@ -29,7 +32,7 @@ pub(crate) const KEYS: &[&str] = &["source", "release"];
 
 /// The index release a response's text belongs to.
 pub(crate) const RELEASE_HEADER: HeaderName = HeaderName::from_static("x-usnm-release");
-/// Whose text a response holds: `ours` (`loc` and `merged` once served).
+/// Whose text a response holds: `ours` or `loc` (`merged` once served).
 pub(crate) const SOURCE_HEADER: HeaderName = HeaderName::from_static("x-usnm-source");
 /// The engine that produced the text, when the release names it.
 pub(crate) const ENGINE_HEADER: HeaderName = HeaderName::from_static("x-usnm-engine");
@@ -45,15 +48,26 @@ enum Want {
     Current,
     /// Our own OCR's reading.
     Ours,
+    /// LoC's.
+    Loc,
+}
+
+/// Where the text a request resolved to is.
+enum Text {
+    /// Our newest stored ALTO.
+    Ours(Stored),
+    /// LoC's ALTO, in the packs.
+    Loc(LocPage),
 }
 
 /// The text of one page that a request resolved to.
 struct Resolved {
-    found: Stored,
+    id: PageId,
+    text: Text,
     /// The served index version, which is the release.
     release: String,
     /// The engine key the release holds for the page, when it holds our
-    /// text for it.
+    /// text for it and the text served is ours.
     engine: Option<String>,
     /// The batch the release took the page from, likewise.
     batch: Option<String>,
@@ -80,24 +94,40 @@ fn no_reading(id: &usnm_core::page_id::PageId) -> ApiError {
     ApiError::NotFound(format!("no stored reading of ours for page `{id}`"))
 }
 
-/// Checks the parameters and finds the file to serve.
+fn no_loc(id: &PageId) -> ApiError {
+    ApiError::NotFound(format!("the packs hold no ALTO of LoC's for page `{id}`"))
+}
+
+/// LoC's ALTO for `id` in `index`, if it is a LoC page the packs hold.
+async fn loc_page(
+    index: &Arc<usnm_store::pack::PackIndex>,
+    id: &PageId,
+) -> Result<Option<LocPage>, ApiError> {
+    if id.source() != Source::Loc {
+        return Ok(None);
+    }
+    LocPage::find(index, id.local()).await
+}
+
+/// Checks the parameters and finds the text to serve.
 async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved, ApiError> {
     let params = RawParams::parse(query)?;
     params.reject_only(KEYS)?;
     let want = match params.get("source") {
         None | Some("current") => Want::Current,
         Some("ours") => Want::Ours,
-        Some("loc") => {
-            return Err(ApiError::Unsupported(
-                "`source=loc` (this API holds no copy of LoC's ALTO)".to_owned(),
-            ))
-        }
+        Some("loc") => Want::Loc,
         Some(other) => {
             return Err(ApiError::BadRequest(format!(
                 "`source` is `current`, `ours` or `loc`, not `{other}`"
             )))
         }
     };
+    if want == Want::Loc && state.loc_alto.is_none() {
+        return Err(ApiError::Unsupported(
+            "`source=loc` (this replica holds no copy of LoC's ALTO)".to_owned(),
+        ));
+    }
     // One snapshot for the whole request.
     let snap = state.snapshot.load_full();
     let release = snap.refdata.version().to_owned();
@@ -108,36 +138,63 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             )));
         }
     }
-    let found = layout::stored(state, raw_id, no_reading).await?;
+    let id: PageId = raw_id
+        .parse()
+        .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))?;
+    // What the release holds for the page: an entry in its list of our
+    // pages, or LoC's text.
     let ocr = &snap.refdata.ocr_local;
-    let entry = ocr.get(&found.doc_id);
+    let entry = (id.source() == Source::Loc)
+        .then(|| ocr.get(id.local()))
+        .flatten();
     let engine = entry.and_then(|e| ocr.engine(e)).map(|e| e.engine.clone());
     let batch = entry.and_then(|e| snap.refdata.batches.get(usize::from(e.batch)).cloned());
-    if want == Want::Current {
-        // The release's text for the page is ours only when its list of
-        // our pages has it, and wholly ours only for a page job.
-        match &engine {
+    let ours = || layout::stored(state, raw_id, no_reading);
+    let text = match (want, &engine, &state.loc_alto) {
+        (Want::Ours, ..) => Text::Ours(ours().await?),
+        (Want::Loc, _, Some(index)) => {
+            Text::Loc(loc_page(index, &id).await?.ok_or_else(|| no_loc(&id))?)
+        }
+        // Refused above.
+        (Want::Loc, _, None) => return Err(no_loc(&id)),
+        // The release's text for the page is wholly ours only for a page
+        // job. A line job's page is LoC's text with some lines of ours,
+        // which is neither file.
+        (Want::Current, Some(e), _) if reads_lines_only(e) => {
+            ours().await?;
+            return Err(ApiError::NotFound(format!(
+                "the text release `{release}` holds for page `{id}` is LoC's with some lines                  of ours, which this API doesn't serve yet; `source=ours` gives our stored                  reading"
+            )));
+        }
+        (Want::Current, Some(_), _) => Text::Ours(ours().await?),
+        // The release's text is LoC's: the fallback, where the packs are.
+        (Want::Current, None, Some(index)) => match loc_page(index, &id).await? {
+            Some(page) => Text::Loc(page),
             None => {
                 return Err(ApiError::NotFound(format!(
-                    "the text release `{release}` holds for page `{}` is LoC's, which this API \
-                     doesn't serve; `source=ours` gives our stored reading",
-                    found.id
+                    "the text release `{release}` holds for page `{id}` isn't ours, and the                      packs hold no ALTO of LoC's for it; `source=ours` gives our stored                      reading, if there is one"
                 )))
             }
-            Some(e) if reads_lines_only(e) => {
-                return Err(ApiError::NotFound(format!(
-                    "the text release `{release}` holds for page `{}` is LoC's with some lines \
-                     of ours, which this API doesn't serve yet; `source=ours` gives our stored \
-                     reading",
-                    found.id
-                )))
-            }
-            Some(_) => {}
+        },
+        (Want::Current, None, None) => {
+            ours().await?;
+            return Err(ApiError::NotFound(format!(
+                "the text release `{release}` holds for page `{id}` is LoC's, which this                  replica holds no copy of; `source=ours` gives our stored reading"
+            )));
         }
-    }
-    let etag = format!("\"{}.{}.{release}\"", found.node, found.stamp);
+    };
+    let (etag, engine, batch) = match &text {
+        Text::Ours(found) => (
+            format!("\"{}.{}.{release}\"", found.node, found.stamp),
+            engine,
+            batch,
+        ),
+        // The release's engine and batch describe our text, not LoC's.
+        Text::Loc(page) => (format!("\"loc.{}.{release}\"", page.place()), None, None),
+    };
     Ok(Resolved {
-        found,
+        id,
+        text,
         release,
         engine,
         batch,
@@ -161,7 +218,7 @@ fn finish(mut resp: Response, r: &Provenance) -> Response {
     };
     put(header::ETAG, &r.etag);
     put(RELEASE_HEADER, &r.release);
-    put(SOURCE_HEADER, "ours");
+    put(SOURCE_HEADER, r.source);
     if let Some(engine) = &r.engine {
         put(ENGINE_HEADER, engine);
     }
@@ -171,6 +228,8 @@ fn finish(mut resp: Response, r: &Provenance) -> Response {
 /// What [`finish`] needs once the file has gone to a build.
 struct Provenance {
     release: String,
+    /// `ours` or `loc`.
+    source: &'static str,
     engine: Option<String>,
     etag: String,
 }
@@ -179,6 +238,10 @@ impl Resolved {
     fn provenance(&self) -> Provenance {
         Provenance {
             release: self.release.clone(),
+            source: match self.text {
+                Text::Ours(_) => "ours",
+                Text::Loc(_) => "loc",
+            },
             engine: self.engine.clone(),
             etag: self.etag.clone(),
         }
@@ -192,7 +255,7 @@ fn with_type(body: Vec<u8>, media: &'static str) -> Response {
     resp
 }
 
-/// One page's ALTO, as stored.
+/// One page's ALTO, as stored: our file, or LoC's byte for byte.
 pub async fn page_alto(
     State(state): State<Arc<AppState>>,
     Path(raw): Path<String>,
@@ -211,11 +274,17 @@ pub async fn page_alto(
     // does. It isn't kept in the response cache: it is several times the
     // size of the JSON made from it.
     let _permit = state.layouts.acquire().await?;
-    let Some(xml) =
-        layout::read_capped(r.found.store.as_ref(), &r.found.path, MAX_ALTO_BYTES).await?
-    else {
-        // Gone since the listing.
-        return Err(no_reading(&r.found.id));
+    let fetch = match r.text {
+        Text::Ours(found) => Fetch::from(found),
+        Text::Loc(page) => Fetch::Loc(page),
+    };
+    let Some(xml) = fetch.read().await? else {
+        // Ours has gone since the listing, or the packs' entry is another
+        // page's.
+        return Err(match provenance.source {
+            "loc" => no_loc(&r.id),
+            _ => no_reading(&r.id),
+        });
     };
     Ok(finish(with_type(xml, "application/xml"), &provenance))
 }
@@ -232,7 +301,11 @@ struct WordsResponse {
     /// The scan's image. `null`: the API holds no image address for a page
     /// (it never asks loc.gov for one while answering).
     image: Option<ImageOut>,
-    /// The unit of every `box`: `image_px`, pixels of the IIIF full image.
+    /// The unit of every `box`. `image_px` (our text): pixels of the IIIF
+    /// full image. `alto_inch1200`, `alto_mm10` or `alto_pixel` (LoC's
+    /// text): the unit LoC's ALTO is in, unconverted, because the scan's
+    /// resolution isn't known for every page. `x * image_width / width`
+    /// places such a box on a rendering of the whole page.
     units: &'static str,
     /// The page's size in that unit.
     width: u32,
@@ -244,7 +317,7 @@ struct WordsResponse {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PageWordsSource")]
 struct SourceOut {
-    /// Whose text this is: `ours` (`loc` and `merged` once served).
+    /// Whose text this is: `ours` or `loc` (`merged` once served).
     kind: &'static str,
     /// The engine the release holds for the page, as `<family>/<version>
     /// <profile>`; `null` when the
@@ -252,9 +325,14 @@ struct SourceOut {
     engine: Option<String>,
     /// The batch the release took the page from; `null` likewise.
     batch: Option<String>,
-    /// The stored ALTO file's stamp and the OCR node that wrote it.
-    stamp: String,
-    node: String,
+    /// The stored ALTO file's stamp and the OCR node that wrote it; `null`
+    /// for LoC's text.
+    stamp: Option<String>,
+    node: Option<String>,
+    /// For LoC's text, the pack file it was read from, named after the
+    /// bulk OCR archive it was packed from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -308,27 +386,90 @@ pub async fn page_words(
             &provenance,
         ));
     }
-    let key = format!("words|{}|{}", r.release, r.found.path);
-    let doc = r.found.id.to_string();
-    let render: Render = {
-        let head = (
-            doc.clone(),
-            r.release,
+    let doc = r.id.to_string();
+    let (key, source, fetch, whose) = match r.text {
+        Text::Ours(found) => (
+            format!("words|{}|{}", r.release, found.path),
             SourceOut {
                 kind: "ours",
                 engine: r.engine,
                 batch: r.batch,
-                stamp: r.found.stamp.clone(),
-                node: r.found.node.clone(),
+                stamp: Some(found.stamp.clone()),
+                node: Some(found.node.clone()),
+                pack: None,
             },
-        );
-        Box::new(move |xml: &[u8]| build(xml, head.0, head.1, head.2))
+            Fetch::from(found),
+            Whose::Ours,
+        ),
+        Text::Loc(page) => (
+            format!("words|{}|loc|{}", r.release, page.place()),
+            SourceOut {
+                kind: "loc",
+                engine: None,
+                batch: None,
+                stamp: None,
+                node: None,
+                pack: page.pack(),
+            },
+            Fetch::Loc(page),
+            Whose::Loc,
+        ),
     };
-    let body = layout::built(&state, key, r.found, doc, render).await?;
+    let render: Render = {
+        let head = (doc.clone(), r.release);
+        Box::new(move |xml: &[u8]| build(xml, head.0, head.1, source, whose))
+    };
+    let body = layout::built(&state, key, fetch, doc, render).await?;
     Ok(finish(
         with_type(body.as_ref().clone(), "application/json"),
         &provenance,
     ))
+}
+
+/// Whose ALTO a words response is built from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Ours,
+    Loc,
+}
+
+/// The `MeasurementUnit` of an ALTO file, read from its head without a
+/// parse: `pixel` when it names none, as the ALTO schema has it.
+fn measurement_unit(xml: &[u8]) -> String {
+    const TAG: &[u8] = b"MeasurementUnit>";
+    let head = &xml[..xml.len().min(64 * 1024)];
+    let Some(at) = head.windows(TAG.len()).position(|w| w == TAG) else {
+        return "pixel".to_owned();
+    };
+    let rest = &head[at + TAG.len()..];
+    let end = rest.iter().position(|&b| b == b'<').unwrap_or(0);
+    String::from_utf8_lossy(&rest[..end]).trim().to_owned()
+}
+
+/// LoC's ALTO with the namespace early NDNP batches name (ALTO 1.x's, from
+/// CCS) read as ALTO 2's, which the parser knows; the elements read here
+/// are the same in both. As `usnm_ocr_quality::slot::normalize_alto_ns`.
+fn known_namespace(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const CCS: &[u8] = b"http://schema.ccs-gmbh.com/ALTO";
+    const V2: &[u8] = b"http://www.loc.gov/standards/alto/ns-v2#";
+    let head = &xml[..xml.len().min(4096)];
+    match head.windows(CCS.len()).position(|w| w == CCS) {
+        Some(i) => [&xml[..i], V2, &xml[i + CCS.len()..]].concat().into(),
+        None => xml.into(),
+    }
+}
+
+/// How LoC's ALTO in `unit` is parsed so that its boxes stay in that unit,
+/// and what the response calls the unit. The parser turns `inch1200` and
+/// `mm10` into pixels at a dpi; the dpi at which one unit is one pixel
+/// leaves the numbers as they are.
+fn loc_units(unit: &str) -> Option<(Option<f64>, &'static str)> {
+    match unit {
+        "pixel" => Some((None, "alto_pixel")),
+        "inch1200" => Some((Some(1200.0), "alto_inch1200")),
+        "mm10" => Some((Some(254.0), "alto_mm10")),
+        _ => None,
+    }
 }
 
 /// The words response for one ALTO file.
@@ -337,13 +478,42 @@ fn build(
     doc_id: String,
     release: String,
     source: SourceOut,
+    whose: Whose,
 ) -> Result<Vec<u8>, ApiError> {
-    // Our stored ALTO is in pixels of the full image already, so its boxes
-    // need no conversion (LoC's `inch1200` would).
-    let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
-        tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
-        ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
-    })?;
+    let (page, units) = match whose {
+        // Our stored ALTO is in pixels of the full image already, so its
+        // boxes need no conversion.
+        Whose::Ours => {
+            let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
+                tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
+                ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
+            })?;
+            (page, "image_px")
+        }
+        // LoC's is mostly in `inch1200`, and the scan's dpi, which would
+        // turn that into pixels, isn't known for every page. The boxes are
+        // served in the file's unit and the response says which.
+        Whose::Loc => {
+            let unit = measurement_unit(xml);
+            let unreadable = |why: String| {
+                tracing::warn!(%doc_id, why, "LoC's ALTO doesn't parse");
+                ApiError::NotFound(format!(
+                    "LoC's ALTO for page `{doc_id}` can't be read as words ({why}); \
+                     `/alto?source=loc` gives the file"
+                ))
+            };
+            let Some((dpi, units)) = loc_units(&unit) else {
+                return Err(unreadable(format!("its unit is `{unit}`")));
+            };
+            let opts = ParseOptions {
+                dpi,
+                ..ParseOptions::default()
+            };
+            let page = usnm_alto::parse(&known_namespace(xml), &opts)
+                .map_err(|e| unreadable(e.to_string()))?;
+            (page, units)
+        }
+    };
     let frame = (page.width.round() as u32, page.height.round() as u32);
     let words: usize = page
         .blocks
@@ -373,7 +543,10 @@ fn build(
                         .map(|c| (c.clamp(0.0, 1.0) * 1000.0).round() / 1000.0),
                 })
                 .collect(),
-            source: "ours",
+            source: match whose {
+                Whose::Ours => "ours",
+                Whose::Loc => "loc",
+            },
         })
         .collect();
     serde_json::to_vec(&WordsResponse {
@@ -381,7 +554,7 @@ fn build(
         release,
         source,
         image: None,
-        units: "image_px",
+        units,
         width: frame.0,
         height: frame.1,
         lines,
@@ -392,6 +565,27 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unit_of_an_alto_file_is_read_from_its_head() {
+        let alto = |unit: &str| format!("<alto><Description>{unit}</Description><Layout/></alto>");
+        let unit = |inner: &str| measurement_unit(alto(inner).as_bytes());
+        assert_eq!(
+            unit("<MeasurementUnit>inch1200</MeasurementUnit>"),
+            "inch1200"
+        );
+        assert_eq!(unit("<MeasurementUnit> mm10\n</MeasurementUnit>"), "mm10");
+        assert_eq!(
+            unit("<a:MeasurementUnit>pixel</a:MeasurementUnit>"),
+            "pixel"
+        );
+        assert_eq!(unit(""), "pixel");
+        // One unit is one pixel at these, so the boxes aren't scaled.
+        assert_eq!(loc_units("inch1200"), Some((Some(1200.0), "alto_inch1200")));
+        assert_eq!(loc_units("mm10"), Some((Some(254.0), "alto_mm10")));
+        assert_eq!(loc_units("pixel"), Some((None, "alto_pixel")));
+        assert_eq!(loc_units("furlong"), None);
+    }
 
     #[test]
     fn a_line_job_is_told_from_a_page_job_by_its_profile() {

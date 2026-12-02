@@ -229,15 +229,16 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             path: "/pages/{doc_id}/alto",
             id: "page_alto",
             summary: "A page's ALTO",
-            description: "The ALTO XML of a page that we read ourselves, as stored: the newest \
-                          reading, in pixels of the scan's IIIF full image. `doc_id` is as for \
-                          `/v1/pages/{doc_id}/layout`. `source=current` (the default) answers only \
-                          when the text the served release holds for the page is wholly ours; a \
-                          page whose text there is LoC's, or LoC's with some lines of ours, is a \
-                          404, and `source=ours` gives our stored reading of it. `source=loc` is a \
-                          422: the API holds no copy of LoC's ALTO and doesn't fetch it. \
-                          `X-Usnm-Release`, `X-Usnm-Source` and `X-Usnm-Engine` say where the \
-                          text came from.",
+            description: "A page's ALTO XML, as stored. `doc_id` is as for \
+                          `/v1/pages/{doc_id}/layout`. `source=ours` is our newest reading, in \
+                          pixels of the scan's IIIF full image. `source=loc` is LoC's ALTO, byte \
+                          for byte, in LoC's units; it is a 422 on a replica without the LoC \
+                          ALTO packs, and the API never fetches it from loc.gov. \
+                          `source=current` (the default) is ours when the text the served \
+                          release holds for the page is wholly ours, and otherwise falls back to \
+                          LoC's where the packs have it; a page whose text there is LoC's with \
+                          some lines of ours is a 404. `X-Usnm-Source` (`ours` or `loc`), \
+                          `X-Usnm-Release` and `X-Usnm-Engine` say where the text came from.",
             kind: Kind::Plain,
             keys: spec::PAGE_TEXT_KEYS.to_vec(),
             body: json!({ "type": "string" }),
@@ -250,7 +251,8 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             summary: "A page's words as compact JSON",
             description: "The same text as `/v1/pages/{doc_id}/alto`, with the same parameters, \
                           answers and headers, as lines of words with each `box` \
-                          (`[x, y, width, height]`) in pixels of the scan's IIIF full image.",
+                          (`[x, y, width, height]`) in the unit `units` names: pixels of the \
+                          scan's IIIF full image for our text, the unit of LoC's ALTO for LoC's.",
             kind: Kind::Plain,
             keys: spec::PAGE_TEXT_KEYS.to_vec(),
             body: spec::page_words(gen).to_value(),
@@ -428,7 +430,7 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             "source",
             false,
             "Whose text: `current` (what the served release holds for the page), `ours` (our \
-             stored reading) or `loc` (LoC's, which the API doesn't hold: a 422)."
+             stored reading) or `loc` (LoC's ALTO; a 422 on a replica without the packs)."
                 .into(),
             json!({ "type": "string", "enum": ["current", "ours", "loc"], "default": "current" }),
         ),

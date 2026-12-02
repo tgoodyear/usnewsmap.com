@@ -318,7 +318,7 @@ pub async fn layout(
         let doc = doc.clone();
         Box::new(move |xml: &[u8]| build(xml, doc, engine, stamp, node))
     };
-    let body = built(&state, key, found, doc, render).await?;
+    let body = built(&state, key, found.into(), doc, render).await?;
     let mut resp = body.as_ref().clone().into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -330,13 +330,45 @@ pub async fn layout(
 /// What turns a stored ALTO file into a response body.
 pub(super) type Render = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, ApiError> + Send>;
 
-/// The body cached under `key`, or `render`'s of `found`'s file: built once
-/// for the requests that miss the cache together, within the build permits.
-/// `doc` names the page in a problem.
+/// Where a build reads its ALTO.
+pub(super) enum Fetch {
+    /// A file of ours in the curated store.
+    Stored {
+        store: Arc<dyn ObjectStore>,
+        path: String,
+    },
+    /// LoC's, in the packs (#1907).
+    Loc(crate::loc_alto::LocPage),
+}
+
+impl From<Stored> for Fetch {
+    fn from(found: Stored) -> Self {
+        Self::Stored {
+            store: found.store,
+            path: found.path,
+        }
+    }
+}
+
+impl Fetch {
+    /// The ALTO, at most `MAX_ALTO_BYTES`: `None` if it isn't there.
+    pub(super) async fn read(self) -> Result<Option<Vec<u8>>, ApiError> {
+        match self {
+            Self::Stored { store, path } => {
+                read_capped(store.as_ref(), &path, MAX_ALTO_BYTES).await
+            }
+            Self::Loc(page) => page.read(MAX_ALTO_BYTES).await,
+        }
+    }
+}
+
+/// The body cached under `key`, or `render`'s of the ALTO `fetch` reads:
+/// built once for the requests that miss the cache together, within the
+/// build permits. `doc` names the page in a problem.
 pub(super) async fn built(
     state: &Arc<AppState>,
     key: String,
-    found: Stored,
+    fetch: Fetch,
     doc: String,
     render: Render,
 ) -> Result<Arc<Vec<u8>>, ApiError> {
@@ -345,9 +377,8 @@ pub(super) async fn built(
     }
     let job = Job {
         state: state.clone(),
-        store: found.store,
+        fetch,
         key: key.clone(),
-        path: found.path,
         doc,
         render,
     };
@@ -374,9 +405,8 @@ pub(super) async fn built(
 /// permit) even if every request waiting on it goes away.
 struct Job {
     state: Arc<AppState>,
-    store: Arc<dyn ObjectStore>,
+    fetch: Fetch,
     key: String,
-    path: String,
     doc: String,
     render: Render,
 }
@@ -385,13 +415,12 @@ impl Job {
     async fn run(self) -> Result<Arc<Vec<u8>>, ApiError> {
         let Job {
             state,
-            store,
+            fetch,
             key,
-            path,
             doc,
             render,
         } = self;
-        let result = Self::build(&state, store.as_ref(), &key, &path, &doc, render).await;
+        let result = Self::build(&state, fetch, &key, &doc, render).await;
         // The body is cached before the entry goes, so a request finds the
         // build or its result.
         if let Ok(body) = &result {
@@ -408,9 +437,8 @@ impl Job {
 
     async fn build(
         state: &AppState,
-        store: &dyn ObjectStore,
+        fetch: Fetch,
         key: &str,
-        path: &str,
         doc: &str,
         render: Render,
     ) -> Result<Arc<Vec<u8>>, ApiError> {
@@ -419,7 +447,7 @@ impl Job {
         if let Some(body) = state.cache.get(key).await {
             return Ok(body);
         }
-        let Some(xml) = read_capped(store, path, MAX_ALTO_BYTES).await? else {
+        let Some(xml) = fetch.read().await? else {
             // Gone since the listing.
             return Err(ApiError::NotFound(format!(
                 "no stored ALTO for page `{doc}`"
