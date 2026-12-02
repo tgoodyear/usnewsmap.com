@@ -185,7 +185,7 @@ select {
   background: rgb(0 0 0 / 0.45);
 }
 .about__body {
-  padding: 16px 20px;
+  padding: 16px;
   line-height: 1.5;
 }
 .about h2 {
@@ -993,7 +993,7 @@ select {
   margin: 0 0 4px;
 }
 .skew-list h3 {
-  font-size: 0.95rem;
+  font-size: 1rem;
   margin: 12px 0 4px;
 }
 .skew-list ol {
@@ -1462,7 +1462,7 @@ select {
 }
 .privacy h2 {
   font-size: 1.1rem;
-  margin: 22px 0 6px;
+  margin: 24px 0 6px;
 }
 .privacy ul {
   padding-left: 1.25em;
@@ -1678,7 +1678,7 @@ details.status-error > summary {
   justify-content: space-between;
   gap: 12px;
   padding-left: 2.2em;
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   color: var(--muted);
 }
 .throughput__axis span:nth-child(2) {
@@ -1849,7 +1849,7 @@ details.status-error > summary {
 .dataset-facts dd {
   margin: 0;
 }
-@media (max-width: 600px) {
+@media (max-width: 640px) {
   .dataset-facts {
     grid-template-columns: 1fr;
     gap: 2px;
