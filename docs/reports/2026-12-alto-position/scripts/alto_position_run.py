@@ -92,7 +92,7 @@ def select(args):
     with open(args.out, "w", encoding="utf-8") as out:
         out.write("set\tdraw\tdoc_id\tbatch\tours_file\n")
         for row in rows:
-            out.write("\t".join(map(str, row)) + "\n")
+            out.write("\t".join(map(str, row[:4] + (public_name(row[4]),))) + "\n")
     for name, pages in sets.items():
         have = [d for d in pages if d in batch_of]
         print(
@@ -101,6 +101,29 @@ def select(args):
             f"{sum(r[0] == name for r in rows)} drawn from "
             f"{len({r[3] for r in rows if r[0] == name})} archives"
         )
+
+
+def public_name(name):
+    """The file name with the reader's name replaced by its kind.
+
+    A reading is named <doc_id>.<reader>.<stamp>.xml. The reader is a volunteer
+    host id or one of our node names; neither belongs in a published list."""
+    parts = name.split(".")
+    if len(parts) != 4:
+        return name
+    parts[1] = "volunteer" if parts[1].startswith("boinc-") else "node"
+    return ".".join(parts)
+
+
+def our_file(directory, name):
+    """The reading a selection row names: the page and stamp fix the file."""
+    parts = name.split(".")
+    if len(parts) != 4:
+        return directory / name
+    found = sorted(directory.glob(f"{parts[0]}.*.{parts[2]}.xml"))
+    if len(found) != 1:
+        raise SystemExit(f"{name}: {len(found)} readings match in {directory}")
+    return found[0]
 
 
 def read_selection(path):
@@ -179,7 +202,7 @@ def score(args):
 
     def one(row):
         loc = work / "loc" / row["batch"] / member(row["doc_id"])
-        hyp = ours[row["set"]] / row["ours_file"]
+        hyp = our_file(ours[row["set"]], row["ours_file"])
         out = []
         for threshold in THRESHOLDS:
             keys = {k: row[k] for k in ("set", "draw", "doc_id", "batch")}
