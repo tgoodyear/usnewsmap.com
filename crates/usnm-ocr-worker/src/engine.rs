@@ -180,6 +180,125 @@ pub fn exited_136(e: &anyhow::Error) -> bool {
         .is_some_and(Exited::is_status_136)
 }
 
+/// How the engine ended a page it failed (#1869): a fixed class, the exit status or signal behind
+/// it, and the end of the engine's own stderr. The BOINC workers print it as the last line of
+/// their stderr ([`EngineFailure::line`]), where it survives the truncation of `stderr_out`, and
+/// the bridge's journal record can carry it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineFailure {
+    /// `exit`, `signal`, `timeout` or `memory` from a worker; `no_output` is the server's, for a
+    /// unit that returned no files.
+    pub class: String,
+    /// The engine's exit status, when it exited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i32>,
+    /// The signal that killed it: the host's own report, or an exit status of 128 + signal as a
+    /// container reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// The end of what the engine wrote to stderr, at most [`FAILURE_TAIL_CHARS`] characters.
+    /// Private: it may name local paths, so it stays out of anything public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
+}
+
+/// The classes an [`EngineFailure`] may carry.
+pub const FAILURE_CLASSES: [&str; 5] = ["exit", "signal", "timeout", "memory", "no_output"];
+/// The most of the engine's stderr an [`EngineFailure`] keeps.
+pub const FAILURE_TAIL_CHARS: usize = 400;
+/// What the workers' last stderr line starts with; one JSON object follows on the same line.
+pub const FAILURE_LINE_PREFIX: &str = "usnm_engine_failure ";
+
+impl EngineFailure {
+    fn of_class(class: &str) -> Self {
+        Self {
+            class: class.to_owned(),
+            exit_status: None,
+            signal: None,
+            stderr_tail: None,
+        }
+    }
+
+    /// The failure in `error`, or none when the engine didn't cause it (a bad job, a missing
+    /// model, a scan that can't be read). Looks inside an [`EngineError::Failed`] too, as
+    /// [`exited_cpu_limit`] does.
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        error.chain().find_map(|cause| {
+            if let Some(exited) = cause.downcast_ref::<Exited>() {
+                return Some(Self::from_exited(exited));
+            }
+            if let Some(read) = cause.downcast_ref::<ReadFailed>() {
+                return match read.kind {
+                    "engine_timeout" => Some(Self::of_class("timeout")),
+                    "engine_oom" => Some(Self::of_class("memory")),
+                    _ => None,
+                };
+            }
+            match cause.downcast_ref::<EngineError>() {
+                Some(EngineError::Failed(inner)) => Self::from_error(inner),
+                _ => None,
+            }
+        })
+    }
+
+    fn from_exited(exited: &Exited) -> Self {
+        let exit_status = exited.status.code();
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            exited.status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal = None;
+        // A container reports a killed process as 128 + its signal.
+        let from_status = exit_status
+            .filter(|code| (129..=192).contains(code))
+            .map(|code| code - 128);
+        let signal = signal.or(from_status);
+        let class = if exited.is_cpu_limit() {
+            // The native worker's CPU limit on one read is its page deadline (#1919).
+            "timeout"
+        } else if signal.is_some() {
+            "signal"
+        } else {
+            "exit"
+        };
+        let stderr = one_line(&tail(&exited.stderr, FAILURE_TAIL_CHARS));
+        Self {
+            exit_status,
+            signal,
+            stderr_tail: (!stderr.is_empty()).then_some(stderr),
+            ..Self::of_class(class)
+        }
+    }
+
+    /// Whether the fields are ones a worker or the server may write: a known class, a tail
+    /// within its bound and on one line.
+    pub fn is_valid(&self) -> bool {
+        FAILURE_CLASSES.contains(&self.class.as_str())
+            && self.stderr_tail.as_deref().is_none_or(|tail| {
+                tail.chars().count() <= FAILURE_TAIL_CHARS && !tail.chars().any(char::is_control)
+            })
+    }
+
+    /// The one line the BOINC workers end their stderr with: [`FAILURE_LINE_PREFIX`] and the
+    /// failure as JSON with sorted keys.
+    pub fn line(&self) -> String {
+        let value = serde_json::to_value(self).unwrap_or_default();
+        format!("{FAILURE_LINE_PREFIX}{value}")
+    }
+}
+
+/// `s` with each run of control characters (newlines among them) as one space, trimmed.
+fn one_line(s: &str) -> String {
+    let spaced: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A failed read's status and error kind as 13 §13.4.6 names them, for
 /// the `ocr_engine_run` event (§13.8.3). Its message is the error's whole
 /// text, so logs read as before.
@@ -580,6 +699,87 @@ mod tests {
     use super::*;
     use anyhow::Context;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_failure_names_its_class_status_and_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited = |raw, stderr: &str| {
+            anyhow::Error::new(Exited {
+                status: std::process::ExitStatus::from_raw(raw),
+                stderr: stderr.to_owned(),
+            })
+        };
+        let of = |error: &anyhow::Error| EngineFailure::from_error(error).unwrap();
+        let exit = of(&exited(1 << 8, "Error in pixRead\n  /home/someone/page.png\n"));
+        assert_eq!(
+            (exit.class.as_str(), exit.exit_status, exit.signal),
+            ("exit", Some(1), None)
+        );
+        assert_eq!(
+            exit.stderr_tail.as_deref(),
+            Some("Error in pixRead /home/someone/page.png")
+        );
+        // A signal as the host reports it, and as a container does (128 + SIGSEGV).
+        let killed = of(&exited(11, ""));
+        assert_eq!(
+            (killed.class.as_str(), killed.exit_status, killed.signal),
+            ("signal", None, Some(11))
+        );
+        assert_eq!(killed.stderr_tail, None);
+        let in_container = of(&exited(139 << 8, ""));
+        assert_eq!(
+            (
+                in_container.class.as_str(),
+                in_container.exit_status,
+                in_container.signal
+            ),
+            ("signal", Some(139), Some(11))
+        );
+        // The native worker's CPU limit is its page deadline.
+        assert_eq!(of(&exited(24, "")).class, "timeout");
+        assert_eq!(of(&exited(24, "")).signal, Some(24));
+        let timeout = ReadFailed::error("timeout", "engine_timeout", "took over 600s".into());
+        assert_eq!(of(&timeout), EngineFailure::of_class("timeout"));
+        let oom = ReadFailed::error("failed", "engine_oom", "ran out of memory".into());
+        assert_eq!(of(&oom), EngineFailure::of_class("memory"));
+        // Found under the worker's context, and inside an EngineError::Failed.
+        let failed = EngineError::Failed(exited(2 << 8, ""));
+        let wrapped = anyhow::Error::new(failed).context("reading the page");
+        assert_eq!(of(&wrapped).exit_status, Some(2));
+        // Not the engine's doing: no line.
+        let other = anyhow::anyhow!("no model for `deu`");
+        assert_eq!(EngineFailure::from_error(&other), None);
+        let convert = ReadFailed::error("bad_input", "convert", "the scan isn't an image".into());
+        assert_eq!(EngineFailure::from_error(&convert), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_failure_line_is_one_bounded_line_that_reads_back() {
+        use std::os::unix::process::ExitStatusExt;
+        let long = format!("{}\nlast words\r\n", "x".repeat(2000));
+        let failure = EngineFailure::from_error(&anyhow::Error::new(Exited {
+            status: std::process::ExitStatus::from_raw(3 << 8),
+            stderr: long,
+        }))
+        .unwrap();
+        assert!(failure.is_valid());
+        let tail = failure.stderr_tail.as_deref().unwrap();
+        assert!(tail.ends_with("x last words") && tail.chars().count() <= FAILURE_TAIL_CHARS);
+        let line = failure.line();
+        assert!(!line.contains('\n'));
+        let json = line.strip_prefix(FAILURE_LINE_PREFIX).unwrap();
+        assert!(json.starts_with(r#"{"class":"exit","exit_status":3,"stderr_tail":""#));
+        assert_eq!(serde_json::from_str::<EngineFailure>(json).unwrap(), failure);
+        // Unknown classes and fields are refused where the line or a record is read.
+        assert!(!EngineFailure::of_class("crashed").is_valid());
+        assert!(serde_json::from_str::<EngineFailure>(r#"{"class":"exit","host":"x"}"#).is_err());
+        assert_eq!(
+            EngineFailure::of_class("no_output").line(),
+            r#"usnm_engine_failure {"class":"no_output"}"#
+        );
+    }
 
     #[test]
     fn run_metadata_execution_config_excludes_launch_credentials() {
