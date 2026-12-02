@@ -157,8 +157,11 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     let registry = qw.join("registry");
     let meta = format!("file://{}", qw.join("meta").display());
     let indexes = format!("file://{}", qw.join("indexes").display());
+    // Where CI keeps node output for a failed run (USNM_WRITER_LOG_DIR, as
+    // the writer node does); otherwise with the rest, removed with the test.
+    let log_dir = std::env::var_os("USNM_WRITER_LOG_DIR").map_or_else(|| qw.clone(), Into::into);
     let start = |id: &str, services: &str, port: u16| {
-        let log = std::fs::File::create(qw.join(format!("{id}.log"))).unwrap();
+        let log = std::fs::File::create(log_dir.join(format!("{id}.log"))).unwrap();
         tokio::process::Command::new(env!("CARGO_BIN_EXE_usnm-qwcluster"))
             .args(["node", "--node-id", id, "--services", services])
             .arg("--registry")
@@ -177,6 +180,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
             .unwrap()
     };
     std::fs::create_dir_all(&qw).unwrap();
+    std::fs::create_dir_all(&log_dir).unwrap();
     let _n0 = start(
         "qw-0",
         "metastore,control_plane,janitor,indexer,searcher",
@@ -187,7 +191,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     let http = reqwest::Client::new();
     let logs = || {
         ["qw-0", "qw-1"]
-            .map(|n| std::fs::read_to_string(qw.join(format!("{n}.log"))).unwrap_or_default())
+            .map(|n| std::fs::read_to_string(log_dir.join(format!("{n}.log"))).unwrap_or_default())
             .join("\n----\n")
     };
     let (found, ready) = members::wait_ready(&http, root, 2, Duration::from_secs(120))
