@@ -34,7 +34,7 @@
 #                   [--check-state-dir DIR]... [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N]
-#                   [--skip-if-busy]
+#                   [--skip-if-busy] [--skip-if-idle]
 #
 # --lock-wait-mins N (#2052; default 30, 0 = fail at once) is how long the run waits for another
 # archive's locks before it gives up. Six archive units (the main plan's and the native plans')
@@ -51,6 +51,19 @@
 # the flag (and removes it once it holds the lock), so no plan can be starved. A wait for the archive
 # lock that follows (a controller tick holds it too) still fails on --lock-wait-mins: a tick that
 # holds it that long is a real problem.
+#
+# --skip-if-idle (#2131; default off) asks, before anything is paused, whether the run has work.
+# On 24 Nov 2026 three native plans' runs each held the pause for most of an hour and archived
+# nothing (eligible_left 0), and every other native plan skipped its ticks meanwhile. With the
+# flag, once the run lock is held, the run does the dispatch step's dry run (read-only, no lock
+# and no lease, as archive-report.sh does daily) with the controller still ticking; while it does,
+# the run counts as queued, so other plans' ticks don't skip for it. If no batch is waiting for
+# its bridge step and the dry run reports no eligible page and no planned batch to resume, the
+# run ends there with a boinc_held_archive line ("skipped": "nothing to archive") and exit 0:
+# no timer is stopped and no lock that a tick waits on is taken. Anything else goes on as without
+# the flag: eligible pages, a batch to resume or bridge, or a dry run that failed, printed no
+# result, or took longer than 10 minutes. A dry run beside a running tick can read the state and
+# the journals a moment apart, so its answer is only trusted when it is "nothing".
 #
 # --gap-mins N (#2012; default 0, off) lets the controller tick between batches. The pause, the
 # tick lock and the archive lock (/run/usnm-boinc-held-archive.lock, which other plans' ticks
@@ -124,6 +137,9 @@ STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
+SKIP_IF_IDLE=false
+# The most the --skip-if-idle dry run may take, in seconds (the variable is for tests).
+IDLE_CHECK_SECS=${USNM_HELD_ARCHIVE_IDLE_CHECK_SECS:-600}
 MIN_BATCH_PAGES=25 FIRST_BATCH_PAGES=100
 UNIT=${USNM_CONTROLLER_UNIT:-usnm-boinc-priority-controller@main}
 # The shared unit every plan ticked in before #1690.
@@ -148,6 +164,7 @@ while [ $# -gt 0 ]; do
     --pre-batch-tick) PRE_TICK=true; shift ;;
     --batch-mins) [ $# -ge 2 ] || usage; BATCH_MINS=$2; shift 2 ;;
     --skip-if-busy) SKIP_IF_BUSY=true; shift ;;
+    --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
     -h | --help) usage ;;
@@ -182,12 +199,14 @@ LOCK_WAIT_START=$SECONDS
 LOCK_WAIT_SECS=${USNM_HELD_ARCHIVE_LOCK_WAIT_SECS:-$((LOCK_WAIT_MINS * 60))}
 LOCK_WAITED=false
 LOCK_WAITER=""
+IDLE_OUT=""
 # A stop while waiting (SIGTERM to this script only, KillMode=mixed) ends the waiter too: bash would
 # otherwise die at once and leave the flock child waiting on, holding the lock's file and the output.
 # Nothing is paused or held yet, so there is nothing to resume.
 on_lock_wait_stop() {
   [ -z "$LOCK_WAITER" ] || kill -TERM "$LOCK_WAITER" 2> /dev/null || true
   [ -z "$LOCK_WAITER" ] || wait "$LOCK_WAITER" 2> /dev/null || true
+  [ -z "$IDLE_OUT" ] || rm -f "$IDLE_OUT"
   unmark_queued
   exit 143
 }
@@ -238,6 +257,45 @@ if $SKIP_IF_BUSY && [ ! -e "$SKIP_MARKER" ] && ! flock -n 6; then
 fi
 take_lock 6
 rm -f "$SKIP_MARKER"
+# --skip-if-idle (#2131): with only the run lock held, a dry run says whether there is anything to
+# do. A stop reaches it through on_lock_wait_stop, as it does a lock waiter.
+if $SKIP_IF_IDLE; then
+  idle=true
+  for dir in "$ARCHIVE"/batches/[0-9][0-9][0-9][0-9]; do
+    # A batch dispatched earlier and not bridged: the run has that to finish.
+    if [ -f "$dir/receipts/dispatch.json" ] && [ ! -f "$dir/receipts/bridge.json" ]; then idle=false; fi
+  done
+  if $idle; then
+    [ -n "$QUEUED_MARKER" ] || mark_queued
+    IDLE_OUT=$(mktemp)
+    timeout "$IDLE_CHECK_SECS" python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
+      --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
+      ${CHECKS[@]+"${CHECKS[@]}"} > "$IDLE_OUT" &
+    LOCK_WAITER=$!
+    wait "$LOCK_WAITER" || idle=false
+    LOCK_WAITER=""
+    # Only a complete answer of "nothing" ends the run: exactly 0 eligible pages and no batch planned.
+    if $idle && python3 -c '
+import json, sys
+lines = [l for l in open(sys.argv[1]) if l.startswith("{")]
+d = json.loads(lines[-1]) if lines else {}
+eligible = (d.get("pages") or {}).get("eligible") if isinstance(d.get("pages"), dict) else None
+if (d.get("event") != "boinc_archive_dispatch" or d.get("apply") is not False or d.get("resume") is not None
+        or type(eligible) is not int or eligible != 0):
+    sys.exit(1)
+print(json.dumps({"event": "boinc_held_archive", "batches": [], "pages": 0, "held": 0,
+                  "skipped": "nothing to archive", "journals": d.get("journals"),
+                  "journal_cap": d.get("journal_cap"), "eligible_left": 0}, sort_keys=True))
+' "$IDLE_OUT"; then
+      rm -f "$IDLE_OUT"
+      unmark_queued
+      exit 0
+    fi
+    rm -f "$IDLE_OUT"
+    IDLE_OUT=""
+    $idle || echo "warning: the --skip-if-idle dry run failed or timed out; running as without it" >&2
+  fi
+fi
 exec 9> "$LOCK"
 take_lock 9
 unmark_queued
