@@ -650,6 +650,49 @@ enum Command {
         #[arg(long, env = "USNM_LOC_WORDS_MIN_FREE_GIB", default_value_t = 0)]
         min_free_gib: u64,
     },
+    /// LoC's ALTO of every page from the bulk OCR archives (#1907), repacked so one page is
+    /// read with one seek: a pack per archive, then with `--label` an index over all of them
+    /// and a manifest of counts. Skips archives already packed and replaces nothing. Reads
+    /// only the archives.
+    LocAltoPack {
+        /// The archives (`bulk-ocr`'s output).
+        #[arg(long, env = "USNM_LOC_PACK_ARCHIVES")]
+        archives: PathBuf,
+        /// Where `packs/` and `index/` go.
+        #[arg(long, env = "USNM_LOC_PACK_OUT")]
+        out: PathBuf,
+        /// Write `index/<label>.idx` and `index/<label>.json` once every archive has a pack.
+        #[arg(long)]
+        label: Option<String>,
+        /// Archives read at once, one thread each.
+        #[arg(long, env = "USNM_LOC_PACK_WORKERS", default_value_t = 1)]
+        workers: usize,
+        /// At most this many archives this run.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Starts no archive while the output's filesystem has less than this free, in GiB.
+        #[arg(long, env = "USNM_LOC_PACK_MIN_FREE_GIB", default_value_t = 0)]
+        min_free_gib: u64,
+        /// The zstd level, 1 to 19.
+        #[arg(long, env = "USNM_LOC_PACK_LEVEL", default_value_t = usnm_ocr_worker::loc_alto_pack::DEFAULT_LEVEL)]
+        level: i32,
+        /// A file of doc ids, one a line: those the index lacks are counted as absent and
+        /// listed in `index/<label>.absent.txt`.
+        #[arg(long)]
+        expect: Option<PathBuf>,
+        /// Write the label's index although some archives have no pack (a trial on a few).
+        #[arg(long)]
+        allow_partial: bool,
+    },
+    /// One page's ALTO from the packs `loc-alto-pack` wrote, to stdout: a check that the
+    /// index and a pack read back. Exits non-zero if the index doesn't hold the page.
+    LocAltoGet {
+        /// The index, `<out>/index/<label>.idx`; its packs are in `<out>/packs`.
+        #[arg(long)]
+        index: PathBuf,
+        /// The page, as `<lccn>_<yyyy>-<mm>-<dd>_ed-<n>_seq-<m>`.
+        doc_id: String,
+    },
     /// Which software made LoC's OCR (the engine, its version, the wrapper and the vendor),
     /// from the first page's ALTO header in each bulk OCR archive: one Parquet file, one row
     /// an archive, for `load.py locsw`. Reads only.
@@ -1781,6 +1824,54 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&s)?);
             anyhow::ensure!(s.failed == 0, "{} archives failed", s.failed);
             anyhow::ensure!(!s.stopped_low_disk, "stopped: too little disk free");
+            Ok(())
+        }
+        Command::LocAltoPack {
+            archives,
+            out,
+            label,
+            workers,
+            limit,
+            min_free_gib,
+            level,
+            expect,
+            allow_partial,
+        } => {
+            let s = tokio::task::spawn_blocking(move || {
+                usnm_ocr_worker::loc_alto_pack::run(&usnm_ocr_worker::loc_alto_pack::Options {
+                    archives,
+                    out,
+                    label,
+                    workers,
+                    limit,
+                    min_free_bytes: min_free_gib.saturating_mul(1 << 30),
+                    level,
+                    expect,
+                    allow_partial,
+                })
+            })
+            .await??;
+            println!("{}", serde_json::to_string(&s)?);
+            anyhow::ensure!(s.failed == 0, "{} archives failed", s.failed);
+            anyhow::ensure!(!s.stopped_low_disk, "stopped: too little disk free");
+            Ok(())
+        }
+        Command::LocAltoGet { index, doc_id } => {
+            use std::io::Write;
+            let packs = index
+                .parent()
+                .and_then(std::path::Path::parent)
+                .map(|out| out.join("packs"))
+                .ok_or_else(|| anyhow::anyhow!("--index is `<out>/index/<label>.idx`"))?;
+            let found = usnm_store::pack::PackIndex::open(&index, &packs)?.get(
+                &doc_id,
+                usnm_ocr_worker::loc_alto_pack::MAX_PAGE_BYTES as usize,
+            )?;
+            // Nothing is logged here: the log goes to stdout, where the page goes.
+            let Some((_, xml)) = found else {
+                anyhow::bail!("the index doesn't hold `{doc_id}`");
+            };
+            std::io::stdout().write_all(&xml)?;
             Ok(())
         }
         Command::LocSoftware {
