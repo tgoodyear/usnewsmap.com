@@ -210,9 +210,17 @@ mod tests {
         let listed: Vec<_> = log
             .pairs
             .iter()
-            .map(|v| (v["a"]["result"].as_str().unwrap(), v["b"]["result"].as_str().unwrap()))
+            .map(|v| {
+                (
+                    v["a"]["result"].as_str().unwrap(),
+                    v["b"]["result"].as_str().unwrap(),
+                )
+            })
             .collect();
-        assert_eq!(listed, [("r0", "r1"), ("s0", "s1"), ("r2", "r0"), ("r2", "r1")]);
+        assert_eq!(
+            listed,
+            [("r0", "r1"), ("s0", "s1"), ("r2", "r0"), ("r2", "r1")]
+        );
         let j1 = &log.units["j1"];
         assert_eq!((j1.results.len(), j1.rows, j1.pairs), (3, 5, 3));
         assert!(!j1.first_agrees && j1.any_agrees);
