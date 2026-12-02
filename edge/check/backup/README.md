@@ -14,7 +14,7 @@ Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/
 
 ## Install (pve-big)
 
-Give the backups their own ZFS dataset, mounted at the backup directory, with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot. `DATASET` is the dataset name you choose and `BACKUP_DIR` the backup directory:
+Give the backups their own ZFS dataset, mounted at the backup directory, with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot. `DATASET` is the dataset name you choose. `BACKUP_DIR` must be the directory the service writes to, `/tank/backups/usnm-check` (`--out-dir` in `usnm-check-backup.service`). To use another directory, change `--out-dir` and the `install -d` line below to match, or the snapshots will cover a dataset that gets no backups:
 
 ```sh
 zfs create -o mountpoint="$BACKUP_DIR" -o compression=lz4 -o atime=off "$DATASET"
