@@ -125,10 +125,15 @@ What each building block is for. Behaviour and accessibility details are in [07]
 
 ## 17.8 Drift to fix
 
-Measured in `web/src/styles.css` on 2 December 2026. Each item is a small CSS clean-up, with no change a visitor should notice beyond the alignment.
+#2265 folded most stray values into the scales. Measured again in `web/src/styles.css` on 2 December 2026, after it merged, five values are still off the scales. Each is a small CSS fix.
 
-- **Font sizes.** About 18 values are in use. Raise `0.72rem` and `0.75rem` to `0.8rem`. Fold `0.85rem`, `0.88rem` and `0.92rem` into `0.9rem` (or `0.8rem` for captions), and `1.05rem`, `1.15rem` and `1.2rem` into `1.1rem` or `1.25rem` by role. The privacy and dataset-details page titles (`clamp(1.4rem, 3vw, 1.9rem)`) move to the `h1` size, `clamp(1.6rem, 4vw, 2.4rem)`.
-- **Spacing.** Most values are on the scale. Move the strays (`3px`, `10px`, `14px`, `18px`, `34px`) to the nearest step.
-- **Radii.** `4px`, `7px` and a literal `6px` sit beside `var(--radius)`. Use the token.
-- **Breakpoints.** Rules at 800px (`min-width: 801px`) and 900px sit beside the two breakpoints. Move them to 640px or 1100px, or record why one is needed.
-- **Shadows.** One floating shadow uses `rgba(0, 0, 0, 0.25)` and one `0 1px 4px`. Use the floating shadow above.
+- **Font sizes.** `.skew-list h3` uses `0.95rem` and `.throughput__axis` uses `0.82rem`. Move them to `1rem` and `0.8rem`.
+- **Spacing.** `.about__body` pads `16px 20px` and `.privacy h2` has a `22px` top margin. Move them to `16px` and `24px`.
+- **Breakpoints.** `.dataset-facts` stacks at `max-width: 600px`. Move it to 640px.
+
+**Exceptions, on purpose:**
+
+- The dataset page's four step cards go to one row at `min-width: 900px`, a content breakpoint with a comment in the CSS.
+- `.visually-hidden` uses `margin: -1px` and a 1px box, the standard screen-reader-only pattern.
+- `code` on the dataset page is `0.95em`, relative to the text around it.
+- Highlighted search words (`.hit mark`) round their corners by `2px`, so the highlight hugs the word.
