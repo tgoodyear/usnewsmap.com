@@ -3037,6 +3037,19 @@ def other_app_workunits(snapshot, app):
     return min(snapshot["pending_workunits"], sum(n for name, n in counts.items() if name != app))
 
 
+def assigned_no_result(snapshot):
+    """{app: workunits assigned to one host that have no result after their deadline}, by the
+    server's count (#1944), or None from a server image without it. Nothing replaces such a unit
+    until `native-stranded.py` or `targeted-stranded.py` settles it; a tick only reports them."""
+    counts = snapshot.get("assigned_no_result_by_app")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and all(isinstance(name, str) and type(n) is int and n > 0
+                                             for name, n in counts.items()),
+            "invalid stale assignment inventory counts")
+    return dict(sorted(counts.items()))
+
+
 def counted_pending(info, pending, other):
     """The part of `pending` (unassimilated workunits of every app plus retained backlog, `other`
     of them other apps' by the server's per-app count) that max_global_pending counts. With
@@ -5377,6 +5390,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
     # full, having taken room under the cap.
     other_workunits = other_app_workunits(snapshot, ocr_app)
+    stale_assigned = assigned_no_result(snapshot)
     budgeted_other = other_workunits or 0
     ocr_in_flight += bundled_pages
     cohort_uncollected = uncollected_not_pending
@@ -5933,6 +5947,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "global_pending": global_pending,
         "global_pending_counted": global_pending_counted,
         "other_app_workunits": other_workunits,
+        "assigned_no_result": stale_assigned,
         "cohort_pending_results": cohort_pending_results,
         "other_app_pending_results": other_app_pending_results,
         "global_pending_results": global_pending_results,

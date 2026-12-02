@@ -6120,6 +6120,19 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         self.assertEqual(event["global_pending_counted"], 1000)
         self.assertEqual(self.fake.jobs, {})
 
+    def test_a_tick_reports_the_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
+        # #1944: the server's count by app, passed through; None from an image without it.
+        caps = {"low_watermark": 1, "high_watermark": 4}
+        self.assertIsNone(self.tick(**caps)["assigned_no_result"])
+        inventory = self.fake.inventory
+        stale = {"usnm_ocr_native": 2, "usnm_ocr": 190}
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": stale}
+        self.assertEqual(self.tick(**caps)["assigned_no_result"], {"usnm_ocr": 190, "usnm_ocr_native": 2})
+        for bad in ({"usnm_ocr": -1}, {"usnm_ocr": "3"}, ["usnm_ocr"]):
+            stale = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "stale assignment"):
+                self.tick(**caps)
+
     def test_non_ocr_cohort_app_selectors_are_rejected(self):
         # Regression for comment 4308954020 and Round-4 selector validation:
         # Transport.submit() and BOINC status/inventory accounting only support
