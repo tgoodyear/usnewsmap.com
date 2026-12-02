@@ -1369,7 +1369,7 @@ def stranded(scheduler, plan, blobs, records, bridge, kinds):
 def stranded_retries(scheduler, plan, blobs, records, bridge):
     """The plan's reviewed retries stranded outside its allocation (#1981), and the pages passed
     over with why. Such a page has no claim in the plan's state, and the plan's journals of it
-    are one lineage that ends in a reserved retry child that never reached BOINC: no bridge
+    are one lineage (or the child alone) that ends in a reserved retry child that never reached BOINC: no bridge
     journal, no spool output and not kept by a held scope. A tick refuses every journal of that
     lineage (the page is not allocated to the plan), so all of them leave the live hand-off: the
     child, and the failed parents a retry wrote back beside it."""
@@ -1382,9 +1382,10 @@ def stranded_retries(scheduler, plan, blobs, records, bridge):
     spooled = {blob["job"] for name, blob in blobs.items() if name.startswith("spool/")}
     found, skipped = [], {}
     for page, history in sorted(mine.items()):
-        chain = lineage(history)
+        # One lineage from its root, or the child alone where no parent was written back.
+        chain = lineage(history) or (history if len(history) == 1 else None)
         child = chain[-1] if chain else None
-        if child is None or len(chain) < 2 or child["stage"] != "reserved":
+        if child is None or not child.get("retry") or child["stage"] != "reserved":
             reason = "unclaimed_not_a_reserved_retry"
         elif scheduler.kept_by_policy(child):
             reason = "reserved_held_by_scope"

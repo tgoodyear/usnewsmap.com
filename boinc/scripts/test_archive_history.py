@@ -2206,6 +2206,16 @@ class StrandedRetryTests(ReconcileFixture):
         self.assertEqual(code, 1)
         self.assertIn("holds a claim on", errors[-1]["error"])
 
+    def test_a_child_whose_parent_is_not_in_the_live_hand_off_is_given_back_alone(self):
+        for name in [name for name in self.container.blobs if f"dispatch/jobs/{job_id(30)}/" in name]:
+            del self.container.blobs[name]
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual((summary["found"], summary["jobs"], summary["skipped"]), ({"stranded-retry": 2}, 3, {}))
+        code, receipt, _ = self.retry_apply()
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.jobs_in_container(), {job_id(50)})
+
     def test_a_run_stopped_half_way_resumes_with_a_fresh_bridge_listing(self):
         self.container.fail_deletes_after = 1
         code, _, errors = self.retry_apply()
