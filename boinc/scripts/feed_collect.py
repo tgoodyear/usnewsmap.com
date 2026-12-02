@@ -50,6 +50,10 @@ BINDING_MISMATCH = "host_binding_mismatch"
 STALE_SOURCE = "stale"
 # feeder-slot-guard.py prints one aggregate report and exits 0 (match, maintenance), 1 (drift) or 2 (#1462).
 GUARD_STATUSES = ("match", "maintenance", "drift", "unknown")
+# The hand-off root's optional R2 copy (#1898): its last run, from the status file the copy
+# script leaves. "unknown" is a status file that is missing, unreadable or not the script's.
+HANDOFF_R2_STATUSES = ("ok", "failed", "unknown")
+HANDOFF_R2_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
 SYSTEMD_FAILURE_FIELDS = {
     # UNIT_FAILURE_RESULT and UNIT_FAILED (failed start job), not free-text messages.
@@ -646,6 +650,15 @@ def valid(document, now, kind):
                 raise ValueError("invalid feeder allocation")
             for app_id in guard["app_ids"]:
                 natural(app_id)
+        if "handoff_r2_copy" in document:
+            copy = document["handoff_r2_copy"]
+            if (not isinstance(copy, dict) or set(copy) != {"status", "reason", "finished_at"}
+                    or copy["status"] not in HANDOFF_R2_STATUSES
+                    or not isinstance(copy["reason"], str) or not NAME.fullmatch(copy["reason"])
+                    or (copy["finished_at"] is None) != (copy["status"] == "unknown")):
+                raise ValueError("invalid handoff R2 copy")
+            if copy["finished_at"] is not None:
+                natural(copy["finished_at"])
     if kind == "client":
         if (natural(document["host_id"]) == 0 or not isinstance(document["versions"], list)
                 or len(document["versions"]) > 256
@@ -876,8 +889,31 @@ def inventory(project, container=None, container_project="/project/usnmocr"):
     return data
 
 
+def handoff_r2_copy(status_file):
+    """The hand-off root's R2 copy (#1898): the one JSON line its last run left in the status
+    file. Read-only, and never fails the server source: a file that can't be used is "unknown"
+    with a fixed reason. A run that found no token or a busy lock writes nothing, so the age
+    of the line is the age of the last copy that ran to its end."""
+    unknown = {"status": "unknown", "finished_at": None}
+    try:
+        raw = read_file(status_file, 4096)
+    except FileNotFoundError:
+        return unknown | {"reason": "status_missing"}
+    except (OSError, ValueError):
+        return unknown | {"reason": "status_unreadable"}
+    try:
+        line = json.loads(raw)
+        if (line.get("event") != "boinc_handoff_r2_copy" or line["result"] not in ("ok", "failed")
+                or not HANDOFF_R2_STAMP.fullmatch(line["finished"])):
+            raise ValueError("not a copy status")
+        finished = int(datetime.fromisoformat(line["finished"].replace("Z", "+00:00")).timestamp())
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return unknown | {"reason": "status_invalid"}
+    return {"status": line["result"], "reason": "copy_" + line["result"], "finished_at": finished}
+
+
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
-           cohort_unit=None, cohort_timer=None):
+           cohort_unit=None, cohort_timer=None, handoff_r2_status=None):
     # PHP validates config in its own namespace; only inventory crosses the container boundary.
     # Each stage's failure is its own fixed code (SERVER_FAILURES), so a failing minute says where.
     with stage("policy_unreadable"):
@@ -918,6 +954,8 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
         data["feeder_allocation"] = feeder_allocation(feeder_guard, project, container, container_project)
     if cohort_unit:
         data["cohort"] = cohort(cohort_unit, cohort_timer or cohort_unit.rsplit(".", 1)[0] + ".timer")
+    if handoff_r2_status:
+        data["handoff_r2_copy"] = handoff_r2_copy(handoff_r2_status)
     return data
 
 
@@ -2318,6 +2356,11 @@ def collect(config):
     signals = config.get("controller_signals", False)
     if type(signals) is not bool:
         raise ValueError("controller_signals must be true or false")
+    # Opt-in (#1898): the hand-off root's R2 copy, from the server source's handoff_r2_copy record.
+    # Set it only once the dashboard accepts the check and the copy's timer is enabled.
+    r2_copy = config.get("handoff_r2_copy", False)
+    if type(r2_copy) is not bool:
+        raise ValueError("handoff_r2_copy must be true or false")
     locations = {"server": config["server"], "controller": config["controller"]}
     # The backlog source is optional until it is deployed: unknown, never healthy.
     if config.get("backlog") is not None:
@@ -2469,6 +2512,10 @@ def collect(config):
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["feeder_allocation"] = documents.get("server", {}).get(
             "feeder_allocation", {"status": "unknown", "reason": reason, "app_ids": []})
+    if r2_copy:
+        reason = "not_reported" if "server" in documents else "server_unavailable"
+        facts["handoff_r2_copy"] = documents.get("server", {}).get(
+            "handoff_r2_copy", {"status": "unknown", "reason": reason, "finished_at": None})
     if "controller" in documents:
         facts["tick"] = documents["controller"]["tick"]
         # Present only when the controller source runs with --discover-plans (#1690), and
@@ -2522,6 +2569,8 @@ def main(argv=None):
                    "--container) and reported as feeder_allocation")
     p.add_argument("--cohort-unit", help="The native Qwen cohort controller's oneshot unit, read-only "
                    "(journal and systemctl show), reported as cohort for usnm_qwen_no_work")
+    p.add_argument("--handoff-r2-status", type=Path, help="The hand-off R2 copy's status file (such as "
+                   "/var/lib/usnm-handoff-r2/status.json), read-only and reported as handoff_r2_copy")
     p = sub.add_parser("client")
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--port", type=int, default=31416)
@@ -2563,7 +2612,8 @@ def main(argv=None):
     try:
         if args.source == "server":
             result.update(server(args.project, args.window_env, args.container, args.container_project,
-                                 args.feeder_guard, args.cohort_unit))
+                                 args.feeder_guard, args.cohort_unit,
+                                 handoff_r2_status=args.handoff_r2_status))
         elif args.source == "client":
             session = args.output.with_name(args.output.stem + ".session.json")
             client_deadline = time.monotonic() + CLIENT_BUDGET_S

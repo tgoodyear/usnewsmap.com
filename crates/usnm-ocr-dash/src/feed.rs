@@ -15,10 +15,10 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1898, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 9] = [
+const OPTIONAL_CHECKS: [&str; 10] = [
     "feeder_allocation",
     "controller_cap",
     "ownership_conflict",
@@ -28,6 +28,7 @@ const OPTIONAL_CHECKS: [&str; 9] = [
     "db_dump",
     "db_binlog",
     "db_drill",
+    "handoff_r2_copy",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -383,6 +384,24 @@ mod tests {
         .is_err());
         assert!(save_source(&root, "../escape", b"{}", now).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_handoff_r2_copy_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "handoff_r2_copy", "state": "firing", "duration_s": 0, "threshold_s": 0,
+            "reason": "copy_stale", "seconds": 9000
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.len(), CHECKS.len() + 1);
+        let copy = view.checks.last().unwrap();
+        assert_eq!(copy.reason.as_deref(), Some("copy_stale"));
+        assert_eq!(copy.seconds, Some(9000.0));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }
 
     #[test]

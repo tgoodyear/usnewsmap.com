@@ -1466,6 +1466,63 @@ class CollectionTests(unittest.TestCase):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     C.collect(config | {"feeder_allocation": value})
 
+    def test_the_handoff_r2_copy_record_is_the_status_files_last_run(self):
+        line = ('{"event":"boinc_handoff_r2_copy","result":"%s","rclone_exit":%d,'
+                '"started":"2026-11-13T15:17:02Z","finished":"2026-11-13T15:19:40Z","bucket":"b"}\n')
+        from datetime import datetime, timezone
+        finished = int(datetime(2026, 11, 13, 15, 19, 40, tzinfo=timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+            self.assertEqual(C.handoff_r2_copy(status),
+                             {"status": "unknown", "reason": "status_missing", "finished_at": None})
+            for result, code in (("ok", 0), ("failed", 3)):
+                status.write_text(line % (result, code))
+                self.assertEqual(C.handoff_r2_copy(status),
+                                 {"status": result, "reason": "copy_" + result, "finished_at": finished})
+            for bad in ("", "[]", "{}", line.replace("boinc_handoff_r2_copy", "other") % ("ok", 0),
+                        line % ("busy", 0), line.replace("15:19:40Z", "15:19:40") % ("ok", 0),
+                        line.replace('"2026-11-13T15:19:40Z"', "1") % ("ok", 0), "x" * 5000):
+                with self.subTest(bad=bad[:40]):
+                    status.write_text(bad)
+                    self.assertEqual(C.handoff_r2_copy(status)["status"], "unknown")
+                    self.assertIn(C.handoff_r2_copy(status)["reason"], ("status_invalid", "status_unreadable"))
+            status.unlink()
+            status.mkdir()
+            self.assertEqual(C.handoff_r2_copy(status)["reason"], "status_unreadable")
+            # The server source reports it only when asked to, and passes the file through.
+            with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
+                C.main(["server", "--project", folder, "--window-env", folder, "--output",
+                        str(Path(folder) / "server.json"), "--handoff-r2-status", str(status)])
+            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status})
+
+    def test_handoff_r2_copy_is_opt_in_and_invalid_records_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"handoff_r2_copy": True}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("handoff_r2_copy", C.collect(config))
+            self.assertEqual(C.collect(watched)["handoff_r2_copy"],
+                             {"status": "unknown", "reason": "not_reported", "finished_at": None})
+            for record in ({"status": "ok", "reason": "copy_ok", "finished_at": NOW - 60},
+                           {"status": "failed", "reason": "copy_failed", "finished_at": NOW - 60},
+                           {"status": "unknown", "reason": "status_missing", "finished_at": None}):
+                docs["/server"]["handoff_r2_copy"] = record
+                self.assertEqual(C.collect(watched)["handoff_r2_copy"], record)
+                self.assertNotIn("handoff_r2_copy", C.collect(config))
+            record = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 60}
+            for bad in (record | {"status": "fine"}, record | {"reason": "a b"}, record | {"finished_at": None},
+                        record | {"finished_at": -1}, record | {"finished_at": "1"}, record | {"extra": 1},
+                        record | {"status": "unknown"}, "ok"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["handoff_r2_copy"] = bad
+                    facts = C.collect(watched)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["handoff_r2_copy"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"handoff_r2_copy": value})
+
     def test_a_paused_own_client_is_zero_idle_capacity_not_unknown(self):
         docs = self.documents()
         own = docs["/own"]

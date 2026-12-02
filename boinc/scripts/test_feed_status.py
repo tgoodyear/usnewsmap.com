@@ -332,6 +332,39 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertEqual(checks["collection"]["state"], "pending")
 
+    def test_handoff_r2_copy_is_opt_in_and_fires_on_a_failed_stale_or_missing_copy(self):
+        self.assertNotIn("handoff_r2_copy", self.tick(0))
+        self.state = {}
+        copy = self.facts["handoff_r2_copy"] = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 600}
+        checks = self.tick(0)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["seconds"]), ("healthy", 600))
+        # One failed copy waits for the next run; a second failure in a row fires.
+        copy.update(status="failed", reason="copy_failed", finished_at=NOW + 60)
+        for at in range(60, 60 + F.HANDOFF_R2_FAILED_HOLD_S, 60):
+            checks = self.tick(at)
+            self.assertEqual(checks["handoff_r2_copy"]["state"], "pending")
+            if at == 1860:
+                copy["finished_at"] = NOW + 1860
+        checks = self.tick(60 + F.HANDOFF_R2_FAILED_HOLD_S)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                         ("firing", "copy_failed"))
+        copy.update(status="ok", reason="copy_ok", finished_at=NOW + 3660)
+        self.assertEqual(self.tick(3720)["handoff_r2_copy"]["state"], "healthy")
+        # No finished copy for two hours fires at once, whatever the last result was.
+        at = 3660 + F.HANDOFF_R2_MAX_AGE_S
+        self.assertEqual(self.tick(at)["handoff_r2_copy"]["state"], "healthy")
+        checks = self.tick(at + 60)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                         ("firing", "copy_stale"))
+        self.facts["handoff_r2_copy"] = {"status": "unknown", "reason": "status_missing", "finished_at": None}
+        self.assertEqual(self.tick(at + 120)["handoff_r2_copy"]["state"], "firing")
+        for reason in ("status_unreadable", "status_invalid", "not_reported"):
+            self.facts["handoff_r2_copy"] = {"status": "unknown", "reason": reason, "finished_at": None}
+            checks = self.tick(at + 180)
+            self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                             ("unknown", reason))
+            self.assertNotEqual(checks["collection"]["state"], "healthy")
+
     def test_collection_fires_after_three_minutes_of_unknown_and_a_single_blip_never_fires(self):
         self.tick(0)
         self.assertEqual(self.tick(60)["collection"]["state"], "healthy")
