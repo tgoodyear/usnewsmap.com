@@ -2230,6 +2230,12 @@ class StrandedRetryTests(ReconcileFixture):
         self.assertIn("now have a bridge journal", errors[-1]["error"])
         self.bridge.write_text(listing)
         os.utime(self.bridge, (time.time() + 5, time.time() + 5))
+        # Nor does it go on once the plan holds a claim of one of the pages.
+        self.write_state(self.DRAINING, {page_key(30): claim(30)})
+        code, _, errors = self.retry_apply()
+        self.assertEqual(code, 1)
+        self.assertIn("now holds a claim on", errors[-1]["error"])
+        self.write_state(self.DRAINING, {})
         code, receipt, _ = self.retry_apply()
         self.assertEqual(code, 0, receipt)
         self.assertEqual(self.jobs_in_container(), {job_id(50)})
