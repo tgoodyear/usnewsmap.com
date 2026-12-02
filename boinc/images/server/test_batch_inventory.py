@@ -410,11 +410,15 @@ CREATE TEMPORARY TABLE host (id INTEGER NOT NULL PRIMARY KEY, rpc_time DOUBLE NO
 CREATE TEMPORARY TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL,
  min_version INTEGER NOT NULL DEFAULT 0);
 CREATE TEMPORARY TABLE platform (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
-CREATE TEMPORARY TABLE app_version (appid INTEGER NOT NULL, platformid INTEGER NOT NULL,
- version_num INTEGER NOT NULL, plan_class VARCHAR(254) NOT NULL, deprecated SMALLINT NOT NULL);
+CREATE TEMPORARY TABLE app_version (id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY, appid INTEGER NOT NULL,
+ platformid INTEGER NOT NULL, version_num INTEGER NOT NULL, plan_class VARCHAR(254) NOT NULL, deprecated SMALLINT NOT NULL);
+CREATE TEMPORARY TABLE result (appid INTEGER NOT NULL, app_version_id INTEGER NOT NULL, server_state INTEGER NOT NULL);
 INSERT INTO app (id, name) VALUES (1,'usnm_ocr'),(2,'usnm_qwen'),(3,'usnm_idle'),(4,'usnm_ocr_native');
-INSERT INTO platform VALUES (1,'x86_64-pc-linux-gnu');
-INSERT INTO app_version VALUES (1,1,106,'docker',0),(1,1,107,'docker',1),(2,1,200,'docker',0);
+INSERT INTO platform VALUES (1,'x86_64-pc-linux-gnu'),(2,'windows_x86_64');
+INSERT INTO app_version (appid, platformid, version_num, plan_class, deprecated) VALUES
+ (1,1,106,'docker',0),(1,1,107,'docker',1),(2,1,200,'docker',0),(4,2,300,'',0),(4,1,300,'',0);
+-- Native results in progress count by their app version's platform (#1971); one that is over, and another app's, don't.
+INSERT INTO result VALUES (4,4,4),(4,4,4),(4,5,4),(4,4,5),(1,1,4);
 INSERT INTO workunit (assimilate_state, name, appid) VALUES (0,'other-app',2),(1,'usnm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1),
  (2,'done',2),(2,'usnm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1),(9,'unknown',2),
  (0,'usnm_ocrb_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',1),(0,'usnm_ocrb_short',1),(0,'orphan',7),
@@ -427,7 +431,7 @@ INSERT INTO host VALUES (1,0,4),(2,UNIX_TIMESTAMP()-90000,8),(13,UNIX_TIMESTAMP(
         )
         self.assertEqual(result.stdout.strip(),
                          "2\nhost\t3\t2\nhost\t13\t24\nminver\t0\nversion\tx86_64-pc-linux-gnu\tdocker\t106\napp\t\t1\napp\tusnm_ocr\t3\napp\tusnm_ocr_native\t1\napp\tusnm_qwen\t2\n"
-                         "native\t13\tusnm_" + "d" * 64 + "\nusnm_" + "a" * 64 + "\t1\nusnm_" + "b" * 64 + "\t2\nusnm_"
+                         "native\t13\tusnm_" + "d" * 64 + "\nnplat\twindows_x86_64\t2\nnplat\tx86_64-pc-linux-gnu\t1\nusnm_" + "a" * 64 + "\t1\nusnm_" + "b" * 64 + "\t2\nusnm_"
                          + "d" * 64 + "\t0\nusnm_" + "e" * 64 + "\t2\nusnm_ocrb_" + "c" * 64 + "\t0")
 
 
