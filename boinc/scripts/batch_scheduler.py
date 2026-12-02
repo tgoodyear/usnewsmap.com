@@ -3423,6 +3423,19 @@ def kept_by_policy(record):
     return record["stage"] not in ("published", "failed") and bool(record.get("held"))
 
 
+NATIVE_PAUSE_CLEARS = 5  # automatic clears of a native pause kept on record (#1961)
+NATIVE_COLLECT_PAUSE = ("collect left a native result unpublished", "a native result is kept by a held scope")
+
+
+def native_pause_from_collect(paused):
+    """Whether a native pause is the collect step's (an unpublished or kept result), the only
+    kind a tick clears by itself (#1961). A failed or refused submission's pause never is: it
+    waits for --resume-native. A pause written before `cause` existed is told by its reason."""
+    if "cause" in paused:
+        return paused["cause"] == "collect"
+    return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
+
+
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, or kept
     by a held trust scope."""
@@ -4889,12 +4902,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     native = config.get("app") == NATIVE_APP_NAME
     require(native or not resume_native, f"--resume-native is for {NATIVE_APP_NAME} plans")
     if resume_native:
-        cleared = [state.pop("native_paused", None), state.pop("native_lock_retry", None)]
-        if any(value is not None for value in cleared):
-            persist()
+        state.pop("native_paused", None)
+        state.pop("native_lock_retry", None)
+        # The operator has looked: results kept under a hold are collected once more below, so
+        # one whose hold was released since is published rather than pausing the plan again
+        # with its old `held` text (#1993). One still held is kept again, and pauses again.
+        state["native_recollect"] = True
+        persist()
     if release_spot_hold is not None:
         require(native and NATIVE_SPOT_KEY in config, f"--release-native-spot-hold is for plans with {NATIVE_SPOT_KEY}")
         release_native_spot_hold(state, *release_spot_hold, time.time() if now is None else now)
+        state["native_recollect"] = True  # results kept under the released hold (#1993)
         persist()
     if release_container_hold is not None:
         require(not native and CONTAINER_SPOT_KEY in config,
@@ -5232,6 +5250,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         native_spot_draw(config, state, persist, now, owned, server, native_room, active=spot_active, gate=True)
     kept_out = native_spot_kept_out(config, state)
     to_collect = []
+    # Kept results to collect once more after --resume-native or a spot-hold release (#1993):
+    # the job ids, fixed when asked for, each tried once, a collect step's worth a tick.
+    recollect = state.get("native_recollect") if native else None
+    if recollect is True:
+        recollect = sorted(record["job"]["id"] for record in owned.values()
+                           if kept_by_policy(record) and record["job"]["id"] not in elsewhere_held)
+    recollect = set(recollect or ())
+    collect_truncated = False
     # A gold tick collects one step's worth (STEP_IDS): a slow collect on top of gold (615 s on
     # 10 Nov, with blob-store timeouts) would take it past 15 minutes. The next tick takes the rest.
     collect_limit = min(collect_size, STEP_IDS) if gold_ran else collect_size
@@ -5242,16 +5268,29 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 "uncertain BOINC submission; reconcile explicitly, never automatically resubmit")
         if record["stage"] == "failed":
             continue  # dead-lettered: settle_failed passed it
-        if kept_by_policy(record):
+        if kept_by_policy(record) and job_id not in recollect:
             continue  # its scope is held (#835): collected again only by hand, once lifted
         if job_id in kept_out:
             continue  # a cross-build spot pair is out of its limits: not imported until settled
-        if record["stage"] != "published" and remote and remote["spool"] and len(to_collect) < collect_limit:
+        if record["stage"] != "published" and remote and remote["spool"]:
+            if len(to_collect) >= collect_limit:
+                collect_truncated = True  # the rest is backlog, for the next tick
+                continue
             spool = remote["spool"]
             require(re.fullmatch(r"/[A-Za-z0-9_./-]+/results/[A-Za-z0-9_./-]+", spool)
                     and ".." not in spool, "invalid assimilator spool")
             to_collect.append((job_id, spool))
     collect_error = None
+    if native and "native_recollect" in state:
+        # Each kept result gets one more try, whatever comes of it: off the list before the
+        # collect, so a failing one fails this tick and is not tried again every tick after.
+        left = sorted((recollect - {job_id for job_id, _ in to_collect})
+                      & {record["job"]["id"] for record in owned.values() if kept_by_policy(record)})
+        if left:
+            state["native_recollect"] = left
+        else:
+            del state["native_recollect"]
+        persist()
 
     def report_collected(found):
         """Log the pages this tick's collect published, as soon as collect ends, so the
@@ -5295,6 +5334,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             raise
         collect_error = error
     count = len(to_collect)
+    native_pause_cleared = None
     if count:
         records = read_records()
         owned = own(records)
@@ -5314,14 +5354,37 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         kept = sorted(record["job"]["id"] for record in owned.values() if kept_by_policy(record))
         if collect_error is not None and not collected & set(unpublished):
             raise collect_error
+        paused = state.get("native_paused")
         if unpublished or kept:
-            reasons = (["collect left a native result unpublished"
+            reasons = ([NATIVE_COLLECT_PAUSE[0]
                         + (f" ({collect_error})" if collect_error is not None else "")] if unpublished else [])
-            reasons += ["a native result is kept by a held scope"] if kept else []
-            since = (state.get("native_paused") or {}).get("at", int(now))
-            state["native_paused"] = {"at": since, "reason": "; ".join(reasons),
-                                      "jobs": (unpublished + kept)[:5]}
+            reasons += [NATIVE_COLLECT_PAUSE[1]] if kept else []
+            since = (paused or {}).get("at", int(now))
+            # `jobs` is the first five; the counts are of all of them (#1993).
+            state["native_paused"] = {"at": since, "reason": "; ".join(reasons), "cause": "collect",
+                                      "jobs": (unpublished + kept)[:5], "count": len(unpublished) + len(kept),
+                                      "unpublished": len(unpublished), "kept": len(kept)}
             persist()
+        elif paused and native_pause_from_collect(paused) and collect_error is None and not collect_truncated:
+            # The collect pause clears by itself (#1961), and fails closed: only in a tick whose
+            # collect step ran without an error and took every result waiting (none left past
+            # the step's size), and only if the journals, read again now, show nothing
+            # unpublished and nothing kept. A failed or partial collect, or one result still
+            # there, leaves the pause as it is. Each clear is alerted and kept on record.
+            if not count:
+                records = read_records()
+                owned = own(records)
+            still = sorted(record["job"]["id"] for record in owned.values()
+                           if kept_by_policy(record)
+                           or (not settled(record) and record["job"]["id"] in state["native_unpublished"]))
+            if not still:
+                native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
+                                        "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
+                                        "count": paused.get("count"), "collected": count}
+                del state["native_paused"]
+                state["native_pause_clears"] = (state.get("native_pause_clears", [])
+                                                + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
+                persist()
     if native and NATIVE_SPOT_KEY in config:
         # The draw only: local, before the submit below prunes settled jobs from native_targets.
         # The replays are made and compared after submit (#1919).
@@ -5877,6 +5940,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
+    if native_pause_cleared:
+        alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **native_pause_cleared,
+                       "message": "native OCR pause cleared by the tick: its collect ran clean and "
+                                  "left nothing unpublished or kept"})
     alerts += native_spot_alerts(config, state)
     alerts += container_spot_alerts(config, state, now)
     for run in gold_runs:
@@ -5968,6 +6035,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 str(host): native_others.get(host, 0) for host in config["native_hosts"]},
             "outstanding": {str(host): sum(h == host for h in targets.values()) for host in config["native_hosts"]},
             "paused": native_paused,
+            "pause_cleared": native_pause_cleared,
         }
         if NATIVE_SPOT_KEY in config:
             event["native"]["spot_check"] = native_spot_summary(config, state, native_room, now, spot_active,
@@ -6057,7 +6125,8 @@ def main(argv=None):
                              "Pages already claimed in it go on as before")
     parser.add_argument("--resume-native", action="store_true",
                         help=f"a {NATIVE_APP_NAME} plan paused on a native result it could not publish, or "
-                             "a refused submission (#1780): clear the pause and go on; a result still held "
+                             "a refused submission (#1780): clear the pause and go on, collecting the "
+                             "results it keeps under a hold once more (#1993); a result still held "
                              "pauses it again")
     parser.add_argument("--release-native-spot-hold", type=int, metavar="HOST",
                         help="a native plan with native_spot_check: release HOST's spot-check hold after "

@@ -1961,16 +1961,28 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(event["native"]["paused"]["jobs"], alert["jobs"])
         self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "export", "submit-native")])
         self.assertTrue(all(row["stage"] != "published" for row in self.fake.rows))
-        # Paused until an operator resumes it, even once the result could be published.
+        self.assertEqual((alert["count"], alert["unpublished"], alert["kept"]), (4, 4, 0))
+        # Still failing: still paused, since the first failure.
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The tick whose collect publishes them all clears the pause itself, with an alert
+        # (#1961), and goes on to submit.
         self.fake.hold = False
         self.fake.actions.clear()
         event = self.tick()
-        self.assertEqual(event["backpressure_reason"], "native_paused")
-        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
-        event = self.tick(resume_native=True)
         self.assertNotIn("native_paused", self.state)
         self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_paused"])
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual((cleared["count"], cleared["collected"], cleared["paused_at"]), (4, 4, NOW))
+        self.assertEqual(event["native"]["pause_cleared"]["jobs"], alert["jobs"])
+        self.assertEqual(len(self.state["native_pause_clears"]), 1)
         self.assertTrue(self.native_submissions())
+        # Alerted once: the next tick has neither alert.
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"].startswith("native_pause")])
+        self.assertIsNone(event["native"]["pause_cleared"])
         # Only a native plan can be resumed; a container plan still stops on a held result
         # (test_trust_hold_and_terminal_failures_stop_feed).
         with self.assertRaisesRegex(ValueError, "--resume-native"):
@@ -2022,12 +2034,149 @@ class NativePlanTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("held scope", self.state["native_paused"]["reason"])
-        # Kept results are never collected again, and they still keep the plan paused: a resume
-        # while they are there pauses it again, and claims nothing.
+        self.assertEqual((self.state["native_paused"]["kept"], self.state["native_paused"]["count"]), (4, 4))
+        # Kept results are not collected again by a tick, and they keep the plan paused.
         self.fake.actions.clear()
-        event = self.tick(resume_native=True)
+        event = self.tick()
         self.assertFalse([a for a in self.fake.actions if a[0] in ("collect", "claim", "submit-native")])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A resume collects each once more (#1993). Still held: kept again, paused again, nothing
+        # claimed, and no clear.
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_recollect", self.state)
+        # Once only: the next tick collects none of them.
+        self.fake.actions.clear()
+        self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+
+    def test_a_resume_publishes_kept_results_whose_hold_was_released(self):
+        # 15 Nov 2026 (#1993): the hold was released, the records still said `held`, and the
+        # pause came straight back after every resume.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.fake.actions.clear()
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertTrue(all(row["stage"] == "published" for row in self.fake.rows[:4]))
+        self.assertNotIn("native_paused", self.state)
+        self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertTrue(self.native_submissions())
+
+    def test_kept_results_are_collected_again_a_step_at_a_time_and_the_pause_shows_the_count(self):
+        self.config["pages_per_host"] = 24
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        paused = event["native"]["paused"]
+        self.assertEqual((len(paused["jobs"]), paused["count"], paused["kept"], paused["unpublished"]), (5, 10, 10, 0))
+        self.fake.scope_held = False
+        self.config["batch_size"] = 4
+        for left, cleared in ((6, False), (2, False), (0, True)):
+            self.fake.actions.clear()
+            event = self.tick(resume_native=True) if left == 6 else self.tick()
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+            self.assertEqual("native_paused" not in self.state, cleared)
+            if not cleared:
+                self.assertEqual(event["native"]["paused"]["count"], left)
+                self.assertFalse(self.native_submissions())
+        self.assertTrue([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_kept_result_whose_second_collect_fails_fails_the_tick_once_and_stays_paused(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertNotIn("native_recollect", self.state)
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_partial_collect_never_clears_the_pause(self):
+        # Two results fail to collect and pause the plan; then all ten are in, collected four a
+        # tick. Only the tick that takes the last of them clears it.
+        self.config["pages_per_host"] = 24
+        self.tick()
+        for job in list(self.fake.jobs.values())[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.hold = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["count"], 2)
+        self.fake.hold = False
+        self.results_in()
+        self.config["batch_size"] = 4
+        for cleared in (False, False, True):
+            event = self.tick()
+            self.assertEqual("native_paused" not in self.state, cleared)
+            self.assertEqual(bool([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), cleared)
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows[:10]), 10)
+
+    def test_a_collect_that_fails_part_way_never_clears_the_pause(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # The next collect publishes the first result and fails on the second.
+        collect, seen = self.fake.collect, []
+
+        def failing(job_id, spool):
+            seen.append(job_id)
+            self.fake.hold = len(seen) > 1
+            collect(job_id, spool)
+        self.fake.collect = failing
+        event = self.tick()
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows), 1)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertEqual(event["native"]["paused"]["count"], 3)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_pause_clears", self.state)
+
+    def test_a_tick_with_nothing_to_collect_clears_the_pause_only_on_freshly_read_journals(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # Nothing to collect (no spool reported) and the results still unpublished: paused.
+        spools = {job_id: job["spool"] for job_id, job in self.fake.jobs.items()}
+        for job in self.fake.jobs.values():
+            job["spool"] = None
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # Collected by hand since: the tick reads the journals again and clears it, alerting.
+        for row in self.fake.rows:
+            if row["job"]["id"] in spools:
+                row["stage"] = "published"
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["collected"], 0)
+
+    def test_a_pause_from_before_this_version_clears_by_its_reason_and_a_submit_pause_never_does(self):
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [],
+                                       "reason": "collect left a native result unpublished (boom)"}
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], NOW - 60)
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [], "reason": "trust refuses host 13"}
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
 
     def test_a_refused_submission_creates_nothing_and_pauses_the_plan(self):
         self.fake.refuse = {13}
@@ -2035,9 +2184,11 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(self.fake.jobs, {})
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("trust refuses host 13", self.state["native_paused"]["reason"])
+        # Not the collect step's pause: no tick clears it (#1961), only --resume-native.
         self.fake.actions.clear()
-        self.tick()
+        event = self.tick()
         self.assertEqual(self.native_submissions(), [])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
 
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
