@@ -31,8 +31,15 @@ WRANGLER=(npx --yes wrangler@4.154.0)
 SITE_KEY=1x00000000000000000000BB             # test key: invisible, always passes
 SECRET=1x0000000000000000000000000000000AA    # test secret: accepts the test widget's token
 
-if [ -z "$STATE" ]; then STATE=$(mktemp -d); $KEEP || trap 'kill "${pid:-}" 2>/dev/null || true; rm -rf "$STATE"' EXIT
-else mkdir -p "$STATE"; trap 'kill "${pid:-}" 2>/dev/null || true' EXIT; fi
+# The Worker is always stopped on exit. Only a temporary state folder is removed, and --keep leaves it.
+TEMP=false
+if [ -z "$STATE" ]; then STATE=$(mktemp -d); TEMP=true; else mkdir -p "$STATE"; fi
+cleanup() {
+  # wrangler runs under npx and starts workerd, so stop its whole process group, not just npx.
+  if [ -n "${pid:-}" ]; then kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true; fi
+  if $TEMP && ! $KEEP; then rm -rf "$STATE"; fi
+}
+trap cleanup EXIT
 STATE=$(cd "$STATE" && pwd)
 admin=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 (umask 077; printf 'TURNSTILE_SECRET=%s\nSESSION_KEY=%s\nADMIN_TOKEN=%s\n' "$SECRET" \
@@ -40,7 +47,8 @@ admin=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
 cd "$here"
 "${WRANGLER[@]}" d1 execute usnm-check --local --persist-to "$STATE/wrangler" --file schema.sql >/dev/null
-"${WRANGLER[@]}" dev dev/entry.mjs --local --persist-to "$STATE/wrangler" --port "$PORT" --ip 127.0.0.1 \
+SETSID=(); if command -v setsid >/dev/null; then SETSID=(setsid); fi   # its own process group, for cleanup
+${SETSID[@]+"${SETSID[@]}"} "${WRANGLER[@]}" dev dev/entry.mjs --local --persist-to "$STATE/wrangler" --port "$PORT" --ip 127.0.0.1 \
   --env-file "$STATE/dev.vars" --var "TURNSTILE_SITE_KEY:$SITE_KEY" >"$STATE/wrangler.log" 2>&1 &
 pid=$!
 BASE=http://127.0.0.1:$PORT
@@ -61,6 +69,7 @@ auth=(-H "authorization: Bearer $admin")
 
 if $SMOKE; then
   node dev/smoke.mjs "$BASE"
+  if $KEEP; then echo "State kept: $STATE"; fi
 else
   echo "The check site is at $BASE/sr (Ctrl-C stops it). State: $STATE"
   wait "$pid"

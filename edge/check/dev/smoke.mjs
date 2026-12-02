@@ -17,14 +17,20 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  // "Unsure" answers in the export. A reused --state folder already holds earlier runs' answers,
+  // so success is this count going up, not its being above zero.
+  const unsure = async () => {
+    const text = await (await fetch(`${base}/api/export?lang=sr`)).text();
+    return text.split("\n").filter(Boolean).map((l) => JSON.parse(l)).reduce((n, t) => n + (t.counts?.unsure || 0), 0);
+  };
   await page.goto(`${base}/sr`);
   await page.locator("#unsure:not([disabled])").waitFor({ timeout: 30000 });
+  const before = await unsure();
   await page.click("#unsure");
   const deadline = Date.now() + 10000;
-  let answered = 0;
+  let answered = false;
   while (Date.now() < deadline && !answered) {
-    const text = await (await fetch(`${base}/api/export?lang=sr`)).text();
-    answered = text.split("\n").filter(Boolean).map((l) => JSON.parse(l)).reduce((n, t) => n + (t.counts?.unsure || 0), 0);
+    answered = (await unsure()) > before;
     if (!answered) await new Promise((r) => setTimeout(r, 250));
   }
   if (errors.length) throw new Error("page errors: " + errors.join("; "));
