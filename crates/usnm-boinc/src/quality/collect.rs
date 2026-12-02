@@ -1535,6 +1535,33 @@ fn is_input_change(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+/// Where a unit's collection is between two of its steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Keyed, and about to be computed.
+    Keyed,
+    /// Computed, and about to be keyed again.
+    Computed,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests rewrite a unit's inputs between the steps of its collection, as a run without the
+    /// step lock may find them.
+    static TEST_BETWEEN: std::cell::RefCell<Option<Box<dyn FnMut(Step)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn between(step: Step) {
+    #[cfg(test)]
+    TEST_BETWEEN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(step);
+        }
+    });
+    let _ = step;
+}
+
 /// `collect_units`, refusing an incomplete publication: a deferred unit is an error.
 pub fn collect(opts: &Options) -> anyhow::Result<Collected> {
     let (collected, progress) = collect_units(opts)?;
@@ -1712,179 +1739,76 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
             ));
         }
         let (qwen, surya) = joins.as_ref().context("readings to join")?;
-        let got = validate::load(&files).with_context(|| format!("canonical result {wu}"))?;
-        anyhow::ensure!(
-            got.result.job_id == job.id && got.result.engine == job.engine,
-            "{wu}: result does not belong to its job"
-        );
-        if job.pages.is_empty() {
-            summary.pages += 1;
-            let q = qwen.get(&job.doc_id);
-            let readings = q.and_then(|q| q.readings.as_ref());
-            let vouch = q.and_then(|q| q.vouch.as_ref());
-            let vouched = q.and_then(QwenPage::vouched_readings).is_some();
-            if vouched {
-                summary.with_readings += 1;
-            }
-            let surya_crops = surya.get(&job.doc_id);
-            if surya_crops.is_some_and(|c| c.values().any(|t| !t.text.trim().is_empty())) {
-                summary.with_surya += 1;
-            }
-            let texts_opt: Option<Texts> = read(&unit.join(TEXTS_FILE), MAX_TEXTS)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok());
-            let mut unit_rows = page_rows(&job, &got.result, vouched);
-            let alto_bytes = read(&unit.join(ALTO_FILE), MAX_ALTO)?;
-            let v2 = texts_opt.as_ref().is_some_and(|texts| {
-                enrich_rows_with_damage(&mut unit_rows, texts, None);
-                apply_hat_v2(&mut unit_rows, &job.readers, texts, || {
-                    alto_text_of(Some(&alto_bytes))
-                })
-            });
-            if !v2 {
-                summary.hat_v1_kept += 1;
-            }
-            pages.extend(unit_rows);
-            let page = read(&unit.join(PAGE_FILE), MAX_SCAN)?;
-            let page_dims = || -> anyhow::Result<(u32, u32)> {
-                Ok(image::load_from_memory(&page)
-                    .with_context(|| format!("{wu}: page.jpg"))?
-                    .dimensions())
-            };
-            if let Some((crops, (w, h))) = crops_for_page(
-                q,
-                surya_crops,
-                page_dims,
-                &alto_bytes,
-                job.crop_seed,
-                job.k_crops,
-            )? {
-                let loc = parse_alto(&alto_bytes, f64::from(w), f64::from(h))?;
-                let ours = if unit.join(OURS_FILE).exists() {
-                    Some(parse_alto(
-                        &read(&unit.join(OURS_FILE), MAX_ALTO)?,
-                        f64::from(w),
-                        f64::from(h),
-                    )?)
-                } else {
-                    None
-                };
-                let texts = match texts_opt {
-                    Some(t) => t,
-                    None => serde_json::from_slice(&read(&unit.join(TEXTS_FILE), MAX_TEXTS)?)?,
-                };
-                let readers: Vec<String> = job.readers.iter().map(|r| r.name.clone()).collect();
-                let measure = match &qe {
-                    Some(d) => d.measure(&job.language)?,
-                    None => None,
-                };
-                crop_table.extend(crop_rows(&CropInputs {
-                    doc_id: &job.doc_id,
-                    job_id: &job.id,
-                    loc: &loc,
-                    ours: ours.as_ref(),
-                    texts: &texts,
-                    readers: &readers,
-                    crops: &crops,
-                    readings,
-                    vouch,
-                    surya: surya_crops,
-                    qe: measure.as_deref(),
-                }));
-            }
-        } else {
+        between(Step::Keyed);
+        let computed = (|| -> anyhow::Result<()> {
+            let got = validate::load(&files).with_context(|| format!("canonical result {wu}"))?;
             anyhow::ensure!(
-                got.result.pages.len() == job.pages.len(),
-                "{wu}: bundle result has {} pages, expected {}",
-                got.result.pages.len(),
-                job.pages.len()
+                got.result.job_id == job.id && got.result.engine == job.engine,
+                "{wu}: result does not belong to its job"
             );
-            // The pages' sizes from dims.json when the unit has one; only
-            // units packed before it was written read page.jpg (#1743).
-            let dims =
-                super::page_dims::load(&unit, &job).with_context(|| format!("{wu}: dims.json"))?;
-            let bundle_page = match &dims {
-                Some(_) => None,
-                None => Some(
-                    read(&unit.join(PAGE_FILE), MAX_BUNDLE_SCAN)
-                        .with_context(|| format!("{wu}: no dims.json, and page.jpg"))?,
-                ),
-            };
-            let bundle_alto = read(&unit.join(ALTO_FILE), MAX_BUNDLE_ALTO)?;
-            let bundle_texts = read(&unit.join(TEXTS_FILE), MAX_BUNDLE_TEXTS)?;
-            for (i, (bp, pr)) in job.pages.iter().zip(&got.result.pages).enumerate() {
-                anyhow::ensure!(
-                    bp.doc_id == pr.doc_id,
-                    "{wu}: bundle page doc_id mismatch ({} vs {})",
-                    bp.doc_id,
-                    pr.doc_id
-                );
+            if job.pages.is_empty() {
                 summary.pages += 1;
-                let q = qwen.get(&bp.doc_id);
+                let q = qwen.get(&job.doc_id);
                 let readings = q.and_then(|q| q.readings.as_ref());
                 let vouch = q.and_then(|q| q.vouch.as_ref());
                 let vouched = q.and_then(QwenPage::vouched_readings).is_some();
                 if vouched {
                     summary.with_readings += 1;
                 }
-                let surya_crops = surya.get(&bp.doc_id);
+                let surya_crops = surya.get(&job.doc_id);
                 if surya_crops.is_some_and(|c| c.values().any(|t| !t.text.trim().is_empty())) {
                     summary.with_surya += 1;
                 }
-                let mut unit_rows =
-                    bundle_page_rows(&job, bp, pr, got.result.host.plan_class.clone(), vouched);
-                let mut v2 = false;
-                if let Ok(t_bytes) = bp.inputs.texts.extract(&bundle_texts, "texts") {
-                    if let Ok(page_texts) = serde_json::from_slice::<Texts>(t_bytes) {
-                        enrich_rows_with_damage(&mut unit_rows, &page_texts, None);
-                        v2 = apply_hat_v2(&mut unit_rows, &bp.readers, &page_texts, || {
-                            alto_text_of(bp.inputs.alto.extract(&bundle_alto, "alto").ok())
-                        });
-                    }
-                }
+                let texts_opt: Option<Texts> = read(&unit.join(TEXTS_FILE), MAX_TEXTS)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+                let mut unit_rows = page_rows(&job, &got.result, vouched);
+                let alto_bytes = read(&unit.join(ALTO_FILE), MAX_ALTO)?;
+                let v2 = texts_opt.as_ref().is_some_and(|texts| {
+                    enrich_rows_with_damage(&mut unit_rows, texts, None);
+                    apply_hat_v2(&mut unit_rows, &job.readers, texts, || {
+                        alto_text_of(Some(&alto_bytes))
+                    })
+                });
                 if !v2 {
                     summary.hat_v1_kept += 1;
                 }
                 pages.extend(unit_rows);
-                let p_bytes = match &bundle_page {
-                    Some(b) => Some(bp.inputs.page.extract(b, "page")?),
-                    None => None,
-                };
-                let a_bytes = bp.inputs.alto.extract(&bundle_alto, "alto")?;
+                let page = read(&unit.join(PAGE_FILE), MAX_SCAN)?;
                 let page_dims = || -> anyhow::Result<(u32, u32)> {
-                    match (&dims, p_bytes) {
-                        (Some(d), _) => d
-                            .get(i)
-                            .with_context(|| format!("{wu} ({}): dims.json", bp.doc_id)),
-                        (None, Some(p)) => Ok(image::load_from_memory(p)
-                            .with_context(|| format!("{wu} ({}): page.jpg", bp.doc_id))?
-                            .dimensions()),
-                        (None, None) => anyhow::bail!("{wu} ({}): no page size", bp.doc_id),
-                    }
+                    Ok(image::load_from_memory(&page)
+                        .with_context(|| format!("{wu}: page.jpg"))?
+                        .dimensions())
                 };
-                if let Some((crops, (w, h))) =
-                    crops_for_page(q, surya_crops, page_dims, a_bytes, bp.crop_seed, bp.k_crops)?
-                {
-                    let t_bytes = bp.inputs.texts.extract(&bundle_texts, "texts")?;
-                    let loc = parse_alto(a_bytes, f64::from(w), f64::from(h))?;
-                    let ours_path = unit.join(format!("{}.ours.xml", bp.doc_id));
-                    let ours = if ours_path.exists() {
+                if let Some((crops, (w, h))) = crops_for_page(
+                    q,
+                    surya_crops,
+                    page_dims,
+                    &alto_bytes,
+                    job.crop_seed,
+                    job.k_crops,
+                )? {
+                    let loc = parse_alto(&alto_bytes, f64::from(w), f64::from(h))?;
+                    let ours = if unit.join(OURS_FILE).exists() {
                         Some(parse_alto(
-                            &read(&ours_path, MAX_ALTO)?,
+                            &read(&unit.join(OURS_FILE), MAX_ALTO)?,
                             f64::from(w),
                             f64::from(h),
                         )?)
                     } else {
                         None
                     };
-                    let texts: Texts = serde_json::from_slice(t_bytes)?;
-                    let readers: Vec<String> = bp.readers.iter().map(|r| r.name.clone()).collect();
+                    let texts = match texts_opt {
+                        Some(t) => t,
+                        None => serde_json::from_slice(&read(&unit.join(TEXTS_FILE), MAX_TEXTS)?)?,
+                    };
+                    let readers: Vec<String> = job.readers.iter().map(|r| r.name.clone()).collect();
                     let measure = match &qe {
-                        Some(d) => d.measure(&bp.language)?,
+                        Some(d) => d.measure(&job.language)?,
                         None => None,
                     };
                     crop_table.extend(crop_rows(&CropInputs {
-                        doc_id: &bp.doc_id,
+                        doc_id: &job.doc_id,
                         job_id: &job.id,
                         loc: &loc,
                         ours: ours.as_ref(),
@@ -1897,7 +1821,141 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
                         qe: measure.as_deref(),
                     }));
                 }
+            } else {
+                anyhow::ensure!(
+                    got.result.pages.len() == job.pages.len(),
+                    "{wu}: bundle result has {} pages, expected {}",
+                    got.result.pages.len(),
+                    job.pages.len()
+                );
+                // The pages' sizes from dims.json when the unit has one; only
+                // units packed before it was written read page.jpg (#1743).
+                let dims = super::page_dims::load(&unit, &job)
+                    .with_context(|| format!("{wu}: dims.json"))?;
+                let bundle_page = match &dims {
+                    Some(_) => None,
+                    None => Some(
+                        read(&unit.join(PAGE_FILE), MAX_BUNDLE_SCAN)
+                            .with_context(|| format!("{wu}: no dims.json, and page.jpg"))?,
+                    ),
+                };
+                let bundle_alto = read(&unit.join(ALTO_FILE), MAX_BUNDLE_ALTO)?;
+                let bundle_texts = read(&unit.join(TEXTS_FILE), MAX_BUNDLE_TEXTS)?;
+                for (i, (bp, pr)) in job.pages.iter().zip(&got.result.pages).enumerate() {
+                    anyhow::ensure!(
+                        bp.doc_id == pr.doc_id,
+                        "{wu}: bundle page doc_id mismatch ({} vs {})",
+                        bp.doc_id,
+                        pr.doc_id
+                    );
+                    summary.pages += 1;
+                    let q = qwen.get(&bp.doc_id);
+                    let readings = q.and_then(|q| q.readings.as_ref());
+                    let vouch = q.and_then(|q| q.vouch.as_ref());
+                    let vouched = q.and_then(QwenPage::vouched_readings).is_some();
+                    if vouched {
+                        summary.with_readings += 1;
+                    }
+                    let surya_crops = surya.get(&bp.doc_id);
+                    if surya_crops.is_some_and(|c| c.values().any(|t| !t.text.trim().is_empty())) {
+                        summary.with_surya += 1;
+                    }
+                    let mut unit_rows =
+                        bundle_page_rows(&job, bp, pr, got.result.host.plan_class.clone(), vouched);
+                    let mut v2 = false;
+                    if let Ok(t_bytes) = bp.inputs.texts.extract(&bundle_texts, "texts") {
+                        if let Ok(page_texts) = serde_json::from_slice::<Texts>(t_bytes) {
+                            enrich_rows_with_damage(&mut unit_rows, &page_texts, None);
+                            v2 = apply_hat_v2(&mut unit_rows, &bp.readers, &page_texts, || {
+                                alto_text_of(bp.inputs.alto.extract(&bundle_alto, "alto").ok())
+                            });
+                        }
+                    }
+                    if !v2 {
+                        summary.hat_v1_kept += 1;
+                    }
+                    pages.extend(unit_rows);
+                    let p_bytes = match &bundle_page {
+                        Some(b) => Some(bp.inputs.page.extract(b, "page")?),
+                        None => None,
+                    };
+                    let a_bytes = bp.inputs.alto.extract(&bundle_alto, "alto")?;
+                    let page_dims = || -> anyhow::Result<(u32, u32)> {
+                        match (&dims, p_bytes) {
+                            (Some(d), _) => d
+                                .get(i)
+                                .with_context(|| format!("{wu} ({}): dims.json", bp.doc_id)),
+                            (None, Some(p)) => Ok(image::load_from_memory(p)
+                                .with_context(|| format!("{wu} ({}): page.jpg", bp.doc_id))?
+                                .dimensions()),
+                            (None, None) => anyhow::bail!("{wu} ({}): no page size", bp.doc_id),
+                        }
+                    };
+                    if let Some((crops, (w, h))) = crops_for_page(
+                        q,
+                        surya_crops,
+                        page_dims,
+                        a_bytes,
+                        bp.crop_seed,
+                        bp.k_crops,
+                    )? {
+                        let t_bytes = bp.inputs.texts.extract(&bundle_texts, "texts")?;
+                        let loc = parse_alto(a_bytes, f64::from(w), f64::from(h))?;
+                        let ours_path = unit.join(format!("{}.ours.xml", bp.doc_id));
+                        let ours = if ours_path.exists() {
+                            Some(parse_alto(
+                                &read(&ours_path, MAX_ALTO)?,
+                                f64::from(w),
+                                f64::from(h),
+                            )?)
+                        } else {
+                            None
+                        };
+                        let texts: Texts = serde_json::from_slice(t_bytes)?;
+                        let readers: Vec<String> =
+                            bp.readers.iter().map(|r| r.name.clone()).collect();
+                        let measure = match &qe {
+                            Some(d) => d.measure(&bp.language)?,
+                            None => None,
+                        };
+                        crop_table.extend(crop_rows(&CropInputs {
+                            doc_id: &bp.doc_id,
+                            job_id: &job.id,
+                            loc: &loc,
+                            ours: ours.as_ref(),
+                            texts: &texts,
+                            readers: &readers,
+                            crops: &crops,
+                            readings,
+                            vouch,
+                            surya: surya_crops,
+                            qe: measure.as_deref(),
+                        }));
+                    }
+                }
             }
+            Ok(())
+        })();
+        between(Step::Computed);
+        if let Err(e) = computed {
+            // A warming run has no step lock, so an input may be read half rewritten and fail
+            // its computation: a bundle member's checksum, say. The unit is keyed again before
+            // the error is believed. Rewritten inputs leave it for the next round; inputs that
+            // are as they were keyed are corrupt, and the error stands.
+            if let (true, Some(cache), Some(key)) = (opts.warm_only, &cache, &key) {
+                let rewritten = match cache.key(&unit, &job, &files) {
+                    Ok(again) => &again != key,
+                    Err(again) => is_input_change(&again),
+                };
+                if rewritten {
+                    summary = before;
+                    pages.truncate(pages_start);
+                    crop_table.truncate(crops_start);
+                    deferred = true;
+                    continue;
+                }
+            }
+            return Err(e);
         }
         if let (Some(cache), Some(key)) = (&cache, &key) {
             let mut unchanged = cache.readings_unchanged(&job.doc_id)?;
@@ -3268,6 +3326,118 @@ pub(super) mod tests {
             .all(|r| r.plan_class.as_deref() == Some("rewritten-canonical")));
         assert_eq!(tables(&changed), tables(&collect(&uncached).unwrap()));
         assert_ne!(tables(&changed), expected);
+    }
+
+    /// A warming run over the fixture during which `rewrite` runs once, at `step`. The unit is
+    /// deferred with no part stored; the next warm stores one, and the publication from it has
+    /// the rows of an uncached collection.
+    async fn warm_through_a_rewrite(step: Step, rewrite: fn(&Path, bool)) {
+        super::super::collect_cache::TEST_SETTLE.with(|s| s.set(Some(std::time::Duration::ZERO)));
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, _, job) = cached_fixture(dir.path()).await;
+        let result = opts.spool.join(format!(
+            "{}__file_{}",
+            job.workunit(),
+            crate::quality::RESULT_FILE
+        ));
+        let warm = Options {
+            warm_only: true,
+            out_dir: None,
+            ..opts.clone()
+        };
+        let at = result.clone();
+        let mut left = 1;
+        TEST_BETWEEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |now| {
+                if now == step && left > 0 {
+                    left -= 1;
+                    rewrite(&at, false);
+                }
+            }));
+        });
+        let warmed = collect_units(&warm);
+        TEST_BETWEEN.with(|hook| *hook.borrow_mut() = None);
+        let (_, progress) = warmed.unwrap();
+        assert_eq!((progress.dirty, progress.deferred), (1, true));
+        assert!(parts(&opts).is_empty());
+        // The writer finishes; the next round keys what it left and stores its part.
+        rewrite(&result, true);
+        let (_, progress) = collect_units(&warm).unwrap();
+        assert_eq!((progress.dirty, progress.deferred), (1, false));
+        assert_eq!(parts(&opts).len(), 1);
+        let tables = |c: &Collected| files(&opts.campaign, None, None, c).unwrap();
+        let (published, progress) = collect_units(&opts).unwrap();
+        assert_eq!((progress.dirty, progress.deferred), (0, false));
+        assert!(published
+            .pages
+            .iter()
+            .all(|r| r.plan_class.as_deref() == Some("rewritten-canonical")));
+        let uncached = Options {
+            cache: None,
+            ..opts.clone()
+        };
+        assert_eq!(tables(&published), tables(&collect(&uncached).unwrap()));
+    }
+
+    /// The canonical result with another plan class: a whole, valid rewrite.
+    fn rewrite_whole(result: &Path, _finish: bool) {
+        let mut canonical: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
+        canonical["host"]["plan_class"] = "rewritten-canonical".into();
+        std::fs::write(result, serde_json::to_vec(&canonical).unwrap()).unwrap();
+    }
+
+    /// The same rewrite seen half done: its first half, until it is finished.
+    fn rewrite_torn(result: &Path, finish: bool) {
+        if finish {
+            let whole = std::fs::read(result.with_extension("whole")).unwrap();
+            std::fs::write(result, whole).unwrap();
+            return;
+        }
+        rewrite_whole(result, false);
+        let whole = std::fs::read(result).unwrap();
+        std::fs::write(result.with_extension("whole"), &whole).unwrap();
+        std::fs::write(result, &whole[..whole.len() / 2]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_unit_rewritten_before_it_is_computed_is_left_for_the_next_warm() {
+        warm_through_a_rewrite(Step::Keyed, rewrite_whole).await;
+    }
+
+    #[tokio::test]
+    async fn a_unit_rewritten_after_it_is_computed_is_left_for_the_next_warm() {
+        warm_through_a_rewrite(Step::Computed, rewrite_whole).await;
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_fails_on_a_half_rewritten_input_is_left_for_the_next_warm() {
+        warm_through_a_rewrite(Step::Keyed, rewrite_torn).await;
+    }
+
+    #[tokio::test]
+    async fn a_warming_run_keeps_the_error_of_a_unit_whose_inputs_did_not_change() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, _, job) = cached_fixture(dir.path()).await;
+        let result = opts.spool.join(format!(
+            "{}__file_{}",
+            job.workunit(),
+            crate::quality::RESULT_FILE
+        ));
+        let whole = std::fs::read(&result).unwrap();
+        std::fs::write(&result, &whole[..whole.len() / 2]).unwrap();
+        let warm = Options {
+            warm_only: true,
+            out_dir: None,
+            ..opts.clone()
+        };
+        let error = collect_units(&warm).unwrap_err();
+        assert!(!is_input_change(&error), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("canonical result"),
+            "{error:#}"
+        );
+        assert!(parts(&opts).is_empty());
     }
 
     #[tokio::test]
