@@ -63,12 +63,12 @@
     }
   },
   {
-    "aggregate": "q=%22Dred+Scott%22&from=1856-01-01&to=1861-12-31&bucket=month",
+    "aggregate": "q=%22Dred+Scott%22+OR+%22Drcd+Scott%22&from=1856-01-01&to=1861-12-31&bucket=month",
     "blurb": "The 1857 Supreme Court ruling on Black citizenship and slavery in the territories.",
     "era": "1828-1860",
     "id": "dred-scott",
     "title": "Dred Scott",
-    "view": { "bucket": "month", "from": "1856-01-01", "q": "\"Dred Scott\"", "to": "1861-12-31" }
+    "view": { "bucket": "month", "from": "1856-01-01", "q": "\"Dred Scott\" OR \"Drcd Scott\"", "to": "1861-12-31" }
   },
   {
     "aggregate": "q=%22John+Brown%22+AND+%28%22Harpers+Ferry%22+OR+%22Harper%27s+Ferry%22%29&from=1859-09-01&to=1860-03-31&bucket=week",
@@ -135,12 +135,17 @@
     }
   },
   {
-    "aggregate": "q=Uncle+Tom%27s+Cabin&mode=phrase&from=1851-06-01&to=1855-12-31&bucket=month",
+    "aggregate": "q=%22Uncle+Tom%27s+Cabin%22+OR+%22Unele+Tom%27s+Cabin%22+OR+%22Uucle+Tom%27s+Cabin%22&from=1851-06-01&to=1855-12-31&bucket=month",
     "blurb": "Harriet Beecher Stowe's antislavery novel, published as a book in 1852.",
     "era": "1828-1860",
     "id": "uncle-toms-cabin",
     "title": "Uncle Tom's Cabin",
-    "view": { "bucket": "month", "from": "1851-06-01", "q": "Uncle Tom's Cabin", "to": "1855-12-31" }
+    "view": {
+      "bucket": "month",
+      "from": "1851-06-01",
+      "q": "\"Uncle Tom's Cabin\" OR \"Unele Tom's Cabin\" OR \"Uucle Tom's Cabin\"",
+      "to": "1855-12-31"
+    }
   },
   {
     "aggregate": "q=secession&mode=phrase&from=1860-07-01&to=1861-06-30&bucket=week",
@@ -276,12 +281,17 @@
     "view": { "bucket": "month", "from": "1862-01-01", "q": "greenback*", "to": "1890-12-31" }
   },
   {
-    "aggregate": "q=%22Ku+Klux%22&from=1868-01-01&to=1872-12-31&bucket=month",
+    "aggregate": "q=%22Ku+Klux%22+OR+%22Ku+Kiux%22+OR+%22Ku+Klnx%22&from=1868-01-01&to=1872-12-31&bucket=month",
     "blurb": "Reports of Klan violence in the South, and the federal law against it in April 1871.",
     "era": "1865-1877",
     "id": "ku-klux-1870s",
     "title": "Ku Klux Klan Act, 1871",
-    "view": { "bucket": "month", "from": "1868-01-01", "q": "\"Ku Klux\"", "to": "1872-12-31" }
+    "view": {
+      "bucket": "month",
+      "from": "1868-01-01",
+      "q": "\"Ku Klux\" OR \"Ku Kiux\" OR \"Ku Klnx\"",
+      "to": "1872-12-31"
+    }
   },
   {
     "aggregate": "q=scalawag*+OR+scallawag*+OR+scallywag*&from=1867-01-01&to=1880-12-31&bucket=month",
@@ -1368,12 +1378,17 @@
     "view": { "bucket": "month", "from": "1872-01-01", "q": "Challenger expedition", "to": "1876-12-31" }
   },
   {
-    "aggregate": "q=Suez+canal&mode=phrase&from=1869-01-01&to=1870-12-31&bucket=month",
+    "aggregate": "q=%22Suez+canal%22+OR+%22Sucz+canal%22+OR+%22Snez+canal%22&from=1869-01-01&to=1870-12-31&bucket=month",
     "blurb": "The canal opened in 1869, linking Mediterranean and Red Sea shipping routes.",
     "era": "1865-1877",
     "id": "suez-canal-opening",
     "title": "Suez Canal opens",
-    "view": { "bucket": "month", "from": "1869-01-01", "q": "Suez canal", "to": "1870-12-31" }
+    "view": {
+      "bucket": "month",
+      "from": "1869-01-01",
+      "q": "\"Suez canal\" OR \"Sucz canal\" OR \"Snez canal\"",
+      "to": "1870-12-31"
+    }
   },
   {
     "aggregate": "q=bicycl*&from=1885-01-01&to=1900-12-31&bucket=month",
@@ -1421,7 +1436,7 @@
     }
   },
   {
-    "aggregate": "q=%22Black+Patti%22+OR+%22Sissieretta+Jones%22&from=1887-01-01&to=1915-12-31&bucket=year",
+    "aggregate": "q=%22Black+Patti%22+OR+%22Sissieretta+Jones%22+OR+%22Black+Pattl%22&from=1887-01-01&to=1915-12-31&bucket=year",
     "blurb": "Newspapers called the acclaimed Black soprano 'Black Patti' as she toured widely.",
     "era": "1877-1900",
     "id": "sissieretta-jones",
@@ -1429,7 +1444,7 @@
     "view": {
       "bucket": "year",
       "from": "1887-01-01",
-      "q": "\"Black Patti\" OR \"Sissieretta Jones\"",
+      "q": "\"Black Patti\" OR \"Sissieretta Jones\" OR \"Black Pattl\"",
       "to": "1915-12-31"
     }
   },
@@ -1455,12 +1470,17 @@
     }
   },
   {
-    "aggregate": "q=Bartholdi+statue&mode=phrase&from=1885-01-01&to=1886-12-31&bucket=month",
+    "aggregate": "q=%22Bartholdi+statue%22+OR+%22Bartholdl+statue%22&from=1885-01-01&to=1886-12-31&bucket=month",
     "blurb": "Fundraising and construction culminated in the statue's New York dedication in 1886.",
     "era": "1877-1900",
     "id": "statue-liberty",
     "title": "Statue of Liberty dedication",
-    "view": { "bucket": "month", "from": "1885-01-01", "q": "Bartholdi statue", "to": "1886-12-31" }
+    "view": {
+      "bucket": "month",
+      "from": "1885-01-01",
+      "q": "\"Bartholdi statue\" OR \"Bartholdl statue\"",
+      "to": "1886-12-31"
+    }
   },
   {
     "aggregate": "q=%22Nellie+Bly%22+AND+world&from=1889-11-01&to=1890-02-28&bucket=week",
@@ -1947,12 +1967,18 @@
     "view": { "bucket": "month", "from": "1850-01-01", "q": "\"maple sugar\"", "to": "1860-12-31", "norm": "skew" }
   },
   {
-    "aggregate": "q=%22boll+weevil%22&from=1892-01-01&to=1925-12-31&bucket=year",
+    "aggregate": "q=%22boll+weevil%22+OR+%22boil+weevil%22&from=1892-01-01&to=1925-12-31&bucket=year",
     "blurb": "Relative rate compares local attention as the cotton pest spread across the South.",
     "era": "1900-1929",
     "id": "boll-weevil-relative",
     "title": "Boll weevil: Relative rate",
-    "view": { "bucket": "year", "from": "1892-01-01", "q": "\"boll weevil\"", "to": "1925-12-31", "norm": "skew" }
+    "view": {
+      "bucket": "year",
+      "from": "1892-01-01",
+      "q": "\"boll weevil\" OR \"boil weevil\"",
+      "to": "1925-12-31",
+      "norm": "skew"
+    }
   },
   {
     "aggregate": "q=%22anthracite+strike%22%7E5&from=1902-01-01&to=1903-06-30&bucket=month",
