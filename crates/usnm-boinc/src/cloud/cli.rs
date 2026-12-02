@@ -72,7 +72,7 @@ pub struct ValidatordArgs {
     /// How long a gold result for a unit --gold-dir does not know stays a retry, from the first
     /// call that found it unknown; after that it is invalid. Keep it well above the interval at
     /// which --gold-dir is synced.
-    #[arg(long, default_value_t = 3600)]
+    #[arg(long, default_value_t = 21600)]
     unknown_unit_retry_secs: u64,
 }
 

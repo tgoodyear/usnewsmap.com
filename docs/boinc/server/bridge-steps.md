@@ -456,7 +456,7 @@ usnm-boinc cloud validatord --secret-file <webhook token> [--signing-secret-file
   (`gold::validate::knows_unit`): the service's copy of the directory can lag behind `gold submit`, where the stock
   check, reading the project's own directory, answers `invalid`. That retry has an end: the first such call records
   the time in the state store (`gold/unknown/<sha256 of the result's file name>.txt`), and once
-  `--unknown-unit-retry-secs` have passed (3600 by default) the answer is `invalid`, so a report that names a bundle
+  `--unknown-unit-retry-secs` have passed (21600 by default, six hours) the answer is `invalid`, so a report that names a bundle
   that never arrives is not retried for ever. Keep the limit well above the interval at which `--gold-dir` is synced.
 - `usnm_quality`'s pair lines are written up to 16 at a time, create-only; the seen copies are still written one
   after another.
