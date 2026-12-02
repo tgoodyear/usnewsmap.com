@@ -711,15 +711,12 @@ mod tests {
             })
         };
         let of = |error: &anyhow::Error| EngineFailure::from_error(error).unwrap();
-        let exit = of(&exited(1 << 8, "Error in pixRead\n  /home/someone/page.png\n"));
+        let exit = of(&exited(1 << 8, "Error in pixRead\n  /tmp/page.png\n"));
         assert_eq!(
             (exit.class.as_str(), exit.exit_status, exit.signal),
             ("exit", Some(1), None)
         );
-        assert_eq!(
-            exit.stderr_tail.as_deref(),
-            Some("Error in pixRead /home/someone/page.png")
-        );
+        assert_eq!(exit.stderr_tail.as_deref(), Some("Error in pixRead /tmp/page.png"));
         // A signal as the host reports it, and as a container does (128 + SIGSEGV).
         let killed = of(&exited(11, ""));
         assert_eq!(
@@ -771,7 +768,10 @@ mod tests {
         assert!(!line.contains('\n'));
         let json = line.strip_prefix(FAILURE_LINE_PREFIX).unwrap();
         assert!(json.starts_with(r#"{"class":"exit","exit_status":3,"stderr_tail":""#));
-        assert_eq!(serde_json::from_str::<EngineFailure>(json).unwrap(), failure);
+        assert_eq!(
+            serde_json::from_str::<EngineFailure>(json).unwrap(),
+            failure
+        );
         // Unknown classes and fields are refused where the line or a record is read.
         assert!(!EngineFailure::of_class("crashed").is_valid());
         assert!(serde_json::from_str::<EngineFailure>(r#"{"class":"exit","host":"x"}"#).is_err());
