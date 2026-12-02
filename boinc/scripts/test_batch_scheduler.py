@@ -2219,6 +2219,47 @@ class NativePlanTests(unittest.TestCase):
         self.trusted({self.config["image"]: {"eng": [13, 21]}}, {})
         self.assertEqual(self.tick()["native"]["hosts"], [13])
 
+    def test_a_native_plan_reports_its_own_platforms_results_in_progress(self):
+        # #1971: the status page counts usnm_ocr_native across every platform. On 13 Nov a Linux
+        # plan's alert showed 94 in progress, all on two silent Windows hosts.
+        status = {"apps": {"usnm_ocr_native": {"unsent": 0, "in_progress": 97}}}
+        counts = {"windows_x86_64": 94, "x86_64-pc-linux-gnu": 3}
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        batch._validate_native_plan(self.config)
+        batch._validate_cohort_spec({"app": "usnm_ocr_native", "platform": "x86_64-pc-linux-gnu"})
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["platform"], "x86_64-pc-linux-gnu")
+        self.assertEqual(event["cohort"]["in_progress"], 3)
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.assertEqual(event["alerts"][0]["in_progress"], 3)
+        self.assertEqual(event["alerts"][0]["in_progress_by_platform"], counts)
+        # The other platform's units take none of this plan's room: admission counts its own.
+        self.assertEqual(len(self.native_submissions()), 4)
+        # A platform with nothing in progress has no row.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "arm64-apple-darwin"
+        self.assertEqual(self.tick(server_status=status)["cohort"]["in_progress"], 0)
+        # Without a platform, or from an inventory without the count, the app's count stands.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        event = self.tick(server_status=status)
+        self.assertEqual((event["cohort"]["platform"], event["cohort"]["in_progress"]), ("all", 97))
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.setUp()
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["in_progress"], 97)
+        self.assertIsNone(event["cohort"]["in_progress_by_platform"])
+        for bad in ({"windows x86": 1}, {"windows_x86_64": -1}, {"windows_x86_64": "1"}, [1]):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": bad}
+                with self.assertRaisesRegex(ValueError, "native platform inventory"):
+                    self.tick()
+
     def test_a_hosts_room_is_shared_by_every_native_plan(self):
         # #1780: host 13's room is 4. Another plan has 3 units on it, and a spot replay one, so
         # this plan sends none; its own units in the count aren't counted twice.
@@ -6133,15 +6174,26 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                 with self.assertRaisesRegex(batch.ConfigError, "only dispatches usnm_ocr"):
                     batch.resolve_watermarks({**self.config, "app": bad_app},
                                              self.fake.inventory())
+        # A platform is for a native plan only (#1971), and only one a native build can be bound on.
         for bad_platform in ("x86_64-pc-linux-gnu", "arm64-apple-darwin", "linux"):
             with self.subTest(platform=bad_platform):
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch.normalize_cohort_platform(bad_platform)
+                    batch.normalize_cohort_platform(bad_platform, "usnm_ocr")
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch._validate_cohort_spec({"platform": bad_platform})
+                    batch._validate_native_plan({**self.config, "platform": bad_platform})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_native_plan({**self.config, "cohorts": {"c": {"platform": bad_platform}}})
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
                     batch.resolve_watermarks({**self.config, "platform": bad_platform},
                                              self.fake.inventory())
+        for unknown in ("linux", "aarch64-unknown-linux-gnu", 7):
+            with self.subTest(platform=unknown):
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown)
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_cohort_spec({"platform": unknown})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown, "usnm_ocr_native")
         for bad_resource in ("gpu", "cuda", "mps"):
             with self.subTest(resource=bad_resource):
                 with self.assertRaisesRegex(batch.ConfigError, "CPU-only"):

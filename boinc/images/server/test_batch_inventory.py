@@ -254,6 +254,23 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("assignment.target_type = 1", inventory.QUERY)
         self.assertNotIn("native_host_units", self.payload())
 
+    def test_reports_native_results_in_progress_by_platform(self):
+        # #1971: the status page counts an app's results across every platform.
+        payload = self.run_main("2\nnplat\twindows_x86_64\t94\nnplat\tx86_64-pc-linux-gnu\t3\n")
+        self.assertEqual(payload["native_in_progress_by_platform"],
+                         {"windows_x86_64": 94, "x86_64-pc-linux-gnu": 3})
+        self.assertEqual(self.run_main("0\n")["native_in_progress_by_platform"], {})
+        for bad in ("nplat\twindows x86\t1", "nplat\twindows_x86_64\t-1", "nplat\twindows_x86_64",
+                    "nplat\twindows_x86_64\t1\nnplat\twindows_x86_64\t2"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "native platform inventory"):
+                self.run_main(f"2\n{bad}\n")
+        many = "".join(f"nplat\tp{n}\t1\n" for n in range(inventory.MAX_PLATFORMS + 1))
+        with self.assertRaisesRegex(ValueError, "native platform inventory"):
+            self.run_main("2\n" + many)
+        self.assertIn("result.server_state = 4", inventory.QUERY)
+        self.assertIn("app_version.id = result.app_version_id", inventory.QUERY)
+        self.assertNotIn("native_in_progress_by_platform", self.payload())
+
     def test_reports_the_native_trusted_hosts_only_when_given(self):
         # #1780: from `usnm-boinc host-trust native-trusted`, on the host that holds trust.json.
         digest = "sha256:" + "4" * 64
