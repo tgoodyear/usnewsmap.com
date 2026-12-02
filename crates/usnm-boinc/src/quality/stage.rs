@@ -1213,6 +1213,7 @@ pub(crate) mod tests {
             bundle_size: 1,
             page_records: None,
             max_hold_secs: 0,
+            precut: None,
             crop_rule: Default::default(),
             crop_res: Default::default(),
         })

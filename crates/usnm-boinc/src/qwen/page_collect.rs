@@ -791,6 +791,7 @@ mod tests {
                 ],
                 slots: None,
             }),
+            precut: None,
         };
         j.id = j.identity().unwrap();
         j
