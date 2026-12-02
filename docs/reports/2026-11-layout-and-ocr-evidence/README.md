@@ -531,7 +531,7 @@ The `en-read` and `gate1915-v1` sets share one queue, so their settle rates depe
 [7145789797]: https://github.com/tgoodyear/usnewsmap.com/issues/2122#issuecomment-7145789797
 [7140264700]: https://github.com/tgoodyear/usnewsmap.com/issues/2127#issuecomment-7140264700
 [7226424813]: https://github.com/tgoodyear/usnewsmap.com/issues/1915#issuecomment-7226424813
-[7268161944]: https://github.com/tgoodyear/usnewsmap.com/pull/1915#issuecomment-7268161944
+[7268161944]: https://github.com/tgoodyear/usnewsmap.com/issues/1915#issuecomment-7268161944
 [7082093882]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7082093882
 [7082164041]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7082164041
 [7080812972]: https://github.com/tgoodyear/usnewsmap.com/issues/2103#issuecomment-7080812972
