@@ -47,6 +47,64 @@ A budget row is the state the pacer's file held, as JSON, changed only where
 its `version` is the one the change was computed from. A state that can't be
 read counts as slowed until an operator resets it, as with the file.
 
+## The `fetch` command
+
+`usnm-ocr-worker fetch` works on a queue here. No other command uses it yet:
+`bulk-ocr`, `ghn-fetch` and the rest keep their state in files. Every
+subcommand takes `--db` (`USNM_FETCH_DB`, a location as under [Tests](#tests))
+and `--queue` (`USNM_FETCH_QUEUE`).
+
+```sh
+# Add what a file lists; jobs the queue already has are left as they are.
+usnm-ocr-worker fetch add --urls-file jobs.txt --dest-dir /data/in \
+  --max-bytes 5000000000 --requested-by <who> --batch <name>
+
+# One pass: claim jobs in priority order until the queue is empty or a limit ends it.
+usnm-ocr-worker fetch run --egress <name> --owner <name> \
+  --part-dir /data/in/.part --out /data/in
+
+usnm-ocr-worker fetch status
+usnm-ocr-worker fetch alerts
+```
+
+`add` reads one job a line and needs the `fetch_producer` role. A line is a
+URL, or a JSON object:
+
+```text
+# The file's name is the URL's last segment; it may be up to --max-bytes.
+https://example.org/files/one.tar.bz2
+{"sources": ["https://mirror.example.org/two.tar", "https://example.org/two.tar"], "size": 1048576, "sha256": "<64 hex digits>", "priority": 5}
+```
+
+`sources` are URLs for the same bytes, in preference order. `name`, `size`,
+`sha256`, `dest` and `priority` are optional: a job with no `dest` goes to
+`--dest-dir/<name>`, and one with no `size` and no `sha256` is capped at
+`--max-bytes`. `--dry-run` prints the jobs without touching the database.
+`add` asks no outside host anything.
+
+`run` needs the `fetch_service` role. It asks a host only through its policy
+(the built-in ones, or `--policies <dir>` / `USNM_FETCH_POLICIES`), so a URL no
+policy covers is refused, and each policy's rate and `daily_byte_budget` are
+what its file says. `--egress` names the address requests leave from: fetchers
+that share an address share its budgets by using one name. `--owner` names this
+fetcher for its claims, and two running fetchers must not share one. A pass
+renews its claims while it works. `--workers`, `--max-hours`, `--min-free-gb`,
+`--limit`, `--max-checksum-failures`, `--lease-mins` (15) and `--retry-mins`
+(60) set its limits. It prints the same status JSON the file-based runs write,
+and keeps it in `runs`.
+
+`status` prints jobs by state and by batch, the bytes left and fetched, how
+many jobs a pass could claim now, and the latest pass. `alerts` prints a JSON
+array and exits 2 when it isn't empty (1 if the check itself failed), so a
+timer or a monitor can run it. Both only read, so `dash_reader` is enough.
+
+| Alert               | When                                                                                                                        |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `slowed`            | A budget is at its slow rate after a host pushed back (every egress, or only `--egress`)                                    |
+| `exhausted`         | Jobs used up their tries; the newest five are named with their last error                                                   |
+| `checksum_failures` | Downloads with the wrong size or SHA-256 haven't been cleared                                                               |
+| `stalled`           | A job has been there for the taking for `--stalled-mins` (360) and no pass has written its status in that time, or ever has |
+
 ## Tests
 
 `cargo test -p usnm-ocr-worker pg_fetch` runs the live tests when
