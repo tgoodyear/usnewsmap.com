@@ -12,7 +12,7 @@ This is the site's visual design manual: the principles, the tokens in `web/src/
 
 ## 17.2 Colour
 
-Every colour is a custom property on `:root`, with a dark value under `prefers-color-scheme: dark`. Components use the tokens, never a literal colour.
+Every colour is a custom property on `:root`, with a dark value under `prefers-color-scheme: dark`. Components use the tokens, never a literal colour, with one exception: the page view ([07 §7.14](07-frontend-design.md#714-page-view-2026)) draws its layer on fixed paper and ink colours (`.pv-layer`: `#fbfaf6` and `#1b1b1b`) in both themes, because it stands in for a scan of paper. Keep it that way.
 
 | Token                        | Job                                                                     | Light                           | Dark                            |
 | ---------------------------- | ----------------------------------------------------------------------- | ------------------------------- | ------------------------------- |
@@ -49,7 +49,7 @@ All pass 4.5:1. `--line` (about 1.5:1) is for borders only, never text. A new to
 
 **Faces.** The system UI stack (`system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`) for everything, with no web fonts to load. Georgia appears in two places only: the page view's OCR words (`.pv-word`), which stand in for newsprint, and the italic "i" glyph of the info buttons (`.infotip__button`, `.info-button`).
 
-**Scale.** Six sizes. Pick from these; don't add a seventh.
+**Scale.** Six sizes for interface text. Pick from these; don't add a seventh. The page view's OCR words are not interface text: each word's size comes from its box on the scan, in `cqw` units ([07 §7.14](07-frontend-design.md#714-page-view-2026)), and may be smaller than the scale.
 
 | Size                         | Use                                                                                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -77,7 +77,7 @@ All pass 4.5:1. `--line` (about 1.5:1) is for borders only, never text. A new to
 
 **Depth.** The page is flat: panels are told apart by `--panel` against `--bg` and a 1px `--line` border, not by shadow. Only things floating over other content get a shadow: tooltips, popovers and menus use `0 4px 16px rgb(0 0 0 / 0.15)`.
 
-**Motion.** Short and functional: opacity fades of 150 to 180ms, the timeline's width change at 300ms. Nothing moves on its own except playback. `prefers-reduced-motion: reduce` turns transitions off.
+**Motion.** Short and functional: opacity fades of 150 to 180ms, and the dataset progress bar's width change at 300ms. Things move on their own only to show work in progress or playback: the search progress bar (1.2s loop), the spinner (0.8s loop) and the timeline while it plays. `prefers-reduced-motion: reduce` turns transitions off.
 
 ## 17.5 Layout
 
@@ -96,18 +96,18 @@ Between them is the tablet layout. Use these two values for new rules.
 
 What each building block is for. Behaviour and accessibility details are in [07](07-frontend-design.md).
 
-| Component                  | Class                                 | Use it for                                                                                                                                                                         |
-| -------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Primary button             | `.button.button--primary`             | The one main action on a screen: Search. One per view.                                                                                                                             |
-| Button                     | `.button`                             | Other actions: Options, Share, Download CSV.                                                                                                                                       |
-| Link button                | `.link-button`                        | A small action tied to the thing above it: "Show more examples", "Show fewer", "About". Looks like a link, is a `<button>`.                                                        |
-| Segmented control          | `.segmented`                          | Two to four mutually exclusive views: Points / Heat / States, Pages / Relative rate.                                                                                               |
-| Card                       | `.example`                            | An example search on the home page: bold title, one-line `--muted` blurb, whole card is the link.                                                                                  |
-| Section disclosure         | `<details>` with a full-width summary | Extra material a visitor opens on purpose: "Browse examples by era", Technical details. The summary is a section header (600 weight, `--ink`, chevron at the far end), not a link. |
-| Choice pills               | e.g. `.browse-examples__eras`         | Picking one of up to about eight short options inside an opened section. `aria-pressed` marks the chosen one, filled with `--accent`.                                              |
-| Notice                     | `.notice`, `.notice--error`           | A message about the current result (filters in use, no matches, an error). Words first; the border colour repeats the meaning.                                                     |
-| Tooltip, info tip, popover | `.tooltip`, `.infotip`                | Short explanations on demand, floating with the shadow above.                                                                                                                      |
-| Table                      | `.status-table`, `.pages-table`       | Lists with columns. Number columns use tabular figures (`font-variant-numeric: tabular-nums`) so digits line up.                                                                   |
+| Component                  | Class                                 | Use it for                                                                                                                                                                                                                   |
+| -------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Primary button             | `.button.button--primary`             | The one main action on a screen: Search. One per view.                                                                                                                                                                       |
+| Button                     | `.button`                             | Other actions: Options, Share, Download CSV.                                                                                                                                                                                 |
+| Link button                | `.link-button`                        | A small action tied to the thing above it: "Show more examples", "Show fewer", "About". Looks like a link, is a `<button>`.                                                                                                  |
+| Segmented control          | `.segmented`                          | Two to four mutually exclusive views: Points / Heat / States, Pages / Relative rate.                                                                                                                                         |
+| Card                       | `.example`                            | An example search on the home page: bold title, one-line `--muted` blurb, whole card is the link.                                                                                                                            |
+| Section disclosure         | `<details>` with a full-width summary | Extra material a visitor opens on purpose: Technical details on the dataset page, and "Browse examples by era" once #2263 merges. The summary is a section header (600 weight, `--ink`, chevron at the far end), not a link. |
+| Choice pills               | `.browse-examples__eras` (#2263)      | Picking one of up to about eight short options inside an opened section. `aria-pressed` marks the chosen one, filled with `--accent`.                                                                                        |
+| Notice                     | `.notice`, `.notice--error`           | A message about the current result (filters in use, no matches, an error). Words first; the border colour repeats the meaning.                                                                                               |
+| Tooltip, info tip, popover | `.tooltip`, `.infotip`                | Short explanations on demand, floating with the shadow above.                                                                                                                                                                |
+| Table                      | `.status-table`, `.pages-table`       | Lists with columns. Number columns use tabular figures (`font-variant-numeric: tabular-nums`) so digits line up.                                                                                                             |
 
 ## 17.7 Patterns
 
@@ -127,7 +127,7 @@ What each building block is for. Behaviour and accessibility details are in [07]
 
 Measured in `web/src/styles.css` on 2 December 2026. Each item is a small CSS clean-up, with no change a visitor should notice beyond the alignment.
 
-- **Font sizes.** About 18 values are in use. Raise `0.72rem` and `0.75rem` to `0.8rem`. Fold `0.85rem`, `0.88rem` and `0.92rem` into `0.9rem` (or `0.8rem` for captions), and `1.05rem`, `1.15rem`, `1.2rem` and `clamp(1.4rem, 3vw, 1.9rem)` into `1.1rem` or `1.25rem` by role.
+- **Font sizes.** About 18 values are in use. Raise `0.72rem` and `0.75rem` to `0.8rem`. Fold `0.85rem`, `0.88rem` and `0.92rem` into `0.9rem` (or `0.8rem` for captions), and `1.05rem`, `1.15rem` and `1.2rem` into `1.1rem` or `1.25rem` by role. The privacy and dataset-details page titles (`clamp(1.4rem, 3vw, 1.9rem)`) move to the `h1` size, `clamp(1.6rem, 4vw, 2.4rem)`.
 - **Spacing.** Most values are on the scale. Move the strays (`3px`, `10px`, `14px`, `18px`, `34px`) to the nearest step.
 - **Radii.** `4px`, `7px` and a literal `6px` sit beside `var(--radius)`. Use the token.
 - **Breakpoints.** Rules at 800px (`min-width: 801px`) and 900px sit beside the two breakpoints. Move them to 640px or 1100px, or record why one is needed.
