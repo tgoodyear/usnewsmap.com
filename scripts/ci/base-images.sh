@@ -38,6 +38,8 @@ if [[ $mode == check ]]; then
     status=1
   fi
   dest_re=${dest//./\\.}
+  # Only the reference itself is matched (name, tag, digest), so quotes, backticks and
+  # punctuation around it in prose or YAML don't become part of it.
   while IFS= read -r hit; do
     [[ -z $hit ]] && continue
     ref=${hit##*"$dest/"}
@@ -45,7 +47,7 @@ if [[ $mode == check ]]; then
       echo "::error::${hit%%:*}: $dest/$ref is not name:tag@digest from $list"
       status=1
     fi
-  done < <(git grep -oE "$dest_re/[^\"'[:space:]]*" -- ':!scripts/ci/base-images.sh' ':!scripts/ci/base-images.txt' ':!.github/workflows/base-images.yml' | sort -u)
+  done < <(git grep -oE "$dest_re/[a-z0-9._-]+(:[A-Za-z0-9._-]+)?(@sha256:[0-9a-f]+)?" -- ':!scripts/ci/base-images.sh' ':!scripts/ci/base-images.txt' ':!.github/workflows/base-images.yml' | sort -u)
   exit $status
 fi
 
