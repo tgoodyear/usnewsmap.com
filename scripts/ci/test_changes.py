@@ -1019,6 +1019,7 @@ class BuildInputs(unittest.TestCase):
                      "boinc/scripts/test_amd_device_map.py",
                      "boinc/scripts/patch_amd_vulkan_identity.py", "boinc/scripts/build_amd_vulkan_runtime.ps1",
                      "boinc/scripts/qwen_vulkan_bundle.py", "boinc/scripts/test_qwen_vulkan_bundle.py",
+                     "boinc/scripts/qwen_variants.toml",
                      "boinc/infra/boinc/releases/prod-onprem-usnm_qwen-nvidia_vulkan_6gb_8b.json"]:
             with self.subTest(path=path):
                 self.assertIn("boinc_native", self.select(path))

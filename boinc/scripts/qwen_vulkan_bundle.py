@@ -51,18 +51,29 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "boinc/apps/qwen/llama.lock"
 WEIGHTS = ROOT / "boinc/apps/qwen/weights.lock"
 DISK_POLICY = ROOT / "boinc/apps/qwen/disk-policy.json"
 LIBGOMP_LOCK = ROOT / "boinc/apps/qwen/libgomp.lock"
+VARIANTS = ROOT / "boinc/scripts/qwen_variants.toml"
+
+
+def _bundled(command):
+    """The plan classes whose qwen_variants.toml rows this script's `command` assembles (#2314)."""
+    with VARIANTS.open("rb") as stream:
+        rows = tomllib.load(stream)["variant"]
+    return tuple(dict.fromkeys(row["plan_class"] for row in rows if row["bundler"] == command))
+
+
 ASSET = "ubuntu-vulkan-x64"
 PLATFORM = "x86_64-pc-linux-gnu"
 # The llama.cpp source commit of each pinned tag (docs/boinc/apps/intel-gpu.md); a new pin is reviewed here.
 LLAMA_SOURCE = {"b8799": "e1a9a6dcbefccb4b864d9385ce8494f2a7f2ffcd",
                 "b12084": "f9448cddc48c129a4abc7ff9c2a84c2b4c101c61"}
-PLAN_CLASSES = ("nvidia_vulkan_2b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_8b", "intel_vulkan_8b", "amd_vulkan_8b")
+PLAN_CLASSES = _bundled("build")
 # amd_vulkan_8b (docs/boinc/apps/amd-gpu.md): the pinned runtime plus the native CI artifact's PCI
 # identity helper; on Windows, ggml-vulkan.dll is the identity-patched build and its receipt is signed too.
 AMD_PLAN_CLASS = "amd_vulkan_8b"
@@ -76,7 +87,7 @@ BINARY = f"usnm_qwen_{PLATFORM}"
 # runtime unchanged; AMD's replaces only ggml-vulkan.dll and adds its PCI identity helper.
 WIN_ASSET = "win-vulkan-x64"
 WIN_PLATFORM = "windows_x86_64"
-WIN_PLAN_CLASSES = ("nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "intel_vulkan_8b", "amd_vulkan_8b")
+WIN_PLAN_CLASSES = _bundled("build-windows")
 WIN_BINARY = f"usnm_qwen_{WIN_PLATFORM}.exe"
 # From b12084, llama-server.exe is a launcher for llama-server-impl.dll and llama-common.dll, and the
 # OpenMP runtime is libomp.dll (b8799's libomp140.x86_64.dll).
@@ -93,7 +104,7 @@ WIN_REQUIRED = {"llama-server.exe", "llama-server-impl.dll", "llama-common.dll",
 # release, by name; the tarball's other files (other tools, versioned dylib aliases) stay out.
 MAC_ASSET = "macos-arm64"
 MAC_PLATFORM = "arm64-apple-darwin"
-MAC_PLAN_CLASSES = ("apple_gpu_8b", "apple_gpu_x08")
+MAC_PLAN_CLASSES = _bundled("build-macos")
 MAC_BINARY = f"usnm_qwen_{MAC_PLATFORM}"
 MAC_RUNTIME = {"llama-server", "libggml-base.0.dylib", "libggml-blas.0.dylib", "libggml-cpu.0.dylib",
                "libggml-metal.0.dylib", "libggml-rpc.0.dylib", "libggml.0.dylib", "libllama-common.0.dylib",
