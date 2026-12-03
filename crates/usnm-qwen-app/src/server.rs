@@ -191,6 +191,34 @@ fn free_port() -> anyhow::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// How many ports [`Server::start`] tries before a server that cannot bind is an error.
+const PORT_ATTEMPTS: u32 = 3;
+
+/// `llama-server` exited before it was ready because its port had been taken.
+#[derive(Debug)]
+struct PortTaken {
+    port: u16,
+    status: String,
+}
+
+impl std::fmt::Display for PortTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "llama-server exited ({}) before ready: port {} was taken",
+            self.status, self.port
+        )
+    }
+}
+
+impl std::error::Error for PortTaken {}
+
+/// Whether a `llama-server` log says it could not bind its port: llama.cpp's own message, or
+/// the OS error text (EADDRINUSE) a stand-in prints.
+fn port_was_taken(log: &str) -> bool {
+    log.contains("couldn't bind HTTP server socket") || log.contains("Address already in use")
+}
+
 pub fn http_request(
     port: u16,
     method: &str,
@@ -705,8 +733,52 @@ impl Server {
         !matches!(shutdown::try_reap(&mut self.child), Ok(None))
     }
 
+    /// Starts `llama-server` on a free port. The port is free when chosen but not held, so
+    /// another process can take it before the server binds; a server that exits for that reason
+    /// is started again on another port, up to [`PORT_ATTEMPTS`] times.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
+        work: &Path,
+        server_bin: &Path,
+        model_path: &Path,
+        mmproj_path: &Path,
+        gpu: &GpuState,
+        threads: u32,
+        load_deadline: Duration,
+        image_min_tokens: Option<u32>,
+        ctx_size: u32,
+        parallel: u32,
+        control: &BoincControl,
+    ) -> anyhow::Result<(Self, u64)> {
+        let mut attempt = 1;
+        loop {
+            let port = free_port()?;
+            match Self::start_on(
+                port,
+                work,
+                server_bin,
+                model_path,
+                mmproj_path,
+                gpu,
+                threads,
+                load_deadline,
+                image_min_tokens,
+                ctx_size,
+                parallel,
+                control,
+            ) {
+                Err(e) if attempt < PORT_ATTEMPTS && e.downcast_ref::<PortTaken>().is_some() => {
+                    eprintln!("{e}; starting llama-server again on another port");
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_on(
+        port: u16,
         work: &Path,
         server_bin: &Path,
         model_path: &Path,
@@ -722,7 +794,6 @@ impl Server {
         if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
             bail!("boinc control requested exit ({reason})");
         }
-        let port = free_port()?;
         let log_path = work.join("llama-server.log");
         let log = std::fs::File::create(&log_path)?;
         let log_err = log.try_clone()?;
@@ -819,6 +890,13 @@ impl Server {
             let step_start = Instant::now();
             if let Some(status) = shutdown::try_reap(&mut srv.child)? {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
+                if port_was_taken(&log_tail) {
+                    return Err(PortTaken {
+                        port,
+                        status: status.to_string(),
+                    }
+                    .into());
+                }
                 bail!(
                     "llama-server exited ({status}) before ready: {}",
                     startup_failure_excerpt(&log_tail, 512)
