@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VARIANTS = ROOT / "boinc/scripts/qwen_variants.toml"
 PUBLISH = ROOT / "boinc/images/appver/publish-appver.sh"
 POLICY = ROOT / "boinc/images/server/refresh-plan-policy.py"
+INSTALL = ROOT / "boinc/scripts/install.py"
 SPEC = ROOT / "boinc/project/plan_class_spec.xml"
 LOCK = ROOT / "boinc/apps/qwen/llama.lock"
 
@@ -24,6 +25,8 @@ BUNDLERS = {"", "build", "build-windows", "build-macos"}
 # The bundler subcommand that assembles each platform's rows.
 BUNDLER_PLATFORM = {"build": "x86_64-pc-linux-gnu", "build-windows": "windows_x86_64",
                     "build-macos": "arm64-apple-darwin"}
+# The llama.lock asset each subcommand assembles a bundle from.
+BUNDLER_ASSET = {"build": bundle.ASSET, "build-windows": bundle.WIN_ASSET, "build-macos": bundle.MAC_ASSET}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
 POLICY_EXEMPT = {"mt", "apple_gpu_8b"}
 
@@ -89,7 +92,7 @@ class VariantsTableTest(unittest.TestCase):
             if row["bundler"]:
                 with self.subTest(plan_class=row["plan_class"], platform=row["platform"]):
                     self.assertEqual(row["platform"], BUNDLER_PLATFORM[row["bundler"]])
-                    self.assertTrue(row["runtime"])
+                    self.assertEqual(row["runtime"], [BUNDLER_ASSET[row["bundler"]]])
 
 
 class HandListsAgreeTest(unittest.TestCase):
@@ -118,6 +121,13 @@ class HandListsAgreeTest(unittest.TestCase):
                    if not c.startswith("docker_")}
         self.assertEqual(managed, classes() - POLICY_EXEMPT)
         self.assertEqual(policy_tuple("XIAOMI_CLASSES"), {r["plan_class"] for r in rows() if r["model"] == "x08"})
+
+    def test_install_model_templates(self):
+        tree = ast.parse(INSTALL.read_text())
+        templates = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                         and any(isinstance(t, ast.Name) and t.id == "QWEN_NATIVE_MODEL_TEMPLATES"
+                                 for t in node.targets))
+        self.assertEqual(templates, {r["plan_class"]: f"usnm_qwen_{r['model']}_in" for r in rows()})
 
     def test_plan_class_spec_defines_every_class(self):
         names = {node.findtext("name") for node in ET.parse(SPEC).getroot()}

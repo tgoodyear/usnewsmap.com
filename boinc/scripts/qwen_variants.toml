@@ -9,7 +9,8 @@
 # platform    BOINC platform, or "*" for the CPU classes, which the publisher takes on any platform.
 # backend     llama.cpp backend the app runs: cpu | cuda | rocm | metal | vulkan.
 # vendor      GPU vendor BOINC detects: none | nvidia | amd | intel | apple.
-# model       Model family: 8b and 2b are Qwen3-VL; x08 is Xiaomi-OCR-0 (#1776).
+# model       Model the class runs (install.py QWEN_NATIVE_MODEL_TEMPLATES): 8b and 2b are Qwen3-VL;
+#             x08 is Xiaomi-OCR-0 (#1776). mt runs 2b.
 # runtime     llama.lock asset keys the bundle is assembled from; empty when not pinned yet.
 # bundler     The qwen_vulkan_bundle.py subcommand that assembles it, or "" for none.
 #
@@ -21,7 +22,7 @@ plan_class = "mt"
 platform = "*"
 backend = "cpu"
 vendor = "none"
-model = "8b"
+model = "2b"
 runtime = []
 bundler = ""
 
