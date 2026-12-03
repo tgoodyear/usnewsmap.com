@@ -323,6 +323,10 @@ def install(
                 "arm64-apple-darwin": ("libllama-server-impl.dylib", "libllama-common.0.dylib"),
                 "x86_64-apple-darwin": ("libllama-server-impl.dylib", "libllama-common.0.dylib"),
             }.get(platform, ("libllama-server-impl.so", "libllama-common.so.0"))
+            if plan_class in ("nvidia_cuda_2b", "nvidia_cuda_8b") and platform.endswith("-linux-gnu"):
+                # The CUDA backend and the CUDA runtime it links (#2314).
+                required_extras += ("libggml.so", "libggml-base.so", "libggml-cuda.so",
+                                    "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
             if platform == "windows_x86_64":
                 required_extras += ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
                 if plan_class in ("nvidia_cuda_2b", "nvidia_cuda_8b"):

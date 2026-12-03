@@ -21,12 +21,13 @@ BACKENDS = {"cpu", "cuda", "rocm", "metal", "vulkan"}
 VENDORS = {"none", "nvidia", "amd", "intel", "apple"}
 MODELS = {"8b", "2b", "x08"}
 PLATFORMS = {"*", "x86_64-pc-linux-gnu", "aarch64-unknown-linux-gnu", "arm64-apple-darwin", "windows_x86_64"}
-BUNDLERS = {"", "build", "build-windows", "build-macos"}
+BUNDLERS = {"", "build", "build-cuda", "build-windows", "build-macos"}
 # The bundler subcommand that assembles each platform's rows.
-BUNDLER_PLATFORM = {"build": "x86_64-pc-linux-gnu", "build-windows": "windows_x86_64",
+BUNDLER_PLATFORM = {"build": "x86_64-pc-linux-gnu", "build-cuda": "x86_64-pc-linux-gnu", "build-windows": "windows_x86_64",
                     "build-macos": "arm64-apple-darwin"}
-# The llama.lock asset each subcommand assembles a bundle from.
-BUNDLER_ASSET = {"build": bundle.ASSET, "build-windows": bundle.WIN_ASSET, "build-macos": bundle.MAC_ASSET}
+# The llama.lock assets each subcommand assembles a bundle from.
+BUNDLER_ASSETS = {"build": [bundle.ASSET], "build-cuda": [bundle.CUDA_ASSET, bundle.CUDA_RUNTIME_ASSET],
+                  "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET]}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
 POLICY_EXEMPT = {"mt", "apple_gpu_8b"}
 
@@ -92,7 +93,7 @@ class VariantsTableTest(unittest.TestCase):
             if row["bundler"]:
                 with self.subTest(plan_class=row["plan_class"], platform=row["platform"]):
                     self.assertEqual(row["platform"], BUNDLER_PLATFORM[row["bundler"]])
-                    self.assertEqual(row["runtime"], [BUNDLER_ASSET[row["bundler"]]])
+                    self.assertEqual(row["runtime"], BUNDLER_ASSETS[row["bundler"]])
 
 
 class HandListsAgreeTest(unittest.TestCase):
@@ -141,6 +142,7 @@ class HandListsAgreeTest(unittest.TestCase):
         self.assertEqual(set(bundle.WIN_PLAN_CLASSES), {"nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b",
                                                         "intel_vulkan_8b", "amd_vulkan_8b"})
         self.assertEqual(set(bundle.MAC_PLAN_CLASSES), {"apple_gpu_8b", "apple_gpu_x08"})
+        self.assertEqual(set(bundle.CUDA_PLAN_CLASSES), {"nvidia_cuda_8b"})
         for command, platform in BUNDLER_PLATFORM.items():
             with self.subTest(command=command):
                 want = {r["plan_class"] for r in rows() if r["bundler"] == command}
