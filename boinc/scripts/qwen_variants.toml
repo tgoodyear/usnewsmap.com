@@ -41,8 +41,8 @@ platform = "x86_64-pc-linux-gnu"
 backend = "cuda"
 vendor = "nvidia"
 model = "8b"
-runtime = []
-bundler = ""
+runtime = ["ubuntu-cuda-12.8-x64", "ubuntu-cuda-12.8-runtime-x64"]
+bundler = "build-cuda"
 
 [[variant]]
 plan_class = "nvidia_cuda_8b"
