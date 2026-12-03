@@ -148,8 +148,19 @@ def git(repo: Path, *args: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def require_cargo(test: unittest.TestCase) -> None:
+    """changes.sh asks cargo which crates a change reaches; without cargo it fails open and turns
+    every job on, so these cases would fail on every flag. Skip them where cargo is missing
+    (usually ~/.cargo/bin not on PATH), but never in CI, where the skip would hide them."""
+    if CARGO is None:
+        if os.environ.get("CI"):
+            raise AssertionError("cargo is not on PATH: changes.sh would fail open")
+        test.skipTest("cargo is not on PATH (try ~/.cargo/bin): changes.sh would fail open")
+
+
 class Quickwit(unittest.TestCase):
     def setUp(self):
+        require_cargo(self)
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "repo"
         subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(self.repo)], check=True)
@@ -1266,13 +1277,14 @@ class Wiring(unittest.TestCase):
         return re.compile(value[1]) if value[1] else self.pattern(value[2])
 
     def test_every_non_crate_path_of_a_workflow_is_a_selector_input(self):
+        require_cargo(self)  # without it, files the crates embed look like missing inputs
         for name, flag in GATED_WORKFLOWS.items():
             pattern = self.pattern(flag)
             for glob in workflow_paths(ROOT / ".github/workflows" / name):
                 if glob.startswith(("!", ".github/")) or glob in CLOSURE_GOVERNED:
                     continue
                 sample = glob.replace("**", "x/y").replace("*", "x")
-                if CARGO and any(glob_regex(glob).match(f) for f in embedded_files(*EMBED_ROOTS[name])):
+                if any(glob_regex(glob).match(f) for f in embedded_files(*EMBED_ROOTS[name])):
                     continue  # an embedded file: the selector finds it from the crates
                 with self.subTest(workflow=name, path=glob):
                     self.assertRegex(sample, pattern)
