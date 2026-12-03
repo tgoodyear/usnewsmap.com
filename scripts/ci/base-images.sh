@@ -5,25 +5,27 @@
 # under its digest is skipped. The source is mirror.gcr.io, then Docker Hub, each
 # tried a few times. Needs `skopeo login ghcr.io` first.
 #
-#   scripts/ci/base-images.sh copy [--list FILE] [--dest REPO]
+#   scripts/ci/base-images.sh --copy [--list FILE] [--dest REPO]
 set -euo pipefail
 
-usage() { echo "usage: $0 copy [--list FILE] [--dest REPO]" >&2; exit 2; }
-[[ ${1:-} == copy ]] || usage
-shift
+usage() { echo "usage: $0 --copy [--list FILE] [--dest REPO]" >&2; exit 2; }
+mode=
 list=$(dirname "$0")/base-images.txt
 dest=ghcr.io/tgoodyear/mirror
 while (($#)); do
   case $1 in
+    --copy) mode=copy; shift ;;
     --list) list=${2:?}; shift 2 ;;
     --dest) dest=${2:?}; shift 2 ;;
     *) usage ;;
   esac
 done
+[[ -n $mode ]] || usage
 
 ref_re='^([a-z0-9][a-z0-9._-]*):([A-Za-z0-9._-]+)@(sha256:[0-9a-f]{64})$'
 status=0
-while IFS= read -r line; do
+# The last line counts even without a trailing newline.
+while IFS= read -r line || [[ -n $line ]]; do
   [[ -z $line || $line == \#* ]] && continue
   [[ $line =~ $ref_re ]] || { echo "::error::$list: not name:tag@sha256:<digest>: $line"; status=1; continue; }
   name=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]} digest=${BASH_REMATCH[3]}

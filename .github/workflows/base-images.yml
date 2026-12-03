@@ -20,6 +20,8 @@ concurrency:
 jobs:
   copy:
     name: copy base images to GHCR
+    # Only main, so what is published went through review and branch protection.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,8 +32,8 @@ jobs:
           persist-credentials: false
       - name: Log in to GHCR
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
-        run: printf '%s' "$TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+        run: printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
       - name: Copy
-        run: scripts/ci/base-images.sh copy
+        run: scripts/ci/base-images.sh --copy
