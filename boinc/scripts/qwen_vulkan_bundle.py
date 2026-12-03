@@ -550,11 +550,18 @@ def build_macos(archive, artifact, source_commit, out, plan_class, lock_path=Non
 def layout(release):
     """(binary name, required extras) of a release.json's platform and plan class."""
     amd = release["release"].get("plan_class") == AMD_PLAN_CLASS
+    if "cuda_runtime" in release and release["release"]["platform"] != PLATFORM:
+        raise ValueError("release.json's plan class and CUDA runtime do not agree")
     if release["release"]["platform"] == WIN_PLATFORM:
         return WIN_BINARY, WIN_REQUIRED | ({WIN_AMD_HELPER, AMD_RECEIPT} if amd else set())
     if release["release"]["platform"] == MAC_PLATFORM:
         return MAC_BINARY, MAC_REQUIRED
-    if "cuda_runtime" in release:
+    # The plan class decides the layout; CUDA runtime metadata must agree with it, so a
+    # Vulkan bundle labelled CUDA (or the reverse) fails instead of passing the other's check.
+    cuda = release["release"].get("plan_class") in CUDA_PLAN_CLASSES
+    if cuda != ("cuda_runtime" in release):
+        raise ValueError("release.json's plan class and CUDA runtime do not agree")
+    if cuda:
         return BINARY, CUDA_REQUIRED
     return BINARY, REQUIRED | ({AMD_HELPER} if amd else set())
 

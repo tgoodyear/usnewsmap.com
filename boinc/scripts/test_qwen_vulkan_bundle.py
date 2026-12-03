@@ -342,6 +342,16 @@ class Bundle(unittest.TestCase):
         self.assertEqual(release["cuda_runtime"]["sha256"], hashlib.sha256(runtime.read_bytes()).hexdigest())
         self.assertEqual(bundle.layout(release), (bundle.BINARY, bundle.CUDA_REQUIRED))
         bundle.verify(out, out / "release.json")
+        # The plan class decides the layout: CUDA metadata under a Vulkan class, or a CUDA
+        # class without it, is refused rather than checked against the other layout.
+        relabelled = json.loads(json.dumps(release))
+        relabelled["release"]["plan_class"] = sorted(bundle.PLAN_CLASSES)[0]
+        with self.assertRaisesRegex(ValueError, "plan class and CUDA runtime"):
+            bundle.layout(relabelled)
+        del relabelled["cuda_runtime"]
+        relabelled["release"]["plan_class"] = "nvidia_cuda_8b"
+        with self.assertRaisesRegex(ValueError, "plan class and CUDA runtime"):
+            bundle.layout(relabelled)
         self.assertEqual(bundle.release_args(out).count("--extra-file"), len(extra))
 
     def test_cuda_refuses_wrong_inputs(self):
