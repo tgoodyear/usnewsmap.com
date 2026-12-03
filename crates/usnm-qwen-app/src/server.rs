@@ -191,6 +191,34 @@ fn free_port() -> anyhow::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// How many ports [`Server::start`] tries before a server that cannot bind is an error.
+const PORT_ATTEMPTS: u32 = 3;
+
+/// `llama-server` exited before it was ready because its port had been taken.
+#[derive(Debug)]
+struct PortTaken {
+    port: u16,
+    status: String,
+}
+
+impl std::fmt::Display for PortTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "llama-server exited ({}) before ready: port {} was taken",
+            self.status, self.port
+        )
+    }
+}
+
+impl std::error::Error for PortTaken {}
+
+/// Whether a `llama-server` log says it could not bind its port: llama.cpp's own message, or
+/// the OS error text (EADDRINUSE) a stand-in prints.
+fn port_was_taken(log: &str) -> bool {
+    log.contains("couldn't bind HTTP server socket") || log.contains("Address already in use")
+}
+
 pub fn http_request(
     port: u16,
     method: &str,
@@ -705,8 +733,60 @@ impl Server {
         !matches!(shutdown::try_reap(&mut self.child), Ok(None))
     }
 
+    /// Starts `llama-server` on a free port. The port is free when chosen but not held, so
+    /// another process can take it before the server binds; a server that exits for that reason
+    /// is started again on another port, up to [`PORT_ATTEMPTS`] times. All attempts share one
+    /// `load_deadline` of unsuspended time, so a retry cannot stretch the caller's budget.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
+        work: &Path,
+        server_bin: &Path,
+        model_path: &Path,
+        mmproj_path: &Path,
+        gpu: &GpuState,
+        threads: u32,
+        load_deadline: Duration,
+        image_min_tokens: Option<u32>,
+        ctx_size: u32,
+        parallel: u32,
+        control: &BoincControl,
+    ) -> anyhow::Result<(Self, u64)> {
+        let mut attempt = 1;
+        let mut active_elapsed = Duration::ZERO;
+        loop {
+            let port = free_port()?;
+            match Self::start_on(
+                port,
+                &mut active_elapsed,
+                work,
+                server_bin,
+                model_path,
+                mmproj_path,
+                gpu,
+                threads,
+                load_deadline,
+                image_min_tokens,
+                ctx_size,
+                parallel,
+                control,
+            ) {
+                Err(e)
+                    if attempt < PORT_ATTEMPTS
+                        && active_elapsed <= load_deadline
+                        && e.downcast_ref::<PortTaken>().is_some() =>
+                {
+                    eprintln!("{e}; starting llama-server again on another port");
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_on(
+        port: u16,
+        active_elapsed: &mut Duration,
         work: &Path,
         server_bin: &Path,
         model_path: &Path,
@@ -722,7 +802,6 @@ impl Server {
         if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
             bail!("boinc control requested exit ({reason})");
         }
-        let port = free_port()?;
         let log_path = work.join("llama-server.log");
         let log = std::fs::File::create(&log_path)?;
         let log_err = log.try_clone()?;
@@ -811,7 +890,6 @@ impl Server {
             log_path,
             control: control.clone(),
         };
-        let mut active_elapsed = Duration::ZERO;
         loop {
             if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
                 bail!("boinc control requested exit ({reason})");
@@ -819,6 +897,13 @@ impl Server {
             let step_start = Instant::now();
             if let Some(status) = shutdown::try_reap(&mut srv.child)? {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
+                if port_was_taken(&log_tail) {
+                    return Err(PortTaken {
+                        port,
+                        status: status.to_string(),
+                    }
+                    .into());
+                }
                 bail!(
                     "llama-server exited ({status}) before ready: {}",
                     startup_failure_excerpt(&log_tail, 512)
@@ -828,7 +913,7 @@ impl Server {
             {
                 return Ok((srv, ms(started)));
             }
-            if active_elapsed > load_deadline {
+            if *active_elapsed > load_deadline {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
                 bail!(
                     "llama-server did not become healthy in {}s: {}",
@@ -838,7 +923,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(200));
             if !control.is_suspended() {
-                active_elapsed += step_start.elapsed();
+                *active_elapsed += step_start.elapsed();
             }
         }
     }
@@ -1293,6 +1378,70 @@ mod completion_tests {
                 std::fs::read_to_string(bin.with_extension("device")).unwrap(),
                 if cpu_projector { "unset" } else { "Vulkan3" }
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn port_retries_share_one_load_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let bin = work.join("llama-server");
+        // Every launch finds its port taken after 0.6 s: inside a 1.2 s budget alone, not twice.
+        usnm_test_support::write_executable(
+            &bin,
+            "#!/bin/sh\necho launch >> \"$0.launches\"\nsleep 0.6\n\
+             echo \"couldn't bind HTTP server socket\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let control = BoincControl::start(work);
+        let gpu = GpuState {
+            cuda_device: None,
+            vulkan_device: None,
+            free_mb: None,
+            used_before_mb: None,
+            use_gpu: false,
+            partial_offload: false,
+            cpu_projector: false,
+            nvidia_2b: false,
+            device_label: "cpu".into(),
+            probe_timed_out: false,
+        };
+        // The time a failed launch used is not given back to the next one, so the attempts stop
+        // short of PORT_ATTEMPTS; a budget large enough for all of them allows every attempt.
+        for (budget, enough) in [
+            (Duration::from_millis(1200), false),
+            (Duration::from_secs(30), true),
+        ] {
+            let _ = std::fs::remove_file(bin.with_extension("launches"));
+            let result = Server::start(
+                work,
+                &bin,
+                &work.join("model.gguf"),
+                &work.join("mmproj.gguf"),
+                &gpu,
+                1,
+                budget,
+                None,
+                4096,
+                1,
+                &control,
+            );
+            let error = match result {
+                Ok(_) => panic!("fixture server must never become ready"),
+                Err(error) => error,
+            };
+            let launches = std::fs::read_to_string(bin.with_extension("launches")).unwrap();
+            let launches = launches.lines().count() as u32;
+            if enough {
+                assert!(error.downcast_ref::<PortTaken>().is_some(), "{error:#}");
+                assert_eq!(launches, PORT_ATTEMPTS);
+            } else {
+                assert!(
+                    launches < PORT_ATTEMPTS,
+                    "{launches} launches in {budget:?}: {error:#}"
+                );
+            }
         }
     }
 
