@@ -14,7 +14,9 @@ for ((try = 1; ; try++)); do
   "$@" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   [ "$status" -eq 0 ] && exit 0
-  if ! grep -qiE '(^|[^0-9])429([^0-9]|$)|toomanyrequests|too many requests' "$log"; then
+  # Registries say it in words ("429 Too Many Requests", "toomanyrequests"); a bare 429
+  # would also match BuildKit step timings such as "#7 0.429".
+  if ! grep -qiE 'toomanyrequests|too many requests' "$log"; then
     exit "$status"
   fi
   if [ "$try" -ge "$attempts" ]; then
