@@ -345,6 +345,10 @@ class BoincPages(unittest.TestCase):
         o = self.outputs()
         self.assertEqual((o["contrib"], o["ocr_gold"]), ("true", "true"))
 
+    def test_the_registry_retry_helper_runs_the_contrib_jobs(self):
+        self.change = lambda: self.touch("scripts/ci/registry-retry.sh")
+        self.assertEqual(self.outputs()["contrib"], "true")
+
     def test_embedded_gold_lock_runs_rust_and_bridge_checks(self):
         self.change = lambda: self.touch("fixtures/ocr-gold/bundle-v1.lock.json")
         o = self.outputs()

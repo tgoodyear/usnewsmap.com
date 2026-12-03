@@ -380,7 +380,24 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # BuildKit follows the dependency graph: base/server and Rust bridge-bin
       # can build concurrently, without shipping large images between runners.
-      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+      # mirror.gcr.io sometimes answers 429 while resolving the pinned bases.
+      # The bake action holds the GitHub cache token, so a shell retry cannot
+      # wrap it: a failed first bake waits, then bakes once more. A real build
+      # failure fails the second attempt too, and that one fails the job.
+      - id: bake
+        continue-on-error: true
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+        with:
+          source: .
+          files: boinc/images/ci.hcl
+          targets: ci
+        env:
+          CI_CACHE_WRITE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+      - name: Wait before the second bake
+        if: steps.bake.outcome == 'failure'
+        run: sleep 60
+      - if: steps.bake.outcome == 'failure'
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
         with:
           source: .
           files: boinc/images/ci.hcl
@@ -395,7 +412,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python3 -m unittest -v boinc/scripts/test_full_db_tls.py boinc/images/server/test_refresh_project_code.py
-          shellcheck -x -S warning boinc/scripts/check-full-db-tls.sh
+          shellcheck -x -S warning boinc/scripts/check-full-db-tls.sh scripts/ci/registry-retry.sh
           boinc/scripts/check-full-db-tls.sh --local-server-image usnm-boinc-server:check --check-feeder-guard
       # crates/usnm-boinc arrives with PR #441; until then there is no bridge binary to build.
       - name: The bridge image builds
