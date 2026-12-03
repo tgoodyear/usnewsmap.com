@@ -6,7 +6,7 @@ if [ "$#" -ne 0 ]; then
 fi
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 docker info >/dev/null
-mysql_image=mirror.gcr.io/library/mysql:8.4@sha256:24989179f58856db763f418010c1169fecc944e3ec1ea7e921572d83eb070f70
+mysql_image=ghcr.io/tgoodyear/mirror/mysql:8.4@sha256:24989179f58856db763f418010c1169fecc944e3ec1ea7e921572d83eb070f70
 name="usnm-mysql84-tls-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 tag="usnm-boinc-db-tls:$(git rev-parse --short HEAD)"
 cleanup() {
