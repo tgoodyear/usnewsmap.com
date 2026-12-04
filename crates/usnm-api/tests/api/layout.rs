@@ -757,7 +757,11 @@ async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
         assert_eq!(headers["x-usnm-source"], label);
         assert!(s.cache.get(&body_key).await.is_none(), "{label}");
         // A label dropped from the cache is read again from the body.
-        let s = state_over(&format!("label-{label}"), &[(file.clone(), write_again(label))]).await;
+        let s = state_over(
+            &format!("label-{label}"),
+            &[(file.clone(), write_again(label))],
+        )
+        .await;
         let (status, ..) = raw(&s, &uri(LAYOUT_DOC), None).await;
         assert_eq!(status, StatusCode::OK, "{label}");
         s.cache
