@@ -119,8 +119,10 @@ impl Fx {
             held: None,
             origin: None,
         };
-        let previous = parent.queued().unwrap();
+        let mut previous = parent.queued().unwrap();
         if queue_fed {
+            // The ledger row names the batch's plan, the journal the controller plan (#1919).
+            previous.plan = "hit-results".into();
             parent.ledger = Some(crate::LedgerRow::from_queued(&previous));
         }
         ledger::write_queued(
@@ -212,6 +214,31 @@ impl Fx {
             .put(
                 "gold/trust.json",
                 serde_json::to_vec(&list).unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The page's claim in the hand-off, ended as given.
+    async fn put_claim(&self, ended: Option<&str>) {
+        let queued = self.parent.queued().unwrap();
+        let claim = crate::claim::Claim {
+            v: crate::claim::VERSION,
+            queue: usnm_store::queue::BULK.into(),
+            message_id: "m".into(),
+            pop_receipt: "r".into(),
+            dequeue_count: 2,
+            text: self.parent.job.message.encode(),
+            claimed_at: Utc::now().to_rfc3339(),
+            lease_until: Utc::now().to_rfc3339(),
+            ledger: crate::LedgerRow::from_queued(&queued),
+            ended: ended.map(str::to_owned),
+        };
+        self.handoff
+            .put(
+                &crate::claim::path(&queued.doc_id),
+                serde_json::to_vec(&claim).unwrap(),
                 "application/json",
             )
             .await
@@ -430,32 +457,12 @@ async fn a_dry_run_checks_and_reserves_nothing() {
 async fn a_page_whose_claim_ended_finished_is_refused() {
     let fx = Fx::new().await;
     let archive = fx.archive();
-    let queued = fx.parent.queued().unwrap();
     for (ended, ok) in [
         (Some("finished"), false),
         (Some("dead_lettered"), true),
         (None, true),
     ] {
-        let claim = crate::claim::Claim {
-            v: crate::claim::VERSION,
-            queue: usnm_store::queue::BULK.into(),
-            message_id: "m".into(),
-            pop_receipt: "r".into(),
-            dequeue_count: 2,
-            text: fx.parent.job.message.encode(),
-            claimed_at: Utc::now().to_rfc3339(),
-            lease_until: Utc::now().to_rfc3339(),
-            ledger: crate::LedgerRow::from_queued(&queued),
-            ended: ended.map(str::to_owned),
-        };
-        fx.handoff
-            .put(
-                &crate::claim::path(&queued.doc_id),
-                serde_json::to_vec(&claim).unwrap(),
-                "application/json",
-            )
-            .await
-            .unwrap();
+        fx.put_claim(ended).await;
         let request = Request {
             dry_run: true,
             ..fx.request(Some(&archive))
@@ -1089,34 +1096,16 @@ async fn a_dry_run_makes_the_checks_a_real_run_would() {
         dry_run: true,
         ..fx.request(Some(&archive))
     };
+    // Its journal is live in its plan; the evidence copy is what the retry reads.
+    fx.put_live().await;
     fx.refused(&request, "missing parent claim").await;
-    let queued = fx.parent.queued().unwrap();
     for (ended, ok) in [
         (None, false),
         (Some("lease_lost"), false),
         (Some("dead_letter_lease_lost"), false),
         (Some("dead_lettered"), true),
     ] {
-        let claim = crate::claim::Claim {
-            v: crate::claim::VERSION,
-            queue: usnm_store::queue::BULK.into(),
-            message_id: "m".into(),
-            pop_receipt: "r".into(),
-            dequeue_count: 2,
-            text: fx.parent.job.message.encode(),
-            claimed_at: Utc::now().to_rfc3339(),
-            lease_until: Utc::now().to_rfc3339(),
-            ledger: crate::LedgerRow::from_queued(&queued),
-            ended: ended.map(str::to_owned),
-        };
-        fx.handoff
-            .put(
-                &crate::claim::path(&queued.doc_id),
-                serde_json::to_vec(&claim).unwrap(),
-                "application/json",
-            )
-            .await
-            .unwrap();
+        fx.put_claim(ended).await;
         if ok {
             assert_eq!(fx.run(&request).await.unwrap(), Outcome::Checked);
         } else {
@@ -1461,4 +1450,66 @@ fn only_altos_own_source_image_information_takes_the_note() {
     ] {
         assert!(provenance.alto_note(alto).is_err(), "{alto}");
     }
+}
+
+#[tokio::test]
+async fn a_queue_fed_parent_archived_out_of_its_plan_is_refused() {
+    // #1981: on 14 Nov twelve children were journaled under a drain plan that held no claim of
+    // their pages, and its ticks refused from then on. A queue-fed parent with no live journal
+    // is such a page: its claim left the plan's state when its journals were archived.
+    let fx = Fx::queue_fed().await;
+    fx.put_claim(Some("dead_lettered")).await;
+    let archive = fx.archive();
+    for dry_run in [true, false] {
+        let request = Request {
+            dry_run,
+            ..fx.request(Some(&archive))
+        };
+        // The plan named is the journal's, which the child would be under, not the ledger row's.
+        fx.refused(&request, "archived out of queue-fed plan slow-class")
+            .await;
+        // Neither the parent nor an intent was written.
+        assert!(fx.handoff.list("dispatch").await.unwrap().is_empty());
+    }
+    // The same page while its journal is live in its plan is retried.
+    fx.put_live().await;
+    let request = fx.request(Some(&archive));
+    assert!(matches!(
+        fx.run(&request).await.unwrap(),
+        Outcome::Prepared { exported: true, .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_child_is_journaled_under_its_live_parents_journal_plan() {
+    let fx = Fx::queue_fed().await;
+    fx.put_claim(Some("dead_lettered")).await;
+    fx.put_live().await;
+    let Outcome::Prepared { child, .. } = fx.run(&fx.request(None)).await.unwrap() else {
+        panic!("expected a prepared child");
+    };
+    let record = |id: &str| {
+        let path = fx
+            .temp
+            .path()
+            .join("handoff")
+            .join(format!("dispatch/jobs/{id}/record.json"));
+        serde_json::from_slice::<Record>(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let (parent, child) = (record(fx.id()), record(&child));
+    // The plan is the parent's journal's: the plan that holds the page and ticks its lineage.
+    // The ledger rows keep the batch's plan, which no controller ticks.
+    assert_eq!(parent.plan, "slow-class");
+    assert_eq!(child.plan, "slow-class");
+    assert_eq!(
+        child.retry.as_ref().unwrap().previous_ledger.plan,
+        "hit-results"
+    );
+    assert_eq!(child.ledger.as_ref().unwrap().plan, "hit-results");
+    // A failed retry is retried from its own journal, and only while that is live: an archived
+    // one has no lineage a plan can own, whichever kind of plan it is.
+    let error = refuse_unowned(&child).unwrap_err().to_string();
+    assert!(error.contains("lineage in plan slow-class"), "{error}");
+    // A fixed page list keeps its pages, so its archived root is still retried.
+    refuse_unowned(&Fx::new().await.parent).unwrap();
 }
