@@ -523,19 +523,6 @@ enum Whose {
     Loc,
 }
 
-/// LoC's ALTO with the namespace early NDNP batches name (ALTO 1.x's, from
-/// CCS) read as ALTO 2's, which the parser knows; the elements read here
-/// are the same in both. As `usnm_ocr_quality::slot::normalize_alto_ns`.
-fn known_namespace(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    const CCS: &[u8] = b"http://schema.ccs-gmbh.com/ALTO";
-    const V2: &[u8] = b"http://www.loc.gov/standards/alto/ns-v2#";
-    let head = &xml[..xml.len().min(4096)];
-    match head.windows(CCS.len()).position(|w| w == CCS) {
-        Some(i) => [&xml[..i], V2, &xml[i + CCS.len()..]].concat().into(),
-        None => xml.into(),
-    }
-}
-
 /// What the response calls LoC's ALTO's unit.
 fn loc_units(unit: &str) -> Option<&'static str> {
     match unit {
@@ -568,9 +555,8 @@ fn build(
                      `/alto?source=loc` gives the file"
                 ))
             };
-            let (page, unit) =
-                usnm_alto::parse_in_file_units(&known_namespace(xml), &ParseOptions::default())
-                    .map_err(|e| unreadable(e.to_string()))?;
+            let (page, unit) = usnm_alto::parse_in_file_units(xml, &ParseOptions::default())
+                .map_err(|e| unreadable(e.to_string()))?;
             let Some(units) = loc_units(&unit) else {
                 return Err(unreadable(format!("its unit is `{unit}`")));
             };
@@ -619,12 +605,16 @@ mod tests {
     use super::*;
 
     fn loc(description: &str) -> Result<serde_json::Value, ApiError> {
-        let xml = format!(
+        words_of(&format!(
             "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v2#\">{description}<Layout>\
              <Page WIDTH=\"2400\" HEIGHT=\"3600\"><PrintSpace><TextBlock><TextLine>\
              <String HPOS=\"1200\" VPOS=\"600\" WIDTH=\"240\" HEIGHT=\"120\" CONTENT=\"word\"/>\
              </TextLine></TextBlock></PrintSpace></Page></Layout></alto>"
-        );
+        ))
+    }
+
+    /// The words response for `xml` as LoC's ALTO.
+    fn words_of(xml: &str) -> Result<serde_json::Value, ApiError> {
         let source = SourceOut {
             kind: "loc",
             engine: None,
@@ -674,6 +664,32 @@ mod tests {
         }
         let odd = loc("<Description><MeasurementUnit>furlong</MeasurementUnit></Description>");
         assert!(matches!(odd, Err(ApiError::NotFound(_))));
+    }
+
+    #[test]
+    fn locs_alto_in_the_early_namespace_is_read_as_it_is() {
+        const CCS: &str = "http://schema.ccs-gmbh.com/ALTO";
+        let page = "<Page WIDTH=\"2400\" HEIGHT=\"3600\"><PrintSpace><TextBlock><TextLine>\
+                    <String HPOS=\"1200\" VPOS=\"600\" WIDTH=\"240\" HEIGHT=\"120\" \
+                    CONTENT=\"word\"/></TextLine></TextBlock></PrintSpace></Page>";
+        let prefixed = page.replace("<", "<a:").replace("<a:/", "</a:");
+        for xml in [
+            // The namespace declared again on `Layout`.
+            format!(
+                "<alto xmlns=\"{CCS}\"><Description><MeasurementUnit>inch1200\
+                 </MeasurementUnit></Description><Layout xmlns=\"{CCS}\">{page}</Layout></alto>"
+            ),
+            // The namespace under a prefix, on every element.
+            format!(
+                "<a:alto xmlns:a=\"{CCS}\"><a:Description><a:MeasurementUnit>inch1200\
+                 </a:MeasurementUnit></a:Description><a:Layout>{prefixed}</a:Layout></a:alto>"
+            ),
+        ] {
+            let body = words_of(&xml).unwrap();
+            assert_eq!(body["units"], "alto_inch1200", "{xml}");
+            let rect = &body["lines"][0]["words"][0]["box"];
+            assert_eq!(rect, &serde_json::json!([1200, 600, 240, 120]), "{xml}");
+        }
     }
 
     #[test]
