@@ -111,8 +111,9 @@ struct LayoutResponse {
     /// The finest level at which the engine gave real boxes: `word`,
     /// `line`, `block` or `page`. Below `word`, a word's box is its line's.
     granularity: Granularity,
-    /// The scan's image. `null`: the API holds no image address for a page
-    /// (it never asks loc.gov for one while answering).
+    /// The scan's image at LoC, from the address our OCR wrote into the
+    /// stored ALTO when it read the page (the API never asks loc.gov for
+    /// one while answering). `null` when the file names no LoC image.
     image: Option<ImageOut>,
     /// The text lines in reading order, from blocks with text.
     lines: Vec<LineOut>,
@@ -121,7 +122,11 @@ struct LayoutResponse {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PageImage")]
 struct ImageOut {
+    /// The image's IIIF Image API base at `tile.loc.gov`: `info.json`,
+    /// tiles and sized renditions are under it.
     iiif_base: String,
+    /// The whole image at full size as a JPEG, the image `width`,
+    /// `height` and every `rect` are in pixels of.
     full: String,
 }
 
@@ -491,7 +496,10 @@ fn build(
         width: frame.0,
         height: frame.1,
         granularity: page.granularity,
-        image: None,
+        image: super::scan_image::iiif_base(xml).map(|iiif_base| ImageOut {
+            full: super::scan_image::full(&iiif_base),
+            iiif_base,
+        }),
         lines,
     })
     .map_err(|e| ApiError::Backend(e.to_string()))

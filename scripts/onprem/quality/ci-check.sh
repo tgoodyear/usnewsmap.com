@@ -47,6 +47,8 @@ psql_admin -d usnm_quality < "$here/qe_loc_scores.sql" > /dev/null
 psql_admin -d usnm_quality < "$here/qe_loc_scores.sql" > /dev/null
 psql_admin -d usnm_quality < "$here/vlm_page_cost.sql" > /dev/null
 psql_admin -d usnm_quality < "$here/vlm_page_cost.sql" > /dev/null
+psql_admin -d usnm_quality < "$here/word_feedback.sql" > /dev/null
+psql_admin -d usnm_quality < "$here/word_feedback.sql" > /dev/null
 psql_admin -d usnm_quality < "$here/test_roles.sql" >&2
 # provenance_load.sql as the loader: a host with no known CPU family stays resolved, a rerun
 # changes nothing, and a later less complete row never degrades a resolved one.
@@ -140,6 +142,28 @@ got=$(psql_admin -d usnm_quality -tA -c "SELECT qe_version, qe_known3, qe_no_wor
 got=$(psql_admin -d usnm_quality -tA -c "SELECT engine_family, engine_version, software->1->>'name', vendor FROM quality.pages p JOIN quality.loc_software USING (batch, batch_version)")
 [ "$got" = "abbyy|12.0|FineReader|CCS Content Conversion Specialists" ] || die "loc_software after the load: $got"
 { echo "SET ROLE quality_reader;"; cat "$here/rank.sql"; } | psql_admin -d usnm_quality -v limit=5 > /dev/null
+# Readers' word marks (#2044), as the loader: a day loads, a rerun replaces it, and the rates
+# join the page's language. The deploy-check mark is left out.
+feedback=$(mktemp -d)
+mkdir "$feedback/days" "$feedback/alto"
+cat > "$feedback/days/2026-11-17.jsonl" <<'JSONL'
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"wrong"}
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"right"}
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:1","verdict":"wrong"}
+{"v":1,"doc_id":"2017270200_1891-10-08_ed-1_seq-2","word_id":"20261012T034307209479Z:0:0:0","verdict":"right"}
+JSONL
+cat > "$feedback/alto/sn1_1900-01-01_ed-1_seq-1.node1.20261101T120000Z.xml" <<'XML'
+<alto><Description><OCRProcessing ID="o"><ocrProcessingStep><processingSoftware>
+<softwareName>tesseract</softwareName><softwareVersion>5.5.0</softwareVersion>
+</processingSoftware></ocrProcessingStep></OCRProcessing></Description><Layout/></alto>
+XML
+for _ in 1 2; do
+  { echo "SET ROLE quality_loader;"; python3 "$here/word_feedback.py" --days "$feedback/days" --alto "$feedback/alto" --print 2> /dev/null; } |
+    psql_admin -d usnm_quality > /dev/null
+done
+rm -rf "$feedback"
+got=$(psql_admin -d usnm_quality -tA -c "SET ROLE quality_reader" -c "SELECT engine, lang, pages, words, marks, marks_wrong, round(wrong_rate::numeric, 3) FROM quality.word_feedback_rates")
+[ "$got" = "tesseract 5.5.0|eng|1|2|3|2|0.667" ] || die "word_feedback_rates after the load: $got"
 # crop_res (#968 A/B): existing rows read half.
 got=$(psql_admin -d usnm_quality -tA -c "SELECT DISTINCT crop_res FROM quality.reader_scores")
 [ "$got" = "half" ] || die "reader_scores' crop_res default: $got"

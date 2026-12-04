@@ -91,6 +91,50 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
     );
 }
 
+/// The scan's address comes from the stored file's own `fileName`, which
+/// our OCR sets to the image it read (#2044). The fixture's names no LoC
+/// image, so its `image` is null above.
+#[tokio::test]
+async fn the_image_is_the_loc_scan_the_stored_file_names() {
+    const BASE: &str = "https://tile.loc.gov/image-services/iiif/service:ndnp:az:batch_az_agave_ver01:data:sn84024828:00211100618:1894062301:0285";
+    let named = |name: &str| {
+        String::from_utf8(fixture_xml())
+            .unwrap()
+            .replace("fixture.jp2", name)
+            .into_bytes()
+    };
+    let cases = [
+        ("sn11111111_1900-01-01_ed-1_seq-1", format!("{BASE}/full/full/0/default.jpg"), true),
+        (
+            "sn11111111_1900-01-01_ed-1_seq-2",
+            "https://tile.loc.gov/storage-services/service/ndnp/az/batch_az_agave_ver01/data/sn84024828/00211100618/1894062301/0285.jp2".to_owned(),
+            true,
+        ),
+        // A reduced rendition and another host give no address.
+        ("sn11111111_1900-01-01_ed-1_seq-3", format!("{BASE}/full/pct:50/0/default.jpg"), false),
+        (
+            "sn11111111_1900-01-01_ed-1_seq-4",
+            "https://example.org/image-services/iiif/service:x/full/full/0/default.jpg".to_owned(),
+            false,
+        ),
+    ];
+    let files: Vec<(String, Vec<u8>)> = cases
+        .iter()
+        .map(|(doc, name, _)| (format!("{doc}.node1.{STAMP}.xml"), named(name)))
+        .collect();
+    let s = state_over("layout-image", &files).await;
+    for (doc, _, has_image) in &cases {
+        let (status, _, body) = get(&s, &uri(doc)).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        let want = if *has_image {
+            json!({"iiif_base": BASE, "full": format!("{BASE}/full/full/0/default.jpg")})
+        } else {
+            Value::Null
+        };
+        assert_eq!(body["image"], want, "{doc}");
+    }
+}
+
 #[tokio::test]
 async fn bare_and_qualified_ids_name_the_same_page() {
     let s = layout_state().await;
