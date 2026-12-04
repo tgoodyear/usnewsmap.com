@@ -146,8 +146,13 @@ OPTIONAL_FIELDS = {
     "app", "platform", "resource", "cohort", "cohorts",
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
-    "units_per_cpu", "native_spot_check", "spot_check",
+    "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
 }
+# The most units one host may hold (#2029). A plan's pages_per_host is at most 100 unless its
+# config raises the ceiling with pages_per_host_max, which is itself at most 1,000 and at most
+# the plan's max_pending.
+PAGES_PER_HOST_MAX = 100
+PAGES_PER_HOST_HARD_MAX = 1000
 # OCR bundles (#1059): at most this many pages of one queue in one usnm_ocr workunit
 # (crates/usnm-ocr-contract/src/boinc.rs, bundle::MAX_PAGES), 1 (a page alone) by default.
 MAX_PAGES_PER_UNIT = 32
@@ -245,7 +250,11 @@ def normalize_cohort_resource(resource):
     return resource
 
 
-def _validate_cohort_spec(spec):
+def pages_per_host_ceiling(config):
+    return config.get("pages_per_host_max", PAGES_PER_HOST_MAX)
+
+
+def _validate_cohort_spec(spec, pages_per_host_max=PAGES_PER_HOST_MAX):
     require(isinstance(spec, dict) and set(spec) <= {
         "app", "platform", "resource", "low_watermark", "high_watermark", "pages_per_host",
     }, "invalid cohort configuration")
@@ -256,7 +265,8 @@ def _validate_cohort_spec(spec):
     if "resource" in spec:
         normalize_cohort_resource(spec["resource"])
     if "pages_per_host" in spec:
-        require(type(spec["pages_per_host"]) is int and 1 <= spec["pages_per_host"] <= 100,
+        require(type(spec["pages_per_host"]) is int and
+                1 <= spec["pages_per_host"] <= pages_per_host_max,
                 "invalid cohort pages_per_host")
     if "high_watermark" in spec:
         require(type(spec["high_watermark"]) is int and 1 <= spec["high_watermark"] <= MAX_JOBS,
@@ -481,8 +491,17 @@ def load_config(path):
                 and ".." not in config[key], f"invalid {key}")
     require(not config["manifest"].startswith("/") and
             config["manifest"].endswith("/manifest.parquet"), "invalid manifest snapshot path")
-    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000), ("pages_per_host", 100)):
+    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000)):
         require(type(config[key]) is int and 1 <= config[key] <= maximum, f"invalid {key}")
+    if "pages_per_host_max" in config:
+        ceiling = config["pages_per_host_max"]
+        require(type(ceiling) is int and
+                PAGES_PER_HOST_MAX <= ceiling <= min(PAGES_PER_HOST_HARD_MAX, config["max_pending"]),
+                f"pages_per_host_max: {PAGES_PER_HOST_MAX} to {PAGES_PER_HOST_HARD_MAX}, "
+                "at most max_pending")
+    ceiling = pages_per_host_ceiling(config)
+    require(type(config["pages_per_host"]) is int and 1 <= config["pages_per_host"] <= ceiling,
+            "invalid pages_per_host")
     if "app" in config or "platform" in config or "resource" in config or \
             "low_watermark" in config or "high_watermark" in config:
         _validate_cohort_spec({
@@ -498,7 +517,7 @@ def load_config(path):
         for cohort_key, cohort_spec in config["cohorts"].items():
             require(isinstance(cohort_key, str) and
                     re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", cohort_key), "invalid cohort key")
-            _validate_cohort_spec(cohort_spec)
+            _validate_cohort_spec(cohort_spec, ceiling)
     if "max_global_pending" in config:
         require(type(config["max_global_pending"]) is int and
                 1 <= config["max_global_pending"] <= MAX_GLOBAL_PENDING, "invalid max_global_pending")
@@ -565,8 +584,10 @@ def load_config(path):
 
 
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
-# (#1780) are widened one at a time, by hand.
-UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check")
+# (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
+# pages_per_host may be, and pages_per_host is allocation.
+UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
+               "pages_per_host_max")
 
 
 def digest(config):
@@ -3071,7 +3092,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
         allow_single_default=(explicit_cohort is None),
     )
-    _validate_cohort_spec(cohort_cfg)
+    _validate_cohort_spec(cohort_cfg, pages_per_host_ceiling(config))
     app = normalize_cohort_apps(cohort_cfg.get("app", app))
     platform = normalize_cohort_platform(cohort_cfg.get("platform", platform))
     resource = normalize_cohort_resource(cohort_cfg.get("resource", resource))
