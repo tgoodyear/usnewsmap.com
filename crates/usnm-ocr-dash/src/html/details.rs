@@ -240,8 +240,9 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
             "usnm_ocr_no_work" | "usnm_qwen_no_work" => {
                 check.backlog.map(|n| format!("{n} backlogged"))
             }
-            // The BOINC database's backups and replica: the reason, and the lag or age.
-            "db_replica" | "db_dump" | "db_binlog" | "db_drill" => {
+            // The BOINC database's backups and replica, and the hand-off root's R2 copy: the
+            // reason, and the lag or age.
+            "db_replica" | "db_dump" | "db_binlog" | "db_drill" | "handoff_r2_copy" => {
                 let measure = check.seconds.map(|n| {
                     if check.code == "db_replica" {
                         format!("lag {n:.0}s")
@@ -254,6 +255,14 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                     (measure, reason) => measure.or(reason),
                 }
             }
+            "general_admission" => check.reason.as_ref().map(|reason| {
+                let classes = check.plan_classes.as_deref().unwrap_or_default();
+                if classes.is_empty() {
+                    reason.clone()
+                } else {
+                    format!("{reason}: {}", classes.join(", "))
+                }
+            }),
             "feeder_allocation" => check.reason.as_ref().map(|reason| {
                 let ids = check.app_ids.as_deref().unwrap_or_default();
                 if ids.is_empty() {

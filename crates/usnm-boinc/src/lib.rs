@@ -365,6 +365,11 @@ pub struct Record {
     /// ALTO is put so a re-run publishes the same bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// How the engine ended a page that failed for good (#1869): its class, exit status or
+    /// signal and the end of its stderr. Read and kept as it is; nothing in the bridge writes
+    /// it yet. Private, like the rest of the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_failure: Option<usnm_ocr_worker::engine::EngineFailure>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -566,6 +571,13 @@ pub fn load(root: &Path, id: &str) -> anyhow::Result<Record> {
     record.job.validate()?;
     retry::validate(&record)?;
     ensure!(record.job.id == id, "journal identity mismatch");
+    ensure!(
+        record
+            .engine_failure
+            .as_ref()
+            .is_none_or(usnm_ocr_worker::engine::EngineFailure::is_valid),
+        "invalid engine failure in the journal record"
+    );
     Ok(record)
 }
 pub fn save(root: &Path, record: &Record) -> anyhow::Result<()> {
@@ -1122,6 +1134,7 @@ pub async fn export(
                 unbundled: None,
                 held: None,
                 origin: None,
+                engine_failure: None,
             };
             save(&opts.root, &record)?;
             record

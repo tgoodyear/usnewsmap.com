@@ -33,10 +33,10 @@ use crate::AppState;
 
 /// The largest ALTO file read. A newspaper page's is about 1 to 3 MB; the
 /// ingest's own check allows 32 MiB.
-const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_ALTO_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most words a response holds. A dense page has some 30,000 to 50,000.
-const MAX_WORDS: usize = 150_000;
+pub(super) const MAX_WORDS: usize = 150_000;
 
 /// How many ALTO files are read and parsed at once, across all requests. A
 /// file is read whole (up to `MAX_ALTO_BYTES`) and parsed into a tree, so
@@ -80,7 +80,7 @@ impl Builds {
         }
     }
 
-    async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    pub(super) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
         match tokio::time::timeout(self.wait, self.permits.clone().acquire_owned()).await {
             Ok(Ok(permit)) => Ok(permit),
             _ => Err(ApiError::Busy),
@@ -111,8 +111,9 @@ struct LayoutResponse {
     /// The finest level at which the engine gave real boxes: `word`,
     /// `line`, `block` or `page`. Below `word`, a word's box is its line's.
     granularity: Granularity,
-    /// The scan's image. `null`: the API holds no image address for a page
-    /// (it never asks loc.gov for one while answering).
+    /// The scan's image at LoC, from the address our OCR wrote into the
+    /// stored ALTO when it read the page (the API never asks loc.gov for
+    /// one while answering). `null` when the file names no LoC image.
     image: Option<ImageOut>,
     /// The text lines in reading order, from blocks with text.
     lines: Vec<LineOut>,
@@ -121,7 +122,11 @@ struct LayoutResponse {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PageImage")]
 struct ImageOut {
+    /// The image's IIIF Image API base at `tile.loc.gov`: `info.json`,
+    /// tiles and sized renditions are under it.
     iiif_base: String,
+    /// The whole image at full size as a JPEG, the image `width`,
+    /// `height` and every `rect` are in pixels of.
     full: String,
 }
 
@@ -157,7 +162,7 @@ pub(crate) fn schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
 
 /// `[x, y, width, height]` of `r`, in whole pixels (the stored ALTO has
 /// nothing finer), clamped to the frame.
-fn rect(r: &usnm_alto::Rect, frame: (u32, u32)) -> [u32; 4] {
+pub(super) fn rect(r: &usnm_alto::Rect, frame: (u32, u32)) -> [u32; 4] {
     let px = |v: f64, max: u32| (v.round().max(0.0) as u32).min(max);
     let (x0, y0) = (px(r.x0, frame.0), px(r.y0, frame.1));
     let (x1, y1) = (px(r.x1, frame.0), px(r.y1, frame.1));
@@ -182,7 +187,7 @@ fn newest<'a>(paths: &'a [String], doc_id: &str) -> Option<(&'a str, &'a str, &'
 }
 
 /// A file read at most `max` bytes: `None` if it isn't there.
-async fn read_capped(
+pub(super) async fn read_capped(
     store: &dyn ObjectStore,
     path: &str,
     max: usize,
@@ -207,7 +212,7 @@ async fn read_capped(
 }
 
 /// Whether `If-None-Match` names `etag` (or is `*`).
-fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
+pub(super) fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
     headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -234,22 +239,34 @@ fn with_cache(mut resp: Response, etag: &str, version: &str) -> Response {
     resp
 }
 
-/// One page's layout.
-pub async fn layout(
-    State(state): State<Arc<AppState>>,
-    Path(raw): Path<String>,
-    request_headers: HeaderMap,
-) -> Result<Response, ApiError> {
+/// A page's newest stored ALTO file.
+pub(super) struct Stored {
+    pub id: PageId,
+    /// The bare LoC id.
+    pub doc_id: String,
+    pub store: Arc<dyn ObjectStore>,
+    pub path: String,
+    pub node: String,
+    pub stamp: String,
+}
+
+/// Finds the newest stored ALTO of the page `raw` names. A malformed id is
+/// a 400; an id of another source, a page with no stored ALTO and a replica
+/// with no curated store are `not_found`'s 404.
+pub(super) async fn stored(
+    state: &AppState,
+    raw: &str,
+    not_found: impl Fn(&PageId) -> ApiError,
+) -> Result<Stored, ApiError> {
     let id: PageId = raw
         .parse()
         .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))?;
     // Only LoC pages have stored ALTO under their bare id.
-    let not_found = || ApiError::NotFound(format!("no layout for page `{id}`"));
     if id.source() != Source::Loc {
-        return Err(not_found());
+        return Err(not_found(&id));
     }
     let Some(store) = state.alto.clone() else {
-        return Err(not_found());
+        return Err(not_found(&id));
     };
     let doc_id = id.local().to_owned();
     let stem = format!("{ALTO_DIR}/{doc_id}.");
@@ -258,8 +275,30 @@ pub async fn layout(
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?;
     let Some((path, node, stamp)) = newest(&paths, &doc_id) else {
-        return Err(not_found());
+        return Err(not_found(&id));
     };
+    let (path, node, stamp) = (path.to_owned(), node.to_owned(), stamp.to_owned());
+    Ok(Stored {
+        id,
+        doc_id,
+        store,
+        path,
+        node,
+        stamp,
+    })
+}
+
+/// One page's layout.
+pub async fn layout(
+    State(state): State<Arc<AppState>>,
+    Path(raw): Path<String>,
+    request_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let found = stored(&state, &raw, |id| {
+        ApiError::NotFound(format!("no layout for page `{id}`"))
+    })
+    .await?;
+    let (node, stamp) = (found.node.clone(), found.stamp.clone());
     // One snapshot for the whole request: the engine below comes from it,
     // so its version is part of both identities.
     let snap = state.snapshot.load_full();
@@ -272,45 +311,19 @@ pub async fn layout(
             version,
         ));
     }
-    let key = format!("layout|{version}|{path}");
-    let body = match state.cache.get(&key).await {
-        Some(body) => body,
-        None => {
-            let engine = {
-                let ocr = &snap.refdata.ocr_local;
-                ocr.get(&doc_id)
-                    .and_then(|e| ocr.engine(e))
-                    .map(|e| e.source.clone())
-            };
-            let job = Job {
-                state: state.clone(),
-                store,
-                key: key.clone(),
-                path: path.to_owned(),
-                doc: id.to_string(),
-                engine,
-                stamp: stamp.to_owned(),
-                node: node.to_owned(),
-            };
-            let build = {
-                let mut running = state
-                    .layouts
-                    .running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                running
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let task = tokio::spawn(job.run());
-                        async move { task.await.map_err(|e| ApiError::Backend(e.to_string()))? }
-                            .boxed()
-                            .shared()
-                    })
-                    .clone()
-            };
-            build.await?
-        }
+    let key = format!("layout|{version}|{}", found.path);
+    let engine = {
+        let ocr = &snap.refdata.ocr_local;
+        ocr.get(&found.doc_id)
+            .and_then(|e| ocr.engine(e))
+            .map(|e| e.source.clone())
     };
+    let doc = found.id.to_string();
+    let render: Render = {
+        let doc = doc.clone();
+        Box::new(move |xml: &[u8]| build(xml, doc, engine, stamp, node))
+    };
+    let body = built(&state, key, found, doc, render).await?;
     let mut resp = body.as_ref().clone().into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -319,62 +332,108 @@ pub async fn layout(
     Ok(with_cache(resp, &etag, version))
 }
 
-/// One layout build: it runs in a task of its own, so it finishes (and
-/// frees its permit) even if every request waiting on it goes away.
+/// What turns a stored ALTO file into a response body.
+pub(super) type Render = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, ApiError> + Send>;
+
+/// The body cached under `key`, or `render`'s of `found`'s file: built once
+/// for the requests that miss the cache together, within the build permits.
+/// `doc` names the page in a problem.
+pub(super) async fn built(
+    state: &Arc<AppState>,
+    key: String,
+    found: Stored,
+    doc: String,
+    render: Render,
+) -> Result<Arc<Vec<u8>>, ApiError> {
+    if let Some(body) = state.cache.get(&key).await {
+        return Ok(body);
+    }
+    let job = Job {
+        state: state.clone(),
+        store: found.store,
+        key: key.clone(),
+        path: found.path,
+        doc,
+        render,
+    };
+    let build = {
+        let mut running = state
+            .layouts
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        running
+            .entry(key)
+            .or_insert_with(|| {
+                let task = tokio::spawn(job.run());
+                async move { task.await.map_err(|e| ApiError::Backend(e.to_string()))? }
+                    .boxed()
+                    .shared()
+            })
+            .clone()
+    };
+    build.await
+}
+
+/// One build: it runs in a task of its own, so it finishes (and frees its
+/// permit) even if every request waiting on it goes away.
 struct Job {
     state: Arc<AppState>,
     store: Arc<dyn ObjectStore>,
     key: String,
     path: String,
     doc: String,
-    engine: Option<String>,
-    stamp: String,
-    node: String,
+    render: Render,
 }
 
 impl Job {
     async fn run(self) -> Result<Arc<Vec<u8>>, ApiError> {
-        let result = self.build().await;
+        let Job {
+            state,
+            store,
+            key,
+            path,
+            doc,
+            render,
+        } = self;
+        let result = Self::build(&state, store.as_ref(), &key, &path, &doc, render).await;
         // The body is cached before the entry goes, so a request finds the
         // build or its result.
         if let Ok(body) = &result {
-            self.state
-                .cache
-                .insert(self.key.clone(), body.clone())
-                .await;
+            state.cache.insert(key.clone(), body.clone()).await;
         }
-        self.state
+        state
             .layouts
             .running
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+            .remove(&key);
         result
     }
 
-    async fn build(&self) -> Result<Arc<Vec<u8>>, ApiError> {
-        let permit = self.state.layouts.acquire().await?;
+    async fn build(
+        state: &AppState,
+        store: &dyn ObjectStore,
+        key: &str,
+        path: &str,
+        doc: &str,
+        render: Render,
+    ) -> Result<Arc<Vec<u8>>, ApiError> {
+        let permit = state.layouts.acquire().await?;
         // A build that finished while this one waited.
-        if let Some(body) = self.state.cache.get(&self.key).await {
+        if let Some(body) = state.cache.get(key).await {
             return Ok(body);
         }
-        let Some(xml) = read_capped(self.store.as_ref(), &self.path, MAX_ALTO_BYTES).await? else {
+        let Some(xml) = read_capped(store, path, MAX_ALTO_BYTES).await? else {
             // Gone since the listing.
             return Err(ApiError::NotFound(format!(
-                "no layout for page `{}`",
-                self.doc
+                "no stored ALTO for page `{doc}`"
             )));
         };
-        let (doc, engine, stamp, node) = (
-            self.doc.clone(),
-            self.engine.clone(),
-            self.stamp.clone(),
-            self.node.clone(),
-        );
         // The permit stays with the parse until it ends.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            build(&xml, doc, engine, stamp, node)
+            render(&xml)
         })
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?
@@ -437,7 +496,10 @@ fn build(
         width: frame.0,
         height: frame.1,
         granularity: page.granularity,
-        image: None,
+        image: super::scan_image::iiif_base(xml).map(|iiif_base| ImageOut {
+            full: super::scan_image::full(&iiif_base),
+            iiif_base,
+        }),
         lines,
     })
     .map_err(|e| ApiError::Backend(e.to_string()))

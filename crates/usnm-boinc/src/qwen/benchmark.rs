@@ -350,6 +350,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
             prompt_version: opts.prompt_version,
             model: opts.model.clone(),
             page_mode: None,
+            precut: None,
         };
         job.id = job.identity()?;
         job.validate()?;

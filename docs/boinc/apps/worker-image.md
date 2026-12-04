@@ -160,8 +160,8 @@ Rebuild the bases when `SNAPSHOT` or a package the `apt-*` stages install change
    runs build both images on both architectures from the new bases.
 6. Publish the worker image as usual once that merges.
 
-The same workflow run builds the apt bases of two more images (#1683), on amd64
-only, which is all either supports, and publishes them to the same package under
+The same workflow run builds the apt bases of four more images (#1683), on amd64
+only, which is all they support, and publishes them to the same package under
 their own tags:
 
 - the native Tesseract build, `boinc/apps/native/Containerfile`: its `apt-native`
@@ -170,16 +170,36 @@ their own tags:
 - the `usnm_iris` image, `boinc/apps/iris/Containerfile`: `apt-iris-tools` (curl,
   for the stage that fetches the model) and `apt-iris` (Python, the OpenCL loader and
   Intel's `.deb` files). Pinned in `boinc/apps/iris/base.lock` as `IRIS_TOOLS_BASE`
-  and `IRIS_BASE`, both or neither.
+  and `IRIS_BASE`, both or neither;
+- the `usnm_qwen` image, `boinc/apps/qwen/Containerfile`: `apt-qwen` is the
+  llama.cpp CUDA image plus `procps`. Pinned in `boinc/apps/qwen/base.lock` as
+  `QWEN_BASE`;
+- the `usnm_surya` image, `boinc/apps/surya/Containerfile`: `apt-surya-cuda` and
+  `apt-surya-vulkan` are the two llama.cpp images plus Python and Surya's system
+  libraries. Pinned in `boinc/apps/surya/base.lock` as `SURYA_CUDA_BASE` and
+  `SURYA_VULKAN_BASE`, both or neither.
 
-`scripts/ci/apt-base.sh --app native|iris` turns a lock into build arguments and, with
-`--check-label`, checks each base's `org.usnewsmap.debian-snapshot` and
-`org.usnewsmap.apt-recipe` labels against the Containerfile (for iris, the recipe
-also covers `runtime.lock`). `boinc-ocr-native.yml` and `boinc-iris.yml` pass the
+The llama.cpp images are Ubuntu, so the last two install from
+`snapshot.ubuntu.com` at the Containerfile's `SNAPSHOT`, through
+`boinc/apps/apt-ubuntu-snapshot.sh`: it reads only the snapshot, not the image's own
+sources, and leaves the snapshot's source lines in `/etc/apt/usnm-snapshot.list`,
+which the final stage checks. Their bases carry `org.usnewsmap.ubuntu-snapshot`
+where the Debian ones carry `org.usnewsmap.debian-snapshot`. Each contains the whole
+llama.cpp image, so the CUDA ones are several gigabytes.
+
+`scripts/ci/apt-base.sh --app native|iris|qwen|surya` turns a lock into build
+arguments and, with `--check-label`, checks each base's snapshot and
+`org.usnewsmap.apt-recipe` labels against the Containerfile. The recipe is the hash
+of the `apt-*` stages and of what else they install from: for iris `runtime.lock`,
+for qwen and surya the install script and the llama.cpp digests the stages start
+from (`LLAMA_DIGEST` in the Qwen Containerfile; `LLAMA_DIGEST` and
+`LLAMA_VULKAN_DIGEST` in Surya's `engine.lock`). `--only KEY` checks and prints one
+base of a lock: a Surya build uses one of its two. `boinc-ocr-native.yml`,
+`boinc-iris.yml` and the `boinc-qwen-build` and `boinc-surya-build` actions pass the
 arguments. The rebuild steps above apply: empty the lock when the Containerfile's
-`SNAPSHOT` or its `apt-*` stages change, run the workflow, check provenance, and put
-the `lock` job's lines for each app in a pull request. The package is already
-public, so step 3 is not repeated.
+`SNAPSHOT`, its `apt-*` stages or one of those other inputs changes, run the
+workflow, check provenance, and put the `lock` job's lines for each app in a pull
+request. The package is already public, so step 3 is not repeated.
 
 Before changing the installed worker image, stop creating new cohorts. Finish
 exporting and submitting already allocated cohorts with their original image,

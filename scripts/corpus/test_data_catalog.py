@@ -2230,6 +2230,27 @@ class BoincJournalTests(unittest.TestCase):
         self.assertEqual((by_job[bundled["id"]]["workunit"], by_job[bundled["id"]]["held"]),
                          ("usnm_ocrb_" + "f" * 64, True))
 
+    def test_how_the_engine_ended_is_kept_as_class_status_and_signal_without_its_stderr(self):
+        terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
+        self.write(self.record(stage="failed", error="BOINC workunit failed for good", terminal=terminal,
+                               engine_failure={"class": "signal", "signal": 11,
+                                               "stderr_tail": "Segmentation fault in /home/someone/work"}))
+        self.assertEqual(self.ingest()["inserted"], 1)
+        (item,) = self.runs()
+        self.assertEqual(item["data"]["failure"], {"error_mask": 2, "no_output_files": False, "engine": {
+            "class": "signal", "exit_status": None, "signal": 11}})
+        self.assertNotIn("someone", json.dumps(c.query(self.db, "boinc_run", {})["items"]))
+        self.assertNotIn("someone", (self.work / "boinc-1.jsonl").read_text())
+        for bad, terminal_of in (({"class": "crashed"}, terminal), ({"class": "exit", "host": 13}, terminal),
+                                 ({"class": "exit", "exit_status": "1"}, terminal),
+                                 ({"class": "exit", "stderr_tail": "x" * 401}, terminal),
+                                 ({"exit_status": 1}, terminal), ({"class": "exit"}, None)):
+            extra = {} if terminal_of is None else {"terminal": terminal_of}
+            shutil.rmtree(self.journal, ignore_errors=True)
+            self.write(self.record(stage="failed", error="failed", engine_failure=bad, **extra))
+            with self.assertRaises(c.CatalogError):
+                self.ingest("bad")
+
     def test_no_free_text_scan_url_or_ledger_is_kept(self):
         self.write(self.record(error="a volunteer wrote this", ledger={"batch_version": 1}))
         self.ingest()

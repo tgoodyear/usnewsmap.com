@@ -1255,6 +1255,39 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(C.time, "clock_gettime", return_value=5000):
             self.assertEqual(C.archive_runs(), [[NOW - 600, None]])
 
+    def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
+        # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to
+        # archive. It paused nothing, so it must not excuse usnm_ocr_no_work; nor does a queued run.
+        units = {"usnm-boinc-held-archive.service": ("dead", 1000000000, 4000000000, "a" * 32),
+                 "usnm-boinc-held-archive-native-feed-4.service": ("dead", 4000000000, 4400000000, "b" * 32),
+                 "usnm-boinc-held-archive-native-feed-5.service": ("start", 4500000000, 0, "c" * 32),
+                 "usnm-boinc-held-archive-native-feed-6.service": ("start", 4600000000, 0, "d" * 32)}
+        listing = "".join(f"{unit} loaded inactive dead Archive\n" for unit in units).encode()
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return listing
+            sub, start, end, invocation = units[argv[2]]
+            return (f"LoadState=loaded\nSubState={sub}\nExecMainStartTimestampMonotonic={start}\n"
+                    f"ExecMainExitTimestampMonotonic={end}\nResult=success\nInvocationID={invocation}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_QUEUED_DIR", Path(folder) / "queued.d"), \
+                patch.object(C, "ARCHIVE_NO_PAUSE_DIR", Path(folder) / "no-pause.d"), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            everything = [[NOW - 4000, NOW - 1000], [NOW - 1000, NOW - 600], [NOW - 500, None], [NOW - 400, None]]
+            self.assertEqual(C.archive_runs(), everything)  # no marker directory at all
+            (Path(folder) / "queued.d").mkdir()
+            (Path(folder) / "no-pause.d").mkdir()
+            self.assertEqual(C.archive_runs(), everything)
+            # A 400-second run that ended idle, and one still reading its dry run or waiting for a lock.
+            (Path(folder) / "no-pause.d" / ("b" * 32)).touch()
+            (Path(folder) / "queued.d" / ("c" * 32)).touch()
+            # Another run's marker, and one that is no invocation ID, change nothing.
+            (Path(folder) / "no-pause.d" / ("e" * 32)).touch()
+            (Path(folder) / "queued.d" / "x").touch()
+            self.assertEqual(C.archive_runs(), [[NOW - 4000, NOW - 1000], [NOW - 400, None]])
+
     def test_archive_runs_are_opt_in_and_never_replace_the_tick(self):
         tick = {"ok": True, "seconds": 5, "finished_at": NOW}
         with fixture() as root:
@@ -1465,6 +1498,186 @@ class CollectionTests(unittest.TestCase):
             for value in ("yes", 1, None):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     C.collect(config | {"feeder_allocation": value})
+
+    def test_the_handoff_r2_copy_record_is_the_status_files_last_run(self):
+        line = ('{"event":"boinc_handoff_r2_copy","result":"%s","rclone_exit":%d,'
+                '"started":"2026-11-13T15:17:02Z","finished":"2026-11-13T15:19:40Z","bucket":"b"}\n')
+        from datetime import datetime, timezone
+        finished = int(datetime(2026, 11, 13, 15, 19, 40, tzinfo=timezone.utc).timestamp())
+        with tempfile.TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+            self.assertEqual(C.handoff_r2_copy(status),
+                             {"status": "unknown", "reason": "status_missing", "finished_at": None})
+            for result, code in (("ok", 0), ("failed", 3)):
+                status.write_text(line % (result, code))
+                self.assertEqual(C.handoff_r2_copy(status),
+                                 {"status": result, "reason": "copy_" + result, "finished_at": finished})
+            for bad in ("", "[]", "{}", line.replace("boinc_handoff_r2_copy", "other") % ("ok", 0),
+                        line % ("busy", 0), line.replace("15:19:40Z", "15:19:40") % ("ok", 0),
+                        line.replace('"2026-11-13T15:19:40Z"', "1") % ("ok", 0), "x" * 5000):
+                with self.subTest(bad=bad[:40]):
+                    status.write_text(bad)
+                    self.assertEqual(C.handoff_r2_copy(status)["status"], "unknown")
+                    self.assertIn(C.handoff_r2_copy(status)["reason"], ("status_invalid", "status_unreadable"))
+            # A completion time before 1970 or after now is not a copy status (a future one would
+            # keep a stopped copy fresh).
+            for stamp in ("1969-12-31T23:59:59Z", "2026-11-13T15:19:41Z", "9999-01-01T00:00:00Z"):
+                with self.subTest(stamp=stamp), patch.object(C.time, "time", return_value=finished):
+                    status.write_text(line.replace("2026-11-13T15:19:40Z", stamp) % ("ok", 0))
+                    self.assertEqual(C.handoff_r2_copy(status),
+                                     {"status": "unknown", "reason": "status_invalid", "finished_at": None})
+            with patch.object(C.time, "time", return_value=finished):
+                status.write_text(line % ("ok", 0))
+                self.assertEqual(C.handoff_r2_copy(status)["finished_at"], finished)
+            status.unlink()
+            status.mkdir()
+            self.assertEqual(C.handoff_r2_copy(status)["reason"], "status_unreadable")
+            # The server source reports it only when asked to, and passes the file through.
+            with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
+                C.main(["server", "--project", folder, "--window-env", folder, "--output",
+                        str(Path(folder) / "server.json"), "--handoff-r2-status", str(status)])
+            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status, "admission_journal": False})
+
+    def test_handoff_r2_copy_is_opt_in_and_invalid_records_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"handoff_r2_copy": True}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("handoff_r2_copy", C.collect(config))
+            self.assertEqual(C.collect(watched)["handoff_r2_copy"],
+                             {"status": "unknown", "reason": "not_reported", "finished_at": None})
+            for record in ({"status": "ok", "reason": "copy_ok", "finished_at": NOW - 60},
+                           {"status": "failed", "reason": "copy_failed", "finished_at": NOW - 60},
+                           {"status": "unknown", "reason": "status_missing", "finished_at": None}):
+                docs["/server"]["handoff_r2_copy"] = record
+                self.assertEqual(C.collect(watched)["handoff_r2_copy"], record)
+                self.assertNotIn("handoff_r2_copy", C.collect(config))
+            record = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 60}
+            for bad in (record | {"status": "fine"}, record | {"reason": "a b"}, record | {"finished_at": None},
+                        record | {"finished_at": -1}, record | {"finished_at": "1"},
+                        record | {"finished_at": NOW + 1}, record | {"extra": 1},
+                        record | {"status": "unknown"}, "ok"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["handoff_r2_copy"] = bad
+                    facts = C.collect(watched)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["handoff_r2_copy"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"handoff_r2_copy": value})
+
+    def test_general_admission_is_opt_in_and_invalid_reports_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        journalled = config | {"general_admission": True}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("general_admission", C.collect(config))
+            self.assertEqual(C.collect(journalled)["general_admission"]["reason"], "not_reported")
+            report = {"status": "closed", "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]}
+            docs["/server"]["general_admission"] = report
+            self.assertEqual(C.collect(journalled)["general_admission"], report)
+            self.assertNotIn("general_admission", C.collect(config))
+            for bad in (report | {"status": "open"}, report | {"reason": "a b"}, report | {"plan_classes": [3]},
+                        report | {"plan_classes": "intel_vulkan_8b"}, report | {"plan_classes": []},
+                        report | {"status": "match"}, report | {"extra": 1}, "closed"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["general_admission"] = bad
+                    facts = C.collect(journalled)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["general_admission"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"general_admission": value})
+
+    def test_a_class_the_newest_journal_left_general_and_the_policy_bounds_is_closed(self):
+        # #1715: on 9 Nov 2026 a refresh from an older image rebuilt intel_vulkan_8b closed
+        # (min_wu_id 2, max_wu_id 1) a day after --general opened it, and nothing recorded it.
+        open_plans = {"nvidia_vulkan_8b": {"name": "nvidia_vulkan_8b"},
+                      "intel_vulkan_8b": {"name": "intel_vulkan_8b"},
+                      "amd_vulkan_8b": {"name": "amd_vulkan_8b", "min_wu_id": "2", "max_wu_id": "1"}}
+        refreshed = open_plans | {"intel_vulkan_8b": {"name": "intel_vulkan_8b", "min_wu_id": "2", "max_wu_id": "1"}}
+        match = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        with fixture() as root:
+            self.assertEqual(C.general_admission(root, refreshed),
+                             {"status": "match", "reason": "no_journal", "plan_classes": []})
+            journal = root / C.ADMISSION_JOURNAL
+            journal.mkdir(parents=True)
+            self.assertEqual(C.general_admission(root, refreshed)["reason"], "no_journal")
+
+            def write(name, admitted, at, mode="general"):
+                (journal / name).write_text(json.dumps({
+                    "plan_class": "intel_vulkan_8b", "admission_mode": mode, "general_admission": admitted,
+                    "original_xml": "<plan_classes/>"}))
+                os.utime(journal / name, (at, at))
+
+            write("b.json", ["nvidia_vulkan_8b", "intel_vulkan_8b"], 200)
+            write("z.json", ["nvidia_vulkan_8b"], 100)  # older, though its name sorts last
+            self.assertEqual(C.general_admission(root, open_plans), match)
+            closed = {"status": "closed", "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]}
+            self.assertEqual(C.general_admission(root, refreshed), closed)
+            # Only an upper or a lower bound, or the class gone from the policy, is closed too.
+            for plan in ({"name": "intel_vulkan_8b", "max_wu_id": "9"}, {"name": "intel_vulkan_8b", "min_wu_id": "9"}):
+                self.assertEqual(C.general_admission(root, open_plans | {"intel_vulkan_8b": plan}), closed)
+            self.assertEqual(C.general_admission(root, {"nvidia_vulkan_8b": {}}), closed)
+            self.assertEqual(C.general_admission(root, {})["plan_classes"], ["intel_vulkan_8b", "nvidia_vulkan_8b"])
+            # A journalled window or stop for the class is the newest record and no longer lists it.
+            write("a.json", ["nvidia_vulkan_8b"], 300, "closed")
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            # The tool's general_intent wins over that record's own general_admission: a window
+            # for another class journalled after the refresh closed Intel still means Intel open.
+            (journal / "c.json").write_text(json.dumps({
+                "plan_class": "amd_vulkan_8b", "admission_mode": "bounded", "general_admission": ["nvidia_vulkan_8b"],
+                "general_intent": ["intel_vulkan_8b", "nvidia_vulkan_8b"], "original_xml": "<plan_classes/>"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), closed)
+            self.assertEqual(C.general_admission(root, open_plans), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": ["intel_vulkan_8b"], "general_intent": []}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": [], "general_intent": "intel_vulkan_8b"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed)["reason"], "journal_invalid")
+            (journal / "c.json").unlink()
+            # Other files, directories and symlinks in the journal directory are not records.
+            (journal / "notes.txt").write_text("x")
+            (journal / "d.json").mkdir()
+            (journal / "link.json").symlink_to(journal / "b.json")
+            for name in ("notes.txt", "d.json"):
+                os.utime(journal / name, (900, 900))
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            for at, text in ((400, "{"), (500, "[]"), (600, '{"general_admission": "intel_vulkan_8b"}'),
+                             (700, '{"general_admission": ["a b"]}'), (800, '{"admission_mode": "general"}')):
+                (journal / "bad.json").write_text(text)
+                os.utime(journal / "bad.json", (at, at))
+                self.assertEqual(C.general_admission(root, open_plans),
+                                 {"status": "unknown", "reason": "journal_invalid", "plan_classes": []})
+            with patch.object(C, "MAX_ADMISSION_JOURNALS", 2):
+                self.assertEqual(C.general_admission(root, open_plans)["reason"], "journal_too_large")
+            with patch.object(C.os, "scandir", side_effect=PermissionError):
+                self.assertEqual(C.general_admission(root, open_plans),
+                                 {"status": "unknown", "reason": "journal_unreadable", "plan_classes": []})
+
+    def test_php_server_reports_general_admission_only_when_asked(self):
+        with server_fixture() as root:
+            output = root / "status.json"
+            args = ["server", "--project", str(root), "--window-env", str(root / "window.env"),
+                    "--output", str(output)]
+            self.assertEqual(C.main(args), 0)
+            self.assertNotIn("general_admission", json.loads(output.read_text()))
+            self.assertEqual(C.main(args + ["--admission-journal"]), 0)
+            self.assertEqual(json.loads(output.read_text())["general_admission"],
+                             {"status": "match", "reason": "no_journal", "plan_classes": []})
+            journal = root / C.ADMISSION_JOURNAL
+            journal.mkdir(parents=True)
+            (journal / "a.json").write_text(json.dumps({"general_admission": ["not_in_this_policy"]}))
+            self.assertEqual(C.main(args + ["--admission-journal"]), 0)
+            document = json.loads(output.read_text())
+            self.assertEqual(document["general_admission"], {
+                "status": "closed", "reason": "closed_without_journal", "plan_classes": ["not_in_this_policy"]})
+            self.assertEqual(C.fresh(document | {"observed_at": NOW}, NOW, "server")["general_admission"],
+                             document["general_admission"])
 
     def test_a_paused_own_client_is_zero_idle_capacity_not_unknown(self):
         docs = self.documents()

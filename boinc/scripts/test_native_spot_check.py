@@ -1,4 +1,5 @@
 """Native OCR spot checks in the controller (#1863, docs/boinc/apps/native-ocr.md)."""
+import collections
 import copy
 import importlib.util
 import json
@@ -329,9 +330,13 @@ class NativeSpotTests(unittest.TestCase):
     def test_settings_are_checked(self):
         for spec in ({"share": 0}, {"share": 0.6}, {"canary_pages_per_host": 5}, {"other": 1},
                      {"max_outstanding_per_peer": 0}, {"fresh_hours": 0}, {"lock_wait_secs": -1},
-                     {"lock_wait_secs": 61}, {"lock_wait_secs": 1.5}):
+                     {"lock_wait_secs": 61}, {"lock_wait_secs": 1.5}, {"max_per_tick": 0},
+                     {"max_per_tick": 201}, {"max_per_tick": 1.5}, {"budget_secs": 0}, {"budget_secs": 601},
+                     {"budget_secs": 1.5}, {"budget_secs": None}):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 validate(spot_config(**spec))
+        validate(spot_config(max_per_tick=1, budget_secs=1))
+        validate(spot_config(max_per_tick=200, budget_secs=600))
         container = tbs.queue_config()
         container["native_spot_check"] = {}
         with self.assertRaisesRegex(ValueError, "native_spot_check is for"):
@@ -373,6 +378,127 @@ class NativeSpotTests(unittest.TestCase):
         for _, check in self.fake.spot_calls:
             polled |= {item.split("=")[0] for item in check.split(",")}
         self.assertEqual(len(polled), 150)
+
+    def pending_replays(self, submitted, queued):
+        spot = self.state.setdefault("native_spot", {})
+        spot["pending"] = {f"{n:064x}": {"source": 13, "target": 240, "image": "sha256:" + "a" * 64, "page": "p",
+                                         "spool": "/project/usnmocr/results/7", "at": NOW,
+                                         "stage": "submitted" if n < submitted else "queued"}
+                           for n in range(submitted + queued)}
+        return spot
+
+    def spot_items(self):
+        return [(len([i for i in submit.split(",") if i]), len([i for i in check.split(",") if i]))
+                for submit, check in self.fake.spot_calls]
+
+    def test_max_per_tick_bounds_the_items_of_a_step_comparisons_first(self):
+        # #1940: 8 replays out and 6 queued, 10 items a tick: the 8 comparisons and 2 new replays.
+        spot = self.pending_replays(8, 6)
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "max_per_tick": 10}}
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW), "ran")
+        self.assertEqual(self.spot_items(), [(2, 8)])
+        self.assertEqual(sum(e["stage"] == "queued" for e in spot["pending"].values()), 4)
+        # The 4 replays the cap kept out are counted, as the budget's are.
+        self.assertEqual(spot["counts"]["deferred"], 4)
+        # Fewer than the replays out: comparisons only, the least recently polled first, in turn.
+        self.fake.spot_calls.clear()
+        config["native_spot_check"]["max_per_tick"] = 5
+        batch.native_spot_step(config, self.state, self.fake, NOW + 60)
+        batch.native_spot_step(config, self.state, self.fake, NOW + 120)
+        self.assertEqual(self.spot_items(), [(0, 5), (0, 5)])
+        polled = set()
+        for _, check in self.fake.spot_calls:
+            polled |= {item.split("=")[0] for item in check.split(",")}
+        self.assertEqual(len(polled), 10)
+        # Each of the two ticks left 5 comparisons and the 4 queued replays: 4 + 9 + 9.
+        self.assertEqual(spot["counts"]["deferred"], 22)
+
+    def test_items_the_cap_keeps_out_are_deferred_only_when_the_step_started(self):
+        # 8 comparisons and 6 queued replays at 5 a tick: 9 items wait.
+        spot = self.pending_replays(8, 6)
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "max_per_tick": 5}}
+        self.fake.lock_held = True
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW), "skipped")
+        self.assertNotIn("deferred", spot["counts"])
+        self.fake.lock_held = False
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW + 60), "ran")
+        self.assertEqual(spot["counts"]["deferred"], 9)
+        # With a budget too, the cap's 9 are counted once, and the run the budget cut is added.
+        config["native_spot_check"].update(max_per_tick=10, budget_secs=60)
+        clock = iter([0, 80]).__next__
+        batch.native_spot_step(config, self.state, self.fake, NOW + 120, clock=clock)
+        self.assertEqual(spot["counts"]["deferred"], 9 + 4 + 5)
+
+    def test_queued_replays_reserve_only_what_the_cap_leaves_after_the_comparisons(self):
+        # The refill leaves global room for the replays this tick's step can make, and no more:
+        # with 8 comparisons first, 5 a tick leaves none, 10 leaves 2, and no cap all 6.
+        self.pending_replays(8, 6)
+        spec = self.config["native_spot_check"]
+        for per_tick, reserved in ((5, 0), (8, 0), (10, 2), (14, 6), (200, 6)):
+            config = {**self.config, "native_spot_check": {**spec, "max_per_tick": per_tick}}
+            self.assertEqual(batch.native_queued_replays(config, self.state, NOW), reserved, per_tick)
+        self.assertEqual(batch.native_queued_replays(self.config, self.state, NOW), 6)
+
+    def test_without_the_two_settings_the_step_is_one_run_of_everything(self):
+        self.pending_replays(8, 6)
+        batch.native_spot_step(self.config, self.state, self.fake, NOW, clock=iter([0, 9999]).__next__)
+        self.assertEqual(self.spot_items(), [(6, 8)])
+        self.assertNotIn("deferred", self.state["native_spot"]["counts"])
+
+    def test_budget_secs_starts_no_run_once_it_has_passed_and_leaves_the_rest_as_it_was(self):
+        # 8 comparisons and 6 new replays in runs of 5; each run takes 40 s and the budget is 60 s:
+        # two runs go (the second starts at 40 s), the third is not started at 80 s.
+        spot = self.pending_replays(8, 6)
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "budget_secs": 60}}
+        clock = iter([0, 40, 80]).__next__
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW, clock=clock), "ran")
+        self.assertEqual(self.spot_items(), [(0, 5), (2, 3)])
+        self.assertEqual(spot["counts"]["deferred"], 4)
+        stages = collections.Counter(e["stage"] for e in spot["pending"].values())
+        self.assertEqual((stages["submitted"], stages["queued"]), (10, 4))
+        self.assertEqual(sum("polled" in e for e in spot["pending"].values()), 8)
+        # The next tick takes up the rest: the two made last tick are compared, the four made.
+        self.fake.spot_calls.clear()
+        batch.native_spot_step(config, self.state, self.fake, NOW + 60, clock=lambda: 0)
+        self.assertEqual(sum(made for made, _ in self.spot_items()), 4)
+        self.assertFalse([e for e in spot["pending"].values() if e["stage"] == "queued"])
+
+    def test_a_busy_lock_before_a_later_run_ends_the_step_and_one_before_the_first_skips_it(self):
+        spot = self.pending_replays(8, 0)
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "budget_secs": 600}}
+        native_spot = self.fake.native_spot
+
+        def busy_after_one(submit, check):
+            if self.fake.spot_calls:
+                self.fake.lock_held = True
+            return native_spot(submit, check)
+        self.fake.native_spot = busy_after_one
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW, clock=lambda: 0), "ran")
+        self.assertEqual(self.spot_items(), [(0, 5)])
+        self.assertEqual(spot["counts"]["deferred"], 3)
+        self.assertNotIn("lock_busy", spot)
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW + 60, clock=lambda: 0), "skipped")
+        self.assertEqual(spot["lock_busy"]["ticks"], 1)
+
+    def test_a_later_run_that_fails_marks_the_step_failing_and_keeps_what_the_earlier_runs_did(self):
+        # 12 comparisons in runs of 5: the second run fails, and the third (2) is never started.
+        spot = self.pending_replays(12, 0)
+        first = sorted(spot["pending"])[0]
+        self.fake.verdicts[first] = "match"
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "budget_secs": 600}}
+        native_spot = self.fake.native_spot
+
+        def fail_second(submit, check):
+            if self.fake.spot_calls:
+                self.fake.spot_error = "boom"
+            return native_spot(submit, check)
+        self.fake.native_spot = fail_second
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW, clock=lambda: 0), "failed")
+        self.assertEqual(spot["counts"]["match"], 1)
+        self.assertNotIn(first, spot["pending"])
+        self.assertEqual(spot["failing"]["reason"], "boom")
+        self.assertEqual(self.spot_items(), [(0, 5), (0, 5)])
+        self.assertEqual(spot["counts"]["deferred"], 2)
 
     def test_a_replay_takes_a_unit_of_its_peers_shared_room(self):
         # #1780: peer 240's limit is 4; another plan has 2 units on it and this plan 1, so only

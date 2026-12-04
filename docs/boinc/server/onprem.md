@@ -336,6 +336,34 @@ sets those and changes nothing else; any other live state, another job's journal
 proof is refused before anything is reserved, never overwritten. The hand-off steps share one lock,
 so nothing writes the journal in between. The archive is never touched.
 
+**The owning plan (#1981).** The child is journaled under the plan the parent's journal names
+(`plan` in its `record.json`: the controller plan that exported it, not the batch's plan in the
+ledger row), and that plan's ticks collect it. A plan owns a journal only for a page in its
+allocation, with the page's whole lineage live. The step does not move a page to another plan and
+does not change any plan's claims, so it retries a page only where the parent's plan can still own
+the child:
+
+- a parent whose journal is in the live hand-off: its plan's ticks hold the page, and the child
+  may be on any released image (only a page's first job must be on the plan's image);
+- an archive-only parent of a fixed page list, which keeps its pages.
+
+It refuses, before anything is reserved or written and in a dry run too:
+
+- an archive-only parent of a queue-fed plan (its journal carries a ledger row). That page's claim
+  left the plan's state when its journals were archived, so the parent and child written back
+  would be journals of a page outside the allocation, and every later tick of that plan would stop
+  with "plan already exists with a different allocation/image; operator migration required". A
+  drain plan with no claims stopped that way on 14 November 2026, after twelve such retries;
+- an archive-only parent that is itself a retry: its lineage is archived.
+
+So retry a queue-fed page while its failed journal is still live, before it is archived. There is
+no route yet that gives an archived page to a live plan: the live plan would have to hold the
+page's claim first.
+
+Children already stranded that way are taken out of the live hand-off with
+`archive_history.py reconcile --kind stranded-retry`
+([batch-scheduler.md](batch-scheduler.md#a-page-two-plans-claim-1685)), dry run first.
+
 **Reason and deadline.** `RETRY_REASON` is `slow-class` or `segfault-once`. A slow-class retry needs
 `RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's, since the same deadline
 runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a

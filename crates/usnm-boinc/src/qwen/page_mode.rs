@@ -850,6 +850,7 @@ fn stage_page(
             regions,
             slots: None,
         }),
+        precut: None,
     };
     job.id = job.identity()?;
     job.validate()
@@ -968,6 +969,7 @@ fn pack(opts: &Options, summary: &mut Summary) -> anyhow::Result<()> {
             &dir,
             &dirs,
             &[(PROVENANCE_FILE, serde_json::to_vec_pretty(&provenance)?)],
+            None,
         )?;
         summary.bundles += 1;
         summary.bundled += group.len();
@@ -1722,6 +1724,7 @@ mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         })
         .await
         .unwrap();

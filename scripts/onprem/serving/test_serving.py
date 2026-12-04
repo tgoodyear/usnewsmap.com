@@ -895,7 +895,7 @@ class Static(unittest.TestCase):
                          ["/api/v1/aggregate", "/api/v1/hits", "/api/v1/search-report", "/api/v1/word-feedback",
                           "/mcp", "/mcp/", "/v1/aggregate", "/v1/hits", "/v1/search-report", "/v1/word-feedback"])
         # The page layout's path has the page id in it, so it is a pattern beside the set (#2026).
-        self.assertIn(r'export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/layout$/;', worker)
+        self.assertIn(r'export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/(?:layout|alto|words)$/;', worker)
         with open(os.path.join(ROOT, "crates", "usnm-api", "src", "lib.rs")) as f:
             api = f.read()
         for route in ('("/aggregate", get(routes::aggregate))', '("/hits", get(routes::hits))',

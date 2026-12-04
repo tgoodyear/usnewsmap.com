@@ -208,6 +208,17 @@ impl Grid {
 /// The one-to-one matching of reference words to hypothesis words described in the module's
 /// documentation, as (reference index, hypothesis index) pairs sorted by the reference index.
 pub fn match_words(reference: &[PageWord], hypothesis: &[PageWord]) -> Vec<(usize, usize)> {
+    match_words_at(reference, hypothesis, MIN_IOU)
+}
+
+/// [`match_words`] with another least IoU than [`MIN_IOU`], for reporting how much a result
+/// depends on the threshold. Below 0.5 one box can be a candidate for several, and the greedy
+/// order, the highest IoU first, decides between them.
+pub fn match_words_at(
+    reference: &[PageWord],
+    hypothesis: &[PageWord],
+    min_iou: f64,
+) -> Vec<(usize, usize)> {
     let hyp: Vec<Rect> = hypothesis.iter().map(|w| w.rect).collect();
     let Some(extent) = Rect::union_all(hyp.iter().chain(reference.iter().map(|w| &w.rect))) else {
         return Vec::new();
@@ -225,7 +236,7 @@ pub fn match_words(reference: &[PageWord], hypothesis: &[PageWord]) -> Vec<(usiz
                 }
                 seen[j] = i + 1;
                 let v = iou(&r.rect, &hyp[j]);
-                if v >= MIN_IOU {
+                if v >= min_iou {
                     candidates.push((v, i, j));
                 }
             }
@@ -387,12 +398,22 @@ pub struct Comparison {
 /// Compares `hypothesis` with `reference` by word position. Both are readings of one image; the
 /// hypothesis is mapped onto the reference's frame by proportion.
 pub fn compare(reference: &Page, hypothesis: &Page, list_unmatched: bool) -> Comparison {
+    compare_at(reference, hypothesis, list_unmatched, MIN_IOU)
+}
+
+/// [`compare`] with another least IoU than [`MIN_IOU`] (see [`match_words_at`]).
+pub fn compare_at(
+    reference: &Page,
+    hypothesis: &Page,
+    list_unmatched: bool,
+    min_iou: f64,
+) -> Comparison {
     let mut hyp_page = hypothesis.clone();
     if (hyp_page.width, hyp_page.height) != (reference.width, reference.height) {
         hyp_page.rescale(reference.width, reference.height);
     }
     let (r, h) = (words(reference), words(&hyp_page));
-    let pairs = match_words(&r, &h);
+    let pairs = match_words_at(&r, &h, min_iou);
     let (mut ref_matched, mut hyp_matched) = (vec![false; r.len()], vec![false; h.len()]);
     let (mut correct, mut ref_chars, mut char_edits) = (0, 0, 0);
     for &(i, j) in &pairs {
@@ -420,7 +441,7 @@ pub fn compare(reference: &Page, hypothesis: &Page, list_unmatched: bool) -> Com
         &text::normalize(&page_text(&hyp_page), false),
     );
     Comparison {
-        min_iou: MIN_IOU,
+        min_iou,
         reference_words: r.len(),
         hypothesis_words: h.len(),
         matched: pairs.len(),
@@ -807,6 +828,11 @@ mod tests {
         // The better overlap wins over the earlier word.
         let h = [w(0, 2.0, "a"), w(1, 1.0, "a")];
         assert_eq!(match_words(&r, &h), vec![(0, 1)]);
+        // A box shifted by 4 of its 10 has IoU 6/14: under the default, over a least IoU of 0.3.
+        let far = [w(0, 4.0, "a")];
+        assert!(match_words(&r, &far).is_empty());
+        assert_eq!(match_words_at(&r, &far, 0.3), vec![(0, 0)]);
+        assert!(match_words_at(&r, &h, 0.9).is_empty());
         assert!(match_words(&[], &h).is_empty());
     }
 

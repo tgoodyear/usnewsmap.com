@@ -41,8 +41,10 @@ async fn document(s: &Arc<AppState>) -> Value {
 /// The documented route a request goes to.
 fn template(uri: &str) -> String {
     let path = uri.split('?').next().unwrap();
-    if path.starts_with("/v1/pages/") && path.ends_with("/layout") {
-        return "/v1/pages/{doc_id}/layout".into();
+    if let Some(rest) = path.strip_prefix("/v1/pages/") {
+        if let Some((_, route)) = rest.rsplit_once('/') {
+            return format!("/v1/pages/{{doc_id}}/{route}");
+        }
     }
     match path.strip_prefix("/v1/titles/") {
         Some(_) => "/v1/titles/{lccn}".into(),
@@ -200,6 +202,14 @@ async fn exchanges() -> Vec<(Arc<AppState>, Vec<String>)> {
         "/v1/pages/sn99000001_1896-05-04_ed-1_seq-2/layout",
         "/v1/pages/ghn:sn99000001_1896-05-04_ed-1_seq-1/layout",
         "/v1/pages/not-a-page/layout",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/alto?source=ours",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/alto",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/alto?source=loc",
+        "/v1/pages/not-a-page/alto",
+        "/v1/pages/loc:sn99000001_1896-05-04_ed-1_seq-1/words?source=ours&release=fixture-v1",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/words?release=another",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/words?source=loc",
+        "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/words?source=theirs",
         "/v1/coverage",
         "/v1/coverage?from=1896-01-01&to=1896-12-31&bucket=month&state=IL&lang=eng",
         "/v1/coverage?from=1896",
@@ -504,6 +514,11 @@ fn check_response(doc: &Value, uri: &str, resp: &Exchange) {
                 media,
                 "{uri}"
             );
+            // The one body that isn't JSON is ALTO, which is served as stored.
+            if media == "application/xml" {
+                assert!(resp.bytes.starts_with(b"<?xml"), "{uri}");
+                return;
+            }
             if let Err(e) = check(doc, &body["schema"], &resp.json, "$") {
                 panic!("{uri}: {code} doesn't match its schema: {e}");
             }

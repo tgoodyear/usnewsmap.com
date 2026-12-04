@@ -680,6 +680,7 @@ mod tests {
             "collection",
             "feeder_allocation",
             "controller_cap",
+            "general_admission",
             "tick_trend",
         ]
         .map(|code| {
@@ -706,6 +707,10 @@ mod tests {
                 check["percent"] = 96.1.into();
                 check["per_hour"] = 120.5.into();
                 check["hours_to_cap"] = 3.2.into();
+            } else if code == "general_admission" {
+                check["state"] = "firing".into();
+                check["reason"] = "closed_without_journal".into();
+                check["plan_classes"] = serde_json::json!(["intel_vulkan_8b"]);
             } else if code == "tick_trend" {
                 check["threshold_s"] = 3600.into();
                 check["seconds"] = 1501.into();
@@ -736,6 +741,7 @@ mod tests {
         assert!(html.contains("not guaranteed scheduler dispatch"));
         assert!(html.contains("gpu_memory_packing"));
         assert!(html.contains("registry_changed: app IDs 3, 7"));
+        assert!(html.contains("closed_without_journal: intel_vulkan_8b"));
         assert!(html.contains(
             "dispatch_journals at 96.1% (alert at 85%); +120.5 an hour, 3.2 h to the cap at that rate"
         ));
