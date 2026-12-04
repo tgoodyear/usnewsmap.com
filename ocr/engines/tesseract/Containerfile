@@ -27,7 +27,7 @@
 # org.usnewsmap.apt-recipe. The build fails when the sources name another
 # snapshot, and scripts/ci/tesseract-base.sh --check-label when either label
 # differs from this file.
-ARG BASE=mirror.gcr.io/library/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
+ARG BASE=ghcr.io/tgoodyear/mirror/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
 ARG SNAPSHOT=20261001T000000Z
 ARG ENGINE_BASE=apt-engine
 ARG TOOLS_BASE=apt-tools

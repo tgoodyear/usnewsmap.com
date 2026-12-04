@@ -14,7 +14,10 @@ from pathlib import Path
 ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 MAX_JOBS = 10000
-MAX_FILES = 100000
+# Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
+# in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
+DEFAULT_MAX_SPOOL_ENTRIES = 100000
+MAX_SPOOL_ENTRIES_CEILING = 1000000
 # Directories the spool lookup searches: `results` and its batch directories (#2008).
 MAX_SPOOL_DIRS = 1000
 # Output-name lookups a run may make (directories times names): at 5 names for each of 10,000
@@ -34,6 +37,16 @@ def max_existing_workunits(environ=None):
         return DEFAULT_MAX_EXISTING_WORKUNITS
     if not value.isdecimal() or not 1 <= int(value) <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid USNM_MAX_EXISTING_WORKUNITS")
+    return int(value)
+
+
+def max_spool_entries(environ=None):
+    environ = os.environ if environ is None else environ
+    value = environ.get("USNM_MAX_SPOOL_ENTRIES", "").strip()
+    if not value:
+        return DEFAULT_MAX_SPOOL_ENTRIES
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_SPOOL_ENTRIES_CEILING:
+        raise ValueError("invalid USNM_MAX_SPOOL_ENTRIES")
     return int(value)
 
 
@@ -207,7 +220,7 @@ APP_ROW = re.compile(rf"app\t({APP_NAME})?\t([0-9]+)")
 MAX_APPS = 100
 
 
-def spool_candidates(results, jobs, bundles=()):
+def spool_candidates(results, jobs, bundles=(), limit=None):
     """The regular files under `results` named as a known job's assimilator output, with their
     name match. The walk looks up only the paths the inventory needs (#2008): it lists `results`
     itself, whose entries are the batch directories (the assimilator writes one directory per
@@ -218,15 +231,16 @@ def spool_candidates(results, jobs, bundles=()):
     results tree (#932 made the walk a scandir, which still listed all of them). A spool
     nested deeper than results/<batch>/ isn't looked for. Symlinks are neither followed nor
     returned. Returns the matches and the number of entries visited: the entries of `results`
-    and the output files found. More than MAX_FILES of them, more than MAX_SPOOL_DIRS
-    directories or more than MAX_LOOKUPS lookups fail closed. The inventory reports the
-    count (#1483)."""
+    and the output files found. More than `limit` of them (DEFAULT_MAX_SPOOL_ENTRIES when
+    None), more than MAX_SPOOL_DIRS directories or more than MAX_LOOKUPS lookups fail closed.
+    The inventory reports the count (#1483)."""
+    limit = DEFAULT_MAX_SPOOL_ENTRIES if limit is None else limit
     count = 0
     directories = [results]
     with os.scandir(results) as entries:
         for entry in entries:
             count += 1
-            if count > MAX_FILES:
+            if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
             if entry.is_dir(follow_symlinks=False):
                 directories.append(Path(entry.path))
@@ -248,7 +262,7 @@ def spool_candidates(results, jobs, bundles=()):
             if not stat.S_ISREG(mode):
                 continue
             count += 1
-            if count > MAX_FILES:
+            if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
             found.append((path, pattern.fullmatch(name)))
     return found, count
@@ -263,7 +277,7 @@ def _ids(values, message, limit=MAX_JOBS):
 def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
               pending_bundles=(), existing_bundles=None, pending_by_app=None,
               existing_limit=DEFAULT_MAX_EXISTING_WORKUNITS, app_versions=None, cpus=None,
-              native_units=None, native_trusted=None, native_platforms=None):
+              native_units=None, native_trusted=None, native_platforms=None, spool_limit=None):
     """pending_ids/existing_ids are single-page workunits' job ids; pending_bundles and
     existing_bundles are OCR bundle workunits' bundle ids (#1059), reported as their pages,
     which the server's journals name (record["bundle"]). pending_by_app is each app's
@@ -282,6 +296,9 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("invalid/oversized pending job inventory")
     existing_ids = pending_ids if existing_ids is None else existing_ids
     existing_bundles = pending_bundles if existing_bundles is None else existing_bundles
+    spool_limit = DEFAULT_MAX_SPOOL_ENTRIES if spool_limit is None else spool_limit
+    if type(spool_limit) is not int or not 0 <= spool_limit <= MAX_SPOOL_ENTRIES_CEILING:
+        raise ValueError("invalid spool entry limit")
     if type(existing_limit) is not int or not 1 <= existing_limit <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid existing workunit limit")
     _ids(pending_bundles, "invalid/oversized pending bundle inventory")
@@ -325,7 +342,7 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("invalid/oversized existing workunit inventory")
     seen = {}
     locations = {}
-    candidates, spool_entries = spool_candidates(results, jobs, members)
+    candidates, spool_entries = spool_candidates(results, jobs, members, spool_limit)
     for path, match in candidates:
         if not path.resolve().is_relative_to(results.resolve()):
             raise ValueError("spool escapes results directory")
@@ -363,12 +380,12 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         "existing_jobs_limit": existing_limit,
         "active_hosts": counts[1],
         "jobs": jobs,
-        # Entries visited by the spool lookup, towards MAX_FILES, so the controller can warn
+        # Entries visited by the spool lookup, towards the spool cap, so the controller can warn
         # before the limit stops it (#1483): the entries of the results directory and the
         # job output files found. Other apps' results under the batch directories aren't visited
         # and aren't counted (#2008).
         "spool_entries": spool_entries,
-        "spool_entries_limit": MAX_FILES,
+        "spool_entries_limit": spool_limit,
     }
     if pending_by_app is not None:
         payload["pending_workunits_by_app"] = pending_by_app
@@ -404,6 +421,7 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.database):
         parser.error("invalid database name")
     existing_limit = max_existing_workunits()
+    spool_limit = max_spool_entries()
     output = subprocess.run(
         ["mysql", f"--defaults-extra-file={args.mysql_defaults_file}", "--ssl",
          "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
@@ -446,7 +464,7 @@ def main():
                         pending_by_app={app[1]: int(app[2]) for app in apps if app[1]},
                         existing_limit=existing_limit, app_versions=ocr_app_versions(versioned),
                         cpus=cpus, native_units=native_units, native_trusted=native_trusted,
-                        native_platforms=native_platforms)
+                        native_platforms=native_platforms, spool_limit=spool_limit)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 

@@ -1,0 +1,243 @@
+# Every native usnm_qwen build: one row per plan class and BOINC platform (#2314).
+#
+# This is the list the hand-written ones must match. test_qwen_variants.py fails when
+# publish-appver.sh, refresh-plan-policy.py, plan_class_spec.xml or qwen_vulkan_bundle.py
+# name a native Qwen plan class or plan/platform pair that is not here, or miss one that is.
+# Adding a build starts with a row here; the test then names every list still to update.
+#
+# plan_class  BOINC plan class.
+# platform    BOINC platform, or "*" for the CPU classes, which the publisher takes on any platform.
+# backend     llama.cpp backend the app runs: cpu | cuda | rocm | metal | vulkan.
+# vendor      GPU vendor BOINC detects: none | nvidia | amd | intel | apple.
+# model       Model the class runs (install.py QWEN_NATIVE_MODEL_TEMPLATES): 8b and 2b are Qwen3-VL;
+#             x08 is Xiaomi-OCR-0 (#1776). mt runs 2b.
+# runtime     llama.lock asset keys the bundle is assembled from; empty when not pinned yet.
+# bundler     The qwen_vulkan_bundle.py subcommand that assembles it, or "" for none.
+#
+# The file sits in boinc/scripts/, beside its readers, so editing it does not rebuild the
+# Qwen container images (boinc/apps/qwen/ is their build context).
+
+[[variant]]
+plan_class = "mt"
+platform = "*"
+backend = "cpu"
+vendor = "none"
+model = "2b"
+runtime = []
+bundler = ""
+
+[[variant]]
+plan_class = "apple_gpu_8b"
+platform = "arm64-apple-darwin"
+backend = "metal"
+vendor = "apple"
+model = "8b"
+runtime = ["macos-arm64"]
+bundler = "build-macos"
+
+[[variant]]
+plan_class = "nvidia_cuda_8b"
+platform = "x86_64-pc-linux-gnu"
+backend = "cuda"
+vendor = "nvidia"
+model = "8b"
+runtime = ["ubuntu-cuda-12.8-x64", "ubuntu-cuda-12.8-runtime-x64"]
+bundler = "build-cuda"
+
+[[variant]]
+plan_class = "nvidia_cuda_8b"
+platform = "aarch64-unknown-linux-gnu"
+backend = "cuda"
+vendor = "nvidia"
+model = "8b"
+runtime = []
+bundler = ""
+
+[[variant]]
+plan_class = "nvidia_cuda_8b"
+platform = "windows_x86_64"
+backend = "cuda"
+vendor = "nvidia"
+model = "8b"
+runtime = ["win-cuda-12.4-x64", "win-cuda-12.4-runtime-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "nvidia_cuda_2b"
+platform = "x86_64-pc-linux-gnu"
+backend = "cuda"
+vendor = "nvidia"
+model = "2b"
+runtime = []
+bundler = ""
+
+[[variant]]
+plan_class = "nvidia_cuda_2b"
+platform = "aarch64-unknown-linux-gnu"
+backend = "cuda"
+vendor = "nvidia"
+model = "2b"
+runtime = []
+bundler = ""
+
+[[variant]]
+plan_class = "nvidia_cuda_2b"
+platform = "windows_x86_64"
+backend = "cuda"
+vendor = "nvidia"
+model = "2b"
+runtime = ["win-cuda-12.4-x64", "win-cuda-12.4-runtime-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "intel_vulkan_8b"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "intel"
+model = "8b"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = "build"
+
+[[variant]]
+plan_class = "intel_vulkan_8b"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "intel"
+model = "8b"
+runtime = ["win-vulkan-x64"]
+bundler = "build-windows"
+
+[[variant]]
+plan_class = "nvidia_vulkan_8b"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "nvidia"
+model = "8b"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = "build"
+
+[[variant]]
+plan_class = "nvidia_vulkan_8b"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "nvidia"
+model = "8b"
+runtime = ["win-vulkan-x64"]
+bundler = "build-windows"
+
+[[variant]]
+plan_class = "nvidia_vulkan_6gb_8b"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "nvidia"
+model = "8b"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = "build"
+
+[[variant]]
+plan_class = "nvidia_vulkan_6gb_8b"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "nvidia"
+model = "8b"
+runtime = ["win-vulkan-x64"]
+bundler = "build-windows"
+
+[[variant]]
+plan_class = "nvidia_vulkan_2b"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "nvidia"
+model = "2b"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = "build"
+
+[[variant]]
+plan_class = "amd_vulkan_8b"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "amd"
+model = "8b"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = "build"
+
+[[variant]]
+plan_class = "amd_vulkan_8b"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "amd"
+model = "8b"
+runtime = ["win-vulkan-x64"]
+bundler = "build-windows"
+
+[[variant]]
+plan_class = "mt_x08"
+platform = "*"
+backend = "cpu"
+vendor = "none"
+model = "x08"
+runtime = []
+bundler = ""
+
+[[variant]]
+plan_class = "apple_gpu_x08"
+platform = "arm64-apple-darwin"
+backend = "metal"
+vendor = "apple"
+model = "x08"
+runtime = ["macos-arm64"]
+bundler = "build-macos"
+
+[[variant]]
+plan_class = "nvidia_vulkan_x08"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "nvidia"
+model = "x08"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "nvidia_vulkan_x08"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "nvidia"
+model = "x08"
+runtime = ["win-vulkan-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "intel_vulkan_x08"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "intel"
+model = "x08"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "intel_vulkan_x08"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "intel"
+model = "x08"
+runtime = ["win-vulkan-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "amd_vulkan_x08"
+platform = "x86_64-pc-linux-gnu"
+backend = "vulkan"
+vendor = "amd"
+model = "x08"
+runtime = ["ubuntu-vulkan-x64"]
+bundler = ""
+
+[[variant]]
+plan_class = "amd_vulkan_x08"
+platform = "windows_x86_64"
+backend = "vulkan"
+vendor = "amd"
+model = "x08"
+runtime = ["win-vulkan-x64"]
+bundler = ""
