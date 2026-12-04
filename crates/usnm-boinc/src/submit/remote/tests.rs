@@ -88,6 +88,7 @@ impl Fixture {
                 unbundled: None,
                 held: None,
                 origin: None,
+                engine_failure: None,
             },
         )
         .unwrap();

@@ -135,7 +135,19 @@ async fn main() -> anyhow::Result<()> {
         Commands::Retry(args) => job::retry(args).await,
         Commands::ControllerRetry(args) => controller_retry::controller_retry(args).await,
         Commands::Claim(command) => claim::cli::run(command).await,
-        Commands::Work(args) => job::work(args).await,
+        Commands::Work(args) => {
+            let worked = job::work(args).await;
+            if let Err(error) = &worked {
+                if let Some(failure) = usnm_ocr_worker::engine::EngineFailure::from_error(error) {
+                    // The error as main would print it, then how the engine ended: last, where
+                    // it survives the truncation of `stderr_out` (#1869).
+                    eprintln!("Error: {error:?}");
+                    eprintln!("{}", failure.line());
+                    std::process::exit(1);
+                }
+            }
+            worked
+        }
         Commands::PrepareDownload(args) => job::prepare_download(args),
         Commands::Submit(args) => job::submit(args).await,
         Commands::SubmitBundle(args) => job::submit_bundle(args).await,
