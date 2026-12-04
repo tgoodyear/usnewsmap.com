@@ -23,8 +23,9 @@ in one of two ways:
 
 Releases that changed what the class does:
 
-- **1.17:** the loop guard. A reply that ends in a repeated run is cut at the repeat
-  ([quality](quality.md)).
+- **1.17:** the loop guard, for jobs of request version 3 or 4. A reply that ends in a repeated
+  run is cut at the repeat ([quality](quality.md)). Versions 1 and 2 are read without it on every
+  app version.
 - **1.22:** an 8,192-token context, so a capped full-resolution crop fits. The class takes batch 9
   again (live 28 November 2026, [app releases](app-release.md)).
 - **1.23:** the vision projector runs on the CPU
@@ -317,8 +318,8 @@ refused by the app.
   ([#1672](https://github.com/tgoodyear/usnewsmap.com/issues/1672)).
 - **The German crop of 19 October 2026.** On one crop of one German page the NVIDIA host's
   reading ran into a repeated run while the Intel host's did not, and the pair failed validation.
-  The loop guard in 1.17 cuts such runs on every class. This repository has no record of that
-  page's pair being run again, so nothing more is claimed for it.
+  The loop guard in 1.17 cuts such runs on every class, for jobs of request version 3 or 4. This
+  repository has no record of that page's pair being run again, so nothing more is claimed for it.
 
 ### The vision projector runs on the CPU (usnm_qwen 1.23)
 
