@@ -1226,6 +1226,8 @@ class SchedulerTests(unittest.TestCase):
             with patch.object(transport, "az", return_value="true") as az, contextlib.redirect_stderr(err):
                 with transport.lock():
                     held = json.loads(record.read_text())
+                    self.assertEqual(held["schema_version"], 2)
+                    held["lease"] = held["requests"][-1]["lease"]
                 self.assertFalse(record.exists())
             calls = [call.args for call in az.call_args_list]
             self.assertEqual(calls[0], ("lease", "release", "--blob-name", name, "--lease-id", stale, "-o", "none"))
@@ -1241,7 +1243,8 @@ class SchedulerTests(unittest.TestCase):
             record = Path(d) / batch.OWN_LEASE_RECORD
             transport = batch.Transport(self.config, Path(d))
             name = transport.report_name("controller.lock")
-            ours = json.dumps({"blob": name, "lease": stale})
+            ours = json.dumps({"schema_version": 2, "blob": name, "requests": [
+                {"lease": stale, "asked_at": int(time.time()) - batch.OWN_LEASE_REQUEST_SETTLE_SECS}]})
 
             def storage(state):
                 def az(*args, **kwargs):
@@ -1267,7 +1270,8 @@ class SchedulerTests(unittest.TestCase):
                 calls = [call.args for call in az.call_args_list]
                 return failed, calls, json.loads(err.getvalue().splitlines()[0])
 
-            # No lease on the lock (released by hand, broken, never granted): the tick goes on.
+            # No lease on the lock (released by hand, broken, never granted) and a request too old
+            # to still arrive: the tick goes on.
             for state in ("available", "broken", "expired"):
                 failed, calls, event = ticked(ours, state)
                 self.assertFalse(failed)
@@ -1285,7 +1289,7 @@ class SchedulerTests(unittest.TestCase):
                 self.assertTrue(failed)
                 self.assertNotIn(("lease", "acquire"), [args[:2] for args in calls])
                 self.assertEqual((event["released"], event["record_kept"]), (False, True))
-                self.assertEqual(json.loads(record.read_text())["lease"], stale)
+                self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], [stale])
 
             # A record that names nothing this tick could release is dropped without a request.
             for text in (json.dumps({"blob": "other/controller.lock", "lease": stale}),
@@ -1296,6 +1300,96 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(calls[0][0], "exists")
                 self.assertEqual((event["released"], event["record_kept"]), (False, False))
                 self.assertFalse(record.exists())
+
+    def test_a_request_that_may_still_arrive_stays_recorded_while_the_lock_shows_no_lease(self):
+        # A tick killed outright can leave its az child running: the child takes the lease after
+        # the next tick saw the blob unleased. The id is kept until it is released or too old.
+        orphan = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            # The first form of the record has no time: its request counts as just asked.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            held = set()
+            arrives = {"at": None}
+            asked = []
+
+            def az(*args, **kwargs):
+                if args[0] == "show":
+                    return ("leased" if held else "available") + "\n"
+                if args[:2] == ("lease", "release"):
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease not in held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.discard(lease)
+                if args[0] == "exists" and arrives["at"] == "before the acquire":
+                    held.add(orphan)
+                if args[:2] == ("lease", "acquire"):
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    if held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.add(asked[-1])
+                return "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                    if arrives["at"] == "after the tick":
+                        held.add(orphan)
+                kept = [row["lease"] for row in json.loads(record.read_text())["requests"]] if record.exists() else []
+                return failed, kept, json.loads(err.getvalue().splitlines()[0]) if err.getvalue() else None
+
+            # The orphan has not arrived: the tick runs, and the id is still there afterwards.
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept), (False, [orphan]))
+            self.assertEqual((event["released"], event["record_kept"], event["requests_kept"]), (False, False, 1))
+            # It arrives once this tick's own lease is gone: the next tick gives it back.
+            arrives["at"] = "after the tick"
+            self.assertEqual(tick()[:2], (False, [orphan]))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (False, [], set()))
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 0))
+
+            # It arrives between the lease-state read and this tick's acquire: the acquire fails,
+            # both ids stay, and the next tick releases the orphan's and goes on.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            arrives["at"] = "before the acquire"
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (True, [orphan, asked[-1]], {orphan}))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, held), (False, set()))
+            self.assertEqual(kept, [asked[-2]])
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 1))
+
+            # With the lock unleased, a request older than the settle time is dropped.
+            rows = json.loads(record.read_text())["requests"]
+            rows[0]["asked_at"] -= batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertEqual(tick()[:2], (False, []))
+
+    def test_the_lease_record_holds_a_bounded_number_of_requests(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": int(time.time())}
+                    for n in range(batch.OWN_LEASE_REQUESTS_KEPT + 5)]
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(transport, "az", return_value="true"):
+                lease = transport._acquire(name, record)
+            kept = [row["lease"] for row in json.loads(record.read_text())["requests"]]
+            self.assertEqual(len(kept), batch.OWN_LEASE_REQUESTS_KEPT)
+            self.assertEqual(kept[-1], lease)
+            self.assertEqual(kept[:-1], [row["lease"] for row in rows[-(batch.OWN_LEASE_REQUESTS_KEPT - 1):]])
 
     def test_the_lease_record_is_synced_to_disk_before_the_acquire_is_sent(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1311,7 +1405,7 @@ class SchedulerTests(unittest.TestCase):
             def az(*args, **kwargs):
                 if args[:2] == ("lease", "acquire"):
                     order.append("acquire")
-                    self.assertEqual(json.loads(record.read_text())["lease"],
+                    self.assertEqual(json.loads(record.read_text())["requests"][-1]["lease"],
                                      args[args.index("--proposed-lease-id") + 1])
                 return "true"
 
@@ -1374,7 +1468,7 @@ class SchedulerTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     with transport.lock():
                         self.fail("the lock was never held")
-            self.assertEqual(json.loads(record.read_text())["lease"], asked[0])
+            self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
             with patch.object(transport, "az", return_value="true") as az, \
                     contextlib.redirect_stderr(io.StringIO()):
                 with transport.lock():

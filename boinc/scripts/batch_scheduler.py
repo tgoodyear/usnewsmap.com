@@ -878,6 +878,12 @@ ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collec
 LOCK_HEARTBEAT_SECS = 30
 # The Azure controller lease this state directory's tick holds, kept while it is held (#1698).
 OWN_LEASE_RECORD = "controller-lease.json"
+# How long an acquire request whose release was refused stays in the record while the lock blob
+# shows no lease: longer than a killed tick's orphaned `az` child keeps retrying its request.
+OWN_LEASE_REQUEST_SETTLE_SECS = 3600
+# Most requests the record holds; the oldest go first. A tick adds one, and one failing every
+# minute for the settle time stays under it.
+OWN_LEASE_REQUESTS_KEPT = 100
 # How long the end of a tick waits for a renewal in flight before giving the lock up anyway.
 LOCK_HEARTBEAT_JOIN_SECS = 5
 LOCK_TTL_SECS = 300
@@ -1415,59 +1421,101 @@ class Transport:
                     if failure is not None:
                         raise_transport_errors([error, failure])
                     raise
-                with contextlib.suppress(OSError):
-                    record.unlink()
+                # This tick's request is done. Earlier ones that may still arrive stay.
+                self._record_own_leases(record, name, [
+                    row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
 
-    def _record_own_lease(self, record, name, lease):
-        """Keep the lease id this tick asks for in the state directory, so a tick that dies holding
-        it (a kill, the OOM killer, a power loss) is followed by one that can give it back (#1698).
-        The lease is infinite; without the record only a break by hand frees it. The record is
-        on disk (file and directory synced) before the acquire is sent. A record that can't be
-        written never fails the tick."""
+    def _own_lease_requests(self, record, name):
+        """The acquire requests the record still holds for `name`, oldest first, as
+        `{"lease": id, "asked_at": epoch}`; None for a record that can't be read as one."""
         try:
-            save(record, {"schema_version": 1, "blob": name, "lease": lease})
+            saved = json.loads(record.read_text())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            return None
+        if not isinstance(saved, dict) or saved.get("blob") != name:
+            return None
+        rows = saved.get("requests")
+        if rows is None and "lease" in saved:
+            # The first form of the record: one id and no time. It counts as asked for just now.
+            rows = [{"lease": saved["lease"], "asked_at": int(time.time())}]
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not (isinstance(row, dict) and isinstance(row.get("lease"), str)
+                    and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", row["lease"])
+                    and type(row.get("asked_at")) is int):
+                return None
+        return rows
+
+    def _record_own_leases(self, record, name, requests):
+        """Keep the lease ids this state directory's ticks asked for in it, so a tick that dies
+        holding one (a kill, the OOM killer, a power loss) is followed by one that can give it
+        back (#1698). The lease is infinite; without the record only a break by hand frees it.
+        The record is on disk (file and directory synced) before an acquire is sent. With no
+        request left the file is removed. A record that can't be written never fails the tick."""
+        try:
+            if requests:
+                save(record, {"schema_version": 2, "blob": name, "requests": requests})
+            else:
+                with contextlib.suppress(FileNotFoundError):
+                    record.unlink()
         except OSError:
             print("warning: the controller lease record could not be written", file=sys.stderr)
 
     def _release_own_stale_lease(self, name, record):
         """Release the lease an earlier tick of this state directory left on `name`, or may have
-        left: the record also stays after an acquire or a release that failed. main() holds the
-        state directory's lock for the whole run, so a record found here is no live tick's. Only
-        the recorded lease id is released, and the storage service refuses it if the lease is
-        another holder's by now, so nobody else's lease is touched.
+        left: a request also stays in the record after an acquire or a release that failed.
+        main() holds the state directory's lock for the whole run, so a request found here is no
+        live tick's. Only recorded lease ids are released, and the storage service refuses one if
+        the lease is another holder's by now, so nobody else's lease is touched.
 
-        The record is discarded once the release went through, or once the blob is seen to hold
-        no lease at all. A release that failed while the blob is still leased, or while its lease
-        state can't be read, proves nothing about the recorded lease (a timeout looks the same as
-        a refusal here), so the record stays and the tick stops: with the blob leased its own
-        acquire could not succeed either."""
-        try:
-            saved = json.loads(record.read_text())
-        except FileNotFoundError:
+        A request leaves the record once its release went through. One whose release failed
+        stays while its acquire may still be on the way: a tick killed outright can leave its
+        `az` child running, and that child can take the lease after this tick has seen the blob
+        unleased. So an unleased blob drops only the requests older than
+        OWN_LEASE_REQUEST_SETTLE_SECS; a younger one is kept, tried again by the next tick, and
+        does not stop this one. A release that failed while the blob is still leased, or while
+        its lease state can't be read, proves nothing about the recorded lease (a timeout looks
+        the same as a refusal here), so every request stays and the tick stops: with the blob
+        leased its own acquire could not succeed either."""
+        requests = self._own_lease_requests(record, name)
+        if requests == []:
             return
-        except (OSError, ValueError):
-            saved = None
-        lease = saved.get("lease") if isinstance(saved, dict) else None
-        released, kept = False, False
-        if (isinstance(lease, str) and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", lease)
-                and saved.get("blob") == name):
+        if requests is None:
+            print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
+                              "released": False, "record_kept": False, "requests_kept": 0}), file=sys.stderr)
+            with contextlib.suppress(OSError):
+                record.unlink()
+            return
+        released, unresolved = False, []
+        for row in requests:
             try:
-                self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
+                self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none")
                 released = True
             except RuntimeError:
-                try:
-                    state = self.az("show", "--name", name, "--query", "properties.lease.state",
-                                    "-o", "tsv").strip()
-                except RuntimeError:
-                    state = None
-                kept = state is None or state == "leased"
+                unresolved.append(row)
+        stop = False
+        if unresolved and not released:
+            try:
+                state = self.az("show", "--name", name, "--query", "properties.lease.state",
+                                "-o", "tsv").strip()
+            except RuntimeError:
+                state = None
+            stop = state is None or state == "leased"
+        if not stop:
+            # The blob held no lease, or the one it held was just given back: a request this old
+            # has ended one way or the other.
+            limit = int(time.time()) - OWN_LEASE_REQUEST_SETTLE_SECS
+            unresolved = [row for row in unresolved if row["asked_at"] > limit]
         print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
-                          "released": released, "record_kept": kept}), file=sys.stderr)
-        if kept:
+                          "released": released, "record_kept": stop, "requests_kept": len(unresolved)}),
+              file=sys.stderr)
+        self._record_own_leases(record, name, unresolved)
+        if stop:
             raise RuntimeError("the controller lease an earlier tick recorded could not be released "
                                "and the lock is still leased or unreadable; the record is kept")
-        with contextlib.suppress(OSError):
-            record.unlink()
 
     def _acquire(self, name, record=None):
         if self.az("exists", "--name", name, "--query", "exists", "-o", "tsv").strip() != "true":
@@ -1477,10 +1525,12 @@ class Transport:
         lease = uuid.uuid4().hex
         lease = str(uuid.UUID(lease))
         if record is not None:
-            # Before the request, so a tick killed while it is in flight is covered too. The record
-            # stays when the acquire fails: the storage service may have granted the lease before
-            # the failure reached this process, and the next tick releases only this id.
-            self._record_own_lease(record, name, lease)
+            # Before the request, so a tick killed while it is in flight is covered too. The
+            # request stays when the acquire fails: the storage service may have granted the lease
+            # before the failure reached this process, and the next tick releases only this id.
+            # Earlier requests that are still unresolved stay beside it.
+            earlier = (self._own_lease_requests(record, name) or [])[-(OWN_LEASE_REQUESTS_KEPT - 1):]
+            self._record_own_leases(record, name, earlier + [{"lease": lease, "asked_at": int(time.time())}])
         self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
                 "--proposed-lease-id", lease, "-o", "none")
         return lease
