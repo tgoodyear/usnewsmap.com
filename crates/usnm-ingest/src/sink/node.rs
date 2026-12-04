@@ -474,6 +474,15 @@ impl WriterProcess {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", self.bin.display()))?;
+        let pid = child.id();
+        // Before the readers start, so every line of this run follows its
+        // marker. The thread is the test's name, when a test's own thread
+        // starts the node.
+        self.tail.note(&format!(
+            "writer run started: pid {}, thread {}",
+            pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
             readers.push(forward(out, false, self.tail.clone(), self.events.clone()));
@@ -481,13 +490,6 @@ impl WriterProcess {
         if let Some(err) = child.stderr.take() {
             readers.push(forward(err, true, self.tail.clone(), self.events.clone()));
         }
-        let pid = child.id();
-        // The test's name, when a test's own thread starts the node.
-        self.tail.note(&format!(
-            "writer run started: pid {}, thread {}",
-            pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
-            std::thread::current().name().unwrap_or("unnamed")
-        ));
         let kill = Arc::new(tokio::sync::Notify::new());
         let (supervisor, exit) = supervise(
             child,

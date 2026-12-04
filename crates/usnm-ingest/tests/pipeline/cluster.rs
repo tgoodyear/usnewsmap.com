@@ -161,7 +161,13 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     // the writer node does); otherwise with the rest, removed with the test.
     let log_dir = std::env::var_os("USNM_WRITER_LOG_DIR").map_or_else(|| qw.clone(), Into::into);
     let start = |id: &str, services: &str, port: u16| {
-        let log = std::fs::File::create(log_dir.join(format!("{id}.log"))).unwrap();
+        // Appended: qw-1 starts twice, and a failure after its restart needs
+        // the first run's output too.
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join(format!("{id}.log")))
+            .unwrap();
         tokio::process::Command::new(env!("CARGO_BIN_EXE_usnm-qwcluster"))
             .args(["node", "--node-id", id, "--services", services])
             .arg("--registry")
