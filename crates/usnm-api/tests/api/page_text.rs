@@ -614,6 +614,81 @@ async fn each_version_is_served_with_the_label_named_after_it() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// A same-version reload (a Congress set that comes back, #229) keeps what
+/// was decided for the version: its index, or the refusal of its label.
+#[tokio::test]
+async fn a_same_version_reload_keeps_the_versions_index_and_its_refusal() {
+    use usnm_api::{reload_if_changed, Loader};
+    let first = uri(LOC_ONLY_DOC, "alto?source=loc");
+    for refused in [false, true] {
+        let data = temp_data_dir(&format!("loc-labels-congress-{refused}"));
+        let pointer = data.join("current.json");
+        let mut current: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pointer).unwrap()).unwrap();
+        current["congress"] = json!({
+            "indexes": ["congress-late"],
+            "series": [{"series": "globe", "pages": 78, "from": "1850-01-07", "to": "1850-09-30"}],
+        });
+        std::fs::write(&pointer, current.to_string()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        one_page_pack(out.path(), PACK, LOC_ONLY_DOC);
+        write_label(out.path(), VERSION, &[PACK]);
+        let manifest = out.path().join("index").join(format!("{VERSION}.json"));
+        let good = std::fs::read_to_string(&manifest).unwrap();
+        if refused {
+            // The manifest of another label under this name.
+            std::fs::write(&manifest, good.replace(VERSION, "fixture-v0")).unwrap();
+        }
+
+        let mut cfg = config();
+        cfg.loc_alto_dir = Some(out.path().to_owned());
+        let loader = || Loader {
+            reference: Arc::new(LocalStore::new(&data)),
+            engine: usnm_api::Engine::Memory {
+                indexes_dir: data.join("indexes"),
+            },
+            congress_search: true,
+        };
+        let snapshot = loader().snapshot().await.unwrap();
+        assert!(snapshot.congress_dropped);
+        usnm_api::loc_alto::pin(
+            cfg.loc_alto_dir.as_deref(),
+            snapshot.refdata.version(),
+            &snapshot.loc_alto,
+        );
+        let s = Arc::new(AppState::with_loader(cfg, snapshot, Some(loader())));
+        let want = if refused {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        };
+        let (status, _, _) = bytes(&s, &first, None).await;
+        assert_eq!(status, want);
+        let before = s.snapshot.load().loc_alto.get();
+
+        // The label is put right on disk and the Congress index arrives:
+        // the refresh swaps in a new snapshot of the same version.
+        std::fs::write(&manifest, &good).unwrap();
+        std::fs::copy(
+            data.join("indexes").join("congress-fixture.jsonl"),
+            data.join("indexes").join("congress-late.jsonl"),
+        )
+        .unwrap();
+        assert!(reload_if_changed(&s).await.unwrap());
+        assert!(!s.snapshot.load().congress_dropped);
+        // And a refresh after the swap changes nothing either.
+        assert!(!reload_if_changed(&s).await.unwrap());
+        let (status, _, _) = bytes(&s, &first, None).await;
+        assert_eq!(status, want, "refused: {refused}");
+        match (before, s.snapshot.load().loc_alto.get()) {
+            (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a, &b)),
+            (None, None) => assert!(refused),
+            _ => panic!("the version's index changed under it"),
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+}
+
 #[tokio::test]
 async fn locs_words_keep_the_units_of_locs_alto() {
     let (s, _dir) = state_with_packs(None).await;

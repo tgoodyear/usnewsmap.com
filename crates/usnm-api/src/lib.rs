@@ -65,8 +65,10 @@ pub struct Snapshot {
     /// The index of LoC's ALTO this version is served with (#1907): the
     /// label named after the version, when `USNM_LOC_ALTO_DIR` has one.
     /// Held here and not in [`AppState`] so that a request reads the index
-    /// of the version it captured.
-    pub loc_alto: loc_alto::Pinned,
+    /// of the version it captured. Shared by the snapshots of one version
+    /// (a same-version reload), so what was decided for the version, a
+    /// refusal included, holds for as long as the version is loaded.
+    pub loc_alto: Arc<loc_alto::Pinned>,
 }
 
 /// How a snapshot's search backend is obtained.
@@ -193,7 +195,7 @@ impl Loader {
             refdata,
             backend,
             congress_dropped,
-            loc_alto: loc_alto::Pinned::default(),
+            loc_alto: Arc::default(),
         })
     }
 }
@@ -290,7 +292,7 @@ impl AppState {
                 refdata,
                 backend,
                 congress_dropped: false,
-                loc_alto: loc_alto::Pinned::default(),
+                loc_alto: Arc::default(),
             },
             None,
         )
@@ -587,10 +589,9 @@ async fn reload(state: &Arc<AppState>, loader: &Loader) -> Result<bool, LoadErro
             return Ok(false);
         }
         configure(&state.config, &mut snapshot);
-        // The same version, so the same index of LoC's ALTO.
-        if let Some(index) = serving.loc_alto.get() {
-            snapshot.loc_alto.set(index);
-        }
+        // The same version, so the same index of LoC's ALTO, or the same
+        // refusal of its label.
+        snapshot.loc_alto = serving.loc_alto.clone();
         tracing::info!(
             version = snapshot.refdata.version(),
             "the Congress index set is searchable now"
