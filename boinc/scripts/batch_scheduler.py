@@ -3950,14 +3950,17 @@ def native_replay_room(config, snapshot, others, targets, from_trust):
 def native_queued_replays(config, state, now, active=None, target_room=None):
     """The queued spot replays this tick's replay step could make (#2081): unexpired, to an active
     host (`active`; None: not known), within its peer's shared room (`target_room`, as the step
-    takes it; None: no limit), at most the step's 100. The refill leaves them room under the
+    takes it; None: no limit), at most the step's 100 and what max_per_tick leaves after the
+    comparisons, which the step takes first (#1940). The refill leaves them room under the
     global cap, so ordinary work can't fill it ahead of them tick after tick."""
     if NATIVE_SPOT_KEY not in config:
         return 0
+    per_tick = (config.get(NATIVE_SPOT_KEY) or {}).get("max_per_tick", NATIVE_SPOT_PER_TICK)
     room = None if target_room is None else dict(target_room)
-    queued = 0
+    queued = submitted = 0
     for entry in _spot(state).get("pending", {}).values():
         target = entry.get("target")
+        submitted += entry.get("stage") == "submitted"
         if (entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
                 or (active is not None and target not in active)):
             continue
@@ -3966,7 +3969,7 @@ def native_queued_replays(config, state, now, active=None, target_room=None):
                 continue
             room[target] -= 1
         queued += 1
-    return min(100, queued)
+    return max(0, min(100, queued, per_tick - min(100, submitted)))
 
 
 def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None,
@@ -3984,7 +3987,9 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     out), then new replays. With budget_secs the items go to the bridge in runs of
     NATIVE_SPOT_RUN, and no run starts once the budget has passed: what is left (`deferred`)
     stays as it was for the next tick, so the step takes at most the budget and one run. A run
-    after the first that finds the step lock busy ends the step for the tick the same way."""
+    after the first that finds the step lock busy ends the step for the tick the same way.
+    `deferred` also counts what max_per_tick kept out of a step that started; a skipped step,
+    which leaves everything, counts only in `lock_busy`."""
     spec = config.get(NATIVE_SPOT_KEY) or {}
     per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
     budget = spec.get("budget_secs")
@@ -4026,8 +4031,14 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
         queued = fits
     # The 100 least recently polled, so every replay is looked at in turn, however many are out.
     submitted = sorted(((j, e) for j, e in pending.items() if e["stage"] == "submitted"),
-                       key=lambda item: (item[1].get("polled", 0), item[0]))[:min(100, per_tick)]
-    queued = queued[:max(0, min(100, submit_room, per_tick - len(submitted)))]
+                       key=lambda item: (item[1].get("polled", 0), item[0]))[:100]
+    queued = queued[:max(0, min(100, submit_room))]
+    # What max_per_tick keeps out of a step that would have taken it: counted as deferred once
+    # the step has started, so the counter shows the cap's backlog as it shows the budget's.
+    uncapped = len(submitted) + len(queued)
+    submitted = submitted[:per_tick]
+    queued = queued[:max(0, per_tick - len(submitted))]
+    capped = uncapped - len(submitted) - len(queued)
     if not queued and not submitted:
         # Nothing to make or ask: no run of skips goes on, so none is left to alert on.
         spot.pop("lock_busy", None)
@@ -4059,6 +4070,8 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
             counts["lock_busy"] = counts.get("lock_busy", 0) + 1
             return "skipped"
         except (RuntimeError, OSError, ValueError, KeyError) as error:
+            if capped and not number:
+                counts["deferred"] = counts.get("deferred", 0) + capped
             # The step may have started: these go to the back of the line, so one replay that keeps
             # failing the step can't keep the same 100 in front of the rest.
             for _, entry in run_submitted:
@@ -4068,6 +4081,8 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
             return "failed"
         spot.pop("lock_busy", None)
         spot.pop("failing", None)
+        if capped and not number:
+            counts["deferred"] = counts.get("deferred", 0) + capped
         # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
         # started nothing, leaves the order as it was.
         for _, entry in run_submitted:

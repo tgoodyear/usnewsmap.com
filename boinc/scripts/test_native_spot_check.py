@@ -398,6 +398,8 @@ class NativeSpotTests(unittest.TestCase):
         self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW), "ran")
         self.assertEqual(self.spot_items(), [(2, 8)])
         self.assertEqual(sum(e["stage"] == "queued" for e in spot["pending"].values()), 4)
+        # The 4 replays the cap kept out are counted, as the budget's are.
+        self.assertEqual(spot["counts"]["deferred"], 4)
         # Fewer than the replays out: comparisons only, the least recently polled first, in turn.
         self.fake.spot_calls.clear()
         config["native_spot_check"]["max_per_tick"] = 5
@@ -408,6 +410,34 @@ class NativeSpotTests(unittest.TestCase):
         for _, check in self.fake.spot_calls:
             polled |= {item.split("=")[0] for item in check.split(",")}
         self.assertEqual(len(polled), 10)
+        # Each of the two ticks left 5 comparisons and the 4 queued replays: 4 + 9 + 9.
+        self.assertEqual(spot["counts"]["deferred"], 22)
+
+    def test_items_the_cap_keeps_out_are_deferred_only_when_the_step_started(self):
+        # 8 comparisons and 6 queued replays at 5 a tick: 9 items wait.
+        spot = self.pending_replays(8, 6)
+        config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "max_per_tick": 5}}
+        self.fake.lock_held = True
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW), "skipped")
+        self.assertNotIn("deferred", spot["counts"])
+        self.fake.lock_held = False
+        self.assertEqual(batch.native_spot_step(config, self.state, self.fake, NOW + 60), "ran")
+        self.assertEqual(spot["counts"]["deferred"], 9)
+        # With a budget too, the cap's 9 are counted once, and the run the budget cut is added.
+        config["native_spot_check"].update(max_per_tick=10, budget_secs=60)
+        clock = iter([0, 80]).__next__
+        batch.native_spot_step(config, self.state, self.fake, NOW + 120, clock=clock)
+        self.assertEqual(spot["counts"]["deferred"], 9 + 4 + 5)
+
+    def test_queued_replays_reserve_only_what_the_cap_leaves_after_the_comparisons(self):
+        # The refill leaves global room for the replays this tick's step can make, and no more:
+        # with 8 comparisons first, 5 a tick leaves none, 10 leaves 2, and no cap all 6.
+        self.pending_replays(8, 6)
+        spec = self.config["native_spot_check"]
+        for per_tick, reserved in ((5, 0), (8, 0), (10, 2), (14, 6), (200, 6)):
+            config = {**self.config, "native_spot_check": {**spec, "max_per_tick": per_tick}}
+            self.assertEqual(batch.native_queued_replays(config, self.state, NOW), reserved, per_tick)
+        self.assertEqual(batch.native_queued_replays(self.config, self.state, NOW), 6)
 
     def test_without_the_two_settings_the_step_is_one_run_of_everything(self):
         self.pending_replays(8, 6)
