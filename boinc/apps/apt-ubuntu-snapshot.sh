@@ -38,7 +38,9 @@ apt() {
     -o Dir::Etc::sourcelist="$list" -o Dir::Etc::sourceparts=- \
     -o Acquire::Retries=5 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60 "$@"
 }
-apt update
+# A refresh that loses one suite still exits 0 by default, and the install could then take an
+# older version from the suites that did load, under the same snapshot label. Fail instead.
+apt update --error-on=any
 # The list is split into words on purpose.
 # shellcheck disable=SC2086
 apt install -y --no-install-recommends $packages
