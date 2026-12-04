@@ -1,0 +1,13 @@
+# Starts a pass over the queue every ten minutes. A pass that is still
+# running is left alone, so passes never overlap on one host.
+# Not enabled by anything in this repository: README.md here.
+[Unit]
+Description=usnewsmap fetch queue pass (%i), every ten minutes
+
+[Timer]
+OnCalendar=*:0/10
+RandomizedDelaySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

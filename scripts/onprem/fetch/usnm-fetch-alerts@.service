@@ -1,0 +1,40 @@
+# The fetch queue's alert check (#1413) for the queue named by the instance:
+# `usnm-ocr-worker fetch alerts` prints a JSON array of what needs an
+# operator (a slowed budget, jobs that used up their tries, uncleared
+# verification failures, a stalled queue) and exits 2 when there is any, so
+# this unit fails and stays failed until a later check finds none. It sends
+# nothing anywhere: whatever watches failed units on the host is the alert.
+#
+# It reads only, with the `dash_reader` role, and writes no file.
+#
+# Not enabled by anything in this repository: README.md here.
+#
+# Settings in /etc/usnm/fetch-alerts.env (never committed):
+#   USNM_FETCH_DB            postgres://<host>:<port>/<db>?user=dash_reader&sslcert=..&sslkey=..&sslrootcert=..
+#   USNM_FETCH_STALLED_MINS  optional; 360 unless set
+[Unit]
+Description=usnewsmap fetch queue alert check (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=usnm-fetch
+Group=usnm-fetch
+EnvironmentFile=/etc/usnm/fetch-alerts.env
+ExecStart=/usr/local/bin/usnm-ocr-worker fetch alerts --queue %i
+TimeoutStartSec=5min
+SyslogIdentifier=usnm-fetch-alerts
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

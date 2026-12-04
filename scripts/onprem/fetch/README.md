@@ -149,6 +149,83 @@ timer or a monitor can run it. Both only read, so `dash_reader` is enough.
 | `checksum_failures` | Downloads with the wrong size or SHA-256 haven't been cleared                                                               |
 | `stalled`           | A job has been there for the taking for `--stalled-mins` (360) and no pass has written its status in that time, or ever has |
 
+## The service
+
+The fetcher runs on its own host as `usnm-ocr-worker fetch run`, started by a
+systemd timer. There is no separate build: the binary is the one CI builds on
+`main` and publishes, with a build attestation, in each `ocr-worker-*` release
+([the on-premises OCR runbook](../../../docs/operations/onprem-ocr.md)).
+
+| File                         | Does                                                                 |
+| ---------------------------- | -------------------------------------------------------------------- |
+| `usnm-fetch@.service`        | One pass over the queue the instance names, as the `usnm-fetch` user |
+| `usnm-fetch@.timer`          | Starts a pass every ten minutes; never a second beside a running one |
+| `usnm-fetch-alerts@.service` | `fetch alerts` for the queue; the unit fails when there is an alert  |
+| `usnm-fetch-alerts@.timer`   | Runs the check every fifteen minutes                                 |
+| `install.sh`                 | Installs the binary and the units from a staging directory           |
+
+A pass exits when the queue is empty, so the timer is what keeps the queue
+served. A pass that fails is not restarted: the next timer start is the retry,
+and the jobs it held can be claimed again when their claims expire. The alert
+check sends nothing anywhere. Whatever watches failed units on the host is the
+alert, and `journalctl -u 'usnm-fetch-alerts@*'` has the JSON it printed.
+
+To install, on the fetch host as root:
+
+```sh
+# 1. Download the release's binary and check its attestation.
+gh release download <release> --repo tgoodyear/usnewsmap.com \
+  --pattern usnm-ocr-worker --dir stage
+gh attestation verify stage/usnm-ocr-worker --repo tgoodyear/usnewsmap.com \
+  --signer-workflow tgoodyear/usnewsmap.com/.github/workflows/ci.yml \
+  --source-ref refs/heads/main
+sha256sum stage/usnm-ocr-worker
+
+# 2. Put the four units beside it, from the commit the release names.
+cp usnm-fetch@.service usnm-fetch@.timer usnm-fetch-alerts@.service \
+  usnm-fetch-alerts@.timer stage/
+
+# 3. Check, then install. One root, with the part directory inside it.
+bash install.sh --dir stage --release <release> --binary-sha256 <digest> \
+  --dest-root /data/in --part-dir /data/in/.part --dry-run
+bash install.sh --dir stage --release <release> --binary-sha256 <digest> \
+  --dest-root /data/in --part-dir /data/in/.part
+```
+
+`install.sh` creates the `usnm-fetch` system user, keeps each release in a
+directory of its own under `/usr/local/lib/usnm-ocr-worker/` with
+`/usr/local/bin/usnm-ocr-worker` linked to the one just installed, and writes
+a drop-in that lets a pass write the destination root and nowhere else. A
+pass gives a finished download its name by hard link, and systemd mounts each
+writable path apart, so the installer takes one root and refuses a part
+directory outside it or on another filesystem. Jobs for different places go
+in directories under the root. It refuses while a pass is running, refuses a
+root the service user can't write, and starts and enables nothing. It writes
+`/etc/usnm/fetch.env` and `/etc/usnm/fetch-alerts.env` once, with the
+directories filled in and the rest as comments, and never overwrites them. The
+operator then:
+
+1. Puts the client certificates and keys for `fetch_service` and `dash_reader`
+   in `/etc/usnm/fetch/`, readable by the `usnm-fetch` group only.
+2. Sets `USNM_FETCH_DB`, `USNM_FETCH_EGRESS` and `USNM_FETCH_OWNER` in
+   `fetch.env`, and `USNM_FETCH_DB` in `fetch-alerts.env`. Settings for one
+   queue only go in `/etc/usnm/fetch-queue-<queue>.env`.
+3. Starts one pass by hand and reads its log:
+   `systemctl start usnm-fetch@<queue>.service`, then
+   `journalctl -u usnm-fetch@<queue>.service`.
+4. Enables the timers:
+   `systemctl enable --now usnm-fetch@<queue>.timer usnm-fetch-alerts@<queue>.timer`.
+
+To update or roll back, stop the timer, wait for the pass to end, and run
+`install.sh` again with the other release and the same directories. To change
+the directories, edit `fetch.env` to match first: the installer refuses when
+the file names others.
+
+`python3 -m unittest scripts/onprem/fetch/test_units.py
+scripts/onprem/fetch/test_install.py` checks the units against the command's
+flags and runs the installer in a private directory with stand-in system
+tools.
+
 ## Tests
 
 `cargo test -p usnm-ocr-worker pg_fetch` runs the live tests when
