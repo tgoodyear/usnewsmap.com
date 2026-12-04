@@ -2084,7 +2084,12 @@ fn a_queue_job_is_named_and_placed_by_the_urls_path() {
     assert_eq!(job.size, 128 * 1024 * 1024);
     // The line is one `fetch add --urls-file` reads: these names, no other.
     let line = serde_json::to_value(&job).unwrap();
-    let mut names: Vec<&str> = line.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut names: Vec<&str> = line
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     names.sort_unstable();
     assert_eq!(names, ["dest", "name", "size", "sources"]);
     // No path outside the staging directory, and no name the queue refuses.
@@ -2182,23 +2187,32 @@ async fn a_jp2_only_loc_has_goes_to_the_fetch_queue_and_a_later_run_takes_the_st
     assert_eq!(jobs[0].dest, staged);
     assert_eq!(
         jobs[0].sources,
-        vec![format!("{}{BATCH}data/sn1/0001A/1890050301/0011.jp2", s.root)]
+        vec![format!(
+            "{}{BATCH}data/sn1/0001A/1890050301/0011.jp2",
+            s.root
+        )]
     );
     assert_eq!(serde_json::to_value(&st).unwrap()["queued_for_fetch"], 1);
 
     // The queue's fetcher puts the file where the job says.
     std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
     std::fs::write(&staged, b"jp2 one").unwrap();
-    let st = run(opts.clone(), batch_loc(&s, &cache), rx)
-        .await
-        .unwrap();
+    let st = run(opts.clone(), batch_loc(&s, &cache), rx).await.unwrap();
     assert_eq!(
-        (st.fetched, st.fetched_mirror, st.fetched_queue, st.queued_for_fetch),
+        (
+            st.fetched,
+            st.fetched_mirror,
+            st.fetched_queue,
+            st.queued_for_fetch
+        ),
         (1, 1, 1, 0)
     );
     assert_eq!(s.hits(".jp2"), 0);
     assert!(there(&out, &row, ImageSize::Full).await.is_some());
-    assert!(!staged.exists(), "the staged copy is removed once the scan is written");
+    assert!(
+        !staged.exists(),
+        "the staged copy is removed once the scan is written"
+    );
     let sources = std::fs::read_to_string(out.join("sources-full.jsonl")).unwrap();
     assert!(sources.contains("\"queue\""), "{sources}");
     // No second job for a page that is done.
@@ -2241,5 +2255,8 @@ async fn a_relative_staging_directory_is_refused() {
     let err = run(opts, batch_loc(&s, &dir.path().join("batches")), rx)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("not an absolute path"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("not an absolute path"),
+        "{err:#}"
+    );
 }

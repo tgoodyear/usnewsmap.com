@@ -251,10 +251,7 @@ fn url_parts(url: &str) -> Option<Vec<&str>> {
     let path = url.split_once("://")?.1.split_once('/')?.1;
     let parts: Vec<&str> = path.split('/').collect();
     let plain = |p: &&str| {
-        !p.is_empty()
-            && *p != "."
-            && *p != ".."
-            && !p.contains(['\\', '?', '#', ':', '%'])
+        !p.is_empty() && *p != "." && *p != ".." && !p.contains(['\\', '?', '#', ':', '%'])
     };
     (parts.iter().all(plain)).then_some(parts)
 }
@@ -262,7 +259,11 @@ fn url_parts(url: &str) -> Option<Vec<&str>> {
 /// Where the queue's fetcher is asked to put the JP2 at `url`: the URL's
 /// path under `stage`. `None` for a URL whose path isn't plain names.
 pub fn staged_path(stage: &Path, url: &str) -> Option<PathBuf> {
-    Some(url_parts(url)?.iter().fold(stage.to_owned(), |p, part| p.join(part)))
+    Some(
+        url_parts(url)?
+            .iter()
+            .fold(stage.to_owned(), |p, part| p.join(part)),
+    )
 }
 
 /// The queue job for the JP2 at `url`. Its name is the URL's path with `:`
@@ -1041,7 +1042,10 @@ impl Run {
             // The same: the fetch queue asks LoC, inside its own budget.
             Fetched::Queued => {
                 c.queued_for_fetch.fetch_add(1, Ordering::SeqCst);
-                tracing::info!(doc_id = row.doc_id, "left for a later run: its JP2 was asked of the fetch queue");
+                tracing::info!(
+                    doc_id = row.doc_id,
+                    "left for a later run: its JP2 was asked of the fetch queue"
+                );
                 Ok(Outcome::Done)
             }
             Fetched::Scan(scan, route, via) => {

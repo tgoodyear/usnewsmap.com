@@ -505,12 +505,20 @@ enum Command {
         /// page is left for a later run (`queued_for_fetch` in the
         /// status), which takes the staged JP2 when it matches the bag's
         /// md5. Off by default.
-        #[arg(long, env = "USNM_PREFETCH_QUEUE_STAGE_DIR", requires = "queue_jobs_file")]
+        #[arg(
+            long,
+            env = "USNM_PREFETCH_QUEUE_STAGE_DIR",
+            requires = "queue_jobs_file"
+        )]
         queue_stage_dir: Option<PathBuf>,
         /// The file the fetch queue's job lines are appended to, for
         /// `fetch add --urls-file`. Adding the same line twice changes
         /// nothing in the queue.
-        #[arg(long, env = "USNM_PREFETCH_QUEUE_JOBS_FILE", requires = "queue_stage_dir")]
+        #[arg(
+            long,
+            env = "USNM_PREFETCH_QUEUE_JOBS_FILE",
+            requires = "queue_stage_dir"
+        )]
         queue_jobs_file: Option<PathBuf>,
     },
     /// Chronicling America's bulk OCR archives (ALTO with word confidence),
