@@ -5,6 +5,7 @@
 #   edge/check/dev/local.sh [--port N] [--state DIR] [--smoke] [--keep]
 #
 # --state: where the local D1 and R2 live (default: a new temporary folder, removed on exit unless --keep).
+#          A folder used again keeps its answers, and each run adds two new words to it.
 # --smoke: run dev/smoke.mjs against the local site, then stop. Without it the site stays up until Ctrl-C.
 #
 # Everything is local: `wrangler dev --local` simulates D1, R2 and the rate limiter, and nothing here reads
@@ -57,7 +58,10 @@ curl -fsS -o /dev/null "$BASE/api/languages" || { echo "the local Worker didn't 
 
 # The fixture: one printed line drawn here, run through the real task builder.
 "$PY" dev/fixture.py --out "$STATE/fixture" >/dev/null
-"$PY" tools/build_tasks.py --lines "$STATE/fixture/lines.jsonl" --images "$STATE/fixture" --lang sr --set local-v1 \
+# A set of its own for each run: with --state DIR the earlier runs' words stay, and each settles after three
+# answers, so one fixed set would leave --smoke nothing to answer from its seventh run on.
+SET="local-$(date -u +%Y%m%dt%H%M%S)-$$"
+"$PY" tools/build_tasks.py --lines "$STATE/fixture/lines.jsonl" --images "$STATE/fixture" --lang sr --set "$SET" \
   --a-is loc --b-is tesseract --language-config languages/sr.json --out-dir "$STATE/fixture/out" >/dev/null
 auth=(-H "authorization: Bearer $admin")
 ( cd "$STATE/fixture/out"

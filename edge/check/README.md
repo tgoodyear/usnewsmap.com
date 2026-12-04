@@ -605,7 +605,7 @@ Changing `SESSION_KEY` (`--rotate`) signs everyone out; their earlier answers st
 
 ## Running the site locally
 
-`dev/local.sh` runs the Worker on this machine with `wrangler dev --local` and loads one Serbian line, drawn by `dev/fixture.py` and turned into two word tasks by `tools/build_tasks.py`. With `--smoke` it then opens `/sr` in headless Chromium, answers one word and checks that the answer reached `/api/export` (`dev/smoke.mjs`), then stops; without it the site stays up at `http://127.0.0.1:8787/sr` until Ctrl-C.
+`dev/local.sh` runs the Worker on this machine with `wrangler dev --local` and loads one Serbian line, drawn by `dev/fixture.py` and turned into two word tasks by `tools/build_tasks.py`. With `--smoke` it then opens `/sr` in headless Chromium, waits for the line and word images to load, answers one word and checks that the answer reached `/api/export` (`dev/smoke.mjs`), then stops; without it the site stays up at `http://127.0.0.1:8787/sr` until Ctrl-C.
 
 ```sh
 CHROMIUM=/usr/bin/chromium edge/check/dev/local.sh --smoke   # PYTHON names a Python with Pillow; --port, --state DIR, --keep

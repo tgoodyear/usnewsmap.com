@@ -1,5 +1,5 @@
 // Answers one word on a local check site (dev/local.sh --smoke): the page passes Turnstile with the test keys,
-// gets a session, shows a word, and the answer reaches the database.
+// gets a session, shows a word with its line and word images, and the answer reaches the database.
 //   node dev/smoke.mjs http://127.0.0.1:8787
 // Uses playwright or playwright-core, whichever resolves; CHROMIUM names a browser binary if Playwright's own isn't installed.
 import { createRequire } from "node:module";
@@ -25,6 +25,12 @@ try {
   };
   await page.goto(`${base}/sr`);
   await page.locator("#unsure:not([disabled])").waitFor({ timeout: 30000 });
+  // The answer buttons don't wait for the clips, and an image that fails to load is not a page error:
+  // check the line and the word were both served and decoded before answering.
+  await page.waitForFunction(() => [".lineview img", ".word img"].every((s) => {
+    const img = document.querySelector(s);
+    return img && img.complete && img.naturalWidth > 0;
+  }), null, { timeout: 30000 }).catch(() => { throw new Error("the line or word image never loaded"); });
   const before = await unsure();
   await page.click("#unsure");
   const deadline = Date.now() + 10000;
