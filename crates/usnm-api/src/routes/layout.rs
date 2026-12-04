@@ -367,11 +367,17 @@ pub async fn layout(
     };
     let id = page_id(&raw)?;
     let Some(found) = stored_of(&state, &id).await? else {
-        return match (fallback, &state.loc_alto) {
-            (true, Some(index)) => loc_layout(&state, index, id, &request_headers).await,
+        // One snapshot for the fallback: the index of LoC's ALTO is the one
+        // its version is served with, and the `ETag` names that version.
+        let snap = state.snapshot.load_full();
+        return match (fallback, snap.loc_alto.get()) {
+            (true, Some(index)) => {
+                loc_layout(&state, &snap, &index, id, &request_headers).await
+            }
             (true, None) => Err(ApiError::NotFound(format!(
                 "no layout for page `{id}`: we hold no stored ALTO of ours for it, and this \
-                 replica holds no copy of LoC's ALTO"
+                 replica holds no copy of LoC's ALTO for the release `{}`",
+                snap.refdata.version()
             ))),
             (false, _) => Err(ApiError::NotFound(format!("no layout for page `{id}`"))),
         };
@@ -424,6 +430,7 @@ fn json(body: &Arc<Vec<u8>>) -> Response {
 /// file that can't be read as words are each a 404 that says which.
 async fn loc_layout(
     state: &Arc<AppState>,
+    snap: &crate::Snapshot,
     index: &Arc<usnm_store::pack::PackIndex>,
     id: PageId,
     request_headers: &HeaderMap,
@@ -440,7 +447,6 @@ async fn loc_layout(
     let Some(page) = LocPage::find(index, id.local()).await? else {
         return Err(none(&id));
     };
-    let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
     let etag = format!("\"loc.{}.{version}\"", page.place());
     // The page as well as the place: an entry found by its hash can be
