@@ -1,4 +1,4 @@
-//! Engine ALTO (v2, v3 or v4, in `pixel`, `inch1200` or `mm10`) read into a
+//! Engine ALTO (1.x, v2, v3 or v4, in `pixel`, `inch1200` or `mm10`) read into a
 //! [`Page`] in pixels (13 §13.4.7 step 2). The file first passes
 //! [`crate::check`]: no DOCTYPE, no entities, within depth, element and
 //! attribute limits. Only values are taken from it; nothing of its XML is
