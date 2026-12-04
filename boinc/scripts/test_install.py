@@ -345,6 +345,16 @@ class InstallTest(unittest.TestCase):
                             module.install(self.project, version="2.0", app="usnm_qwen", plan_class=plan_class,
                                            platform=platform, kind="native", binary=bin_for_plat,
                                            extra_files=[e for e in extras if not e.startswith(missing + "=")])
+            if plan_class in ("nvidia_cuda_8b", "nvidia_cuda_2b") and platform.endswith("-linux-gnu"):
+                # The CUDA backend and its runtime (#2314).
+                libraries = ("libggml.so", "libggml-base.so", "libggml-cuda.so",
+                             "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")
+                extras.extend(f"{name}={srv_src}" for name in libraries)
+                for missing in libraries:
+                    with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, missing):
+                        module.install(self.project, version="2.0", app="usnm_qwen", plan_class=plan_class,
+                                       platform=platform, kind="native", binary=bin_for_plat,
+                                       extra_files=[e for e in extras if not e.startswith(missing + "=")])
             runtime = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
             llama_dlls = ("ggml-base.dll", "ggml.dll", "llama.dll", "mtmd.dll",
                           "ggml-cpu-x64.dll", "libomp.dll")

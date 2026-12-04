@@ -29,7 +29,7 @@ env:
   IMAGE: ghcr.io/tgoodyear/usnm-tesseract-base
   # Each architecture's pinned Debian base: the same as .github/workflows/boinc-worker.yml's
   # (scripts/ci/test_tesseract_base.py checks they match).
-  AMD64_BASE: mirror.gcr.io/library/debian@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
+  AMD64_BASE: ghcr.io/tgoodyear/mirror/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
   ARM64_BASE: docker.io/library/debian@sha256:a2ca65377c251208de42e1a2722cb949211236c161b634f6f3663754e2d06850
 jobs:
   publish:
