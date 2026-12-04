@@ -232,6 +232,11 @@ async fn a_page_over_the_word_cap_is_a_422_on_both_routes() {
             "application/problem+json"
         );
         assert_eq!(body["type"], "/errors/page-too-large", "{route}");
+        // A condition that matches doesn't turn the refusal into a 304.
+        for condition in ["*".to_owned(), format!("\"node1.{STAMP}.{VERSION}\"")] {
+            let (status, ..) = bytes(&s, &uri(LAYOUT_DOC, route), Some(&condition)).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}");
+        }
     }
 }
 
@@ -271,6 +276,11 @@ async fn a_line_jobs_merged_file_is_not_served_as_ours() {
             "{route}: {body}"
         );
         assert!(!headers.contains_key("x-usnm-source"), "{route}");
+        for condition in ["*".to_owned(), format!("\"node1.{STAMP}.{VERSION}\"")] {
+            let (status, headers, _) = bytes(&s, &uri(LAYOUT_DOC, route), Some(&condition)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}");
+            assert!(!headers.contains_key("x-usnm-source"), "{route}");
+        }
     }
     // The same page without the merge step is a reading of ours.
     let whole = usnm_alto::write(

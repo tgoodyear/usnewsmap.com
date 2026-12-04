@@ -203,6 +203,10 @@ pub async fn page_alto(
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
     let provenance = r.provenance();
     if layout::not_modified(&request_headers, &r.etag) {
+        // A 304 says the file may be served, and only the checks say so:
+        // the words response is built, or found in the cache, which makes
+        // them. A file that fails one is its 404 or 422 here too.
+        words_body(&state, r).await?;
         return Ok(finish(
             StatusCode::NOT_MODIFIED.into_response(),
             &provenance,
@@ -342,12 +346,24 @@ pub async fn page_words(
 ) -> Result<Response, ApiError> {
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
     let provenance = r.provenance();
-    if layout::not_modified(&request_headers, &r.etag) {
+    let etag = r.etag.clone();
+    // Built, or found in the cache, before a 304: a file the checks refuse
+    // is its 404 or 422 whatever the request's condition.
+    let body = words_body(&state, r).await?;
+    if layout::not_modified(&request_headers, &etag) {
         return Ok(finish(
             StatusCode::NOT_MODIFIED.into_response(),
             &provenance,
         ));
     }
+    Ok(finish(
+        with_type(body.as_ref().clone(), "application/json"),
+        &provenance,
+    ))
+}
+
+/// The words response of a resolved page, from the response cache or built.
+async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, ApiError> {
     let key = format!("words|{}|{}", r.release, r.found.path);
     let doc = r.found.id.to_string();
     let render: Render = {
@@ -364,11 +380,7 @@ pub async fn page_words(
         );
         Box::new(move |xml: &[u8]| build(xml, head.0, head.1, head.2))
     };
-    let body = layout::built(&state, key, r.found, doc, render).await?;
-    Ok(finish(
-        with_type(body.as_ref().clone(), "application/json"),
-        &provenance,
-    ))
+    layout::built(state, key, r.found, doc, render).await
 }
 
 /// The words response for one ALTO file.
