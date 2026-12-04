@@ -1,0 +1,12 @@
+# Checks the queue for alerts every fifteen minutes.
+# Not enabled by anything in this repository: README.md here.
+[Unit]
+Description=usnewsmap fetch queue alert check (%i), every fifteen minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
