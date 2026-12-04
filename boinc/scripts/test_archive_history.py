@@ -2253,6 +2253,17 @@ class StrandedRetryTests(ReconcileFixture):
         self.assertEqual(code, 1)
         self.assertIn("now holds a claim on", errors[-1]["error"])
         self.write_state(self.DRAINING, {})
+        # Nor once the plan keeps any other entry for a page or one of its jobs.
+        path = self.paths[self.DRAINING][1] / "state.json"
+        clean = json.loads(path.read_text())
+        for key, entry in (("selected", page_key(20)), ("held_since", job_id(31)), ("dead_lettered", job_id(30))):
+            path.write_text(json.dumps(dict(clean, **{key: {entry: 1700000000}}), sort_keys=True) + "\n")
+            kept = path.read_bytes()
+            code, _, errors = self.retry_apply()
+            self.assertEqual(code, 1)
+            self.assertIn("now keeps a selected, held_since or dead_lettered entry", errors[-1]["error"])
+            self.assertEqual(path.read_bytes(), kept)
+        self.write_state(self.DRAINING, {})
         code, receipt, _ = self.retry_apply()
         self.assertEqual(code, 0, receipt)
         self.assertEqual(self.jobs_in_container(), {job_id(50)})

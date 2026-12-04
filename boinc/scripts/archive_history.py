@@ -1611,6 +1611,14 @@ def reconcile(args):
                 claimed = sorted({page["page"] for page in manifest["pages"]} & set(target.state.get("claims", {})))
                 require(not claimed, f"{target.name} now holds a claim on {claimed[:5]}, which reconcile run "
                                      f"{batch.name} gives back as stranded retries; stop and reconcile by hand")
+                # Nor any other entry: this kind was planned to change no controller state.
+                kept = sorted({page["page"] for page in manifest["pages"]
+                               if page["page"] in target.state.get("selected", {})
+                               or any(job in target.state.get(key, {})
+                                      for key in ("held_since", "dead_lettered") for job in page["jobs"])})
+                require(not kept, f"{target.name} now keeps a selected, held_since or dead_lettered entry for "
+                                  f"{kept[:5]}, which reconcile run {batch.name} gives back as stranded "
+                                  "retries; stop and reconcile by hand")
             # A submission changes only the bridge journal, never the hand-off blobs, so their
             # ETags can't show that a planned unsubmitted job reached BOINC since: a listing
             # taken after the run was planned must still not name any of them.
