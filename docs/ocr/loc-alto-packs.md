@@ -39,7 +39,21 @@ The command prints one JSON line of counts. It exits non-zero if an archive fail
 - **A label is written once.** The index is written to a `.part` file and linked, and the manifest is written the same way, last, so a manifest that has its name is complete. A rerun with the same label over the same packs changes nothing (`"index":"already"`). Over a different set of packs it is refused: choose a new label. An index with no manifest was left by an interrupted run and is written again, as is a manifest `.part` file.
 - **One run per directory.** `<out>/.pack.lock` refuses a second run.
 
-A label names one view of the packs, so an index for a later set of archives sits beside the earlier one and the reader chooses which to open. The release build is expected to write one label per index release once it is wired in; until then a date such as `2026-12` will do.
+A label names one view of the packs, so an index for a later set of archives sits beside the earlier one and the reader chooses which to open.
+
+### One label per release
+
+The API serves each index version with the label named after that version (`USNM_LOC_ALTO_DIR` is `<out>`; 06 §6.3.14). It opens `index/<index_version>.idx` when the version loads and uses no other label for it, so what a release serves of LoC's ALTO is fixed by a file that names the release and doesn't change when a newer index is written beside it. A version with no label is served without LoC's ALTO.
+
+Publishing a release therefore has one step here, before the release goes live or soon after:
+
+```sh
+usnm-ocr-worker loc-alto-pack --archives DIR --out DIR --label <index_version>
+```
+
+Archives that have a pack are skipped, so with no new archives this only merges the index again and writes it under the new name. The API finds a label written after its version went live at its next refresh. It refuses a label whose manifest names another label, one written with `--allow-partial`, and an index whose size isn't the manifest's `index_bytes`, so a label is written by the builder and not by copying another label's files. The release build runs where the packs can't be read, which is why it doesn't write the label itself.
+
+A label of any other name, such as a date, is still useful for `loc-alto-get` and for a trial; the API doesn't open it.
 
 ### Pages that aren't packed
 
