@@ -114,6 +114,9 @@ pub struct QueueOptions {
     /// The directories this fetcher may write under. A job whose destination
     /// is under none of them is not fetched; with none, no job is.
     pub dest_roots: Vec<PathBuf>,
+    /// Directories no job may write in or under, though a destination root holds them: the
+    /// fetcher's own, such as the one its partial downloads are in.
+    pub reserved: Vec<PathBuf>,
 }
 
 impl Default for QueueOptions {
@@ -122,6 +125,7 @@ impl Default for QueueOptions {
             lease: Duration::from_secs(15 * 60),
             retry_after: Duration::from_secs(60 * 60),
             dest_roots: Vec::new(),
+            reserved: Vec::new(),
         }
     }
 }
@@ -135,10 +139,12 @@ impl QueueOptions {
                 .dest_roots
                 .iter()
                 .any(|root| dest != root && dest.starts_with(root))
+            && !self.reserved.iter().any(|kept| dest.starts_with(kept))
     }
 
     /// Whether the directory `dest` would be written in is really under a destination root,
-    /// with links followed: a link under a root may not lead a download out of every root.
+    /// with links followed: a link under a root may not lead a download out of every root,
+    /// or into a reserved directory.
     /// This is checked when the job is claimed; a directory swapped for a link after that is
     /// not caught here.
     async fn really_allows(&self, dest: &Path) -> bool {
@@ -151,6 +157,15 @@ impl QueueOptions {
         let Ok(dir) = resolved(dir).await else {
             return false;
         };
+        for kept in &self.reserved {
+            // A reserved directory that can't be resolved can't be told from `dir`.
+            if !resolved(kept)
+                .await
+                .is_ok_and(|kept| !dir.starts_with(kept))
+            {
+                return false;
+            }
+        }
         for root in &self.dest_roots {
             if resolved(root).await.is_ok_and(|root| dir.starts_with(root)) {
                 return true;
@@ -418,13 +433,21 @@ impl JobStore for PgJobs {
             // sources can't be read is no reason to end the pass, now or at each later claim.
             let why = if !self.opts.really_allows(&dest).await {
                 Some(format!(
-                    "{name}: the destination {} is outside this fetcher's destination roots",
+                    "{name}: the destination {} is outside this fetcher's destination roots or inside a directory it reserves",
                     dest.display()
                 ))
             } else if sources.is_none() {
                 Some(format!("{name}: the sources are not a list of URLs"))
             } else {
-                None
+                // The check above found where this directory really is, so it is made under
+                // a root. Nothing later makes it, and a download with nowhere to go is wasted.
+                let dir = dest.parent().expect("an allowed destination has a parent");
+                tokio::fs::create_dir_all(dir).await.err().map(|e| {
+                    format!(
+                        "{name}: can't create the destination directory {}: {e}",
+                        dir.display()
+                    )
+                })
             };
             if let Some(why) = why {
                 tracing::error!(file = %name, dest = %dest.display(), why, "a job this fetcher can't take; left exhausted");
@@ -772,6 +795,34 @@ mod tests {
             root.join("out-link/new/a.bin"),
             root.join("dead-link/a.bin"),
             outside.join("a.bin"),
+        ] {
+            assert!(!opts.really_allows(&dest).await, "{}", dest.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_job_writes_in_a_reserved_directory_under_a_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let root = top.join("in");
+        std::fs::create_dir_all(root.join(".part/queue-a")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(root.join(".part"), root.join("part-link")).unwrap();
+        let opts = QueueOptions {
+            dest_roots: vec![root.clone()],
+            reserved: vec![root.join(".part")],
+            ..QueueOptions::default()
+        };
+        for dest in [root.join("a.bin"), root.join("sub/a.bin")] {
+            assert!(opts.really_allows(&dest).await, "{}", dest.display());
+        }
+        for dest in [
+            root.join(".part"),
+            root.join(".part/a.bin"),
+            root.join(".part/queue-a/a.bin"),
+            root.join(".part/new/a.bin"),
+            root.join("part-link/a.bin"),
+            root.join("part-link/queue-a/a.bin"),
         ] {
             assert!(!opts.really_allows(&dest).await, "{}", dest.display());
         }

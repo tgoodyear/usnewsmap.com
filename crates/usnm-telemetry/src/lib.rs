@@ -29,6 +29,7 @@ use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::trace::{SdkTracerProvider, Tracer};
 use opentelemetry_sdk::Resource;
 use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -124,13 +125,16 @@ pub struct Options {
     pub instance: Option<String>,
     /// Start the uploader for the web app's page views (the API's).
     pub page_views: bool,
+    /// Write the log to stderr, not stdout: for a command whose stdout is its result.
+    pub log_to_stderr: bool,
 }
 
 /// The resource Entra tokens for ingestion are requested for (scope
 /// `https://monitor.azure.com//.default`).
 pub const TOKEN_RESOURCE: &str = credential::MONITOR_RESOURCE;
 
-/// Install the log subscriber (JSON on stdout, `RUST_LOG`, default `info`)
+/// Install the log subscriber (JSON on stdout, or on stderr with
+/// [`Options::log_to_stderr`]; `RUST_LOG`, default `info`)
 /// and, if the connection string is set, the Application Insights exporters,
 /// with the meter provider as the global one. Must be called from inside the
 /// Tokio runtime, before anything records a metric.
@@ -147,7 +151,15 @@ pub fn init(service: Service) -> Telemetry {
 /// [`init`], with [`Options`].
 pub fn init_with(service: Service, options: Options) -> Telemetry {
     let filter = || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let json = || tracing_subscriber::fmt::layer().json();
+    let to_stderr = options.log_to_stderr;
+    let json = move || {
+        let writer = if to_stderr {
+            BoxMakeWriter::new(std::io::stderr)
+        } else {
+            BoxMakeWriter::new(std::io::stdout)
+        };
+        tracing_subscriber::fmt::layer().json().with_writer(writer)
+    };
     let conn = std::env::var(CONNECTION_STRING_VAR)
         .ok()
         .filter(|v| !v.trim().is_empty());

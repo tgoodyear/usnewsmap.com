@@ -1211,14 +1211,15 @@ enum FetchCommand {
         /// A directory of host policies (one `<name>.toml` each), instead of the built-in ones.
         #[arg(long, env = "USNM_FETCH_POLICIES")]
         policies: Option<PathBuf>,
-        /// Where partial downloads go: on the destinations' filesystem.
-        /// Each queue gets a directory of its own under it.
+        /// Where partial downloads go: an absolute path on the destinations' filesystem.
+        /// Each queue gets a directory of its own under it, and no job may write in it.
         #[arg(long, env = "USNM_FETCH_PART_DIR")]
         part_dir: PathBuf,
         /// The filesystem `--min-free-gb` is measured on.
         #[arg(long, env = "USNM_FETCH_OUT")]
         out: PathBuf,
-        /// A directory this fetcher may write under; give it once for each. A job whose
+        /// A directory this fetcher may write under, as an absolute path; give it once for
+        /// each. A job whose
         /// destination is under none is left exhausted, unfetched: whoever adds jobs names
         /// their destinations, and this is what keeps them inside the fetcher's own directories.
         #[arg(
@@ -1455,7 +1456,9 @@ async fn main() -> std::process::ExitCode {
         Command::Run { node_id, .. } if check_node_id(node_id).is_ok() => Some(node_id.as_str()),
         _ => None,
     };
-    let telemetry = telemetry::init(node);
+    // A `fetch` command's stdout is one JSON value, its result: its log goes to stderr.
+    let log_to_stderr = matches!(&cli.command, Command::Fetch { .. });
+    let telemetry = telemetry::init(node, log_to_stderr);
     let not_started = not_started_code(&cli.command);
     let result = command(cli).await;
     let code = match &result {
@@ -1575,6 +1578,7 @@ async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
                         lease: mins(lease_mins.max(1)),
                         retry_after: mins(retry_mins),
                         dest_roots,
+                        ..fetcher::QueueOptions::default()
                     },
                     run: fetcher::run::RunOptions {
                         part_dir,

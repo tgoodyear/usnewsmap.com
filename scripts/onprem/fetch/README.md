@@ -118,10 +118,17 @@ that share an address share its budgets by using one name. `--owner` names this
 fetcher for its claims, and two running fetchers must not share one.
 `--dest-root` (give it once for each directory, or set `USNM_FETCH_DEST_ROOTS`
 to a comma-separated list) is required: a job whose destination is under none
-of them is left `exhausted` and is not fetched. `run` creates `--part-dir` and
-`--out` when they are missing, and keeps each queue's partial downloads in a
-directory of their own under `--part-dir` (`queue-<name>`), so queues can share
-it. A pass renews the claims it made itself while it
+of them is left `exhausted` and is not fetched. A root and `--part-dir` must be
+absolute paths: `run` refuses a relative one before it claims anything. `run`
+creates `--part-dir` and `--out` when they are missing, and keeps each queue's
+partial downloads in a directory of their own under `--part-dir`
+(`queue-<name>`), so queues can share it. `--part-dir` may be under a root, as
+above, but no job may write in it: one whose destination is there is left
+`exhausted` like one outside every root. When a job is claimed, `run` creates
+the directory its destination is in if it is missing; a job whose directory
+can't be created is left `exhausted` with the reason in `last_error`.
+Every `fetch` command prints one JSON value on stdout and writes its log to
+stderr. A pass renews the claims it made itself while it
 works, and a fetcher started again under the same name does not renew an
 earlier pass's claims. When a claim has gone to another fetcher, or the claims
 could not be renewed before the lease would run out, the pass stops its

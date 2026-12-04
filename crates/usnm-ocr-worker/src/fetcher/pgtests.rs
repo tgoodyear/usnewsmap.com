@@ -290,6 +290,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let one = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
     let two = PgJobs::new(Arc::clone(&service), &queue, "two", opts.clone());
@@ -370,6 +371,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         lease: Duration::from_secs(3),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let heir = PgJobs::new(Arc::clone(&service), &queue, "heir", quick.clone());
     assert_eq!(two.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
@@ -504,6 +506,7 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let store = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
     let claimed = store.claim().await.unwrap().unwrap();
@@ -717,6 +720,7 @@ async fn pg_fetch_a_run_works_through_the_queue() {
                     lease: Duration::from_secs(600),
                     retry_after: Duration::ZERO,
                     dest_roots: vec![out.clone()],
+                    ..QueueOptions::default()
                 },
             ));
             let waiting = store.waiting().await.unwrap();
@@ -790,8 +794,9 @@ async fn pg_fetch_a_run_works_through_the_queue() {
 
 /// A pass's options for the stand-in server's files under `dir`.
 fn a_pass(queue: &str, egress: &str, owner: &str, dir: &Path) -> command::Pass {
-    // Neither directory exists yet: a first pass on a new host makes them.
-    let (out, part) = (dir.join("out"), dir.join("part"));
+    // Neither directory exists yet: a first pass on a new host makes them. The partials are
+    // under the destination root, as the README has them.
+    let (out, part) = (dir.join("out"), dir.join("out/.part"));
     command::Pass {
         queue: queue.to_owned(),
         egress: egress.to_owned(),
@@ -800,6 +805,7 @@ fn a_pass(queue: &str, egress: &str, owner: &str, dir: &Path) -> command::Pass {
             lease: Duration::from_secs(600),
             retry_after: Duration::ZERO,
             dest_roots: vec![out.clone()],
+            ..QueueOptions::default()
         },
         run: run::RunOptions {
             part_dir: part,
@@ -825,17 +831,28 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     let (queue, egress) = (unique("queue"), unique("egress"));
     s.put("/files/one.bin", b"first file".to_vec());
     s.put("/files/two.bin", b"second file".to_vec());
+    s.put("/files/three.bin", b"third file".to_vec());
 
-    // One line is only a URL, one says everything, one is for a file that isn't there.
+    // One line is only a URL, one says everything, one is for a file that isn't there. One
+    // goes to a directory nothing has made, and one would go among the partial downloads.
     let text = format!(
-        "# a batch\n{root}/files/one.bin\n\n{}\n{root}/files/gone.bin\n",
+        "# a batch\n{root}/files/one.bin\n\n{}\n{root}/files/gone.bin\n{}\n{}\n",
         serde_json::json!({
             "sources": [format!("{root}/files/two.bin")],
             "name": "second.bin",
             "size": 11,
             "sha256": sha(b"second file"),
             "priority": 5,
-        })
+        }),
+        serde_json::json!({
+            "sources": [format!("{root}/files/three.bin")],
+            "dest": out.join("deep/new/three.bin"),
+        }),
+        serde_json::json!({
+            "sources": [format!("{root}/files/three.bin")],
+            "name": "sneak.bin",
+            "dest": command::partials_dir(&out.join(".part"), &queue).join("one.bin.part"),
+        }),
     );
     let defaults = command::Defaults {
         dest_dir: Some(out.clone()),
@@ -847,14 +864,14 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     };
     let jobs = command::parse_jobs(&text, &defaults).unwrap();
     let added = command::add(&producer, &queue, &jobs).await.unwrap();
-    assert_eq!((added.listed, added.added, added.already_there), (3, 3, 0));
+    assert_eq!((added.listed, added.added, added.already_there), (5, 5, 0));
     // The same file again adds nothing.
     let again = command::add(&producer, &queue, &jobs).await.unwrap();
-    assert_eq!((again.added, again.already_there), (0, 3));
+    assert_eq!((again.added, again.already_there), (0, 5));
 
     let before = command::status(&service, &queue).await.unwrap();
-    assert_eq!((before.total.queued, before.waiting), (3, 3));
-    assert_eq!(before.total.bytes_left, 1000 + 11 + 1000);
+    assert_eq!((before.total.queued, before.waiting), (5, 5));
+    assert_eq!(before.total.bytes_left, 1000 + 11 + 1000 + 1000 + 1000);
     assert_eq!(before.last_run, None);
     let quiet = command::AlertOptions {
         queue: queue.clone(),
@@ -888,11 +905,22 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     )
     .await
     .unwrap();
-    assert_eq!((status.archives, status.fetched_this_run), (3, 2));
-    // The byte total is the three jobs' listed sizes, as `status` gave them before the pass.
-    assert_eq!(status.bytes_total, 1000 + 11 + 1000);
+    assert_eq!((status.archives, status.fetched_this_run), (5, 3));
+    // The byte total is the jobs' listed sizes, as `status` gave them before the pass.
+    assert_eq!(status.bytes_total, 1000 + 11 + 1000 + 1000 + 1000);
     // Partials went under the queue's own directory, not beside another queue's.
-    assert!(command::partials_dir(&dir.path().join("part"), &queue).is_dir());
+    let partials = command::partials_dir(&out.join(".part"), &queue);
+    assert!(partials.is_dir());
+    // The pass made the directory a job named, and wrote nothing among the partials.
+    assert_eq!(
+        std::fs::read(out.join("deep/new/three.bin")).unwrap(),
+        b"third file"
+    );
+    assert!(!partials.join("one.bin.part").exists());
+    let (state, attempts, error) = state_of(&service, &queue, "sneak.bin").await;
+    assert_eq!((state.as_str(), attempts), ("exhausted", 0));
+    assert!(error.unwrap().contains("inside a directory it reserves"));
+    assert_eq!(s.hits("/files/three.bin"), 1);
     assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), b"first file");
     assert_eq!(
         std::fs::read(out.join("second.bin")).unwrap(),
@@ -903,21 +931,31 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     let after = command::status(&service, &queue).await.unwrap();
     assert_eq!(
         (after.total.done, after.total.exhausted, after.total.queued),
-        (2, 1, 0)
+        (3, 2, 0)
     );
-    assert_eq!((after.waiting, after.total.bytes_fetched), (0, 10 + 11));
+    assert_eq!(
+        (after.waiting, after.total.bytes_fetched),
+        (0, 10 + 11 + 10)
+    );
     assert_eq!(after.batches.keys().collect::<Vec<_>>(), ["first"]);
     assert_eq!(after.batches["first"], after.total);
     let last = after.last_run.expect("the pass wrote its status");
     assert_eq!(last.owner, "fetcher-one");
-    assert_eq!(last.status["fetched_this_run"], 2);
-    // The job that used up its one try is the only thing to look at; a reader's role sees it.
+    assert_eq!(last.status["fetched_this_run"], 3);
+    // The job that used up its one try and the refused one are all there is to look at; a
+    // reader's role sees them.
     let found = command::alerts(&producer, &impatient).await.unwrap();
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].kind, "exhausted");
-    assert!(found[0]
-        .detail
-        .starts_with("1 job(s) used up their tries: gone.bin"));
+    let detail = &found[0].detail;
+    assert!(
+        detail.starts_with("2 job(s) used up their tries: "),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("gone.bin") && detail.contains("sneak.bin"),
+        "{detail}"
+    );
 }
 
 #[tokio::test]

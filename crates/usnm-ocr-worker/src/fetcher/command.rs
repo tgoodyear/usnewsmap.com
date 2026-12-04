@@ -193,6 +193,25 @@ pub fn partials_dir(part_dir: &Path, queue: &str) -> PathBuf {
     part_dir.join(name)
 }
 
+/// Whether the pass's directories are ones a job's destination can be compared with. A job's
+/// destination is an absolute path, so under a relative root every job would be refused and
+/// left exhausted: that is an error before any job is claimed.
+fn check_dirs(dest_roots: &[PathBuf], part_dir: &Path) -> anyhow::Result<()> {
+    for root in dest_roots {
+        anyhow::ensure!(
+            root.is_absolute(),
+            "{}: a destination root must be an absolute path",
+            root.display()
+        );
+    }
+    anyhow::ensure!(
+        part_dir.is_absolute(),
+        "{}: the partial directory must be an absolute path",
+        part_dir.display()
+    );
+    Ok(())
+}
+
 /// Work through `pass.queue` until it is empty or the pass's limits end it.
 /// Budgets, byte counts, jobs and status are all in the database.
 pub async fn pass(
@@ -209,6 +228,10 @@ pub async fn pass(
             rate_file: None,
         },
     )?);
+    check_dirs(&pass.claims.dest_roots, &pass.run.part_dir)?;
+    // No job's destination is in the partial directory, this queue's or another's: a job
+    // that could write there could replace a partial another job has already checked.
+    pass.claims.reserved.push(pass.run.part_dir.clone());
     pass.run.part_dir = partials_dir(&pass.run.part_dir, &pass.queue);
     // `run` measures free space on both, so a first pass on a fresh host needs them to exist.
     for dir in [&pass.run.part_dir, &pass.run.out] {
@@ -532,6 +555,17 @@ mod tests {
         assert_eq!(partials_dir(dir, ""), dir.join("queue-"));
         assert_ne!(partials_dir(dir, "a/b"), partials_dir(dir, "a%2fb"));
         assert_ne!(partials_dir(dir, "a.b"), partials_dir(dir, "a_b"));
+    }
+
+    #[test]
+    fn a_pass_takes_only_absolute_directories() {
+        let roots = [PathBuf::from("/data/in"), PathBuf::from("/data/else")];
+        check_dirs(&roots, Path::new("/data/in/.part")).unwrap();
+        let relative = [PathBuf::from("/data/in"), PathBuf::from("out")];
+        let e = check_dirs(&relative, Path::new("/data/in/.part")).unwrap_err();
+        assert!(e.to_string().starts_with("out: a destination root"), "{e}");
+        let e = check_dirs(&roots, Path::new(".part")).unwrap_err();
+        assert!(e.to_string().starts_with(".part: the partial"), "{e}");
     }
 
     fn defaults() -> Defaults {
