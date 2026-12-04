@@ -36,8 +36,27 @@ n = int(left.read_text())
 if os.environ.get("FAKE_DISPATCH_FAILS") and "--apply" in args:
     sys.exit(1)
 if "--apply" not in args:
+    if os.environ.get("FAKE_DRY_PROBE"):
+        # What a plan's tick would see while the dry run reads (--skip-if-idle).
+        import subprocess
+        lock = os.environ["USNM_HELD_ARCHIVE_LOCK"]
+        free = subprocess.run(["flock", "-n", lock, "true"]).returncode == 0
+        queued = sorted(os.listdir(lock + ".queued.d")) if os.path.isdir(lock + ".queued.d") else []
+        log.open("a").write("dry run: archive lock %s, queued %s, timer %s\n" % (
+            "free" if free else "held", ",".join(queued), Path(os.environ["FAKE_TIMER"]).read_text().strip()))
+    once = Path(os.environ["FAKE_LEFT"]).with_name("dry-once")
+    if os.environ.get("FAKE_DRY_ONCE") and not once.exists():
+        # Only the first dry run fails or hangs: the closing one answers.
+        once.write_text("")
+        if os.environ["FAKE_DRY_ONCE"] == "sleep":
+            import time
+            time.sleep(30)
+        sys.exit(1)
     print(json.dumps({"event": "boinc_archive_dispatch", "apply": False, "journals": 15, "journal_cap": 10000,
-                      "pages": {"eligible": 1000 * n}}))
+                      "resume": json.loads(os.environ.get("FAKE_RESUME", "null")),
+                      "outstanding_pages": json.loads(os.environ.get(
+                          "FAKE_DRY_CHECK", '{"before": 0, "after": 0, "unchanged": true, "error": null}')),
+                      **json.loads(os.environ.get("FAKE_DRY_PAGES", '{"pages": {"eligible": %d}}' % (1000 * n)))}))
     sys.exit(0)
 if n == 0:
     print(json.dumps({"event": "boinc_archive_dispatch", "apply": True, "batch": None, "journals": 15}))
@@ -828,6 +847,104 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("busy, next slot", done.stdout)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+
+    PAUSING = ("systemctl stop", "systemctl start", "step ")
+
+    def test_skip_if_idle_ends_a_run_with_nothing_to_archive_before_it_pauses_anything(self):
+        # #2131: on 24 Nov 2026 a run held the pause for 45 minutes and archived nothing.
+        (self.root / "left").write_text("0")
+        invocation = "0123456789abcdef0123456789abcdef"
+        done = self.run_archive("--skip-if-idle", FAKE_DRY_PROBE="1", INVOCATION_ID=invocation)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = self.summary(done)
+        self.assertEqual((summary["skipped"], summary["eligible_left"], summary["journals"], summary["batches"]),
+                         ("nothing to archive", 0, 15, []))
+        log = self.log()
+        self.assertFalse([line for line in log if line.startswith(self.PAUSING) or "--apply" in line], log)
+        # Meanwhile the controller ticks, the archive lock is free and the run counts as queued.
+        self.assertEqual([line for line in log if line.startswith("dry run")],
+                         [f"dry run: archive lock free, queued {invocation}, timer active"])
+        self.assertEqual(list(Path(f"{self.root / 'lock'}.queued.d").iterdir()), [])
+        self.assertEqual(list(self.root.glob("archive/batches/*")), [])
+        # Monitoring reads this to leave the run out of the pauses (feed_collect.archive_runs).
+        self.assertEqual([path.name for path in Path(f"{self.root / 'lock'}.no-pause.d").iterdir()], [invocation])
+
+    def test_skip_if_idle_runs_as_usual_when_there_is_work(self):
+        done = self.run_archive("--skip-if-idle")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["pages"]), (["0001", "0002"], 10))
+        self.assertNotIn("skipped", summary)
+        log = self.log()
+        dry = next(i for i, line in enumerate(log) if line.startswith("tool dispatch") and "--apply" not in line)
+        self.assertLess(dry, log.index("systemctl stop usnm-boinc-priority-controller@main.timer"))
+
+    def test_skip_if_idle_trusts_only_a_complete_answer_of_nothing(self):
+        (self.root / "left").write_text("0")
+        cases = ({"FAKE_RESUME": '{"batch": "0003", "pages": 5, "jobs": 5}'},
+                 {"FAKE_DRY_PAGES": "{}"}, {"FAKE_DRY_PAGES": '{"pages": {"eligible": null}}'},
+                 {"FAKE_DRY_PAGES": '{"pages": {"eligible": "0"}}'}, {"FAKE_DRY_PAGES": '{"pages": {"eligible": 3}}'},
+                 # The journals and the state disagree, or no check came back: dispatch --apply
+                 # refuses these, so the run must reach it.
+                 {"FAKE_DRY_CHECK": '{"before": null, "after": null, "unchanged": false, "error": "another plan"}'},
+                 {"FAKE_DRY_CHECK": '{"before": 2, "after": 1, "unchanged": false, "error": null}'},
+                 {"FAKE_DRY_CHECK": '{"before": 1, "after": 1, "unchanged": true, "error": "another plan"}'},
+                 {"FAKE_DRY_CHECK": '{"before": 1, "after": 1, "unchanged": true}'},
+                 {"FAKE_DRY_CHECK": "null"},
+                 {"FAKE_DRY_ONCE": "fail"}, {"FAKE_DRY_ONCE": "sleep", "USNM_HELD_ARCHIVE_IDLE_CHECK_SECS": "1"})
+        for env in cases:
+            with self.subTest(env=env):
+                (self.root / "log").unlink(missing_ok=True)
+                (self.root / "dry-once").unlink(missing_ok=True)
+                done = self.run_archive("--skip-if-idle", **env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertNotIn("nothing to archive", done.stdout)
+                self.assertIn("systemctl stop usnm-boinc-priority-controller@main.timer", self.log())
+                self.assertEqual("FAKE_DRY_ONCE" in env, "running as without it" in done.stderr)
+                self.assertEqual((self.root / "timer").read_text().strip(), "active")
+
+    def test_skip_if_idle_still_bridges_a_batch_dispatched_earlier(self):
+        self.assertEqual(self.run_archive(FAKE_BRIDGE_FAILS="1").returncode, 1)
+        (self.root / "left").write_text("0")
+        (self.root / "log").unlink()
+        done = self.run_archive("--skip-if-idle")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        log = self.log()
+        self.assertTrue((self.root / "archive/batches/0001/receipts/bridge.json").is_file())
+        # No dry run before the pause: the batch is work whatever it would say.
+        self.assertEqual(log[0], "systemctl is-active usnm-boinc-priority-controller@main.timer")
+        self.assertNotIn("skipped", self.summary(done))
+
+    def test_without_skip_if_idle_an_idle_run_still_pauses(self):
+        (self.root / "left").write_text("0")
+        done = self.run_archive()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("systemctl stop usnm-boinc-priority-controller@main.timer", self.log())
+
+    def test_a_stop_during_the_skip_if_idle_dry_run_ends_it_and_pauses_nothing(self):
+        (self.root / "left").write_text("0")
+        root = self.root
+        environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                       "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
+                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"),
+                       "FAKE_DRY_ONCE": "sleep", "INVOCATION_ID": "0123456789abcdef0123456789abcdef"}
+        run = subprocess.Popen(
+            ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
+             "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--skip-if-idle"],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if (root / "dry-once").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue((root / "dry-once").exists(), "the dry run never started")
+        started = time.monotonic()
+        run.send_signal(signal.SIGTERM)
+        run.communicate(timeout=20)
+        self.assertEqual(run.returncode, 143)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse([line for line in self.log() if line.startswith(self.PAUSING)])
+        self.assertEqual(list(Path(f"{root / 'lock'}.queued.d").iterdir()), [])
+        self.assertTrue(subprocess.run(["flock", "-n", f"{root / 'lock'}.run", "true"]).returncode == 0)
 
     def test_a_stop_while_waiting_for_the_archive_lock_ends_the_waiter_too(self):
         lock = self.root / "lock"

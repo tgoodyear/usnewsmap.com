@@ -34,9 +34,9 @@ The command prints one JSON line of counts. It exits non-zero if an archive fail
 <out>/index/<label>.absent.txt     with --expect: the listed pages the index lacks
 ```
 
-- **Packs are written once.** A pack is written to a hidden `.part` file, synced and hard-linked to its name, so a pack that has its name is complete, and the link fails rather than replace a file. A rerun skips every archive that has a pack. An interrupted run loses only the archives it was reading.
-- **A pack records its archive's size.** If the archive's size is different on a later run, that archive is reported as failed (`changed` in the output) and its pack is left as it is. A new version of a batch has a new name (`_ver02`), so it gets its own pack.
-- **A label is written once.** The index is written to a `.part` file and linked, and the manifest is created last. A rerun with the same label over the same packs changes nothing (`"index":"already"`). Over a different set of packs it is refused: choose a new label. An index with no manifest was left by an interrupted run and is written again.
+- **Packs are written once.** A pack is written to a hidden `.part` file, synced and hard-linked to its name, so a pack that has its name is complete, and the link fails rather than replace a file. The directory is synced after each link, and a directory the run creates is synced with the one that holds it, so a name survives a crash of the host. The index is linked and synced before the manifest, so a manifest that survives has its index. Before a label is written or an existing one is reported, `packs/` and `index/` are synced again and a failure stops the label, so a pack whose own sync failed is not listed until its name is durable. A rerun skips every archive that has a pack. An interrupted run loses only the archives it was reading.
+- **A pack records its archive's size.** If the archive's size is different on a later run, that archive is reported as failed (`changed` in the output) and its pack is left as it is. No label covers that pack: without `--allow-partial` the index isn't written, and with it the index leaves the pack out and the manifest's `complete` is `false`. A pack that can't be read is treated the same way. A new version of a batch has a new name (`_ver02`), so it gets its own pack.
+- **A label is written once.** The index is written to a `.part` file and linked, and the manifest is written the same way, last, so a manifest that has its name is complete. A rerun with the same label over the same packs changes nothing (`"index":"already"`). Over a different set of packs it is refused: choose a new label. An index with no manifest was left by an interrupted run and is written again, as is a manifest `.part` file.
 - **One run per directory.** `<out>/.pack.lock` refuses a second run.
 
 A label names one view of the packs, so an index for a later set of archives sits beside the earlier one and the reader chooses which to open. The release build is expected to write one label per index release once it is wired in; until then a date such as `2026-12` will do.
@@ -45,17 +45,17 @@ A label names one view of the packs, so an index for a later set of archives sit
 
 None of these fails a run. The manifest counts each.
 
-| Case                                                                  | What happens                                                                                                        | Manifest field         |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| The ALTO has no `String` element (LoC's ALTO for Japanese pages)      | Packed, with kind 2, so a reader can say "LoC's ALTO has no words for this page" without parsing it                 | `no_words`             |
-| No archive holds the page (the Georgia Historic Newspapers pages)     | Not in the index. Counted and listed only when `--expect` names the page                                            | `absent`               |
-| The XML breaks before its first `String`                              | Left out, logged                                                                                                    | `unreadable`           |
-| The ALTO is over 64 MiB                                               | Left out, logged                                                                                                    | `too_large`            |
-| The archive holds the page twice                                      | The first is kept, as in `loc-alto-stats`                                                                           | `duplicate_in_archive` |
-| Two archives hold the page                                            | The index points at the copy in the archive that sorts last by name, the rule `loc-alto-stats`' loader uses         | `superseded`           |
-| Two pages have the same 64-bit hash (about 1 chance in 65,000 at 24M) | The index holds one. A reader asking for the other finds a different id in the frame and reports the page as absent | `hash_collisions`      |
+| Case                                                                  | What happens                                                                                                                                              | Manifest field         |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| The ALTO has no `String` element (LoC's ALTO for Japanese pages)      | Packed, with kind 2, so a reader can say "LoC's ALTO has no words for this page" without parsing it                                                       | `no_words`             |
+| No archive holds the page (the Georgia Historic Newspapers pages)     | Not in the index. Counted and listed only when `--expect` names the page                                                                                  | `absent`               |
+| The XML breaks before its first `String`, or the file is empty        | Left out, logged                                                                                                                                          | `unreadable`           |
+| The ALTO is over 64 MiB                                               | Left out, logged                                                                                                                                          | `too_large`            |
+| The archive holds the page twice                                      | The first is kept, as in `loc-alto-stats`                                                                                                                 | `duplicate_in_archive` |
+| Two archives hold the page                                            | The index points at the copy in the archive that sorts last by name, the rule `loc-alto-stats`' loader uses                                               | `superseded`           |
+| Two pages have the same 64-bit hash (about 1 chance in 65,000 at 24M) | The index holds one. A reader asking for the other finds a different id in the frame and reports the page as absent. `--expect` counts it as `absent` too | `hash_collisions`      |
 
-`--expect` takes any list of doc ids: the pages of an index release, to learn how many of them have no LoC ALTO. Without it `expected` and `absent` are `null`.
+`--expect` takes any list of doc ids: the pages of an index release, to learn how many of them have no LoC ALTO. Without it `expected` and `absent` are `null`. A listed page is looked up by its hash. Where the run knows two pages share a hash, the frame's id is read to tell which of them the index holds. A listed page that is in no archive and shares its hash with a packed page would still be counted as there, which for 699 such pages against 24 million is about 1 chance in a billion.
 
 ### The manifest
 
@@ -178,8 +178,8 @@ Give `--out` 3.5 TB or more and set `--min-free-gib` so that a wrong estimate st
 usnm-ocr-worker loc-alto-get --index <out>/index/<label>.idx --doc-id sn84026366_1853-12-23_ed-1_seq-3 > page.xml
 ```
 
-`loc-alto-get` writes one page's ALTO from the packs to standard output, and exits non-zero if the index doesn't hold the page. The packs are read from `<out>/packs`. The output is the same bytes as the page's `ocr.xml` in its archive, which `cmp` can check for a few pages after a run.
+`loc-alto-get` writes one page's ALTO from the packs to standard output, and exits non-zero if the index doesn't hold the page. Nothing else goes to standard output: the command sets up no log and no telemetry, and reports an error on standard error. The packs are read from `<out>/packs`. The output is the same bytes as the page's `ocr.xml` in its archive, which `cmp` can check for a few pages after a run.
 
 ## Tests
 
-`cargo test -p usnm-store pack` covers the format: round trips, the later pack winning, a frame with another id, truncated and out-of-order files. `cargo test -p usnm-ocr-worker loc_alto_pack` builds small archives and checks the packs, the index, the manifest's counts, the rerun, the label rules and a changed archive.
+`cargo test -p usnm-store pack` covers the format: round trips, the later pack winning, a frame with another id, truncated and out-of-order files. `cargo test -p usnm-ocr-worker loc_alto_pack` builds small archives and checks the packs, the index, the manifest's counts, the rerun, the label rules, a changed archive, an empty page and an interrupted manifest. `cargo test -p usnm-ocr-worker --test loc_alto_get` runs the binary and compares its standard output with the page.

@@ -8,14 +8,14 @@
 //! every pack, `<out>/index/<label>.idx`, and a manifest of counts, `<out>/index/<label>.json`.
 //!
 //! Nothing with a final name is ever replaced. A pack is written to a hidden `.part`, synced
-//! and hard-linked to its name, and it carries its archive's size, so a rerun skips an archive
+//! and hard-linked to its name, its directory is synced after the link, and it carries its archive's size, so a rerun skips an archive
 //! whose pack exists and fails one whose archive changed since. A label's files are written
 //! once: a rerun with the same label and the same packs changes nothing, and with other packs
 //! it is refused.
 //!
 //! A page whose ALTO has no word is packed and marked ([`KIND_LOC_ALTO_NO_WORDS`]); a page
-//! whose ALTO breaks before its first word, or is over [`MAX_PAGE_BYTES`], is left out and
-//! counted. Pages the archives don't hold at all are counted as absent when `--expect` lists
+//! whose ALTO breaks before its first word (an empty or cut-off file included), or is over
+//! [`MAX_PAGE_BYTES`], is left out and counted. Pages the archives don't hold at all are counted as absent when `--expect` lists
 //! the pages to look for. None of these fails the run.
 
 use std::collections::HashSet;
@@ -59,21 +59,37 @@ pub struct PackSummary {
     pub too_large: u64,
     /// Entries left out: the archive already gave this page.
     pub duplicate: u64,
+    /// Pages left out because an earlier page of the archive has their 64-bit hash: their ids.
+    #[serde(default)]
+    pub collided: Vec<String>,
     /// Bytes of ALTO packed, before compression.
     pub raw_bytes: u64,
     pub zstd_level: i32,
 }
 
-/// Whether the ALTO has a `String` element. Stops at the first one.
-pub fn has_words(xml: &[u8]) -> Result<bool, quick_xml::Error> {
+/// Whether the ALTO has a `String` element. Stops at the first one. A file with none is
+/// wordless only if it is a whole document, a root element opened and closed: an empty or
+/// cut-off file is an error.
+pub fn has_words(xml: &[u8]) -> anyhow::Result<bool> {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
+    let (mut depth, mut root) = (0usize, false);
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "String" => {
                 return Ok(true)
             }
-            Event::Eof => return Ok(false),
+            Event::Start(_) => {
+                root = true;
+                depth += 1;
+            }
+            Event::Empty(_) => root = true,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => {
+                anyhow::ensure!(root, "no XML element");
+                anyhow::ensure!(depth == 0, "the XML ends inside an element");
+                return Ok(false);
+            }
             _ => {}
         }
         buf.clear();
@@ -125,10 +141,11 @@ pub fn write_pack(path: &Path, part: &Path, level: i32) -> anyhow::Result<PackSu
                 continue;
             }
         };
-        // `false` is another page of this archive with the same hash: it stays out, and a
-        // reader that asks for it finds the other page's id in the frame and reports none.
+        // `false` is another page of this archive with the same hash (a page twice was
+        // skipped above): it stays out, and a reader that asks for it finds the other page's
+        // id in the frame and reports none.
         if !w.add(&doc, kind, &xml, level)? {
-            n.duplicate += 1;
+            n.collided.push(doc.clone());
             tracing::warn!(archive = %n.archive, doc = %doc, "page left out: its hash is taken");
             continue;
         }
@@ -220,12 +237,50 @@ pub struct Summary {
     pub manifest: Option<Manifest>,
 }
 
-/// Gives `part` its final name, replacing nothing.
+/// Syncs a directory, so the names added to it or taken from it outlast a crash of the host.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("{}: syncing the directory", dir.display()))
+}
+
+/// Creates `dir` and the directories above it that are missing, then syncs each new one and
+/// the directory that holds it. A file published in `dir` is then not lost with its directory.
+fn make_dirs(dir: &Path) -> anyhow::Result<()> {
+    make_dirs_with(dir, sync_dir)
+}
+
+fn make_dirs_with(dir: &Path, sync: impl Fn(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    // From the top: a directory's name is synced before the names inside it.
+    for d in new.into_iter().rev() {
+        sync(d.parent().unwrap_or(Path::new("")))?;
+        sync(d)?;
+    }
+    Ok(())
+}
+
+/// Gives `part` its final name, replacing nothing, and syncs the directory: when this returns,
+/// the name outlasts a crash of the host, so a file published after it never stands without it.
 fn publish(part: &Path, name: &Path) -> anyhow::Result<()> {
+    publish_with(part, name, sync_dir)
+}
+
+fn publish_with(
+    part: &Path,
+    name: &Path,
+    sync: impl Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     std::fs::hard_link(part, name)
         .with_context(|| format!("{} exists, or can't be linked", name.display()))?;
     std::fs::remove_file(part).ok();
-    Ok(())
+    sync(name.parent().unwrap_or(Path::new("")))
 }
 
 fn pack_name(stem: &str) -> String {
@@ -277,7 +332,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         );
     }
     let packs = opts.out.join("packs");
-    std::fs::create_dir_all(&packs)?;
+    make_dirs(&packs)?;
     // Two runs on one directory would write the same `.part` files.
     let _lock = hold_lock(&opts.out.join(".pack.lock"))?;
     let mut names: Vec<String> = std::fs::read_dir(&opts.archives)?
@@ -290,6 +345,9 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         ..Summary::default()
     };
     let mut jobs = Vec::new();
+    // Archives whose pack isn't of the archive as it is now, or can't be read: no label
+    // covers such a pack.
+    let mut rejected: HashSet<&str> = HashSet::new();
     for name in &names {
         let stem = name.trim_end_matches(".tar.bz2");
         let pack = packs.join(pack_name(stem));
@@ -300,11 +358,13 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok((p, _, _)) => {
                     s.failed += 1;
                     s.changed += 1;
+                    rejected.insert(name.as_str());
                     tracing::error!(archive = %name, packed = p.archive_bytes, now = size,
                         "the archive changed since it was packed; its pack is left as it is");
                 }
                 Err(e) => {
                     s.failed += 1;
+                    rejected.insert(name.as_str());
                     tracing::error!(archive = %name, error = %format!("{e:#}"),
                         "the pack can't be read; it is left as it is");
                 }
@@ -359,7 +419,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         if missing > 0 && !opts.allow_partial {
             s.index = Some(format!("not written: {missing} archives have no pack"));
         } else {
-            let (state, manifest) = write_label(opts, &packs, label, &names)?;
+            let (state, manifest) = write_label(opts, &packs, label, &names, &rejected)?;
             s.index = Some(state.to_owned());
             s.manifest = Some(manifest);
         }
@@ -367,16 +427,50 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     Ok(s)
 }
 
+/// Whether the index entries hold page `id`. A hash in `collided` is shared by two pages and
+/// the index holds one of them: `id_of` reads which, from the entry's frame.
+fn holds(
+    entries: &[pack::Entry],
+    collided: &HashSet<u64>,
+    id: &str,
+    id_of: impl Fn(&pack::Entry) -> Result<String, pack::PackError>,
+) -> anyhow::Result<bool> {
+    let hash = key_hash(id);
+    let Ok(i) = entries.binary_search_by_key(&hash, |e| e.hash) else {
+        return Ok(false);
+    };
+    Ok(!collided.contains(&hash) || id_of(&entries[i])? == id)
+}
+
 /// Writes `<out>/index/<label>.idx`, `.absent.txt` (with `--expect`) and `.json`, the manifest
-/// last. If the manifest is already there, it must be of the same packs.
+/// last. If the manifest is already there, it must be of the same packs. The packs of the
+/// `rejected` archives are left out, so a label written without them is not `complete`.
 fn write_label(
     opts: &Options,
     packs: &Path,
     label: &str,
     archives: &[String],
+    rejected: &HashSet<&str>,
+) -> anyhow::Result<(&'static str, Manifest)> {
+    write_label_with(opts, packs, label, archives, rejected, sync_dir)
+}
+
+fn write_label_with(
+    opts: &Options,
+    packs: &Path,
+    label: &str,
+    archives: &[String],
+    rejected: &HashSet<&str>,
+    sync: impl Fn(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<(&'static str, Manifest)> {
     let dir = opts.out.join("index");
-    std::fs::create_dir_all(&dir)?;
+    make_dirs(&dir)?;
+    // A file here may have its name from a publish whose sync failed, in this run or an
+    // earlier one: the name is there and may not outlast a crash. Both directories are synced
+    // before a pack is listed or an old manifest is answered with, and a failure stops the
+    // label.
+    sync(packs)?;
+    sync(&dir)?;
     let mut list = Vec::new();
     let mut sums = Vec::new();
     let mut hasher = Sha256::new();
@@ -384,7 +478,7 @@ fn write_label(
     for name in archives {
         let pack = pack_name(name.trim_end_matches(".tar.bz2"));
         let path = packs.join(&pack);
-        if !path.is_file() {
+        if rejected.contains(name.as_str()) || !path.is_file() {
             continue;
         }
         let (sum, bytes, _) = summary_of(&path)?;
@@ -399,7 +493,14 @@ fn write_label(
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = dir.join(format!("{label}.json"));
-    if let Ok(old) = std::fs::read(&json) {
+    // Only a manifest that isn't there lets the label be written: one that can't be read
+    // may be of other packs.
+    let old = match std::fs::read(&json) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("{}: reading", json.display())),
+    };
+    if let Some(old) = old {
         let old: Manifest = serde_json::from_slice(&old)
             .with_context(|| format!("{}: not a manifest", json.display()))?;
         anyhow::ensure!(
@@ -422,6 +523,14 @@ fn write_label(
         std::fs::remove_file(&idx)?;
     }
     publish(&part, &idx)?;
+    // Hashes two pages share. The index holds one of the two, so an entry with one of these
+    // hashes is checked against its frame before a page is counted as there.
+    let collided: HashSet<u64> = merged
+        .collided
+        .iter()
+        .copied()
+        .chain(sums.iter().flat_map(|s| &s.collided).map(|id| key_hash(id)))
+        .collect();
     let (mut expected, mut absent) = (None, None);
     if let Some(expect) = &opts.expect {
         let source = BufReader::new(
@@ -438,10 +547,7 @@ fn write_label(
                 continue;
             }
             n += 1;
-            if entries
-                .binary_search_by_key(&key_hash(id), |e| e.hash)
-                .is_err()
-            {
+            if !holds(&entries, &collided, id, |e| pack::entry_id(packs, &list, e))? {
                 gone += 1;
                 writeln!(out, "{id}")?;
             }
@@ -470,7 +576,8 @@ fn write_label(
         expected,
         absent,
         superseded: merged.superseded,
-        hash_collisions: merged.collisions,
+        hash_collisions: merged.collisions
+            + sums.iter().map(|s| s.collided.len() as u64).sum::<u64>(),
         unreadable: sums.iter().map(|s| s.unreadable).sum(),
         too_large: sums.iter().map(|s| s.too_large).sum(),
         duplicate_in_archive: sums.iter().map(|s| s.duplicate).sum(),
@@ -478,13 +585,16 @@ fn write_label(
         pack_bytes,
         index_bytes,
     };
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&json)?;
-    out.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-    out.write_all(b"\n")?;
-    out.sync_all()?;
+    // As the index: whole under a `.part` name, then linked. A manifest that has its name is
+    // complete, so an interrupted run leaves none and the label can be written again.
+    let part = dir.join(format!(".{label}.json.part"));
+    {
+        let mut out = std::fs::File::create(&part)?;
+        out.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        out.write_all(b"\n")?;
+        out.sync_all()?;
+    }
+    publish(&part, &json)?;
     Ok(("written", manifest))
 }
 
@@ -536,6 +646,154 @@ mod tests {
         assert!(!has_words(NO_WORDS.as_bytes()).unwrap());
         assert!(has_words(br#"<a:alto xmlns:a="x"><a:String CONTENT="w"/></a:alto>"#).unwrap());
         assert!(has_words(b"<alto><Layout></Wrong></alto>").is_err());
+    }
+
+    #[test]
+    fn a_file_with_no_word_is_wordless_only_when_it_is_a_whole_document() {
+        assert!(!has_words(b"<alto/>").unwrap());
+        for cut in [
+            "",
+            "  \n",
+            "<?xml version=\"1.0\"?>",
+            "<alto><Layout>",
+            "<!-- c -->",
+        ] {
+            assert!(has_words(cut.as_bytes()).is_err(), "{cut:?}");
+        }
+        // A word before the cut is still a word: the page is packed as it is.
+        assert!(has_words(b"<alto><String CONTENT=\"w\"/>").unwrap());
+    }
+
+    #[test]
+    fn an_empty_page_is_unreadable_and_absent_not_wordless() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            expect: Some(dir.path().join("expect.txt")),
+            ..options(dir.path())
+        };
+        std::fs::create_dir(&opts.archives).unwrap();
+        std::fs::write(dir.path().join("expect.txt"), "sn1_1900-01-02_ed-1_seq-1\n").unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", "")],
+        );
+        let m = run(&opts).unwrap().manifest.unwrap();
+        assert_eq!((m.pages, m.no_words, m.unreadable), (0, 0, 1));
+        assert_eq!((m.expected, m.absent), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn new_directories_are_synced_from_the_top_and_old_ones_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Mutex::new(Vec::new());
+        let note = |d: &Path| {
+            assert!(d.is_dir(), "{}", d.display());
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        };
+        let (out, packs) = (dir.path().join("out"), dir.path().join("out/packs"));
+        make_dirs_with(&packs, note).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [dir.path(), out.as_path(), out.as_path(), packs.as_path()]
+        );
+        seen.lock().unwrap().clear();
+        make_dirs_with(&packs, note).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        let index = out.join("index");
+        make_dirs_with(&index, note).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [out.as_path(), index.as_path()]);
+        let failed = make_dirs_with(&out.join("more"), |_| anyhow::bail!("no sync"));
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_published_file_has_its_directory_synced_after_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, name) = (dir.path().join(".a.part"), dir.path().join("a"));
+        std::fs::write(&part, b"x").unwrap();
+        let seen = Mutex::new(Vec::new());
+        publish_with(&part, &name, |d| {
+            // The sync comes after the name is there and the `.part` is gone.
+            assert!(name.is_file() && !part.exists());
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [dir.path()]);
+        // A directory that can't be synced fails the publish: the caller writes nothing after.
+        std::fs::write(&part, b"y").unwrap();
+        let other = dir.path().join("b");
+        assert!(publish_with(&part, &other, |_| anyhow::bail!("no sync")).is_err());
+        // A name that is taken is not replaced, and nothing is synced.
+        std::fs::write(&part, b"z").unwrap();
+        assert!(publish_with(&part, &name, |_| panic!("synced")).is_err());
+        assert_eq!(std::fs::read(&name).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_label_waits_for_both_directories_to_be_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            label: None,
+            ..options(dir.path())
+        };
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        assert_eq!(run(&opts).unwrap().packed, 1);
+        let (packs, index) = (opts.out.join("packs"), opts.out.join("index"));
+        let names = ["a_x_ver01.tar.bz2".to_owned()];
+        let label = |sync: &dyn Fn(&Path) -> anyhow::Result<()>| {
+            write_label_with(&opts, &packs, "t1", &names, &HashSet::new(), sync)
+        };
+        // The pack has its name, but its directory can't be synced: no label is written.
+        let failed = label(&|d| {
+            anyhow::ensure!(d != packs, "no sync");
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(!index.join("t1.idx").exists() && !index.join("t1.json").exists());
+        let seen = Mutex::new(Vec::new());
+        let note = |d: &Path| {
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        };
+        assert_eq!(label(&note).unwrap().0, "written");
+        assert_eq!(*seen.lock().unwrap(), [packs.as_path(), index.as_path()]);
+        // A manifest that is there is answered with only after the same syncs.
+        assert_eq!(label(&note).unwrap().0, "already");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert!(label(&|_| anyhow::bail!("no sync")).is_err());
+    }
+
+    #[test]
+    fn a_manifest_left_part_written_does_not_block_its_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        // What a run stopped while writing the manifest leaves: an index, and a cut-off
+        // manifest under its `.part` name only.
+        let index = opts.out.join("index");
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(index.join("t1.idx"), b"half").unwrap();
+        std::fs::write(index.join(".t1.json.part"), b"{\"format\": 1,").unwrap();
+        let s = run(&opts).unwrap();
+        assert_eq!(s.index.as_deref(), Some("written"));
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(index.join("t1.json")).unwrap()).unwrap();
+        assert_eq!(Some(m), s.manifest);
+        assert!(!index.join(".t1.json.part").exists());
+        assert_eq!(run(&opts).unwrap().index.as_deref(), Some("already"));
     }
 
     #[test]
@@ -696,6 +954,63 @@ mod tests {
         .unwrap();
         assert_eq!((s.packed, s.failed, s.changed), (0, 1, 1));
         assert_eq!(std::fs::read(&pack).unwrap(), before);
+        // No label covers the stale pack, with or without --allow-partial.
+        let s = run(&opts).unwrap();
+        assert_eq!(
+            s.index.as_deref(),
+            Some("not written: 1 archives have no pack")
+        );
+        let s = run(&Options {
+            label: Some("t2".into()),
+            allow_partial: true,
+            ..opts.clone()
+        })
+        .unwrap();
+        assert_eq!((s.failed, s.changed), (1, 1));
+        let m = s.manifest.unwrap();
+        assert_eq!((m.complete, m.archives, m.packs, m.pages), (false, 1, 0, 0));
+    }
+
+    #[test]
+    fn a_page_that_lost_its_hash_to_another_is_not_counted_as_there() {
+        // As if "loser" had the hash of "winner", the page the index holds.
+        let entry = |id: &str| pack::Entry {
+            hash: key_hash(id),
+            offset: 0,
+            length: 0,
+            pack: 0,
+            kind: KIND_LOC_ALTO,
+        };
+        let mut entries = vec![entry("winner"), entry("other")];
+        entries.sort_by_key(|e| e.hash);
+        let none = HashSet::new();
+        let unread = |_: &pack::Entry| -> Result<String, pack::PackError> {
+            panic!("no frame is read for a hash only one page has")
+        };
+        assert!(holds(&entries, &none, "winner", unread).unwrap());
+        assert!(!holds(&entries, &none, "missing", unread).unwrap());
+        let collided = HashSet::from([key_hash("winner")]);
+        assert!(holds(&entries, &collided, "other", unread).unwrap());
+        assert!(holds(&entries, &collided, "winner", |_| Ok("winner".into())).unwrap());
+        // The entry found for the loser's hash holds the winner.
+        assert!(!holds(&entries, &collided, "winner", |_| Ok("another".into())).unwrap());
+    }
+
+    #[test]
+    fn a_manifest_that_cant_be_read_stops_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        // Something at the manifest's name that reading fails on, and not as "not found".
+        std::fs::create_dir_all(opts.out.join("index/t1.json")).unwrap();
+        let err = run(&opts).unwrap_err();
+        assert!(format!("{err:#}").contains("t1.json"), "{err:#}");
+        assert!(!opts.out.join("index/t1.idx").exists());
     }
 
     #[test]

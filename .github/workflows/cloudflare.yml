@@ -38,7 +38,9 @@ jobs:
   # No credentials: a pull request's plan against Cloudflare would need the prod environment's token.
   check:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
+    # request stays on GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -52,7 +54,8 @@ jobs:
         run: |
           curl -fsSLo tf.zip "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
           echo "$TF_SHA256  tf.zip" | sha256sum -c -
-          unzip -q tf.zip terraform && sudo install terraform /usr/local/bin/
+          # Into the job's own bin directory: the on-prem runners have no sudo.
+          mkdir -p bin && unzip -q tf.zip terraform -d bin && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: terraform fmt -check -recursive
       - run: terraform init -backend=false -input=false
       - run: terraform validate

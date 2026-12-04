@@ -321,13 +321,31 @@ fn frame_id(pack: &File, entry: &Entry) -> Result<String, PackError> {
     String::from_utf8(id).map_err(|_| corrupt("a frame's id isn't UTF-8"))
 }
 
+/// The most bytes a frame takes for a document of `len` bytes: the id's
+/// length and the id, then zstd's worst case for the body.
+fn frame_bound(len: usize) -> usize {
+    zstd::zstd_safe::compress_bound(len).saturating_add(2 + MAX_ID_BYTES)
+}
+
 /// What [`merge`] left out.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MergeCount {
     /// Documents an earlier pack held that a later pack holds again.
     pub superseded: u64,
     /// Documents left out because another id in a later pack has their hash.
     pub collisions: u64,
+    /// The hashes of `collisions`: an entry with one of these may hold
+    /// another id than the one asked for ([`entry_id`] tells).
+    pub collided: Vec<u64>,
+}
+
+/// The id of the document `entry` points at, `entry.pack` being its place
+/// in `names` (pack files in `dir`): one short read.
+pub fn entry_id(dir: &Path, names: &[String], entry: &Entry) -> Result<String, PackError> {
+    let name = names
+        .get(usize::from(entry.pack))
+        .ok_or_else(|| corrupt("an entry's pack isn't in the list"))?;
+    frame_id(&File::open(dir.join(name))?, entry)
 }
 
 /// The entries of an index over `names` (pack files in `dir`), in that
@@ -357,6 +375,7 @@ pub fn merge(dir: &Path, names: &[String]) -> Result<(Vec<Entry>, MergeCount), P
                     count.superseded += 1;
                 } else {
                     count.collisions += 1;
+                    count.collided.push(e.hash);
                 }
                 *last = e;
             }
@@ -530,8 +549,9 @@ impl PackIndex {
             .packs
             .get(usize::from(entry.pack))
             .ok_or_else(|| corrupt("an entry's pack isn't in the index's list"))?;
-        // A compressed frame is never usefully larger than its document.
-        if entry.length as usize > max_bytes.saturating_add(MAX_ID_BYTES + 1024) {
+        // The most a frame of a document of `max_bytes` can be: zstd's
+        // bound for it, which grows with the size, and the id before it.
+        if entry.length as usize > frame_bound(max_bytes) {
             return Err(PackError::TooLarge(max_bytes));
         }
         let pack = File::open(self.dir.join(name))?;
@@ -652,6 +672,38 @@ mod tests {
         // As if "other" had p's hash.
         let entry = idx.find("p").unwrap().unwrap();
         assert_eq!(idx.read("other", &entry, 100).unwrap(), None);
+    }
+
+    #[test]
+    fn a_document_that_doesnt_compress_reads_at_its_own_size() {
+        // Bytes zstd can't shrink: the frame is larger than the document.
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let body: Vec<u8> = (0..300_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let id = "p".repeat(MAX_ID_BYTES);
+        let dir = tempfile::tempdir().unwrap();
+        pack(dir.path(), "a.pack", &[(&id, 1, &body)]);
+        let (idx, _) = index(dir.path(), &["a.pack"]);
+        let entry = idx.find(&id).unwrap().unwrap();
+        assert!(entry.length as usize > body.len() + 2 + MAX_ID_BYTES);
+        assert_eq!(
+            idx.read(&id, &entry, body.len()).unwrap(),
+            Some(body.clone())
+        );
+        assert!(matches!(
+            idx.read(&id, &entry, body.len() - 1),
+            Err(PackError::TooLarge(_))
+        ));
+        assert_eq!(
+            entry_id(dir.path(), &["a.pack".to_owned()], &entry).unwrap(),
+            id
+        );
     }
 
     #[test]
