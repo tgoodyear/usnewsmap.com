@@ -10,6 +10,11 @@ and writes one directory a maintainer can hash, compare and sign from:
     release.json                    the on-prem manifest's `release` and `worker` entries
     SHA256SUMS                      every file above
 
+`build-cuda` does the same for nvidia_cuda_8b on x86_64-pc-linux-gnu (#2314) from the llama.lock-pinned
+ubuntu-cuda-12.8-x64 archive, with libggml-cuda.so in place of libggml-vulkan.so, plus the CUDA
+runtime libraries (libcudart.so.12, libcublas.so.12, libcublasLt.so.12) from the pinned
+ubuntu-cuda-12.8-runtime-x64 archive. Its release.json also records that archive as `cuda_runtime`.
+
 `build-macos` does the same for arm64-apple-darwin (Apple GPU, Metal): the llama.lock-pinned
 macos-arm64 tarball's llama-server and dylibs (links copied as files), the locks, and the macOS
 native CI artifact's usnm_qwen, checked against the artifact's SHA256SUMS. It reproduces the
@@ -51,20 +56,36 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCK = ROOT / "boinc/apps/qwen/llama.lock"
 WEIGHTS = ROOT / "boinc/apps/qwen/weights.lock"
 DISK_POLICY = ROOT / "boinc/apps/qwen/disk-policy.json"
 LIBGOMP_LOCK = ROOT / "boinc/apps/qwen/libgomp.lock"
+VARIANTS = ROOT / "boinc/scripts/qwen_variants.toml"
+
+
+def _bundled(command):
+    """The plan classes whose qwen_variants.toml rows this script's `command` assembles (#2314)."""
+    with VARIANTS.open("rb") as stream:
+        rows = tomllib.load(stream)["variant"]
+    return tuple(dict.fromkeys(row["plan_class"] for row in rows if row["bundler"] == command))
+
+
 ASSET = "ubuntu-vulkan-x64"
 PLATFORM = "x86_64-pc-linux-gnu"
 # The llama.cpp source commit of each pinned tag (docs/boinc/apps/intel-gpu.md); a new pin is reviewed here.
 LLAMA_SOURCE = {"b8799": "e1a9a6dcbefccb4b864d9385ce8494f2a7f2ffcd",
                 "b12084": "f9448cddc48c129a4abc7ff9c2a84c2b4c101c61"}
-PLAN_CLASSES = ("nvidia_vulkan_2b", "nvidia_vulkan_6gb_8b", "nvidia_vulkan_8b", "intel_vulkan_8b", "amd_vulkan_8b")
+PLAN_CLASSES = _bundled("build")
 # amd_vulkan_8b (docs/boinc/apps/amd-gpu.md): the pinned runtime plus the native CI artifact's PCI
 # identity helper; on Windows, ggml-vulkan.dll is the identity-patched build and its receipt is signed too.
+# nvidia_cuda_8b on Linux (#2314): the pinned CUDA build and the CUDA runtime upstream publishes beside it.
+CUDA_ASSET = "ubuntu-cuda-12.8-x64"
+CUDA_RUNTIME_ASSET = "ubuntu-cuda-12.8-runtime-x64"
+CUDA_PLAN_CLASSES = _bundled("build-cuda")
+CUDA_RUNTIME = {"libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12"}
 AMD_PLAN_CLASS = "amd_vulkan_8b"
 AMD_HELPER = "usnm-amd-device-map"
 WIN_AMD_HELPER = "usnm-amd-device-map.exe"
@@ -76,7 +97,7 @@ BINARY = f"usnm_qwen_{PLATFORM}"
 # runtime unchanged; AMD's replaces only ggml-vulkan.dll and adds its PCI identity helper.
 WIN_ASSET = "win-vulkan-x64"
 WIN_PLATFORM = "windows_x86_64"
-WIN_PLAN_CLASSES = ("nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b", "intel_vulkan_8b", "amd_vulkan_8b")
+WIN_PLAN_CLASSES = _bundled("build-windows")
 WIN_BINARY = f"usnm_qwen_{WIN_PLATFORM}.exe"
 # From b12084, llama-server.exe is a launcher for llama-server-impl.dll and llama-common.dll, and the
 # OpenMP runtime is libomp.dll (b8799's libomp140.x86_64.dll).
@@ -93,7 +114,7 @@ WIN_REQUIRED = {"llama-server.exe", "llama-server-impl.dll", "llama-common.dll",
 # release, by name; the tarball's other files (other tools, versioned dylib aliases) stay out.
 MAC_ASSET = "macos-arm64"
 MAC_PLATFORM = "arm64-apple-darwin"
-MAC_PLAN_CLASSES = ("apple_gpu_8b", "apple_gpu_x08")
+MAC_PLAN_CLASSES = _bundled("build-macos")
 MAC_BINARY = f"usnm_qwen_{MAC_PLATFORM}"
 MAC_RUNTIME = {"llama-server", "libggml-base.0.dylib", "libggml-blas.0.dylib", "libggml-cpu.0.dylib",
                "libggml-metal.0.dylib", "libggml-rpc.0.dylib", "libggml.0.dylib", "libllama-common.0.dylib",
@@ -104,6 +125,8 @@ LIBRARY = re.compile(r"lib[A-Za-z0-9_-]+\.so(\.[0-9]+)*")
 REQUIRED = {"llama-server", "llama.LICENSE", "llama.lock", "weights.lock", "libggml.so", "libggml-base.so",
             "libggml-vulkan.so", "libllama.so", "libmtmd.so", "libllama-server-impl.so", "libllama-common.so.0",
             "libgomp.so.1", "libgomp.LICENSE"}
+# The CUDA bundle swaps the Vulkan backend for the CUDA one and adds the CUDA runtime it links.
+CUDA_REQUIRED = (REQUIRED - {"libggml-vulkan.so"}) | {"libggml-cuda.so"} | CUDA_RUNTIME
 
 
 def sha256(path):
@@ -246,6 +269,25 @@ def build(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_pat
     build_macos; otherwise the checkout's. `lock_path` overrides llama.lock (tests)."""
     if plan_class not in PLAN_CLASSES:
         raise ValueError(f"not a Linux Vulkan usnm_qwen plan class: {plan_class}")
+    return _build_linux(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_path, libgomp_lock,
+                        artifact)
+
+
+def build_cuda(archive, cuda_runtime, binary, source_commit, out, plan_class, libgomp_deb, lock_path=None,
+               libgomp_lock=LIBGOMP_LOCK):
+    """The Linux CUDA bundle (#2314): `build`'s, from the pinned CUDA archive, plus the CUDA runtime
+    libraries from the pinned runtime archive. The locks are the checkout's, so --binary must be built
+    from this commit, as for `build`."""
+    if plan_class not in CUDA_PLAN_CLASSES:
+        raise ValueError(f"not a Linux CUDA usnm_qwen plan class built here: {plan_class}")
+    return _build_linux(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_path, libgomp_lock,
+                        cuda_runtime=cuda_runtime)
+
+
+def _build_linux(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_path, libgomp_lock,
+                 artifact=None, cuda_runtime=None):
+    cuda = cuda_runtime is not None
+    asset_key = CUDA_ASSET if cuda else ASSET
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("--source-commit must be the 40-hex commit the binary was built from")
     if (artifact is not None) != (plan_class == AMD_PLAN_CLASS):
@@ -258,11 +300,17 @@ def build(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_pat
         lock_path = artifact / "llama.lock" if artifact is not None else LOCK
     weights = artifact / "weights.lock" if artifact is not None else WEIGHTS
     lock = json.loads(Path(lock_path).read_text())
-    asset = lock["assets"][ASSET]
-    if lock["tag"] not in LLAMA_SOURCE or asset["file"] != f"llama-{lock['tag']}-bin-{ASSET}.tar.gz":
+    asset = lock["assets"][asset_key]
+    if lock["tag"] not in LLAMA_SOURCE or asset["file"] != f"llama-{lock['tag']}-bin-{asset_key}.tar.gz":
         raise ValueError("llama.lock pins a runtime this script has not reviewed")
     if Path(archive).name != asset["file"] or sha256(archive) != asset["sha256"]:
         raise ValueError(f"{archive} is not the llama.lock-pinned {asset['file']}")
+    if cuda:
+        cuda_asset = lock["assets"][CUDA_RUNTIME_ASSET]
+        if cuda_asset["file"] != f"cudart-llama-{lock['tag']}-bin-{CUDA_ASSET}.tar.gz":
+            raise ValueError("llama.lock pins a CUDA runtime this script has not reviewed")
+        if Path(cuda_runtime).name != cuda_asset["file"] or sha256(cuda_runtime) != cuda_asset["sha256"]:
+            raise ValueError(f"{cuda_runtime} is not the llama.lock-pinned {cuda_asset['file']}")
     library, notice, _ = libgomp_from_deb(libgomp_deb, libgomp_lock)
     out = Path(out)
     out.mkdir()
@@ -271,11 +319,26 @@ def build(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_pat
     (extra / "libgomp.so.1").write_bytes(library)
     (extra / "libgomp.so.1").chmod(0o644)
     (extra / "libgomp.LICENSE").write_text(notice)
+    archive_required = None
+    if cuda:
+        archive_required = CUDA_REQUIRED - CUDA_RUNTIME - {"llama.lock", "weights.lock", "libgomp.so.1",
+                                                           "libgomp.LICENSE"}
     with tarfile.open(archive, "r:gz") as packed:
-        for logical, member in sorted(runtime_members(packed, f"llama-{lock['tag']}/").items()):
+        for logical, member in sorted(runtime_members(packed, f"llama-{lock['tag']}/",
+                                                      required=archive_required).items()):
             with packed.extractfile(member) as source, open(extra / logical, "wb") as target:
                 shutil.copyfileobj(source, target)
             (extra / logical).chmod(0o755 if logical == "llama-server" else 0o644)
+    if cuda:
+        with tarfile.open(cuda_runtime, "r:gz") as packed:
+            members = runtime_members(packed, f"cudart-llama-{lock['tag']}-bin-{CUDA_ASSET}/",
+                                      lambda name: name if name in CUDA_RUNTIME else None, CUDA_RUNTIME)
+            for logical, member in sorted(members.items()):
+                if (extra / logical).exists():
+                    raise ValueError(f"{logical} is in both CUDA archives")
+                with packed.extractfile(member) as source, open(extra / logical, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                (extra / logical).chmod(0o644)
     shutil.copyfile(lock_path, extra / "llama.lock")
     shutil.copyfile(weights, extra / "weights.lock")
     if artifact is not None:
@@ -302,6 +365,9 @@ def build(archive, binary, source_commit, out, plan_class, libgomp_deb, lock_pat
         "runtime": {"repository": lock["repository"], "tag": lock["tag"], "file": asset["file"],
                     "sha256": asset["sha256"], "source_commit": llama},
     }
+    if cuda:
+        release["cuda_runtime"] = {"repository": lock["repository"], "tag": lock["tag"],
+                                   "file": cuda_asset["file"], "sha256": cuda_asset["sha256"]}
     (out / "release.json").write_text(json.dumps(release, indent=2, sort_keys=True) + "\n")
     write_sums(out, [BINARY, "release.json", *(f"extra/{name}" for name in names)])
     return release
@@ -484,10 +550,19 @@ def build_macos(archive, artifact, source_commit, out, plan_class, lock_path=Non
 def layout(release):
     """(binary name, required extras) of a release.json's platform and plan class."""
     amd = release["release"].get("plan_class") == AMD_PLAN_CLASS
+    if "cuda_runtime" in release and release["release"]["platform"] != PLATFORM:
+        raise ValueError("release.json's plan class and CUDA runtime do not agree")
     if release["release"]["platform"] == WIN_PLATFORM:
         return WIN_BINARY, WIN_REQUIRED | ({WIN_AMD_HELPER, AMD_RECEIPT} if amd else set())
     if release["release"]["platform"] == MAC_PLATFORM:
         return MAC_BINARY, MAC_REQUIRED
+    # The plan class decides the layout; CUDA runtime metadata must agree with it, so a
+    # Vulkan bundle labelled CUDA (or the reverse) fails instead of passing the other's check.
+    cuda = release["release"].get("plan_class") in CUDA_PLAN_CLASSES
+    if cuda != ("cuda_runtime" in release):
+        raise ValueError("release.json's plan class and CUDA runtime do not agree")
+    if cuda:
+        return BINARY, CUDA_REQUIRED
     return BINARY, REQUIRED | ({AMD_HELPER} if amd else set())
 
 
@@ -556,6 +631,16 @@ def main(argv=None):
     make.add_argument("--artifact", type=Path,
                       help="amd_vulkan_8b only: the unpacked boinc-native-x86_64-pc-linux-gnu CI artifact of "
                            "--source-commit, whose usnm_qwen --binary must be and whose usnm-amd-device-map is bundled")
+    cud = commands.add_parser("build-cuda")
+    cud.add_argument("--archive", type=Path, required=True, help="the llama.lock-pinned ubuntu-cuda-12.8-x64 tarball")
+    cud.add_argument("--cuda-runtime", type=Path, required=True,
+                     help="the llama.lock-pinned ubuntu-cuda-12.8-runtime-x64 (cudart) tarball")
+    cud.add_argument("--binary", type=Path, required=True)
+    cud.add_argument("--source-commit", required=True)
+    cud.add_argument("--plan-class", required=True, choices=CUDA_PLAN_CLASSES)
+    cud.add_argument("--out", type=Path, required=True)
+    cud.add_argument("--libgomp-deb", type=Path, required=True,
+                     help="the libgomp.lock-pinned libgomp1 package (boinc/apps/qwen/libgomp.lock url)")
     win = commands.add_parser("build-windows")
     win.add_argument("--archive", type=Path, required=True, help="the llama.lock-pinned win-vulkan-x64 zip")
     win.add_argument("--artifact", type=Path, required=True,
@@ -582,6 +667,11 @@ def main(argv=None):
         if args.command == "build":
             release = build(args.archive, args.binary, args.source_commit, args.out, args.plan_class,
                             args.libgomp_deb, artifact=args.artifact)
+            print(f"{release['worker']['sha256']}  {args.out / BINARY}")
+            print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
+        elif args.command == "build-cuda":
+            release = build_cuda(args.archive, args.cuda_runtime, args.binary, args.source_commit, args.out,
+                                 args.plan_class, args.libgomp_deb)
             print(f"{release['worker']['sha256']}  {args.out / BINARY}")
             print(f"{len(release['worker']['extra_files'])} extra files; see {args.out / 'SHA256SUMS'}")
         elif args.command == "build-windows":
