@@ -55,6 +55,13 @@ GUARD_STATUSES = ("match", "maintenance", "drift", "unknown")
 HANDOFF_R2_STATUSES = ("ok", "failed", "unknown")
 HANDOFF_R2_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
+# The plan policy against the newest native cohort journal (#1715): native-qwen-cohort.php writes a
+# record to <project>/ops-issue-559/native-cohort before each policy change, with the classes the
+# change leaves generally admitted.
+ADMISSION_JOURNAL = "ops-issue-559/native-cohort"
+ADMISSION_STATUSES = ("match", "closed", "unknown")
+MAX_ADMISSION_JOURNALS = 200000
+MAX_ADMISSION_CLASSES = 16
 SYSTEMD_FAILURE_FIELDS = {
     # UNIT_FAILURE_RESULT and UNIT_FAILED (failed start job), not free-text messages.
     "d9b373ed55a64feb8242e02dbe79a49c": "UNIT_RESULT",
@@ -659,6 +666,17 @@ def valid(document, now, kind):
                 raise ValueError("invalid handoff R2 copy")
             if copy["finished_at"] is not None and natural(copy["finished_at"]) > now:
                 raise ValueError("handoff R2 copy from the future")
+        if "general_admission" in document:
+            record = document["general_admission"]
+            if (not isinstance(record, dict) or set(record) != {"status", "reason", "plan_classes"}
+                    or record["status"] not in ADMISSION_STATUSES
+                    or not isinstance(record["reason"], str) or not NAME.fullmatch(record["reason"])
+                    or not isinstance(record["plan_classes"], list)
+                    or len(record["plan_classes"]) > MAX_ADMISSION_CLASSES
+                    or any(not isinstance(name, str) or not NAME.fullmatch(name)
+                           for name in record["plan_classes"])
+                    or (record["status"] == "closed") != bool(record["plan_classes"])):
+                raise ValueError("invalid general admission")
     if kind == "client":
         if (natural(document["host_id"]) == 0 or not isinstance(document["versions"], list)
                 or len(document["versions"]) > 256
@@ -860,6 +878,54 @@ def feeder_allocation(guard, project, container=None, container_project="/projec
         return dict(GUARD_UNAVAILABLE)
 
 
+def general_admission(project, plans):
+    """A class the cohort journal means to be generally admitted that `plans` (the policy just
+    read) bounds or lacks: a closure nothing journalled (#1715), as when a policy refresh from an
+    older image dropped Intel's admission. The newest record's `general_intent` carries every
+    class a journalled change opened and no journalled change has closed since, so an unrelated
+    later window (the refill journals them all day) does not hide the closure, and a journalled
+    window or stop that itself closes a class takes it off the list. A record from before the
+    field has only `general_admission`, the classes its own change left admitted. No journal yet
+    is a match. A journal that can't be listed, read or understood is unknown, never the server
+    source's failure."""
+    def unknown(reason):
+        return {"status": "unknown", "reason": reason, "plan_classes": []}
+
+    directory = Path(project) / ADMISSION_JOURNAL
+    newest = None
+    try:
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > MAX_ADMISSION_JOURNALS:
+                    return unknown("journal_too_large")
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                key = (entry.stat(follow_symlinks=False).st_mtime_ns, entry.name)
+                if newest is None or key > newest:
+                    newest = key
+    except FileNotFoundError:
+        return {"status": "match", "reason": "no_journal", "plan_classes": []}
+    except OSError:
+        return unknown("journal_unreadable")
+    if newest is None:
+        return {"status": "match", "reason": "no_journal", "plan_classes": []}
+    try:
+        record = json.loads(read_file(directory / newest[1]))
+        admitted = record["general_intent"] if "general_intent" in record else record["general_admission"]
+        if (not isinstance(admitted, list) or len(admitted) > MAX_ADMISSION_CLASSES
+                or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in admitted)):
+            raise ValueError("invalid journal record")
+    except OSError:
+        return unknown("journal_unreadable")
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return unknown("journal_invalid")
+    closed = sorted(name for name in set(admitted)
+                    if name not in plans or "min_wu_id" in plans[name] or "max_wu_id" in plans[name])
+    if closed:
+        return {"status": "closed", "reason": "closed_without_journal", "plan_classes": closed}
+    return {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+
+
 def inventory(project, container=None, container_project="/project/usnmocr"):
     """The PHP database inventory, or SourceFailed with the stage that failed."""
     command = ["php", "-r", PHP]
@@ -917,7 +983,7 @@ def handoff_r2_copy(status_file):
 
 
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
-           cohort_unit=None, cohort_timer=None, handoff_r2_status=None):
+           cohort_unit=None, cohort_timer=None, handoff_r2_status=None, admission_journal=False):
     # PHP validates config in its own namespace; only inventory crosses the container boundary.
     # Each stage's failure is its own fixed code (SERVER_FAILURES), so a failing minute says where.
     with stage("policy_unreadable"):
@@ -956,6 +1022,8 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
     data |= {"plans": plans, "enabled_until": enabled_until}
     if feeder_guard:
         data["feeder_allocation"] = feeder_allocation(feeder_guard, project, container, container_project)
+    if admission_journal:
+        data["general_admission"] = general_admission(project, plans)
     if cohort_unit:
         data["cohort"] = cohort(cohort_unit, cohort_timer or cohort_unit.rsplit(".", 1)[0] + ".timer")
     if handoff_r2_status:
@@ -2350,6 +2418,10 @@ def collect(config):
     guarded = config.get("feeder_allocation", False)
     if type(guarded) is not bool:
         raise ValueError("feeder_allocation must be true or false")
+    # Opt-in (#1715): a class the newest cohort journal left generally admitted and the policy bounds.
+    journalled = config.get("general_admission", False)
+    if type(journalled) is not bool:
+        raise ValueError("general_admission must be true or false")
     # Opt-in (#1441): judge usnm_qwen by the native cohort controller's admissions,
     # from the server source's cohort record, instead of by workunit creation.
     admission = config.get("qwen_admission", False)
@@ -2520,6 +2592,10 @@ def collect(config):
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["handoff_r2_copy"] = documents.get("server", {}).get(
             "handoff_r2_copy", {"status": "unknown", "reason": reason, "finished_at": None})
+    if journalled:
+        reason = "not_reported" if "server" in documents else "server_unavailable"
+        facts["general_admission"] = documents.get("server", {}).get(
+            "general_admission", {"status": "unknown", "reason": reason, "plan_classes": []})
     if "controller" in documents:
         facts["tick"] = documents["controller"]["tick"]
         # Present only when the controller source runs with --discover-plans (#1690), and
@@ -2571,6 +2647,9 @@ def main(argv=None):
     p.add_argument("--container-project", default="/project/usnmocr")
     p.add_argument("--feeder-guard", help="The image's feeder-slot-guard.py, run read-only (as boincadm in "
                    "--container) and reported as feeder_allocation")
+    p.add_argument("--admission-journal", action="store_true",
+                   help="Compare the plan policy with the newest native cohort journal under --project "
+                   "(ops-issue-559/native-cohort), reported as general_admission")
     p.add_argument("--cohort-unit", help="The native Qwen cohort controller's oneshot unit, read-only "
                    "(journal and systemctl show), reported as cohort for usnm_qwen_no_work")
     p.add_argument("--handoff-r2-status", type=Path, help="The hand-off R2 copy's status file (such as "
@@ -2617,7 +2696,8 @@ def main(argv=None):
         if args.source == "server":
             result.update(server(args.project, args.window_env, args.container, args.container_project,
                                  args.feeder_guard, args.cohort_unit,
-                                 handoff_r2_status=args.handoff_r2_status))
+                                 handoff_r2_status=args.handoff_r2_status,
+                                 admission_journal=args.admission_journal))
         elif args.source == "client":
             session = args.output.with_name(args.output.stem + ".session.json")
             client_deadline = time.monotonic() + CLIENT_BUDGET_S

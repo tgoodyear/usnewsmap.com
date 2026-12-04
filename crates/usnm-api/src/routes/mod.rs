@@ -6,6 +6,7 @@ mod hits;
 pub(crate) mod layout;
 pub(crate) use hits::ocr_for_hit;
 mod meta;
+mod scan_image;
 mod search_report;
 mod titles;
 mod word_feedback;

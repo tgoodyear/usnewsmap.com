@@ -36,13 +36,54 @@ const MERGE_CONCURRENCY: u32 = 1;
 /// Lines of the writer's output kept for error messages.
 const TAIL_LINES: usize = 50;
 
-/// The last lines of the writer node's output, ANSI colors removed.
+/// The last lines of the writer node's output, ANSI colors removed, and,
+/// with `USNM_WRITER_LOG_DIR`, a file that keeps all of it.
 #[derive(Clone, Default)]
-pub struct Tail(Arc<Mutex<VecDeque<String>>>);
+pub struct Tail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    file: Option<Arc<Mutex<std::fs::File>>>,
+}
 
 impl Tail {
+    /// A tail that also appends every line to a new `writer-<port>-*.log` in
+    /// `dir`, whatever its level. The node's output otherwise survives only
+    /// as these last lines and what `forward` passes to `tracing`, which a
+    /// failed test's output may not include (#1664): CI sets the variable for
+    /// the pipeline suite and uploads the directory when the suite fails.
+    fn with_file(dir: &Path, port: u16) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating USNM_WRITER_LOG_DIR {}", dir.display()))?;
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("writer-{port}-"))
+            .suffix(".log")
+            .tempfile_in(dir)
+            .and_then(|f| f.keep().map_err(|e| e.error))
+            .with_context(|| format!("creating a writer log in {}", dir.display()))?;
+        tracing::info!(file = %path.display(), "keeping the writer's output");
+        Ok(Self {
+            lines: Arc::default(),
+            file: Some(Arc::new(Mutex::new(file))),
+        })
+    }
+
+    /// A line for the kept file only: which run of the process the lines
+    /// after it belong to.
+    fn note(&self, text: &str) {
+        if let Some(file) = &self.file {
+            use std::io::Write;
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            // Best effort: a full disk must not fail the release.
+            let _ = writeln!(f, "==== {text}");
+        }
+    }
+
     fn push(&self, line: String) {
-        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = &self.file {
+            use std::io::Write;
+            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(f, "{line}");
+        }
+        let mut t = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         if t.len() == TAIL_LINES {
             t.pop_front();
         }
@@ -50,7 +91,7 @@ impl Tail {
     }
 
     pub fn lines(&self) -> Vec<String> {
-        let t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let t = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         t.iter().cloned().collect()
     }
 }
@@ -433,6 +474,15 @@ impl WriterProcess {
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", self.bin.display()))?;
+        let pid = child.id();
+        // Before the readers start, so every line of this run follows its
+        // marker. The thread is the test's name, when a test's own thread
+        // starts the node.
+        self.tail.note(&format!(
+            "writer run started: pid {}, thread {}",
+            pid.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
         let mut readers = Vec::new();
         if let Some(out) = child.stdout.take() {
             readers.push(forward(out, false, self.tail.clone(), self.events.clone()));
@@ -440,7 +490,6 @@ impl WriterProcess {
         if let Some(err) = child.stderr.take() {
             readers.push(forward(err, true, self.tail.clone(), self.events.clone()));
         }
-        let pid = child.id();
         let kill = Arc::new(tokio::sync::Notify::new());
         let (supervisor, exit) = supervise(
             child,
@@ -646,7 +695,10 @@ impl QuickwitNode {
         }
         let config_path = work_dir.join("writer.yaml");
         std::fs::write(&config_path, config)?;
-        let tail = Tail::default();
+        let tail = match std::env::var_os("USNM_WRITER_LOG_DIR") {
+            Some(dir) => Tail::with_file(Path::new(&dir), port)?,
+            None => Tail::default(),
+        };
         let events = Arc::new(NodeEvents::default());
         let url = format!("http://127.0.0.1:{port}");
         let process = Arc::new(WriterProcess {
@@ -871,6 +923,46 @@ mod tests {
         assert_eq!(lines.len(), TAIL_LINES);
         assert_eq!(lines[0], "3");
         assert_eq!(lines[TAIL_LINES - 1], (TAIL_LINES + 2).to_string());
+    }
+
+    #[test]
+    fn a_kept_file_has_every_line_and_each_run_s_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let t = Tail::with_file(&logs, 7280).unwrap();
+        t.note("writer run started: pid 1, thread a_test");
+        for i in 0..TAIL_LINES + 3 {
+            t.clone().push(format!("line {i}"));
+        }
+        t.note("writer run started: pid 2, thread a_test");
+        t.push("after the restart".into());
+        assert_eq!(t.lines().len(), TAIL_LINES);
+        let files: Vec<_> = std::fs::read_dir(&logs)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("writer-7280-") && name.ends_with(".log"),
+            "{name}"
+        );
+        let kept: Vec<String> = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(kept.len(), TAIL_LINES + 6);
+        assert_eq!(kept[0], "==== writer run started: pid 1, thread a_test");
+        assert_eq!(kept[1], "line 0");
+        assert_eq!(
+            kept[TAIL_LINES + 4],
+            "==== writer run started: pid 2, thread a_test"
+        );
+        assert_eq!(kept[TAIL_LINES + 5], "after the restart");
+        // A second node on the same port gets its own file.
+        Tail::with_file(&logs, 7280).unwrap().push("other".into());
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 2);
     }
 
     #[test]

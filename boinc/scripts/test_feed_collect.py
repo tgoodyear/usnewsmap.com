@@ -1503,7 +1503,7 @@ class CollectionTests(unittest.TestCase):
             with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
                 C.main(["server", "--project", folder, "--window-env", folder, "--output",
                         str(Path(folder) / "server.json"), "--handoff-r2-status", str(status)])
-            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status})
+            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status, "admission_journal": False})
 
     def test_handoff_r2_copy_is_opt_in_and_invalid_records_fail_the_server_source(self):
         docs = self.documents()
@@ -1533,6 +1533,118 @@ class CollectionTests(unittest.TestCase):
             for value in ("yes", 1, None):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     C.collect(config | {"handoff_r2_copy": value})
+
+    def test_general_admission_is_opt_in_and_invalid_reports_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        journalled = config | {"general_admission": True}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("general_admission", C.collect(config))
+            self.assertEqual(C.collect(journalled)["general_admission"]["reason"], "not_reported")
+            report = {"status": "closed", "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]}
+            docs["/server"]["general_admission"] = report
+            self.assertEqual(C.collect(journalled)["general_admission"], report)
+            self.assertNotIn("general_admission", C.collect(config))
+            for bad in (report | {"status": "open"}, report | {"reason": "a b"}, report | {"plan_classes": [3]},
+                        report | {"plan_classes": "intel_vulkan_8b"}, report | {"plan_classes": []},
+                        report | {"status": "match"}, report | {"extra": 1}, "closed"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["general_admission"] = bad
+                    facts = C.collect(journalled)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["general_admission"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"general_admission": value})
+
+    def test_a_class_the_newest_journal_left_general_and_the_policy_bounds_is_closed(self):
+        # #1715: on 9 Nov 2026 a refresh from an older image rebuilt intel_vulkan_8b closed
+        # (min_wu_id 2, max_wu_id 1) a day after --general opened it, and nothing recorded it.
+        open_plans = {"nvidia_vulkan_8b": {"name": "nvidia_vulkan_8b"},
+                      "intel_vulkan_8b": {"name": "intel_vulkan_8b"},
+                      "amd_vulkan_8b": {"name": "amd_vulkan_8b", "min_wu_id": "2", "max_wu_id": "1"}}
+        refreshed = open_plans | {"intel_vulkan_8b": {"name": "intel_vulkan_8b", "min_wu_id": "2", "max_wu_id": "1"}}
+        match = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        with fixture() as root:
+            self.assertEqual(C.general_admission(root, refreshed),
+                             {"status": "match", "reason": "no_journal", "plan_classes": []})
+            journal = root / C.ADMISSION_JOURNAL
+            journal.mkdir(parents=True)
+            self.assertEqual(C.general_admission(root, refreshed)["reason"], "no_journal")
+
+            def write(name, admitted, at, mode="general"):
+                (journal / name).write_text(json.dumps({
+                    "plan_class": "intel_vulkan_8b", "admission_mode": mode, "general_admission": admitted,
+                    "original_xml": "<plan_classes/>"}))
+                os.utime(journal / name, (at, at))
+
+            write("b.json", ["nvidia_vulkan_8b", "intel_vulkan_8b"], 200)
+            write("z.json", ["nvidia_vulkan_8b"], 100)  # older, though its name sorts last
+            self.assertEqual(C.general_admission(root, open_plans), match)
+            closed = {"status": "closed", "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]}
+            self.assertEqual(C.general_admission(root, refreshed), closed)
+            # Only an upper or a lower bound, or the class gone from the policy, is closed too.
+            for plan in ({"name": "intel_vulkan_8b", "max_wu_id": "9"}, {"name": "intel_vulkan_8b", "min_wu_id": "9"}):
+                self.assertEqual(C.general_admission(root, open_plans | {"intel_vulkan_8b": plan}), closed)
+            self.assertEqual(C.general_admission(root, {"nvidia_vulkan_8b": {}}), closed)
+            self.assertEqual(C.general_admission(root, {})["plan_classes"], ["intel_vulkan_8b", "nvidia_vulkan_8b"])
+            # A journalled window or stop for the class is the newest record and no longer lists it.
+            write("a.json", ["nvidia_vulkan_8b"], 300, "closed")
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            # The tool's general_intent wins over that record's own general_admission: a window
+            # for another class journalled after the refresh closed Intel still means Intel open.
+            (journal / "c.json").write_text(json.dumps({
+                "plan_class": "amd_vulkan_8b", "admission_mode": "bounded", "general_admission": ["nvidia_vulkan_8b"],
+                "general_intent": ["intel_vulkan_8b", "nvidia_vulkan_8b"], "original_xml": "<plan_classes/>"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), closed)
+            self.assertEqual(C.general_admission(root, open_plans), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": ["intel_vulkan_8b"], "general_intent": []}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": [], "general_intent": "intel_vulkan_8b"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed)["reason"], "journal_invalid")
+            (journal / "c.json").unlink()
+            # Other files, directories and symlinks in the journal directory are not records.
+            (journal / "notes.txt").write_text("x")
+            (journal / "d.json").mkdir()
+            (journal / "link.json").symlink_to(journal / "b.json")
+            for name in ("notes.txt", "d.json"):
+                os.utime(journal / name, (900, 900))
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            for at, text in ((400, "{"), (500, "[]"), (600, '{"general_admission": "intel_vulkan_8b"}'),
+                             (700, '{"general_admission": ["a b"]}'), (800, '{"admission_mode": "general"}')):
+                (journal / "bad.json").write_text(text)
+                os.utime(journal / "bad.json", (at, at))
+                self.assertEqual(C.general_admission(root, open_plans),
+                                 {"status": "unknown", "reason": "journal_invalid", "plan_classes": []})
+            with patch.object(C, "MAX_ADMISSION_JOURNALS", 2):
+                self.assertEqual(C.general_admission(root, open_plans)["reason"], "journal_too_large")
+            with patch.object(C.os, "scandir", side_effect=PermissionError):
+                self.assertEqual(C.general_admission(root, open_plans),
+                                 {"status": "unknown", "reason": "journal_unreadable", "plan_classes": []})
+
+    def test_php_server_reports_general_admission_only_when_asked(self):
+        with server_fixture() as root:
+            output = root / "status.json"
+            args = ["server", "--project", str(root), "--window-env", str(root / "window.env"),
+                    "--output", str(output)]
+            self.assertEqual(C.main(args), 0)
+            self.assertNotIn("general_admission", json.loads(output.read_text()))
+            self.assertEqual(C.main(args + ["--admission-journal"]), 0)
+            self.assertEqual(json.loads(output.read_text())["general_admission"],
+                             {"status": "match", "reason": "no_journal", "plan_classes": []})
+            journal = root / C.ADMISSION_JOURNAL
+            journal.mkdir(parents=True)
+            (journal / "a.json").write_text(json.dumps({"general_admission": ["not_in_this_policy"]}))
+            self.assertEqual(C.main(args + ["--admission-journal"]), 0)
+            document = json.loads(output.read_text())
+            self.assertEqual(document["general_admission"], {
+                "status": "closed", "reason": "closed_without_journal", "plan_classes": ["not_in_this_policy"]})
+            self.assertEqual(C.fresh(document | {"observed_at": NOW}, NOW, "server")["general_admission"],
+                             document["general_admission"])
 
     def test_a_paused_own_client_is_zero_idle_capacity_not_unknown(self):
         docs = self.documents()

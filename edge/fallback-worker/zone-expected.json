@@ -1,4 +1,7 @@
 {
+  "access_required": [
+    "phoenix.usnewsmap.com"
+  ],
   "custom_domains": {
     "check.usnewsmap.com": "usnm-check",
     "healthcheck.usnewsmap.com": "usnm-fallback",

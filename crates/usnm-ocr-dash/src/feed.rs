@@ -15,11 +15,12 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, #1898, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 10] = [
+const OPTIONAL_CHECKS: [&str; 11] = [
     "feeder_allocation",
+    "general_admission",
     "controller_cap",
     "ownership_conflict",
     "controller_progress",
@@ -117,6 +118,8 @@ pub struct Check {
     pub reason: Option<String>,
     pub seconds: Option<f64>,
     pub app_ids: Option<Vec<u64>>,
+    /// general_admission (#1715): the classes closed with no cohort journal of it.
+    pub plan_classes: Option<Vec<String>>,
     /// controller_tick (#1698): runs in a row that failed with the same error; sticky at 3.
     pub same_error_in_a_row: Option<u64>,
     pub sticky: Option<bool>,
@@ -306,6 +309,17 @@ mod tests {
         let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
         assert_eq!(view.checks.len(), CHECKS.len() + 1);
         assert_eq!(view.checks[CHECKS.len()].app_ids, Some(vec![3, 7]));
+        // #1715: a class closed with no cohort journal of it.
+        let mut value = document(now.timestamp());
+        value["checks"].as_array_mut().unwrap().push(json!({
+            "code": "general_admission", "state": "firing", "duration_s": 660, "threshold_s": 600,
+            "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]
+        }));
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(
+            view.checks[CHECKS.len()].plan_classes,
+            Some(vec!["intel_vulkan_8b".to_string()])
+        );
         // #1698: the controller's signal checks, and a cause on an unknown check.
         let mut value = document(now.timestamp());
         let checks = value["checks"].as_array_mut().unwrap();

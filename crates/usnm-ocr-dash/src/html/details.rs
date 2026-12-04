@@ -255,6 +255,14 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                     (measure, reason) => measure.or(reason),
                 }
             }
+            "general_admission" => check.reason.as_ref().map(|reason| {
+                let classes = check.plan_classes.as_deref().unwrap_or_default();
+                if classes.is_empty() {
+                    reason.clone()
+                } else {
+                    format!("{reason}: {}", classes.join(", "))
+                }
+            }),
             "feeder_allocation" => check.reason.as_ref().map(|reason| {
                 let ids = check.app_ids.as_deref().unwrap_or_default();
                 if ids.is_empty() {
