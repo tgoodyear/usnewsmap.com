@@ -1093,10 +1093,7 @@ async fn pg_fetch_a_pass_never_claims_again_what_it_is_putting_back() {
             job
         })
         .collect();
-    assert_eq!(
-        PgJobs::add(&producer, &queue, &jobs).await.unwrap(),
-        JOBS
-    );
+    assert_eq!(PgJobs::add(&producer, &queue, &jobs).await.unwrap(), JOBS);
     let opts = QueueOptions {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
