@@ -126,14 +126,16 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             )))
         }
     };
-    if want == Want::Loc && state.loc_alto.is_none() {
-        return Err(ApiError::Unsupported(
-            "`source=loc` (this replica holds no copy of LoC's ALTO)".to_owned(),
-        ));
-    }
-    // One snapshot for the whole request.
+    // One snapshot for the whole request, and the index of LoC's ALTO that
+    // its version is served with.
     let snap = state.snapshot.load_full();
     let release = snap.refdata.version().to_owned();
+    let loc_alto = snap.loc_alto.get();
+    if want == Want::Loc && loc_alto.is_none() {
+        return Err(ApiError::Unsupported(format!(
+            "`source=loc` (this replica holds no copy of LoC's ALTO for the release `{release}`)"
+        )));
+    }
     if let Some(asked) = params.get("release") {
         if asked != release {
             return Err(ApiError::NotFound(format!(
@@ -157,7 +159,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
     // not the first list has it.
     let latin = id.source() == Source::Loc && snap.refdata.ja_latin.contains_key(id.local());
     let ours = || layout::stored(state, raw_id, no_reading);
-    let text = match (want, &engine, &state.loc_alto) {
+    let text = match (want, &engine, &loc_alto) {
         (Want::Ours, ..) => Text::Ours(ours().await?),
         (Want::Loc, _, Some(index)) => {
             Text::Loc(loc_page(index, &id).await?.ok_or_else(|| no_loc(&id))?)

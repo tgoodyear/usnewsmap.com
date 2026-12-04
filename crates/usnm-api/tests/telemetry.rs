@@ -476,6 +476,7 @@ async fn mcp_requests_keep_route_and_served_version_metadata() {
             refdata: updated,
             backend: Arc::new(fixture_backend()),
             congress_dropped: false,
+            loc_alto: Default::default(),
         }));
     };
     let (response, ()) = tokio::join!(

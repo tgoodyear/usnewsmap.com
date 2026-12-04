@@ -296,6 +296,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
         refdata: rd,
         backend: Arc::new(fixture_backend()),
         congress_dropped: false,
+        loc_alto: Default::default(),
     }));
     // The old ETag no longer matches, and the body has the engine.
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(old)).await;

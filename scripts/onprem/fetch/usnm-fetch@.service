@@ -1,0 +1,60 @@
+# The fetch service (#1413): one pass over the queue named by the instance
+# (`usnm-fetch@<queue>.service`), started by usnm-fetch@<queue>.timer.
+# `usnm-ocr-worker fetch run` claims jobs in priority order, asks each host
+# only inside its policy and its budget in the database, and exits when the
+# queue is empty or a limit ends the pass. The timer starts the next pass; it
+# never starts a second one beside a pass that is still running.
+#
+# A pass that could not keep its claims, or could not reach the database,
+# exits non-zero and the unit fails. It is not restarted: the next timer
+# start is the retry, and the jobs it held become claimable when their
+# claims expire.
+#
+# Not enabled by anything in this repository: README.md here.
+#
+# Settings in /etc/usnm/fetch.env (never committed; install.sh writes its
+# names), and for one queue only in /etc/usnm/fetch-queue-<queue>.env (a
+# name no queue can make into fetch.env or the alert check's file):
+#   USNM_FETCH_DB          postgres://<host>:<port>/<db>?user=fetch_service&sslcert=..&sslkey=..&sslrootcert=..
+#   USNM_FETCH_EGRESS      a name for the address requests leave from
+#   USNM_FETCH_OWNER       this fetcher's name; no two hosts may share one
+#   USNM_FETCH_PART_DIR    where partial downloads go
+#   USNM_FETCH_OUT         the filesystem the free-space floor is measured on
+#   USNM_FETCH_DEST_ROOTS  the directory jobs may be written under
+# A finished download gets its name by hard link from the part directory, so
+# the part directory is inside the one root: systemd mounts each writable
+# path apart, and a link can't cross mounts.
+# The directory it may write is in the drop-in install.sh writes
+# (usnm-fetch@.service.d/paths.conf): with ProtectSystem=strict and no
+# ReadWritePaths, a pass can write nowhere.
+[Unit]
+Description=usnewsmap fetch queue pass (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=usnm-fetch
+Group=usnm-fetch
+EnvironmentFile=/etc/usnm/fetch.env
+EnvironmentFile=-/etc/usnm/fetch-queue-%i.env
+ExecStart=/usr/local/bin/usnm-ocr-worker fetch run --queue %i
+Restart=no
+# SIGTERM: no new jobs; a transfer under way stops and keeps its partial copy.
+KillSignal=SIGTERM
+TimeoutStopSec=300
+Nice=10
+SyslogIdentifier=usnm-fetch
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
