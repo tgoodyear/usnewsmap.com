@@ -8,6 +8,12 @@
 //! and drops the previous page first. Decoded memory is therefore one page's
 //! however many pages the bundle holds, and the `image` crate's default
 //! 512 MiB allocation limit bounds that page.
+//!
+//! A pre-cut unit (#2089) carries no page: its blob is one image per crop,
+//! cut when the unit was staged. Each is checked up front (checksum, and the
+//! size of its crop's box from the image header) and decoded as its crop is
+//! read. [`QwenPages::cut_for`] gives a reader the image and the box to cut
+//! for either kind of unit.
 use anyhow::{ensure, Context};
 use image::GenericImageView as _;
 use usnm_ocr_contract::qwen::{Crop, Job};
@@ -23,6 +29,18 @@ impl QwenPages {
     /// to end) against `job` before any model loads, and decodes a single
     /// page.
     pub fn open(job: &Job, blob: &[u8]) -> anyhow::Result<Self> {
+        if let Some(precut) = &job.precut {
+            for (s, c) in precut.snippets.iter().zip(&job.crops) {
+                let bytes = s.extract(blob).with_context(|| format!("crop {}", c.id))?;
+                let size = image::ImageReader::new(std::io::Cursor::new(bytes))
+                    .with_guessed_format()
+                    .context("reading a snippet header")?
+                    .into_dimensions()
+                    .with_context(|| format!("reading the size of crop {}", c.id))?;
+                check_snippet_size(c, size)?;
+            }
+            return Ok(Self::default());
+        }
         if job.pages.is_empty() {
             let page = image::load_from_memory(blob).context("decoding page.jpg")?;
             check_inside(&job.crops, page.dimensions(), "")?;
@@ -54,6 +72,7 @@ impl QwenPages {
         blob: &[u8],
         crop: &Crop,
     ) -> anyhow::Result<&image::DynamicImage> {
+        ensure!(job.precut.is_none(), "a pre-cut unit carries no page");
         if job.pages.is_empty() {
             return self
                 .current
@@ -83,10 +102,58 @@ impl QwenPages {
             .context("missing decoded page")
     }
 
+    /// The image to cut `crop` from, and the crop with its box in that image: the page and
+    /// the crop as listed, or a pre-cut unit's snippet and the whole of it. The pixels are the
+    /// same either way when the snippet was stored without loss.
+    pub fn cut_for(
+        &mut self,
+        job: &Job,
+        blob: &[u8],
+        crop: &Crop,
+    ) -> anyhow::Result<(&image::DynamicImage, Crop)> {
+        let Some(precut) = &job.precut else {
+            return Ok((self.page_for(job, blob, crop)?, crop.clone()));
+        };
+        self.current = None;
+        let at = job
+            .crops
+            .iter()
+            .position(|c| c.id == crop.id)
+            .with_context(|| format!("crop {} is not in the job", crop.id))?;
+        let bytes = precut
+            .snippets
+            .get(at)
+            .context("missing snippet")?
+            .extract(blob)?;
+        let image = image::load_from_memory(bytes)
+            .with_context(|| format!("decoding the snippet of crop {}", crop.id))?;
+        let (w, h) = image.dimensions();
+        check_snippet_size(crop, (w, h))?;
+        let (_, image) = self.current.insert((crop.id.clone(), image));
+        Ok((
+            image,
+            Crop {
+                rect: [0, 0, w, h],
+                ..crop.clone()
+            },
+        ))
+    }
+
     /// The doc id of the page decoded now, if any.
     pub fn decoded(&self) -> Option<&str> {
         self.current.as_ref().map(|(d, _)| d.as_str())
     }
+}
+
+fn check_snippet_size(c: &Crop, (w, h): (u32, u32)) -> anyhow::Result<()> {
+    let [x0, y0, x1, y1] = c.rect;
+    ensure!(
+        x1.checked_sub(x0) == Some(w) && y1.checked_sub(y0) == Some(h),
+        "the snippet of crop {} is {w}x{h}, not its box {:?}",
+        c.id,
+        c.rect
+    );
+    Ok(())
 }
 
 fn check_inside(crops: &[Crop], (w, h): (u32, u32), doc: &str) -> anyhow::Result<()> {
@@ -168,6 +235,7 @@ mod tests {
             prompt_version: 1,
             model: None,
             page_mode: None,
+            precut: None,
         };
         (job, blob)
     }
@@ -214,5 +282,86 @@ mod tests {
 
         job.crops = vec![crop("c01", [0, 0, 41, 10])];
         assert!(QwenPages::open(&job, &page).is_err());
+    }
+
+    /// `job` with its crops cut ahead from `blob` as PNG, and the snippets end to end.
+    fn precut(job: &Job, blob: &[u8]) -> (Job, Vec<u8>) {
+        use usnm_ocr_contract::qwen::{Precut, Snippet, VERSION_PRECUT};
+        let mut pages = QwenPages::open(job, blob).unwrap();
+        let mut out = Vec::new();
+        let mut snippets = Vec::new();
+        for c in &job.crops {
+            let [x0, y0, x1, y1] = c.rect;
+            let page = pages.page_for(job, blob, c).unwrap();
+            let mut png = std::io::Cursor::new(Vec::new());
+            page.crop_imm(x0, y0, x1 - x0, y1 - y0)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let png = png.into_inner();
+            snippets.push(Snippet {
+                bytes: png.len() as u64,
+                offset: out.len() as u64,
+                sha256: usnm_ocr_contract::boinc::sha256(&png),
+            });
+            out.extend_from_slice(&png);
+        }
+        let mut cut = job.clone();
+        cut.v = VERSION_PRECUT;
+        cut.precut = Some(Precut {
+            input: Input::of(&out, "precut:png"),
+            snippets,
+        });
+        (cut, out)
+    }
+
+    #[test]
+    fn precut_snippets_are_the_crops_of_the_pages() {
+        let (job, blob) = bundle(&[
+            ("page_one", jpeg(40, 30, 10), [4, 2, 24, 12]),
+            ("page_two", jpeg(64, 48, 200), [0, 0, 64, 48]),
+        ]);
+        let (cut, snippets) = precut(&job, &blob);
+        let mut from_pages = QwenPages::open(&job, &blob).unwrap();
+        let mut from_snippets = QwenPages::open(&cut, &snippets).unwrap();
+        assert_eq!(from_snippets.decoded(), None);
+        for c in &job.crops {
+            let [x0, y0, x1, y1] = c.rect;
+            let (page, at) = from_pages.cut_for(&job, &blob, c).unwrap();
+            assert_eq!(at.rect, c.rect, "a page is cut at the crop's box");
+            let want = page.crop_imm(x0, y0, x1 - x0, y1 - y0);
+            let (image, at) = from_snippets.cut_for(&cut, &snippets, c).unwrap();
+            assert_eq!(at.rect, [0, 0, x1 - x0, y1 - y0]);
+            assert_eq!(at.id, c.id);
+            assert_eq!(image.as_bytes(), want.as_bytes());
+            assert_eq!(image.color(), want.color());
+        }
+        assert!(
+            from_snippets
+                .page_for(&cut, &snippets, &cut.crops[0])
+                .is_err(),
+            "a pre-cut unit has no page to give"
+        );
+    }
+
+    #[test]
+    fn precut_snippets_are_checked_before_any_is_read() {
+        let (job, blob) = bundle(&[
+            ("page_one", jpeg(40, 30, 10), [4, 2, 24, 12]),
+            ("page_two", jpeg(64, 48, 200), [0, 0, 64, 48]),
+        ]);
+        let (cut, snippets) = precut(&job, &blob);
+
+        let mut changed = snippets.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let err = QwenPages::open(&cut, &changed).err().unwrap();
+        assert!(format!("{err:#}").contains("page_two:c01"), "{err:#}");
+
+        assert!(QwenPages::open(&cut, &snippets[..snippets.len() - 1]).is_err());
+
+        // A snippet that is not the size of its crop's box.
+        let mut other = cut.clone();
+        other.crops[0].rect = [4, 2, 25, 12];
+        let err = QwenPages::open(&other, &snippets).err().unwrap();
+        assert!(format!("{err:#}").contains("20x10"), "{err:#}");
     }
 }

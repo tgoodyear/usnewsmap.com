@@ -104,7 +104,8 @@ pub(crate) fn ms(since: Instant) -> u64 {
 
 pub struct Loaded {
     pub job: Job,
-    /// `page.jpg` as read: one page, or a bundle's pages end to end.
+    /// `page.jpg` as read: one page, a bundle's pages end to end, or a pre-cut unit's
+    /// snippets.
     pub page_bytes: Vec<u8>,
     /// The decoded page, one at a time in a bundle (#794).
     pub pages: QwenPages,
@@ -122,7 +123,7 @@ pub fn prepare(work: &Path) -> anyhow::Result<Loaded> {
     };
     let page_bytes = read_bounded(&resolve_slot_file(work, PAGE_FILE), max_scan)?;
     ensure!(
-        job.input.matches(&page_bytes),
+        job.shipped().matches(&page_bytes),
         "input page checksum mismatch"
     );
     let pages = QwenPages::open(&job, &page_bytes)?;
@@ -718,8 +719,8 @@ fn run_crops(
         }
         let png = match l
             .pages
-            .page_for(&l.job, &l.page_bytes, crop)
-            .and_then(|page| crop_png(page, crop))
+            .cut_for(&l.job, &l.page_bytes, crop)
+            .and_then(|(image, crop)| crop_png(image, &crop))
         {
             Ok(b) => b,
             Err(e) => {
@@ -1838,6 +1839,7 @@ mod tests {
             prompt_version: PROMPT_VERSION_IMAGE_MIN_TOKENS,
             model: None,
             page_mode: None,
+            precut: None,
         };
         job.id = job.identity().unwrap();
         std::fs::write(slot.join(PAGE_FILE), &page_blob).unwrap();

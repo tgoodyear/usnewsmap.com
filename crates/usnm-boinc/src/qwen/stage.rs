@@ -25,6 +25,7 @@ use usnm_ocr_contract::{
         MAX_BUNDLE_CROPS, MAX_BUNDLE_PAGES, MAX_CROP_TEXT, MAX_DEADLINE_SECS, MAX_JOB_JSON,
         MAX_READINGS, PROMPT_VERSION, VERSION,
     },
+    qwen::{Precut, Snippet},
 };
 use usnm_ocr_quality::crops;
 
@@ -71,6 +72,95 @@ pub struct Options {
     /// feed staged them with `--full-res`). A root records it in
     /// [`CROP_RES_FILE`] and never mixes two, so a collector tags every reading.
     pub crop_res: CropRes,
+    /// With bundles, cut each bundle's crops when it is packed and ship those images instead
+    /// of the pages (#2089), in this format. A unit staged so is a version 2 job,
+    /// which an app version from before it can't read, so set it only once every
+    /// dispatchable app version reads pre-cut units. `None`, the default, ships the pages.
+    pub precut: Option<SnippetFormat>,
+}
+
+/// In a root, the producer audit the refill controller (`boinc/scripts/qwen-auto-cohort.py`)
+/// reads. A root that has one is controller-managed, and takes no pre-cut units.
+pub const CONTROLLER_AUDIT_FILE: &str = "audit.json";
+
+/// How a pre-cut unit's crops are stored (#2089).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SnippetFormat {
+    /// The supported format. Lossless: the model reads the pixels it would have read from
+    /// the page.
+    Png,
+    /// Experimental, not for production units. JPEG at quality [`SNIPPET_JPEG_QUALITY`]:
+    /// smaller, and a second lossy encoding of pixels that came from a JPEG, so the model
+    /// does not read quite the same image. It stays experimental until the equivalence test
+    /// recorded on #2089 passes (paired crop CER against `png`).
+    Jpeg,
+}
+
+/// The quality a `jpeg` snippet is written at.
+pub const SNIPPET_JPEG_QUALITY: u8 = 90;
+
+impl SnippetFormat {
+    pub fn name(self) -> &'static str {
+        match self {
+            SnippetFormat::Png => "png",
+            SnippetFormat::Jpeg => "jpeg",
+        }
+    }
+
+    /// `crop` of `page` in this format, in the page's own colour type.
+    fn encode(self, page: &image::DynamicImage, crop: &Crop) -> anyhow::Result<Vec<u8>> {
+        let [x0, y0, x1, y1] = crop.rect;
+        let (w, h) = page.dimensions();
+        ensure!(
+            x0 < x1 && y0 < y1 && x1 <= w && y1 <= h,
+            "crop {} is outside its page",
+            crop.id
+        );
+        let cut = page.crop_imm(x0, y0, x1 - x0, y1 - y0);
+        let mut out = std::io::Cursor::new(Vec::new());
+        match self {
+            SnippetFormat::Png => cut.write_to(&mut out, image::ImageFormat::Png),
+            SnippetFormat::Jpeg => cut.write_with_encoder(
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, SNIPPET_JPEG_QUALITY),
+            ),
+        }
+        .with_context(|| format!("encoding the snippet of crop {}", crop.id))?;
+        Ok(out.into_inner())
+    }
+}
+
+/// A bundle with its crops cut ahead (#2089): the job that reads the snippets and the
+/// `page.jpg` that holds them end to end, in the order of the job's crops. `None` when that
+/// would not be smaller than the pages in `blob`, or when its `qwen.json` would pass
+/// `MAX_JOB_JSON`: the bundle then ships its pages as before.
+fn cut_ahead(
+    job: &Job,
+    blob: &[u8],
+    format: SnippetFormat,
+) -> anyhow::Result<Option<(Job, Vec<u8>)>> {
+    let mut pages = usnm_ocr_quality::qwen_pages::QwenPages::open(job, blob)?;
+    let mut out = Vec::new();
+    let mut snippets = Vec::with_capacity(job.crops.len());
+    for crop in &job.crops {
+        let bytes = format.encode(pages.page_for(job, blob, crop)?, crop)?;
+        if out.len() + bytes.len() >= blob.len() {
+            return Ok(None);
+        }
+        snippets.push(Snippet {
+            bytes: bytes.len() as u64,
+            offset: out.len() as u64,
+            sha256: sha256(&bytes),
+        });
+        out.extend_from_slice(&bytes);
+    }
+    let cut = job.with_precut(Precut {
+        input: Input::of(&out, &format!("precut:{}", format.name())),
+        snippets,
+    })?;
+    if serde_json::to_vec_pretty(&cut)?.len() > MAX_JOB_JSON {
+        return Ok(None);
+    }
+    Ok(Some((cut, out)))
 }
 
 /// A root's crop rule: claimed by the first `qwen stage` into a fresh root
@@ -389,6 +479,21 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
         members.is_none() || bundle_size == 1,
         "explicit membership requires --bundle-size 1"
     );
+    // Without bundles a unit is the staged page itself, which later bundling reads.
+    ensure!(
+        opts.precut.is_none() || bundle_size > 1,
+        "--precut needs --bundle-size over 1"
+    );
+    // The refill controller (`boinc/scripts/qwen-auto-cohort.py`) binds a unit's shipped bytes
+    // to its page images and admits version 1 jobs only, so a pre-cut unit would stop its
+    // refill. Refuse here, where the message can say why.
+    ensure!(
+        opts.precut.is_none() || !opts.root.join(CONTROLLER_AUDIT_FILE).exists(),
+        "--precut is not for a root the refill controller admits from ({} has {CONTROLLER_AUDIT_FILE}): \
+         the controller binds version 1 units, which ship their pages. Stage pre-cut units into a \
+         separate --root that no controller campaign names",
+        opts.root.display()
+    );
     super::check_digest(&opts.engine.image, "--engine-image")?;
     super::check_digest(&opts.engine.llama, "--engine-llama")?;
     super::check_digest(&opts.engine.weights, "--engine-weights")?;
@@ -549,6 +654,7 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
             prompt_version: opts.prompt_version,
             model: opts.model.clone(),
             page_mode: None,
+            precut: None,
         };
         job.id = job.identity()?;
         job.validate_source_candidate()
@@ -607,6 +713,7 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_secs(),
             },
+            opts.precut,
             held,
         )?;
         summary.bundles = bundles;
@@ -674,6 +781,7 @@ pub(super) fn bundle_lock(units_dir: &Path) -> anyhow::Result<PathBuf> {
         .join(".bundle-lock"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_bundles(
     page_dir: &Path,
     units_dir: &Path,
@@ -683,6 +791,8 @@ fn pack_bundles(
     // pages than it was admitted for.
     retry_budget: usize,
     hold: Hold,
+    // Ship each new bundle's crops cut ahead, in this format (`Options::precut`).
+    precut: Option<SnippetFormat>,
     // The root's bundle lock (see `run`), held for the whole call.
     _held: &crate::Lock,
 ) -> anyhow::Result<(usize, usize)> {
@@ -792,7 +902,7 @@ fn pack_bundles(
             .unwrap_or("bundle");
         let idx = existing_bundles + created;
         let dir = units_dir.join(format!("bundle-{idx:05}-{first_doc}"));
-        write_bundle(&dir, dirs)?;
+        write_bundle_with(&dir, dirs, &[], precut)?;
         for d in dirs.iter() {
             // Bundled now, so no longer held. Only once the bundle is written, so a run that
             // stops before leaves the pages marked for the idle drain to find.
@@ -1003,6 +1113,7 @@ pub fn local_unit(
         prompt_version: PROMPT_VERSION,
         model: None,
         page_mode: None,
+        precut: None,
     };
     job.id = job.identity()?;
     job.validate()?;
@@ -1164,6 +1275,7 @@ pub(super) fn bundle_job(pages: &[Job], blob: Input) -> anyhow::Result<Job> {
         prompt_version: first.prompt_version,
         model: first.model.clone(),
         page_mode,
+        precut: None,
     };
     job.id = job.identity()?;
     Ok(job)
@@ -1250,15 +1362,18 @@ pub(super) fn longest_readings_len(pages: &[Job]) -> anyhow::Result<usize> {
 /// Nothing is written unless the bundle's `page.jpg` and `qwen.json` are
 /// within the limits the workers read them with.
 pub fn write_bundle(dir: &Path, page_units: &[PathBuf]) -> anyhow::Result<Job> {
-    write_bundle_with(dir, page_units, &[])
+    write_bundle_with(dir, page_units, &[], None)
 }
 
 /// [`write_bundle`], also writing `extra` files into the bundle directory before its
-/// `qwen.json`, so a unit is never visible without them.
+/// `qwen.json`, so a unit is never visible without them. With `precut`, the bundle ships its
+/// crops cut ahead in that format when that is smaller (see [`cut_ahead`]); its membership
+/// names the pages the same either way.
 pub(super) fn write_bundle_with(
     dir: &Path,
     page_units: &[PathBuf],
     extra: &[(&str, Vec<u8>)],
+    precut: Option<SnippetFormat>,
 ) -> anyhow::Result<Job> {
     ensure!(
         !page_units.is_empty() && page_units.len() <= MAX_BUNDLE_PAGES,
@@ -1326,6 +1441,10 @@ pub(super) fn write_bundle_with(
         "the bundle's readings.json could pass the {MAX_READINGS}-byte limit"
     );
     job.validate().context("staged qwen bundle job")?;
+    let (job, page_blob) = match precut {
+        Some(format) => cut_ahead(&job, &page_blob, format)?.unwrap_or((job, page_blob)),
+        None => (job, page_blob),
+    };
     let json = serde_json::to_vec_pretty(&job)?;
     ensure!(
         json.len() <= MAX_JOB_JSON,
@@ -1865,6 +1984,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         run(&opts).await.unwrap();
         let out = units(&opts.root).join("sn83045462_1890-05-03_ed-1_seq-1");
@@ -1897,6 +2017,7 @@ pub(crate) mod tests {
                 max_hold_secs: 0,
                 crop_rule: Default::default(),
                 crop_res: Default::default(),
+                precut: None,
             }
         };
         let staged = |o: &Options| -> Job {
@@ -1962,6 +2083,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         let unit = units(&opts.root).join(source.file_name().unwrap());
         std::fs::create_dir_all(&unit).unwrap();
@@ -2029,6 +2151,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         let unit = units(&opts.root).join(source.file_name().unwrap());
         std::fs::create_dir_all(&unit).unwrap();
@@ -2099,6 +2222,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         let members = tmp.path().join("members.json");
         atomic(&members, &serde_json::to_vec(&[selected]).unwrap()).unwrap();
@@ -2144,6 +2268,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         let s = run(&opts).await.unwrap();
         assert_eq!((s.staged, s.no_crops, s.already), (1, 0, 0));
@@ -2293,6 +2418,7 @@ pub(crate) mod tests {
                 max_hold_secs: 0,
                 crop_rule: Default::default(),
                 crop_res: Default::default(),
+                precut: None,
             };
             for invalid in [
                 Options {
@@ -2416,6 +2542,7 @@ pub(crate) mod tests {
             max_hold_secs: 0,
             crop_rule: Default::default(),
             crop_res: Default::default(),
+            precut: None,
         };
         let s = run(&opts).await.unwrap();
         assert_eq!(
@@ -2503,6 +2630,7 @@ pub(crate) mod tests {
             prompt_version: PROMPT_VERSION,
             model: None,
             page_mode: None,
+            precut: None,
         };
         job.id = job.identity().unwrap();
         job.validate().unwrap();
@@ -2537,6 +2665,7 @@ pub(crate) mod tests {
                 Some(&records),
                 8,
                 NO_HOLD,
+                None,
                 &held(&units_dir),
             )
         };
@@ -2618,6 +2747,7 @@ pub(crate) mod tests {
                 Some(&records),
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2632,6 +2762,7 @@ pub(crate) mod tests {
                 Some(&records),
                 8,
                 Hold { secs: 3600, now: 1 },
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2648,6 +2779,7 @@ pub(crate) mod tests {
                 Some(&records),
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2719,6 +2851,7 @@ pub(crate) mod tests {
                 Some(&records),
                 8,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2806,6 +2939,7 @@ pub(crate) mod tests {
                 Some(&records),
                 8,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2874,6 +3008,7 @@ pub(crate) mod tests {
                 None,
                 0,
                 Hold { secs: 3600, now },
+                None,
                 &held(&units_dir),
             )
             .unwrap()
@@ -2952,6 +3087,7 @@ pub(crate) mod tests {
                 None,
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -2978,6 +3114,7 @@ pub(crate) mod tests {
                 None,
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -3013,6 +3150,7 @@ pub(crate) mod tests {
                 None,
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -3095,6 +3233,7 @@ pub(crate) mod tests {
                 None,
                 0,
                 NO_HOLD,
+                None,
                 &held(&units_dir)
             )
             .unwrap(),
@@ -3132,6 +3271,175 @@ pub(crate) mod tests {
         ];
         assert!(write_bundle(&tmp.path().join("mixed"), &mixed).is_err());
         assert!(!tmp.path().join("mixed").exists());
+    }
+
+    /// A staged page unit whose crops are `rects` of the synthetic page.
+    fn page_unit_cropped(page_dir: &Path, doc_id: &str, rects: &[[u32; 4]]) {
+        page_unit(page_dir, doc_id, rects.len());
+        let path = page_dir.join(doc_id).join(JOB_FILE);
+        let mut job: Job = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (c, rect) in job.crops.iter_mut().zip(rects) {
+            c.rect = *rect;
+            c.loc_text = "a".into();
+        }
+        job.id = job.identity().unwrap();
+        job.validate().unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(&job).unwrap()).unwrap();
+    }
+
+    /// Each crop's PNG as the native worker reads it from the unit in `dir`.
+    fn crop_pngs(dir: &Path) -> Vec<Vec<u8>> {
+        let job: Job = serde_json::from_slice(&std::fs::read(dir.join(JOB_FILE)).unwrap()).unwrap();
+        job.validate().unwrap();
+        let blob = std::fs::read(dir.join(PAGE_FILE)).unwrap();
+        assert!(job.shipped().matches(&blob));
+        let mut pages = usnm_ocr_quality::qwen_pages::QwenPages::open(&job, &blob).unwrap();
+        job.crops
+            .iter()
+            .map(|c| {
+                let (image, c) = pages.cut_for(&job, &blob, c).unwrap();
+                crate::qwen::work::crop_png(image, &c).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_precut_bundle_ships_its_crops_and_reads_the_same_pixels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page_dir = tmp.path().join("pages");
+        let dirs: Vec<PathBuf> = ["doc_a", "doc_b"]
+            .iter()
+            .map(|d| {
+                page_unit_cropped(&page_dir, d, &[[60, 100, 1260, 156], [60, 300, 1100, 356]]);
+                page_dir.join(d)
+            })
+            .collect();
+        let plain = write_bundle(&tmp.path().join("plain"), &dirs).unwrap();
+        assert_eq!((plain.v, plain.precut.is_some()), (VERSION, false));
+        let plain_json = std::fs::read(tmp.path().join("plain").join(JOB_FILE)).unwrap();
+        assert!(
+            !String::from_utf8(plain_json).unwrap().contains("precut"),
+            "a bundle that ships its pages is written as before"
+        );
+
+        let dir = tmp.path().join("cut");
+        let cut = write_bundle_with(&dir, &dirs, &[], Some(SnippetFormat::Png)).unwrap();
+        cut.validate().unwrap();
+        assert_eq!(cut.v, usnm_ocr_contract::qwen::VERSION_PRECUT);
+        assert_ne!(cut.id, plain.id);
+        // The pages, crops and settings are the full-page bundle's.
+        assert_eq!(
+            (&cut.input, &cut.pages, &cut.crops),
+            (&plain.input, &plain.pages, &plain.crops)
+        );
+        let blob = std::fs::read(dir.join(PAGE_FILE)).unwrap();
+        let precut = cut.precut.as_ref().unwrap();
+        assert!(cut.shipped().matches(&blob));
+        assert_eq!(precut.input.source, "precut:png");
+        assert_eq!(precut.snippets.len(), 4);
+        assert!(precut.input.bytes < plain.input.bytes);
+        let membership: Membership =
+            serde_json::from_slice(&std::fs::read(dir.join(MEMBERSHIP_FILE)).unwrap()).unwrap();
+        membership.check(&cut).unwrap();
+        assert_eq!(
+            crop_pngs(&dir),
+            crop_pngs(&tmp.path().join("plain")),
+            "a PNG snippet is the crop the worker would have cut"
+        );
+
+        let dir = tmp.path().join("jpeg");
+        let jpeg = write_bundle_with(&dir, &dirs, &[], Some(SnippetFormat::Jpeg)).unwrap();
+        assert_eq!(jpeg.precut.as_ref().unwrap().input.source, "precut:jpeg");
+        assert_ne!(jpeg.id, cut.id);
+        for (png, c) in crop_pngs(&dir).iter().zip(&jpeg.crops) {
+            let [x0, y0, x1, y1] = c.rect;
+            assert_eq!(
+                image::load_from_memory(png).unwrap().dimensions(),
+                (x1 - x0, y1 - y0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_precut_bundle_that_would_not_be_smaller_ships_its_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let page_dir = tmp.path().join("pages");
+        // The whole page many times over is more bytes than the page.
+        page_unit_cropped(&page_dir, "doc_a", &[[0, 0, 1400, 1400]; 24]);
+        let dirs = [page_dir.join("doc_a")];
+        let dir = tmp.path().join("bundle");
+        let job = write_bundle_with(&dir, &dirs, &[], Some(SnippetFormat::Png)).unwrap();
+        assert_eq!((job.v, job.precut.is_some()), (VERSION, false));
+        assert!(job
+            .input
+            .matches(&std::fs::read(dir.join(PAGE_FILE)).unwrap()));
+        assert_eq!(job, write_bundle(&tmp.path().join("plain"), &dirs).unwrap());
+    }
+
+    #[tokio::test]
+    async fn precut_is_refused_without_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = Options {
+            quality_root: tmp.path().join("quality"),
+            root: tmp.path().join("qwen"),
+            engine: engine(),
+            gpu_timeout_secs: 14_400,
+            cpu_timeout_secs: 7200,
+            max_tokens_per_1000px2: 4,
+            prompt_version: PROMPT_VERSION,
+            model: None,
+            max_pages: 20,
+            bundle_size: 1,
+            page_records: None,
+            max_hold_secs: 0,
+            crop_rule: Default::default(),
+            crop_res: Default::default(),
+            precut: Some(SnippetFormat::Png),
+        };
+        let err = run(&opts).await.unwrap_err();
+        assert!(format!("{err:#}").contains("--precut"), "{err:#}");
+        assert!(!opts.root.exists());
+    }
+
+    #[tokio::test]
+    async fn precut_is_refused_on_a_root_the_refill_controller_admits_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("qwen");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(CONTROLLER_AUDIT_FILE), "{}").unwrap();
+        let opts = |precut| Options {
+            quality_root: tmp.path().join("quality"),
+            root: root.clone(),
+            engine: engine(),
+            gpu_timeout_secs: 14_400,
+            cpu_timeout_secs: 7200,
+            max_tokens_per_1000px2: 4,
+            prompt_version: PROMPT_VERSION,
+            model: None,
+            max_pages: 20,
+            bundle_size: 4,
+            page_records: None,
+            max_hold_secs: 0,
+            crop_rule: Default::default(),
+            crop_res: Default::default(),
+            precut,
+        };
+        for format in [SnippetFormat::Png, SnippetFormat::Jpeg] {
+            let err = run(&opts(Some(format))).await.unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("--precut"), "{message}");
+            assert!(message.contains("refill controller"), "{message}");
+        }
+        // Nothing was staged or claimed in the root.
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(CONTROLLER_AUDIT_FILE)]);
+        // Without --precut the same root is not refused for its audit file.
+        if let Err(err) = run(&opts(None)).await {
+            assert!(!format!("{err:#}").contains("refill controller"), "{err:#}");
+        }
     }
 
     #[test]
