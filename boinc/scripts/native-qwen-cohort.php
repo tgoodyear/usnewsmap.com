@@ -117,8 +117,16 @@ function native_qwen_general_admitted($xml) {
 // field existed), loses a class only when this change itself closes that class's general
 // admission, and gains every class this change leaves admitted. An earlier record that can't
 // be read counts as no intent: a damaged journal must not block a stop.
+//
+// Modification times are whole seconds here, and the collector orders by nanoseconds. Records
+// this function has seen written never share a second (native_qwen_cohort_write), but older
+// ones can. Among records that share the newest second, the last is the one whose
+// after_sha256 no other of them starts from; when that names no single record, the intent is
+// every class any of them lists, which can report a closure that was journalled and can't
+// hide one that wasn't.
 function native_qwen_general_intent($journal, $original, $updated) {
     $newest = null;
+    $tied = [];
     $names = is_dir($journal) ? scandir($journal) : [];
     if ($names === false) throw new RuntimeException("Cannot list journal");
     foreach ($names as $name) {
@@ -126,15 +134,25 @@ function native_qwen_general_intent($journal, $original, $updated) {
         if (substr($name, -5) !== ".json" || is_link($file) || !is_file($file)) continue;
         $time = filemtime($file);
         if ($time === false) throw new RuntimeException("Cannot read journal");
-        if ($newest === null || $time > $newest[0] || ($time === $newest[0] && strcmp($name, $newest[1]) > 0)) {
-            $newest = [$time, $name];
+        if ($newest === null || $time > $newest) {
+            $newest = $time;
+            $tied = [];
         }
+        if ($time === $newest) $tied[] = $name;
     }
-    $intent = [];
-    if ($newest !== null) {
-        $text = file_get_contents("$journal/$newest[1]");
+    $records = [];
+    foreach ($tied as $name) {
+        $text = file_get_contents("$journal/$name");
         $record = $text === false ? null : json_decode($text, true);
-        $earlier = is_array($record) ? ($record["general_intent"] ?? $record["general_admission"] ?? []) : [];
+        $records[] = is_array($record) ? $record : [];
+    }
+    $starts = array_column($records, "before_sha256");
+    $last = array_values(array_filter($records, function($record) use ($starts) {
+        return isset($record["after_sha256"]) && !in_array($record["after_sha256"], $starts, true);
+    }));
+    $intent = [];
+    foreach (count($last) === 1 ? $last : $records as $record) {
+        $earlier = $record["general_intent"] ?? $record["general_admission"] ?? [];
         foreach (is_array($earlier) ? $earlier : [] as $name) {
             if (is_string($name) && isset(GENERAL_MARKERS[$name])) $intent[$name] = true;
         }
@@ -144,7 +162,7 @@ function native_qwen_general_intent($journal, $original, $updated) {
     foreach ($after as $name) $intent[$name] = true;
     $intent = array_keys($intent);
     sort($intent);
-    return [$intent, $newest === null ? null : $newest[0]];
+    return [$intent, $newest];
 }
 
 // $keep_general (with --stop only) closes this scope's bounded windows as --stop does and
