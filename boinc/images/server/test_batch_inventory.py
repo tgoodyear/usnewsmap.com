@@ -74,7 +74,7 @@ class InventoryTests(unittest.TestCase):
     def test_limits_and_invalid_counts(self):
         with patch.object(inventory, "MAX_JOBS", 0), self.assertRaises(ValueError):
             self.payload()
-        with patch.object(inventory, "MAX_FILES", 0), self.assertRaises(ValueError):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 0), self.assertRaises(ValueError):
             self.payload()
         with self.assertRaises(ValueError):
             inventory.inventory(self.root, self.results, [-1, 2], "b" * 32)
@@ -113,20 +113,20 @@ class InventoryTests(unittest.TestCase):
         for i in range(50):
             (self.spool / f"usnm_quality_{i}").write_text("other app")
         self.write("_error")
-        with patch.object(inventory, "MAX_FILES", 10):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 10):
             result = self.payload()
         self.assertEqual((result["spool_entries"], result["spool_entries_limit"]), (2, 10))
         self.assertEqual(result["jobs"][self.job]["spool"], str(self.spool))
 
     def test_the_cap_counts_what_the_walk_visits(self):
-        with patch.object(inventory, "MAX_FILES", 1):  # batch1 only
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 1):  # batch1 only
             self.assertEqual(self.payload()["spool_entries"], 1)
         self.write("_error")
-        with patch.object(inventory, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "spool limit"):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 1), self.assertRaisesRegex(ValueError, "spool limit"):
             self.payload()  # batch1 and the job's file
         for i in range(3):
             (self.results / f"batch{i + 2}").mkdir()
-        with patch.object(inventory, "MAX_FILES", 3), self.assertRaisesRegex(ValueError, "spool limit"):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 3), self.assertRaisesRegex(ValueError, "spool limit"):
             self.payload()  # four entries listed
 
     def test_directory_and_lookup_limits_fail_closed(self):
@@ -361,6 +361,29 @@ class InventoryTests(unittest.TestCase):
                 inventory.max_existing_workunits({"USNM_MAX_EXISTING_WORKUNITS": value})
         self.assertIn("LIMIT 75001", inventory.query(75000))
         self.assertNotIn("{limit}", inventory.query())
+
+    def test_the_spool_cap_is_read_from_the_environment(self):
+        # #1864: the default is unchanged, bridge.env can raise or lower it within the ceiling,
+        # and the inventory enforces and reports the value in force.
+        self.assertEqual(inventory.max_spool_entries({}), 100000)
+        self.assertEqual(inventory.max_spool_entries({"USNM_MAX_SPOOL_ENTRIES": " 250000 "}), 250000)
+        for value in ("0", "-1", "1e5", "abc", str(inventory.MAX_SPOOL_ENTRIES_CEILING + 1)):
+            with self.assertRaisesRegex(ValueError, "USNM_MAX_SPOOL_ENTRIES"):
+                inventory.max_spool_entries({"USNM_MAX_SPOOL_ENTRIES": value})
+        self.assertEqual(self.run_main("2\n")["spool_entries_limit"], 100000)
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "7"}):
+            self.assertEqual(self.run_main("2\n")["spool_entries_limit"], 7)
+        for i in range(3):
+            (self.results / f"batch{i + 2}").mkdir()
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "3"}), \
+                self.assertRaisesRegex(ValueError, "spool limit"):
+            self.run_main("2\n")  # four entries listed
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "many"}), \
+                self.assertRaisesRegex(ValueError, "USNM_MAX_SPOOL_ENTRIES"):
+            self.run_main("2\n")
+        with self.assertRaisesRegex(ValueError, "spool entry limit"):
+            inventory.inventory(self.root, self.results, [1, 2], "b" * 32,
+                                spool_limit=inventory.MAX_SPOOL_ENTRIES_CEILING + 1)
 
     def test_a_truncated_workunit_read_is_refused_before_bundles_expand(self):
         # Bundles with no journals left add no pages, so the row count, not the page count, shows
