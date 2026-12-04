@@ -353,12 +353,15 @@ pub async fn layout(
 ) -> Result<Response, ApiError> {
     let params = RawParams::parse(uri.query().unwrap_or(""))?;
     params.reject_only(KEYS)?;
+    // `get` reads an empty value as absent; here a `fallback` that was
+    // sent is `loc` or a 400, `?fallback=` and `?fallback` included.
     let fallback = match params.get("fallback") {
-        None => false,
         Some("loc") => true,
-        Some(other) => {
+        None if !params.has("fallback") => false,
+        other => {
             return Err(ApiError::BadRequest(format!(
-                "`fallback` is `loc`, not `{other}`"
+                "`fallback` is `loc`, not `{}`",
+                other.unwrap_or_default()
             )))
         }
     };

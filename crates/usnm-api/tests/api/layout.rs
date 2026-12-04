@@ -722,7 +722,15 @@ async fn the_fallback_has_no_layout_for_pages_it_cant_give() {
 #[tokio::test]
 async fn the_query_is_checked() {
     let s = layout_state().await;
-    for query in ["fallback=ours", "fallback=LOC", "source=loc", "x=1"] {
+    for query in [
+        "fallback=ours",
+        "fallback=LOC",
+        "fallback=",
+        "fallback",
+        "fallback=loc&fallback=loc",
+        "source=loc",
+        "x=1",
+    ] {
         let (status, _, body) = get(&s, &format!("{}?{query}", uri(LAYOUT_DOC))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
     }

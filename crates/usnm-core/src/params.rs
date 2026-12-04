@@ -139,6 +139,12 @@ impl RawParams {
             .filter(|v| !v.is_empty())
     }
 
+    /// Whether `key` was sent at all, with a value or without one
+    /// (`?key=`, `?key`). [`Self::get`] reads both of those as absent.
+    pub fn has(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+
     /// Reject keys outside `COMMON_KEYS` + `extra` (prevents cache-busting parameters).
     pub fn reject_unknown(&self, extra: &[&str]) -> Result<(), ParamError> {
         match self
@@ -444,6 +450,18 @@ fn list(
 mod tests {
     use super::*;
     use crate::text::Analyzer;
+
+    #[test]
+    fn a_key_sent_without_a_value_is_seen_though_it_reads_as_absent() {
+        for query in ["fallback=", "fallback", "a=1&fallback="] {
+            let raw = RawParams::parse(query).unwrap();
+            assert_eq!(raw.get("fallback"), None, "{query}");
+            assert!(raw.has("fallback"), "{query}");
+        }
+        let raw = RawParams::parse("a=1").unwrap();
+        assert!(!raw.has("fallback"));
+        assert!(raw.has("a"));
+    }
 
     fn bounds() -> (NaiveDate, NaiveDate) {
         (
