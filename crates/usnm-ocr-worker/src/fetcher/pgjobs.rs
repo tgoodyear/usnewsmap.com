@@ -53,7 +53,7 @@ pub fn check(job: &Job) -> anyhow::Result<()> {
     anyhow::ensure!(dest.is_some(), "{name}: the destination isn't UTF-8");
     anyhow::ensure!(
         dest.is_some_and(direct),
-        "{name}: the destination has `.` or `..` in it"
+        "{name}: the destination has `.`, `..` or an empty part in it"
     );
     anyhow::ensure!(!job.sources.is_empty(), "{name}: no source");
     for s in &job.sources {
@@ -72,10 +72,35 @@ pub fn check(job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether a destination names its file without `.` or `..`, so that the
-/// directories in its text are the ones it is under.
+/// Whether a destination names its file without `.`, `..`, a doubled `/` or a `/` at its end,
+/// so that the directories in its text are the ones it is under and one file has one text.
 fn direct(dest: &str) -> bool {
-    !dest.split('/').any(|part| part == "." || part == "..")
+    dest.strip_prefix('/').is_some_and(|rest| {
+        !rest
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    })
+}
+
+/// `path` with every link in the directories that exist followed. A directory that is not
+/// there yet is kept as written: it will be made where its parent really is.
+async fn resolved(path: &Path) -> std::io::Result<PathBuf> {
+    for above in path.ancestors() {
+        match tokio::fs::canonicalize(above).await {
+            Ok(real) => {
+                let rest = path.strip_prefix(above).expect("an ancestor is a prefix");
+                return Ok(real.join(rest));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A link to nothing is not a directory to be made.
+                if tokio::fs::symlink_metadata(above).await.is_ok() {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no part of the path exists"))
 }
 
 /// How [`PgJobs`] treats claims and failures.
@@ -111,6 +136,36 @@ impl QueueOptions {
                 .iter()
                 .any(|root| dest != root && dest.starts_with(root))
     }
+
+    /// Whether the directory `dest` would be written in is really under a destination root,
+    /// with links followed: a link under a root may not lead a download out of every root.
+    /// This is checked when the job is claimed; a directory swapped for a link after that is
+    /// not caught here.
+    async fn really_allows(&self, dest: &Path) -> bool {
+        if !self.allows(dest) {
+            return false;
+        }
+        let Some(dir) = dest.parent() else {
+            return false;
+        };
+        let Ok(dir) = resolved(dir).await else {
+            return false;
+        };
+        for root in &self.dest_roots {
+            if resolved(root).await.is_ok_and(|root| dir.starts_with(root)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One claim of one job: the job's id and the number the claim gave it. Each claim of a job
+/// has a new number, so a pass can tell its own claim from a later one, whoever made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Claim {
+    id: i64,
+    no: i64,
 }
 
 /// One fetcher's pass through one queue. A job it put down or failed isn't
@@ -122,8 +177,8 @@ pub struct PgJobs {
     /// Names this fetcher in its claims.
     owner: String,
     opts: QueueOptions,
-    /// Claimed jobs' ids by destination, and the ids this pass is finished with.
-    held: Mutex<(HashMap<PathBuf, i64>, Vec<i64>)>,
+    /// Claimed jobs by destination, and the ids this pass is finished with.
+    held: Mutex<(HashMap<PathBuf, Claim>, Vec<i64>)>,
 }
 
 impl PgJobs {
@@ -224,23 +279,26 @@ impl PgJobs {
 
     /// Renew the claims this pass holds for another lease. Call it more often
     /// than the lease. Returns the destinations of jobs whose claim is no
-    /// longer this pass's (it ran out and another fetcher took the job):
-    /// whatever is still writing one of those has to stop.
+    /// longer this pass's (it ran out and the job was claimed again, by another
+    /// fetcher or by a later pass under this one's name): whatever is still
+    /// writing one of those has to stop.
     pub async fn heartbeat(&self) -> anyhow::Result<Vec<PathBuf>> {
         let held = self.held.lock().expect("jobs lock").0.clone();
         if held.is_empty() {
             return Ok(Vec::new());
         }
-        let ids: Vec<i64> = held.values().copied().collect();
+        let ids: Vec<i64> = held.values().map(|c| c.id).collect();
+        let nos: Vec<i64> = held.values().map(|c| c.no).collect();
         let kept: Vec<i64> = self
             .db
             .client()
             .await?
             .query(
-                "UPDATE usnm_fetch.jobs SET claim_expires = now() + make_interval(secs => $3)
-                 WHERE id = ANY($1) AND claimed_by=$2 AND state='claimed'
-                 RETURNING id",
-                &[&ids, &self.owner, &self.opts.lease.as_secs_f64()],
+                "UPDATE usnm_fetch.jobs j SET claim_expires = now() + make_interval(secs => $3)
+                 FROM unnest($1::bigint[], $2::bigint[]) AS mine(id, claim_no)
+                 WHERE j.id = mine.id AND j.claim_no = mine.claim_no AND j.state='claimed'
+                 RETURNING j.id",
+                &[&ids, &nos, &self.opts.lease.as_secs_f64()],
             )
             .await?
             .iter()
@@ -251,37 +309,38 @@ impl PgJobs {
         let still = self.held.lock().expect("jobs lock").0.clone();
         let mut lost: Vec<PathBuf> = held
             .into_iter()
-            .filter(|(dest, id)| !kept.contains(id) && still.get(dest) == Some(id))
+            .filter(|(dest, claim)| !kept.contains(&claim.id) && still.get(dest) == Some(claim))
             .map(|(dest, _)| dest)
             .collect();
         lost.sort();
         Ok(lost)
     }
 
-    /// The id of a job this pass holds; the pass is finished with it either way.
-    fn put_down(&self, job: &Job) -> anyhow::Result<i64> {
+    /// The claim this pass holds on a job; the pass is finished with it either way.
+    fn put_down(&self, job: &Job) -> anyhow::Result<Claim> {
         let mut held = self.held.lock().expect("jobs lock");
-        let id = held
+        let claim = held
             .0
             .remove(&job.dest)
             .with_context(|| format!("{}: not a job this pass claimed", job.name))?;
-        held.1.push(id);
-        Ok(id)
+        held.1.push(claim.id);
+        Ok(claim)
     }
 
-    /// Settle a claim, if it is still this fetcher's.
+    /// Settle a claim, if it is still this pass's.
     async fn settle(
         &self,
         job: &Job,
         sql: &str,
         more: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> anyhow::Result<()> {
-        let id = self.put_down(job)?;
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&id, &self.owner];
+        let claim = self.put_down(job)?;
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            vec![&claim.id, &claim.no];
         params.extend_from_slice(more);
         let n = self.db.client().await?.execute(sql, &params).await?;
         if n == 0 {
-            tracing::warn!(file = %job.name, "the claim on this job was lost before it was settled; another fetcher has it");
+            tracing::warn!(file = %job.name, "the claim on this job was lost before it was settled; it has been claimed again");
         }
         Ok(())
     }
@@ -296,7 +355,8 @@ impl JobStore for PgJobs {
             let row = client
                 .query_opt(
                     "UPDATE usnm_fetch.jobs SET state='claimed', claimed_by=$2, claimed_at=now(),
-                       claim_expires = now() + make_interval(secs => $4), updated_at=now()
+                       claim_expires = now() + make_interval(secs => $4),
+                       claim_no = claim_no + 1, updated_at=now()
                      WHERE id = (
                        SELECT id FROM usnm_fetch.jobs
                        WHERE queue=$1 AND id <> ALL($3)
@@ -304,7 +364,7 @@ impl JobStore for PgJobs {
                            OR (state='claimed' AND claim_expires < now()))
                        ORDER BY priority DESC, id
                        FOR UPDATE SKIP LOCKED LIMIT 1)
-                     RETURNING id, name, size, sha256, dest, sources",
+                     RETURNING id, name, size, sha256, dest, sources, claim_no",
                     &[
                         &self.queue,
                         &self.owner,
@@ -316,10 +376,13 @@ impl JobStore for PgJobs {
             let Some(row) = row else {
                 return Ok(None);
             };
-            let id: i64 = row.get(0);
+            let claim = Claim {
+                id: row.get(0),
+                no: row.get(6),
+            };
             let name: String = row.get(1);
             let dest = PathBuf::from(row.get::<_, String>(4));
-            if !self.opts.allows(&dest) {
+            if !self.opts.really_allows(&dest).await {
                 // Whoever may add jobs doesn't decide where this fetcher writes.
                 let why = format!(
                     "{name}: the destination {} is outside this fetcher's destination roots",
@@ -330,11 +393,11 @@ impl JobStore for PgJobs {
                     .execute(
                         "UPDATE usnm_fetch.jobs SET state='exhausted', last_error=$3,
                            claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
-                         WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
-                        &[&id, &self.owner, &why],
+                         WHERE id=$1 AND claim_no=$2 AND state='claimed'",
+                        &[&claim.id, &claim.no, &why],
                     )
                     .await?;
-                self.held.lock().expect("jobs lock").1.push(id);
+                self.held.lock().expect("jobs lock").1.push(claim.id);
                 continue;
             }
             let job = Job {
@@ -348,7 +411,7 @@ impl JobStore for PgJobs {
                 .lock()
                 .expect("jobs lock")
                 .0
-                .insert(job.dest.clone(), id);
+                .insert(job.dest.clone(), claim);
             return Ok(Some(job));
         }
     }
@@ -357,7 +420,7 @@ impl JobStore for PgJobs {
         self.settle(
             job,
             "UPDATE usnm_fetch.jobs SET state='queued', claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
-             WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
+             WHERE id=$1 AND claim_no=$2 AND state='claimed'",
             &[],
         )
         .await
@@ -378,7 +441,7 @@ impl JobStore for PgJobs {
                     job,
                     "UPDATE usnm_fetch.jobs SET state='done', source=$3, bytes=$4, got_size=$5, got_sha256=$6,
                        last_error=NULL, claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
-                     WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
+                     WHERE id=$1 AND claim_no=$2 AND state='claimed'",
                     &[&source, &signed(*bytes), &signed(*size), sha256],
                 )
                 .await
@@ -390,7 +453,7 @@ impl JobStore for PgJobs {
                        state=CASE WHEN attempts+1 >= max_attempts THEN 'exhausted' ELSE 'queued' END,
                        not_before=now() + make_interval(secs => $4),
                        claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
-                     WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
+                     WHERE id=$1 AND claim_no=$2 AND state='claimed'",
                     &[message, &self.opts.retry_after.as_secs_f64()],
                 )
                 .await
@@ -468,27 +531,29 @@ impl JobStore for PgJobs {
     }
 }
 
-/// Why a pass has to stop after a renewal, if it has to. A claim another fetcher took is
-/// reason at once: two fetchers may not write one file. A renewal that failed is reason once
-/// the next try would come after claims last confirmed `since_confirmed` ago could have run
-/// out, so the pass stops while every claim is still its own.
+/// Why a pass has to stop after a renewal, if it has to. A claim that is no longer the
+/// pass's is reason at once: two passes may not write one file. A renewal that failed is
+/// reason once the next try, `retry` later, would come when claims last confirmed
+/// `since_confirmed` ago have less than `margin` of their lease left: the pass stops while
+/// every claim is still its own, with `margin` for its transfers to end in.
 fn must_stop(
     renewal: &anyhow::Result<Vec<PathBuf>>,
     since_confirmed: Duration,
     lease: Duration,
-    renew: Duration,
+    margin: Duration,
+    retry: Duration,
 ) -> Option<String> {
     match renewal {
         Ok(lost) if lost.is_empty() => None,
         Ok(lost) => Some(format!(
-            "another fetcher took {} of this pass's claims: {}",
+            "{} of this pass's claims were lost and the jobs claimed again: {}",
             lost.len(),
             lost.iter()
                 .map(|d| d.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
-        Err(e) if since_confirmed + renew >= lease => Some(format!(
+        Err(e) if since_confirmed + retry + margin >= lease => Some(format!(
             "claims not renewed for {} s of a {} s lease: {e:#}",
             since_confirmed.as_secs(),
             lease.as_secs()
@@ -521,25 +586,38 @@ impl Drop for KeptClaims {
 
 impl PgJobs {
     /// Renew this pass's claims every third of its lease, so a download can outlast the
-    /// lease. The returned signal stops the runner when `stop` does, when another fetcher
-    /// has taken one of the pass's claims, and when renewals have failed for so long that a
-    /// claim could run out before the next one.
+    /// lease. The returned signal stops the runner when `stop` does, when one of the pass's
+    /// claims is no longer its own, and when renewals have failed until the claims last
+    /// confirmed have a third of their lease left. A renewal is never waited for past that
+    /// point, and never past `stop`.
     pub fn keep_claims(self: &Arc<Self>, stop: watch::Receiver<bool>) -> KeptClaims {
         let store = Arc::clone(self);
         let lease = store.opts.lease;
         let renew = (lease / 3).max(Duration::from_millis(100));
+        // After a failed renewal the next try comes sooner than the next renewal would.
+        let retry = (renew / 5).max(Duration::from_millis(20));
         let (halt, halted) = watch::channel(*stop.borrow());
         let why = Arc::new(Mutex::new(None));
         let said = Arc::clone(&why);
         let task = tokio::spawn(async move {
             let mut outside = stop;
             let mut outside_open = true;
-            let mut tick = tokio::time::interval(renew);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut confirmed = Instant::now();
+            let mut next = confirmed;
             loop {
-                tokio::select! {
-                    _ = tick.tick() => {}
+                // Claims confirmed at `confirmed` are this pass's for `lease` from then. The
+                // last `renew` of that is kept for the transfers to stop in.
+                let deadline = confirmed + lease.saturating_sub(renew);
+                let (asked, renewal) = tokio::select! {
+                    answer = async {
+                        tokio::time::sleep_until(next.into()).await;
+                        let asked = Instant::now();
+                        let wait = renew.min(deadline.saturating_duration_since(asked));
+                        match tokio::time::timeout(wait, store.heartbeat()).await {
+                            Ok(renewal) => (asked, renewal),
+                            Err(_) => (asked, Err(anyhow::anyhow!("no answer in {} ms", wait.as_millis()))),
+                        }
+                    } => answer,
                     stopped = async { outside.wait_for(|s| *s).await.is_ok() }, if outside_open => {
                         if stopped {
                             halt.send_replace(true);
@@ -549,17 +627,13 @@ impl PgJobs {
                         outside_open = false;
                         continue;
                     }
-                }
-                let asked = Instant::now();
-                let renewal = match tokio::time::timeout(renew, store.heartbeat()).await {
-                    Ok(renewal) => renewal,
-                    Err(_) => Err(anyhow::anyhow!("no answer in {} ms", renew.as_millis())),
                 };
                 if matches!(&renewal, Ok(lost) if lost.is_empty()) {
                     confirmed = asked;
+                    next = asked + renew;
                     continue;
                 }
-                match must_stop(&renewal, confirmed.elapsed(), lease, renew) {
+                match must_stop(&renewal, confirmed.elapsed(), lease, renew, retry) {
                     Some(reason) => {
                         tracing::error!(reason, "stopping the pass");
                         *said.lock().expect("claims lock") = Some(reason);
@@ -570,6 +644,7 @@ impl PgJobs {
                         if let Err(e) = &renewal {
                             tracing::warn!(error = format!("{e:#}"), "claims not renewed");
                         }
+                        next = Instant::now() + retry;
                     }
                 }
             }
@@ -589,26 +664,75 @@ mod tests {
     #[test]
     fn a_pass_stops_for_a_lost_claim_or_before_an_unrenewed_one_runs_out() {
         let lease = Duration::from_secs(900);
-        let renew = lease / 3;
+        let (margin, retry) = (lease / 3, lease / 15);
         let secs = Duration::from_secs;
-        assert_eq!(must_stop(&Ok(Vec::new()), secs(0), lease, renew), None);
-        // A claim another fetcher took stops the pass at once.
-        let lost = must_stop(
-            &Ok(vec![PathBuf::from("/data/in/a.bin")]),
-            secs(0),
-            lease,
-            renew,
-        );
+        let stop = |renewal: &anyhow::Result<Vec<PathBuf>>, since: u64| {
+            must_stop(renewal, secs(since), lease, margin, retry)
+        };
+        assert_eq!(stop(&Ok(Vec::new()), 0), None);
+        // A claim that is no longer the pass's stops it at once.
+        let lost = stop(&Ok(vec![PathBuf::from("/data/in/a.bin")]), 0);
         assert!(lost.unwrap().contains("/data/in/a.bin"));
-        // One failed renewal leaves time for another; the second leaves none.
-        let failed = || Err(anyhow::anyhow!("no database"));
-        assert_eq!(must_stop(&failed(), secs(300), lease, renew), None);
-        assert_eq!(must_stop(&failed(), secs(599), lease, renew), None);
-        let late = must_stop(&failed(), secs(600), lease, renew).unwrap();
+        // A failed renewal is tried again while the next try leaves a third of the lease.
+        let failed = Err(anyhow::anyhow!("no database"));
+        assert_eq!(stop(&failed, 300), None);
+        assert_eq!(stop(&failed, 539), None);
+        let late = stop(&failed, 540).unwrap();
         assert!(
-            late.contains("600 s of a 900 s lease") && late.contains("no database"),
+            late.contains("540 s of a 900 s lease") && late.contains("no database"),
             "{late}"
         );
+        // A renewal that stalled is given up at 600 s, the latest a pass may wait: the
+        // lease the review named, 3 s with a failure at 1 s and a stall from 1.2 s, stops
+        // at 2 s with 1 s of the lease left.
+        let short = must_stop(
+            &failed,
+            secs(2),
+            secs(3),
+            secs(1),
+            Duration::from_millis(200),
+        );
+        assert!(short.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_link_under_a_root_does_not_lead_a_download_out_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (root, outside) = (top.join("in"), top.join("outside"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("out-link")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("in-link")).unwrap();
+        std::os::unix::fs::symlink(top.join("nothing"), root.join("dead-link")).unwrap();
+        // A root that is itself a link is the directory it leads to.
+        std::os::unix::fs::symlink(&root, top.join("root-link")).unwrap();
+        let opts = QueueOptions {
+            dest_roots: vec![
+                root.clone(),
+                top.join("root-link"),
+                top.join("not-made-yet"),
+            ],
+            ..QueueOptions::default()
+        };
+        for dest in [
+            root.join("a.bin"),
+            root.join("sub/a.bin"),
+            root.join("new/deeper/a.bin"),
+            root.join("in-link/a.bin"),
+            top.join("root-link/sub/a.bin"),
+            top.join("not-made-yet/a.bin"),
+        ] {
+            assert!(opts.really_allows(&dest).await, "{}", dest.display());
+        }
+        for dest in [
+            root.join("out-link/a.bin"),
+            root.join("out-link/new/a.bin"),
+            root.join("dead-link/a.bin"),
+            outside.join("a.bin"),
+        ] {
+            assert!(!opts.really_allows(&dest).await, "{}", dest.display());
+        }
     }
 
     #[test]
@@ -626,6 +750,8 @@ mod tests {
             "/data/a.bin",
             "/data/in/../a.bin",
             "/data/in/./../../etc/a.bin",
+            "/data/in//a.bin",
+            "/data/in/a.bin/",
             "/etc/a.bin",
             "data/in/a.bin",
             "",
@@ -650,6 +776,10 @@ mod tests {
             "/data/in/../a.bin",
             "/data/./a.bin",
             "/data/in/..",
+            "/data/in//a.bin",
+            "//data/in/a.bin",
+            "/data/in/a.bin/",
+            "/",
             "in/a.bin",
         ] {
             assert!(check(&job(dest)).is_err(), "{dest}");

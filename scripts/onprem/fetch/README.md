@@ -42,11 +42,17 @@ lasts until its `claim_expires`, which its fetcher moves on by its own lease
 each time it renews, so the lease of a fetcher that asks later doesn't decide
 when another's claim ends. A claim whose fetcher died is taken by the next one
 once it has expired, and the renewal tells a fetcher which of its claims it no
-longer has. A pass renews every third of its lease (`PgJobs::keep_claims`) and
+longer has. Each claim of a job has the next `claim_no`, and a pass renews and
+settles only the claims whose numbers it was given, so a fetcher started again
+under an earlier one's name can't be taken for it. A pass renews every third of
+its lease (`PgJobs::keep_claims`), trying again sooner after a failure, and
 stops its transfers when another fetcher has taken one of its claims, or when
-renewals have failed for two thirds of the lease, which is before any of its
-claims can run out. A failed try puts the job back with a wait; after `max_attempts`
-tries it is `exhausted` and stays so until a producer queues it again.
+its claims were last confirmed two thirds of a lease ago, which is before any
+of them can run out. It waits for a renewal no longer than that, and a stop
+from outside ends the wait at once. A failed try puts the job back with a wait;
+after `max_attempts` tries it is `exhausted` and stays so until a producer
+queues it again. A run that stops at its limit of verification failures settles
+the failed job the same way first.
 
 A producer names each job's destination, so the two roles are kept apart in
 three places:
@@ -56,10 +62,14 @@ three places:
   can't write a job's state, claim or result, and can't update or delete a row.
 - Its one change to a job is `usnm_fetch.requeue(queue, name)`, which puts an
   `exhausted` job back with its tries to spend again and touches no other job.
-- A destination is an absolute path with no `.` or `..` in it, and a fetcher
-  writes only under the destination roots it was started with
-  (`QueueOptions::dest_roots`). A job for anywhere else is left `exhausted`
-  with the reason, unfetched. A fetcher with no roots fetches nothing.
+- A destination is an absolute path with no `.`, `..`, doubled `/` or closing
+  `/` in it, so a file has one text and the queue's one job per destination
+  holds. A fetcher writes only under the destination roots it was started with
+  (`QueueOptions::dest_roots`), and checks that again with the links in the
+  destination's directory followed, when it claims the job. A job for anywhere
+  else is left `exhausted` with the reason, unfetched. A fetcher with no roots
+  fetches nothing. A directory replaced by a link after the claim is not
+  caught: the roots have to be directories only the fetcher writes.
 
 A budget row is the state the pacer's file held, as JSON, changed only where
 its `version` is the one the change was computed from. A state that can't be

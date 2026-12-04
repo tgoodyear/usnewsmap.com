@@ -30,17 +30,19 @@ REVOKE ALL ON SCHEMA usnm_fetch FROM PUBLIC;
 -- One row per wanted file. `queue` names the set of jobs one service instance works through;
 -- a destination is asked for once per queue. `sources` is a JSON array of URLs in preference
 -- order, all for the same bytes. `sha256` is null for a file no catalogue lists; `size` is
--- then the most it may be. `dest` is an absolute path with no `.` or `..` in it; a fetcher
--- writes only under the destination roots it was started with, whatever a job asks for.
--- A claim is its fetcher's until `claim_expires`, which the fetcher moves on by its own
--- lease each time it renews.
+-- then the most it may be. `dest` is an absolute path with no `.`, `..`, doubled `/` or
+-- closing `/` in it, so one file has one text; a fetcher writes only under the destination
+-- roots it was started with, whatever a job asks for. A claim is its fetcher's until
+-- `claim_expires`, which the fetcher moves on by its own lease each time it renews.
+-- `claim_no` goes up by one at every claim: a pass renews and settles only the claim whose
+-- number it was given, so a later claim of the job, under any name, is never taken for it.
 CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     queue text NOT NULL,
     name text NOT NULL CHECK (name <> '' AND name !~ '[/\\]' AND name !~ '^\.'),
     size bigint NOT NULL CHECK (size >= 0),
     sha256 text CHECK (sha256 ~ '^[0-9a-f]{64}$'),
-    dest text NOT NULL CHECK (dest ~ '^/' AND dest !~ '/\.\.?(/|$)'),
+    dest text NOT NULL CHECK (dest ~ '^/' AND dest !~ '/\.\.?(/|$)' AND dest !~ '//' AND dest !~ '/$'),
     sources jsonb NOT NULL CHECK (jsonb_typeof(sources) = 'array' AND jsonb_array_length(sources) > 0),
     priority integer NOT NULL DEFAULT 0,
     requested_by text NOT NULL CHECK (requested_by <> ''),
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     claimed_by text,
     claimed_at timestamptz,
     claim_expires timestamptz,
+    claim_no bigint NOT NULL DEFAULT 0,
     last_error text,
     -- What a finished job got: the URL it came from, bytes over the network, and the file's
     -- size and SHA-256.
