@@ -16,6 +16,20 @@
 # (BuildKit may warn that the FROM lines have no default to check), where a copy of a pin kept here
 # would drift from the lock. scripts/ci/check-engine-pins.py checks that none comes back.
 #
+# The apt bases (#1683). The apt-surya-cuda and apt-surya-vulkan stages are the only ones that run
+# apt: each adds Python and Surya's system libraries to its llama.cpp base from one Ubuntu
+# snapshot (boinc/apps/apt-ubuntu-snapshot.sh), not from the live archive.
+# .github/workflows/tesseract-base.yml builds them once and publishes them to GHCR,
+# boinc/apps/surya/base.lock pins their digests, and scripts/ci/apt-base.sh --app surya turns its
+# lines into the SURYA_CUDA_BASE and SURYA_VULKAN_BASE build arguments, so a build from pinned
+# bases contacts no Ubuntu mirror. Without them the defaults name the apt-* stages, which install
+# from the snapshot and are also how the bases are rebuilt. Each base records SNAPSHOT in its
+# label org.usnewsmap.ubuntu-snapshot and in /etc/apt/usnm-snapshot.list, and in
+# org.usnewsmap.apt-recipe the hash of the apt-* stages' text, the install script and
+# engine.lock's two llama.cpp digests: the build fails when the file names another snapshot, and
+# scripts/ci/apt-base.sh --check-label when either label differs from these files. SNAPSHOT is
+# not in engine.lock: it is part of the apt stages, which the recipe label covers.
+#
 # Build from the repository root:
 #   pins=$(sed -n 's/^[A-Z][A-Z_]*=/--build-arg &/p' boinc/apps/surya/engine.lock)
 #   docker build -f boinc/apps/surya/Containerfile $pins -t usnm-boinc-surya .
@@ -23,6 +37,9 @@
 ARG LLAMA_VARIANT=cuda
 ARG LLAMA_DIGEST
 ARG LLAMA_VULKAN_DIGEST
+ARG SNAPSHOT=20261101T000000Z
+ARG SURYA_CUDA_BASE=apt-surya-cuda
+ARG SURYA_VULKAN_BASE=apt-surya-vulkan
 
 FROM rust:1-bookworm AS build
 ARG BUILD_JOBS=2
@@ -40,19 +57,30 @@ RUN set -eu; mkdir -p /models; cd /models; \
     done; \
     echo "sha256:$(grep -v '^#' /weights.lock | sha256sum | cut -d' ' -f1)" > /weights.digest
 
-FROM ghcr.io/ggml-org/llama.cpp:server-cuda@${LLAMA_DIGEST} AS llama-cuda
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda@${LLAMA_DIGEST} AS apt-surya-cuda
 ARG LLAMA_DIGEST
+ARG SNAPSHOT
+LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
 ENV USNM_SURYA_LLAMA_IMAGE=${LLAMA_DIGEST} USNM_SURYA_BACKEND=cuda
+COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "python3 python3-venv libgl1 libglib2.0-0 procps"
 
-FROM ghcr.io/ggml-org/llama.cpp:server-vulkan@${LLAMA_VULKAN_DIGEST} AS llama-vulkan
+FROM ghcr.io/ggml-org/llama.cpp:server-vulkan@${LLAMA_VULKAN_DIGEST} AS apt-surya-vulkan
 ARG LLAMA_VULKAN_DIGEST
+ARG SNAPSHOT
+LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}
 ENV USNM_SURYA_LLAMA_IMAGE=${LLAMA_VULKAN_DIGEST} USNM_SURYA_BACKEND=vulkan
+COPY boinc/apps/apt-ubuntu-snapshot.sh /usr/local/sbin/apt-ubuntu-snapshot.sh
+RUN /usr/local/sbin/apt-ubuntu-snapshot.sh --snapshot "$SNAPSHOT" --packages "python3 python3-venv libgl1 libglib2.0-0 procps"
 
-FROM llama-${LLAMA_VARIANT}
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-venv \
-      libgl1 libglib2.0-0 procps \
- && rm -rf /var/lib/apt/lists/*
+# Only the chosen variant's base is built or pulled.
+FROM ${SURYA_CUDA_BASE} AS base-cuda
+FROM ${SURYA_VULKAN_BASE} AS base-vulkan
+
+FROM base-${LLAMA_VARIANT}
+ARG SNAPSHOT
+RUN grep -qF "https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} " /etc/apt/usnm-snapshot.list \
+      || { echo "the base's Ubuntu snapshot is not SNAPSHOT=$SNAPSHOT (boinc/apps/surya/base.lock)" >&2; exit 1; }
 ARG SURYA_VERSION
 RUN python3 -m venv /opt/venv \
  && /opt/venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \

@@ -22,6 +22,9 @@ on:
       - ".github/workflows/boinc-surya.yml"
       - ".github/actions/boinc-surya-build/**"
       - "boinc/apps/surya/**"
+      # The apt base: the script that installs it and the one that reads its pin (#1683).
+      - "boinc/apps/apt-ubuntu-snapshot.sh"
+      - "scripts/ci/apt-base.sh"
       # The image builds usnm-boinc from this checkout.
       - "crates/**"
       - "Cargo.toml"

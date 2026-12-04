@@ -29,7 +29,13 @@ runs:
         MODEL: ${{ inputs.model }}
       shell: bash
       run: |
-        docker build -f boinc/apps/qwen/Containerfile \
+        # The pinned apt base (boinc/apps/qwen/base.lock, #1683), its snapshot label checked. None
+        # while the lock is empty: the build then installs from the Ubuntu snapshot.
+        lines=$(scripts/ci/apt-base.sh --app qwen --check-label docker)
+        bases=()
+        while IFS= read -r line; do [ -z "$line" ] || bases+=(--build-arg "$line"); done <<< "$lines"
+        echo "apt base: ${lines:-not pinned, installing from the Ubuntu snapshot}"
+        docker build "${bases[@]}" -f boinc/apps/qwen/Containerfile \
           --build-arg "QWEN_MODEL=$MODEL" \
           --build-arg "BUILD_JOBS=$(nproc)" \
           --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \

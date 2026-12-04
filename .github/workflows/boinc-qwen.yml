@@ -24,6 +24,9 @@ on:
       - "boinc/apps/qwen/**"
       - "boinc/scripts/qwen_disk.py"
       - "boinc/scripts/qwen_cold_cache.py"
+      # The apt base: the script that installs it and the one that reads its pin (#1683).
+      - "boinc/apps/apt-ubuntu-snapshot.sh"
+      - "scripts/ci/apt-base.sh"
       # The image builds usnm-boinc from this checkout.
       - "crates/**"
       - "Cargo.toml"
