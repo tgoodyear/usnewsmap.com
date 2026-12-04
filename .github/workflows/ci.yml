@@ -547,6 +547,11 @@ jobs:
           QW_LISTEN_ADDRESS: 0.0.0.0
           QW_DATA_DIR: /quickwit/qwdata
           QW_CONFIG: /quickwit/config/quickwit.yaml
+          # Each test's nodes write to their own temporary directory, removed
+          # when the test ends, and a writer node's output is otherwise only
+          # its last lines in memory. With this the writer nodes and the
+          # cluster test's nodes keep all of it here, for the upload below.
+          USNM_WRITER_LOG_DIR: ${{ runner.temp }}/qw-pipeline
       - name: Test binary timings
         if: always()
         run: |
@@ -555,6 +560,15 @@ jobs:
           fi
       - if: failure() && matrix.suite == 'parity'
         run: tail -n 200 "$RUNNER_TEMP"/qw/*.log
+      # Quickwit's own output for a failed pipeline run (#1664): one file for
+      # each writer node, starting with the thread (the test) that started it.
+      - if: failure() && matrix.suite == 'pipeline'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quickwit-logs-pipeline
+          path: ${{ runner.temp }}/qw-pipeline/*.log
+          retention-days: 7
+          if-no-files-found: warn
 
   quickwit:
     name: quickwit (parity, ingest release)
