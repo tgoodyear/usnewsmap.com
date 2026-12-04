@@ -39,7 +39,7 @@ runs:
         # The pinned apt base of this variant (boinc/apps/surya/base.lock, #1683), its snapshot
         # label checked. None while the lock is empty: the build then installs from the Ubuntu
         # snapshot.
-        key=SURYA_$(tr a-z A-Z <<< "$VARIANT")_BASE
+        key=SURYA_$(tr '[:lower:]' '[:upper:]' <<< "$VARIANT")_BASE
         lines=$(scripts/ci/apt-base.sh --app surya --only "$key" --check-label docker)
         while IFS= read -r line; do [ -z "$line" ] || pins+=(--build-arg "$line"); done <<< "$lines"
         echo "apt base: ${lines:-not pinned, installing from the Ubuntu snapshot}"

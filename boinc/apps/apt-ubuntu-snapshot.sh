@@ -14,8 +14,10 @@ set -eu
 snapshot= packages=
 while [ $# -gt 0 ]; do
   case $1 in
-    --snapshot) snapshot=${2:-}; shift 2 ;;
-    --packages) packages=${2:-}; shift 2 ;;
+    --snapshot | --packages)
+      [ $# -ge 2 ] || { echo "apt-ubuntu-snapshot.sh: $1 needs a value" >&2; exit 1; }
+      case $1 in --snapshot) snapshot=$2 ;; *) packages=$2 ;; esac
+      shift 2 ;;
     *) echo "apt-ubuntu-snapshot.sh: unknown argument '$1' (--snapshot SNAPSHOT --packages \"PACKAGE ...\")" >&2; exit 1 ;;
   esac
 done
