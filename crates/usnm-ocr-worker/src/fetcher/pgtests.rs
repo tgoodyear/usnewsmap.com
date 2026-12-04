@@ -279,6 +279,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         new_job("../d.bin", &dir, url, b"d", 0),
         new_job("d.bin", Path::new("relative"), url, b"d", 0),
         new_job("d.bin", &dir, "not a url", b"d", 0),
+        new_job("d.bin", Path::new("/nowhere/../etc"), url, b"d", 0),
     ] {
         assert!(PgJobs::add(&producer, &queue, &[bad]).await.is_err());
     }
@@ -286,6 +287,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
     let opts = QueueOptions {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
+        dest_roots: vec![dir.clone()],
     };
     let one = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
     let two = PgJobs::new(Arc::clone(&service), &queue, "two", opts.clone());
@@ -360,29 +362,169 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         .unwrap()
         .is_none());
 
-    // A claim whose fetcher died is taken once its lease is over, unless it is renewed; the
-    // fetcher that lost it can't settle it afterwards.
+    // A claim lasts for its own fetcher's lease, not for the lease of whoever asks next: a
+    // fetcher with a short lease can't take a ten-minute claim that is a few seconds old.
     let quick = QueueOptions {
-        lease: Duration::from_millis(1500),
+        lease: Duration::from_secs(3),
         retry_after: Duration::ZERO,
+        dest_roots: vec![dir.clone()],
     };
-    let heir = PgJobs::new(Arc::clone(&service), &queue, "heir", quick);
-    two.heartbeat().await.unwrap();
+    let heir = PgJobs::new(Arc::clone(&service), &queue, "heir", quick.clone());
+    assert_eq!(two.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
+    tokio::time::sleep(Duration::from_millis(3200)).await;
+    assert_eq!(heir.waiting().await.unwrap(), 0);
     assert!(heir.claim().await.unwrap().is_none());
-    tokio::time::sleep(Duration::from_millis(1700)).await;
-    two.heartbeat().await.unwrap();
+
+    // A claim whose fetcher died is taken once its lease is over, unless it is renewed; the
+    // fetcher that lost it is told so, and can't settle it afterwards.
+    two.release(&a).await.unwrap();
+    let brief = Arc::new(PgJobs::new(
+        Arc::clone(&service),
+        &queue,
+        "brief",
+        quick.clone(),
+    ));
+    let a = brief.claim().await.unwrap().unwrap();
+    assert_eq!(a.name, "a.bin");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(brief.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(heir.claim().await.unwrap().is_none());
-    tokio::time::sleep(Duration::from_millis(1700)).await;
+    // A pass renews only the claims it made itself. A fetcher started again under the same
+    // name, here with a ten-minute lease, leaves the earlier pass's claim to run out.
+    let again = PgJobs::new(
+        Arc::clone(&service),
+        &queue,
+        "brief",
+        QueueOptions {
+            lease: Duration::from_secs(600),
+            ..quick
+        },
+    );
+    assert_eq!(again.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
+    tokio::time::sleep(Duration::from_millis(3200)).await;
     assert_eq!(heir.waiting().await.unwrap(), 1);
     let taken = heir.claim().await.unwrap().unwrap();
     assert_eq!(taken.name, "a.bin");
-    two.finished(&a, &failed).await.unwrap();
+    assert_eq!(brief.heartbeat().await.unwrap(), vec![a.dest.clone()]);
+    // A pass that keeps its claims renewed is stopped by the one it lost.
+    let (_go, outside) = watch::channel(false);
+    let kept = brief.keep_claims(outside);
+    let mut stopped = kept.stop.clone();
+    tokio::time::timeout(Duration::from_secs(10), stopped.wait_for(|s| *s))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(kept.gave_up().unwrap().contains("a.bin"));
+    drop(kept);
+    brief.finished(&a, &failed).await.unwrap();
     assert_eq!(
         state_of(&service, &queue, "a.bin").await,
         ("claimed".into(), 0, None)
     );
-    // Settling a job the pass never claimed is an error.
-    assert!(two.release(&a).await.is_err());
+    // Settling a job the pass never claimed, or has put down, is an error.
+    assert!(brief.release(&a).await.is_err());
+    assert!(one.release(&a).await.is_err());
+}
+
+#[tokio::test]
+async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
+    let Some((service, producer)) = dbs() else {
+        return;
+    };
+    let queue = unique("queue");
+    let (dir, url) = (PathBuf::from("/nowhere"), "http://127.0.0.1:9/x");
+    let mut once = new_job("in.bin", &dir, url, b"a", 0);
+    once.max_attempts = 1;
+    let out = new_job("out.bin", Path::new("/elsewhere"), url, b"b", 5);
+    assert_eq!(
+        PgJobs::add(&producer, &queue, &[once, out]).await.unwrap(),
+        2
+    );
+    let as_producer = producer.client().await.unwrap();
+
+    // The database refuses a destination that isn't an absolute path without `.` or `..`.
+    for dest in ["relative/x", "/nowhere/../x", "/nowhere/./x", "/nowhere/.."] {
+        let refused = as_producer
+            .execute(
+                "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by)
+                 VALUES($1, 'bad.bin', 1, $2, '[\"http://127.0.0.1:9/x\"]', 'test')",
+                &[&queue, &dest],
+            )
+            .await;
+        assert!(refused.is_err(), "{dest}");
+    }
+    // A producer can't add a job that is already claimed or done, and can't change a job's
+    // state, claim or result itself.
+    for sql in [
+        "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by, state)
+         VALUES($1, 'done.bin', 1, '/nowhere/done.bin', '[\"http://127.0.0.1:9/x\"]', 'test', 'done')",
+        "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by, claimed_by)
+         VALUES($1, 'mine.bin', 1, '/nowhere/mine.bin', '[\"http://127.0.0.1:9/x\"]', 'test', 'me')",
+        "UPDATE usnm_fetch.jobs SET state='done' WHERE queue=$1",
+        "UPDATE usnm_fetch.jobs SET state='queued', claimed_by=NULL, claim_expires=NULL WHERE queue=$1",
+        "UPDATE usnm_fetch.jobs SET priority=9 WHERE queue=$1",
+        "DELETE FROM usnm_fetch.jobs WHERE queue=$1",
+    ] {
+        let refused = as_producer.execute(sql, &[&queue]).await;
+        assert!(refused.is_err(), "{sql}");
+    }
+
+    // A fetcher writes only under its destination roots: a job for anywhere else is left
+    // exhausted, and a fetcher with no roots takes nothing.
+    let opts = QueueOptions {
+        lease: Duration::from_secs(600),
+        retry_after: Duration::ZERO,
+        dest_roots: vec![dir.clone()],
+    };
+    let store = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
+    let claimed = store.claim().await.unwrap().unwrap();
+    assert_eq!(claimed.name, "in.bin");
+    let (state, attempts, error) = state_of(&service, &queue, "out.bin").await;
+    assert_eq!((state.as_str(), attempts), ("exhausted", 0));
+    assert!(error
+        .unwrap()
+        .contains("outside this fetcher's destination roots"));
+
+    // Only an exhausted job is put back: a claimed one stays its fetcher's.
+    assert!(!PgJobs::requeue(&producer, &queue, "in.bin").await.unwrap());
+    assert_eq!(state_of(&service, &queue, "in.bin").await.0, "claimed");
+    assert!(!PgJobs::requeue(&producer, &queue, "no-such.bin")
+        .await
+        .unwrap());
+    let failed = Attempt::Failed {
+        message: "in.bin: no source gave it".into(),
+    };
+    store.finished(&claimed, &failed).await.unwrap();
+    assert_eq!(
+        state_of(&service, &queue, "in.bin").await,
+        (
+            "exhausted".into(),
+            1,
+            Some("in.bin: no source gave it".into())
+        )
+    );
+    assert!(PgJobs::requeue(&producer, &queue, "in.bin").await.unwrap());
+    assert_eq!(
+        state_of(&service, &queue, "in.bin").await,
+        ("queued".into(), 0, Some("in.bin: no source gave it".into()))
+    );
+    // Putting jobs back is the producer's to do, not the fetcher's.
+    assert!(PgJobs::requeue(&service, &queue, "out.bin").await.is_err());
+
+    assert!(PgJobs::requeue(&producer, &queue, "out.bin").await.unwrap());
+    let rootless = PgJobs::new(
+        Arc::clone(&service),
+        &queue,
+        "rootless",
+        QueueOptions {
+            dest_roots: Vec::new(),
+            ..opts
+        },
+    );
+    assert!(rootless.claim().await.unwrap().is_none());
+    assert_eq!(state_of(&service, &queue, "in.bin").await.0, "exhausted");
+    assert_eq!(state_of(&service, &queue, "out.bin").await.0, "exhausted");
 }
 
 #[tokio::test]
@@ -546,6 +688,7 @@ async fn pg_fetch_a_run_works_through_the_queue() {
                 QueueOptions {
                     lease: Duration::from_secs(600),
                     retry_after: Duration::ZERO,
+                    dest_roots: vec![out.clone()],
                 },
             ));
             let waiting = store.waiting().await.unwrap();

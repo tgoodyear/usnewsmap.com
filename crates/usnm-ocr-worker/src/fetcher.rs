@@ -34,7 +34,7 @@ pub use daily::{ByteLedger, Clock, DailyBytes, FileLedger, MemoryLedger};
 pub use engine::{set_aside, Engine, EngineOptions, Fail, Got, Reservation};
 pub use job::{Attempt, FileJobs, HeldBack, Job, JobStore, Status};
 pub use pg::{Db, PgBudget, PgBudgets};
-pub use pgjobs::{NewJob, PgJobs, QueueOptions};
+pub use pgjobs::{KeptClaims, NewJob, PgJobs, QueueOptions};
 pub use policy::{Policies, Policy, PushBack, ServingProbe, GHN, LOC};
 
 /// A URL for logs and errors: no query, which on a CDN redirect holds a signature.

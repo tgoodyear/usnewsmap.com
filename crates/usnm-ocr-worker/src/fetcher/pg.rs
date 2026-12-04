@@ -11,6 +11,7 @@
 //!
 //! The schema is `scripts/onprem/fetch/setup.sql`.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -27,8 +28,18 @@ use crate::loc::global::{epoch_ms_in, State};
 /// How often a change is computed again before giving up, when other
 /// processes keep changing the row first.
 const TRIES: usize = 50;
-/// How long a caller waits for the byte count's thread.
+/// How long a caller waits for the byte count's thread before it withdraws
+/// a question the thread hasn't started on.
 const LEDGER_WAIT: Duration = Duration::from_secs(90);
+/// How long the byte count's thread gives the database for one question.
+const LEDGER_TRY: Duration = Duration::from_secs(60);
+
+/// Where a question for the byte count's thread stands. The thread starts on
+/// a question only if it is still waiting, and its caller withdraws it only
+/// if it is still waiting, so an addition is never both given up on and made.
+const WAITING: u8 = 0;
+const STARTED: u8 = 1;
+const WITHDRAWN: u8 = 2;
 
 fn now_ms() -> u64 {
     epoch_ms_in(Duration::ZERO)
@@ -309,7 +320,17 @@ struct Ask {
     policy: String,
     day: String,
     add: u64,
+    stands: Arc<AtomicU8>,
     reply: mpsc::Sender<std::io::Result<u64>>,
+}
+
+impl Ask {
+    /// The thread's side: false if the caller has withdrawn the question.
+    fn start(&self) -> bool {
+        self.stands
+            .compare_exchange(WAITING, STARTED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
 }
 
 /// A policy's daily byte count in the database. [`ByteLedger`] is called
@@ -319,11 +340,14 @@ struct Ask {
 struct PgLedger {
     asks: Mutex<mpsc::Sender<Ask>>,
     policy: String,
+    wait: Duration,
 }
 
 impl PgLedger {
     fn ask(&self, day: &str, add: u64) -> std::io::Result<u64> {
         let (reply, answer) = mpsc::channel();
+        let stands = Arc::new(AtomicU8::new(WAITING));
+        let stopped = || std::io::Error::other("the byte count's thread has stopped");
         self.asks
             .lock()
             .expect("ledger lock")
@@ -331,12 +355,29 @@ impl PgLedger {
                 policy: self.policy.clone(),
                 day: day.to_owned(),
                 add,
+                stands: Arc::clone(&stands),
                 reply,
             })
-            .map_err(|_| std::io::Error::other("the byte count's thread has stopped"))?;
-        answer
-            .recv_timeout(LEDGER_WAIT)
-            .map_err(|e| std::io::Error::other(format!("no answer from the byte count: {e}")))?
+            .map_err(|_| stopped())?;
+        match answer.recv_timeout(self.wait) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let withdrawn = stands
+                    .compare_exchange(WAITING, WITHDRAWN, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
+                if withdrawn {
+                    // The thread will pass over it: an addition given up on here is never made.
+                    return Err(std::io::Error::other(format!(
+                        "no answer from the byte count in {} s; the question was withdrawn",
+                        self.wait.as_secs()
+                    )));
+                }
+                // The thread has it, and answers within its own limit; only
+                // that answer says whether an addition was made.
+                answer.recv().map_err(|_| stopped())?
+            }
+        }
     }
 }
 
@@ -388,9 +429,26 @@ fn ledger_thread(location: String, egress: String) -> std::io::Result<mpsc::Send
             let db = Db::new(&location);
             // Ends when every sender is gone.
             for ask in inbox {
+                if !ask.start() {
+                    continue;
+                }
+                // An error here does not always mean the addition was not made: if the
+                // connection fails, or the wait below ends, while the statement is in
+                // flight, the database may still have committed it, and the caller's retry
+                // then counts those bytes twice. That errs toward fetching less under the
+                // daily budget, never more.
                 let res = match (&rt, &db) {
                     (Ok(rt), Ok(db)) => rt
-                        .block_on(answer(db, &egress, &ask))
+                        .block_on(async {
+                            tokio::time::timeout(LEDGER_TRY, answer(db, &egress, &ask))
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!(
+                                        "the fetch database gave no answer in {} s",
+                                        LEDGER_TRY.as_secs()
+                                    ))
+                                })
+                        })
                         .map_err(std::io::Error::other),
                     (Err(e), _) => Err(std::io::Error::other(e.to_string())),
                     (_, Err(e)) => Err(std::io::Error::other(e.to_string())),
@@ -462,6 +520,69 @@ impl Budgets for PgBudgets {
         Ok(Arc::new(PgLedger {
             asks: Mutex::new(asks),
             policy: policy.name.clone(),
+            wait: LEDGER_WAIT,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger(wait: Duration) -> (PgLedger, mpsc::Receiver<Ask>) {
+        let (asks, inbox) = mpsc::channel();
+        let ledger = PgLedger {
+            asks: Mutex::new(asks),
+            policy: "test".into(),
+            wait,
+        };
+        (ledger, inbox)
+    }
+
+    #[test]
+    fn an_addition_given_up_on_is_never_made() {
+        let (ledger, inbox) = ledger(Duration::from_millis(50));
+        // The thread is busy with something else: nothing takes the question in time.
+        let err = ledger.add("2026-12-03", 7).unwrap_err();
+        assert!(err.to_string().contains("withdrawn"), "{err}");
+        // When the thread gets to it, it passes over it.
+        let late = inbox.recv().unwrap();
+        assert_eq!((late.add, late.start()), (7, false));
+    }
+
+    #[test]
+    fn an_addition_the_thread_has_started_is_waited_for() {
+        let (ledger, inbox) = ledger(Duration::from_millis(50));
+        let thread = std::thread::spawn(move || {
+            let ask = inbox.recv().unwrap();
+            assert!(ask.start());
+            // Slower than the caller's wait: the caller must not report a failure and add again.
+            std::thread::sleep(Duration::from_millis(400));
+            ask.reply.send(Ok(ask.add + 100)).unwrap();
+        });
+        assert_eq!(ledger.add("2026-12-03", 7).unwrap(), 107);
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_thread_is_an_error_not_a_wait() {
+        let (ledger, inbox) = ledger(Duration::from_secs(30));
+        drop(inbox);
+        assert!(ledger.used("2026-12-03").is_err());
+        let (ledger, thread) = ledger_started_then_dropped();
+        assert!(ledger.add("2026-12-03", 1).is_err());
+        thread.join().unwrap();
+    }
+
+    /// A ledger whose thread starts on a question and then dies.
+    fn ledger_started_then_dropped() -> (PgLedger, std::thread::JoinHandle<()>) {
+        let (ledger, inbox) = ledger(Duration::from_millis(50));
+        let thread = std::thread::spawn(move || {
+            let ask = inbox.recv().unwrap();
+            assert!(ask.start());
+            std::thread::sleep(Duration::from_millis(200));
+            drop(ask);
+        });
+        (ledger, thread)
     }
 }

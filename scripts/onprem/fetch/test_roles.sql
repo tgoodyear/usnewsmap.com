@@ -24,7 +24,7 @@ BEGIN
       ('fetch_service', 'usnm_fetch.held_back', 'DELETE', true),
       ('fetch_service', 'usnm_fetch.runs', 'UPDATE', true),
       ('fetch_producer', 'usnm_fetch.jobs', 'SELECT', true),
-      ('fetch_producer', 'usnm_fetch.jobs', 'INSERT', true),
+      ('fetch_producer', 'usnm_fetch.jobs', 'INSERT', false),
       ('fetch_producer', 'usnm_fetch.jobs', 'UPDATE', false),
       ('fetch_producer', 'usnm_fetch.jobs', 'DELETE', false),
       ('fetch_producer', 'usnm_fetch.budgets', 'UPDATE', false),
@@ -46,13 +46,35 @@ BEGIN
       RAISE EXCEPTION '% % on %: % (expected %)', want.role, want.tbl, want.priv, got, want.expected;
     END IF;
   END LOOP;
-  -- A producer may put a job back in the queue, but not rewrite what it asks for or what it got.
-  IF NOT has_column_privilege('fetch_producer', 'usnm_fetch.jobs', 'state', 'UPDATE') THEN
+  -- A producer adds a job by what it asks for only; state, claims and results aren't its to write.
+  FOR want IN
+    SELECT * FROM (VALUES
+      ('queue', 'INSERT', true), ('name', 'INSERT', true), ('size', 'INSERT', true),
+      ('sha256', 'INSERT', true), ('dest', 'INSERT', true), ('sources', 'INSERT', true),
+      ('priority', 'INSERT', true), ('requested_by', 'INSERT', true), ('batch', 'INSERT', true),
+      ('max_attempts', 'INSERT', true),
+      ('state', 'INSERT', false), ('attempts', 'INSERT', false), ('not_before', 'INSERT', false),
+      ('claimed_by', 'INSERT', false), ('claimed_at', 'INSERT', false),
+      ('claim_expires', 'INSERT', false), ('last_error', 'INSERT', false),
+      ('source', 'INSERT', false), ('got_sha256', 'INSERT', false),
+      ('state', 'UPDATE', false), ('attempts', 'UPDATE', false), ('not_before', 'UPDATE', false),
+      ('claimed_by', 'UPDATE', false), ('claim_expires', 'UPDATE', false),
+      ('priority', 'UPDATE', false), ('sources', 'UPDATE', false), ('dest', 'UPDATE', false),
+      ('got_sha256', 'UPDATE', false)
+    ) AS t(col, priv, expected)
+  LOOP
+    got := has_column_privilege('fetch_producer', 'usnm_fetch.jobs', want.col, want.priv);
+    IF got IS DISTINCT FROM want.expected THEN
+      RAISE EXCEPTION 'fetch_producer % on jobs.%: % (expected %)', want.priv, want.col, got, want.expected;
+    END IF;
+  END LOOP;
+  -- Putting an exhausted job back is the producer's alone, and only through the function.
+  IF NOT has_function_privilege('fetch_producer', 'usnm_fetch.requeue(text, text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'fetch_producer can''t requeue a job';
   END IF;
-  IF has_column_privilege('fetch_producer', 'usnm_fetch.jobs', 'sources', 'UPDATE')
-     OR has_column_privilege('fetch_producer', 'usnm_fetch.jobs', 'got_sha256', 'UPDATE') THEN
-    RAISE EXCEPTION 'fetch_producer may rewrite a job''s sources or result';
+  IF has_function_privilege('fetch_service', 'usnm_fetch.requeue(text, text)', 'EXECUTE')
+     OR has_function_privilege('dash_reader', 'usnm_fetch.requeue(text, text)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'a role other than fetch_producer may requeue a job';
   END IF;
   IF has_database_privilege('fetch_service', current_database(), 'CREATE')
      OR has_schema_privilege('fetch_producer', 'usnm_fetch', 'CREATE') THEN
