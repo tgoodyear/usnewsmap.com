@@ -350,7 +350,9 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual((result["finish_reason"], result["generated_tokens"]), ("length", 512))
 
     def supervise(self, script, timeout=30.0):
-        with patch("sys.stderr"):
+        # A real file: the supervisor hands sys.stderr.fileno() to the child, and Python 3.13's
+        # subprocess rejects a mock's.
+        with open(os.devnull, "w") as devnull, patch("sys.stderr", devnull):
             code = w.main([], self.paths, command=[sys.executable, "-c", script], timeout=timeout)
         data = (self.paths.work / c.RESULT_FILE).read_bytes()
         return code, c.parse_result_bytes(data, self.job)

@@ -82,7 +82,9 @@ jobs:
   inputs:
     name: surya worker image inputs
     if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
+    # request stays on GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       build: ${{ steps.f.outputs.boinc_surya }}
       variants: ${{ steps.f.outputs.boinc_surya_variants }}
