@@ -2091,20 +2091,112 @@ class NativePlanTests(unittest.TestCase):
                 self.assertFalse(self.native_submissions())
         self.assertTrue([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
 
-    def test_a_kept_result_whose_second_collect_fails_fails_the_tick_once_and_stays_paused(self):
+    def test_a_kept_result_whose_second_collect_fails_is_tried_once_and_stays_paused(self):
         self.tick()
         self.results_in()
         self.fake.scope_held = True
         self.tick()
         self.fake.scope_held = False
         self.fake.hold = True
-        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
-            self.tick(resume_native=True)
-        self.assertNotIn("native_recollect", self.state)
+        # This transport stops at the first failure: the three results after it were never
+        # tried, so they stay on the list, and the one that was tried is off it.
+        tried = []
+        for left in (3, 2, 1, 0):
+            self.fake.actions.clear()
+            with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+                self.tick(resume_native=True) if left == 3 else self.tick()
+            tried += [a[1] for a in self.fake.actions if a[0] == "collect"]
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+        self.assertEqual(len(tried), 4)
+        self.assertEqual(len(set(tried)), 4)
         self.fake.actions.clear()
         event = self.tick()
         self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_transport_that_tries_every_job_leaves_no_kept_result_on_the_list(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertNotIn("native_recollect", self.state)
+
+    def test_a_collect_never_turns_a_submission_pause_into_one_that_clears_itself(self):
+        # A refused submission pauses the plan while an earlier unit's result is still out.
+        self.tick()
+        self.fake.refuse = {13}
+        list(self.fake.jobs.values())[0]["spool"] = "/project/usnmocr/results/0"
+        self.config["pages_per_host"] = 24
+        event = self.tick()
+        paused = dict(self.state["native_paused"])
+        self.assertEqual(paused["cause"], "submit")
+        self.assertIn("trust refuses host 13", paused["reason"])
+        # That result comes back and is kept by a held scope: the pause is still the submission's.
+        self.fake.refuse = set()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        now = self.state["native_paused"]
+        self.assertEqual((now["cause"], now["reason"], now["jobs"], now["at"]),
+                         ("submit", paused["reason"], paused["jobs"], paused["at"]))
+        self.assertEqual(now["collect"]["cause"], "collect")
+        self.assertGreater(now["collect"]["kept"], 0)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # The hold is released and the results collected by hand: a clean tick does not clear it.
+        self.fake.scope_held = False
+        for row in self.fake.rows:
+            row["stage"] = "published"
+            row.pop("held", None)
+        for _ in range(2):
+            event = self.tick()
+            self.assertEqual(event["backpressure_reason"], "native_paused")
+            self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("collect", self.state["native_paused"])
+        self.assertNotIn("native_pause_clears", self.state)
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_clear_is_still_alerted_when_the_tick_that_made_it_fails_later(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        # Cleared and on record, with the alert still owed.
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(self.state["native_pause_clear_pending"], self.state["native_pause_clears"][-1])
+        self.fake.claim = claim
+        event = self.tick()
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual((cleared["count"], cleared["paused_at"]), (4, NOW))
+        self.assertEqual(event["native"]["pause_cleared"], self.state["native_pause_clears"][-1])
+        self.assertNotIn("native_pause_clear_pending", self.state)
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
 
     def test_a_partial_collect_never_clears_the_pause(self):
         # Two results fail to collect and pause the plan; then all ten are in, collected four a
@@ -4527,6 +4619,17 @@ class BatchedStepsTests(unittest.TestCase):
         self.assertEqual([(x[0], x[1], x[2]["JOB_ID"]) for x in sent], [
             ("bridge", "spool-out", self.J1), ("handoff", "collect", self.J1),
             ("bridge", "spool-out", self.J2), ("handoff", "collect", self.J2)])
+
+    def test_off_a_failure_says_which_jobs_it_got_to(self):
+        t = batch.Transport(queue_config(), Path("."))
+
+        def step(target, name, **v):
+            if (name, v.get("JOB_ID")) == ("collect", self.J1):
+                raise RuntimeError("handoff/collect failed")
+
+        with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError) as raised:
+            t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+        self.assertEqual(raised.exception.attempted, [self.J1])
 
     def test_off_a_failure_stops_the_per_job_flow_as_before(self):
         t = batch.Transport(queue_config(), Path("."))
