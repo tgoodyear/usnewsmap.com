@@ -110,7 +110,8 @@ DRILL_MAX_AGE_S = 35 * 86400      # a monthly drill, with a few days of slack
 # The hand-off root's optional R2 copy (#1898), on only when the config sets "handoff_r2_copy".
 # Its timer runs every 30 minutes and a run may take an hour, so two hours without a finished
 # copy means runs are being missed. One failed copy is retried by the next run: it fires once
-# the failure has stood past that retry.
+# the last finished copy has stayed a failed one for the hold, which is time and not a count of
+# runs, so it can fire while a retry longer than the hold is still running.
 HANDOFF_R2_MAX_AGE_S = 2 * 3600
 HANDOFF_R2_FAILED_HOLD_S = 45 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
