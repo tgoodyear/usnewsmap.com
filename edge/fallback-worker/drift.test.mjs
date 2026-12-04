@@ -152,6 +152,29 @@ test("an app of another type, on a path or on a deeper wildcard does not cover t
   assert.deepEqual(compare(expected, s), ["access phoenix.usnewsmap.com: no self-hosted Access app covers it"]);
 });
 
+test("only the most specific covering app's policies count", () => {
+  // Cloudflare applies the exact-host app and inherits nothing from the wildcard app.
+  const bypassed = live((s) => ({
+    ...s,
+    access_apps: [accessApp("*.usnewsmap.com"), accessApp("phoenix.usnewsmap.com", [{ decision: "bypass" }])],
+  }));
+  assert.deepEqual(compare(expected, bypassed), [
+    "access phoenix.usnewsmap.com: Access app phoenix.usnewsmap.com has no allow policy",
+  ]);
+  const narrower = live((s) => ({
+    ...s,
+    access_apps: [accessApp("*.usnewsmap.com"), accessApp("ph*.usnewsmap.com", [])],
+  }));
+  assert.deepEqual(compare(expected, narrower), [
+    "access phoenix.usnewsmap.com: Access app ph*.usnewsmap.com has no allow policy",
+  ]);
+  const guarded = live((s) => ({
+    ...s,
+    access_apps: [accessApp("*.usnewsmap.com", []), accessApp("phoenix.usnewsmap.com")],
+  }));
+  assert.deepEqual(compare(expected, guarded), []);
+});
+
 test("an Access app without an allow policy is drift", () => {
   const none = live((s) => ({ ...s, access_apps: [accessApp("phoenix.usnewsmap.com", [])] }));
   assert.deepEqual(compare(expected, none), [

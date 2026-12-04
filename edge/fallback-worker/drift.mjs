@@ -41,25 +41,36 @@ function routeHost(pattern) {
  * count. `*` matches within one label: `*.usnewsmap.com` covers `phoenix.usnewsmap.com`.
  */
 function covers(app, host) {
-  if (app.type !== "self_hosted") return false;
+  return specificity(app, host) > 0;
+}
+
+/**
+ * How closely `app` names `host`: the most literal characters in a domain of the app that
+ * covers the host, or 0 when none does. The hostname itself scores highest and a pattern
+ * with more of it spelled out scores above one with less. Cloudflare applies the policies
+ * of the most specific application only and inherits nothing from a broader one.
+ */
+function specificity(app, host) {
+  if (app.type !== "self_hosted") return 0;
   const domains = [
     app.domain,
     ...(app.self_hosted_domains ?? []),
     ...(app.destinations ?? []).filter((d) => d.type === "public").map((d) => d.uri),
   ];
-  return domains.some((domain) => {
-    if (typeof domain !== "string") return false;
+  return Math.max(0, ...domains.map((domain) => {
+    if (typeof domain !== "string") return 0;
     const [name, ...path] = domain.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").toLowerCase().split("/");
-    if (path.join("/") !== "") return false;
+    if (path.join("/") !== "") return 0;
     const pattern = name.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^.]*");
-    return new RegExp(`^${pattern}$`).test(host);
-  });
+    return new RegExp(`^${pattern}$`).test(host) ? name.replaceAll("*", "").length : 0;
+  }));
 }
 
 /**
  * The drift for the hostnames in `required`, given the account's Access apps as read:
  * `[{name, type, domain, self_hosted_domains, destinations, policies: [{decision}]}]`.
- * A hostname needs a self-hosted app that covers it and has a policy that allows.
+ * A hostname needs a self-hosted app that covers it, and the most specific such app
+ * needs a policy that allows.
  * An empty app list is drift by itself: Cloudflare returns one, not an error, to a
  * token without Access: Apps and Policies Read.
  */
@@ -72,8 +83,13 @@ function accessProblems(required, apps) {
     const host = hostname.toLowerCase();
     const covering = apps.filter((app) => covers(app, host));
     if (!covering.length) return [`access ${hostname}: no self-hosted Access app covers it`];
-    if (covering.some((app) => (app.policies ?? []).some((p) => p.decision === "allow"))) return [];
-    return covering.map((app) => `access ${hostname}: Access app ${app.name} has no allow policy`);
+    // Only the most specific app decides: a wildcard app's allow policy does not reach a
+    // hostname that has an app of its own.
+    const best = Math.max(...covering.map((app) => specificity(app, host)));
+    return covering
+      .filter((app) => specificity(app, host) === best)
+      .filter((app) => !(app.policies ?? []).some((p) => p.decision === "allow"))
+      .map((app) => `access ${hostname}: Access app ${app.name} has no allow policy`);
   });
 }
 
