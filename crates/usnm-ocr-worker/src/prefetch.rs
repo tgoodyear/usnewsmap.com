@@ -282,15 +282,21 @@ pub fn queue_job(stage: &Path, url: &str) -> Option<QueueJob> {
 /// Whether `fetch add --urls-file` takes `job`'s line: its own parser and
 /// checks, so nothing is counted as queued that the queue would refuse.
 fn importable(job: &QueueJob) -> anyhow::Result<()> {
-    let defaults = crate::fetcher::command::Defaults {
+    crate::fetcher::command::parse_jobs(&serde_json::to_string(job)?, &queue_defaults())
+        .map(|_| ())
+}
+
+/// What `fetch add` fills in for a line that leaves it out; a job line
+/// here leaves out nothing these decide.
+fn queue_defaults() -> crate::fetcher::command::Defaults {
+    crate::fetcher::command::Defaults {
         dest_dir: None,
         max_bytes: None,
         priority: 0,
         requested_by: "prefetch".into(),
         batch: None,
         max_attempts: 1,
-    };
-    crate::fetcher::command::parse_jobs(&serde_json::to_string(job)?, &defaults).map(|_| ())
+    }
 }
 
 /// The jobs file, and the names of the jobs in it: `fetch add` refuses a
@@ -310,14 +316,24 @@ impl QueueJobs {
                 q.stage.display()
             )
         })?;
-        let lines = Lines::open(&q.jobs)?;
-        let text = std::fs::read_to_string(&q.jobs)
-            .with_context(|| format!("reading {}", q.jobs.display()))?;
-        let names = text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<QueueJob>(l).ok())
-            .map(|j| j.name)
+        // A line `fetch add` would refuse (one cut short by a crash, say) makes
+        // it refuse the whole file, so nothing more is added to such a file.
+        let text = match std::fs::read_to_string(&q.jobs) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", q.jobs.display())),
+        };
+        let names = crate::fetcher::command::parse_jobs(&text, &queue_defaults())
+            .with_context(|| {
+                format!(
+                    "the fetch queue would refuse the jobs file {}; repair or rotate it",
+                    q.jobs.display()
+                )
+            })?
+            .into_iter()
+            .map(|j| j.job.name)
             .collect();
+        let lines = Lines::open(&q.jobs)?;
         Ok(Self {
             lines,
             names: Mutex::new(names),
@@ -963,7 +979,16 @@ impl Run {
                         _ => None,
                     };
                     if let Some((q, jobs)) = queue {
-                        return match queue_job(&q.stage, &p.url).map(|job| jobs.ask(&job)) {
+                        // Another page may have had LoC move the batch since this
+                        // one was placed: the job gets the URL the batch gives now.
+                        let Ok(Some(now)) =
+                            self.loc.resolve(key, &row.batch, row.batch_version).await
+                        else {
+                            return Fetched::NeedsLoc(
+                                "its batch stopped placing it before its job was written",
+                            );
+                        };
+                        return match queue_job(&q.stage, &now.url).map(|job| jobs.ask(&job)) {
                             Some(Ok(())) => Fetched::Queued,
                             Some(Err(e)) => {
                                 tracing::error!(doc_id = row.doc_id, error = %e, "couldn't write the fetch queue's job");

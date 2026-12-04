@@ -2266,8 +2266,8 @@ async fn a_staged_jp2_that_is_not_the_bags_is_left_and_not_asked_for_again() {
     assert!(queue_jobs(&opts).is_empty());
 }
 
-#[tokio::test]
-async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is() {
+/// The relocated batch with the hand-off on, `concurrency` pages at once.
+async fn relocated_batch_with_the_queue(concurrency: usize) -> (tempfile::TempDir, StandIn, Options, Status) {
     // As the relocated batch above, with the bucket's JP2s not the bag's.
     const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
     const REDIRECT: &str = "/data/batches/xx_test_ver01/manifest-md5.txt";
@@ -2286,7 +2286,7 @@ async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is()
     let opts = Options {
         manifest: write_manifest(dir.path(), rows),
         out: dir.path().join("scans"),
-        concurrency: 1,
+        concurrency,
         queue: Some(QueueHandoff {
             stage: dir.path().join("stage"),
             jobs: dir.path().join("queue-jobs.jsonl"),
@@ -2298,6 +2298,13 @@ async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is()
     let st = run(opts.clone(), bucket_loc(&s, &b, &cache), rx)
         .await
         .unwrap();
+    (dir, s, opts, st)
+}
+
+#[tokio::test]
+async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is() {
+    const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
+    let (_dir, s, opts, st) = relocated_batch_with_the_queue(1).await;
     // The first page went to LoC under the guess, which found the batch;
     // the second was queued where the batch is.
     assert_eq!((st.fetched, st.queued_for_fetch), (1, 1));
@@ -2307,6 +2314,39 @@ async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is()
         jobs[0].sources[0].starts_with(&format!("{}{ELSEWHERE}", s.root)),
         "{jobs:?}"
     );
+}
+
+#[tokio::test]
+async fn a_job_written_while_another_page_moves_the_batch_has_the_url_loc_gave() {
+    // Two pages at once: whichever is queued, and whenever the other finds
+    // the batch, no job names the place the batch's name guessed.
+    const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
+    for _ in 0..5 {
+        let (_dir, s, opts, st) = relocated_batch_with_the_queue(2).await;
+        assert_eq!(st.fetched + st.queued_for_fetch, 2, "{st:?}");
+        for job in queue_jobs(&opts) {
+            assert!(
+                job.sources[0].starts_with(&format!("{}{ELSEWHERE}", s.root)),
+                "{job:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_jobs_file_the_queue_would_refuse_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _row, opts, _staged) = queue_fixture(dir.path()).await;
+    let jobs = &opts.queue.as_ref().unwrap().jobs;
+    // A line cut short, as a crash in the middle of a write leaves it.
+    std::fs::write(jobs, "{\"sources\":[\"https://loc.example/a").unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let err = run(opts.clone(), batch_loc(&s, &dir.path().join("batches")), rx)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("would refuse the jobs file"), "{err:#}");
+    assert_eq!(s.hits(".jp2"), 0);
+    assert_eq!(std::fs::read_to_string(jobs).unwrap(), "{\"sources\":[\"https://loc.example/a");
 }
 
 #[tokio::test]
