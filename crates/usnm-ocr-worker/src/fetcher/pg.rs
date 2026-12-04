@@ -359,7 +359,7 @@ impl PgLedger {
                 reply,
             })
             .map_err(|_| stopped())?;
-        match answer.recv_timeout(self.wait) {
+        let wait = || match answer.recv_timeout(self.wait) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(stopped()),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -377,6 +377,17 @@ impl PgLedger {
                 // that answer says whether an addition was made.
                 answer.recv().map_err(|_| stopped())?
             }
+        };
+        // The wait blocks its thread. On the fetcher's runtime that thread is one of the
+        // workers, so the runtime is told and moves its other tasks, the claims' renewals
+        // among them, to another thread for as long as the wait lasts.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime)
+                if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(wait)
+            }
+            _ => wait(),
         }
     }
 }
@@ -562,6 +573,37 @@ mod tests {
         });
         assert_eq!(ledger.add("2026-12-03", 7).unwrap(), 107);
         thread.join().unwrap();
+    }
+
+    /// A slow answer holds the caller's thread, not the runtime's other tasks: with one
+    /// worker thread, a task that renews claims still runs while the count is waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_slow_count_does_not_stop_the_runtime_s_other_tasks() {
+        let (ledger, inbox) = ledger(Duration::from_secs(30));
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let seen = Arc::clone(&ticks);
+        let thread = std::thread::spawn(move || {
+            let ask = inbox.recv().unwrap();
+            assert!(ask.start());
+            // Answer only once the other task has run several times during the wait.
+            let waited = std::time::Instant::now();
+            while seen.load(Ordering::SeqCst) < 5 && waited.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ask.reply.send(Ok(107)).unwrap();
+            seen.load(Ordering::SeqCst)
+        });
+        let asked = tokio::spawn(async move { ledger.add("2026-12-03", 7) });
+        assert_eq!(asked.await.unwrap().unwrap(), 107);
+        assert!(thread.join().unwrap() >= 5);
+        ticker.abort();
     }
 
     #[test]

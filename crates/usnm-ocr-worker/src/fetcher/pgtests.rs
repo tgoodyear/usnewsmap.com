@@ -391,7 +391,8 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(heir.claim().await.unwrap().is_none());
     // A pass renews only the claims it made itself. A fetcher started again under the same
-    // name, here with a ten-minute lease, leaves the earlier pass's claim to run out.
+    // name, here with a ten-minute lease, leaves the earlier pass's claim to run out, and
+    // then takes the job as its own: the earlier pass, whose name it shares, has lost it.
     let again = PgJobs::new(
         Arc::clone(&service),
         &queue,
@@ -404,9 +405,10 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
     assert_eq!(again.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
     tokio::time::sleep(Duration::from_millis(3200)).await;
     assert_eq!(heir.waiting().await.unwrap(), 1);
-    let taken = heir.claim().await.unwrap().unwrap();
+    let taken = again.claim().await.unwrap().unwrap();
     assert_eq!(taken.name, "a.bin");
     assert_eq!(brief.heartbeat().await.unwrap(), vec![a.dest.clone()]);
+    assert_eq!(again.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
     // A pass that keeps its claims renewed is stopped by the one it lost.
     let (_go, outside) = watch::channel(false);
     let kept = brief.keep_claims(outside);
@@ -444,7 +446,15 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
     let as_producer = producer.client().await.unwrap();
 
     // The database refuses a destination that isn't an absolute path without `.` or `..`.
-    for dest in ["relative/x", "/nowhere/../x", "/nowhere/./x", "/nowhere/.."] {
+    // Nor one with a doubled or closing `/`, which would be a second text for one file.
+    for dest in [
+        "relative/x",
+        "/nowhere/../x",
+        "/nowhere/./x",
+        "/nowhere/..",
+        "/nowhere//x",
+        "/nowhere/x/",
+    ] {
         let refused = as_producer
             .execute(
                 "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by)
@@ -660,10 +670,10 @@ async fn pg_fetch_a_run_works_through_the_queue() {
         "standin",
         "requests_per_minute = 60000\nattempts = 1\ndaily_byte_budget = 1000000\n",
     );
-    let go = |owner: &'static str| {
+    let go = |owner: &'static str, queue: &str, most: Option<u64>| {
         let (service, queue, egress, out, part, p) = (
             Arc::clone(&service),
-            queue.clone(),
+            queue.to_owned(),
             egress.clone(),
             out.clone(),
             part.clone(),
@@ -703,7 +713,7 @@ async fn pg_fetch_a_run_works_through_the_queue() {
                     run_for: Duration::from_secs(60),
                     min_free_bytes: 0,
                     limit: None,
-                    max_checksum_failures: None,
+                    max_checksum_failures: most,
                 },
                 Status {
                     archives: usize::try_from(waiting).unwrap(),
@@ -715,7 +725,7 @@ async fn pg_fetch_a_run_works_through_the_queue() {
             .unwrap()
         }
     };
-    let status = go("first").await;
+    let status = go("first", &queue, None).await;
     assert_eq!((status.archives, status.done), (3, 2));
     assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), b"first file");
     assert_eq!(std::fs::read(out.join("two.bin")).unwrap(), b"second file");
@@ -732,12 +742,31 @@ async fn pg_fetch_a_run_works_through_the_queue() {
 
     // The next pass asks only for what's left, and its second failure exhausts the job.
     let hits = s.hits("/files/one.bin");
-    let status = go("second").await;
+    let status = go("second", &queue, None).await;
     assert_eq!((status.archives, status.done), (1, 0));
     assert_eq!(s.hits("/files/one.bin"), hits);
     let (state, attempts, error) = state_of(&service, &queue, "gone.bin").await;
     assert_eq!((state.as_str(), attempts), ("exhausted", 2));
     assert!(error.unwrap().contains("gone.bin"));
-    let status = go("third").await;
+    let status = go("third", &queue, None).await;
     assert_eq!(status.archives, 0);
+
+    // A run that stops at its limit of verification failures settles the job that failed
+    // first: the try is counted and the claim isn't left to run out its ten minutes.
+    let wrong = unique("queue");
+    s.put("/files/bad.bin", b"other bytes".to_vec());
+    let bad = new_job(
+        "bad.bin",
+        &out,
+        &format!("{root}/files/bad.bin"),
+        b"wanted ones",
+        0,
+    );
+    assert_eq!(PgJobs::add(&producer, &wrong, &[bad]).await.unwrap(), 1);
+    let status = go("fourth", &wrong, Some(1)).await;
+    assert_eq!((status.done, status.checksum_failures), (0, 1));
+    let (state, attempts, error) = state_of(&service, &wrong, "bad.bin").await;
+    assert_eq!((state.as_str(), attempts), ("queued", 1));
+    assert!(error.unwrap().contains("bad.bin"));
+    assert!(!out.join("bad.bin").exists());
 }
