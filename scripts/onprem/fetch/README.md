@@ -156,13 +156,13 @@ systemd timer. There is no separate build: the binary is the one CI builds on
 `main` and publishes, with a build attestation, in each `ocr-worker-*` release
 ([the on-premises OCR runbook](../../../docs/operations/onprem-ocr.md)).
 
-| File                         | Does                                                                |
-| ---------------------------- | ------------------------------------------------------------------- |
+| File                         | Does                                                                 |
+| ---------------------------- | -------------------------------------------------------------------- |
 | `usnm-fetch@.service`        | One pass over the queue the instance names, as the `usnm-fetch` user |
 | `usnm-fetch@.timer`          | Starts a pass every ten minutes; never a second beside a running one |
 | `usnm-fetch-alerts@.service` | `fetch alerts` for the queue; the unit fails when there is an alert  |
 | `usnm-fetch-alerts@.timer`   | Runs the check every fifteen minutes                                 |
-| `install.sh`                 | Installs the binary and the units from a staging directory          |
+| `install.sh`                 | Installs the binary and the units from a staging directory           |
 
 A pass exits when the queue is empty, so the timer is what keeps the queue
 served. A pass that fails is not restarted: the next timer start is the retry,
