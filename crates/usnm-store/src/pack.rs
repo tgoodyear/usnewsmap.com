@@ -428,6 +428,18 @@ pub fn write_index<W: Write>(mut out: W, packs: &[String], entries: &[Entry]) ->
     Ok(())
 }
 
+/// The directory of the packs that the index at `index` lists: `<out>/packs` for
+/// `<out>/index/<label>.idx`. `None` if the path isn't of that form, so that a
+/// reader given another path doesn't look for packs beside an unrelated
+/// directory.
+pub fn packs_dir_of(index: &Path) -> Option<PathBuf> {
+    let dir = index.parent()?;
+    if index.extension()? != "idx" || dir.file_name()? != "index" {
+        return None;
+    }
+    Some(dir.parent()?.join("packs"))
+}
+
 /// An index, open for lookups. It holds the pack list and the fanout (about
 /// 256 KiB) in memory and reads the entries from the file.
 #[derive(Debug)]
@@ -767,5 +779,27 @@ mod tests {
         let (idx, _) = index(dir.path(), &[]);
         assert!(idx.is_empty());
         assert_eq!(idx.get("p", 100).unwrap(), None);
+    }
+
+    #[test]
+    fn the_packs_are_beside_an_index_directory_only() {
+        assert_eq!(
+            packs_dir_of(Path::new("/out/index/2026-12.idx")),
+            Some(PathBuf::from("/out/packs"))
+        );
+        assert_eq!(
+            packs_dir_of(Path::new("index/t1.idx")),
+            Some(PathBuf::from("packs"))
+        );
+        for other in [
+            "t1.idx",
+            "/out/t1.idx",
+            "/out/other/t1.idx",
+            "/out/index/t1.json",
+            "/out/index/t1",
+            "/out/index",
+        ] {
+            assert_eq!(packs_dir_of(Path::new(other)), None, "{other}");
+        }
     }
 }
