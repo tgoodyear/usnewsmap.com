@@ -39,8 +39,9 @@ jobs:
   # pull request stays on GitHub's runners. All of the account's repositories share one
   # GitHub-hosted concurrency limit, which this workflow used to fill on its own.
   #   usnm-rust:  one per CT, with sudo and Rust: Rust builds and jobs that apt-get.
-  #   usnm-light: two per CT, no sudo, no Rust: short Python, Node and shell checks. The Debian
-  #               packages they need (php-cli, shellcheck, chromium, ...) are installed on the CT.
+  #   usnm-light: two per CT, no sudo, no Rust builds: short Python, Node and shell checks. The
+  #               Debian packages they need (php-cli, shellcheck, chromium, rustup for changes.sh's
+  #               cargo metadata, ...) are installed on the CT.
   # A job stays on GitHub when it needs Docker or podman, or holds deploy or release credentials;
   # each says why. The runs-on line is only routing: each runner's job-started hook refuses fork
   # pull requests and other repositories itself.
@@ -1227,7 +1228,9 @@ jobs:
     name: web end-to-end (Playwright + axe)
     needs: changes
     if: needs.changes.outputs.e2e == 'true'
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
+    # GitHub-hosted: on the CI CTs 7 of its 248 tests failed waiting for the map to draw
+    # (basemap and overlay readiness, 4 Dec 2026); it moves once that is understood.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
