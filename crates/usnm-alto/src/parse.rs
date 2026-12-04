@@ -56,9 +56,9 @@ pub fn is_line_merge(xml: &[u8]) -> bool {
         match reader.read_event() {
             Ok(Event::Start(e)) => match e.local_name().as_ref() {
                 // The steps are in the Description, which comes first.
-                b"Layout" => return false,
-                b"postProcessingStep" => in_post = true,
-                b"softwareName" if in_post => {
+                "Layout" => return false,
+                "postProcessingStep" => in_post = true,
+                "softwareName" if in_post => {
                     in_name = true;
                     name.clear();
                 }
@@ -68,8 +68,8 @@ pub fn is_line_merge(xml: &[u8]) -> bool {
                 name.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
             }
             Ok(Event::End(e)) => match e.local_name().as_ref() {
-                b"postProcessingStep" => in_post = false,
-                b"softwareName" if in_name => {
+                "postProcessingStep" => in_post = false,
+                "softwareName" if in_name => {
                     if name.trim() == LINE_MERGE_SOFTWARE {
                         return true;
                     }
@@ -501,9 +501,13 @@ mod tests {
         parse(merged.as_bytes(), &ParseOptions::default()).unwrap();
         assert!(is_line_merge(merged.as_bytes()));
         // Another post step, no post step, and the name anywhere else are not a merge.
-        assert!(!is_line_merge(doc("tesseract", &post("deskew"), "a").as_bytes()));
+        assert!(!is_line_merge(
+            doc("tesseract", &post("deskew"), "a").as_bytes()
+        ));
         assert!(!is_line_merge(doc("tesseract", "", "a").as_bytes()));
-        assert!(!is_line_merge(doc(LINE_MERGE_SOFTWARE, "", LINE_MERGE_SOFTWARE).as_bytes()));
+        assert!(!is_line_merge(
+            doc(LINE_MERGE_SOFTWARE, "", LINE_MERGE_SOFTWARE).as_bytes()
+        ));
         assert!(!is_line_merge(b"not xml <"));
     }
 
