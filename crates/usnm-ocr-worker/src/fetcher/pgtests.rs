@@ -1009,3 +1009,140 @@ async fn pg_fetch_alerts_name_slowed_budgets_and_checksum_failures() {
     };
     assert_eq!(command::alerts(&service, &other).await.unwrap(), []);
 }
+
+/// Nothing after the claim makes the directory a file goes in, so a job whose directory
+/// can't be made is left for an operator at the claim, with the reason, and the pass goes on.
+#[tokio::test]
+async fn pg_fetch_a_job_whose_directory_cannot_be_made_is_left_exhausted() {
+    let Some((service, producer)) = dbs() else {
+        return;
+    };
+    let queue = unique("queue");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    // A file where the job's directory would have to be: it resolves under the root, so the
+    // roots allow it, and it can't be made a directory.
+    std::fs::write(dir.join("taken"), b"a file").unwrap();
+    let url = "http://127.0.0.1:9/x";
+    let blocked = new_job("blocked.bin", &dir.join("taken"), url, b"a", 5);
+    let fine = new_job("fine.bin", &dir.join("new/sub"), url, b"b", 0);
+    assert_eq!(
+        PgJobs::add(&producer, &queue, &[blocked, fine])
+            .await
+            .unwrap(),
+        2
+    );
+    let opts = QueueOptions {
+        lease: Duration::from_secs(600),
+        retry_after: Duration::ZERO,
+        dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
+    };
+    let store = PgJobs::new(Arc::clone(&service), &queue, "one", opts);
+    // The blocked job is first by priority; the claim passes over it and gives the next.
+    let claimed = store.claim().await.unwrap().unwrap();
+    assert_eq!(claimed.name, "fine.bin");
+    assert!(dir.join("new/sub").is_dir());
+    let (state, attempts, error) = state_of(&service, &queue, "blocked.bin").await;
+    assert_eq!((state.as_str(), attempts), ("exhausted", 0));
+    let error = error.unwrap();
+    assert!(
+        error.contains("can't create the destination directory"),
+        "{error}"
+    );
+    assert!(error.contains("taken"), "{error}");
+    assert!(dir.join("taken").is_file());
+    // It is not offered again in this pass, and no claim is left on it.
+    assert!(store.claim().await.unwrap().is_none());
+    let held: i64 = service
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM usnm_fetch.jobs
+             WHERE queue=$1 AND name='blocked.bin' AND claimed_by IS NOT NULL",
+            &[&queue],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(held, 0);
+}
+
+/// A claim and a settlement take turns, so a claim never reads the list of jobs this pass
+/// put back before a job that is being put back is on it. Workers that claim and put back at
+/// once, with no wait before a job may be tried again, each get every job at most once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_fetch_a_pass_never_claims_again_what_it_is_putting_back() {
+    let Some((service, producer)) = dbs() else {
+        return;
+    };
+    let queue = unique("queue");
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
+    const JOBS: usize = 40;
+    let jobs: Vec<NewJob> = (0..JOBS)
+        .map(|i| {
+            let mut job = new_job(
+                &format!("{i:02}.bin"),
+                &dir,
+                "http://127.0.0.1:9/x",
+                b"a",
+                0,
+            );
+            job.max_attempts = 100;
+            job
+        })
+        .collect();
+    assert_eq!(PgJobs::add(&producer, &queue, &jobs).await.unwrap(), JOBS);
+    let opts = QueueOptions {
+        lease: Duration::from_secs(600),
+        retry_after: Duration::ZERO,
+        dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
+    };
+    let store = Arc::new(PgJobs::new(Arc::clone(&service), &queue, "one", opts));
+    let mut workers = Vec::new();
+    for worker in 0..4 {
+        let store = Arc::clone(&store);
+        workers.push(tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Some(job) = store.claim().await.unwrap() {
+                taken.push(job.name.clone());
+                // Half are put down unworked and half fail: both put the job back.
+                if (taken.len() + worker) % 2 == 0 {
+                    store.release(&job).await.unwrap();
+                } else {
+                    let failed = Attempt::Failed {
+                        message: format!("{}: no source gave it", job.name),
+                    };
+                    store.finished(&job, &failed).await.unwrap();
+                }
+            }
+            taken
+        }));
+    }
+    let mut taken = Vec::new();
+    for worker in workers {
+        taken.extend(worker.await.unwrap());
+    }
+    taken.sort();
+    let want: Vec<String> = (0..JOBS).map(|i| format!("{i:02}.bin")).collect();
+    assert_eq!(taken, want, "each job once in the pass");
+    let rows = service
+        .client()
+        .await
+        .unwrap()
+        .query(
+            "SELECT state, attempts, claim_no FROM usnm_fetch.jobs WHERE queue=$1",
+            &[&queue],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), JOBS);
+    for row in rows {
+        assert_eq!(row.get::<_, String>(0), "queued");
+        assert!(row.get::<_, i32>(1) <= 1);
+        assert_eq!(row.get::<_, i64>(2), 1);
+    }
+}
