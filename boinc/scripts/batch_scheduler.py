@@ -4091,8 +4091,11 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
             counts["lock_busy"] = counts.get("lock_busy", 0) + 1
             return "skipped"
         except (RuntimeError, OSError, ValueError, KeyError) as error:
-            if capped and not number:
-                counts["deferred"] = counts.get("deferred", 0) + capped
+            # The runs after this one are not started: their items wait for the next tick, as
+            # what the cap kept out does.
+            waiting = sum(len(r) for r in runs[number + 1:]) + (0 if number else capped)
+            if waiting:
+                counts["deferred"] = counts.get("deferred", 0) + waiting
             # The step may have started: these go to the back of the line, so one replay that keeps
             # failing the step can't keep the same 100 in front of the rest.
             for _, entry in run_submitted:

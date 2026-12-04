@@ -481,7 +481,8 @@ class NativeSpotTests(unittest.TestCase):
         self.assertEqual(spot["lock_busy"]["ticks"], 1)
 
     def test_a_later_run_that_fails_marks_the_step_failing_and_keeps_what_the_earlier_runs_did(self):
-        spot = self.pending_replays(8, 0)
+        # 12 comparisons in runs of 5: the second run fails, and the third (2) is never started.
+        spot = self.pending_replays(12, 0)
         first = sorted(spot["pending"])[0]
         self.fake.verdicts[first] = "match"
         config = {**self.config, "native_spot_check": {**self.config["native_spot_check"], "budget_secs": 600}}
@@ -496,6 +497,8 @@ class NativeSpotTests(unittest.TestCase):
         self.assertEqual(spot["counts"]["match"], 1)
         self.assertNotIn(first, spot["pending"])
         self.assertEqual(spot["failing"]["reason"], "boom")
+        self.assertEqual(self.spot_items(), [(0, 5), (0, 5)])
+        self.assertEqual(spot["counts"]["deferred"], 2)
 
     def test_a_replay_takes_a_unit_of_its_peers_shared_room(self):
         # #1780: peer 240's limit is 4; another plan has 2 units on it and this plan 1, so only
