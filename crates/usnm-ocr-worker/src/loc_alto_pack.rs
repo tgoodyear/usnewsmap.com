@@ -8,7 +8,7 @@
 //! every pack, `<out>/index/<label>.idx`, and a manifest of counts, `<out>/index/<label>.json`.
 //!
 //! Nothing with a final name is ever replaced. A pack is written to a hidden `.part`, synced
-//! and hard-linked to its name, and it carries its archive's size, so a rerun skips an archive
+//! and hard-linked to its name, its directory is synced after the link, and it carries its archive's size, so a rerun skips an archive
 //! whose pack exists and fails one whose archive changed since. A label's files are written
 //! once: a rerun with the same label and the same packs changes nothing, and with other packs
 //! it is refused.
@@ -237,12 +237,50 @@ pub struct Summary {
     pub manifest: Option<Manifest>,
 }
 
-/// Gives `part` its final name, replacing nothing.
+/// Syncs a directory, so the names added to it or taken from it outlast a crash of the host.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("{}: syncing the directory", dir.display()))
+}
+
+/// Creates `dir` and the directories above it that are missing, then syncs each new one and
+/// the directory that holds it. A file published in `dir` is then not lost with its directory.
+fn make_dirs(dir: &Path) -> anyhow::Result<()> {
+    make_dirs_with(dir, sync_dir)
+}
+
+fn make_dirs_with(dir: &Path, sync: impl Fn(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
+    std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    // From the top: a directory's name is synced before the names inside it.
+    for d in new.into_iter().rev() {
+        sync(d.parent().unwrap_or(Path::new("")))?;
+        sync(d)?;
+    }
+    Ok(())
+}
+
+/// Gives `part` its final name, replacing nothing, and syncs the directory: when this returns,
+/// the name outlasts a crash of the host, so a file published after it never stands without it.
 fn publish(part: &Path, name: &Path) -> anyhow::Result<()> {
+    publish_with(part, name, sync_dir)
+}
+
+fn publish_with(
+    part: &Path,
+    name: &Path,
+    sync: impl Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     std::fs::hard_link(part, name)
         .with_context(|| format!("{} exists, or can't be linked", name.display()))?;
     std::fs::remove_file(part).ok();
-    Ok(())
+    sync(name.parent().unwrap_or(Path::new("")))
 }
 
 fn pack_name(stem: &str) -> String {
@@ -294,7 +332,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         );
     }
     let packs = opts.out.join("packs");
-    std::fs::create_dir_all(&packs)?;
+    make_dirs(&packs)?;
     // Two runs on one directory would write the same `.part` files.
     let _lock = hold_lock(&opts.out.join(".pack.lock"))?;
     let mut names: Vec<String> = std::fs::read_dir(&opts.archives)?
@@ -415,7 +453,7 @@ fn write_label(
     rejected: &HashSet<&str>,
 ) -> anyhow::Result<(&'static str, Manifest)> {
     let dir = opts.out.join("index");
-    std::fs::create_dir_all(&dir)?;
+    make_dirs(&dir)?;
     let mut list = Vec::new();
     let mut sums = Vec::new();
     let mut hasher = Sha256::new();
@@ -626,6 +664,55 @@ mod tests {
         let m = run(&opts).unwrap().manifest.unwrap();
         assert_eq!((m.pages, m.no_words, m.unreadable), (0, 0, 1));
         assert_eq!((m.expected, m.absent), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn new_directories_are_synced_from_the_top_and_old_ones_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Mutex::new(Vec::new());
+        let note = |d: &Path| {
+            assert!(d.is_dir(), "{}", d.display());
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        };
+        let (out, packs) = (dir.path().join("out"), dir.path().join("out/packs"));
+        make_dirs_with(&packs, note).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [dir.path(), out.as_path(), out.as_path(), packs.as_path()]
+        );
+        seen.lock().unwrap().clear();
+        make_dirs_with(&packs, note).unwrap();
+        assert!(seen.lock().unwrap().is_empty());
+        let index = out.join("index");
+        make_dirs_with(&index, note).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [out.as_path(), index.as_path()]);
+        let failed = make_dirs_with(&out.join("more"), |_| anyhow::bail!("no sync"));
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn a_published_file_has_its_directory_synced_after_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, name) = (dir.path().join(".a.part"), dir.path().join("a"));
+        std::fs::write(&part, b"x").unwrap();
+        let seen = Mutex::new(Vec::new());
+        publish_with(&part, &name, |d| {
+            // The sync comes after the name is there and the `.part` is gone.
+            assert!(name.is_file() && !part.exists());
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), [dir.path()]);
+        // A directory that can't be synced fails the publish: the caller writes nothing after.
+        std::fs::write(&part, b"y").unwrap();
+        let other = dir.path().join("b");
+        assert!(publish_with(&part, &other, |_| anyhow::bail!("no sync")).is_err());
+        // A name that is taken is not replaced, and nothing is synced.
+        std::fs::write(&part, b"z").unwrap();
+        assert!(publish_with(&part, &name, |_| panic!("synced")).is_err());
+        assert_eq!(std::fs::read(&name).unwrap(), b"x");
     }
 
     #[test]
