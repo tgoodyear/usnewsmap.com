@@ -209,11 +209,7 @@ Where each source comes in:
   rerun is safe. `quality.word_feedback_rates` gives marks and the share that said "wrong" per
   engine and page language. Readers choose the words they mark, so that share is not an error
   rate. One mark of 17 November 2026 was sent while checking a deploy; it stays in the store,
-<<<<<<< HEAD
-  which is create-only, and the script leaves it out (`SKIP`).
-=======
   which is create-only, and the script leaves out that one "right" mark (`SKIP`).
->>>>>>> origin/main
 
   ```sh
   word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"
