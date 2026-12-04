@@ -248,6 +248,23 @@ test("when the tiles fail the scan falls back to the one plain image", async ({ 
   await expect(page.getByRole("dialog", { name: "Mark the word Liberty" })).toBeVisible();
 });
 
+test("when the viewer's code never arrives the scan falls back after the wait", async ({ page }) => {
+  await page.clock.install();
+  let asked = 0;
+  // The request is left unanswered.
+  await page.route("**/assets/openseadragon*.js", () => {
+    asked += 1;
+  });
+  await mockLayout(page, layout());
+  await page.goto(PATH);
+  await expect.poll(() => asked).toBe(1);
+  await expect(page.locator(".pv-scan")).toHaveCount(0);
+  await page.clock.fastForward(10_000);
+  await expect(page.locator(".pv-scan")).toHaveCount(1);
+  await expect(page.locator(".pv-deep")).toHaveCount(0);
+  await expect(wordButtons(page)).toHaveCount(9);
+});
+
 test("keyboard: one tab stop, arrows move between words, Enter marks a word and the mark is remembered", async ({
   page,
 }) => {

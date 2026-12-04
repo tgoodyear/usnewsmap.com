@@ -80,7 +80,6 @@ export function DeepZoom({
     if (!host || !mount) return;
     let dead = false;
     let viewer: OpenSeadragon.Viewer | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const fail = () => {
       if (!dead) latest.current.onFail();
     };
@@ -95,7 +94,14 @@ export function DeepZoom({
     };
     host.addEventListener("scroll", unscroll, true);
 
-    import("openseadragon").then((mod) => {
+    // One deadline from here to the first tile: it also covers a request for the viewer's
+    // code that never ends.
+    let loaded = false;
+    const timer = setTimeout(() => {
+      if (!loaded) fail();
+    }, FIRST_TILE_MS);
+
+    const start = (mod: unknown) => {
       if (dead) return;
       const OSD = ((mod as { default?: typeof OpenSeadragon }).default ?? mod) as typeof OpenSeadragon;
       const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
@@ -143,7 +149,6 @@ export function DeepZoom({
         v.viewport.fitBounds(new OSD.Rect(0, 0, 1, shown), immediately);
       };
 
-      let loaded = false;
       const opened = () => {
         fitWidth(true);
         place();
@@ -162,9 +167,6 @@ export function DeepZoom({
       v.addHandler("tile-load-failed", () => {
         if (!loaded) fail();
       });
-      timer = setTimeout(() => {
-        if (!loaded) fail();
-      }, FIRST_TILE_MS);
 
       // A press and release in one place is a click on the word under it; a drag pans.
       v.addHandler("canvas-click", (e) => {
@@ -209,7 +211,9 @@ export function DeepZoom({
           if (dx || dy) v.viewport.panBy(v.viewport.deltaPointsFromPixels(new OSD.Point(dx, dy), false), false);
         },
       };
-    }, fail);
+    };
+    // `fail` is also called when the viewer throws while it is being set up.
+    import("openseadragon").then(start).catch(fail);
 
     return () => {
       dead = true;
