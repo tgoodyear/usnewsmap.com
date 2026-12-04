@@ -225,6 +225,16 @@ unmark_queued() {
   [ -z "$QUEUED_MARKER" ] || rm -f "$QUEUED_MARKER"
   QUEUED_MARKER=""
 }
+# A run that ends at "nothing to archive" names its invocation in <lock>.no-pause.d, so monitoring
+# (feed_collect.archive_runs) doesn't count it as a pause however long the dry run took. systemd
+# keeps a unit's latest run until the next, so the marker stays; ones over a day old are removed.
+NO_PAUSE_DIR=$LOCK.no-pause.d
+mark_no_pause() {
+  [[ ${INVOCATION_ID:-} =~ ^[0-9a-f]{32}$ ]] || return 0
+  mkdir -p "$NO_PAUSE_DIR" && touch "$NO_PAUSE_DIR/$INVOCATION_ID" ||
+    echo "warning: could not mark this run in $NO_PAUSE_DIR; monitoring counts it as a pause" >&2
+  find "$NO_PAUSE_DIR" -maxdepth 1 -type f -mmin +1440 -delete 2> /dev/null || true
+}
 take_lock() {
   flock -n "$1" && return 0
   local left=$((LOCK_WAIT_SECS - (SECONDS - LOCK_WAIT_START))) waiter
@@ -292,6 +302,8 @@ print(json.dumps({"event": "boinc_held_archive", "batches": [], "pages": 0, "hel
                   "journal_cap": d.get("journal_cap"), "eligible_left": 0}, sort_keys=True))
 ' "$IDLE_OUT"; then
       rm -f "$IDLE_OUT"
+      # Before the queued marker goes, so monitoring never sees this run without one of the two.
+      mark_no_pause
       unmark_queued
       exit 0
     fi

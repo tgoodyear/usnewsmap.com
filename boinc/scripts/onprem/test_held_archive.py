@@ -866,6 +866,8 @@ class HeldArchive(unittest.TestCase):
                          [f"dry run: archive lock free, queued {invocation}, timer active"])
         self.assertEqual(list(Path(f"{self.root / 'lock'}.queued.d").iterdir()), [])
         self.assertEqual(list(self.root.glob("archive/batches/*")), [])
+        # Monitoring reads this to leave the run out of the pauses (feed_collect.archive_runs).
+        self.assertEqual([path.name for path in Path(f"{self.root / 'lock'}.no-pause.d").iterdir()], [invocation])
 
     def test_skip_if_idle_runs_as_usual_when_there_is_work(self):
         done = self.run_archive("--skip-if-idle")
