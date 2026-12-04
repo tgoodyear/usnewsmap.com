@@ -2183,6 +2183,45 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
         self.assertNotIn("native_recollect", self.state)
 
+    def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
+        # Two results kept under a hold, two more returned since. One collect step takes all four
+        # and all four fail: the new ones stay unpublished, which used to let the tick end as a
+        # success although the kept results' one more try had failed and was off the list.
+        self.tick()
+        jobs = list(self.fake.jobs.values())
+        for job in jobs[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.scope_held = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["kept"], 2)
+        self.results_in()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        # Tried once, and the pause is on record before the tick fails.
+        self.assertNotIn("native_recollect", self.state)
+        paused = self.state["native_paused"]
+        self.assertEqual((paused["cause"], paused["unpublished"], paused["kept"]), ("collect", 2, 2))
+        # The next tick has no second try in its collect: it goes on, paused, as before.
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 2)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
     def test_a_collect_never_turns_a_submission_pause_into_one_that_clears_itself(self):
         # A refused submission pauses the plan while an earlier unit's result is still out.
         self.tick()
@@ -2233,7 +2272,7 @@ class NativePlanTests(unittest.TestCase):
             self.tick()
         # Cleared and on record, with the alert still owed.
         self.assertNotIn("native_paused", self.state)
-        self.assertEqual(self.state["native_pause_clear_pending"], self.state["native_pause_clears"][-1])
+        self.assertEqual(self.state["native_pause_clear_pending"], [self.state["native_pause_clears"][-1]])
         self.fake.claim = claim
         # A tick whose summary never got out (the lock release failed, say) leaves the alert owed:
         # the tick itself never drops the marker.
@@ -2262,6 +2301,44 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(saved, [1])
         event = self.tick()
         self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_second_clear_never_replaces_an_alert_still_owed(self):
+        # Pause A cleared, pause B set and cleared, and no summary got out in between: both
+        # clears are owed, and each is dropped only by a summary that carried its alert.
+        first = {"at": NOW - 600, "paused_at": NOW - 900, "reason": "collect left a native result unpublished",
+                 "jobs": ["a" * 64], "count": 1, "collected": 1}
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        # The marker's first form, one clear as an object, is the queue's first entry.
+        self.state["native_pause_clear_pending"] = dict(first)
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        self.fake.claim = claim
+        second = self.state["native_pause_clears"][-1]
+        self.assertEqual(self.state["native_pause_clear_pending"], [first, second])
+        event = self.tick(acknowledge=False)
+        alerts = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual([(a["at"], a["paused_at"], a["count"]) for a in alerts],
+                         [(first["at"], first["paused_at"], 1), (second["at"], second["paused_at"], 4)])
+        self.assertEqual(event["native"]["pause_cleared"], second)
+        # A summary that carried only the second clear's alert leaves the first owed.
+        saved = []
+        partial = {"alerts": [a for a in alerts if a["at"] == second["at"]]}
+        batch.acknowledge_native_pause_clear(self.state, partial, lambda: saved.append(1))
+        self.assertEqual((self.state["native_pause_clear_pending"], saved), ([first], [1]))
+        event = self.tick(acknowledge=False)
+        (alert,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(alert["at"], first["at"])
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
+        self.assertNotIn("native_pause_clear_pending", self.state)
 
     def test_a_partial_collect_never_clears_the_pause(self):
         # Two results fail to collect and pause the plan; then all ten are in, collected four a
@@ -5353,13 +5430,13 @@ class TimingsTests(unittest.TestCase):
             code, state, lines = run(out)
             self.assertEqual((code, out.getvalue()), (1, ""))
             self.assertEqual(state["native_pause_clear_pending"], pending)
-            self.assertEqual(lines[-1]["native_pause_cleared"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
             # The summary can't be written out: the same.
             Releasing.release_fails = False
             code, state, lines = run(Closed())
             self.assertEqual(code, 1)
             self.assertEqual(state["native_pause_clear_pending"], pending)
-            self.assertEqual(lines[-1]["native_pause_cleared"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
             # Released and written: acknowledged, on disk.
             out = io.StringIO()
             code, state, lines = run(out)

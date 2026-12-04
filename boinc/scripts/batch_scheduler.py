@@ -3464,6 +3464,16 @@ def native_pause_from_collect(paused):
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
 
 
+def owed_native_pause_clears(state):
+    """The automatic pause clears whose alert no flushed summary has carried yet (#1961), oldest
+    first. A queue: a second clear before the first was alerted is added, never written over the
+    first. The first form of the marker held one clear, as an object."""
+    owed = state.get("native_pause_clear_pending")
+    if isinstance(owed, dict):
+        return [owed]
+    return [clear for clear in owed if isinstance(clear, dict)] if isinstance(owed, list) else []
+
+
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, or kept
     by a held trust scope."""
@@ -5309,6 +5319,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     and ".." not in spool, "invalid assimilator spool")
             to_collect.append((job_id, spool))
     collect_error = None
+    recollect_failed = False
     if native and "native_recollect" in state:
         # Each kept result gets one more try, whatever comes of it: off the list before the
         # collect, so a failing one fails this tick and is not tried again every tick after.
@@ -5363,6 +5374,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if untried:
                 state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
                 persist()
+        if native:
+            # Whether the failure may be a kept result's one more try: the job a one-at-a-time
+            # collect stopped at, or any in a step collected together, which doesn't say which
+            # job failed. Such a failure fails the tick below, whatever else was collected.
+            tried = set(attempted[-1:]) if attempted is not None else {job_id for job_id, _ in to_collect}
+            recollect_failed = bool(recollect & tried & {job_id for job_id, _ in to_collect})
         # Pages collected before the failure count too.
         if to_collect:
             try:
@@ -5412,6 +5429,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             else:
                 state["native_paused"] = found
             persist()
+            if recollect_failed:
+                # A kept result's one more try failed (#1993). It is off the list, so the tick
+                # that tried it must say so: it fails with the collect's error, the pause above
+                # on record, even when another result of the same collect is unpublished too.
+                raise collect_error
         elif paused and not native_pause_from_collect(paused) and "collect" in paused:
             # Nothing unpublished or kept any more: the submission pause goes on without it.
             del paused["collect"]
@@ -5436,11 +5458,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 state["native_pause_clears"] = (state.get("native_pause_clears", [])
                                                 + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
                 # Kept until a tick's summary has carried the alert: a tick that fails after
-                # this point reports it in its failure line, and the next tick alerts.
-                state["native_pause_clear_pending"] = native_pause_cleared
+                # this point reports it in its failure line, and the next tick alerts. Added
+                # to the clears still owed, so an earlier one keeps its alert.
+                state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
                 persist()
-    if native and native_pause_cleared is None:
-        native_pause_cleared = state.get("native_pause_clear_pending")
+    native_pause_clears_owed = owed_native_pause_clears(state) if native else []
+    if native_pause_cleared is None and native_pause_clears_owed:
+        native_pause_cleared = native_pause_clears_owed[-1]
     if native and NATIVE_SPOT_KEY in config:
         # The draw only: local, before the submit below prunes settled jobs from native_targets.
         # The replays are made and compared after submit (#1919).
@@ -5997,8 +6021,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
-    if native_pause_cleared:
-        alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **native_pause_cleared,
+    for clear in native_pause_clears_owed:
+        alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **clear,
                        "message": "native OCR pause cleared by the tick: its collect ran clean and "
                                   "left nothing unpublished or kept"})
     alerts += native_spot_alerts(config, state)
@@ -6108,22 +6132,33 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
 
 def acknowledge_native_pause_clear(state, event, persist):
-    """Drop the owed pause-clear alert (#1961) once a summary that carries it is out. main() calls
-    this after the controller lock is released and the summary line is written and flushed: a
-    tick whose release or output fails keeps the marker, so its failure line and the next tick's
-    summary still say the pause was cleared. The summary is already out here, so a state file
-    that can't be written is a warning and not a failed tick: the marker stays on disk and the
-    next tick's summary carries the alert once more."""
-    if state.get("native_pause_clear_pending") is None:
+    """Drop the owed pause-clear alerts (#1961) that a summary now out has carried, and only
+    those: a clear the summary has no alert for stays owed. main() calls this after the
+    controller lock is released and the summary line is written and flushed: a tick whose release
+    or output fails keeps the queue, so its failure line and the next tick's summary still say
+    which pauses were cleared. The summary is already out here, so a state file that can't be
+    written is a warning and not a failed tick: the queue stays on disk and the next tick's
+    summary carries the alerts once more."""
+    owed = owed_native_pause_clears(state)
+    if not owed:
         return
-    if any(alert.get("code") == "native_pause_cleared" for alert in event.get("alerts", [])):
-        pending = state.pop("native_pause_clear_pending")
-        try:
-            persist()
-        except OSError:
-            state["native_pause_clear_pending"] = pending
-            print("warning: the pause-clear alert could not be marked as sent; the next tick repeats it",
-                  file=sys.stderr)
+    carried = [alert for alert in event.get("alerts", []) if alert.get("code") == "native_pause_cleared"]
+    left = [clear for clear in owed
+            if not any(all(key in alert and alert[key] == value for key, value in clear.items())
+                       for alert in carried)]
+    if len(left) == len(owed):
+        return
+    before = state["native_pause_clear_pending"]
+    if left:
+        state["native_pause_clear_pending"] = left
+    else:
+        del state["native_pause_clear_pending"]
+    try:
+        persist()
+    except OSError:
+        state["native_pause_clear_pending"] = before
+        print("warning: the pause-clear alert could not be marked as sent; the next tick repeats it",
+              file=sys.stderr)
 
 
 def main(argv=None):
@@ -6462,10 +6497,10 @@ def main(argv=None):
             failure["collection_held"] = len(held)
             failure["oldest_held_seconds"] = int(max((now - at for at in held.values()), default=0))
             failure["gold_onboarding"] = state.get("gold_onboarding", {})
-        if isinstance(state, dict) and isinstance(state.get("native_pause_clear_pending"), dict):
-            # The tick cleared a native pause and failed later (#1961): said here, and alerted
-            # by the next tick that finishes.
-            failure["native_pause_cleared"] = state["native_pause_clear_pending"]
+        if isinstance(state, dict) and owed_native_pause_clears(state):
+            # A tick cleared a native pause and none has got its summary out since (#1961): every
+            # clear still owed is said here, and alerted by the next tick that finishes.
+            failure["native_pause_cleared"] = owed_native_pause_clears(state)
         print(json.dumps(failure), file=sys.stderr)
         return 1
 
