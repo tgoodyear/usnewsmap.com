@@ -174,7 +174,7 @@ Deploy the dashboard first so the exclusion shows from the start, then update th
 - `status_missing` fires at once: the check is on and no copy has ever finished.
 - It is unknown with `status_unreadable`, `status_invalid`, or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
 
-`seconds` is the age of the last finished copy. The check reads the copy's own record only: it does not list the bucket, and the copy is still a live-root copy, not a recovery snapshot. Roll out in this order: deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`), install the bucket's scoped token and enable `usnm-handoff-r2-copy.timer`, add the flag to the server source after the first copy finishes and check `server.json` has a `handoff_r2_copy` object with status `ok`, then set the key.
+`seconds` is the age of the last finished copy. The check reads the copy's own record only: it does not list the bucket, and the copy is still a live-root copy, not a recovery snapshot. Roll out in this order: deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`), install the bucket's scoped token, add the flag to the server source and check `server.json` has a `handoff_r2_copy` object, set the key, and enable `usnm-handoff-r2-copy.timer` last. The check is then on before the first copy runs, so a first copy that fails or never finishes is reported. It fires `status_missing` from the moment the key is set until the first copy finishes, and that alert clearing is the sign the rollout worked.
 
 ### Outputs
 
