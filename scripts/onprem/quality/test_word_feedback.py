@@ -69,14 +69,24 @@ class Days(unittest.TestCase):
         self.assertEqual(asked, [(DOC, STAMP)])  # one file is read once
 
     def test_the_deploy_check_mark_is_left_out_once_and_only_on_its_day(self):
-        (day, doc, word), = m.SKIP
-        lines = [mark(doc=doc, word=word)]
+        (day, doc, word, verdict), = m.SKIP
+        lines = [mark(doc=doc, word=word, verdict=verdict)]
         self.assertEqual(m.day_rows(day, lines, lambda d, s: None), ([], 0, 1))
         # A second mark on that word that day is a reader's.
         rows, _, skipped = m.day_rows(day, lines * 2, lambda d, s: None)
         self.assertEqual((rows, skipped), ([(day, doc, word, word.split(":")[0], None, 1, 0)], 1))
         rows, _, skipped = m.day_rows("2026-11-18", lines, lambda d, s: None)
         self.assertEqual((len(rows), skipped), (1, 0))
+
+    def test_a_readers_other_verdict_is_kept_whatever_the_line_order(self):
+        (day, doc, word, verdict), = m.SKIP
+        self.assertEqual(verdict, "right")
+        check, reader = mark(doc=doc, word=word, verdict="right"), mark(doc=doc, word=word, verdict="wrong")
+        want = ([(day, doc, word, word.split(":")[0], None, 0, 1)], 0, 1)
+        self.assertEqual(m.day_rows(day, [check, reader], lambda d, s: None), want)
+        self.assertEqual(m.day_rows(day, [reader, check], lambda d, s: None), want)
+        # With no deploy-check mark in the file, the reader's mark is still not the one left out.
+        self.assertEqual(m.day_rows(day, [reader], lambda d, s: None), (want[0], 0, 0))
 
     def test_a_day_replaces_its_rows_in_one_transaction(self):
         sql = m.day_sql("2026-11-20", [("2026-11-20", DOC, f"{STAMP}:0:0:0", STAMP, None, 1, 0),

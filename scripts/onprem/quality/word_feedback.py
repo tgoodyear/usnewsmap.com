@@ -27,9 +27,10 @@ import load  # noqa: E402
 
 # Marks that were sent while checking a deploy, not by a reader (#2044). The store is
 # create-only, so they stay in their day file; each entry leaves out that many marks of that
-# (day, doc_id, word_id).
+# (day, doc_id, word_id, verdict). The verdict is part of the key because a day file's lines
+# are in no fixed order: a reader's mark with the other verdict must never be the one left out.
 SKIP = {
-    ("2026-11-17", "2017270200_1891-10-08_ed-1_seq-2", "20261012T034307209479Z:0:0:0"): 1,
+    ("2026-11-17", "2017270200_1891-10-08_ed-1_seq-2", "20261012T034307209479Z:0:0:0", "right"): 1,
 }
 
 COLS = ["day", "doc_id", "word_id", "stamp", "engine", "marks_right", "marks_wrong"]
@@ -110,8 +111,8 @@ def day_rows(day, lines, engine):
             bad += 1
             continue
         doc, word, stamp, verdict = mark
-        if skip.get((doc, word), 0) > 0:
-            skip[(doc, word)] -= 1
+        if skip.get((doc, word, verdict), 0) > 0:
+            skip[(doc, word, verdict)] -= 1
             skipped += 1
             continue
         counts[(doc, word)][verdict == "wrong"] += 1
