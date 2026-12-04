@@ -91,6 +91,37 @@ SELECT name, assimilate_state FROM workunit
 """
 
 
+# Workunits targeted at one host (TRANSITION_NO_NEW_RESULTS and a host assignment) that have no
+# result at all after their deadline, creation plus delay_bound, by app (#1944). The transitioner
+# never replaces such a unit, so each stays open until `native-stranded.py` (native OCR) or
+# `targeted-stranded.py` (every other app) settles it. It runs after QUERY, in the same read.
+STALE_ASSIGNED_QUERY = """SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
+ JOIN workunit ON workunit.id = assignment.workunitid
+ LEFT JOIN app ON app.id = workunit.appid
+ WHERE assignment.target_type = 1 AND workunit.transitioner_flags = 2 AND workunit.error_mask = 0
+ AND workunit.canonical_resultid = 0 AND workunit.create_time + workunit.delay_bound < UNIX_TIMESTAMP()
+ AND NOT EXISTS (SELECT 1 FROM result WHERE result.workunitid = workunit.id)
+ GROUP BY app.name
+ ORDER BY app.name"""
+STALE_ROW = re.compile(r"stale\t([A-Za-z0-9_.-]{1,254})?\t([0-9]+)")
+
+
+def stale_assigned(rows):
+    """{app: units assigned to a host with no result after their deadline} from the stale rows,
+    apps with none left out. Units of no known app are dropped. Raises on anything malformed, a
+    repeated app, or more apps than an inventory can hold."""
+    matches = [STALE_ROW.fullmatch(row) for row in rows]
+    if not all(matches) or len(matches) > MAX_APPS or len({m[1] for m in matches}) != len(matches):
+        raise ValueError("invalid stale assignment inventory")
+    return {m[1]: int(m[2]) for m in matches if m[1] and int(m[2])}
+
+
+def split_stale(output):
+    """The query's output without its stale rows, and those rows."""
+    return ([value for value in output if not value.startswith("stale\t")],
+            [value for value in output if value.startswith("stale\t")])
+
+
 def query(limit=DEFAULT_MAX_EXISTING_WORKUNITS):
     """QUERY reading one existing workunit past `limit`, so an oversized inventory is seen."""
     return (QUERY.replace("{limit}", str(limit + 1)).replace("{version_limit}", str(MAX_VERSIONS + 1))
@@ -426,9 +457,10 @@ def main():
         ["mysql", f"--defaults-extra-file={args.mysql_defaults_file}", "--ssl",
          "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
          "--batch", "--raw", "--skip-column-names", f"--database={args.database}",
-         "--execute", query(existing_limit)],
+         "--execute", query(existing_limit) + ";\n" + STALE_ASSIGNED_QUERY],
         check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60,
     ).stdout.strip().splitlines()
+    output, stale = split_stale(output)
     hosts = output[0] if output else ""
     apps = [APP_ROW.fullmatch(value) for value in output[1:] if value.startswith("app\t")]
     versioned = [value for value in output[1:] if value.startswith(("minver\t", "version\t"))]
@@ -466,6 +498,8 @@ def main():
                         cpus=cpus, native_units=native_units, native_trusted=native_trusted,
                         native_platforms=native_platforms, spool_limit=spool_limit)
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    # App -> its units assigned to one host with no result after their deadline (#1944).
+    payload["assigned_no_result_by_app"] = stale_assigned(stale)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 

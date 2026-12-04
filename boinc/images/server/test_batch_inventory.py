@@ -196,6 +196,21 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "per-app"):
             inventory.inventory(self.root, self.results, [3, 2], "b" * 32, pending_by_app={"usnm_qwen": -1})
 
+    def test_reports_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
+        # #1944: by app, apps with none and units of no known app left out; the rows come last.
+        payload = self.run_main(f"2\napp\tusnm_ocr\t3\nusnm_{self.job}\t0\n"
+                                "stale\t\t4\nstale\tusnm_line\t0\nstale\tusnm_ocr\t2\n")
+        self.assertEqual(payload["assigned_no_result_by_app"], {"usnm_ocr": 2})
+        self.assertEqual((payload["pending_workunits"], payload["pending_jobs"]), (3, [self.job]))
+        self.assertEqual(self.run_main("2\n")["assigned_no_result_by_app"], {})
+        for bad in ("stale\tusnm ocr\t1", "stale\tusnm_ocr\t-1", "stale\tusnm_ocr",
+                    "stale\tusnm_ocr\t1\nstale\tusnm_ocr\t2"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "stale assignment inventory"):
+                self.run_main(f"2\n{bad}\n")
+        for word in ("DELETE", "INSERT", "UPDATE "):
+            self.assertNotIn(word, inventory.STALE_ASSIGNED_QUERY)
+        self.assertNotIn("stale", inventory.QUERY)
+
     def test_reports_the_ocr_versions_the_feeder_can_load(self):
         # #1687: the controller checks a bundle's pinned version against these before submitting.
         payload = self.run_main("2\nminver\t0\nversion\tarm64-apple-darwin\tdocker\t106\n"
@@ -414,6 +429,40 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inventory.inventory(self.root, self.results, [3, 2], "b" * 32, [], [pages[0]],
                                 [], [bundle])
+
+
+@unittest.skipUnless(os.environ.get("USNM_WORK_VOLUME_MYSQL_PORT"),
+                     "set USNM_WORK_VOLUME_MYSQL_PORT for the isolated MySQL fixture")
+class StaleAssignedSQLTests(unittest.TestCase):
+    def test_counts_only_host_assigned_units_past_their_deadline_with_no_result(self):
+        # #1944. Unit 1 is counted; 2 has a result, 3 isn't past its deadline, 4 isn't assigned to
+        # a host, 5 is cancelled, 6 may get new results, 7 has a canonical result. Unit 8 is
+        # assigned to two hosts and counts once, 9 is another app's and 10 no known app's.
+        result = subprocess.run(
+            ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
+             f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
+             "--database=mysql", "--batch", "--raw", "--skip-column-names"],
+            input="""
+CREATE TEMPORARY TABLE workunit (id INTEGER NOT NULL PRIMARY KEY, appid INTEGER NOT NULL,
+ create_time INTEGER NOT NULL, delay_bound INTEGER NOT NULL, transitioner_flags INTEGER NOT NULL,
+ error_mask INTEGER NOT NULL, canonical_resultid INTEGER NOT NULL);
+CREATE TEMPORARY TABLE assignment (workunitid INTEGER NOT NULL, target_type INTEGER NOT NULL, target_id INTEGER NOT NULL);
+CREATE TEMPORARY TABLE result (id INTEGER NOT NULL PRIMARY KEY, workunitid INTEGER NOT NULL);
+CREATE TEMPORARY TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
+INSERT INTO app VALUES (1,'usnm_ocr'),(2,'usnm_line');
+SET @old = UNIX_TIMESTAMP() - 1000;
+INSERT INTO workunit VALUES (1,1,@old,900,2,0,0),(2,1,@old,900,2,0,0),(3,1,@old,2000,2,0,0),
+ (4,1,@old,900,2,0,0),(5,1,@old,900,2,16,0),(6,1,@old,900,0,0,0),(7,1,@old,900,2,0,44),
+ (8,1,@old,900,2,0,0),(9,2,@old,900,2,0,0),(10,7,@old,900,2,0,0);
+INSERT INTO assignment VALUES (1,1,13),(2,1,13),(3,1,13),(4,2,13),(5,1,13),(6,1,13),(7,1,13),
+ (8,1,13),(8,1,14),(9,1,15),(10,1,13);
+INSERT INTO result VALUES (1,2);
+""" + inventory.STALE_ASSIGNED_QUERY + ";",
+            text=True, capture_output=True, check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "stale\t\t1\nstale\tusnm_line\t1\nstale\tusnm_ocr\t2")
+        self.assertEqual(inventory.stale_assigned(result.stdout.strip().splitlines()),
+                         {"usnm_line": 1, "usnm_ocr": 2})
 
 
 @unittest.skipUnless(os.environ.get("USNM_WORK_VOLUME_MYSQL_PORT"),
