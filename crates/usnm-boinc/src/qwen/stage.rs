@@ -1304,24 +1304,9 @@ pub(super) fn bundle_json_len(pages: &[Job]) -> anyhow::Result<usize> {
     Ok(serde_json::to_vec_pretty(&bundle_job(pages, blob)?)?.len())
 }
 
-/// How many times longer than LoC's text a page-mode region's reading is allowed to be when
-/// the unit's `readings.json` is sized (#1998). A sample crop is sized at [`MAX_CROP_TEXT`],
-/// which 1,024 regions would pass `MAX_READINGS` many times over.
-pub(super) const READING_GROWTH: usize = 2;
-/// The shortest reading a page-mode region is sized for, in bytes.
-pub(super) const READING_FLOOR: usize = 64;
-
-/// The most bytes a crop's reading is sized at.
-fn longest_reading_text(page: &Job, crop: &Crop) -> usize {
-    if page.page_mode.is_some() {
-        (crop.loc_text.len() * READING_GROWTH).clamp(READING_FLOOR, MAX_CROP_TEXT)
-    } else {
-        MAX_CROP_TEXT
-    }
-}
-
 /// The longest `readings.json` a bundle of `pages` can produce, as the workers
-/// write it: every crop read, each reading's text at [`MAX_CROP_TEXT`] bytes
+/// write it: every crop read, each reading's text at its budget
+/// ([`Job::reading_budget`], which the page-mode worker holds a region to) in bytes
 /// that all escape to two (a cleaned reading keeps no control character but
 /// newline and tab, and serde_json writes other non-ASCII text unescaped), the
 /// largest time and token count, the longest device, model and outcome
@@ -1348,7 +1333,7 @@ pub(super) fn longest_readings_len(pages: &[Job]) -> anyhow::Result<usize> {
                 p.crops.iter().map(|c| Reading {
                     id: format!("{}:{}", p.doc_id, c.id),
                     ms: u64::MAX,
-                    text: "\"".repeat(longest_reading_text(p, c)),
+                    text: "\"".repeat(p.reading_budget(c)),
                     tokens: u32::MAX,
                 })
             })

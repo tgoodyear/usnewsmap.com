@@ -683,6 +683,7 @@ fn run_crops(
             run_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),
+            discarded_tokens: BTreeMap::new(),
         },
     };
     let mut outcome = Outcome::Ok;
@@ -861,7 +862,8 @@ fn run_crops(
         let _ = cp.save(work);
         page_slots = Some((end.slots, end.halvings + start_halvings));
         // A deadline or a stop that came after the last reading changes nothing.
-        let all_read = cp.readings.len() == l.job.crops.len();
+        // A region that failed alone is done too.
+        let all_read = cp.readings.len() + cp.crop_errors.len() == l.job.crops.len();
         match end.ending.filter(|_| !all_read) {
             None => {}
             Some(pagemode::Ending::Exit) => outcome = Outcome::Failed,
@@ -880,6 +882,7 @@ fn run_crops(
     }
 
     let crop_errors = cp.crop_errors.clone();
+    let discarded_tokens = cp.discarded_tokens.clone();
     if outcome == Outcome::Ok && cp.readings.len() + cp.crop_errors.len() == l.job.crops.len() {
         let _ = std::fs::remove_file(work.join(CHECKPOINT_FILE));
     }
@@ -1034,7 +1037,7 @@ fn run_crops(
         // The GPU was held for the whole run, so a page costs its token share of it (#1998).
         let shares = pagemode::split_ms(
             gpu_ms_total,
-            &pagemode::tokens_by_page(&l.job, &out_readings),
+            &pagemode::tokens_by_page(&l.job, &out_readings, &discarded_tokens),
         );
         r_diag.extend(pagemode::gpu_ms_entries(&shares));
     }
@@ -1877,6 +1880,7 @@ mod tests {
             run_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),
+            discarded_tokens: BTreeMap::new(),
         };
         let mut legacy = serde_json::to_value(&cp).unwrap();
         legacy
@@ -2228,6 +2232,7 @@ mod tests {
             run_ms: 0,
             restart_log: Vec::new(),
             crop_errors: Vec::new(),
+            discarded_tokens: BTreeMap::new(),
         };
         cp.save(&slot).unwrap();
         let (port, _) = spawn_scripted_llama_server(vec![]);
