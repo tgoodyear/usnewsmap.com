@@ -33,6 +33,9 @@ class InstallTest(unittest.TestCase):
             "getent": "exit 0",
             "chown": "exit 0",
             "runuser": '[ "${STUB_UNWRITABLE:-}" != "${6:-}" ]',
+            # `stat -c %d PATH`: the filesystem a path is on.
+            "stat": 'other=${STUB_OTHER_FS:-none}\n'
+                    'case "${3:-}" in "$other"|"$other"/*) echo 2 ;; *) echo 1 ;; esac',
             "sha256sum": 'shasum -a 256 "$@" 2> /dev/null || /usr/bin/sha256sum "$@"',
             "install": 'args=(); skip=false\n'
                        'for a in "$@"; do\n'
@@ -72,20 +75,21 @@ class InstallTest(unittest.TestCase):
         self.assertFalse((self.root / "etc/usnm").exists())
 
     def test_installs_the_release_units_and_paths_and_starts_nothing(self):
-        result = self.run_it(roots=[self.dest, self.root / "data/other"])
+        result = self.run_it()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         binary = self.root / "usr/local/bin/usnm-ocr-worker"
         self.assertEqual(binary.read_bytes(), b"binary")
         self.assertIn(f"/usr/local/lib/usnm-ocr-worker/{RELEASE}/", os.readlink(binary))
         for name in UNITS:
             self.assertEqual((self.root / "etc/systemd/system" / name).read_text(), (HERE / name).read_text())
-        paths = f"{self.dest} {self.root / 'data/other'} {self.part}"
+        # One writable path: the part directory is inside it, on the same mount.
+        paths = f"{self.dest}"
         dropin = (self.root / "etc/systemd/system/usnm-fetch@.service.d/paths.conf").read_text()
         self.assertIn(f"ReadWritePaths={paths}\n", dropin)
         self.assertIn(f"RequiresMountsFor={paths}\n", dropin)
         self.assertTrue(self.part.is_dir())
         env = (self.root / "etc/usnm/fetch.env").read_text()
-        self.assertIn(f"USNM_FETCH_DEST_ROOTS={self.dest},{self.root / 'data/other'}\n", env)
+        self.assertIn(f"USNM_FETCH_DEST_ROOTS={self.dest}\n", env)
         self.assertIn(f"USNM_FETCH_PART_DIR={self.part}\n", env)
         self.assertIn(f"USNM_FETCH_OUT={self.dest}\n", env)
         # No database location is written: the lines that would hold one are comments.
@@ -111,6 +115,26 @@ class InstallTest(unittest.TestCase):
         # The earlier release is still there to roll back to.
         self.assertEqual((self.root / "usr/local/lib/usnm-ocr-worker" / RELEASE / "usnm-ocr-worker").read_bytes(),
                          b"binary")
+
+    def test_refuses_a_layout_a_hard_link_cannot_cross(self):
+        # A finished download is hard-linked from the part directory to its name.
+        result = self.run_it(roots=[self.dest, self.root / "data/other"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("give --dest-root once", result.stderr)
+        self.part = self.root / "data/other/.part"
+        result = self.run_it()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inside the destination root", result.stderr)
+        # A mount inside the root, with the part directory made or still to make.
+        mount = self.root / "data/in/mount"
+        mount.mkdir()
+        for part in (mount, mount / ".part"):
+            self.part = part
+            result = self.run_it(STUB_OTHER_FS=str(mount))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("another filesystem", result.stderr)
+        self.assertFalse(self.installed())
+        self.assertFalse((self.root / "etc/usnm").exists())
 
     def test_checksum_mismatch_fails_before_changes(self):
         (self.stage / "usnm-ocr-worker").write_bytes(b"different")

@@ -4,7 +4,11 @@
 # the four units beside this script, from the commit the release was built
 # from.
 #   install.sh --dir DIR --release TAG --binary-sha256 HEX \
-#     --dest-root DIR [--dest-root DIR ...] --part-dir DIR [--dry-run]
+#     --dest-root DIR --part-dir DIR [--dry-run]
+# A pass gives a finished download its name by hard link, which can't cross
+# filesystems or the separate mounts systemd makes of each writable path. So
+# there is one destination root, and the part directory is inside it, on the
+# same filesystem. Jobs for different places go in directories under the root.
 # It starts and enables nothing, and never writes a database location: the
 # operator fills in /etc/usnm/fetch.env and fetch-alerts.env. The binary's
 # attestation must be checked by the operator before staging (README.md
@@ -32,12 +36,21 @@ plain_path() { [[ $1 =~ ^(/[A-Za-z0-9._-]+)+$ ]] && [[ ! $1 =~ /\.\.?(/|$) ]]; }
 [[ $RELEASE =~ ^ocr-worker-[0-9]{8}-[0-9a-f]{7}$ ]] || die "invalid release"
 [[ $SHA =~ ^[0-9a-f]{64}$ ]] || die "invalid verified binary digest"
 [ "${#ROOTS[@]}" -gt 0 ] || die "missing --dest-root"
+[ "${#ROOTS[@]}" -eq 1 ] || die "give --dest-root once: a finished download is hard-linked to its name, which can't cross the service's separate writable mounts"
 for root in "${ROOTS[@]}"; do
   plain_path "$root" || die "destination root must be an absolute path of letters, digits, '.', '_' and '-': $root"
   [ -d "$root" ] && [ ! -L "$root" ] || die "destination root is not a directory: $root"
 done
 plain_path "$PART" || die "--part-dir must be an absolute path of letters, digits, '.', '_' and '-'"
 [ ! -L "$PART" ] || die "--part-dir is a link"
+[[ $PART == "${ROOTS[0]}"/* ]] || die "--part-dir must be inside the destination root, so a finished download can be hard-linked to its name"
+# The nearest directory that exists, for a part directory not yet made.
+same_filesystem() {
+  local at=$PART
+  while [ ! -d "$at" ]; do at=$(dirname "$at"); done
+  [ "$(stat -c %d "$at")" = "$(stat -c %d "${ROOTS[0]}")" ]
+}
+same_filesystem || die "--part-dir is on another filesystem than the destination root"
 [ -d "$DIR" ] && [ ! -L "$DIR" ] || die "missing staging directory"
 for f in usnm-ocr-worker $UNITS; do
   [ -f "$DIR/$f" ] && [ ! -L "$DIR/$f" ] || die "missing staged regular file $f"
@@ -71,13 +84,15 @@ for root in "${ROOTS[@]}"; do
   runuser -u usnm-fetch -- test -w "$root" || die "the service user cannot write $root"
 done
 runuser -u usnm-fetch -- test -w "$PART" || die "the service user cannot write $PART"
+same_filesystem || die "--part-dir is on another filesystem than the destination root"
 install -m 0755 "$DIR/usnm-ocr-worker" "/usr/local/lib/usnm-ocr-worker/$RELEASE/usnm-ocr-worker"
 ln -sfn "/usr/local/lib/usnm-ocr-worker/$RELEASE/usnm-ocr-worker" /usr/local/bin/usnm-ocr-worker
 for f in $UNITS; do
   install -m 0644 "$DIR/$f" /etc/systemd/system/
 done
-# What a pass may write: the roots and the partial downloads, nothing else.
-paths="${ROOTS[*]} $PART"
+# What a pass may write: the root, with the partial downloads inside it, and
+# nothing else. One path, so one mount, so a hard link inside it works.
+paths="${ROOTS[0]}"
 DROPIN=/etc/systemd/system/usnm-fetch@.service.d/paths.conf
 printf '# Written by scripts/onprem/fetch/install.sh.\n[Unit]\nRequiresMountsFor=%s\n\n[Service]\nReadWritePaths=%s\n' \
   "$paths" "$paths" > "$DROPIN.new"

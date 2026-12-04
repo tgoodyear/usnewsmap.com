@@ -76,6 +76,14 @@ class UnitsTest(unittest.TestCase):
         self.assertEqual(alerts["ProtectSystem"], ["strict"])
         self.assertNotIn("ReadWritePaths", alerts)
 
+    def test_no_queue_name_makes_a_pass_read_another_units_settings(self):
+        # A queue named `alerts` must not load the alert check's read-only settings.
+        files = unit("usnm-fetch@.service")["EnvironmentFile"]
+        self.assertEqual(files, ["/etc/usnm/fetch.env", "-/etc/usnm/fetch-queue-%i.env"])
+        fixed = {"/etc/usnm/fetch.env", *unit("usnm-fetch-alerts@.service")["EnvironmentFile"]}
+        for path in fixed:
+            self.assertFalse(os.path.basename(path).startswith("fetch-queue-"), path)
+
     def test_a_failure_is_never_skipped_or_hidden(self):
         for name in ("usnm-fetch@.service", "usnm-fetch-alerts@.service"):
             values = unit(name)

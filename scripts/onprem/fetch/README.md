@@ -185,7 +185,7 @@ sha256sum stage/usnm-ocr-worker
 cp usnm-fetch@.service usnm-fetch@.timer usnm-fetch-alerts@.service \
   usnm-fetch-alerts@.timer stage/
 
-# 3. Check, then install. --dest-root may be given more than once.
+# 3. Check, then install. One root, with the part directory inside it.
 bash install.sh --dir stage --release <release> --binary-sha256 <digest> \
   --dest-root /data/in --part-dir /data/in/.part --dry-run
 bash install.sh --dir stage --release <release> --binary-sha256 <digest> \
@@ -195,9 +195,12 @@ bash install.sh --dir stage --release <release> --binary-sha256 <digest> \
 `install.sh` creates the `usnm-fetch` system user, keeps each release in a
 directory of its own under `/usr/local/lib/usnm-ocr-worker/` with
 `/usr/local/bin/usnm-ocr-worker` linked to the one just installed, and writes
-a drop-in that lets a pass write the destination roots and the part directory
-and nowhere else. It refuses while a pass is running, refuses a root the
-service user can't write, and starts and enables nothing. It writes
+a drop-in that lets a pass write the destination root and nowhere else. A
+pass gives a finished download its name by hard link, and systemd mounts each
+writable path apart, so the installer takes one root and refuses a part
+directory outside it or on another filesystem. Jobs for different places go
+in directories under the root. It refuses while a pass is running, refuses a
+root the service user can't write, and starts and enables nothing. It writes
 `/etc/usnm/fetch.env` and `/etc/usnm/fetch-alerts.env` once, with the
 directories filled in and the rest as comments, and never overwrites them. The
 operator then:
@@ -206,7 +209,7 @@ operator then:
    in `/etc/usnm/fetch/`, readable by the `usnm-fetch` group only.
 2. Sets `USNM_FETCH_DB`, `USNM_FETCH_EGRESS` and `USNM_FETCH_OWNER` in
    `fetch.env`, and `USNM_FETCH_DB` in `fetch-alerts.env`. Settings for one
-   queue only go in `/etc/usnm/fetch-<queue>.env`.
+   queue only go in `/etc/usnm/fetch-queue-<queue>.env`.
 3. Starts one pass by hand and reads its log:
    `systemctl start usnm-fetch@<queue>.service`, then
    `journalctl -u usnm-fetch@<queue>.service`.
