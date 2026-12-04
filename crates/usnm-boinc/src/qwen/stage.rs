@@ -79,13 +79,20 @@ pub struct Options {
     pub precut: Option<SnippetFormat>,
 }
 
+/// In a root, the producer audit the refill controller (`boinc/scripts/qwen-auto-cohort.py`)
+/// reads. A root that has one is controller-managed, and takes no pre-cut units.
+pub const CONTROLLER_AUDIT_FILE: &str = "audit.json";
+
 /// How a pre-cut unit's crops are stored (#2089).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum SnippetFormat {
-    /// Lossless: the model reads the pixels it would have read from the page.
+    /// The supported format. Lossless: the model reads the pixels it would have read from
+    /// the page.
     Png,
-    /// JPEG at quality [`SNIPPET_JPEG_QUALITY`]: smaller, and a second lossy encoding of
-    /// pixels that came from a JPEG, so the model does not read quite the same image.
+    /// Experimental, not for production units. JPEG at quality [`SNIPPET_JPEG_QUALITY`]:
+    /// smaller, and a second lossy encoding of pixels that came from a JPEG, so the model
+    /// does not read quite the same image. It stays experimental until the equivalence test
+    /// recorded on #2089 passes (paired crop CER against `png`).
     Jpeg,
 }
 
@@ -476,6 +483,16 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
     ensure!(
         opts.precut.is_none() || bundle_size > 1,
         "--precut needs --bundle-size over 1"
+    );
+    // The refill controller (`boinc/scripts/qwen-auto-cohort.py`) binds a unit's shipped bytes
+    // to its page images and admits version 1 jobs only, so a pre-cut unit would stop its
+    // refill. Refuse here, where the message can say why.
+    ensure!(
+        opts.precut.is_none() || !opts.root.join(CONTROLLER_AUDIT_FILE).exists(),
+        "--precut is not for a root the refill controller admits from ({} has {CONTROLLER_AUDIT_FILE}): \
+         the controller binds version 1 units, which ship their pages. Stage pre-cut units into a \
+         separate --root that no controller campaign names",
+        opts.root.display()
     );
     super::check_digest(&opts.engine.image, "--engine-image")?;
     super::check_digest(&opts.engine.llama, "--engine-llama")?;
@@ -3382,6 +3399,47 @@ pub(crate) mod tests {
         let err = run(&opts).await.unwrap_err();
         assert!(format!("{err:#}").contains("--precut"), "{err:#}");
         assert!(!opts.root.exists());
+    }
+
+    #[tokio::test]
+    async fn precut_is_refused_on_a_root_the_refill_controller_admits_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("qwen");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(CONTROLLER_AUDIT_FILE), "{}").unwrap();
+        let opts = |precut| Options {
+            quality_root: tmp.path().join("quality"),
+            root: root.clone(),
+            engine: engine(),
+            gpu_timeout_secs: 14_400,
+            cpu_timeout_secs: 7200,
+            max_tokens_per_1000px2: 4,
+            prompt_version: PROMPT_VERSION,
+            model: None,
+            max_pages: 20,
+            bundle_size: 4,
+            page_records: None,
+            max_hold_secs: 0,
+            crop_rule: Default::default(),
+            crop_res: Default::default(),
+            precut,
+        };
+        for format in [SnippetFormat::Png, SnippetFormat::Jpeg] {
+            let err = run(&opts(Some(format))).await.unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("--precut"), "{message}");
+            assert!(message.contains("refill controller"), "{message}");
+        }
+        // Nothing was staged or claimed in the root.
+        let left: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from(CONTROLLER_AUDIT_FILE)]);
+        // Without --precut the same root is not refused for its audit file.
+        if let Err(err) = run(&opts(None)).await {
+            assert!(!format!("{err:#}").contains("refill controller"), "{err:#}");
+        }
     }
 
     #[test]

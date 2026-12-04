@@ -119,10 +119,13 @@ pub enum QwenCommands {
         #[arg(long, value_enum, default_value_t = super::stage::CropRes::Half)]
         crop_res: super::stage::CropRes,
         /// With `--bundle-size` over 1, cut each bundle's crops now and ship those images
-        /// instead of the pages (#2089): `png` (lossless) or `jpeg` (smaller; the model then
-        /// reads a re-encoded image). A bundle that would not be smaller ships its pages.
+        /// instead of the pages (#2089). `png` is the supported format: lossless, so the model
+        /// reads the same pixels. `jpeg` is experimental and not for production units: the
+        /// model reads a re-encoded image, and it stays experimental until the equivalence
+        /// test recorded on #2089 passes. A bundle that would not be smaller ships its pages.
         /// Hosts on an app version from before pre-cut units fail them, so use it only once
-        /// every dispatchable app version reads them. Not for `--page-mode`.
+        /// every dispatchable app version reads them. Not for `--page-mode`, and refused on a
+        /// root the refill controller admits from (one with an `audit.json`).
         #[arg(long, value_enum)]
         precut: Option<super::stage::SnippetFormat>,
         /// Xiaomi-OCR-0 page mode (#1998): one region per LoC text block (long blocks split at
