@@ -1486,6 +1486,16 @@ class CollectionTests(unittest.TestCase):
                     status.write_text(bad)
                     self.assertEqual(C.handoff_r2_copy(status)["status"], "unknown")
                     self.assertIn(C.handoff_r2_copy(status)["reason"], ("status_invalid", "status_unreadable"))
+            # A completion time before 1970 or after now is not a copy status (a future one would
+            # keep a stopped copy fresh).
+            for stamp in ("1969-12-31T23:59:59Z", "2026-11-13T15:19:41Z", "9999-01-01T00:00:00Z"):
+                with self.subTest(stamp=stamp), patch.object(C.time, "time", return_value=finished):
+                    status.write_text(line.replace("2026-11-13T15:19:40Z", stamp) % ("ok", 0))
+                    self.assertEqual(C.handoff_r2_copy(status),
+                                     {"status": "unknown", "reason": "status_invalid", "finished_at": None})
+            with patch.object(C.time, "time", return_value=finished):
+                status.write_text(line % ("ok", 0))
+                self.assertEqual(C.handoff_r2_copy(status)["finished_at"], finished)
             status.unlink()
             status.mkdir()
             self.assertEqual(C.handoff_r2_copy(status)["reason"], "status_unreadable")
@@ -1512,7 +1522,8 @@ class CollectionTests(unittest.TestCase):
                 self.assertNotIn("handoff_r2_copy", C.collect(config))
             record = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 60}
             for bad in (record | {"status": "fine"}, record | {"reason": "a b"}, record | {"finished_at": None},
-                        record | {"finished_at": -1}, record | {"finished_at": "1"}, record | {"extra": 1},
+                        record | {"finished_at": -1}, record | {"finished_at": "1"},
+                        record | {"finished_at": NOW + 1}, record | {"extra": 1},
                         record | {"status": "unknown"}, "ok"):
                 with self.subTest(bad=bad):
                     docs["/server"]["handoff_r2_copy"] = bad

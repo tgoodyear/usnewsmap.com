@@ -657,8 +657,8 @@ def valid(document, now, kind):
                     or not isinstance(copy["reason"], str) or not NAME.fullmatch(copy["reason"])
                     or (copy["finished_at"] is None) != (copy["status"] == "unknown")):
                 raise ValueError("invalid handoff R2 copy")
-            if copy["finished_at"] is not None:
-                natural(copy["finished_at"])
+            if copy["finished_at"] is not None and natural(copy["finished_at"]) > now:
+                raise ValueError("handoff R2 copy from the future")
     if kind == "client":
         if (natural(document["host_id"]) == 0 or not isinstance(document["versions"], list)
                 or len(document["versions"]) > 256
@@ -907,6 +907,10 @@ def handoff_r2_copy(status_file):
                 or not HANDOFF_R2_STAMP.fullmatch(line["finished"])):
             raise ValueError("not a copy status")
         finished = int(datetime.fromisoformat(line["finished"].replace("Z", "+00:00")).timestamp())
+        # A time before 1970 would fail the whole server source, and a future one would keep a
+        # copy that has stopped looking fresh until that time passed.
+        if not 0 <= finished <= time.time():
+            raise ValueError("finished outside the valid range")
     except (ValueError, KeyError, TypeError, AttributeError):
         return unknown | {"reason": "status_invalid"}
     return {"status": line["result"], "reason": "copy_" + line["result"], "finished_at": finished}
