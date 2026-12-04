@@ -234,7 +234,9 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
                           `/v1/pages/{doc_id}/layout`. `source=current` (the default) answers only \
                           when the text the served release holds for the page is wholly ours; a \
                           page whose text there is LoC's, or LoC's with some lines of ours, is a \
-                          404, and `source=ours` gives our stored reading of it. `source=loc` is a \
+                          404. `source=ours` gives our stored reading whether or not the release \
+                          uses it; a stored file that is itself LoC's page with some lines of ours \
+                          is a 404 too. `source=loc` is a \
                           422: the API holds no copy of LoC's ALTO and doesn't fetch it. \
                           `X-Usnm-Release`, `X-Usnm-Source` and `X-Usnm-Engine` say where the \
                           text came from.",

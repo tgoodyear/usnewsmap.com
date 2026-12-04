@@ -186,8 +186,108 @@ async fn current_is_served_only_where_the_release_holds_our_whole_reading() {
     let merged = state_holding(&line_job_engine()).await;
     let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // The fixture's stored file is a whole reading, not a merge, so it is still ours.
     let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words?source=ours")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A curated store in a temp directory whose only file is `xml`, stored as
+/// the fixture page's reading, served with the fixture reference data.
+async fn state_storing(name: &str, xml: &[u8]) -> Arc<AppState> {
+    let dir = std::env::temp_dir().join(format!("usnm-page-text-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let alto = dir.join("ocr-local/alto");
+    std::fs::create_dir_all(&alto).unwrap();
+    std::fs::write(alto.join(format!("{LAYOUT_DOC}.node1.{STAMP}.xml")), xml).unwrap();
+    Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
+            .with_alto_store(Arc::new(LocalStore::new(dir))),
+    )
+}
+
+fn fixture_xml() -> Vec<u8> {
+    std::fs::read(
+        curated_dir()
+            .join("ocr-local/alto")
+            .join(format!("{LAYOUT_DOC}.node1.{STAMP}.xml")),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_page_over_the_word_cap_is_a_422_on_both_routes() {
+    // 150,001 more words in well under the byte cap.
+    let words = String::from_utf8(fixture_xml()).unwrap().replace(
+        "<String ID=\"ST3\"",
+        &"<String ID=\"W\" HPOS=\"1\" VPOS=\"1\" WIDTH=\"1\" HEIGHT=\"1\" CONTENT=\"w\"/>"
+            .repeat(150_001),
+    );
+    assert!(words.len() < 16 << 20);
+    let s = state_storing("caps", words.as_bytes()).await;
+    for route in ["alto?source=ours", "words?source=ours"] {
+        let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, route)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{route}: {body}");
+        assert_eq!(
+            header_str(&headers, header::CONTENT_TYPE),
+            "application/problem+json"
+        );
+        assert_eq!(body["type"], "/errors/page-too-large", "{route}");
+    }
+}
+
+#[tokio::test]
+async fn a_line_jobs_merged_file_is_not_served_as_ours() {
+    // The fixture page written as a line merge writes its file: the same
+    // writer, with the merge named in the postProcessingStep (#1621).
+    let page = usnm_alto::parse(&fixture_xml(), &usnm_alto::ParseOptions::default()).unwrap();
+    let step = |name: &str| usnm_alto::Step {
+        software: usnm_alto::Software {
+            creator: "usnewsmap.com".into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+        },
+        ..Default::default()
+    };
+    let merged = usnm_alto::write(
+        &page,
+        &usnm_alto::Description {
+            file_name: "https://example.org/scan.jp2".into(),
+            ocr: step("tesseract"),
+            post: Some(step(usnm_alto::LINE_MERGE_SOFTWARE)),
+            ..Default::default()
+        },
+        "eng",
+    );
+    let s = state_storing("merged", merged.as_bytes()).await;
+    for route in ["alto?source=ours", "words?source=ours"] {
+        let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, route)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+        assert_eq!(body["type"], "/errors/not-found", "{route}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("LoC's with some lines of ours"),
+            "{route}: {body}"
+        );
+        assert!(!headers.contains_key("x-usnm-source"), "{route}");
+    }
+    // The same page without the merge step is a reading of ours.
+    let whole = usnm_alto::write(
+        &page,
+        &usnm_alto::Description {
+            file_name: "https://example.org/scan.jp2".into(),
+            ocr: step("tesseract"),
+            ..Default::default()
+        },
+        "eng",
+    );
+    let s = state_storing("whole", whole.as_bytes()).await;
+    for route in ["alto?source=ours", "words?source=ours"] {
+        let (status, headers, _) = bytes(&s, &uri(LAYOUT_DOC, route), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_eq!(header_of(&headers, "x-usnm-source"), "ours", "{route}");
+    }
 }
 
 #[tokio::test]

@@ -7,7 +7,9 @@
 //! LoC's ALTO (the per-release pack of #1907 isn't built yet) and never
 //! fetches one while answering, so `source=loc` isn't served, and neither
 //! is the `current` text of a page whose text in the release is LoC's, or
-//! LoC's with some lines replaced.
+//! LoC's with some lines replaced. A stored file that is itself such a merge
+//! (a line job's, #1621) is not a reading of ours and isn't served either:
+//! it doesn't say which of its lines are LoC's.
 
 use std::sync::Arc;
 
@@ -127,8 +129,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             Some(e) if reads_lines_only(e) => {
                 return Err(ApiError::NotFound(format!(
                     "the text release `{release}` holds for page `{}` is LoC's with some lines \
-                     of ours, which this API doesn't serve yet; `source=ours` gives our stored \
-                     reading",
+                     of ours, which this API doesn't serve yet",
                     found.id
                 )))
             }
@@ -207,17 +208,56 @@ pub async fn page_alto(
             &provenance,
         ));
     }
-    // The file is read whole, so it waits for a build permit as a parse
-    // does. It isn't kept in the response cache: it is several times the
-    // size of the JSON made from it.
-    let _permit = state.layouts.acquire().await?;
+    // The file is read whole and parsed for the checks `/words` makes, so
+    // it waits for a build permit. It isn't kept in the response cache: it
+    // is several times the size of the JSON made from it.
+    let permit = state.layouts.acquire().await?;
     let Some(xml) =
         layout::read_capped(r.found.store.as_ref(), &r.found.path, MAX_ALTO_BYTES).await?
     else {
         // Gone since the listing.
         return Err(no_reading(&r.found.id));
     };
+    let doc = r.found.id.to_string();
+    // The permit stays with the parse until it ends.
+    let xml = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        checked(&xml, &doc).map(|_| xml)
+    })
+    .await
+    .map_err(|e| ApiError::Backend(e.to_string()))??;
     Ok(finish(with_type(xml, "application/xml"), &provenance))
+}
+
+/// A stored file parsed, if both routes may serve it: it has at most
+/// [`MAX_WORDS`] words and is a reading of ours of the whole page. A line
+/// job's file is LoC's page with some lines read again (#1621) and doesn't
+/// say which, so it can't be labelled `ours`, as a whole or line by line.
+fn checked(xml: &[u8], doc_id: &str) -> Result<usnm_alto::Page, ApiError> {
+    // Our stored ALTO is in pixels of the full image already, so its boxes
+    // need no conversion (LoC's `inch1200` would).
+    let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
+        tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
+        ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
+    })?;
+    let words: usize = page
+        .blocks
+        .iter()
+        .flat_map(|b| &b.lines)
+        .map(|l| l.words.len())
+        .sum();
+    if words > MAX_WORDS {
+        return Err(ApiError::PageTooLarge(format!(
+            "this page has {words} words; the most served is {MAX_WORDS}"
+        )));
+    }
+    if usnm_alto::is_line_merge(xml) {
+        return Err(ApiError::NotFound(format!(
+            "the stored text of page `{doc_id}` is LoC's with some lines of ours, which this \
+             API doesn't serve yet"
+        )));
+    }
+    Ok(page)
 }
 
 /// A page's words for clients that don't want ALTO.
@@ -338,24 +378,8 @@ fn build(
     release: String,
     source: SourceOut,
 ) -> Result<Vec<u8>, ApiError> {
-    // Our stored ALTO is in pixels of the full image already, so its boxes
-    // need no conversion (LoC's `inch1200` would).
-    let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
-        tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
-        ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
-    })?;
+    let page = checked(xml, &doc_id)?;
     let frame = (page.width.round() as u32, page.height.round() as u32);
-    let words: usize = page
-        .blocks
-        .iter()
-        .flat_map(|b| &b.lines)
-        .map(|l| l.words.len())
-        .sum();
-    if words > MAX_WORDS {
-        return Err(ApiError::PageTooLarge(format!(
-            "this page has {words} words; the most served is {MAX_WORDS}"
-        )));
-    }
     let lines = page
         .blocks
         .iter()
