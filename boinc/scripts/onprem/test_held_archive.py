@@ -54,6 +54,8 @@ if "--apply" not in args:
         sys.exit(1)
     print(json.dumps({"event": "boinc_archive_dispatch", "apply": False, "journals": 15, "journal_cap": 10000,
                       "resume": json.loads(os.environ.get("FAKE_RESUME", "null")),
+                      "outstanding_pages": json.loads(os.environ.get(
+                          "FAKE_DRY_CHECK", '{"before": 0, "after": 0, "unchanged": true, "error": null}')),
                       **json.loads(os.environ.get("FAKE_DRY_PAGES", '{"pages": {"eligible": %d}}' % (1000 * n)))}))
     sys.exit(0)
 if n == 0:
@@ -880,6 +882,13 @@ class HeldArchive(unittest.TestCase):
         cases = ({"FAKE_RESUME": '{"batch": "0003", "pages": 5, "jobs": 5}'},
                  {"FAKE_DRY_PAGES": "{}"}, {"FAKE_DRY_PAGES": '{"pages": {"eligible": null}}'},
                  {"FAKE_DRY_PAGES": '{"pages": {"eligible": "0"}}'}, {"FAKE_DRY_PAGES": '{"pages": {"eligible": 3}}'},
+                 # The journals and the state disagree, or no check came back: dispatch --apply
+                 # refuses these, so the run must reach it.
+                 {"FAKE_DRY_CHECK": '{"before": null, "after": null, "unchanged": false, "error": "another plan"}'},
+                 {"FAKE_DRY_CHECK": '{"before": 2, "after": 1, "unchanged": false, "error": null}'},
+                 {"FAKE_DRY_CHECK": '{"before": 1, "after": 1, "unchanged": true, "error": "another plan"}'},
+                 {"FAKE_DRY_CHECK": '{"before": 1, "after": 1, "unchanged": true}'},
+                 {"FAKE_DRY_CHECK": "null"},
                  {"FAKE_DRY_ONCE": "fail"}, {"FAKE_DRY_ONCE": "sleep", "USNM_HELD_ARCHIVE_IDLE_CHECK_SECS": "1"})
         for env in cases:
             with self.subTest(env=env):

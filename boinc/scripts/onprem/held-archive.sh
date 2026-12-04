@@ -274,14 +274,18 @@ if $SKIP_IF_IDLE; then
     LOCK_WAITER=$!
     wait "$LOCK_WAITER" || idle=false
     LOCK_WAITER=""
-    # Only a complete answer of "nothing" ends the run: exactly 0 eligible pages and no batch planned.
+    # Only a complete answer of "nothing" ends the run: exactly 0 eligible pages, no batch planned,
+    # and the journals and the state in agreement (what dispatch --apply refuses is not idle: the
+    # run goes on, pauses, and fails there as without the flag).
     if $idle && python3 -c '
 import json, sys
 lines = [l for l in open(sys.argv[1]) if l.startswith("{")]
 d = json.loads(lines[-1]) if lines else {}
 eligible = (d.get("pages") or {}).get("eligible") if isinstance(d.get("pages"), dict) else None
+check = d.get("outstanding_pages") if isinstance(d.get("outstanding_pages"), dict) else {}
 if (d.get("event") != "boinc_archive_dispatch" or d.get("apply") is not False or d.get("resume") is not None
-        or type(eligible) is not int or eligible != 0):
+        or type(eligible) is not int or eligible != 0
+        or check.get("unchanged") is not True or check.get("error", "") is not None):
     sys.exit(1)
 print(json.dumps({"event": "boinc_held_archive", "batches": [], "pages": 0, "held": 0,
                   "skipped": "nothing to archive", "journals": d.get("journals"),
