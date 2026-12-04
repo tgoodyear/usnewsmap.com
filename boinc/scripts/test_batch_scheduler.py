@@ -6,7 +6,9 @@ import importlib.util
 import io
 import json
 import math
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1270,6 +1272,423 @@ class SchedulerTests(unittest.TestCase):
                     raise RuntimeError("tick failure")
             self.assertEqual(az.call_args_list[1].args[:2], ("lease", "acquire"))
             self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+
+    def test_the_lease_a_dead_tick_left_is_released_before_the_next_acquire(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": stale}))
+            err = io.StringIO()
+            with patch.object(transport, "az", return_value="true") as az, contextlib.redirect_stderr(err):
+                with transport.lock():
+                    held = json.loads(record.read_text())
+                    self.assertEqual(held["schema_version"], 2)
+                    held["lease"] = held["requests"][-1]["lease"]
+                # Released, and kept through the settle time: its acquire may still be retried.
+                kept = json.loads(record.read_text())["requests"]
+                self.assertEqual([row["lease"] for row in kept], [stale])
+            calls = [call.args for call in az.call_args_list]
+            self.assertEqual(calls[0], ("lease", "release", "--blob-name", name, "--lease-id", stale, "-o", "none"))
+            self.assertEqual(calls[2][:2], ("lease", "acquire"))
+            self.assertEqual((held["blob"], held["lease"]), (name, calls[2][calls[2].index("--proposed-lease-id") + 1]))
+            self.assertEqual(calls[-1][:6], ("lease", "release", "--blob-name", name, "--lease-id", held["lease"]))
+            event = json.loads(err.getvalue().splitlines()[0])
+            self.assertEqual((event["event"], event["released"]), ("boinc_batch_stale_lease", True))
+            self.assertEqual((event["requests_kept"], event["requests_tried"]), (1, 1))
+            # Past the settle time the released request leaves the record.
+            kept[0]["asked_at"] -= batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": kept}))
+            with patch.object(transport, "az", return_value="true"), contextlib.redirect_stderr(io.StringIO()):
+                with transport.lock():
+                    pass
+            self.assertFalse(record.exists())
+
+    def test_a_refused_stale_release_drops_the_record_only_when_the_lock_holds_no_lease(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            ours = json.dumps({"schema_version": 2, "blob": name, "requests": [
+                {"lease": stale, "asked_at": int(time.time()) - batch.OWN_LEASE_REQUEST_SETTLE_SECS}]})
+
+            def storage(state):
+                def az(*args, **kwargs):
+                    if args[:2] == ("lease", "release") and stale in args:
+                        raise RuntimeError("hand-off storage failed")
+                    if args[0] == "show":
+                        if state is None:
+                            raise RuntimeError("hand-off storage failed")
+                        return state + "\n"
+                    return "true"
+                return az
+
+            def ticked(text, state):
+                record.write_text(text)
+                failed = False
+                with patch.object(transport, "az", side_effect=storage(state)) as az, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                calls = [call.args for call in az.call_args_list]
+                return failed, calls, json.loads(err.getvalue().splitlines()[0])
+
+            # No lease on the lock (released by hand, broken, never granted) and a request too old
+            # to still arrive: the tick goes on.
+            for state in ("available", "broken", "expired"):
+                failed, calls, event = ticked(ours, state)
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][:2] + (calls[0][calls[0].index("--lease-id") + 1],),
+                                 ("lease", "release", stale))
+                self.assertEqual(calls[1], ("show", "--name", name, "--query", "properties.lease.state", "-o", "tsv"))
+                self.assertIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
+                self.assertFalse(record.exists())
+
+            # Still leased, or its state can't be read: the release may never have arrived, so the
+            # recorded id stays for the next tick and this one stops before it asks for a lease.
+            for state in ("leased", None):
+                failed, calls, event = ticked(ours, state)
+                self.assertTrue(failed)
+                self.assertNotIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, True))
+                self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], [stale])
+
+            # A record that names nothing this tick could release is dropped without a request.
+            for text in (json.dumps({"blob": "other/controller.lock", "lease": stale}),
+                         json.dumps({"blob": name, "lease": "--account-name x"}),
+                         "not json"):
+                failed, calls, event = ticked(text, "leased")
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][0], "exists")
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
+                self.assertFalse(record.exists())
+
+    def test_a_request_that_may_still_arrive_stays_recorded_while_the_lock_shows_no_lease(self):
+        # A tick killed outright can leave its az child running: the child takes the lease after
+        # the next tick saw the blob unleased. The id is kept until it is released or too old.
+        orphan = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            # The first form of the record has no time: its request counts as just asked.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            held = set()
+            arrives = {"at": None}
+            asked = []
+
+            def az(*args, **kwargs):
+                if args[0] == "show":
+                    return ("leased" if held else "available") + "\n"
+                if args[:2] == ("lease", "release"):
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease not in held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.discard(lease)
+                if args[0] == "exists" and arrives["at"] == "before the acquire":
+                    held.add(orphan)
+                if args[:2] == ("lease", "acquire"):
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    if held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.add(asked[-1])
+                return "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                    if arrives["at"] == "after the tick":
+                        held.add(orphan)
+                kept = [row["lease"] for row in json.loads(record.read_text())["requests"]] if record.exists() else []
+                return failed, kept, json.loads(err.getvalue().splitlines()[0]) if err.getvalue() else None
+
+            # The orphan has not arrived: the tick runs, and the id is still there afterwards.
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept), (False, [orphan]))
+            self.assertEqual((event["released"], event["record_kept"], event["requests_kept"]), (False, False, 1))
+            # It arrives once this tick's own lease is gone: the next tick gives it back.
+            arrives["at"] = "after the tick"
+            self.assertEqual(tick()[:2], (False, [orphan]))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (False, [orphan], set()))
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 1))
+            # The orphan retries its acquire after that release and takes the lease again: the id
+            # is still recorded, so the next tick gives it back once more.
+            arrives["at"] = "after the tick"
+            self.assertEqual(tick()[:2], (False, [orphan]))
+            self.assertEqual(held, {orphan})
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (False, [orphan], set()))
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 1))
+
+            # It arrives between the lease-state read and this tick's acquire: the acquire fails,
+            # both ids stay, and the next tick releases the orphan's and goes on.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            arrives["at"] = "before the acquire"
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (True, [orphan, asked[-1]], {orphan}))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, held), (False, set()))
+            self.assertEqual(kept, [orphan, asked[-2]])
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 2))
+
+            # With the lock unleased, a request older than the settle time is dropped.
+            rows = json.loads(record.read_text())["requests"]
+            rows[0]["asked_at"] -= batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            younger = rows[1]["lease"]
+            self.assertEqual(tick()[:2], (False, [younger]))
+
+    def test_releasing_recorded_requests_is_bounded_in_time(self):
+        # Each release used to inherit the 2,100-second step timeout: 100 requests against a
+        # storage service that doesn't answer held the tick's locks for days.
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            old = int(time.time()) - 2 * batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": old} for n in range(5)]
+            ids = [row["lease"] for row in rows]
+
+            def ticked(state, **constants):
+                constants = constants or {"OWN_LEASE_RECOVERY_SECS": batch.OWN_LEASE_RECOVERY_SECS}
+                record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+
+                def az(*args, **kwargs):
+                    if args[:2] == ("lease", "release") and args[args.index("--lease-id") + 1] in ids:
+                        try:
+                            raise subprocess.TimeoutExpired("az", kwargs["timeout"])
+                        except subprocess.TimeoutExpired as error:
+                            raise RuntimeError("hand-off storage failed") from error
+                    return state + "\n" if args[0] == "show" else "true"
+                failed = False
+                with patch.object(transport, "az", side_effect=az) as called, \
+                        patch.multiple(batch, **constants), contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                kept = [row["lease"] for row in json.loads(record.read_text())["requests"]]
+                return failed, called.call_args_list, kept, json.loads(err.getvalue().splitlines()[0])
+
+            # A release that gets no answer ends the releases: one call, the newest request's, with
+            # its own short timeout. The lock is still leased, so the tick stops and every id stays.
+            failed, calls, kept, event = ticked("leased")
+            releases = [call for call in calls if call.args[:2] == ("lease", "release")]
+            self.assertEqual([call.args[call.args.index("--lease-id") + 1] for call in releases], [ids[-1]])
+            self.assertEqual(releases[0].kwargs, {"timeout": batch.OWN_LEASE_CALL_TIMEOUT_SECS})
+            self.assertEqual(calls[1].kwargs, {"timeout": batch.OWN_LEASE_CALL_TIMEOUT_SECS})  # the lease state
+            self.assertEqual((failed, kept), (True, ids))
+            self.assertEqual((event["record_kept"], event["requests_kept"], event["requests_tried"]), (True, 5, 1))
+            # With no lease on the lock the tick goes on. The requests it never tried stay whatever
+            # their age; the one it tried is old enough to drop.
+            failed, calls, kept, event = ticked("available")
+            self.assertEqual((failed, kept), (False, ids[:-1]))
+            self.assertEqual((event["record_kept"], event["requests_kept"], event["requests_tried"]), (False, 4, 1))
+            # The time for all the releases is used up: no further release is sent, a call's timeout
+            # is never longer than what is left, and nothing untried is dropped.
+            failed, calls, kept, event = ticked("available", OWN_LEASE_RECOVERY_SECS=0)
+            self.assertEqual((failed, kept, event["requests_tried"]), (False, ids, 0))
+            self.assertEqual([call.args[:2] for call in calls if call.args[0] != "exists"],
+                             [("lease", "acquire"), ("lease", "release")])
+            failed, calls, kept, event = ticked("available", OWN_LEASE_RECOVERY_SECS=7)
+            self.assertLessEqual(calls[0].kwargs["timeout"], 7)
+
+    def test_requests_a_recovery_did_not_reach_come_first_in_the_next_one(self):
+        # Newest first on every tick: newer requests took the whole time each tick and the older
+        # request that held the lease was never reached.
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            asked = int(time.time()) - 2 * batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": asked + n} for n in range(5)]
+            ids = [row["lease"] for row in rows]
+            holder, clock, stopped_at = ids[0], [0.0], [None]
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release") and args[args.index("--lease-id") + 1] in ids:
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease == stopped_at[0]:
+                        raise batch.Terminated()
+                    clock[0] += 200  # a slow answer: two of them use up the 300 seconds
+                    if lease != holder:
+                        raise RuntimeError("hand-off storage failed")
+                    return ""
+                return "leased\n" if args[0] == "show" else "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az) as called, \
+                        patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                released = [call.args[call.args.index("--lease-id") + 1] for call in called.call_args_list
+                            if call.args[:2] == ("lease", "release")]
+                return failed, [ids.index(lease) for lease in released if lease in ids]
+
+            def saved():
+                return json.loads(record.read_text())["requests"]
+
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertEqual(tick(), (True, [4, 3]))
+            # Every request stays, in its order and with its age; the two tried say so.
+            self.assertEqual([(row["lease"], row["asked_at"]) for row in saved()],
+                             [(row["lease"], row["asked_at"]) for row in rows])
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            self.assertEqual(tick(), (True, [2, 1]))
+            # The third tick reaches the holder first. Its release goes through, so the tick goes on.
+            failed, released = tick()
+            self.assertEqual((failed, released[0]), (False, 0))
+
+            # Among requests already tried, the one tried longest ago comes first; the untried
+            # come before them, newest first.
+            holder = None
+            for row, tried_at in zip(rows, (None, 100, 50, None, 200)):
+                row.pop("tried_at", None)
+                if tried_at is not None:
+                    row["tried_at"] = tried_at
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(batch, "OWN_LEASE_RECOVERY_SECS", 10_000):
+                self.assertEqual(tick(), (True, [3, 0, 2, 1, 4]))
+
+            # A tick stopped by SIGTERM in the middle still writes what it tried.
+            for row in rows:
+                row.pop("tried_at", None)
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            stopped_at[0] = ids[3]
+            with self.assertRaises(batch.Terminated):
+                tick()
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            stopped_at[0] = None
+            self.assertEqual(tick(), (True, [2, 1]))
+
+            # A tried_at that is not a time makes the record unreadable as one.
+            rows[0]["tried_at"] = "soon"
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertIsNone(transport._own_lease_requests(record, name))
+
+    def test_the_lease_record_holds_a_bounded_number_of_requests(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": int(time.time())}
+                    for n in range(batch.OWN_LEASE_REQUESTS_KEPT + 5)]
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(transport, "az", return_value="true"):
+                lease = transport._acquire(name, record)
+            kept = [row["lease"] for row in json.loads(record.read_text())["requests"]]
+            self.assertEqual(len(kept), batch.OWN_LEASE_REQUESTS_KEPT)
+            self.assertEqual(kept[-1], lease)
+            self.assertEqual(kept[:-1], [row["lease"] for row in rows[-(batch.OWN_LEASE_REQUESTS_KEPT - 1):]])
+
+    def test_the_lease_record_is_synced_to_disk_before_the_acquire_is_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            order = []
+            real_fsync = os.fsync
+
+            def fsync(fd):
+                order.append("fsync")
+                return real_fsync(fd)
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    order.append("acquire")
+                    self.assertEqual(json.loads(record.read_text())["requests"][-1]["lease"],
+                                     args[args.index("--proposed-lease-id") + 1])
+                return "true"
+
+            with patch.object(transport, "az", side_effect=az), patch.object(batch.os, "fsync", side_effect=fsync):
+                with transport.lock():
+                    pass
+            # The file, then its directory, then the request.
+            self.assertEqual(order, ["fsync", "fsync", "acquire"])
+
+            with patch.object(transport, "az", return_value="true"), \
+                    patch.object(batch, "save", side_effect=OSError("read-only")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with transport.lock():
+                    pass
+            self.assertIn("lease record could not be written", err.getvalue())
+
+    def test_the_lease_record_outlives_a_kill_a_failed_release_and_a_failed_acquire(self):
+        class Killed(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+
+            def killed_in_acquire(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    raise Killed()
+                return "true"
+
+            with patch.object(transport, "az", side_effect=killed_in_acquire):
+                with self.assertRaises(Killed):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            def release_fails(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    raise RuntimeError("no route to the storage service")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=release_fails):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        pass
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            # A failed acquire may have been granted before the failure reached this process, so
+            # the id it asked for stays, and the next tick releases exactly that id.
+            asked = []
+
+            def acquire_fails(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    raise RuntimeError("the response never arrived")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=acquire_fails):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
+            with patch.object(transport, "az", return_value="true") as az, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with transport.lock():
+                    pass
+            first = az.call_args_list[0].args
+            self.assertEqual(first[:2] + (first[first.index("--lease-id") + 1],), ("lease", "release", asked[0]))
+            # Released, and kept through the settle time.
+            self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
 
     def test_handoff_bounds_export_and_collect_to_exact_objects(self):
         directory = Path(__file__).parent.resolve() / (".handoff-test-" + uuid.uuid4().hex)
@@ -5457,6 +5876,169 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(set(timings["phases"]), {"lock", "unlock"})
         phases = [json.loads(line)["phase"] for line in err.getvalue().splitlines()]
         self.assertEqual(phases, ["lock", "unlock"])
+
+    def test_sigterm_stops_the_tick_with_the_lease_released_and_a_failure_line(self):
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            # A second one while the first unwinds is ignored.
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        def step_that_swallows_errors(*args, **kwargs):
+            try:
+                terminated()
+            except Exception:
+                self.fail("SIGTERM was taken for a step failure")
+
+        earlier = signal.getsignal(signal.SIGTERM)
+        for tick in (terminated, step_that_swallows_errors):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch.Transport, "az", return_value="true") as az, \
+                    patch.object(batch, "tick", side_effect=tick), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertFalse((Path(d) / batch.OWN_LEASE_RECORD).exists())
+            self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+            self.assertEqual(out.getvalue(), "")
+            failure = json.loads(err.getvalue().splitlines()[-1])
+            self.assertEqual((failure["event"], failure["error"]), ("boinc_batch_failure", "terminated by SIGTERM"))
+            self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
+
+    def test_a_sigterm_during_the_lease_release_waits_for_the_release(self):
+        # Raised in the middle of the release, it left the infinite lease held with nothing to try
+        # again. The release ends first, then the tick ends as terminated.
+        earlier = signal.getsignal(signal.SIGTERM)
+        for release_fails in (False, True):
+            done = []
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    done.append("release")
+                    if release_fails:
+                        raise RuntimeError("hand-off storage failed")
+                return "true"
+
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(release_fails=release_fails), \
+                    patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch.Transport, "az", side_effect=az), \
+                    patch.object(batch, "tick", return_value={}), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertEqual(done, ["release"])
+                # The record goes only when the release went through.
+                self.assertEqual((Path(d) / batch.OWN_LEASE_RECORD).exists(), release_fails)
+                failure = json.loads(err.getvalue().splitlines()[-1])
+                self.assertEqual((failure["event"], failure["error"]),
+                                 ("boinc_batch_failure", "terminated by SIGTERM"))
+                self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
+                self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_between_the_tick_and_the_deferral_still_releases_the_lease(self):
+        # After the tick's work and before the release's deferral began, Terminated was raised
+        # with nothing released. The release now runs once, whole, before the tick ends.
+        deferred = batch.sigterm_deferred
+        for release_fails in (False, True):
+            entered, released = [], []
+
+            @contextlib.contextmanager
+            def signalled_first():
+                entered.append(1)
+                if len(entered) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    self.fail("SIGTERM did not arrive before the deferral")
+                with deferred():
+                    yield
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    released.append(1)
+                    if release_fails:
+                        raise RuntimeError("hand-off storage failed")
+                return "true"
+
+            err = io.StringIO()
+            with self.subTest(release_fails=release_fails), \
+                    patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch, "sigterm_deferred", signalled_first), \
+                    patch.object(batch.Transport, "az", side_effect=az), \
+                    patch.object(batch, "tick", return_value={}), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertEqual((len(entered), len(released)), (2, 1))
+                self.assertEqual((Path(d) / batch.OWN_LEASE_RECORD).exists(), release_fails)
+                self.assertEqual(json.loads(err.getvalue().splitlines()[-1])["error"], "terminated by SIGTERM")
+
+    def test_a_release_that_fails_after_a_sigterm_in_the_tick_still_ends_as_terminated(self):
+        # The release's error took the place of Terminated and the tick exited 1 with no
+        # termination line. Both lines are written now, the error's first, and the exit is 143.
+        def az(*args, **kwargs):
+            if args[:2] == ("lease", "release"):
+                raise RuntimeError("hand-off storage failed")
+            return "true"
+
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        err = io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", side_effect=az), \
+                patch.object(batch, "tick", side_effect=terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            self.assertTrue((Path(d) / batch.OWN_LEASE_RECORD).exists())
+        lines = [json.loads(line) for line in err.getvalue().splitlines()]
+        self.assertEqual([line["event"] for line in lines[-2:]], ["boinc_batch_failure"] * 2)
+        self.assertEqual([line["error"] for line in lines[-2:]],
+                         ["hand-off storage failed", "terminated by SIGTERM"])
+        self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_before_the_summary_still_says_which_pauses_were_cleared(self):
+        # The termination line was built apart from the failure line and left out what the state
+        # still owes: the cleared pause, the held results.
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+
+        def clears_then_terminated(config, state, transport, persist, **kwargs):
+            state["native_pause_clear_pending"] = [pending]
+            state["held_since"] = {"job": time.time() - 60}
+            persist()
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", return_value="true"), \
+                patch.object(batch, "tick", side_effect=clears_then_terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            state = json.loads((Path(d) / "state.json").read_text())
+        failure = json.loads(err.getvalue().splitlines()[-1])
+        self.assertEqual((out.getvalue(), failure["error"]), ("", "terminated by SIGTERM"))
+        self.assertEqual(failure["native_pause_cleared"], [pending])
+        self.assertEqual(failure["collection_held"], 1)
+        self.assertIn("unlock", failure["timings"]["phases"])
+        # Still owed on disk: the next tick that finishes alerts it.
+        self.assertEqual(state["native_pause_clear_pending"], [pending])
 
     def test_main_drops_the_owed_pause_clear_alert_only_after_the_lock_is_released_and_the_summary_is_out(self):
         pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
