@@ -857,7 +857,10 @@ mod tests {
         assert_eq!(worker_split(&with(&[("slots", "2")]), 2), None);
         let twice = with(&[("gpu_ms_by_page", "0=1,1=2"), ("gpu_ms_by_page_2", "1=2")]);
         assert_eq!(worker_split(&twice, 2), None);
-        assert_eq!(worker_split(&with(&[("gpu_ms_by_page", "0=x,1=2")]), 2), None);
+        assert_eq!(
+            worker_split(&with(&[("gpu_ms_by_page", "0=x,1=2")]), 2),
+            None
+        );
     }
 
     /// A finished Xiaomi result of `job` reading `texts`, as the worker writes it: the three
