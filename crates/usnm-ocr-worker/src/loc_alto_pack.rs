@@ -452,8 +452,25 @@ fn write_label(
     archives: &[String],
     rejected: &HashSet<&str>,
 ) -> anyhow::Result<(&'static str, Manifest)> {
+    write_label_with(opts, packs, label, archives, rejected, sync_dir)
+}
+
+fn write_label_with(
+    opts: &Options,
+    packs: &Path,
+    label: &str,
+    archives: &[String],
+    rejected: &HashSet<&str>,
+    sync: impl Fn(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<(&'static str, Manifest)> {
     let dir = opts.out.join("index");
     make_dirs(&dir)?;
+    // A file here may have its name from a publish whose sync failed, in this run or an
+    // earlier one: the name is there and may not outlast a crash. Both directories are synced
+    // before a pack is listed or an old manifest is answered with, and a failure stops the
+    // label.
+    sync(packs)?;
+    sync(&dir)?;
     let mut list = Vec::new();
     let mut sums = Vec::new();
     let mut hasher = Sha256::new();
@@ -713,6 +730,45 @@ mod tests {
         std::fs::write(&part, b"z").unwrap();
         assert!(publish_with(&part, &name, |_| panic!("synced")).is_err());
         assert_eq!(std::fs::read(&name).unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_label_waits_for_both_directories_to_be_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            label: None,
+            ..options(dir.path())
+        };
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        assert_eq!(run(&opts).unwrap().packed, 1);
+        let (packs, index) = (opts.out.join("packs"), opts.out.join("index"));
+        let names = ["a_x_ver01.tar.bz2".to_owned()];
+        let label = |sync: &dyn Fn(&Path) -> anyhow::Result<()>| {
+            write_label_with(&opts, &packs, "t1", &names, &HashSet::new(), sync)
+        };
+        // The pack has its name, but its directory can't be synced: no label is written.
+        let failed = label(&|d| {
+            anyhow::ensure!(d != packs, "no sync");
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(!index.join("t1.idx").exists() && !index.join("t1.json").exists());
+        let seen = Mutex::new(Vec::new());
+        let note = |d: &Path| {
+            seen.lock().unwrap().push(d.to_owned());
+            Ok(())
+        };
+        assert_eq!(label(&note).unwrap().0, "written");
+        assert_eq!(*seen.lock().unwrap(), [packs.as_path(), index.as_path()]);
+        // A manifest that is there is answered with only after the same syncs.
+        assert_eq!(label(&note).unwrap().0, "already");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert!(label(&|_| anyhow::bail!("no sync")).is_err());
     }
 
     #[test]
