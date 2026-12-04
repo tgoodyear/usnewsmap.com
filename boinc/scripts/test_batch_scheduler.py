@@ -1510,6 +1510,84 @@ class SchedulerTests(unittest.TestCase):
             failed, calls, kept, event = ticked("available", OWN_LEASE_RECOVERY_SECS=7)
             self.assertLessEqual(calls[0].kwargs["timeout"], 7)
 
+    def test_requests_a_recovery_did_not_reach_come_first_in_the_next_one(self):
+        # Newest first on every tick: newer requests took the whole time each tick and the older
+        # request that held the lease was never reached.
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            asked = int(time.time()) - 2 * batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": asked + n} for n in range(5)]
+            ids = [row["lease"] for row in rows]
+            holder, clock, stopped_at = ids[0], [0.0], [None]
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release") and args[args.index("--lease-id") + 1] in ids:
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease == stopped_at[0]:
+                        raise batch.Terminated()
+                    clock[0] += 200  # a slow answer: two of them use up the 300 seconds
+                    if lease != holder:
+                        raise RuntimeError("hand-off storage failed")
+                    return ""
+                return "leased\n" if args[0] == "show" else "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az) as called, \
+                        patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                released = [call.args[call.args.index("--lease-id") + 1] for call in called.call_args_list
+                            if call.args[:2] == ("lease", "release")]
+                return failed, [ids.index(lease) for lease in released if lease in ids]
+
+            def saved():
+                return json.loads(record.read_text())["requests"]
+
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertEqual(tick(), (True, [4, 3]))
+            # Every request stays, in its order and with its age; the two tried say so.
+            self.assertEqual([(row["lease"], row["asked_at"]) for row in saved()],
+                             [(row["lease"], row["asked_at"]) for row in rows])
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            self.assertEqual(tick(), (True, [2, 1]))
+            # The third tick reaches the holder first. Its release goes through, so the tick goes on.
+            failed, released = tick()
+            self.assertEqual((failed, released[0]), (False, 0))
+
+            # Among requests already tried, the one tried longest ago comes first; the untried
+            # come before them, newest first.
+            holder = None
+            for row, tried_at in zip(rows, (None, 100, 50, None, 200)):
+                row.pop("tried_at", None)
+                if tried_at is not None:
+                    row["tried_at"] = tried_at
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(batch, "OWN_LEASE_RECOVERY_SECS", 10_000):
+                self.assertEqual(tick(), (True, [3, 0, 2, 1, 4]))
+
+            # A tick stopped by SIGTERM in the middle still writes what it tried.
+            for row in rows:
+                row.pop("tried_at", None)
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            stopped_at[0] = ids[3]
+            with self.assertRaises(batch.Terminated):
+                tick()
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            stopped_at[0] = None
+            self.assertEqual(tick(), (True, [2, 1]))
+
+            # A tried_at that is not a time makes the record unreadable as one.
+            rows[0]["tried_at"] = "soon"
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertIsNone(transport._own_lease_requests(record, name))
+
     def test_the_lease_record_holds_a_bounded_number_of_requests(self):
         with tempfile.TemporaryDirectory() as d:
             record = Path(d) / batch.OWN_LEASE_RECORD
@@ -5863,7 +5941,104 @@ class TimingsTests(unittest.TestCase):
                 self.assertEqual((failure["event"], failure["error"]),
                                  ("boinc_batch_failure", "terminated by SIGTERM"))
                 self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
-                self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False})
+                self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_between_the_tick_and_the_deferral_still_releases_the_lease(self):
+        # After the tick's work and before the release's deferral began, Terminated was raised
+        # with nothing released. The release now runs once, whole, before the tick ends.
+        deferred = batch.sigterm_deferred
+        for release_fails in (False, True):
+            entered, released = [], []
+
+            @contextlib.contextmanager
+            def signalled_first():
+                entered.append(1)
+                if len(entered) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    self.fail("SIGTERM did not arrive before the deferral")
+                with deferred():
+                    yield
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    released.append(1)
+                    if release_fails:
+                        raise RuntimeError("hand-off storage failed")
+                return "true"
+
+            err = io.StringIO()
+            with self.subTest(release_fails=release_fails), \
+                    patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch, "sigterm_deferred", signalled_first), \
+                    patch.object(batch.Transport, "az", side_effect=az), \
+                    patch.object(batch, "tick", return_value={}), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertEqual((len(entered), len(released)), (2, 1))
+                self.assertEqual((Path(d) / batch.OWN_LEASE_RECORD).exists(), release_fails)
+                self.assertEqual(json.loads(err.getvalue().splitlines()[-1])["error"], "terminated by SIGTERM")
+
+    def test_a_release_that_fails_after_a_sigterm_in_the_tick_still_ends_as_terminated(self):
+        # The release's error took the place of Terminated and the tick exited 1 with no
+        # termination line. Both lines are written now, the error's first, and the exit is 143.
+        def az(*args, **kwargs):
+            if args[:2] == ("lease", "release"):
+                raise RuntimeError("hand-off storage failed")
+            return "true"
+
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        err = io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", side_effect=az), \
+                patch.object(batch, "tick", side_effect=terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            self.assertTrue((Path(d) / batch.OWN_LEASE_RECORD).exists())
+        lines = [json.loads(line) for line in err.getvalue().splitlines()]
+        self.assertEqual([line["event"] for line in lines[-2:]], ["boinc_batch_failure"] * 2)
+        self.assertEqual([line["error"] for line in lines[-2:]],
+                         ["hand-off storage failed", "terminated by SIGTERM"])
+        self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_before_the_summary_still_says_which_pauses_were_cleared(self):
+        # The termination line was built apart from the failure line and left out what the state
+        # still owes: the cleared pause, the held results.
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+
+        def clears_then_terminated(config, state, transport, persist, **kwargs):
+            state["native_pause_clear_pending"] = [pending]
+            state["held_since"] = {"job": time.time() - 60}
+            persist()
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", return_value="true"), \
+                patch.object(batch, "tick", side_effect=clears_then_terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            state = json.loads((Path(d) / "state.json").read_text())
+        failure = json.loads(err.getvalue().splitlines()[-1])
+        self.assertEqual((out.getvalue(), failure["error"]), ("", "terminated by SIGTERM"))
+        self.assertEqual(failure["native_pause_cleared"], [pending])
+        self.assertEqual(failure["collection_held"], 1)
+        self.assertIn("unlock", failure["timings"]["phases"])
+        # Still owed on disk: the next tick that finishes alerts it.
+        self.assertEqual(state["native_pause_clear_pending"], [pending])
 
     def test_main_drops_the_owed_pause_clear_alert_only_after_the_lock_is_released_and_the_summary_is_out(self):
         pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",

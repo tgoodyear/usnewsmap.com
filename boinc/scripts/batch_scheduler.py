@@ -725,8 +725,10 @@ class Terminated(BaseException):
 
 
 # SIGTERM while the controller lease is being given back: `deferred` counts the teardowns under
-# way, `pending` says a SIGTERM arrived during one and has not been raised yet.
-SIGTERM_STATE = {"deferred": 0, "pending": False}
+# way, `pending` says a SIGTERM arrived during one and has not been raised yet. `received` says
+# one arrived at all during this run, whatever became of the exception: an error raised while
+# the tick unwinds can take the place of Terminated, and the tick still ends as terminated.
+SIGTERM_STATE = {"deferred": 0, "pending": False, "received": False}
 
 
 @contextlib.contextmanager
@@ -735,23 +737,25 @@ def terminated_on_sigterm():
     release of the locks is not cut short. A first SIGTERM that arrives while the release itself
     runs (sigterm_deferred) is held until the release has ended. The earlier handler is restored
     on the way out. Off the main thread, where no handler can be set, this does nothing."""
+    SIGTERM_STATE.update(deferred=0, pending=False, received=False)
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
     def handler(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        SIGTERM_STATE["received"] = True
         if SIGTERM_STATE["deferred"]:
             SIGTERM_STATE["pending"] = True
             return
         raise Terminated()
 
-    SIGTERM_STATE.update(deferred=0, pending=False)
     earlier = signal.signal(signal.SIGTERM, handler)
     try:
         yield
     finally:
         signal.signal(signal.SIGTERM, earlier)
+        SIGTERM_STATE.update(deferred=0, pending=False, received=False)
 
 
 @contextlib.contextmanager
@@ -759,14 +763,16 @@ def sigterm_deferred():
     """Hold a first SIGTERM back while the body runs: the release of the controller lease, which
     an exception raised in the middle would leave half done with nothing to retry it (#1698).
     When the body has ended normally, a SIGTERM held back is raised as Terminated. When the body
-    failed, its own error goes on and main() still reports the termination."""
+    failed, its own error goes on and run_main() still reports the termination."""
     SIGTERM_STATE["deferred"] += 1
     try:
         yield
     finally:
         SIGTERM_STATE["deferred"] -= 1
-    if SIGTERM_STATE["pending"] and not SIGTERM_STATE["deferred"]:
-        SIGTERM_STATE["pending"] = False
+        held = SIGTERM_STATE["pending"] and not SIGTERM_STATE["deferred"]
+        if held:
+            SIGTERM_STATE["pending"] = False
+    if held:
         raise Terminated()
 
 
@@ -1490,23 +1496,39 @@ class Transport:
             # SIGTERM that arrives now waits for the release and the record: raised in the middle,
             # it would leave the infinite lease held with nothing here to try again.
             if lease is not None:
-                with sigterm_deferred():
-                    try:
-                        with self.timings.phase("unlock"):
-                            self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
-                    except RuntimeError as error:
-                        # The record stays: the next tick releases this lease before it takes its own.
-                        if failure is not None:
-                            raise_transport_errors([error, failure])
-                        raise
-                    # This tick's request is done: its acquire was answered, so nothing of it can
-                    # still arrive. Earlier ones that may stay.
-                    self._record_own_leases(record, name, [
-                        row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
+                begun = []
+                try:
+                    self._release_own_lease(name, record, lease, failure, begun)
+                except Terminated:
+                    if begun:
+                        raise  # held back until the release had ended
+                    # It arrived after the tick's work and before the deferral began, so nothing
+                    # was released. Later SIGTERMs are ignored by now: the release runs whole.
+                    self._release_own_lease(name, record, lease, failure, begun)
+                    raise
+
+    def _release_own_lease(self, name, record, lease, failure, begun):
+        """Give this tick's lease back and take its request out of the record, with a first
+        SIGTERM held back until both are done. `begun` gets an entry once the deferral holds."""
+        with sigterm_deferred():
+            begun.append(lease)
+            try:
+                with self.timings.phase("unlock"):
+                    self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
+            except RuntimeError as error:
+                # The record stays: the next tick releases this lease before it takes its own.
+                if failure is not None:
+                    raise_transport_errors([error, failure])
+                raise
+            # This tick's request is done: its acquire was answered, so nothing of it can
+            # still arrive. Earlier ones that may stay.
+            self._record_own_leases(record, name, [
+                row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
 
     def _own_lease_requests(self, record, name):
         """The acquire requests the record still holds for `name`, oldest first, as
-        `{"lease": id, "asked_at": epoch}`; None for a record that can't be read as one."""
+        `{"lease": id, "asked_at": epoch}`, with `"tried_at": epoch` once a recovery has tried to
+        release the id; None for a record that can't be read as one."""
         try:
             saved = json.loads(record.read_text())
         except FileNotFoundError:
@@ -1524,7 +1546,8 @@ class Transport:
         for row in rows:
             if not (isinstance(row, dict) and isinstance(row.get("lease"), str)
                     and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", row["lease"])
-                    and type(row.get("asked_at")) is int):
+                    and type(row.get("asked_at")) is int
+                    and type(row.get("tried_at", 0)) is int):
                 return None
         return rows
 
@@ -1559,10 +1582,16 @@ class Transport:
         request stays and the tick stops: with the blob leased its own acquire could not succeed
         either.
 
-        The releases are bounded: newest request first (the likeliest holder), each call at most
-        OWN_LEASE_CALL_TIMEOUT_SECS, all of them at most OWN_LEASE_RECOVERY_SECS, and none after
-        one that timed out or could not be started. The requests not reached stay, whatever their
-        age, for the next tick."""
+        The releases are bounded: each call at most OWN_LEASE_CALL_TIMEOUT_SECS, all of them at
+        most OWN_LEASE_RECOVERY_SECS, and none after one that timed out or could not be started.
+        The requests not reached stay, whatever their age, for the next tick. The order makes
+        sure that tick reaches them: requests no recovery has tried come first, then the ones
+        tried longest ago (`tried_at` in the record, written when a request is tried), and among
+        equals the newest, the likeliest holder. So a tick whose time went on newer requests
+        leaves the older ones at the front of the next tick's order, and each tick that gets an
+        answer for at least one id moves on. A tick stopped by a signal in the middle still
+        writes what it tried; one killed outright does not, and the next starts from the order
+        before it."""
         requests = self._own_lease_requests(record, name)
         if requests == []:
             return
@@ -1574,19 +1603,27 @@ class Transport:
             return
         released, refused, tried = False, False, set()
         deadline = time.monotonic() + OWN_LEASE_RECOVERY_SECS
-        for row in reversed(requests):
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            tried.add(row["lease"])
-            try:
-                self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none",
-                        timeout=max(1, min(OWN_LEASE_CALL_TIMEOUT_SECS, int(left))))
-                released = True
-            except RuntimeError as error:
-                refused = True
-                if isinstance(error.__cause__, (OSError, subprocess.SubprocessError)):
-                    break  # no answer: the next call would likely wait as long
+        # A stable sort of the record from its newest end: equals stay newest first.
+        order = sorted(reversed(requests), key=lambda row: row.get("tried_at", 0))
+        try:
+            for row in order:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                tried.add(row["lease"])
+                row["tried_at"] = int(time.time())
+                try:
+                    self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none",
+                            timeout=max(1, min(OWN_LEASE_CALL_TIMEOUT_SECS, int(left))))
+                    released = True
+                except RuntimeError as error:
+                    refused = True
+                    if isinstance(error.__cause__, (OSError, subprocess.SubprocessError)):
+                        break  # no answer: the next call would likely wait as long
+        except BaseException:
+            # Stopped in the middle (SIGTERM, Ctrl-C): what was tried is kept for the next tick.
+            self._record_own_leases(record, name, requests)
+            raise
         stop = False
         if refused and not released:
             try:
@@ -6469,18 +6506,38 @@ def main(argv=None):
     failure line on stderr and the exit status a killed process has (128 + 15)."""
     try:
         with terminated_on_sigterm():
-            status = run_main(argv)
-            if not SIGTERM_STATE["pending"]:
-                return status
-            # It arrived while a release that then failed was under way: the tick still ends as
-            # terminated, after run_main reported the failure.
-            SIGTERM_STATE["pending"] = False
-            raise Terminated()
+            return run_main(argv)
     except Terminated:
-        print(json.dumps({"event": "boinc_batch_failure", "schema_version": 1, "at": int(time.time()),
-                          "error": "terminated by SIGTERM"}),
-              file=sys.stderr)
+        # Outside run_main's own report (while the arguments were read, or while a failure line
+        # was being written): there is no state to report from here.
+        print(json.dumps(failure_event(TERMINATED_MESSAGE, None, None)), file=sys.stderr)
         return 128 + signal.SIGTERM
+
+
+TERMINATED_MESSAGE = "terminated by SIGTERM"
+
+
+def failure_event(message, state, timings):
+    """The `boinc_batch_failure` line of a tick that stops, for a failed step and for SIGTERM
+    alike, with what the state says is still owed."""
+    failure = {"event": "boinc_batch_failure", "schema_version": 1,
+               "at": int(time.time()), "error": message}
+    if timings is not None:
+        # How far the tick got, and what that cost, before it failed.
+        failure["timings"] = timings.summary()
+    if isinstance(state, dict) and isinstance(state.get("held_since"), dict):
+        # A tick that stops at a held result still says how many are held and for how long,
+        # and what the last gold onboarding runs did (#901).
+        now = time.time()
+        held = state["held_since"]
+        failure["collection_held"] = len(held)
+        failure["oldest_held_seconds"] = int(max((now - at for at in held.values()), default=0))
+        failure["gold_onboarding"] = state.get("gold_onboarding", {})
+    if isinstance(state, dict) and owed_native_pause_clears(state):
+        # A tick cleared a native pause and none has got its summary out since (#1961): every
+        # clear still owed is said here, and alerted by the next tick that finishes.
+        failure["native_pause_cleared"] = owed_native_pause_clears(state)
+    return failure
 
 
 def run_main(argv=None):
@@ -6803,28 +6860,17 @@ def run_main(argv=None):
             print(json.dumps(event, sort_keys=True), flush=True)
             acknowledge_native_pause_clear(state, event, lambda: save(path, state))
         return 0
-    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, Terminated) as error:
         # No command output, credentials, page contents or exception chains in telemetry.
-        message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
-        failure = {"event": "boinc_batch_failure", "schema_version": 1,
-                   "at": int(time.time()), "error": message}
-        if timings is not None:
-            # How far the tick got, and what that cost, before it failed.
-            failure["timings"] = timings.summary()
-        if isinstance(state, dict) and isinstance(state.get("held_since"), dict):
-            # A tick that stops at a held result still says how many are held and for how long,
-            # and what the last gold onboarding runs did (#901).
-            now = time.time()
-            held = state["held_since"]
-            failure["collection_held"] = len(held)
-            failure["oldest_held_seconds"] = int(max((now - at for at in held.values()), default=0))
-            failure["gold_onboarding"] = state.get("gold_onboarding", {})
-        if isinstance(state, dict) and owed_native_pause_clears(state):
-            # A tick cleared a native pause and none has got its summary out since (#1961): every
-            # clear still owed is said here, and alerted by the next tick that finishes.
-            failure["native_pause_cleared"] = owed_native_pause_clears(state)
-        print(json.dumps(failure), file=sys.stderr)
-        return 1
+        if not isinstance(error, Terminated):
+            message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+            print(json.dumps(failure_event(message, state, timings)), file=sys.stderr)
+            if not SIGTERM_STATE["received"]:
+                return 1
+            # SIGTERM arrived too, and this error came up while the tick unwound (a lease release
+            # that failed, say): its line is out above, and the tick still ends as terminated.
+        print(json.dumps(failure_event(TERMINATED_MESSAGE, state, timings)), file=sys.stderr)
+        return 128 + signal.SIGTERM
 
 
 if __name__ == "__main__":
