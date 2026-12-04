@@ -722,10 +722,9 @@ async fn pg_fetch_a_run_works_through_the_queue() {
                 stop,
             )
             .await
-            .unwrap()
         }
     };
-    let status = go("first", &queue, None).await;
+    let status = go("first", &queue, None).await.unwrap();
     assert_eq!((status.archives, status.done), (3, 2));
     assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), b"first file");
     assert_eq!(std::fs::read(out.join("two.bin")).unwrap(), b"second file");
@@ -742,13 +741,13 @@ async fn pg_fetch_a_run_works_through_the_queue() {
 
     // The next pass asks only for what's left, and its second failure exhausts the job.
     let hits = s.hits("/files/one.bin");
-    let status = go("second", &queue, None).await;
+    let status = go("second", &queue, None).await.unwrap();
     assert_eq!((status.archives, status.done), (1, 0));
     assert_eq!(s.hits("/files/one.bin"), hits);
     let (state, attempts, error) = state_of(&service, &queue, "gone.bin").await;
     assert_eq!((state.as_str(), attempts), ("exhausted", 2));
     assert!(error.unwrap().contains("gone.bin"));
-    let status = go("third", &queue, None).await;
+    let status = go("third", &queue, None).await.unwrap();
     assert_eq!(status.archives, 0);
 
     // A run that stops at its limit of verification failures settles the job that failed
@@ -763,8 +762,8 @@ async fn pg_fetch_a_run_works_through_the_queue() {
         0,
     );
     assert_eq!(PgJobs::add(&producer, &wrong, &[bad]).await.unwrap(), 1);
-    let status = go("fourth", &wrong, Some(1)).await;
-    assert_eq!((status.done, status.checksum_failures), (0, 1));
+    let stopped = go("fourth", &wrong, Some(1)).await.unwrap_err();
+    assert!(stopped.to_string().contains("1 verification failures"));
     let (state, attempts, error) = state_of(&service, &wrong, "bad.bin").await;
     assert_eq!((state.as_str(), attempts), ("queued", 1));
     assert!(error.unwrap().contains("bad.bin"));
