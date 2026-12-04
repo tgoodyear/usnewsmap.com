@@ -194,6 +194,30 @@ def test_europeana_row():
     assert r["meta"]["ocr_text"] == "ocr"
 
 
+def test_europeana_convert_keeps_every_shard_of_a_split(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    d = tmp_path / "ds" / "data"
+    d.mkdir(parents=True)
+    img = png_bytes(1000, 1500)
+    shards = {"train-00000-of-00002.parquet": ["a1", "a2"], "train-00001-of-00002.parquet": ["b1"],
+              "test-00000-of-00001.parquet": ["t1"]}
+    for fn, ids in shards.items():
+        recs = [dict(europeana_record(), page_id=i, image={"bytes": img, "path": i + ".png"}) for i in ids]
+        pq.write_table(pa.Table.from_pylist(recs), str(d / fn))
+    out = tmp_path / "out"
+    out.mkdir()
+    assert conv_europeana.convert(str(tmp_path / "ds"), str(out)) == {"test": 1, "train": 3}
+    rows = list(common.read_jsonl(str(out / (conv_europeana.DIRNAME + "__train.jsonl"))))
+    assert [r["page_id"] for r in rows] == ["a1", "a2", "b1"]
+    # the row number in image_path counts within its own shard
+    assert [r["image_path"].rsplit("/", 1)[1] for r in rows] == [
+        "train-00000-of-00002.parquet#row=0", "train-00000-of-00002.parquet#row=1",
+        "train-00001-of-00002.parquet#row=0"]
+    # --limit is rows per parquet file
+    assert conv_europeana.convert(str(tmp_path / "ds"), str(out), limit=1) == {"test": 1, "train": 2}
+
+
 # ---- co yolo ----
 
 def test_coyolo_labels_and_private(tmp_path):

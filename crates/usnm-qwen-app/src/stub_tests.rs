@@ -258,6 +258,50 @@ fn a_restarted_server_that_answers_with_text_finishes_the_unit() {
     assert_eq!(launches(&state), 2);
 }
 
+/// Fails its first launch as a server whose port was taken between the client choosing it and
+/// the server binding it does, then runs `llama-server.stub` with the same arguments.
+const PORT_TAKEN_WRAPPER: &str = r#"#!/usr/bin/env python3
+import os, sys
+marker = os.path.join("__STATE__", "port-taken")
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    sys.stderr.write("OSError: [Errno 98] Address already in use\n")
+    sys.exit(1)
+stub = os.path.join(os.path.dirname(os.path.abspath(__file__)), "llama-server.stub")
+os.execv(stub, [stub] + sys.argv[1:])
+"#;
+
+#[test]
+fn a_server_whose_port_was_taken_starts_again_on_another_port() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !python_available() {
+        eprintln!("skipped: no python3");
+        return;
+    }
+    let (_tmp, slot, state) = staged("text");
+    std::fs::rename(slot.join("llama-server"), slot.join("llama-server.stub")).unwrap();
+    let bin = slot.join("llama-server");
+    std::fs::write(
+        &bin,
+        PORT_TAKEN_WRAPPER.replace("__STATE__", &state.to_string_lossy()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    run_slot_with(&slot, None, Some(Duration::from_secs(120))).unwrap();
+    // The failed bind costs no temporary exit and no crop retry: the unit reads as if it had
+    // not happened, with the stub's own crash and restart (#1919) as the only restart.
+    assert!(state.join("port-taken").exists());
+    assert!(!slot.join(TEMPORARY_EXIT_FILE).exists());
+    let result: ResultManifest =
+        serde_json::from_slice(&std::fs::read(slot.join(RESULT_FILE)).unwrap()).unwrap();
+    assert_eq!(result.outcome, Outcome::Ok);
+    let readings: Readings =
+        serde_json::from_slice(&std::fs::read(slot.join(READINGS_FILE)).unwrap()).unwrap();
+    let texts: Vec<_> = readings.readings.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(texts, ["first reading", "real text"]);
+    assert_eq!(launches(&state), 2);
+}
+
 /// A stand-in for page mode. `__MODE__` is `ok` (every request answers after 0.3 s, and the most
 /// requests in flight at once is kept), `oom` (a launch with more than 2 slots dies out of
 /// memory before it is ready), `crash_blank` or `crash_text` (the first launch dies with

@@ -3,7 +3,8 @@ Report data: source attribution and redistribution
 
 This notice accompanies the report-data archives. The cumulative report-data
 release has a file-by-file SHA-256 inventory, report-data-manifest.json in
-this directory, which covers the October archive. A report with its own set
+this directory, which covers the October archive and five page and line
+lists of the Cherokee report (below). A report with its own set
 in ops/data-assets.json (report-YYYY-MM-topic) is released separately, with
 its member list and SHA256SUMS as release assets. The GPU studies' data is in
 data-report-2026-11-gpu-studies-20261106-0183479. The copy of this notice in
@@ -147,6 +148,22 @@ contents, not all possible future files under those directories.
   Cherokee New Testament; Tesseract readings of the crops and of New
   Testament pages; the project's hand-check answers. Released as its own
   set, report-2026-11-cherokee; its README lists each file.
+* docs/reports/2026-11-cherokee/*.jsonl (in report-data, not in the Cherokee
+  set): lists made by this project, with no page images.
+  phoenix-pages.jsonl lists the Cherokee Phoenix pages on Chronicling
+  America, with the address, size and SHA-256 of each scan and the SHA-256
+  of its ALTO. ghn-pages.jsonl lists the same paper's pages at Georgia
+  Historic Newspapers (Digital Library of Georgia), with the address, size
+  and SHA-256 of each scan. check-lines-manifest.jsonl and
+  check-glyph-index.jsonl hold words and line positions from the paper's
+  1828-1833 pages: LOC's OCR text and this project's readings of the same
+  lines. advocate-holdings.jsonl holds counts of issues and pages by year
+  for the Cherokee Advocate, taken from the Gateway to Oklahoma History's
+  OAI-PMH metadata on 12 November 2026; it holds no records, only counts.
+  Credit the Library of Congress, the Digital Library of Georgia and the
+  Oklahoma Historical Society as the holders of the scans and metadata the
+  lists point to. The lists do not grant any right in those scans; each
+  holder's own terms apply to them.
 
 The archive does not include every upstream image or reference needed to rerun
 the studies. The GPU studies' frozen ID lists are in

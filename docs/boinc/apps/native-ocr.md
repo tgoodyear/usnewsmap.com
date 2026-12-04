@@ -2,7 +2,7 @@
 
 Issue [#1418](https://github.com/tgoodyear/usnewsmap.com/issues/1418). `usnm_ocr` and `usnm_gold` ship only as container apps, so a host without Docker or Podman can't read pages. This doc covers the Linux x86_64 build that needs no container runtime, how a host running it can earn trust, and what has to happen before any host gets it.
 
-`usnm_gold_native` 1.0 is published for `x86_64-pc-linux-gnu` (rollout step 2). `usnm_ocr_native` is registered and its dispatch is built (#1780, rollout step 5), but no native OCR unit has been sent to a host. CI also builds macOS and Windows, and neither is released ([Native usnm_ocr on more platforms](#native-usnm_ocr-on-more-platforms)).
+`usnm_gold_native` and `usnm_ocr_native` are released for `x86_64-pc-linux-gnu`, `windows_x86_64` and `arm64-apple-darwin`; each release has a manifest in `boinc/infra/boinc/releases/`. The dispatch is built (#1780, rollout step 5) and native units run on volunteer hosts. CI also builds macOS for x86_64, which isn't released ([Native usnm_ocr on more platforms](#native-usnm_ocr-on-more-platforms)).
 
 ## The build
 
@@ -284,7 +284,7 @@ To roll back at any step, stop creating native work. Units already out finish an
 
 On 11 November 2026 the volunteer CPUs were about 5% busy. Over 6 hours they had about 600 CPU-thread-hours and ran about 31 hours of CPU tasks. `usnm_ocr`, the bulk CPU app, has container versions only, so a host without Docker or Podman gets no OCR. The idle hosts were a Linux host with 24 threads and no Docker, and three Windows hosts with 24, 16 and 16 threads.
 
-Linux already has its build (above) and needs only the dispatch: `usnm_ocr_native` isn't registered, and nothing creates its units (rollout step 5). CI (`boinc-ocr-native.yml`) now builds macOS for arm64 and x86_64 and Windows for x86_64, and none of them is released yet. The Windows build is [#1779](https://github.com/tgoodyear/usnewsmap.com/issues/1779).
+That was the state on 11 November. Since then `usnm_ocr_native` has been registered and dispatched (rollout step 5), and CI (`boinc-ocr-native.yml`) builds macOS for arm64 and x86_64 and Windows for x86_64. The Linux, Windows x86_64 and macOS arm64 builds are released; macOS x86_64 isn't. The Windows build was [#1779](https://github.com/tgoodyear/usnewsmap.com/issues/1779).
 
 ### The worker on each platform
 

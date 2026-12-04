@@ -1174,6 +1174,47 @@ class SchedulerTests(unittest.TestCase):
             (directory / "config.json").unlink()
             directory.rmdir()
 
+    def test_pages_per_host_ceiling_is_100_unless_the_config_raises_it(self):
+        # #2029: the ceiling stays 100 by default; pages_per_host_max raises it, to at most
+        # 1,000 and at most max_pending, and is not part of the allocation digest.
+        directory = Path(__file__).parent.resolve() / (".pages-per-host-test-" + uuid.uuid4().hex)
+        directory.mkdir()
+        path = directory / "config.json"
+
+        def load(**changes):
+            path.write_text(json.dumps({**self.config, **changes}))
+            return batch.load_config(path)
+
+        try:
+            self.assertEqual(load(pages_per_host=100, max_pending=100)["pages_per_host"], 100)
+            raised = load(pages_per_host=240, max_pending=480, pages_per_host_max=240)
+            self.assertEqual(raised["pages_per_host"], 240)
+            self.assertEqual(load(pages_per_host=1000, max_pending=1000,
+                                  pages_per_host_max=1000)["pages_per_host"], 1000)
+            self.assertEqual(
+                batch.digest(load(pages_per_host=50, max_pending=480)),
+                batch.digest(load(pages_per_host=50, max_pending=480, pages_per_host_max=240)))
+            cohorts = {"usnm_ocr:cpu": {"pages_per_host": 240}}
+            self.assertEqual(load(max_pending=480, pages_per_host_max=240, cohorts=cohorts)
+                             ["cohorts"], cohorts)
+            for changes in (
+                {"pages_per_host": 101},
+                {"pages_per_host": 0},
+                {"pages_per_host": 241, "max_pending": 480, "pages_per_host_max": 240},
+                # The ceiling is at most max_pending and at most 1,000, and never below 100.
+                {"max_pending": 200, "pages_per_host_max": 201},
+                {"max_pending": 2000, "pages_per_host_max": 1001},
+                {"max_pending": 480, "pages_per_host_max": 99},
+                {"max_pending": 480, "pages_per_host_max": True},
+                {"max_pending": 480, "pages_per_host_max": None},
+                {"max_pending": 480, "cohorts": cohorts},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    load(**changes)
+        finally:
+            path.unlink()
+            directory.rmdir()
+
     def test_batch_validation_matches_native_base_batch_shape_and_bound(self):
         directory = Path(__file__).parent.resolve() / (".batch-name-test-" + uuid.uuid4().hex)
         directory.mkdir()
