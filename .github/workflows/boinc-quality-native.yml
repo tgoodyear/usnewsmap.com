@@ -20,6 +20,7 @@ on:
       - boinc/scripts/patch_amd_vulkan_identity.py
       - boinc/scripts/build_amd_vulkan_runtime.ps1
       - boinc/scripts/qwen_vulkan_bundle.py
+      - boinc/scripts/qwen_variants.toml
       - boinc/scripts/test_qwen_vulkan_bundle.py
       - boinc/infra/boinc/releases/prod-onprem-usnm_qwen-nvidia_vulkan_6gb_8b.json
       - "!**/*.md"
