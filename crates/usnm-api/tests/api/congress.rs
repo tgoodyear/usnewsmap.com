@@ -370,6 +370,7 @@ async fn congress_responses_cached_before_the_switch_goes_off_are_refused() {
         refdata,
         backend: serving.backend.clone(),
         congress_dropped: false,
+        loc_alto: Default::default(),
     }));
     for uri in &uris {
         let (st, _, body) = get(&s, uri).await;

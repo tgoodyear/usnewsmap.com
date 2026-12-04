@@ -13,7 +13,8 @@ use usnm_state::ocr_local::{doc_hash, Engine, Entry, OcrLocalPages};
 use usnm_store::LocalStore;
 
 use crate::common::{
-    config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
+    config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, temp_data_dir,
+    LAYOUT_DOC,
 };
 
 const STAMP: &str = "20261101T120000Z";
@@ -501,6 +502,191 @@ async fn locs_alto_is_served_from_the_packs_byte_for_byte_and_labelled() {
     assert_eq!(body, LOC_ALTO.as_bytes());
     assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
     assert!(!headers.contains_key("x-usnm-engine"));
+}
+
+/// A pack of one page of LoC's ALTO, in the builder's layout under `out`.
+fn one_page_pack(out: &std::path::Path, name: &str, doc: &str) {
+    use usnm_store::pack::{PackWriter, KIND_LOC_ALTO};
+    std::fs::create_dir_all(out.join("packs")).unwrap();
+    let file = std::fs::File::create(out.join("packs").join(name)).unwrap();
+    let mut w = PackWriter::new(file).unwrap();
+    assert!(w.add(doc, KIND_LOC_ALTO, LOC_ALTO.as_bytes(), 3).unwrap());
+    w.finish(b"{}").unwrap();
+}
+
+/// The label `label` over the packs `names`, with the manifest the
+/// builder writes last.
+fn write_label(out: &std::path::Path, label: &str, names: &[&str]) {
+    use usnm_store::pack;
+    std::fs::create_dir_all(out.join("index")).unwrap();
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    let (entries, _) = pack::merge(&out.join("packs"), &names).unwrap();
+    let idx = out.join("index").join(format!("{label}.idx"));
+    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
+    let manifest = json!({
+        "label": label,
+        "complete": true,
+        "index_bytes": std::fs::metadata(&idx).unwrap().len(),
+    });
+    std::fs::write(idx.with_extension("json"), manifest.to_string()).unwrap();
+}
+
+/// Publish `version` in `data`: the fixture's reference snapshot under a
+/// new name, over the same indexes.
+fn publish(data: &std::path::Path, version: &str) {
+    crate::snapshots::snapshot_copy(data, "fixture-v1", version);
+    let path = data.join("current.json");
+    let mut current: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    current["index_version"] = version.into();
+    current["reference"] = version.into();
+    std::fs::write(path, current.to_string()).unwrap();
+}
+
+/// #1907: the index of LoC's ALTO is the release's own label, never the
+/// newest one on disk.
+#[tokio::test]
+async fn each_version_is_served_with_the_label_named_after_it() {
+    use usnm_api::{reload_if_changed, Loader};
+    const SECOND: &str = "batch_fixture_ver02.pack";
+    let data = temp_data_dir("loc-labels");
+    let out = tempfile::tempdir().unwrap();
+    one_page_pack(out.path(), PACK, LOC_ONLY_DOC);
+    one_page_pack(out.path(), SECOND, LAYOUT_DOC);
+    write_label(out.path(), "fixture-v1", &[PACK]);
+    write_label(out.path(), "fixture-v2", &[PACK, SECOND]);
+    // A label of another name, newer than both, is never looked at.
+    write_label(out.path(), "2026-12", &[PACK, SECOND]);
+
+    let mut cfg = config();
+    cfg.loc_alto_dir = Some(out.path().to_owned());
+    let loader = Loader {
+        reference: Arc::new(LocalStore::new(&data)),
+        engine: usnm_api::Engine::Memory {
+            indexes_dir: data.join("indexes"),
+        },
+        congress_search: true,
+    };
+    let snapshot = loader.snapshot().await.unwrap();
+    usnm_api::loc_alto::pin(
+        cfg.loc_alto_dir.as_deref(),
+        snapshot.refdata.version(),
+        &snapshot.loc_alto,
+    );
+    let s = Arc::new(AppState::with_loader(cfg, snapshot, Some(loader)));
+    let first = uri(LOC_ONLY_DOC, "alto?source=loc");
+    let second = uri(LAYOUT_DOC, "alto?source=loc");
+
+    // v1's label covers the first pack only.
+    let (status, headers, _) = bytes(&s, &first, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v1");
+    let (status, _, _) = bytes(&s, &second, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // v2 goes live with its own label, which covers both.
+    publish(&data, "fixture-v2");
+    assert!(reload_if_changed(&s).await.unwrap());
+    let (status, headers, body) = bytes(&s, &second, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, LOC_ALTO.as_bytes());
+    assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v2");
+    assert!(header_str(&headers, header::ETAG).ends_with(".fixture-v2\""));
+
+    // v3 has no label: it is served without LoC's ALTO, and not with v2's.
+    publish(&data, "fixture-v3");
+    assert!(reload_if_changed(&s).await.unwrap());
+    let (status, _, body) = get(&s, &first).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["detail"].as_str().unwrap().contains("fixture-v3"),
+        "{body}"
+    );
+
+    // Its label, written after it went live, is found at the next refresh.
+    write_label(out.path(), "fixture-v3", &[PACK]);
+    assert!(!reload_if_changed(&s).await.unwrap());
+    let (status, headers, _) = bytes(&s, &first, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-release"), "fixture-v3");
+    let (status, _, _) = bytes(&s, &second, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// A same-version reload (a Congress set that comes back, #229) keeps what
+/// was decided for the version: its index, or the refusal of its label.
+#[tokio::test]
+async fn a_same_version_reload_keeps_the_versions_index_and_its_refusal() {
+    use usnm_api::{reload_if_changed, Loader};
+    let first = uri(LOC_ONLY_DOC, "alto?source=loc");
+    for refused in [false, true] {
+        let data = temp_data_dir(&format!("loc-labels-congress-{refused}"));
+        let pointer = data.join("current.json");
+        let mut current: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pointer).unwrap()).unwrap();
+        current["congress"] = json!({
+            "indexes": ["congress-late"],
+            "series": [{"series": "globe", "pages": 78, "from": "1850-01-07", "to": "1850-09-30"}],
+        });
+        std::fs::write(&pointer, current.to_string()).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        one_page_pack(out.path(), PACK, LOC_ONLY_DOC);
+        write_label(out.path(), VERSION, &[PACK]);
+        let manifest = out.path().join("index").join(format!("{VERSION}.json"));
+        let good = std::fs::read_to_string(&manifest).unwrap();
+        if refused {
+            // The manifest of another label under this name.
+            std::fs::write(&manifest, good.replace(VERSION, "fixture-v0")).unwrap();
+        }
+
+        let mut cfg = config();
+        cfg.loc_alto_dir = Some(out.path().to_owned());
+        let loader = || Loader {
+            reference: Arc::new(LocalStore::new(&data)),
+            engine: usnm_api::Engine::Memory {
+                indexes_dir: data.join("indexes"),
+            },
+            congress_search: true,
+        };
+        let snapshot = loader().snapshot().await.unwrap();
+        assert!(snapshot.congress_dropped);
+        usnm_api::loc_alto::pin(
+            cfg.loc_alto_dir.as_deref(),
+            snapshot.refdata.version(),
+            &snapshot.loc_alto,
+        );
+        let s = Arc::new(AppState::with_loader(cfg, snapshot, Some(loader())));
+        let want = if refused {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        };
+        let (status, _, _) = bytes(&s, &first, None).await;
+        assert_eq!(status, want);
+        let before = s.snapshot.load().loc_alto.get();
+
+        // The label is put right on disk and the Congress index arrives:
+        // the refresh swaps in a new snapshot of the same version.
+        std::fs::write(&manifest, &good).unwrap();
+        std::fs::copy(
+            data.join("indexes").join("congress-fixture.jsonl"),
+            data.join("indexes").join("congress-late.jsonl"),
+        )
+        .unwrap();
+        assert!(reload_if_changed(&s).await.unwrap());
+        assert!(!s.snapshot.load().congress_dropped);
+        // And a refresh after the swap changes nothing either.
+        assert!(!reload_if_changed(&s).await.unwrap());
+        let (status, _, _) = bytes(&s, &first, None).await;
+        assert_eq!(status, want, "refused: {refused}");
+        match (before, s.snapshot.load().loc_alto.get()) {
+            (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a, &b)),
+            (None, None) => assert!(refused),
+            _ => panic!("the version's index changed under it"),
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }
 
 #[tokio::test]

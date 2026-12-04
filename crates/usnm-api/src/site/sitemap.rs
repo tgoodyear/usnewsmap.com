@@ -909,6 +909,7 @@ mod tests {
             refdata,
             backend: st.snapshot.load_full().backend.clone(),
             congress_dropped: false,
+            loc_alto: Default::default(),
         }));
         let new = generate(&st, st.snapshot.load_full(), &manifest)
             .await
@@ -1215,6 +1216,7 @@ mod tests {
             refdata,
             backend: Arc::new(backend),
             congress_dropped: false,
+            loc_alto: Default::default(),
         }));
         let store = LocalStore::new(dir.0.join("searches"));
         let curated_gold = "/examples/cross-of-gold";
@@ -1565,6 +1567,7 @@ mod tests {
             refdata,
             backend: st.snapshot.load_full().backend.clone(),
             congress_dropped: false,
+            loc_alto: Default::default(),
         });
         let reference = Arc::new(LocalStore::new(dir.0.join("reference")));
         reference
@@ -1594,6 +1597,7 @@ mod tests {
             refdata,
             backend: newer.backend.clone(),
             congress_dropped: false,
+            loc_alto: Default::default(),
         });
         reference
             .put(
@@ -1946,6 +1950,7 @@ mod tests {
             refdata,
             backend: b.snapshot.load_full().backend.clone(),
             congress_dropped: false,
+            loc_alto: Default::default(),
         }));
         let store = LocalStore::new(dir.0.join("checkpoints"));
         let mut a_finished = None;
@@ -2022,6 +2027,7 @@ mod tests {
                 refdata,
                 backend: st.snapshot.load_full().backend.clone(),
                 congress_dropped: false,
+                loc_alto: Default::default(),
             })
         };
         let on = snapshot(true, "same-image-version", at(1).to_rfc3339()).await;

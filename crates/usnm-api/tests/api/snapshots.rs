@@ -193,7 +193,7 @@ async fn index_set_isolation() {
 }
 
 /// Copy a reference snapshot under a new version, as the stats job would publish it.
-fn snapshot_copy(dir: &std::path::Path, from: &str, to: &str) {
+pub(crate) fn snapshot_copy(dir: &std::path::Path, from: &str, to: &str) {
     std::fs::create_dir_all(dir.join(to)).unwrap();
     for entry in std::fs::read_dir(dir.join(from)).unwrap() {
         let path = entry.unwrap().path();
