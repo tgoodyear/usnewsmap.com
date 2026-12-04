@@ -63,6 +63,10 @@ pub struct Config {
     pub max_body: usize,
     /// How long one call may take; the server's own limit is `<webhook_timeout_secs>`.
     pub call_timeout: Duration,
+    /// How long a gold result for a unit the gold directory does not know stays a `retry`,
+    /// counted from the first call that found it unknown. After that it is `invalid`, so a
+    /// bundle that never arrives does not keep the server retrying for ever. Zero never retries.
+    pub unknown_unit_retry: Duration,
 }
 
 struct Shared {
@@ -412,7 +416,50 @@ async fn result_verdict(cfg: &Config, r: &Res, work: &Path) -> Value {
     match verdict {
         Ok(Some(Ok(()))) => ok,
         Ok(Some(Err(_))) => invalid,
-        Ok(None) | Err(_) => retry,
+        // The retry has an end: the bundle a report names is the host's word, and one that
+        // never arrives would otherwise be retried for ever.
+        Ok(None) => match unknown_since(cfg, &file.name, now_secs()).await {
+            Some(first) if now_secs().saturating_sub(first) >= cfg.unknown_unit_retry.as_secs() => {
+                invalid
+            }
+            _ => retry,
+        },
+        Err(_) => retry,
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Where the time a gold result was first found to be for an unknown unit is kept. The name is
+/// the server's, one per result, so the wait is counted per result.
+fn unknown_marker(file: &str) -> String {
+    let id: String = Sha256::digest(file.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("gold/unknown/{id}.txt")
+}
+
+/// When the result in `file` was first found to be for a unit the gold directory does not know,
+/// in seconds since the epoch: `now`, recorded, on the first call. `None` when the state store
+/// fails or the record does not read, which leaves the result a retry.
+async fn unknown_since(cfg: &Config, file: &str, now: u64) -> Option<u64> {
+    let path = unknown_marker(file);
+    match cfg
+        .state
+        .put_new(&path, now.to_string().into_bytes(), "text/plain")
+        .await
+    {
+        Ok(true) => Some(now),
+        Ok(false) => {
+            let bytes = cfg.state.get(&path).await.ok()??;
+            std::str::from_utf8(&bytes).ok()?.trim().parse().ok()
+        }
+        Err(_) => None,
     }
 }
 
@@ -522,6 +569,7 @@ mod tests {
                 )
                 .unwrap(),
                 max_body,
+                unknown_unit_retry: Duration::from_secs(3600),
                 call_timeout: Duration::from_secs(10),
             }
         }
@@ -1117,6 +1165,82 @@ mod tests {
         let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
         assert_eq!(verdict(&reply.1, 1), "valid");
         assert!(calls.join(format!("{id}.json")).exists());
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_stays_unknown_is_invalid_once_the_retry_limit_has_passed() {
+        let fx = Fx::new().await;
+        // A report naming a bundle the gold directory has no expectations file for.
+        let mut r = report(&fx.e, &fx.id);
+        r.manifest_sha256 = "e".repeat(64);
+        let name = format!("usnm_gold_{}_0_0", fx.id);
+        let entry = fx.output(&name, &serde_json::to_vec(&r).unwrap());
+        let base = fx.serve().await;
+        let call = |call_id: &str| body(call_id, "usnm_gold", vec![res(1, vec![entry.clone()])]);
+        let stored = |call_id: &str| {
+            let id: String = Sha256::digest(call_id.as_bytes())
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            fx.state.path().join("calls").join(format!("{id}.json"))
+        };
+        // The first call records when the unit was first unknown and asks for a retry.
+        let b = call("wu17-rev1-check_set");
+        let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
+        assert_eq!(verdict(&reply.1, 1), "retry");
+        let marker = fx.state.path().join(unknown_marker(&name));
+        let first: u64 = std::fs::read_to_string(&marker).unwrap().parse().unwrap();
+        assert!(now_secs() - first < 60, "{first}");
+        // Within the limit it stays a retry, and the first time is kept.
+        let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
+        assert_eq!(verdict(&reply.1, 1), "retry");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), first.to_string());
+        assert!(!stored("wu17-rev1-check_set").exists());
+        // A record that does not read leaves it a retry.
+        std::fs::write(&marker, "soon").unwrap();
+        let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
+        assert_eq!(verdict(&reply.1, 1), "retry");
+        // Short of the limit (an hour in this fixture) is still a retry.
+        std::fs::write(&marker, (now_secs() - 3500).to_string()).unwrap();
+        let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
+        assert_eq!(verdict(&reply.1, 1), "retry");
+        // Past the limit the verdict is final, and stored like any other.
+        std::fs::write(&marker, (now_secs() - 3601).to_string()).unwrap();
+        let reply = post(&base, "usnm_gold", Some("hook"), &b).await;
+        assert_eq!(reply.1, json!({"results": [{"id": 1, "invalid": true}]}));
+        assert!(stored("wu17-rev1-check_set").exists());
+        // Another result of the same unit has its own wait.
+        let other = format!("usnm_gold_{}_1_0", fx.id);
+        let entry2 = fx.output(&other, &serde_json::to_vec(&r).unwrap());
+        let b2 = body(
+            "wu17-rev2-check_set",
+            "usnm_gold",
+            vec![res(2, vec![entry2])],
+        );
+        let reply = post(&base, "usnm_gold", Some("hook"), &b2).await;
+        assert_eq!(verdict(&reply.1, 2), "retry");
+    }
+
+    #[tokio::test]
+    async fn a_zero_retry_limit_answers_invalid_at_once() {
+        let fx = Fx::new().await;
+        std::fs::create_dir_all(fx.state.path().join("work")).unwrap();
+        let mut r = report(&fx.e, &fx.id);
+        r.manifest_sha256 = "e".repeat(64);
+        let entry = fx.output(
+            &format!("usnm_gold_{}_0_0", fx.id),
+            &serde_json::to_vec(&r).unwrap(),
+        );
+        let b = body(
+            "wu18-rev1-check_set",
+            "usnm_gold",
+            vec![res(1, vec![entry])],
+        );
+        let req: Request = serde_json::from_value(b).unwrap();
+        let mut cfg = fx.config(1 << 20);
+        cfg.unknown_unit_retry = Duration::ZERO;
+        let got = once(&cfg, &req, &"d".repeat(64)).await.unwrap();
+        assert_eq!(verdict(&got, 1), "invalid");
     }
 
     #[tokio::test]

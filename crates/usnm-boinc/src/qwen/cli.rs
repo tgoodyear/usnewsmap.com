@@ -47,6 +47,9 @@ pub enum QwenCommands {
         /// crops into bundle units, each crop a page whose JPEG bytes are unchanged.
         #[arg(long, default_value_t = 1)]
         bundle_size: usize,
+        /// Crops carry no reference text: collect writes readings and coverage, no CER/WER.
+        #[arg(long)]
+        unscored: bool,
     },
     /// Score canonical benchmark outputs; missing hypotheses count as deletions.
     BenchmarkCollect {
@@ -396,6 +399,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             prompt_version,
             model,
             bundle_size,
+            unscored,
         } => {
             let engine = serde_json::from_slice(&std::fs::read(engine)?)?;
             let staged = x::benchmark::stage(&x::benchmark::Options {
@@ -408,6 +412,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 prompt_version,
                 model,
                 bundle_size,
+                unscored,
             })?;
             eprintln!("{staged} benchmark units staged");
         }
