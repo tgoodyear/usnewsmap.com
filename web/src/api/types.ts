@@ -719,7 +719,7 @@ export interface PageLayout {
   height: number;
   /** The finest level with real boxes. Below `word`, a word's rect is its line's. */
   granularity: LayoutGranularity;
-  /** The scan; null when the API holds no image address for the page. */
+  /** The scan at LoC, from the stored ALTO's own record of the image read; null when it names none. */
   image: { iiif_base: string; full: string } | null;
   lines: LayoutLine[];
 }
