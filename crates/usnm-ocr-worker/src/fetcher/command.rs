@@ -6,7 +6,7 @@
 //! alerts only read, so any of the schema's roles will do.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -177,12 +177,28 @@ pub struct Pass {
     pub run: RunOptions,
 }
 
+/// Where `queue`'s partial downloads go under `part_dir`. A partial is named for its job, and
+/// a name is one job only within a queue, so each queue has a directory of its own: two
+/// queues that share `part_dir` never write one partial. Different queues get different
+/// directories, whatever characters their names have.
+pub fn partials_dir(part_dir: &Path, queue: &str) -> PathBuf {
+    let mut name = String::from("queue-");
+    for b in queue.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            name.push(char::from(b));
+        } else {
+            name.push_str(&format!("%{b:02x}"));
+        }
+    }
+    part_dir.join(name)
+}
+
 /// Work through `pass.queue` until it is empty or the pass's limits end it.
 /// Budgets, byte counts, jobs and status are all in the database.
 pub async fn pass(
     db: Arc<Db>,
     policies: Policies,
-    pass: Pass,
+    mut pass: Pass,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<Status> {
     let engine = Arc::new(Engine::new(
@@ -193,6 +209,7 @@ pub async fn pass(
             rate_file: None,
         },
     )?);
+    pass.run.part_dir = partials_dir(&pass.run.part_dir, &pass.queue);
     // `run` measures free space on both, so a first pass on a fresh host needs them to exist.
     for dir in [&pass.run.part_dir, &pass.run.out] {
         tokio::fs::create_dir_all(dir)
@@ -200,8 +217,11 @@ pub async fn pass(
             .with_context(|| format!("{}: can't create the directory", dir.display()))?;
     }
     let store = Arc::new(PgJobs::new(db, &pass.queue, &pass.owner, pass.claims));
+    // Both totals come from one query, so they describe the same jobs.
+    let (jobs, bytes) = store.claimable().await?;
     let status = Status {
-        archives: usize::try_from(store.waiting().await?).unwrap_or(usize::MAX),
+        archives: usize::try_from(jobs).unwrap_or(usize::MAX),
+        bytes_total: bytes,
         ..Status::default()
     };
     // A download can outlast the lease, so the pass's claims are renewed while it runs. The
@@ -499,6 +519,20 @@ pub async fn alerts(db: &Db, o: &AlertOptions) -> anyhow::Result<Vec<Alert>> {
 mod tests {
     use super::*;
     use crate::loc::global::Slowed;
+
+    #[test]
+    fn each_queue_has_its_own_partials_directory() {
+        let dir = Path::new("/part");
+        assert_eq!(partials_dir(dir, "loc-2026"), dir.join("queue-loc-2026"));
+        // Nothing in a queue's name leaves the directory or names another queue's.
+        assert_eq!(
+            partials_dir(dir, "../a b"),
+            dir.join("queue-%2e%2e%2fa%20b")
+        );
+        assert_eq!(partials_dir(dir, ""), dir.join("queue-"));
+        assert_ne!(partials_dir(dir, "a/b"), partials_dir(dir, "a%2fb"));
+        assert_ne!(partials_dir(dir, "a.b"), partials_dir(dir, "a_b"));
+    }
 
     fn defaults() -> Defaults {
         Defaults {

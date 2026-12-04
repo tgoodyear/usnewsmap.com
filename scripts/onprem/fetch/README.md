@@ -109,7 +109,9 @@ fetcher for its claims, and two running fetchers must not share one.
 `--dest-root` (give it once for each directory, or set `USNM_FETCH_DEST_ROOTS`
 to a comma-separated list) is required: a job whose destination is under none
 of them is left `exhausted` and is not fetched. `run` creates `--part-dir` and
-`--out` when they are missing. A pass renews the claims it made itself while it
+`--out` when they are missing, and keeps each queue's partial downloads in a
+directory of their own under `--part-dir` (`queue-<name>`), so queues can share
+it. A pass renews the claims it made itself while it
 works, and a fetcher started again under the same name does not renew an
 earlier pass's claims. When a claim has gone to another fetcher, or the claims
 could not be renewed before the lease would run out, the pass stops its

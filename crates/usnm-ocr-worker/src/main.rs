@@ -1168,6 +1168,7 @@ enum FetchCommand {
         #[arg(long, env = "USNM_FETCH_POLICIES")]
         policies: Option<PathBuf>,
         /// Where partial downloads go: on the destinations' filesystem.
+        /// Each queue gets a directory of its own under it.
         #[arg(long, env = "USNM_FETCH_PART_DIR")]
         part_dir: PathBuf,
         /// The filesystem `--min-free-gb` is measured on.

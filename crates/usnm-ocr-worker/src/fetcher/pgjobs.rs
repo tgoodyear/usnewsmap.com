@@ -205,6 +205,23 @@ impl PgJobs {
         Ok(unsigned(row.get(0)))
     }
 
+    /// The jobs this pass could claim now and their listed sizes together (a cap, for a
+    /// file no catalogue lists).
+    pub async fn claimable(&self) -> anyhow::Result<(u64, u64)> {
+        let row = self
+            .db
+            .client()
+            .await?
+            .query_one(
+                "SELECT count(*), coalesce(sum(size), 0)::bigint FROM usnm_fetch.jobs
+                 WHERE queue=$1 AND ((state='queued' AND not_before <= now())
+                   OR (state='claimed' AND claim_expires < now()))",
+                &[&self.queue],
+            )
+            .await?;
+        Ok((unsigned(row.get(0)), unsigned(row.get(1))))
+    }
+
     /// Renew the claims this pass holds for another lease. Call it more often
     /// than the lease. Returns the destinations of jobs whose claim is no
     /// longer this pass's (it ran out and another fetcher took the job):

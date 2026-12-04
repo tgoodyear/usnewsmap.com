@@ -843,6 +843,10 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     .await
     .unwrap();
     assert_eq!((status.archives, status.fetched_this_run), (3, 2));
+    // The byte total is the three jobs' listed sizes, as `status` gave them before the pass.
+    assert_eq!(status.bytes_total, 1000 + 11 + 1000);
+    // Partials went under the queue's own directory, not beside another queue's.
+    assert!(command::partials_dir(&dir.path().join("part"), &queue).is_dir());
     assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), b"first file");
     assert_eq!(
         std::fs::read(out.join("second.bin")).unwrap(),
