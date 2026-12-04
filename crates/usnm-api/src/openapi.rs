@@ -654,7 +654,7 @@ fn operation(op: &Op, config: &Config) -> Value {
     if op.path.starts_with("/pages/{doc_id}/") {
         ok_headers.insert(
             "ETag".into(),
-            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version.", "schema": { "type": "string" } }),
+            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version. The layout's ends in a revision of its body, `.l2`, and LoC's ALTO has the file's place in the packs for the first two parts.", "schema": { "type": "string" } }),
         );
     }
     if op.path == "/pages/{doc_id}/layout" {

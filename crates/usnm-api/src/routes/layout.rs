@@ -18,7 +18,7 @@
 //! node, stamp and version.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::telemetry::ServedVersion;
@@ -387,8 +387,22 @@ pub async fn layout(
     // so its version is part of both identities.
     let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
-    let etag = format!("\"{node}.{stamp}.{version}\"");
+    let etag = format!("\"{node}.{stamp}.{version}.{FORMAT}\"");
     let key = format!("layout|{version}|{}", found.path);
+    // The file's label is cached beside its body, so a 304 needs neither
+    // the file nor the body once the page has been built.
+    let label_key = format!("layout-source|{version}|{}", found.path);
+    let known = state.cache.get(&label_key).await.map(|l| label(&l));
+    if let Some(source) = known {
+        if not_modified(&request_headers, &etag) {
+            return Ok(with_cache(
+                StatusCode::NOT_MODIFIED.into_response(),
+                &etag,
+                version,
+                source,
+            ));
+        }
+    }
     let engine = {
         let ocr = &snap.refdata.ocr_local;
         ocr.get(&found.doc_id)
@@ -396,25 +410,53 @@ pub async fn layout(
             .map(|e| e.source.clone())
     };
     let doc = found.id.to_string();
+    // The build leaves the label here when it is this request's.
+    let seen = Arc::new(OnceLock::new());
     let render: Render = {
-        let doc = doc.clone();
-        Box::new(move |xml: &[u8]| build(xml, doc, engine, stamp, node))
+        let (doc, seen) = (doc.clone(), seen.clone());
+        Box::new(move |xml: &[u8]| {
+            let source = stored_label(xml);
+            let _ = seen.set(source);
+            build(xml, doc, engine, source, stamp, node)
+        })
     };
-    // The body comes before the 304, because only the file says whether it
-    // is a line merge, and a 304 carries the label too. The body is cached,
-    // so a conditional request reads the file only when the cache is cold.
     let body = built(&state, key, found.into(), doc, render).await?;
-    let source = stored_source(&body);
-    if not_modified(&request_headers, &etag) {
-        return Ok(with_cache(
-            StatusCode::NOT_MODIFIED.into_response(),
-            &etag,
-            version,
-            source,
-        ));
+    let source = match known.or_else(|| seen.get().copied()) {
+        Some(source) => source,
+        // Built by another request, with the label not cached yet or
+        // dropped from the cache since: read from the body, off the
+        // async workers, and kept.
+        None => {
+            let body = body.clone();
+            tokio::task::spawn_blocking(move || body_label(&body))
+                .await
+                .map_err(|e| ApiError::Backend(e.to_string()))?
+        }
+    };
+    if known.is_none() {
+        state
+            .cache
+            .insert(label_key, Arc::new(source.as_bytes().to_vec()))
+            .await;
+        // Only the file says which it is, so without a cached label the
+        // 304 comes after the body.
+        if not_modified(&request_headers, &etag) {
+            return Ok(with_cache(
+                StatusCode::NOT_MODIFIED.into_response(),
+                &etag,
+                version,
+                source,
+            ));
+        }
     }
     Ok(with_cache(json(&body), &etag, version, source))
 }
+
+/// The revision of the stored layout's body, the last part of its `ETag`:
+/// it changes when the body gains or loses a field, so a client holding an
+/// older body gets the new one instead of a 304. `l2` added `source` and
+/// `units` (#1907); bodies before it had no revision in the `ETag`.
+const FORMAT: &str = "l2";
 
 /// `X-Usnm-Source` and the body's `source`: a reading of ours, a line
 /// merge (LoC's page with some lines read again by us, #1621) and LoC's.
@@ -422,8 +464,27 @@ const OURS: &str = "ours";
 const MERGED: &str = "merged";
 const LOC: &str = "loc";
 
+/// A stored file's label: `merged` for a line merge, which is LoC's page
+/// with some lines of ours and doesn't say which, and `ours` otherwise.
+fn stored_label(xml: &[u8]) -> &'static str {
+    if usnm_alto::is_line_merge(xml) {
+        MERGED
+    } else {
+        OURS
+    }
+}
+
+/// A cached label as the constant it was written from.
+fn label(cached: &[u8]) -> &'static str {
+    if cached == MERGED.as_bytes() {
+        MERGED
+    } else {
+        OURS
+    }
+}
+
 /// The `source` that [`build`] wrote into a stored file's body.
-fn stored_source(body: &[u8]) -> &'static str {
+fn body_label(body: &[u8]) -> &'static str {
     #[derive(serde::Deserialize)]
     struct Head<'a> {
         source: &'a str,
@@ -638,6 +699,7 @@ fn build(
     xml: &[u8],
     doc_id: String,
     engine: Option<String>,
+    source: &'static str,
     stamp: String,
     node: String,
 ) -> Result<Vec<u8>, ApiError> {
@@ -655,13 +717,7 @@ fn build(
         LayoutResponse {
             doc_id,
             engine,
-            // A line merge's file is LoC's page with some lines of ours, and
-            // doesn't say which, so it isn't labelled as a reading of ours.
-            source: if usnm_alto::is_line_merge(xml) {
-                MERGED
-            } else {
-                OURS
-            },
+            source,
             stamp: Some(stamp),
             node: Some(node),
             pack: None,

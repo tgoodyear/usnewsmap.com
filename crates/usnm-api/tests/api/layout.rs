@@ -62,7 +62,7 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
     );
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.{STAMP}.{VERSION}\"")
+        format!("\"node1.{STAMP}.{VERSION}.l2\"")
     );
     assert_eq!(
         body,
@@ -224,14 +224,14 @@ async fn the_newest_stamp_is_served_and_old_ones_are_left_alone() {
     assert_eq!(body["lines"][0]["words"][0]["t"], "Reread");
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.20270101T000000Z.{VERSION}\"")
+        format!("\"node1.20270101T000000Z.{VERSION}.l2\"")
     );
 }
 
 #[tokio::test]
 async fn the_etag_answers_a_conditional_request_with_a_304() {
     let s = layout_state().await;
-    let etag = format!("\"node1.{STAMP}.{VERSION}\"");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(bytes.is_empty());
@@ -240,6 +240,12 @@ async fn the_etag_answers_a_conditional_request_with_a_304() {
         header_str(&headers, header::CACHE_CONTROL),
         "public, max-age=86400"
     );
+    // The ETag from before the body had `source` and `units` gets the body.
+    let before = format!("\"node1.{STAMP}.{VERSION}\"");
+    let (status, _, body) = raw(&s, &uri(LAYOUT_DOC), Some(&before)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["source"], "ours");
+    assert_eq!(body["units"], "image_px");
     // Another file's ETag gets the body.
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some("\"node1.other\"")).await;
     assert_eq!(status, StatusCode::OK);
@@ -305,7 +311,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
     assert_eq!(body["engine"], "usnm-tesseract");
     let new = header_str(&headers, header::ETAG);
     assert_ne!(new, old);
-    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2\""));
+    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2.l2\""));
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(new)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
 }
@@ -717,11 +723,14 @@ async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
         )
     };
     let file = format!("{LAYOUT_DOC}.node1.{STAMP}.xml");
-    let etag = format!("\"node1.{STAMP}.{VERSION}\"");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
     let cases = [
         ("merged", Some(step(usnm_alto::LINE_MERGE_SOFTWARE))),
         ("ours", None),
     ];
+    let write_again = |label: &str| {
+        write((label == "merged").then(|| step(usnm_alto::LINE_MERGE_SOFTWARE))).into_bytes()
+    };
     for (label, post) in cases {
         let xml = write(post).into_bytes();
         // A conditional request first, on a cold cache, then the body, then
@@ -735,6 +744,25 @@ async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
         assert_eq!(headers["x-usnm-source"], label);
         assert_eq!(body["source"], label);
         assert_eq!(body["units"], "image_px", "{label}");
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        // With the label cached, a 304 needs no body: the body's entry is
+        // dropped, the answer is the same, and nothing was built for it.
+        let path = format!("ocr-local/alto/{file}");
+        let body_key = format!("layout|{VERSION}|{path}");
+        s.cache.invalidate(&body_key).await;
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        assert!(s.cache.get(&body_key).await.is_none(), "{label}");
+        // A label dropped from the cache is read again from the body.
+        let s = state_over(&format!("label-{label}"), &[(file.clone(), write_again(label))]).await;
+        let (status, ..) = raw(&s, &uri(LAYOUT_DOC), None).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        s.cache
+            .invalidate(&format!("layout-source|{VERSION}|{path}"))
+            .await;
         let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
         assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
         assert_eq!(headers["x-usnm-source"], label);
