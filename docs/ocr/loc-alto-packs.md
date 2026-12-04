@@ -45,17 +45,17 @@ A label names one view of the packs, so an index for a later set of archives sit
 
 None of these fails a run. The manifest counts each.
 
-| Case                                                                  | What happens                                                                                                        | Manifest field         |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| The ALTO has no `String` element (LoC's ALTO for Japanese pages)      | Packed, with kind 2, so a reader can say "LoC's ALTO has no words for this page" without parsing it                 | `no_words`             |
-| No archive holds the page (the Georgia Historic Newspapers pages)     | Not in the index. Counted and listed only when `--expect` names the page                                            | `absent`               |
-| The XML breaks before its first `String`, or the file is empty        | Left out, logged                                                                                                    | `unreadable`           |
-| The ALTO is over 64 MiB                                               | Left out, logged                                                                                                    | `too_large`            |
-| The archive holds the page twice                                      | The first is kept, as in `loc-alto-stats`                                                                           | `duplicate_in_archive` |
-| Two archives hold the page                                            | The index points at the copy in the archive that sorts last by name, the rule `loc-alto-stats`' loader uses         | `superseded`           |
-| Two pages have the same 64-bit hash (about 1 chance in 65,000 at 24M) | The index holds one. A reader asking for the other finds a different id in the frame and reports the page as absent | `hash_collisions`      |
+| Case                                                                  | What happens                                                                                                                                              | Manifest field         |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| The ALTO has no `String` element (LoC's ALTO for Japanese pages)      | Packed, with kind 2, so a reader can say "LoC's ALTO has no words for this page" without parsing it                                                       | `no_words`             |
+| No archive holds the page (the Georgia Historic Newspapers pages)     | Not in the index. Counted and listed only when `--expect` names the page                                                                                  | `absent`               |
+| The XML breaks before its first `String`, or the file is empty        | Left out, logged                                                                                                                                          | `unreadable`           |
+| The ALTO is over 64 MiB                                               | Left out, logged                                                                                                                                          | `too_large`            |
+| The archive holds the page twice                                      | The first is kept, as in `loc-alto-stats`                                                                                                                 | `duplicate_in_archive` |
+| Two archives hold the page                                            | The index points at the copy in the archive that sorts last by name, the rule `loc-alto-stats`' loader uses                                               | `superseded`           |
+| Two pages have the same 64-bit hash (about 1 chance in 65,000 at 24M) | The index holds one. A reader asking for the other finds a different id in the frame and reports the page as absent. `--expect` counts it as `absent` too | `hash_collisions`      |
 
-`--expect` takes any list of doc ids: the pages of an index release, to learn how many of them have no LoC ALTO. Without it `expected` and `absent` are `null`.
+`--expect` takes any list of doc ids: the pages of an index release, to learn how many of them have no LoC ALTO. Without it `expected` and `absent` are `null`. A listed page is looked up by its hash. Where the run knows two pages share a hash, the frame's id is read to tell which of them the index holds. A listed page that is in no archive and shares its hash with a packed page would still be counted as there, which for 699 such pages against 24 million is about 1 chance in a billion.
 
 ### The manifest
 

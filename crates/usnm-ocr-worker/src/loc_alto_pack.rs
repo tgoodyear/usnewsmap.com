@@ -59,6 +59,9 @@ pub struct PackSummary {
     pub too_large: u64,
     /// Entries left out: the archive already gave this page.
     pub duplicate: u64,
+    /// Pages left out because an earlier page of the archive has their 64-bit hash: their ids.
+    #[serde(default)]
+    pub collided: Vec<String>,
     /// Bytes of ALTO packed, before compression.
     pub raw_bytes: u64,
     pub zstd_level: i32,
@@ -138,10 +141,11 @@ pub fn write_pack(path: &Path, part: &Path, level: i32) -> anyhow::Result<PackSu
                 continue;
             }
         };
-        // `false` is another page of this archive with the same hash: it stays out, and a
-        // reader that asks for it finds the other page's id in the frame and reports none.
+        // `false` is another page of this archive with the same hash (a page twice was
+        // skipped above): it stays out, and a reader that asks for it finds the other page's
+        // id in the frame and reports none.
         if !w.add(&doc, kind, &xml, level)? {
-            n.duplicate += 1;
+            n.collided.push(doc.clone());
             tracing::warn!(archive = %n.archive, doc = %doc, "page left out: its hash is taken");
             continue;
         }
@@ -385,6 +389,21 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     Ok(s)
 }
 
+/// Whether the index entries hold page `id`. A hash in `collided` is shared by two pages and
+/// the index holds one of them: `id_of` reads which, from the entry's frame.
+fn holds(
+    entries: &[pack::Entry],
+    collided: &HashSet<u64>,
+    id: &str,
+    id_of: impl Fn(&pack::Entry) -> Result<String, pack::PackError>,
+) -> anyhow::Result<bool> {
+    let hash = key_hash(id);
+    let Ok(i) = entries.binary_search_by_key(&hash, |e| e.hash) else {
+        return Ok(false);
+    };
+    Ok(!collided.contains(&hash) || id_of(&entries[i])? == id)
+}
+
 /// Writes `<out>/index/<label>.idx`, `.absent.txt` (with `--expect`) and `.json`, the manifest
 /// last. If the manifest is already there, it must be of the same packs. The packs of the
 /// `rejected` archives are left out, so a label written without them is not `complete`.
@@ -419,7 +438,14 @@ fn write_label(
         .map(|b| format!("{b:02x}"))
         .collect();
     let json = dir.join(format!("{label}.json"));
-    if let Ok(old) = std::fs::read(&json) {
+    // Only a manifest that isn't there lets the label be written: one that can't be read
+    // may be of other packs.
+    let old = match std::fs::read(&json) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("{}: reading", json.display())),
+    };
+    if let Some(old) = old {
         let old: Manifest = serde_json::from_slice(&old)
             .with_context(|| format!("{}: not a manifest", json.display()))?;
         anyhow::ensure!(
@@ -442,6 +468,14 @@ fn write_label(
         std::fs::remove_file(&idx)?;
     }
     publish(&part, &idx)?;
+    // Hashes two pages share. The index holds one of the two, so an entry with one of these
+    // hashes is checked against its frame before a page is counted as there.
+    let collided: HashSet<u64> = merged
+        .collided
+        .iter()
+        .copied()
+        .chain(sums.iter().flat_map(|s| &s.collided).map(|id| key_hash(id)))
+        .collect();
     let (mut expected, mut absent) = (None, None);
     if let Some(expect) = &opts.expect {
         let source = BufReader::new(
@@ -458,10 +492,7 @@ fn write_label(
                 continue;
             }
             n += 1;
-            if entries
-                .binary_search_by_key(&key_hash(id), |e| e.hash)
-                .is_err()
-            {
+            if !holds(&entries, &collided, id, |e| pack::entry_id(packs, &list, e))? {
                 gone += 1;
                 writeln!(out, "{id}")?;
             }
@@ -490,7 +521,8 @@ fn write_label(
         expected,
         absent,
         superseded: merged.superseded,
-        hash_collisions: merged.collisions,
+        hash_collisions: merged.collisions
+            + sums.iter().map(|s| s.collided.len() as u64).sum::<u64>(),
         unreadable: sums.iter().map(|s| s.unreadable).sum(),
         too_large: sums.iter().map(|s| s.too_large).sum(),
         duplicate_in_archive: sums.iter().map(|s| s.duplicate).sum(),
@@ -794,6 +826,48 @@ mod tests {
         assert_eq!((s.failed, s.changed), (1, 1));
         let m = s.manifest.unwrap();
         assert_eq!((m.complete, m.archives, m.packs, m.pages), (false, 1, 0, 0));
+    }
+
+    #[test]
+    fn a_page_that_lost_its_hash_to_another_is_not_counted_as_there() {
+        // As if "loser" had the hash of "winner", the page the index holds.
+        let entry = |id: &str| pack::Entry {
+            hash: key_hash(id),
+            offset: 0,
+            length: 0,
+            pack: 0,
+            kind: KIND_LOC_ALTO,
+        };
+        let mut entries = vec![entry("winner"), entry("other")];
+        entries.sort_by_key(|e| e.hash);
+        let none = HashSet::new();
+        let unread = |_: &pack::Entry| -> Result<String, pack::PackError> {
+            panic!("no frame is read for a hash only one page has")
+        };
+        assert!(holds(&entries, &none, "winner", unread).unwrap());
+        assert!(!holds(&entries, &none, "missing", unread).unwrap());
+        let collided = HashSet::from([key_hash("winner")]);
+        assert!(holds(&entries, &collided, "other", unread).unwrap());
+        assert!(holds(&entries, &collided, "winner", |_| Ok("winner".into())).unwrap());
+        // The entry found for the loser's hash holds the winner.
+        assert!(!holds(&entries, &collided, "winner", |_| Ok("another".into())).unwrap());
+    }
+
+    #[test]
+    fn a_manifest_that_cant_be_read_stops_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        // Something at the manifest's name that reading fails on, and not as "not found".
+        std::fs::create_dir_all(opts.out.join("index/t1.json")).unwrap();
+        let err = run(&opts).unwrap_err();
+        assert!(format!("{err:#}").contains("t1.json"), "{err:#}");
+        assert!(!opts.out.join("index/t1.idx").exists());
     }
 
     #[test]
