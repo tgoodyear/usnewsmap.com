@@ -36,10 +36,13 @@ fn dbs() -> Option<(Arc<Db>, Arc<Db>)> {
 
 /// A name no other test or run has used.
 fn unique(what: &str) -> String {
+    // Tests run at once in one process, so the time alone can repeat.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     format!(
-        "{what}-{}-{}",
+        "{what}-{}-{}-{}",
         std::process::id(),
-        epoch_ms_in(Duration::ZERO)
+        epoch_ms_in(Duration::ZERO),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     )
 }
 
