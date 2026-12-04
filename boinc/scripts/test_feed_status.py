@@ -332,6 +332,39 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertEqual(checks["collection"]["state"], "pending")
 
+    def test_general_admission_is_opt_in_and_a_closure_with_no_journal_fires_after_the_hold(self):
+        # #1715: the newest cohort journal left a class generally admitted and the policy bounds it.
+        self.assertNotIn("general_admission", self.tick(0))
+        self.state = {}
+        self.facts["general_admission"] = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        self.assertEqual(self.tick(0)["general_admission"]["state"], "healthy")
+        self.facts["general_admission"] = {"status": "closed", "reason": "closed_without_journal",
+                                           "plan_classes": ["intel_vulkan_8b"]}
+        for at in range(60, 660, 60):
+            checks = self.tick(at)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["duration_s"]),
+                         ("pending", F.ADMISSION_CLOSED_HOLD_S - 60))
+        checks = self.tick(660)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["plan_classes"],
+                          checks["general_admission"]["reason"]),
+                         ("firing", ["intel_vulkan_8b"], "closed_without_journal"))
+        self.assertEqual(checks["collection"]["state"], "healthy")
+        # Another class closing is a new condition, not a continuation.
+        self.facts["general_admission"]["plan_classes"] = ["intel_vulkan_8b", "nvidia_vulkan_8b"]
+        self.assertEqual(self.tick(720)["general_admission"]["state"], "pending")
+        self.facts["general_admission"] = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        self.assertEqual(self.tick(780)["general_admission"]["state"], "healthy")
+        self.facts["general_admission"] = {"status": "unknown", "reason": "journal_unreadable", "plan_classes": []}
+        checks = self.tick(840)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["reason"]),
+                         ("unknown", "journal_unreadable"))
+        self.assertEqual(checks["collection"]["state"], "pending")
+        # With the server source down, it waits on that source like the server's other checks.
+        self.facts["general_admission"] = {"status": "unknown", "reason": "server_unavailable", "plan_classes": []}
+        self.facts["sources"] = {**self.facts.get("sources", {}),
+                                 "server": {"observed_at": None, "state": "unknown", "reason": "timeout"}}
+        self.assertEqual(self.tick(900)["general_admission"].get("cause"), "source:server")
+
     def test_collection_fires_after_three_minutes_of_unknown_and_a_single_blip_never_fires(self):
         self.tick(0)
         self.assertEqual(self.tick(60)["collection"]["state"], "healthy")
