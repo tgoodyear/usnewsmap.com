@@ -2154,12 +2154,14 @@ class Transport:
         if not pairs:
             return
         if not (self.batch_spool_out or self.batch_collect):
-            for number, (job_id, spool) in enumerate(pairs):
+            attempted = []
+            for job_id, spool in pairs:
+                attempted.append(job_id)
                 try:
                     self.collect(job_id, spool)
                 except RuntimeError as error:
                     # The jobs after this one were not tried: the tick tells them by this.
-                    error.attempted = [j for j, _ in pairs[:number + 1]]
+                    error.attempted = attempted
                     raise
             return
         url = self.handoff_url
@@ -6088,12 +6090,19 @@ def acknowledge_native_pause_clear(state, event, persist):
     """Drop the owed pause-clear alert (#1961) once a summary that carries it is out. main() calls
     this after the controller lock is released and the summary line is written and flushed: a
     tick whose release or output fails keeps the marker, so its failure line and the next tick's
-    summary still say the pause was cleared."""
+    summary still say the pause was cleared. The summary is already out here, so a state file
+    that can't be written is a warning and not a failed tick: the marker stays on disk and the
+    next tick's summary carries the alert once more."""
     if state.get("native_pause_clear_pending") is None:
         return
     if any(alert.get("code") == "native_pause_cleared" for alert in event.get("alerts", [])):
-        del state["native_pause_clear_pending"]
-        persist()
+        pending = state.pop("native_pause_clear_pending")
+        try:
+            persist()
+        except OSError:
+            state["native_pause_clear_pending"] = pending
+            print("warning: the pause-clear alert could not be marked as sent; the next tick repeats it",
+                  file=sys.stderr)
 
 
 def main(argv=None):

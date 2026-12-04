@@ -2206,6 +2206,16 @@ class NativePlanTests(unittest.TestCase):
         saved = []
         batch.acknowledge_native_pause_clear(self.state, {"alerts": []}, lambda: saved.append(1))
         self.assertIn("native_pause_clear_pending", self.state)
+
+        def unwritable():
+            raise OSError("read-only")
+
+        # The summary is out by then: a state file that can't be written is a warning, the
+        # marker stays, and the next tick repeats the alert.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            batch.acknowledge_native_pause_clear(self.state, event, unwritable)
+        self.assertIn("native_pause_clear_pending", self.state)
+        self.assertIn("could not be marked as sent", err.getvalue())
         batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
         self.assertNotIn("native_pause_clear_pending", self.state)
         self.assertEqual(saved, [1])
@@ -4642,7 +4652,7 @@ class BatchedStepsTests(unittest.TestCase):
                 raise RuntimeError("handoff/collect failed")
 
         with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError) as raised:
-            t.collect_batch([(self.J1, self.S1), (self.J2, self.S2)])
+            t.collect_batch(pair for pair in [(self.J1, self.S1), (self.J2, self.S2)])
         self.assertEqual(raised.exception.attempted, [self.J1])
 
     def test_off_a_failure_stops_the_per_job_flow_as_before(self):
