@@ -2181,6 +2181,26 @@ async fn a_jp2_only_loc_has_goes_to_the_fetch_queue_and_a_later_run_takes_the_st
     );
     // LoC was asked where the page is, and not for its JP2.
     assert_eq!(s.hits(".jp2"), 0);
+    // A run before the file arrives, and before the jobs file is rotated,
+    // writes no second line: `fetch add` refuses a name listed twice.
+    let st = run(opts.clone(), batch_loc(&s, &cache), rx.clone())
+        .await
+        .unwrap();
+    assert_eq!((st.fetched, st.queued_for_fetch), (0, 1));
+    assert_eq!(s.hits(".jp2"), 0);
+    let text = std::fs::read_to_string(&opts.queue.as_ref().unwrap().jobs).unwrap();
+    let defaults = crate::fetcher::command::Defaults {
+        dest_dir: None,
+        max_bytes: None,
+        priority: 0,
+        requested_by: "a test".into(),
+        batch: None,
+        max_attempts: 1,
+    };
+    let parsed = crate::fetcher::command::parse_jobs(&text, &defaults).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].job.dest, staged);
+    assert_eq!(parsed[0].job.sha256, None);
     assert_eq!(there(&out, &row, ImageSize::Full).await, None);
     let jobs = queue_jobs(&opts);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
@@ -2244,6 +2264,62 @@ async fn a_staged_jp2_that_is_not_the_bags_is_left_and_not_asked_for_again() {
     assert_eq!(there(&opts.out, &row, ImageSize::Full).await, None);
     assert_eq!(std::fs::read(&staged).unwrap(), b"something else");
     assert!(queue_jobs(&opts).is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is() {
+    // As the relocated batch above, with the bucket's JP2s not the bag's.
+    const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
+    const REDIRECT: &str = "/data/batches/xx_test_ver01/manifest-md5.txt";
+    let dir = tempfile::tempdir().unwrap();
+    let (s, b) = (StandIn::start().await, StandIn::start().await);
+    two_pages(&s, ELSEWHERE);
+    s.redirect(REDIRECT, &format!("{ELSEWHERE}manifest-md5.txt"));
+    in_bucket(&b);
+    for f in ["0010.jp2", "0011.jp2"] {
+        b.put(
+            &format!("{IN_BUCKET}data/sn1/0001A/1890050301/{f}"),
+            b"cut short".to_vec(),
+        );
+    }
+    let rows: Vec<ManifestRow> = (1..=2).map(|q| batch_row("sn1", "1890-05-03", q)).collect();
+    let opts = Options {
+        manifest: write_manifest(dir.path(), rows),
+        out: dir.path().join("scans"),
+        concurrency: 1,
+        queue: Some(QueueHandoff {
+            stage: dir.path().join("stage"),
+            jobs: dir.path().join("queue-jobs.jsonl"),
+        }),
+        ..Options::default()
+    };
+    let (_tx, rx) = watch::channel(false);
+    let cache = dir.path().join("batches");
+    let st = run(opts.clone(), bucket_loc(&s, &b, &cache), rx)
+        .await
+        .unwrap();
+    // The first page went to LoC under the guess, which found the batch;
+    // the second was queued where the batch is.
+    assert_eq!((st.fetched, st.queued_for_fetch), (1, 1));
+    let jobs = queue_jobs(&opts);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert!(
+        jobs[0].sources[0].starts_with(&format!("{}{ELSEWHERE}", s.root)),
+        "{jobs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_staging_directory_the_queue_would_refuse_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _row, mut opts, _staged) = queue_fixture(dir.path()).await;
+    opts.queue.as_mut().unwrap().stage = dir.path().join("scans/../stage");
+    let (_tx, rx) = watch::channel(false);
+    let err = run(opts.clone(), batch_loc(&s, &dir.path().join("batches")), rx)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("would refuse"), "{err:#}");
+    assert!(!opts.queue.as_ref().unwrap().jobs.exists());
 }
 
 #[tokio::test]

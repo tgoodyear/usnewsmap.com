@@ -279,6 +279,63 @@ pub fn queue_job(stage: &Path, url: &str) -> Option<QueueJob> {
     })
 }
 
+/// Whether `fetch add --urls-file` takes `job`'s line: its own parser and
+/// checks, so nothing is counted as queued that the queue would refuse.
+fn importable(job: &QueueJob) -> anyhow::Result<()> {
+    let defaults = crate::fetcher::command::Defaults {
+        dest_dir: None,
+        max_bytes: None,
+        priority: 0,
+        requested_by: "prefetch".into(),
+        batch: None,
+        max_attempts: 1,
+    };
+    crate::fetcher::command::parse_jobs(&serde_json::to_string(job)?, &defaults).map(|_| ())
+}
+
+/// The jobs file, and the names of the jobs in it: `fetch add` refuses a
+/// file that lists a name twice, so a page asked for again before the file
+/// is rotated gets no second line.
+struct QueueJobs {
+    lines: Lines,
+    names: Mutex<std::collections::HashSet<String>>,
+}
+
+impl QueueJobs {
+    fn open(q: &QueueHandoff) -> anyhow::Result<Self> {
+        let probe = queue_job(&q.stage, "https://loc.gov/a/b.jp2").expect("a plain URL");
+        importable(&probe).with_context(|| {
+            format!(
+                "the fetch queue would refuse a destination under the staging directory {}",
+                q.stage.display()
+            )
+        })?;
+        let lines = Lines::open(&q.jobs)?;
+        let text = std::fs::read_to_string(&q.jobs)
+            .with_context(|| format!("reading {}", q.jobs.display()))?;
+        let names = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<QueueJob>(l).ok())
+            .map(|j| j.name)
+            .collect();
+        Ok(Self {
+            lines,
+            names: Mutex::new(names),
+        })
+    }
+
+    /// Append `job`'s line unless the file has one for it.
+    fn ask(&self, job: &QueueJob) -> anyhow::Result<()> {
+        importable(job)?;
+        let mut names = self.names.lock().expect("no holder panics");
+        if !names.contains(&job.name) {
+            self.lines.push(job)?;
+            names.insert(job.name.clone());
+        }
+        Ok(())
+    }
+}
+
 /// Whether `manifest` lives in a directory whose name starts with one of
 /// `prefixes` (empty ones ignored).
 pub fn no_loc_for(manifest: &Path, prefixes: &[String]) -> bool {
@@ -548,7 +605,7 @@ struct Run {
     /// JP2s only from LoC's bucket or a mirror ([`Options::no_loc_prefixes`]).
     no_loc: bool,
     /// The fetch queue's jobs file ([`Options::queue`]).
-    queue_jobs: Option<Lines>,
+    queue_jobs: Option<QueueJobs>,
     /// `source-truncated.jsonl`, and the pages it lists.
     truncated_lines: Lines,
     truncated: Mutex<std::collections::HashSet<TruncatedKey>>,
@@ -892,8 +949,18 @@ impl Run {
                     }
                 }
                 if size == ImageSize::Full {
-                    if let (Some(q), Some(jobs)) = (&self.opts.queue, &self.queue_jobs) {
-                        return match queue_job(&q.stage, &p.url).map(|job| jobs.push(&job)) {
+                    // A batch placed by its name's guess may be elsewhere, and a job
+                    // can't follow it there: LoC is asked as before, which settles it.
+                    let queue = match (&self.opts.queue, &self.queue_jobs) {
+                        (Some(q), Some(jobs))
+                            if !self.loc.placed_by_guess(&row.batch, row.batch_version).await =>
+                        {
+                            Some((q, jobs))
+                        }
+                        _ => None,
+                    };
+                    if let Some((q, jobs)) = queue {
+                        return match queue_job(&q.stage, &p.url).map(|job| jobs.ask(&job)) {
                             Some(Ok(())) => Fetched::Queued,
                             Some(Err(e)) => {
                                 tracing::error!(doc_id = row.doc_id, error = %e, "couldn't write the fetch queue's job");
@@ -1479,7 +1546,7 @@ pub async fn run(
                     "the fetch queue's staging directory {} is not an absolute path",
                     q.stage.display()
                 );
-                Some(Lines::open(&q.jobs)?)
+                Some(QueueJobs::open(q)?)
             }
             None => None,
         },

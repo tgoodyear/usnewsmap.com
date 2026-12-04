@@ -701,6 +701,12 @@ impl LocClient {
         }))
     }
 
+    /// Whether the batch's URL is still the guess its name gives
+    /// ([`Bag::guessed`]), or isn't known: LoC has yet to confirm or move it.
+    pub async fn placed_by_guess(&self, batch: &str, version: u16) -> bool {
+        !matches!(self.bag(batch, version).await, Ok(Some(bag)) if !bag.guessed)
+    }
+
     /// The page's JP2 from LoC's bucket, when it is configured and holds
     /// the page's batch, matching the bag's md5, with LoC's URL and IIIF
     /// base, and where the bytes came from. `None` sends the caller on, to
