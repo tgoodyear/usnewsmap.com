@@ -1391,7 +1391,7 @@ class Transport:
             yield
             return
         # A scoped plan's own lease (#1836): two plans' ticks run side by side, and a second tick of
-        # the same plan, or one left by a tick that died, still fails it at once.
+        # the same plan still fails it at once.
         name = self.report_name("controller.lock")
         record = self.directory / OWN_LEASE_RECORD
         lease = None
@@ -1420,20 +1420,27 @@ class Transport:
 
     def _record_own_lease(self, record, name, lease):
         """Keep the lease id this tick asks for in the state directory, so a tick that dies holding
-        it (a kill, the OOM killer, a reboot) is followed by one that can give it back (#1698).
-        The lease is infinite; without the record only a break by hand frees it. A record that
-        can't be written never fails the tick."""
+        it (a kill, the OOM killer, a power loss) is followed by one that can give it back (#1698).
+        The lease is infinite; without the record only a break by hand frees it. The record is
+        on disk (file and directory synced) before the acquire is sent. A record that can't be
+        written never fails the tick."""
         try:
-            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": lease}) + "\n")
+            save(record, {"schema_version": 1, "blob": name, "lease": lease})
         except OSError:
             print("warning: the controller lease record could not be written", file=sys.stderr)
 
     def _release_own_stale_lease(self, name, record):
-        """Release the lease a dead tick of this state directory left on `name`. main() holds the
+        """Release the lease an earlier tick of this state directory left on `name`, or may have
+        left: the record also stays after an acquire or a release that failed. main() holds the
         state directory's lock for the whole run, so a record found here is no live tick's. Only
         the recorded lease id is released, and the storage service refuses it if the lease is
-        another holder's by now (broken by hand and taken again), so nobody else's lease is
-        touched. A release that fails is logged and the acquire that follows decides the tick."""
+        another holder's by now, so nobody else's lease is touched.
+
+        The record is discarded once the release went through, or once the blob is seen to hold
+        no lease at all. A release that failed while the blob is still leased, or while its lease
+        state can't be read, proves nothing about the recorded lease (a timeout looks the same as
+        a refusal here), so the record stays and the tick stops: with the blob leased its own
+        acquire could not succeed either."""
         try:
             saved = json.loads(record.read_text())
         except FileNotFoundError:
@@ -1441,16 +1448,24 @@ class Transport:
         except (OSError, ValueError):
             saved = None
         lease = saved.get("lease") if isinstance(saved, dict) else None
-        released = False
+        released, kept = False, False
         if (isinstance(lease, str) and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", lease)
                 and saved.get("blob") == name):
             try:
                 self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
                 released = True
             except RuntimeError:
-                pass
+                try:
+                    state = self.az("show", "--name", name, "--query", "properties.lease.state",
+                                    "-o", "tsv").strip()
+                except RuntimeError:
+                    state = None
+                kept = state is None or state == "leased"
         print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
-                          "released": released}), file=sys.stderr)
+                          "released": released, "record_kept": kept}), file=sys.stderr)
+        if kept:
+            raise RuntimeError("the controller lease an earlier tick recorded could not be released "
+                               "and the lock is still leased or unreadable; the record is kept")
         with contextlib.suppress(OSError):
             record.unlink()
 
@@ -1462,17 +1477,12 @@ class Transport:
         lease = uuid.uuid4().hex
         lease = str(uuid.UUID(lease))
         if record is not None:
-            # Before the request, so a tick killed while it is in flight is covered too.
+            # Before the request, so a tick killed while it is in flight is covered too. The record
+            # stays when the acquire fails: the storage service may have granted the lease before
+            # the failure reached this process, and the next tick releases only this id.
             self._record_own_lease(record, name, lease)
-        try:
-            self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
-                    "--proposed-lease-id", lease, "-o", "none")
-        except RuntimeError:
-            # Refused: nothing of ours is held.
-            if record is not None:
-                with contextlib.suppress(OSError):
-                    record.unlink()
-            raise
+        self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
+                "--proposed-lease-id", lease, "-o", "none")
         return lease
 
     def step(self, target, step, *, _stdin=None, **variables):

@@ -1235,34 +1235,100 @@ class SchedulerTests(unittest.TestCase):
             event = json.loads(err.getvalue().splitlines()[0])
             self.assertEqual((event["event"], event["released"]), ("boinc_batch_stale_lease", True))
 
-    def test_a_stale_lease_record_never_stops_a_tick_and_only_its_own_blob_is_released(self):
+    def test_a_refused_stale_release_drops_the_record_only_when_the_lock_holds_no_lease(self):
         stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
         with tempfile.TemporaryDirectory() as d:
             record = Path(d) / batch.OWN_LEASE_RECORD
             transport = batch.Transport(self.config, Path(d))
             name = transport.report_name("controller.lock")
+            ours = json.dumps({"blob": name, "lease": stale})
 
-            def refuse_release(*args, **kwargs):
-                if args[:2] == ("lease", "release") and stale in args:
-                    raise RuntimeError("the lease id does not match")
-                return "true"
+            def storage(state):
+                def az(*args, **kwargs):
+                    if args[:2] == ("lease", "release") and stale in args:
+                        raise RuntimeError("hand-off storage failed")
+                    if args[0] == "show":
+                        if state is None:
+                            raise RuntimeError("hand-off storage failed")
+                        return state + "\n"
+                    return "true"
+                return az
 
-            for text, released in ((json.dumps({"blob": name, "lease": stale}), [stale]),
-                                   (json.dumps({"blob": "other/controller.lock", "lease": stale}), []),
-                                   (json.dumps({"blob": name, "lease": "--account-name x"}), []),
-                                   ("not json", [])):
+            def ticked(text, state):
                 record.write_text(text)
-                with patch.object(transport, "az", side_effect=refuse_release) as az, \
+                failed = False
+                with patch.object(transport, "az", side_effect=storage(state)) as az, \
                         contextlib.redirect_stderr(io.StringIO()) as err:
-                    with transport.lock():
-                        pass
-                first = [call.args for call in az.call_args_list
-                         if call.args[:2] == ("lease", "release")][:-1]
-                self.assertEqual([args[args.index("--lease-id") + 1] for args in first], released)
-                self.assertFalse(json.loads(err.getvalue().splitlines()[0])["released"])
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                calls = [call.args for call in az.call_args_list]
+                return failed, calls, json.loads(err.getvalue().splitlines()[0])
+
+            # No lease on the lock (released by hand, broken, never granted): the tick goes on.
+            for state in ("available", "broken", "expired"):
+                failed, calls, event = ticked(ours, state)
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][:2] + (calls[0][calls[0].index("--lease-id") + 1],),
+                                 ("lease", "release", stale))
+                self.assertEqual(calls[1], ("show", "--name", name, "--query", "properties.lease.state", "-o", "tsv"))
+                self.assertIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
                 self.assertFalse(record.exists())
 
-    def test_the_lease_record_outlives_a_kill_and_a_failed_release_but_not_a_refused_acquire(self):
+            # Still leased, or its state can't be read: the release may never have arrived, so the
+            # recorded id stays for the next tick and this one stops before it asks for a lease.
+            for state in ("leased", None):
+                failed, calls, event = ticked(ours, state)
+                self.assertTrue(failed)
+                self.assertNotIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, True))
+                self.assertEqual(json.loads(record.read_text())["lease"], stale)
+
+            # A record that names nothing this tick could release is dropped without a request.
+            for text in (json.dumps({"blob": "other/controller.lock", "lease": stale}),
+                         json.dumps({"blob": name, "lease": "--account-name x"}),
+                         "not json"):
+                failed, calls, event = ticked(text, "leased")
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][0], "exists")
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
+                self.assertFalse(record.exists())
+
+    def test_the_lease_record_is_synced_to_disk_before_the_acquire_is_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            order = []
+            real_fsync = os.fsync
+
+            def fsync(fd):
+                order.append("fsync")
+                return real_fsync(fd)
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    order.append("acquire")
+                    self.assertEqual(json.loads(record.read_text())["lease"],
+                                     args[args.index("--proposed-lease-id") + 1])
+                return "true"
+
+            with patch.object(transport, "az", side_effect=az), patch.object(batch.os, "fsync", side_effect=fsync):
+                with transport.lock():
+                    pass
+            # The file, then its directory, then the request.
+            self.assertEqual(order, ["fsync", "fsync", "acquire"])
+
+            with patch.object(transport, "az", return_value="true"), \
+                    patch.object(batch, "save", side_effect=OSError("read-only")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with transport.lock():
+                    pass
+            self.assertIn("lease record could not be written", err.getvalue())
+
+    def test_the_lease_record_outlives_a_kill_a_failed_release_and_a_failed_acquire(self):
         class Killed(BaseException):
             pass
 
@@ -1294,15 +1360,27 @@ class SchedulerTests(unittest.TestCase):
             self.assertTrue(record.exists())
             record.unlink()
 
-            def refused(*args, **kwargs):
+            # A failed acquire may have been granted before the failure reached this process, so
+            # the id it asked for stays, and the next tick releases exactly that id.
+            asked = []
+
+            def acquire_fails(*args, **kwargs):
                 if args[:2] == ("lease", "acquire"):
-                    raise RuntimeError("there is already a lease present")
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    raise RuntimeError("the response never arrived")
                 return "true"
 
-            with patch.object(transport, "az", side_effect=refused):
+            with patch.object(transport, "az", side_effect=acquire_fails):
                 with self.assertRaises(RuntimeError):
                     with transport.lock():
                         self.fail("the lock was never held")
+            self.assertEqual(json.loads(record.read_text())["lease"], asked[0])
+            with patch.object(transport, "az", return_value="true") as az, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with transport.lock():
+                    pass
+            first = az.call_args_list[0].args
+            self.assertEqual(first[:2] + (first[first.index("--lease-id") + 1],), ("lease", "release", asked[0]))
             self.assertFalse(record.exists())
 
     def test_handoff_bounds_export_and_collect_to_exact_objects(self):
