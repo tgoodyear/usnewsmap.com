@@ -953,7 +953,10 @@ impl Run {
                     // can't follow it there: LoC is asked as before, which settles it.
                     let queue = match (&self.opts.queue, &self.queue_jobs) {
                         (Some(q), Some(jobs))
-                            if !self.loc.placed_by_guess(&row.batch, row.batch_version).await =>
+                            if !self
+                                .loc
+                                .placed_by_guess(&row.batch, row.batch_version)
+                                .await =>
                         {
                             Some((q, jobs))
                         }
