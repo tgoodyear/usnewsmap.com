@@ -320,6 +320,30 @@ fn one_archive(
     Ok((n, bytes))
 }
 
+/// The archives among a directory's entries, sorted by name. An entry that can't be read, or
+/// whose name isn't UTF-8, is an error: the run can't tell whether it is an archive, and a
+/// label written without it would read as complete (#2327).
+fn archive_names(
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<std::ffi::OsString>>,
+) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry.with_context(|| format!("reading an entry of {}", dir.display()))?;
+        let name = name.into_string().map_err(|name| {
+            anyhow::anyhow!(
+                "{}: the name of the entry {name:?} isn't UTF-8",
+                dir.display()
+            )
+        })?;
+        if name.ends_with(".tar.bz2") && !name.starts_with('.') && batch_of(&name).is_some() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// Packs every archive in `archives` that has no pack yet, in `workers` threads, then writes
 /// the label's index if one was asked for. A failed archive doesn't stop the others.
 pub fn run(opts: &Options) -> anyhow::Result<Summary> {
@@ -335,11 +359,12 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
     make_dirs(&packs)?;
     // Two runs on one directory would write the same `.part` files.
     let _lock = hold_lock(&opts.out.join(".pack.lock"))?;
-    let mut names: Vec<String> = std::fs::read_dir(&opts.archives)?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".tar.bz2") && !n.starts_with('.') && batch_of(n).is_some())
-        .collect();
-    names.sort();
+    let names = archive_names(
+        &opts.archives,
+        std::fs::read_dir(&opts.archives)
+            .with_context(|| opts.archives.display().to_string())?
+            .map(|e| e.map(|e| e.file_name())),
+    )?;
     let mut s = Summary {
         archives: names.len(),
         ..Summary::default()
@@ -1011,6 +1036,52 @@ mod tests {
         let err = run(&opts).unwrap_err();
         assert!(format!("{err:#}").contains("t1.json"), "{err:#}");
         assert!(!opts.out.join("index/t1.idx").exists());
+    }
+
+    #[test]
+    fn an_entry_that_cant_be_read_fails_the_listing() {
+        let entries = vec![
+            Ok("a_x_ver01.tar.bz2".into()),
+            Err(std::io::Error::other("the entry went away")),
+        ];
+        let e = archive_names(Path::new("in"), entries.into_iter()).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("reading an entry of in"), "{text}");
+        assert!(text.contains("the entry went away"), "{text}");
+    }
+
+    #[test]
+    fn the_listing_keeps_archives_only_and_sorts_them() {
+        let entries = ["b_x_ver02.tar.bz2", "notes.txt", ".a_x_ver01.tar.bz2", "a_x_ver01.tar.bz2", "x.tar.bz2"]
+            .map(|n| Ok(n.into()));
+        assert_eq!(
+            archive_names(Path::new("in"), entries.into_iter()).unwrap(),
+            ["a_x_ver01.tar.bz2", "b_x_ver02.tar.bz2"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_isnt_utf8_fails_the_run_and_writes_no_label() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/01/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        let odd = std::ffi::OsStr::from_bytes(b"b_x\xff_ver01.tar.bz2");
+        if std::fs::write(opts.archives.join(odd), b"x").is_err() {
+            // A filesystem that refuses such a name can't hold the case.
+            return;
+        }
+        let e = run(&opts).unwrap_err();
+        assert!(format!("{e:#}").contains("isn't UTF-8"), "{e:#}");
+        assert!(!opts.out.join("index").join("t1.json").exists());
+        assert!(!opts.out.join("index").join("t1.idx").exists());
     }
 
     #[test]

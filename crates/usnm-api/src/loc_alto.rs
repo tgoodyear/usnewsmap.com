@@ -19,16 +19,12 @@ use crate::error::ApiError;
 /// Opens the index at `index` (`<out>/index/<label>.idx`), whose packs are
 /// in `<out>/packs`.
 pub fn open(index: &Path) -> Result<PackIndex, String> {
-    let packs = index
-        .parent()
-        .and_then(Path::parent)
-        .map(|out| out.join("packs"))
-        .ok_or_else(|| {
-            format!(
-                "`{}` isn't `<out>/index/<label>.idx`: the packs are looked for in `<out>/packs`",
-                index.display()
-            )
-        })?;
+    let packs = usnm_store::pack::packs_dir_of(index).ok_or_else(|| {
+        format!(
+            "`{}` isn't `<out>/index/<label>.idx`: the packs are looked for in `<out>/packs`",
+            index.display()
+        )
+    })?;
     PackIndex::open(index, &packs).map_err(|e| format!("LoC ALTO index {}: {e}", index.display()))
 }
 
@@ -123,6 +119,16 @@ mod tests {
 
     #[test]
     fn an_index_outside_an_index_directory_is_refused() {
-        assert!(open(Path::new("x.idx")).is_err());
+        for path in ["x.idx", "out/x.idx", "out/other/x.idx", "out/index/x.json", "out/index"] {
+            let e = open(Path::new(path)).unwrap_err();
+            assert!(e.contains("<out>/index/<label>.idx"), "{path}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_index_in_an_index_directory_is_looked_for() {
+        // The path has the form, so the failure is the missing file.
+        let e = open(Path::new("no-such-out/index/x.idx")).unwrap_err();
+        assert!(e.starts_with("LoC ALTO index "), "{e}");
     }
 }
