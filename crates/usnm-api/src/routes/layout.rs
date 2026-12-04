@@ -88,6 +88,22 @@ impl Builds {
     }
 }
 
+/// `work`'s result, from a task of its own that keeps `permit` until `work`
+/// ends: blocking reads and parses go on after the request that asked for
+/// them has gone, and stay counted while they do.
+pub(super) async fn holding<T: Send + 'static>(
+    permit: tokio::sync::OwnedSemaphorePermit,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(async move {
+        let out = work.await;
+        drop(permit);
+        out
+    })
+    .await
+    .map_err(|e| ApiError::Backend(e.to_string()))
+}
+
 /// A page's layout from one ALTO file.
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "PageLayout")]
@@ -543,6 +559,33 @@ mod tests {
         let held = builds.acquire().await.unwrap();
         assert!(matches!(builds.acquire().await, Err(ApiError::Busy)));
         drop(held);
+        assert!(builds.acquire().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn work_keeps_its_permit_after_the_request_has_gone() {
+        let builds = Builds::new(1, Duration::from_millis(50));
+        let permit = builds.acquire().await.unwrap();
+        let (done, wait) = tokio::sync::oneshot::channel::<()>();
+        let (started, running) = tokio::sync::oneshot::channel::<()>();
+        let request = tokio::spawn(holding(permit, async move {
+            started.send(()).ok();
+            wait.await.ok();
+        }));
+        running.await.unwrap();
+        // The request is cancelled while its work runs.
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert!(matches!(builds.acquire().await, Err(ApiError::Busy)));
+        // The work ends, and only then is the permit free.
+        done.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while builds.permits.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(builds.acquire().await.is_ok());
     }
 

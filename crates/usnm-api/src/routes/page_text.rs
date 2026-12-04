@@ -152,6 +152,10 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         .flatten();
     let engine = entry.and_then(|e| ocr.engine(e)).map(|e| e.engine.clone());
     let batch = entry.and_then(|e| snap.refdata.batches.get(usize::from(e.batch)).cloned());
+    // The release's other list of our text (#203): a page whose document
+    // holds our Latin-script reading. Its hits are marked as ours whether or
+    // not the first list has it.
+    let latin = id.source() == Source::Loc && snap.refdata.ja_latin.contains_key(id.local());
     let ours = || layout::stored(state, raw_id, no_reading);
     let text = match (want, &engine, &state.loc_alto) {
         (Want::Ours, ..) => Text::Ours(ours().await?),
@@ -171,6 +175,15 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             )));
         }
         (Want::Current, Some(_), _) => Text::Ours(ours().await?),
+        // The release's text is that reading of ours, which no stored file
+        // is known to be: not LoC's, so not the fallback either.
+        (Want::Current, None, _) if latin => {
+            return Err(ApiError::NotFound(format!(
+                "the text release `{release}` holds for page `{id}` is our Latin-script reading, \
+                 which this API doesn't serve yet; `source=ours` gives our newest stored \
+                 reading, if there is one"
+            )));
+        }
         // The release's text is LoC's: the fallback, where the packs are.
         (Want::Current, None, Some(index)) => match loc_page(index, &id).await? {
             Some(page) => Text::Loc(page),
@@ -286,31 +299,29 @@ pub async fn page_alto(
     // makes, so it waits for a build permit. It isn't kept in the response
     // cache: it is several times the size of the JSON made from it.
     let permit = state.layouts.acquire().await?;
-    let xml = match r.text {
-        Text::Ours(found) => {
-            let Some(xml) = Fetch::from(found).read().await? else {
-                // Gone since the listing.
-                return Err(no_reading(&r.id));
-            };
-            let doc = r.id.to_string();
-            // The permit stays with the parse until it ends.
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                checked(&xml, &doc).map(|_| xml)
-            })
-            .await
-            .map_err(|e| ApiError::Backend(e.to_string()))??
+    // A request that goes away part way leaves the read and the parse
+    // running, so they keep the permit, not the request.
+    let id = r.id;
+    let text = r.text;
+    let xml = layout::holding(permit, async move {
+        match text {
+            Text::Ours(found) => {
+                let Some(xml) = Fetch::from(found).read().await? else {
+                    // Gone since the listing.
+                    return Err(no_reading(&id));
+                };
+                let doc = id.to_string();
+                tokio::task::spawn_blocking(move || checked(&xml, &doc).map(|_| xml))
+                    .await
+                    .map_err(|e| ApiError::Backend(e.to_string()))?
+            }
+            // LoC's file is served as it is, parsed or not. Its one check
+            // is the read's: that the packs' entry is this page's and not
+            // another with the same hash. A 304 waits for it too.
+            Text::Loc(page) => Fetch::Loc(page).read().await?.ok_or_else(|| no_loc(&id)),
         }
-        // LoC's file is served as it is, parsed or not. Its one check is
-        // the read's: that the packs' entry is this page's and not another
-        // with the same hash. A 304 waits for it too.
-        Text::Loc(page) => {
-            let Some(xml) = Fetch::Loc(page).read().await? else {
-                return Err(no_loc(&r.id));
-            };
-            xml
-        }
-    };
+    })
+    .await??;
     if unchanged {
         return Ok(finish(
             StatusCode::NOT_MODIFIED.into_response(),
@@ -482,7 +493,10 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
             Whose::Ours,
         ),
         Text::Loc(page) => (
-            format!("words|{}|loc|{}", r.release, page.place()),
+            // The page as well as the place: an entry found by its hash can
+            // be another page's, which only the read tells, and each page's
+            // response has to come from a read of its own.
+            format!("words|{}|loc|{}|{}", r.release, r.id, page.place()),
             SourceOut {
                 kind: "loc",
                 engine: None,
@@ -509,19 +523,6 @@ enum Whose {
     Loc,
 }
 
-/// The `MeasurementUnit` of an ALTO file, read from its head without a
-/// parse: `pixel` when it names none, as the ALTO schema has it.
-fn measurement_unit(xml: &[u8]) -> String {
-    const TAG: &[u8] = b"MeasurementUnit>";
-    let head = &xml[..xml.len().min(64 * 1024)];
-    let Some(at) = head.windows(TAG.len()).position(|w| w == TAG) else {
-        return "pixel".to_owned();
-    };
-    let rest = &head[at + TAG.len()..];
-    let end = rest.iter().position(|&b| b == b'<').unwrap_or(0);
-    String::from_utf8_lossy(&rest[..end]).trim().to_owned()
-}
-
 /// LoC's ALTO with the namespace early NDNP batches name (ALTO 1.x's, from
 /// CCS) read as ALTO 2's, which the parser knows; the elements read here
 /// are the same in both. As `usnm_ocr_quality::slot::normalize_alto_ns`.
@@ -535,15 +536,12 @@ fn known_namespace(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-/// How LoC's ALTO in `unit` is parsed so that its boxes stay in that unit,
-/// and what the response calls the unit. The parser turns `inch1200` and
-/// `mm10` into pixels at a dpi; the dpi at which one unit is one pixel
-/// leaves the numbers as they are.
-fn loc_units(unit: &str) -> Option<(Option<f64>, &'static str)> {
+/// What the response calls LoC's ALTO's unit.
+fn loc_units(unit: &str) -> Option<&'static str> {
     match unit {
-        "pixel" => Some((None, "alto_pixel")),
-        "inch1200" => Some((Some(1200.0), "alto_inch1200")),
-        "mm10" => Some((Some(254.0), "alto_mm10")),
+        "pixel" => Some("alto_pixel"),
+        "inch1200" => Some("alto_inch1200"),
+        "mm10" => Some("alto_mm10"),
         _ => None,
     }
 }
@@ -560,9 +558,9 @@ fn build(
         Whose::Ours => (checked(xml, &doc_id)?, "image_px"),
         // LoC's is mostly in `inch1200`, and the scan's dpi, which would
         // turn that into pixels, isn't known for every page. The boxes are
-        // served in the file's unit and the response says which.
+        // served in the file's unit and the response says which: the unit
+        // the parse read, by its own rules for what is the page's.
         Whose::Loc => {
-            let unit = measurement_unit(xml);
             let unreadable = |why: String| {
                 tracing::warn!(%doc_id, why, "LoC's ALTO doesn't parse");
                 ApiError::NotFound(format!(
@@ -570,15 +568,12 @@ fn build(
                      `/alto?source=loc` gives the file"
                 ))
             };
-            let Some((dpi, units)) = loc_units(&unit) else {
+            let (page, unit) =
+                usnm_alto::parse_in_file_units(&known_namespace(xml), &ParseOptions::default())
+                    .map_err(|e| unreadable(e.to_string()))?;
+            let Some(units) = loc_units(&unit) else {
                 return Err(unreadable(format!("its unit is `{unit}`")));
             };
-            let opts = ParseOptions {
-                dpi,
-                ..ParseOptions::default()
-            };
-            let page = usnm_alto::parse(&known_namespace(xml), &opts)
-                .map_err(|e| unreadable(e.to_string()))?;
             (capped(page)?, units)
         }
     };
@@ -623,25 +618,62 @@ fn build(
 mod tests {
     use super::*;
 
+    fn loc(description: &str) -> Result<serde_json::Value, ApiError> {
+        let xml = format!(
+            "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v2#\">{description}<Layout>\
+             <Page WIDTH=\"2400\" HEIGHT=\"3600\"><PrintSpace><TextBlock><TextLine>\
+             <String HPOS=\"1200\" VPOS=\"600\" WIDTH=\"240\" HEIGHT=\"120\" CONTENT=\"word\"/>\
+             </TextLine></TextBlock></PrintSpace></Page></Layout></alto>"
+        );
+        let source = SourceOut {
+            kind: "loc",
+            engine: None,
+            batch: None,
+            stamp: None,
+            node: None,
+            pack: None,
+        };
+        build(
+            xml.as_bytes(),
+            "loc:p".into(),
+            "r".into(),
+            source,
+            Whose::Loc,
+        )
+        .map(|body| serde_json::from_slice(&body).unwrap())
+    }
+
     #[test]
-    fn the_unit_of_an_alto_file_is_read_from_its_head() {
-        let alto = |unit: &str| format!("<alto><Description>{unit}</Description><Layout/></alto>");
-        let unit = |inner: &str| measurement_unit(alto(inner).as_bytes());
-        assert_eq!(
-            unit("<MeasurementUnit>inch1200</MeasurementUnit>"),
-            "inch1200"
-        );
-        assert_eq!(unit("<MeasurementUnit> mm10\n</MeasurementUnit>"), "mm10");
-        assert_eq!(
-            unit("<a:MeasurementUnit>pixel</a:MeasurementUnit>"),
-            "pixel"
-        );
-        assert_eq!(unit(""), "pixel");
-        // One unit is one pixel at these, so the boxes aren't scaled.
-        assert_eq!(loc_units("inch1200"), Some((Some(1200.0), "alto_inch1200")));
-        assert_eq!(loc_units("mm10"), Some((Some(254.0), "alto_mm10")));
-        assert_eq!(loc_units("pixel"), Some((None, "alto_pixel")));
-        assert_eq!(loc_units("furlong"), None);
+    fn the_unit_of_locs_alto_is_the_one_the_parse_read() {
+        let unit = |inner: &str| loc(&format!("<Description>{inner}</Description>")).unwrap();
+        for (inner, units) in [
+            (
+                "<MeasurementUnit>inch1200</MeasurementUnit>",
+                "alto_inch1200",
+            ),
+            ("<MeasurementUnit > mm10\n</MeasurementUnit >", "alto_mm10"),
+            ("<MeasurementUnit>pixel</MeasurementUnit>", "alto_pixel"),
+            ("", "alto_pixel"),
+            // Another vocabulary's element, and a comment, aren't the page's.
+            (
+                "<x:MeasurementUnit xmlns:x=\"urn:x\">mm10</x:MeasurementUnit>\
+                 <!-- <MeasurementUnit>mm10</MeasurementUnit> -->\
+                 <MeasurementUnit>inch1200</MeasurementUnit>",
+                "alto_inch1200",
+            ),
+        ] {
+            let body = unit(inner);
+            assert_eq!(body["units"], units, "{inner}");
+            // The boxes are the file's numbers, whatever the unit.
+            assert_eq!(
+                (body["width"].as_u64(), body["height"].as_u64()),
+                (Some(2400), Some(3600))
+            );
+            let rect = &body["lines"][0]["words"][0]["box"];
+            assert_eq!(rect, &serde_json::json!([1200, 600, 240, 120]), "{inner}");
+        }
+        let odd = loc("<Description><MeasurementUnit>furlong</MeasurementUnit></Description>");
+        assert!(matches!(odd, Err(ApiError::NotFound(_))));
     }
 
     #[test]

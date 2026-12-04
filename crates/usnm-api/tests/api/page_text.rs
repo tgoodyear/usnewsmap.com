@@ -595,3 +595,80 @@ async fn pages_the_packs_lack_are_404() {
     let (status, _, body) = get(&s, &uri("not-a-page", "alto?source=loc")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn current_is_not_locs_for_a_page_whose_release_text_is_our_latin_script_reading() {
+    // The release's other list of our text names the page: its document
+    // holds our reading, so LoC's file isn't the release's text for it.
+    let (index, _dir) = loc_packs();
+    let mut rd = refdata().await;
+    rd.ja_latin.insert(
+        LOC_ONLY_DOC.to_owned(),
+        usnm_state::state::JaLatinPage {
+            batch: "batch_fixture_ver01".into(),
+            loc_text: "garbled".into(),
+            ocr_source: "usnm-tesseract".into(),
+            ocr_engine: "tesseract/5.5.0 eng".into(),
+        },
+    );
+    let s = Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), rd)
+            .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
+            .with_loc_alto(index),
+    );
+    for route in ["words", "alto", "alto?source=current"] {
+        let (status, _, body) = get(&s, &uri(LOC_ONLY_DOC, route)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route} {body}");
+        assert!(
+            body["detail"].as_str().unwrap().contains("Latin-script"),
+            "{body}"
+        );
+    }
+    // Asked for by name, LoC's is still served, labelled as LoC's.
+    let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "alto?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+}
+
+#[tokio::test]
+async fn a_page_whose_hash_finds_another_pages_entry_is_404_whatever_is_cached() {
+    use usnm_store::pack::{self, key_hash, PackWriter, KIND_LOC_ALTO};
+    // An index in which a second page's hash leads to the first page's
+    // bytes, as two ids with one hash would.
+    const OTHER: &str = "sn99000001_1896-05-04_ed-1_seq-7";
+    let dir = tempfile::tempdir().unwrap();
+    let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::create_dir_all(&index).unwrap();
+    let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
+    assert!(w
+        .add(LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO.as_bytes(), 3)
+        .unwrap());
+    w.finish(b"{}").unwrap();
+    let names = vec![PACK.to_owned()];
+    let (mut entries, _) = pack::merge(&packs, &names).unwrap();
+    entries.push(pack::Entry {
+        hash: key_hash(OTHER),
+        ..entries[0]
+    });
+    entries.sort_by_key(|e| e.hash);
+    let idx = index.join("fixture.idx");
+    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
+    let s = Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
+            .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
+            .with_loc_alto(Arc::new(usnm_api::loc_alto::open(&idx).unwrap())),
+    );
+    // The first page's words are built and cached.
+    let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "words?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = header_str(&headers, header::ETAG).to_owned();
+    // The second page's place is the same, and the read says the bytes
+    // aren't its: a 404, not the first page's words or a 304.
+    for route in ["words?source=loc", "alto?source=loc", "words", "alto"] {
+        for condition in [None, Some(etag.as_str())] {
+            let (status, _, _) = bytes(&s, &uri(OTHER, route), condition).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} {condition:?}");
+        }
+    }
+}

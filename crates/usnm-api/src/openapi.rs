@@ -238,7 +238,7 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
                           `source=current` (the default) is ours when the text the served \
                           release holds for the page is wholly ours, and otherwise falls back to \
                           LoC's where the packs have it; a page whose text there is LoC's with \
-                          some lines of ours is a 404. `X-Usnm-Source` (`ours` or `loc`), \
+                          some lines of ours, or our Latin-script reading, is a 404. `X-Usnm-Source` (`ours` or `loc`), \
                           `X-Usnm-Release` and `X-Usnm-Engine` say where the text came from.",
             kind: Kind::Plain,
             keys: spec::PAGE_TEXT_KEYS.to_vec(),
