@@ -193,29 +193,33 @@ pub async fn pass(
             rate_file: None,
         },
     )?);
-    let renew = (pass.claims.lease / 3).max(Duration::from_millis(100));
+    // `run` measures free space on both, so a first pass on a fresh host needs them to exist.
+    for dir in [&pass.run.part_dir, &pass.run.out] {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .with_context(|| format!("{}: can't create the directory", dir.display()))?;
+    }
     let store = Arc::new(PgJobs::new(db, &pass.queue, &pass.owner, pass.claims));
     let status = Status {
         archives: usize::try_from(store.waiting().await?).unwrap_or(usize::MAX),
         ..Status::default()
     };
-    // A download can outlast the lease; renewed claims stay this fetcher's.
-    let beat = {
-        let store = Arc::clone(&store);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(renew);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if let Err(e) = store.heartbeat().await {
-                    tracing::warn!(error = format!("{e:#}"), "claims not renewed");
-                }
-            }
-        })
-    };
-    let result = run::run(engine, store, pass.run, status, stop).await;
-    beat.abort();
-    result
+    // A download can outlast the lease, so the pass's claims are renewed while it runs. The
+    // runner's stop signal is the renewals': a claim another fetcher took, or claims that
+    // could not be renewed in time, stop every transfer before two fetchers write one file.
+    let kept = store.keep_claims(stop);
+    let result = run::run(
+        engine,
+        Arc::clone(&store) as _,
+        pass.run,
+        status,
+        kept.stop.clone(),
+    )
+    .await;
+    match kept.gave_up() {
+        Some(why) => Err(anyhow::anyhow!("the pass stopped: {why}")),
+        None => result,
+    }
 }
 
 /// Jobs of one batch, by state.
@@ -245,8 +249,8 @@ pub struct QueueStatus {
     pub queue: String,
     #[serde(flatten)]
     pub total: Counts,
-    /// Jobs a pass could claim now: queued and due, or claimed and not renewed
-    /// within the lease.
+    /// Jobs a pass could claim now: queued and due, or claimed with the claim
+    /// expired.
     pub waiting: u64,
     /// Verification failures no operator has cleared.
     pub checksum_failures: u64,
@@ -256,8 +260,8 @@ pub struct QueueStatus {
     pub last_run: Option<LastRun>,
 }
 
-/// How `queue` stands. `lease` is the fetcher's, for which claims count as lost.
-pub async fn status(db: &Db, queue: &str, lease: Duration) -> anyhow::Result<QueueStatus> {
+/// How `queue` stands.
+pub async fn status(db: &Db, queue: &str) -> anyhow::Result<QueueStatus> {
     let client = db.client().await?;
     let rows = client
         .query(
@@ -291,11 +295,11 @@ pub async fn status(db: &Db, queue: &str, lease: Duration) -> anyhow::Result<Que
             "SELECT
                (SELECT count(*) FROM usnm_fetch.jobs
                 WHERE queue=$1 AND ((state='queued' AND not_before <= now())
-                  OR (state='claimed' AND claimed_at < now() - make_interval(secs => $2)))),
+                  OR (state='claimed' AND claim_expires < now()))),
                (SELECT count(*) FROM usnm_fetch.checksum_failures
                 WHERE queue=$1 AND cleared_at IS NULL),
                (SELECT count(*) FROM usnm_fetch.held_back WHERE queue=$1)",
-            &[&queue, &lease.as_secs_f64()],
+            &[&queue],
         )
         .await?;
     let last_run = client
@@ -349,8 +353,6 @@ pub struct AlertOptions {
     pub queue: String,
     /// Only this egress's budgets; None for every egress.
     pub egress: Option<String>,
-    /// The fetcher's lease, for which claims count as lost.
-    pub lease: Duration,
     /// Work waiting this long with no word from a fetcher is a stalled queue.
     pub stalled_after: Duration,
 }
@@ -464,13 +466,13 @@ pub async fn alerts(db: &Db, o: &AlertOptions) -> anyhow::Result<Vec<Alert>> {
                 WHERE queue=$1 AND cleared_at IS NULL),
                (SELECT extract(epoch FROM max(now() - CASE WHEN state='queued'
                     THEN greatest(not_before, created_at)
-                    ELSE claimed_at + make_interval(secs => $2) END))::float8
+                    ELSE claim_expires END))::float8
                 FROM usnm_fetch.jobs
                 WHERE queue=$1 AND ((state='queued' AND not_before <= now())
-                  OR (state='claimed' AND claimed_at < now() - make_interval(secs => $2)))),
+                  OR (state='claimed' AND claim_expires < now()))),
                (SELECT extract(epoch FROM now() - updated_at)::float8
                 FROM usnm_fetch.runs WHERE queue=$1)",
-            &[&o.queue, &o.lease.as_secs_f64()],
+            &[&o.queue],
         )
         .await?;
     let failures = unsigned(row.get(0));

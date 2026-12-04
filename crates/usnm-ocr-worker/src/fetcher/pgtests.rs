@@ -744,9 +744,8 @@ async fn pg_fetch_a_run_works_through_the_queue() {
 
 /// A pass's options for the stand-in server's files under `dir`.
 fn a_pass(queue: &str, egress: &str, owner: &str, dir: &Path) -> command::Pass {
+    // Neither directory exists yet: a first pass on a new host makes them.
     let (out, part) = (dir.join("out"), dir.join("part"));
-    std::fs::create_dir_all(&out).unwrap();
-    std::fs::create_dir_all(&part).unwrap();
     command::Pass {
         queue: queue.to_owned(),
         egress: egress.to_owned(),
@@ -754,6 +753,7 @@ fn a_pass(queue: &str, egress: &str, owner: &str, dir: &Path) -> command::Pass {
         claims: QueueOptions {
             lease: Duration::from_secs(600),
             retry_after: Duration::ZERO,
+            dest_roots: vec![out.clone()],
         },
         run: run::RunOptions {
             part_dir: part,
@@ -806,15 +806,13 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     let again = command::add(&producer, &queue, &jobs).await.unwrap();
     assert_eq!((again.added, again.already_there), (0, 3));
 
-    let lease = Duration::from_secs(600);
-    let before = command::status(&service, &queue, lease).await.unwrap();
+    let before = command::status(&service, &queue).await.unwrap();
     assert_eq!((before.total.queued, before.waiting), (3, 3));
     assert_eq!(before.total.bytes_left, 1000 + 11 + 1000);
     assert_eq!(before.last_run, None);
     let quiet = command::AlertOptions {
         queue: queue.clone(),
         egress: Some(egress.clone()),
-        lease,
         stalled_after: Duration::from_secs(3600),
     };
     assert_eq!(command::alerts(&service, &quiet).await.unwrap(), []);
@@ -852,7 +850,7 @@ async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
     );
     assert_eq!(s.hits("/files/one.bin"), 1);
 
-    let after = command::status(&service, &queue, lease).await.unwrap();
+    let after = command::status(&service, &queue).await.unwrap();
     assert_eq!(
         (after.total.done, after.total.exhausted, after.total.queued),
         (2, 1, 0)
@@ -897,7 +895,6 @@ async fn pg_fetch_alerts_name_slowed_budgets_and_checksum_failures() {
     let o = command::AlertOptions {
         queue: queue.clone(),
         egress: Some(egress.clone()),
-        lease: Duration::from_secs(600),
         stalled_after: Duration::from_secs(3600),
     };
     let found = command::alerts(&service, &o).await.unwrap();
@@ -907,7 +904,7 @@ async fn pg_fetch_alerts_name_slowed_budgets_and_checksum_failures() {
     assert!(found[0].detail.contains("429 from the host"));
     assert!(found[1].detail.starts_with("1 download(s)"));
     assert_eq!(
-        command::status(&service, &queue, o.lease)
+        command::status(&service, &queue)
             .await
             .unwrap()
             .checksum_failures,

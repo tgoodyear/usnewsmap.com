@@ -79,7 +79,7 @@ usnm-ocr-worker fetch add --urls-file jobs.txt --dest-dir /data/in \
 
 # One pass: claim jobs in priority order until the queue is empty or a limit ends it.
 usnm-ocr-worker fetch run --egress <name> --owner <name> \
-  --part-dir /data/in/.part --out /data/in
+  --part-dir /data/in/.part --out /data/in --dest-root /data/in
 
 usnm-ocr-worker fetch status
 usnm-ocr-worker fetch alerts
@@ -105,8 +105,15 @@ https://example.org/files/one.tar.bz2
 policy covers is refused, and each policy's rate and `daily_byte_budget` are
 what its file says. `--egress` names the address requests leave from: fetchers
 that share an address share its budgets by using one name. `--owner` names this
-fetcher for its claims, and two running fetchers must not share one. A pass
-renews its claims while it works. `--workers`, `--max-hours`, `--min-free-gb`,
+fetcher for its claims, and two running fetchers must not share one.
+`--dest-root` (give it once for each directory, or set `USNM_FETCH_DEST_ROOTS`
+to a comma-separated list) is required: a job whose destination is under none
+of them is left `exhausted` and is not fetched. `run` creates `--part-dir` and
+`--out` when they are missing. A pass renews the claims it made itself while it
+works, and a fetcher started again under the same name does not renew an
+earlier pass's claims. When a claim has gone to another fetcher, or the claims
+could not be renewed before the lease would run out, the pass stops its
+transfers and `run` exits with an error that names the reason. `--workers`, `--max-hours`, `--min-free-gb`,
 `--limit`, `--max-checksum-failures`, `--lease-mins` (15) and `--retry-mins`
 (60) set its limits. It prints the same status JSON the file-based runs write,
 and keeps it in `runs`.

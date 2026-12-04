@@ -859,17 +859,16 @@ mod cli_tests {
             FetchCommand::Alerts {
                 at,
                 egress,
-                lease_mins,
                 stalled_mins,
             } => {
                 assert_eq!((at.queue.as_str(), egress), ("q", None));
-                assert_eq!((lease_mins, stalled_mins), (15, 360));
+                assert_eq!(stalled_mins, 360);
             }
             _ => panic!("not alerts"),
         }
         assert!(matches!(
             parse(&with(&["status"])).unwrap(),
-            FetchCommand::Status { lease_mins: 15, .. }
+            FetchCommand::Status { .. }
         ));
         // Who asked is never assumed, and a job gets at least one try.
         let add = with(&["add", "--urls-file", "jobs.txt"]);
@@ -889,6 +888,9 @@ mod cli_tests {
         let run = with(&["run", "--part-dir", "/p", "--out", "/o"]);
         assert!(parse(&run).is_err());
         let run = [&run[..], &["--egress", "home", "--owner", "one"]].concat();
+        // Where it may write is never assumed either.
+        assert!(parse(&run).unwrap_err().contains("--dest-root"));
+        let run = [&run[..], &["--dest-root", "/o/a", "--dest-root", "/o/b"]].concat();
         assert!(matches!(
             parse(&run).unwrap(),
             FetchCommand::Run {
@@ -1171,6 +1173,16 @@ enum FetchCommand {
         /// The filesystem `--min-free-gb` is measured on.
         #[arg(long, env = "USNM_FETCH_OUT")]
         out: PathBuf,
+        /// A directory this fetcher may write under; give it once for each. A job whose
+        /// destination is under none is left exhausted, unfetched: whoever adds jobs names
+        /// their destinations, and this is what keeps them inside the fetcher's own directories.
+        #[arg(
+            long = "dest-root",
+            env = "USNM_FETCH_DEST_ROOTS",
+            value_delimiter = ',',
+            required = true
+        )]
+        dest_roots: Vec<PathBuf>,
         #[arg(long, env = "USNM_FETCH_WORKERS", default_value_t = 2)]
         workers: usize,
         /// Stop starting jobs after this many hours.
@@ -1196,9 +1208,6 @@ enum FetchCommand {
     Status {
         #[command(flatten)]
         at: FetchQueue,
-        /// The fetcher's lease, for which claims count as lost.
-        #[arg(long, env = "USNM_FETCH_LEASE_MINS", default_value_t = 15)]
-        lease_mins: u64,
     },
     /// What needs an operator, as a JSON array: a slowed budget, jobs that used up their
     /// tries, uncleared verification failures, a stalled queue. Exits 2 when there is any.
@@ -1209,9 +1218,6 @@ enum FetchCommand {
         /// Only this egress's budgets, instead of every egress's.
         #[arg(long, env = "USNM_FETCH_EGRESS")]
         egress: Option<String>,
-        /// The fetcher's lease, for which claims count as lost.
-        #[arg(long, env = "USNM_FETCH_LEASE_MINS", default_value_t = 15)]
-        lease_mins: u64,
         /// Work waiting this long with no status from a fetcher is a stalled queue.
         #[arg(long, env = "USNM_FETCH_STALLED_MINS", default_value_t = 360)]
         stalled_mins: u64,
@@ -1468,6 +1474,7 @@ async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
             policies,
             part_dir,
             out,
+            dest_roots,
             workers,
             max_hours,
             min_free_gb,
@@ -1490,6 +1497,7 @@ async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
                     claims: fetcher::QueueOptions {
                         lease: mins(lease_mins.max(1)),
                         retry_after: mins(retry_mins),
+                        dest_roots,
                     },
                     run: fetcher::run::RunOptions {
                         part_dir,
@@ -1507,20 +1515,14 @@ async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&status)?);
             Ok(())
         }
-        FetchCommand::Status { at, lease_mins } => {
-            let status = queue::status(
-                &fetcher::Db::new(&at.db)?,
-                &at.queue,
-                mins(lease_mins.max(1)),
-            )
-            .await?;
+        FetchCommand::Status { at } => {
+            let status = queue::status(&fetcher::Db::new(&at.db)?, &at.queue).await?;
             println!("{}", serde_json::to_string(&status)?);
             Ok(())
         }
         FetchCommand::Alerts {
             at,
             egress,
-            lease_mins,
             stalled_mins,
         } => {
             let alerts = queue::alerts(
@@ -1528,7 +1530,6 @@ async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
                 &queue::AlertOptions {
                     queue: at.queue,
                     egress,
-                    lease: mins(lease_mins.max(1)),
                     stalled_after: mins(stalled_mins),
                 },
             )
