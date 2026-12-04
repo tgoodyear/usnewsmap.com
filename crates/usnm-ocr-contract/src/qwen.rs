@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const VERSION: u32 = 1;
+/// A unit whose crops were cut when it was staged (#2089): `page.jpg` in the slot holds the
+/// crops' images end to end, not the page. Every other job is [`VERSION`]. An app version from
+/// before #2089 refuses these units, so stage them only once every dispatchable app version
+/// reads them.
+pub const VERSION_PRECUT: u32 = 2;
 /// `qwen.json`: the job holds the crops with LoC's text for each (single-page or multi-page bundle).
 pub const MAX_JOB_JSON: usize = 512 * 1024;
 /// `readings.json`.
@@ -38,6 +43,13 @@ pub const MAX_PAGE_SLOTS: u32 = 8;
 pub const MAX_DEADLINE_SECS: u32 = 14_400;
 /// One crop's text, LoC's or the model's.
 pub const MAX_CROP_TEXT: usize = 8 * 1024;
+/// How many times longer than LoC's text a page-mode region's reading may be (#2004). The
+/// stager sizes a unit's `readings.json` with it and the worker holds each region to it, so a
+/// unit of short regions whose readings run long cannot pass [`MAX_READINGS`]. A sample crop
+/// may reach [`MAX_CROP_TEXT`], which 1,024 regions would pass many times over.
+pub const PAGE_READING_GROWTH: usize = 2;
+/// The shortest budget a page-mode region's reading has, in bytes.
+pub const PAGE_READING_FLOOR: usize = 64;
 /// The transcription request version new jobs are staged with. A job's
 /// `prompt_version` fixes the whole request a reading is made with: the
 /// prompt text and how the crop is encoded for the model.
@@ -211,6 +223,43 @@ impl Crop {
     }
 }
 
+/// One crop's image inside a pre-cut unit's `page.jpg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snippet {
+    pub bytes: u64,
+    pub offset: u64,
+    pub sha256: String,
+}
+impl Snippet {
+    pub fn extract<'a>(&self, blob: &'a [u8]) -> anyhow::Result<&'a [u8]> {
+        let start = usize::try_from(self.offset)?;
+        let end = start
+            .checked_add(usize::try_from(self.bytes)?)
+            .filter(|end| *end <= blob.len());
+        let Some(end) = end else {
+            anyhow::bail!("snippet at offset {start} is outside page.jpg");
+        };
+        ensure!(
+            sha256(&blob[start..end]) == self.sha256,
+            "snippet checksum mismatch at offset {start}"
+        );
+        Ok(&blob[start..end])
+    }
+}
+
+/// The crops of a [`VERSION_PRECUT`] unit, cut when it was staged (#2089). Each image has its
+/// crop's width and height in pixels; the crop's `box` still says where on the page it was cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Precut {
+    /// `page.jpg` in the slot: the snippets end to end. The job's `input` (and each bundle
+    /// page's) still names the page images they were cut from, which the unit doesn't carry.
+    pub input: Input,
+    /// One per entry of `Job::crops`, in the crops' order, with no gaps.
+    pub snippets: Vec<Snippet>,
+}
+
 /// One model in the image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -291,7 +340,9 @@ pub struct Job {
     pub engine: Engine,
     pub gpu_timeout_secs: u32,
     pub group: String,
-    /// The full-size IIIF JPEG (`page.jpg` in the slot, or bundled JPEGs when `pages` is non-empty).
+    /// The full-size IIIF JPEG (`page.jpg` in the slot, or bundled JPEGs when `pages` is
+    /// non-empty). In a pre-cut unit the slot holds `precut.input` instead, and this is where
+    /// its crops came from.
     pub input: Input,
     /// ISO 639-3.
     pub language: String,
@@ -310,15 +361,34 @@ pub struct Job {
     /// Set on a page-mode unit; none on every unit staged before #1998.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_mode: Option<PageMode>,
+    /// Set on a [`VERSION_PRECUT`] unit, and only on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precut: Option<Precut>,
 }
 impl Job {
+    /// What `page.jpg` in the slot holds: the page or pages, or a pre-cut unit's snippets.
+    pub fn shipped(&self) -> &Input {
+        self.precut.as_ref().map_or(&self.input, |p| &p.input)
+    }
+
+    /// This job with its crops cut ahead (#2089): the same pages, crops and settings under
+    /// [`VERSION_PRECUT`] and a new identity.
+    pub fn with_precut(&self, precut: Precut) -> anyhow::Result<Self> {
+        let mut job = self.clone();
+        job.v = VERSION_PRECUT;
+        job.precut = Some(precut);
+        job.id = job.identity()?;
+        job.validate_source_candidate()?;
+        Ok(job)
+    }
+
     /// The job's checksum. A pinned model is appended to the hashed tuple, so
     /// every unpinned job keeps the identity it was staged with.
     pub fn identity(&self) -> anyhow::Result<String> {
         let mut bytes = self.unpinned_identity_bytes()?;
         // A pinned model, then a page-mode block, are appended to the hashed tuple, so every
         // job without them keeps the identity it was staged with.
-        if self.model.is_some() || self.page_mode.is_some() {
+        if self.model.is_some() || self.page_mode.is_some() || self.precut.is_some() {
             ensure!(bytes.pop() == Some(b']'), "identity tuple is an array");
             if let Some(model) = &self.model {
                 bytes.push(b',');
@@ -327,6 +397,11 @@ impl Job {
             if let Some(page_mode) = &self.page_mode {
                 bytes.extend(b",{\"page_mode\":");
                 bytes.extend(serde_json::to_vec(page_mode)?);
+                bytes.push(b'}');
+            }
+            if let Some(precut) = &self.precut {
+                bytes.extend(b",{\"precut\":");
+                bytes.extend(serde_json::to_vec(precut)?);
                 bytes.push(b'}');
             }
             bytes.push(b']');
@@ -374,6 +449,19 @@ impl Job {
         let name = self.model.as_deref()?;
         self.engine.models.iter().find(|m| m.name == name)
     }
+    /// The most UTF-8 bytes a crop's reading may be. A page-mode region's follows LoC's text
+    /// for it ([`PAGE_READING_GROWTH`] times as long, [`PAGE_READING_FLOOR`] at least); any
+    /// other crop's is [`MAX_CROP_TEXT`], which bounds both.
+    pub fn reading_budget(&self, crop: &Crop) -> usize {
+        if self.page_mode.is_some() {
+            crop.loc_text
+                .len()
+                .saturating_mul(PAGE_READING_GROWTH)
+                .clamp(PAGE_READING_FLOOR, MAX_CROP_TEXT)
+        } else {
+            MAX_CROP_TEXT
+        }
+    }
     /// Output tokens a crop may use: the request version's fixed cap when it
     /// has one, else the job's allowance by crop area.
     pub fn max_tokens(&self, crop: &Crop) -> u32 {
@@ -398,7 +486,14 @@ impl Job {
     /// this before retaining oversized evidence; publishable jobs must still
     /// pass [`Self::validate`].
     pub fn validate_source_candidate(&self) -> anyhow::Result<()> {
-        ensure!(self.v == VERSION, "unsupported qwen job version");
+        ensure!(
+            self.v == VERSION || self.v == VERSION_PRECUT,
+            "unsupported qwen job version"
+        );
+        ensure!(
+            (self.v == VERSION_PRECUT) == self.precut.is_some(),
+            "version {VERSION_PRECUT} is a pre-cut job's, and only its"
+        );
         ensure!(
             is_sha256(&self.id) && self.id == self.identity()?,
             "job identity mismatch"
@@ -571,6 +666,32 @@ impl Job {
                 "page-mode slots are 1 to {MAX_PAGE_SLOTS}"
             );
         }
+        if let Some(precut) = &self.precut {
+            // A page-mode unit reads the whole page, so cutting it ahead saves nothing.
+            ensure!(
+                self.page_mode.is_none(),
+                "a page-mode unit is never pre-cut"
+            );
+            precut.input.validate(max_scan, "snippets")?;
+            ensure!(
+                precut.snippets.len() == self.crops.len(),
+                "a pre-cut job has one snippet per crop"
+            );
+            let mut offset = 0u64;
+            for s in &precut.snippets {
+                ensure!(
+                    s.bytes > 0 && s.offset == offset && is_sha256(&s.sha256),
+                    "invalid snippet"
+                );
+                offset = offset
+                    .checked_add(s.bytes)
+                    .ok_or_else(|| anyhow::anyhow!("snippet sizes overflow"))?;
+            }
+            ensure!(
+                offset == precut.input.bytes,
+                "the snippets must fill page.jpg"
+            );
+        }
         for t in [self.gpu_timeout_secs, self.cpu_timeout_secs] {
             ensure!((60..=MAX_DEADLINE_SECS).contains(&t), "invalid deadline");
         }
@@ -633,7 +754,8 @@ pub struct Readings {
     pub prompt_version: u32,
     pub readings: Vec<Reading>,
     /// Crops that failed alone (#2168): the live server refused the request (a 4xx, such as one
-    /// past the context) or the crop could not be cut. They have no reading; a finished
+    /// past the context), the crop could not be cut, or a page-mode region's reading was over
+    /// its budget ([`Job::reading_budget`], #2004). They have no reading; a finished
     /// (`ok`) result lists every crop it did not read here, so its readings and these add up to
     /// the job's crops. Absent (empty) in every result before this, and in every result whose
     /// crops were all read.
@@ -1020,6 +1142,7 @@ pub(crate) mod tests {
             prompt_version: PROMPT_VERSION,
             model: None,
             page_mode: None,
+            precut: None,
         };
         j.id = j.identity().unwrap();
         j
@@ -1240,6 +1363,100 @@ pub(crate) mod tests {
         assert_eq!(pinned.id, with_pin);
     }
 
+    /// `j` with one made-up snippet per crop.
+    fn precut(j: &Job) -> Precut {
+        let blob: Vec<Vec<u8>> = j
+            .crops
+            .iter()
+            .map(|c| format!("png of {}", c.id).into_bytes())
+            .collect();
+        let mut offset = 0;
+        let snippets = blob
+            .iter()
+            .map(|b| {
+                let s = Snippet {
+                    bytes: b.len() as u64,
+                    offset,
+                    sha256: sha256(b),
+                };
+                offset += s.bytes;
+                s
+            })
+            .collect();
+        Precut {
+            input: Input::of(&blob.concat(), "precut:png"),
+            snippets,
+        }
+    }
+
+    #[test]
+    fn a_precut_job_is_another_version_with_its_own_identity() {
+        let j = job();
+        // A job that ships its page is written as before, so an app from before pre-cut
+        // units still reads it.
+        assert!(serde_json::to_value(&j).unwrap().get("precut").is_none());
+        assert_eq!(j.shipped(), &j.input);
+
+        let cut = j.with_precut(precut(&j)).unwrap();
+        cut.validate().unwrap();
+        assert_eq!(cut.v, VERSION_PRECUT);
+        assert_ne!(cut.id, j.id);
+        assert_eq!(cut.id, cut.identity().unwrap());
+        // The page and its crops are still named, for provenance; the slot holds the snippets.
+        assert_eq!((&cut.input, &cut.crops), (&j.input, &j.crops));
+        assert_eq!(cut.shipped().source, "precut:png");
+        let parsed: Job = serde_json::from_slice(&serde_json::to_vec(&cut).unwrap()).unwrap();
+        assert_eq!(parsed, cut);
+
+        // Other snippets are another unit.
+        let mut other = precut(&j);
+        other.snippets[0].sha256 = "0".repeat(64);
+        assert_ne!(j.with_precut(other).unwrap().id, cut.id);
+
+        let blob: Vec<u8> = j
+            .crops
+            .iter()
+            .flat_map(|c| format!("png of {}", c.id).into_bytes())
+            .collect();
+        let p = cut.precut.as_ref().unwrap();
+        assert_eq!(p.snippets[1].extract(&blob).unwrap(), b"png of c02");
+        assert!(p.snippets[1].extract(&blob[..blob.len() - 1]).is_err());
+        let mut changed = blob.clone();
+        changed[0] ^= 1;
+        assert!(p.snippets[0].extract(&changed).is_err());
+    }
+
+    #[test]
+    fn a_precut_job_needs_its_version_and_one_whole_snippet_per_crop() {
+        let j = job();
+        let cut = j.with_precut(precut(&j)).unwrap();
+        let bad = |change: &dyn Fn(&mut Job)| {
+            let mut b = cut.clone();
+            change(&mut b);
+            b.id = b.identity().unwrap();
+            b.validate().is_err()
+        };
+        assert!(bad(&|b| b.v = VERSION), "snippets under the old version");
+        assert!(
+            bad(&|b| b.precut = None),
+            "the new version without snippets"
+        );
+        assert!(bad(&|b| {
+            b.precut.as_mut().unwrap().snippets.pop();
+        }));
+        assert!(bad(&|b| b.precut.as_mut().unwrap().snippets[1].offset += 1));
+        assert!(bad(&|b| b.precut.as_mut().unwrap().snippets[0].bytes = 0));
+        assert!(bad(&|b| b.precut.as_mut().unwrap().input.bytes += 1));
+        assert!(bad(
+            &|b| b.precut.as_mut().unwrap().snippets[0].sha256 = "x".into()
+        ));
+        assert!(bad(&|b| b.v = 3));
+        // An unknown field in the block is refused like any other.
+        let mut json = serde_json::to_value(&cut).unwrap();
+        json["precut"]["format"] = "png".into();
+        assert!(serde_json::from_value::<Job>(json).is_err());
+    }
+
     #[test]
     fn page_mode_lists_its_regions_and_has_its_own_identity() {
         let reid = |mut j: Job| {
@@ -1319,6 +1536,29 @@ pub(crate) mod tests {
         });
         j.crops.truncate(1);
         assert!(reid(j).validate().is_err());
+    }
+
+    #[test]
+    fn a_region_s_reading_budget_follows_loc_s_text_and_a_sample_crop_s_does_not() {
+        let mut j = job();
+        j.page_mode = Some(PageMode {
+            regions: Vec::new(),
+            slots: None,
+        });
+        let mut budget = |loc: String| {
+            j.crops[0].loc_text = loc;
+            j.reading_budget(&j.crops[0])
+        };
+        // Twice LoC's bytes, 64 at least, and never past what any reading may be.
+        assert_eq!(budget(String::new()), PAGE_READING_FLOOR);
+        assert_eq!(budget("a".repeat(32)), 64);
+        assert_eq!(budget("a".repeat(100)), 200);
+        assert_eq!(budget("é".repeat(100)), 400);
+        assert_eq!(budget("a".repeat(MAX_CROP_TEXT)), MAX_CROP_TEXT);
+        // A sample crop is not sized by its text.
+        j.page_mode = None;
+        j.crops[0].loc_text = "a".into();
+        assert_eq!(j.reading_budget(&j.crops[0]), MAX_CROP_TEXT);
     }
 
     #[test]

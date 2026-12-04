@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Compares the live Cloudflare settings outside wrangler.jsonc (zone tracing, the
-# Worker's observability, routes and custom domains) with
+# Worker's observability, routes, custom domains and required Access apps) with
 # edge/fallback-worker/zone-expected.json. Read-only.
 #
 #   edge/fallback-worker/drift.sh --vault NAME --token-secret NAME
 #
 # --token-secret names the Key Vault secret holding a read-only Cloudflare token with
-# Zone Observability Read, Workers Routes Read and Workers Scripts Read. The token
-# goes to node through the environment only: never printed or written to disk.
+# Zone Observability Read, Workers Routes Read, Workers Scripts Read and Access: Apps
+# and Policies Read. The token goes to node through the environment only.
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '2,10s/^# \{0,1\}//p' "$0" >&2; exit 2; }

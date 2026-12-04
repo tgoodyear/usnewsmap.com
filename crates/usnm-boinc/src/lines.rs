@@ -705,7 +705,7 @@ pub fn merge(
         ],
         software: usnm_alto::Software {
             creator: "usnewsmap.com".into(),
-            name: "usnm-boinc line merge".into(),
+            name: usnm_alto::LINE_MERGE_SOFTWARE.into(),
             version: env!("CARGO_PKG_VERSION").into(),
         },
     });
@@ -1298,6 +1298,8 @@ mod tests {
             usnm_alto::parse(merged.alto.as_bytes(), &usnm_alto::ParseOptions::default()).unwrap();
         assert_eq!((page.width, page.height), (2000.0, 2000.0));
         assert_eq!(usnm_alto::text(&page), merged.text);
+        // The file says it is a merge, which is how the API tells it from a whole reading.
+        assert!(usnm_alto::is_line_merge(merged.alto.as_bytes()));
         // Every word lies within its line, and the page claims line geometry, no finer.
         assert!(merged.alto.contains("granularity=line"), "{}", merged.alto);
         for line in page.blocks.iter().flat_map(|b| &b.lines) {

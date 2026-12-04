@@ -3,7 +3,8 @@
 
 Reads a tar from stdin. A .parquet member is written to --tmp-dir, the page images of the rows that --paths files
 ask for (values "<...>/<parquet name>#row=N") are written to --out-dir/images/<page id>.img (the stored bytes,
-unchanged), and the parquet is deleted. Every other member is written under --out-dir at its own path. Then each
+unchanged), and the parquet is deleted. A parquet is matched to the maps by its file name, so the run stops if two
+different parquet files share a name, in the maps or in the tar. Every other member is written under --out-dir at its own path. Then each
 --paths file is rewritten to --out-dir/<name>.local.json, pointing at the local copies. Progress counts go to stdout.
 
     tar cf - ... | extract_images.py --out-dir D --tmp-dir D --paths a/paths.json [--paths b/paths.json]
@@ -30,12 +31,18 @@ def main(argv=None):
     want_paths = set(a.paths)
     maps = {}
     rows_by_parquet = {}
+    source_of = {}  # parquet file name -> the one source path the maps may use for it
+    seen_parquets = {}  # parquet file name -> tar member already read under it
     done_pages = 0
     with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tf:
         for m in tf:
             if not m.isfile():
                 continue
             if m.name.endswith(".parquet"):
+                base = os.path.basename(m.name)
+                if base in seen_parquets:
+                    raise SystemExit("parquet name %s is in the tar twice (%s and %s); rows cannot be told apart by file name" % (base, seen_parquets[base], m.name))
+                seen_parquets[base] = m.name
                 tmp = os.path.join(a.tmp_dir, os.path.basename(m.name))
                 with tf.extractfile(m) as src, open(tmp, "wb") as dst:
                     shutil.copyfileobj(src, dst, 1 << 22)
@@ -75,7 +82,10 @@ def main(argv=None):
                 for pid, src_path in maps[m.name].items():
                     if "#row=" in src_path:
                         f_, r_ = src_path.rsplit("#row=", 1)
-                        rows_by_parquet.setdefault(os.path.basename(f_), {})[int(r_)] = pid
+                        base = os.path.basename(f_)
+                        if source_of.setdefault(base, f_) != f_:
+                            raise SystemExit("the maps name two parquet files called %s (%s and %s); rows cannot be told apart by file name" % (base, source_of[base], f_))
+                        rows_by_parquet.setdefault(base, {})[int(r_)] = pid
     for name, mp_ in maps.items():
         local = {}
         for pid, src_path in mp_.items():

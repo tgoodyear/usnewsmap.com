@@ -421,6 +421,10 @@ def bind_inputs(project, row, job_id, audit, campaign=DEFAULT_CAMPAIGN, prompt_v
     require(safe_doc(doc), "Unsafe doc identity")
     require(sha(files["job"]) == audit["job_sha256"] and job["id"] == job_id,
             "Actual job differs from producer audit")
+    # A pre-cut unit (#2089) ships its crops, not its pages, so the checks below cannot bind it
+    # to the page images. `qwen stage --precut` refuses a root with an audit.json for that reason.
+    require("precut" not in job and job.get("v") != 2,
+            "Pre-cut unit (job version 2) on a controller-managed root: this controller binds version 1 units only")
     require(job["input"]["sha256"] == sha(files["page"]) and job["input"]["bytes"] == len(files["page"]),
             "Actual page identity changed")
     require(all(job["engine"][key] == value for key, value in ENGINE.items())

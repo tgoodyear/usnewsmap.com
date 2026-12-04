@@ -38,7 +38,7 @@
   "report-data": {
     "asset": "report-data.tar.gz",
     "members": "docs/reports and docs/data files that are not prose or code",
-    "sha256": "47e0ee3387b3b596d932221f7fbaecefed0b548835f3d8aa4c3a5489449d148e",
-    "tag": "data-report-data-20261023-48fbb2a"
+    "sha256": "9f381adaea9c4465c4ac65ed86369305a182455dca3dd921458fe8008e6daf1a",
+    "tag": "data-report-data-20261203-ce2a68b"
   }
 }

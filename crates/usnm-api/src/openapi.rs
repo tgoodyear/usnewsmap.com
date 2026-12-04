@@ -231,7 +231,8 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
             summary: "A page's ALTO",
             description: "A page's ALTO XML, as stored. `doc_id` is as for \
                           `/v1/pages/{doc_id}/layout`. `source=ours` is our newest reading, in \
-                          pixels of the scan's IIIF full image. `source=loc` is LoC's ALTO, byte \
+                          pixels of the scan's IIIF full image; a stored file that is itself \
+                          LoC's page with some lines of ours is a 404. `source=loc` is LoC's ALTO, byte \
                           for byte, in LoC's units; it is a 422 on a replica without the LoC \
                           ALTO packs, and the API never fetches it from loc.gov. \
                           `source=current` (the default) is ours when the text the served \

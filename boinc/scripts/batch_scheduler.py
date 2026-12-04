@@ -82,7 +82,12 @@ NATIVE_HOSTS_FROM_TRUST = "trusted"
 SURYA_APP_NAME = "usnm_surya"
 SURYA_DEFAULTS = {"timeout_secs": 600, "stage_pages": 50, "submit_units": 200}
 SURYA_REPLICAS = 2  # results per unit: --target_nresults in crates/usnm-boinc/src/surya/submit.rs
-SUPPORTED_COHORT_PLATFORMS = ("all",)
+# A native plan may name the platform its build is for (#1971), one of the four a native build
+# can be bound on (crates/usnm-boinc/src/submit.rs): its report then counts the results in
+# progress on that platform only. A container plan's accounting is across all platforms.
+NATIVE_COHORT_PLATFORMS = ("x86_64-pc-linux-gnu", "windows_x86_64", "arm64-apple-darwin",
+                           "x86_64-apple-darwin")
+SUPPORTED_COHORT_PLATFORMS = ("all",) + NATIVE_COHORT_PLATFORMS
 SUPPORTED_COHORT_RESOURCES = ("cpu",)
 APP_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
 ZERO_WORK_LINE = re.compile(r"(?:No tasks sent|Got 0 new tasks|Sending reply to \[HOST#\d+\]: 0 results)")
@@ -145,8 +150,13 @@ OPTIONAL_FIELDS = {
     "app", "platform", "resource", "cohort", "cohorts",
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
-    "units_per_cpu", "native_spot_check", "spot_check",
+    "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
 }
+# The most units one host may hold (#2029). A plan's pages_per_host is at most 100 unless its
+# config raises the ceiling with pages_per_host_max, which is itself at most 1,000 and at most
+# the plan's max_pending.
+PAGES_PER_HOST_MAX = 100
+PAGES_PER_HOST_HARD_MAX = 1000
 # OCR bundles (#1059): at most this many pages of one queue in one usnm_ocr workunit
 # (crates/usnm-ocr-contract/src/boinc.rs, bundle::MAX_PAGES), 1 (a page alone) by default.
 MAX_PAGES_PER_UNIT = 32
@@ -205,6 +215,8 @@ def _validate_native_plan(config):
     if not native:
         require("native_hosts" not in config, f"native_hosts is for {NATIVE_APP_NAME} plans")
         require("units_per_cpu" not in config, f"units_per_cpu is for {NATIVE_APP_NAME} plans")
+        for spec in (config, *(config.get("cohorts") or {}).values()):
+            normalize_cohort_platform(spec.get("platform", "all"), OCR_APP_NAME)
         for spec in (config.get("cohorts") or {}).values():
             require(spec.get("app", OCR_APP_NAME) == OCR_APP_NAME,
                     f"a {NATIVE_APP_NAME} cohort needs a {NATIVE_APP_NAME} plan")
@@ -228,12 +240,29 @@ def _validate_native_plan(config):
             f"a {NATIVE_APP_NAME} unit is one page")
 
 
-def normalize_cohort_platform(platform):
-    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS:
+def normalize_cohort_platform(platform, app=None):
+    """A supported `platform`. With `app`, the plan's app, also one that app may name: "all", or
+    for a native plan one of NATIVE_COHORT_PLATFORMS."""
+    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS or \
+            (platform != "all" and app not in (None, NATIVE_APP_NAME)):
         raise ConfigError(
             f"unsupported cohort platform; {OCR_APP_NAME} queue accounting is application-scoped across all platforms"
+            f" (a {NATIVE_APP_NAME} plan may name one of {', '.join(NATIVE_COHORT_PLATFORMS)})"
         )
     return platform
+
+
+def native_in_progress_by_platform(snapshot):
+    """{platform: usnm_ocr_native results in progress} from the inventory (#1971), or None from
+    an inventory without the count."""
+    counts = snapshot.get("native_in_progress_by_platform")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and len(counts) <= 32 and all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,254}", name)
+        and type(n) is int and 0 <= n <= MAX_STATUS_COUNT
+        for name, n in counts.items()), "invalid native platform inventory")
+    return counts
 
 
 def normalize_cohort_resource(resource):
@@ -244,7 +273,11 @@ def normalize_cohort_resource(resource):
     return resource
 
 
-def _validate_cohort_spec(spec):
+def pages_per_host_ceiling(config):
+    return config.get("pages_per_host_max", PAGES_PER_HOST_MAX)
+
+
+def _validate_cohort_spec(spec, pages_per_host_max=PAGES_PER_HOST_MAX):
     require(isinstance(spec, dict) and set(spec) <= {
         "app", "platform", "resource", "low_watermark", "high_watermark", "pages_per_host",
     }, "invalid cohort configuration")
@@ -255,7 +288,8 @@ def _validate_cohort_spec(spec):
     if "resource" in spec:
         normalize_cohort_resource(spec["resource"])
     if "pages_per_host" in spec:
-        require(type(spec["pages_per_host"]) is int and 1 <= spec["pages_per_host"] <= 100,
+        require(type(spec["pages_per_host"]) is int and
+                1 <= spec["pages_per_host"] <= pages_per_host_max,
                 "invalid cohort pages_per_host")
     if "high_watermark" in spec:
         require(type(spec["high_watermark"]) is int and 1 <= spec["high_watermark"] <= MAX_JOBS,
@@ -480,8 +514,17 @@ def load_config(path):
                 and ".." not in config[key], f"invalid {key}")
     require(not config["manifest"].startswith("/") and
             config["manifest"].endswith("/manifest.parquet"), "invalid manifest snapshot path")
-    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000), ("pages_per_host", 100)):
+    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000)):
         require(type(config[key]) is int and 1 <= config[key] <= maximum, f"invalid {key}")
+    if "pages_per_host_max" in config:
+        ceiling = config["pages_per_host_max"]
+        require(type(ceiling) is int and
+                PAGES_PER_HOST_MAX <= ceiling <= min(PAGES_PER_HOST_HARD_MAX, config["max_pending"]),
+                f"pages_per_host_max: {PAGES_PER_HOST_MAX} to {PAGES_PER_HOST_HARD_MAX}, "
+                "at most max_pending")
+    ceiling = pages_per_host_ceiling(config)
+    require(type(config["pages_per_host"]) is int and 1 <= config["pages_per_host"] <= ceiling,
+            "invalid pages_per_host")
     if "app" in config or "platform" in config or "resource" in config or \
             "low_watermark" in config or "high_watermark" in config:
         _validate_cohort_spec({
@@ -497,7 +540,7 @@ def load_config(path):
         for cohort_key, cohort_spec in config["cohorts"].items():
             require(isinstance(cohort_key, str) and
                     re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", cohort_key), "invalid cohort key")
-            _validate_cohort_spec(cohort_spec)
+            _validate_cohort_spec(cohort_spec, ceiling)
     if "max_global_pending" in config:
         require(type(config["max_global_pending"]) is int and
                 1 <= config["max_global_pending"] <= MAX_GLOBAL_PENDING, "invalid max_global_pending")
@@ -564,8 +607,10 @@ def load_config(path):
 
 
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
-# (#1780) are widened one at a time, by hand.
-UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check")
+# (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
+# pages_per_host may be, and pages_per_host is allocation.
+UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
+               "pages_per_host_max")
 
 
 def digest(config):
@@ -2931,7 +2976,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
         allow_single_default=(explicit_cohort is None),
     )
-    _validate_cohort_spec(cohort_cfg)
+    _validate_cohort_spec(cohort_cfg, pages_per_host_ceiling(config))
     app = normalize_cohort_apps(cohort_cfg.get("app", app))
     platform = normalize_cohort_platform(cohort_cfg.get("platform", platform))
     resource = normalize_cohort_resource(cohort_cfg.get("resource", resource))
@@ -2943,6 +2988,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
     )
     require(isinstance(status_cohort, dict), "invalid status cohort entry")
+    normalize_cohort_platform(platform, app)
     active_hosts = snapshot.get("cohort_active_hosts",
                                 status_cohort.get("active_hosts", snapshot["active_hosts"]))
     if native_slots is not None:
@@ -3035,6 +3081,19 @@ def other_app_workunits(snapshot, app):
                                              for name, n in counts.items()),
             "invalid per-app inventory counts")
     return min(snapshot["pending_workunits"], sum(n for name, n in counts.items() if name != app))
+
+
+def assigned_no_result(snapshot):
+    """{app: workunits assigned to one host that have no result after their deadline}, by the
+    server's count (#1944), or None from a server image without it. Nothing replaces such a unit
+    until `native-stranded.py` or `targeted-stranded.py` settles it; a tick only reports them."""
+    counts = snapshot.get("assigned_no_result_by_app")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and all(isinstance(name, str) and type(n) is int and n > 0
+                                             for name, n in counts.items()),
+            "invalid stale assignment inventory counts")
+    return dict(sorted(counts.items()))
 
 
 def counted_pending(info, pending, other):
@@ -3589,7 +3648,7 @@ def native_submit_untouched(transport, job_ids, clock):
 # native-spot). Off unless the plan has native_spot_check; with it, a host's room is its full room only while its checks run.
 NATIVE_SPOT_KEY = "native_spot_check"
 NATIVE_SPOT_FIELDS = {"share", "canary_pages_per_host", "max_outstanding_per_peer", "fresh_hours", "peers",
-                      "lock_wait_secs", "cross_build", "third_peers"}
+                      "lock_wait_secs", "cross_build", "third_peers", "max_per_tick", "budget_secs"}
 # 1 page in 20 by default: a systematic fault on a host shows within about 20 of its pages,
 # and a peer reading for one other host spends about 5% of that host's output on it.
 NATIVE_SPOT_SHARE = 0.05
@@ -3600,6 +3659,14 @@ NATIVE_SPOT_FRESH_HOURS = 48
 # submit; past this wait it is skipped for the tick and tried again on the next one.
 NATIVE_SPOT_LOCK_WAIT_SECS = 10
 NATIVE_SPOT_MAX_LOCK_WAIT_SECS = 60
+# How much of a tick the native-spot step may take (#1940): at most max_per_tick replays made and
+# compared, and, with budget_secs, in runs of NATIVE_SPOT_RUN items, none started once that long
+# has passed. The bridge's step has no budget of its own, as container-spot's has, so the
+# controller bounds it from outside, to budget_secs and one run. Without the two, the step is
+# as before: one run of up to 100 comparisons and 100 new replays, however long it takes.
+NATIVE_SPOT_PER_TICK = 200
+NATIVE_SPOT_MAX_BUDGET_SECS = 600
+NATIVE_SPOT_RUN = 5
 # Skipped on a busy lock for this long in a row: native_spot_lock_busy is raised. Well inside
 # fresh_hours' default, after which the hosts fall back to canary size.
 NATIVE_SPOT_LOCK_BUSY_ALERT_SECS = 6 * 3600
@@ -3685,6 +3752,12 @@ def _validate_native_spot(config):
     wait = spec.get("lock_wait_secs", NATIVE_SPOT_LOCK_WAIT_SECS)
     require(type(wait) is int and 0 <= wait <= NATIVE_SPOT_MAX_LOCK_WAIT_SECS,
             f"{NATIVE_SPOT_KEY}.lock_wait_secs: 0 to {NATIVE_SPOT_MAX_LOCK_WAIT_SECS}")
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    require(type(per_tick) is int and 1 <= per_tick <= NATIVE_SPOT_PER_TICK,
+            f"{NATIVE_SPOT_KEY}.max_per_tick: 1 to {NATIVE_SPOT_PER_TICK}")
+    budget = spec.get("budget_secs")
+    require("budget_secs" not in spec or type(budget) is int and 1 <= budget <= NATIVE_SPOT_MAX_BUDGET_SECS,
+            f"{NATIVE_SPOT_KEY}.budget_secs: 1 to {NATIVE_SPOT_MAX_BUDGET_SECS}")
     cross_build = spec.get("cross_build", False)
     require(type(cross_build) is bool, f"{NATIVE_SPOT_KEY}.cross_build: true or false")
     # With "trusted" (#1780) the hosts aren't known until a tick: a peer is left out of them then.
@@ -3936,14 +4009,17 @@ def native_replay_room(config, snapshot, others, targets, from_trust):
 def native_queued_replays(config, state, now, active=None, target_room=None):
     """The queued spot replays this tick's replay step could make (#2081): unexpired, to an active
     host (`active`; None: not known), within its peer's shared room (`target_room`, as the step
-    takes it; None: no limit), at most the step's 100. The refill leaves them room under the
+    takes it; None: no limit), at most the step's 100 and what max_per_tick leaves after the
+    comparisons, which the step takes first (#1940). The refill leaves them room under the
     global cap, so ordinary work can't fill it ahead of them tick after tick."""
     if NATIVE_SPOT_KEY not in config:
         return 0
+    per_tick = (config.get(NATIVE_SPOT_KEY) or {}).get("max_per_tick", NATIVE_SPOT_PER_TICK)
     room = None if target_room is None else dict(target_room)
-    queued = 0
+    queued = submitted = 0
     for entry in _spot(state).get("pending", {}).values():
         target = entry.get("target")
+        submitted += entry.get("stage") == "submitted"
         if (entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
                 or (active is not None and target not in active)):
             continue
@@ -3952,10 +4028,11 @@ def native_queued_replays(config, state, now, active=None, target_room=None):
                 continue
             room[target] -= 1
         queued += 1
-    return min(100, queued)
+    return max(0, min(100, queued, per_tick - min(100, submitted)))
 
 
-def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None):
+def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None,
+                     clock=time.monotonic):
     """Run the bridge's native-spot step for the queued replays and the submitted ones, and act on
     what it reports: a match refreshes the host's checks and settles its unchecked pages up to
     that one; a mismatch holds both hosts (here and, already, in trust.json) with the pages each
@@ -3963,7 +4040,18 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     dropped. A step that fails marks the checks failing, which caps every host. A step that never
     started because the BOINC host's step lock stayed held for its short wait (#1919) is skipped:
     everything stays as it was for the next tick, and the streak is kept in `lock_busy`.
-    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed"."""
+    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed".
+
+    At most max_per_tick items a tick (#1940), the comparisons first (they finish replays already
+    out), then new replays. With budget_secs the items go to the bridge in runs of
+    NATIVE_SPOT_RUN, and no run starts once the budget has passed: what is left (`deferred`)
+    stays as it was for the next tick, so the step takes at most the budget and one run. A run
+    after the first that finds the step lock busy ends the step for the tick the same way.
+    `deferred` also counts what max_per_tick kept out of a step that started; a skipped step,
+    which leaves everything, counts only in `lock_busy`."""
+    spec = config.get(NATIVE_SPOT_KEY) or {}
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    budget = spec.get("budget_secs")
     spot = _spot(state)
     pending = spot.get("pending", {})
     counts = spot.setdefault("counts", {})
@@ -4000,39 +4088,76 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
                 room[entry["target"]] -= 1
                 fits.append((job_id, entry))
         queued = fits
-    queued = queued[:max(0, min(100, submit_room))]
     # The 100 least recently polled, so every replay is looked at in turn, however many are out.
     submitted = sorted(((j, e) for j, e in pending.items() if e["stage"] == "submitted"),
                        key=lambda item: (item[1].get("polled", 0), item[0]))[:100]
+    queued = queued[:max(0, min(100, submit_room))]
+    # What max_per_tick keeps out of a step that would have taken it: counted as deferred once
+    # the step has started, so the counter shows the cap's backlog as it shows the budget's.
+    uncapped = len(submitted) + len(queued)
+    submitted = submitted[:per_tick]
+    queued = queued[:max(0, per_tick - len(submitted))]
+    capped = uncapped - len(submitted) - len(queued)
     if not queued and not submitted:
         # Nothing to make or ask: no run of skips goes on, so none is left to alert on.
         spot.pop("lock_busy", None)
         return "idle"
-    try:
-        report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in queued),
-                                       ",".join(_spot_item(j, e, True) for j, e in submitted))
-    except StepLockTimeout:
-        # Nothing ran: no replay was made and none compared. The queued ones keep their place
-        # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
-        # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
-        busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
-        spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
-        counts["lock_busy"] = counts.get("lock_busy", 0) + 1
-        return "skipped"
-    except (RuntimeError, OSError, ValueError, KeyError) as error:
-        # The step may have started: these go to the back of the line, so one replay that keeps
-        # failing the step can't keep the same 100 in front of the rest.
-        for _, entry in submitted:
-            entry["polled"] = int(now)
+    # One run for everything, or, under a budget, short runs of comparisons and then of replays.
+    items = [(True, item) for item in submitted] + [(False, item) for item in queued]
+    size = len(items) if budget is None else NATIVE_SPOT_RUN
+    runs = [items[i:i + size] for i in range(0, len(items), size)]
+    started = clock()
+    for number, run in enumerate(runs):
+        run_queued = [item for check, item in run if not check]
+        run_submitted = [item for check, item in run if check]
+        if number and clock() - started >= budget:
+            counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+            break
+        try:
+            report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in run_queued),
+                                           ",".join(_spot_item(j, e, True) for j, e in run_submitted))
+        except StepLockTimeout:
+            if number:
+                # Another step took the lock between two runs: the rest waits for the next tick.
+                counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+                break
+            # Nothing ran: no replay was made and none compared. The queued ones keep their place
+            # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
+            # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
+            busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
+            spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
+            counts["lock_busy"] = counts.get("lock_busy", 0) + 1
+            return "skipped"
+        except (RuntimeError, OSError, ValueError, KeyError) as error:
+            # The runs after this one are not started: their items wait for the next tick, as
+            # what the cap kept out does.
+            waiting = sum(len(r) for r in runs[number + 1:]) + (0 if number else capped)
+            if waiting:
+                counts["deferred"] = counts.get("deferred", 0) + waiting
+            # The step may have started: these go to the back of the line, so one replay that keeps
+            # failing the step can't keep the same 100 in front of the rest.
+            for _, entry in run_submitted:
+                entry["polled"] = int(now)
+            spot.pop("lock_busy", None)
+            spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
+            return "failed"
         spot.pop("lock_busy", None)
-        spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
-        return "failed"
-    spot.pop("lock_busy", None)
-    spot.pop("failing", None)
-    # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
-    # started nothing, leaves the order as it was.
-    for _, entry in submitted:
-        entry["polled"] = int(now)
+        spot.pop("failing", None)
+        if capped and not number:
+            counts["deferred"] = counts.get("deferred", 0) + capped
+        # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
+        # started nothing, leaves the order as it was.
+        for _, entry in run_submitted:
+            entry["polled"] = int(now)
+        native_spot_report(config, state, report, now, expire)
+    return "ran"
+
+
+def native_spot_report(config, state, report, now, expire):
+    """Act on one native-spot report (native_spot_step); `expire` gives up a replay not back in time."""
+    spot = _spot(state)
+    pending = spot.get("pending", {})
+    counts = spot.setdefault("counts", {})
     for outcome in report.get("submitted", []):
         entry = pending.get(outcome["job"])
         if entry is None:
@@ -4089,7 +4214,6 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
         else:
             spot["last_unverified"] = {"job": job_id, "at": int(now), "status": status,
                                        "detail": outcome["detail"][:500]}
-    return "ran"
 
 
 def native_spot_unsettled(spot, job_id, entry, now):
@@ -4978,6 +5102,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(type(existing_workunits) is int and 0 <= existing_workunits <= existing_limit,
             "invalid existing workunit inventory")
     existing_jobs = set(existing_jobs)
+    # Checked with the rest of the inventory, before gold or any other step that submits (#1944).
+    stale_assigned = assigned_no_result(snapshot)
     server = snapshot["jobs"]
     require(isinstance(server, dict) and len(server) <= MAX_JOBS, "invalid server job inventory")
     for job_id, job in server.items():
@@ -5372,6 +5498,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if name != ocr_app
         )
         ocr_in_flight = global_in_flight
+    # The status page counts an app's results across every platform. A native plan that names
+    # its platform reports that platform's results in progress, from the inventory (#1971): on
+    # 13 Nov a Linux plan's alert showed 94 in progress, all of them on two silent Windows hosts.
+    native_platforms = native_in_progress_by_platform(snapshot) if native else None
+    if native_platforms is not None and cohort_info["platform"] != "all":
+        ocr_in_progress = native_platforms.get(cohort_info["platform"], 0)
 
     other_pending = max(0, global_in_flight - ocr_in_flight)
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
@@ -5858,6 +5990,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "active_hosts": active_hosts,
         "unsent": effective_unsent,
         "in_progress": ocr_in_progress,
+        "in_progress_by_platform": native_platforms,
         "runnable_pending": cohort_pending,
         "low_watermark": low_target,
         "high_watermark": high_target,
@@ -5933,6 +6066,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "global_pending": global_pending,
         "global_pending_counted": global_pending_counted,
         "other_app_workunits": other_workunits,
+        "assigned_no_result": stale_assigned,
         "cohort_pending_results": cohort_pending_results,
         "other_app_pending_results": other_app_pending_results,
         "global_pending_results": global_pending_results,
@@ -5947,6 +6081,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             "active_hosts": active_hosts,
             "unsent": effective_unsent,
             "in_progress": ocr_in_progress,
+            # A native plan's: every platform's usnm_ocr_native results in progress (#1971).
+            "in_progress_by_platform": native_platforms,
             "runnable_pending": cohort_pending,
             "low_watermark": low_target,
             "high_watermark": high_target,

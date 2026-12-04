@@ -119,6 +119,7 @@ pub(crate) fn write_unit(
         prompt_version,
         model: pin.map(str::to_owned),
         page_mode: None,
+        precut: None,
     };
     job.id = job.identity().unwrap();
     std::fs::write(dir.join(PAGE_FILE), &page).unwrap();

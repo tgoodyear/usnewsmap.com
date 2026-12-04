@@ -680,6 +680,8 @@ mod tests {
             "collection",
             "feeder_allocation",
             "controller_cap",
+            "general_admission",
+            "tick_trend",
         ]
         .map(|code| {
             let mut check = serde_json::json!({
@@ -703,6 +705,17 @@ mod tests {
                 check["state"] = "firing".into();
                 check["cap"] = "dispatch_journals".into();
                 check["percent"] = 96.1.into();
+                check["per_hour"] = 120.5.into();
+                check["hours_to_cap"] = 3.2.into();
+            } else if code == "general_admission" {
+                check["state"] = "firing".into();
+                check["reason"] = "closed_without_journal".into();
+                check["plan_classes"] = serde_json::json!(["intel_vulkan_8b"]);
+            } else if code == "tick_trend" {
+                check["threshold_s"] = 3600.into();
+                check["seconds"] = 1501.into();
+                check["p50_s"] = 998.into();
+                check["threshold_p50_s"] = 1320.into();
             } else if code == "controller_tick" {
                 // Firing on the hourly count across a good tick: a reason, no repeats.
                 check["state"] = "firing".into();
@@ -728,7 +741,12 @@ mod tests {
         assert!(html.contains("not guaranteed scheduler dispatch"));
         assert!(html.contains("gpu_memory_packing"));
         assert!(html.contains("registry_changed: app IDs 3, 7"));
-        assert!(html.contains("dispatch_journals at 96.1% (alert at 85%)"));
+        assert!(html.contains("closed_without_journal: intel_vulkan_8b"));
+        assert!(html.contains(
+            "dispatch_journals at 96.1% (alert at 85%); +120.5 an hour, 3.2 h to the cap at that rate"
+        ));
+        assert!(html.contains("p50 998s (fires over 1,320s); p90 1,501s"));
+        assert!(!html.contains("warn over 630s"));
         assert!(html.contains("waits on source:server"));
         assert!(html.contains("handoff_failed"));
         assert!(!html.contains("0 in a row"));

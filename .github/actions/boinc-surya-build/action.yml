@@ -36,6 +36,13 @@ runs:
         pins=()
         while IFS= read -r pin; do pins+=(--build-arg "$pin"); done < <(grep -E '^[A-Z][A-Z_]*=' boinc/apps/surya/engine.lock)
         [[ ${#pins[@]} -gt 0 ]] || { echo "::error::no pins in boinc/apps/surya/engine.lock"; exit 1; }
+        # The pinned apt base of this variant (boinc/apps/surya/base.lock, #1683), its snapshot
+        # label checked. None while the lock is empty: the build then installs from the Ubuntu
+        # snapshot.
+        key=SURYA_$(tr '[:lower:]' '[:upper:]' <<< "$VARIANT")_BASE
+        lines=$(scripts/ci/apt-base.sh --app surya --only "$key" --check-label docker)
+        while IFS= read -r line; do [ -z "$line" ] || pins+=(--build-arg "$line"); done <<< "$lines"
+        echo "apt base: ${lines:-not pinned, installing from the Ubuntu snapshot}"
         docker build -f boinc/apps/surya/Containerfile \
           "${pins[@]}" \
           --build-arg "LLAMA_VARIANT=$VARIANT" \

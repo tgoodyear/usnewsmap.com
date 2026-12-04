@@ -9,6 +9,9 @@
 //! in the release isn't ours, and it is always labelled `loc`. The API
 //! never fetches from loc.gov while answering. A page whose text in the
 //! release is LoC's with some lines of ours (a merged page) isn't served.
+//! A stored file that is itself such a merge (a line job's, #1621) is not a
+//! reading of ours and isn't served either: it doesn't say which of its
+//! lines are LoC's.
 
 use std::sync::Arc;
 
@@ -163,7 +166,8 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         (Want::Current, Some(e), _) if reads_lines_only(e) => {
             ours().await?;
             return Err(ApiError::NotFound(format!(
-                "the text release `{release}` holds for page `{id}` is LoC's with some lines                  of ours, which this API doesn't serve yet; `source=ours` gives our stored                  reading"
+                "the text release `{release}` holds for page `{id}` is LoC's with some lines \
+                 of ours, which this API doesn't serve yet"
             )));
         }
         (Want::Current, Some(_), _) => Text::Ours(ours().await?),
@@ -172,14 +176,17 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
             Some(page) => Text::Loc(page),
             None => {
                 return Err(ApiError::NotFound(format!(
-                    "the text release `{release}` holds for page `{id}` isn't ours, and the                      packs hold no ALTO of LoC's for it; `source=ours` gives our stored                      reading, if there is one"
+                    "the text release `{release}` holds for page `{id}` isn't ours, and the \
+                     packs hold no ALTO of LoC's for it; `source=ours` gives our stored \
+                     reading, if there is one"
                 )))
             }
         },
         (Want::Current, None, None) => {
             ours().await?;
             return Err(ApiError::NotFound(format!(
-                "the text release `{release}` holds for page `{id}` is LoC's, which this                  replica holds no copy of; `source=ours` gives our stored reading"
+                "the text release `{release}` holds for page `{id}` is LoC's, which this \
+                 replica holds no copy of; `source=ours` gives our stored reading"
             )));
         }
     };
@@ -264,29 +271,90 @@ pub async fn page_alto(
 ) -> Result<Response, ApiError> {
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
     let provenance = r.provenance();
-    if layout::not_modified(&request_headers, &r.etag) {
+    let unchanged = layout::not_modified(&request_headers, &r.etag);
+    if unchanged && matches!(r.text, Text::Ours(_)) {
+        // A 304 says the file may be served, and only the checks say so:
+        // the words response is built, or found in the cache, which makes
+        // them. A file that fails one is its 404 or 422 here too.
+        words_body(&state, r).await?;
         return Ok(finish(
             StatusCode::NOT_MODIFIED.into_response(),
             &provenance,
         ));
     }
-    // The file is read whole, so it waits for a build permit as a parse
-    // does. It isn't kept in the response cache: it is several times the
-    // size of the JSON made from it.
-    let _permit = state.layouts.acquire().await?;
-    let fetch = match r.text {
-        Text::Ours(found) => Fetch::from(found),
-        Text::Loc(page) => Fetch::Loc(page),
+    // The file is read whole, and ours is parsed for the checks `/words`
+    // makes, so it waits for a build permit. It isn't kept in the response
+    // cache: it is several times the size of the JSON made from it.
+    let permit = state.layouts.acquire().await?;
+    let xml = match r.text {
+        Text::Ours(found) => {
+            let Some(xml) = Fetch::from(found).read().await? else {
+                // Gone since the listing.
+                return Err(no_reading(&r.id));
+            };
+            let doc = r.id.to_string();
+            // The permit stays with the parse until it ends.
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                checked(&xml, &doc).map(|_| xml)
+            })
+            .await
+            .map_err(|e| ApiError::Backend(e.to_string()))??
+        }
+        // LoC's file is served as it is, parsed or not. Its one check is
+        // the read's: that the packs' entry is this page's and not another
+        // with the same hash. A 304 waits for it too.
+        Text::Loc(page) => {
+            let Some(xml) = Fetch::Loc(page).read().await? else {
+                return Err(no_loc(&r.id));
+            };
+            xml
+        }
     };
-    let Some(xml) = fetch.read().await? else {
-        // Ours has gone since the listing, or the packs' entry is another
-        // page's.
-        return Err(match provenance.source {
-            "loc" => no_loc(&r.id),
-            _ => no_reading(&r.id),
-        });
-    };
+    if unchanged {
+        return Ok(finish(
+            StatusCode::NOT_MODIFIED.into_response(),
+            &provenance,
+        ));
+    }
     Ok(finish(with_type(xml, "application/xml"), &provenance))
+}
+
+/// A stored file parsed, if both routes may serve it: it has at most
+/// [`MAX_WORDS`] words and is a reading of ours of the whole page. A line
+/// job's file is LoC's page with some lines read again (#1621) and doesn't
+/// say which, so it can't be labelled `ours`, as a whole or line by line.
+fn checked(xml: &[u8], doc_id: &str) -> Result<usnm_alto::Page, ApiError> {
+    // Our stored ALTO is in pixels of the full image already, so its boxes
+    // need no conversion (LoC's `inch1200` would).
+    let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
+        tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
+        ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
+    })?;
+    let page = capped(page)?;
+    if usnm_alto::is_line_merge(xml) {
+        return Err(ApiError::NotFound(format!(
+            "the stored text of page `{doc_id}` is LoC's with some lines of ours, which this \
+             API doesn't serve yet"
+        )));
+    }
+    Ok(page)
+}
+
+/// `page`, if it has at most [`MAX_WORDS`] words.
+fn capped(page: usnm_alto::Page) -> Result<usnm_alto::Page, ApiError> {
+    let words: usize = page
+        .blocks
+        .iter()
+        .flat_map(|b| &b.lines)
+        .map(|l| l.words.len())
+        .sum();
+    if words > MAX_WORDS {
+        return Err(ApiError::PageTooLarge(format!(
+            "this page has {words} words; the most served is {MAX_WORDS}"
+        )));
+    }
+    Ok(page)
 }
 
 /// A page's words for clients that don't want ALTO.
@@ -380,12 +448,24 @@ pub async fn page_words(
 ) -> Result<Response, ApiError> {
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
     let provenance = r.provenance();
-    if layout::not_modified(&request_headers, &r.etag) {
+    let etag = r.etag.clone();
+    // Built, or found in the cache, before a 304: a file the checks refuse
+    // is its 404 or 422 whatever the request's condition.
+    let body = words_body(&state, r).await?;
+    if layout::not_modified(&request_headers, &etag) {
         return Ok(finish(
             StatusCode::NOT_MODIFIED.into_response(),
             &provenance,
         ));
     }
+    Ok(finish(
+        with_type(body.as_ref().clone(), "application/json"),
+        &provenance,
+    ))
+}
+
+/// The words response of a resolved page, from the response cache or built.
+async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, ApiError> {
     let doc = r.id.to_string();
     let (key, source, fetch, whose) = match r.text {
         Text::Ours(found) => (
@@ -419,11 +499,7 @@ pub async fn page_words(
         let head = (doc.clone(), r.release);
         Box::new(move |xml: &[u8]| build(xml, head.0, head.1, source, whose))
     };
-    let body = layout::built(&state, key, fetch, doc, render).await?;
-    Ok(finish(
-        with_type(body.as_ref().clone(), "application/json"),
-        &provenance,
-    ))
+    layout::built(state, key, fetch, doc, render).await
 }
 
 /// Whose ALTO a words response is built from.
@@ -481,15 +557,7 @@ fn build(
     whose: Whose,
 ) -> Result<Vec<u8>, ApiError> {
     let (page, units) = match whose {
-        // Our stored ALTO is in pixels of the full image already, so its
-        // boxes need no conversion.
-        Whose::Ours => {
-            let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
-                tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
-                ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
-            })?;
-            (page, "image_px")
-        }
+        Whose::Ours => (checked(xml, &doc_id)?, "image_px"),
         // LoC's is mostly in `inch1200`, and the scan's dpi, which would
         // turn that into pixels, isn't known for every page. The boxes are
         // served in the file's unit and the response says which.
@@ -511,21 +579,10 @@ fn build(
             };
             let page = usnm_alto::parse(&known_namespace(xml), &opts)
                 .map_err(|e| unreadable(e.to_string()))?;
-            (page, units)
+            (capped(page)?, units)
         }
     };
     let frame = (page.width.round() as u32, page.height.round() as u32);
-    let words: usize = page
-        .blocks
-        .iter()
-        .flat_map(|b| &b.lines)
-        .map(|l| l.words.len())
-        .sum();
-    if words > MAX_WORDS {
-        return Err(ApiError::PageTooLarge(format!(
-            "this page has {words} words; the most served is {MAX_WORDS}"
-        )));
-    }
     let lines = page
         .blocks
         .iter()

@@ -15,11 +15,12 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 9] = [
+const OPTIONAL_CHECKS: [&str; 11] = [
     "feeder_allocation",
+    "general_admission",
     "controller_cap",
     "ownership_conflict",
     "controller_progress",
@@ -28,6 +29,7 @@ const OPTIONAL_CHECKS: [&str; 9] = [
     "db_dump",
     "db_binlog",
     "db_drill",
+    "handoff_r2_copy",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -116,12 +118,23 @@ pub struct Check {
     pub reason: Option<String>,
     pub seconds: Option<f64>,
     pub app_ids: Option<Vec<u64>>,
+    /// general_admission (#1715): the classes closed with no cohort journal of it.
+    pub plan_classes: Option<Vec<String>>,
     /// controller_tick (#1698): runs in a row that failed with the same error; sticky at 3.
     pub same_error_in_a_row: Option<u64>,
     pub sticky: Option<bool>,
     /// controller_cap: the cap nearest its limit, as a percentage.
     pub cap: Option<String>,
     pub percent: Option<f64>,
+    /// controller_cap (#2054): the cap's net change an hour over the evaluator's window, negative
+    /// while an archive removes more than comes in. An older evaluator doesn't send it.
+    pub per_hour: Option<f64>,
+    /// controller_cap: hours until the cap at that rate, only while it grows.
+    pub hours_to_cap: Option<f64>,
+    /// tick_trend (#2054): the median of the last hour's tick durations, which the check judges
+    /// (`seconds` is still the p90), and the median it fires over.
+    pub p50_s: Option<f64>,
+    pub threshold_p50_s: Option<f64>,
     pub ownership_conflicts: Option<u64>,
     /// The source an unknown check waits on, such as "source:server".
     pub cause: Option<String>,
@@ -296,6 +309,17 @@ mod tests {
         let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
         assert_eq!(view.checks.len(), CHECKS.len() + 1);
         assert_eq!(view.checks[CHECKS.len()].app_ids, Some(vec![3, 7]));
+        // #1715: a class closed with no cohort journal of it.
+        let mut value = document(now.timestamp());
+        value["checks"].as_array_mut().unwrap().push(json!({
+            "code": "general_admission", "state": "firing", "duration_s": 660, "threshold_s": 600,
+            "reason": "closed_without_journal", "plan_classes": ["intel_vulkan_8b"]
+        }));
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(
+            view.checks[CHECKS.len()].plan_classes,
+            Some(vec!["intel_vulkan_8b".to_string()])
+        );
         // #1698: the controller's signal checks, and a cause on an unknown check.
         let mut value = document(now.timestamp());
         let checks = value["checks"].as_array_mut().unwrap();
@@ -310,6 +334,24 @@ mod tests {
         assert_eq!(view.checks.len(), CHECKS.len() + 4);
         assert_eq!(view.checks[0].cause.as_deref(), Some("source:server"));
         assert_eq!(view.checks[CHECKS.len()].percent, Some(96.1));
+        // #2054's fields, as the evaluator writes them: the cap's rate (no hours while it
+        // falls) and the tick median with the median it fires over.
+        let checks = value["checks"].as_array_mut().unwrap();
+        checks[CHECKS.len()]["per_hour"] = json!(-12.5);
+        checks[CHECKS.len()]["hours_to_cap"] = json!(null);
+        let trend = checks.last_mut().unwrap();
+        trend["seconds"] = json!(1501.4);
+        trend["p50_s"] = json!(998.0);
+        trend["threshold_p50_s"] = json!(1320);
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        let cap = &view.checks[CHECKS.len()];
+        assert_eq!((cap.per_hour, cap.hours_to_cap), (Some(-12.5), None));
+        let trend = view.checks.last().unwrap();
+        assert_eq!(trend.code, "tick_trend");
+        assert_eq!(
+            (trend.seconds, trend.p50_s, trend.threshold_p50_s),
+            (Some(1501.4), Some(998.0), Some(1320.0))
+        );
         assert!(read(Some(Path::new("/no-such-feed-file")), now).stale);
     }
 
@@ -383,6 +425,24 @@ mod tests {
         .is_err());
         assert!(save_source(&root, "../escape", b"{}", now).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_handoff_r2_copy_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "handoff_r2_copy", "state": "firing", "duration_s": 0, "threshold_s": 0,
+            "reason": "copy_stale", "seconds": 9000
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.len(), CHECKS.len() + 1);
+        let copy = view.checks.last().unwrap();
+        assert_eq!(copy.reason.as_deref(), Some("copy_stale"));
+        assert_eq!(copy.seconds, Some(9000.0));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }
 
     #[test]
