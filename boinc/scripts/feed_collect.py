@@ -1720,11 +1720,27 @@ def paused_by(maintenance, unit=None):
     return None
 
 
+# held-archive.sh names a run's systemd invocation in one of these while the run pauses nothing: in
+# the first while it waits for another archive's locks or reads its --skip-if-idle dry run, in the
+# second once that dry run ended it with "nothing to archive" (#2131).
+ARCHIVE_QUEUED_DIR = Path("/run/usnm-boinc-held-archive.lock.queued.d")
+ARCHIVE_NO_PAUSE_DIR = Path("/run/usnm-boinc-held-archive.lock.no-pause.d")
+INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _archive_run_paused_nothing(invocation):
+    return bool(INVOCATION_ID.fullmatch(invocation)) and any(
+        (folder / invocation).exists() for folder in (ARCHIVE_QUEUED_DIR, ARCHIVE_NO_PAUSE_DIR))
+
+
 def archive_runs(maintenance=()):
     """Each held-page archive unit's latest run as [started_at, ended_at], Unix seconds, oldest first;
     ended_at is None while it runs; a run that failed has a third item, True. The units are the --maintenance-unit ones and every loaded unit
     named like an archive (ARCHIVE_UNIT_GLOBS). systemd keeps only a unit's latest run, so the
-    evaluator remembers the earlier ones (feed_status.archive_runs). A unit that never ran is left out."""
+    evaluator remembers the earlier ones (feed_status.archive_runs). A unit that never ran is left out,
+    and so is a run that is only queued or that ended with nothing to archive (ARCHIVE_QUEUED_DIR,
+    ARCHIVE_NO_PAUSE_DIR): it paused nothing, so it must not excuse usnm_ocr_no_work, however long it
+    took."""
     raw = run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--full", "--no-pager",
                *ARCHIVE_UNIT_GLOBS]).decode()
     units = set(maintenance)
@@ -1737,9 +1753,9 @@ def archive_runs(maintenance=()):
         status = dict(line.split("=", 1) for line in run([
             "systemctl", "show", unit, "-p", "LoadState", "-p", "SubState",
             "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic",
-            "-p", "Result",
+            "-p", "Result", "-p", "InvocationID",
         ]).decode().splitlines() if "=" in line)
-        if status.get("LoadState") != "loaded":
+        if status.get("LoadState") != "loaded" or _archive_run_paused_nothing(status.get("InvocationID", "")):
             continue
         start = int(status.get("ExecMainStartTimestampMonotonic", "0")) / 1e6
         end = int(status.get("ExecMainExitTimestampMonotonic", "0")) / 1e6

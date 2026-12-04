@@ -1255,6 +1255,39 @@ class MaintenanceTests(unittest.TestCase):
                 patch.object(C.time, "clock_gettime", return_value=5000):
             self.assertEqual(C.archive_runs(), [[NOW - 600, None]])
 
+    def test_archive_runs_leave_out_a_run_that_paused_nothing(self):
+        # #2131: a --skip-if-idle dry run can take minutes, and the run then ends with nothing to
+        # archive. It paused nothing, so it must not excuse usnm_ocr_no_work; nor does a queued run.
+        units = {"usnm-boinc-held-archive.service": ("dead", 1000000000, 4000000000, "a" * 32),
+                 "usnm-boinc-held-archive-native-feed-4.service": ("dead", 4000000000, 4400000000, "b" * 32),
+                 "usnm-boinc-held-archive-native-feed-5.service": ("start", 4500000000, 0, "c" * 32),
+                 "usnm-boinc-held-archive-native-feed-6.service": ("start", 4600000000, 0, "d" * 32)}
+        listing = "".join(f"{unit} loaded inactive dead Archive\n" for unit in units).encode()
+
+        def run(argv, **_):
+            if argv[1] == "list-units":
+                return listing
+            sub, start, end, invocation = units[argv[2]]
+            return (f"LoadState=loaded\nSubState={sub}\nExecMainStartTimestampMonotonic={start}\n"
+                    f"ExecMainExitTimestampMonotonic={end}\nResult=success\nInvocationID={invocation}\n").encode()
+        with tempfile.TemporaryDirectory() as folder, patch.object(C, "run", side_effect=run), \
+                patch.object(C, "ARCHIVE_QUEUED_DIR", Path(folder) / "queued.d"), \
+                patch.object(C, "ARCHIVE_NO_PAUSE_DIR", Path(folder) / "no-pause.d"), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            everything = [[NOW - 4000, NOW - 1000], [NOW - 1000, NOW - 600], [NOW - 500, None], [NOW - 400, None]]
+            self.assertEqual(C.archive_runs(), everything)  # no marker directory at all
+            (Path(folder) / "queued.d").mkdir()
+            (Path(folder) / "no-pause.d").mkdir()
+            self.assertEqual(C.archive_runs(), everything)
+            # A 400-second run that ended idle, and one still reading its dry run or waiting for a lock.
+            (Path(folder) / "no-pause.d" / ("b" * 32)).touch()
+            (Path(folder) / "queued.d" / ("c" * 32)).touch()
+            # Another run's marker, and one that is no invocation ID, change nothing.
+            (Path(folder) / "no-pause.d" / ("e" * 32)).touch()
+            (Path(folder) / "queued.d" / "x").touch()
+            self.assertEqual(C.archive_runs(), [[NOW - 4000, NOW - 1000], [NOW - 400, None]])
+
     def test_archive_runs_are_opt_in_and_never_replace_the_tick(self):
         tick = {"ok": True, "seconds": 5, "finished_at": NOW}
         with fixture() as root:
