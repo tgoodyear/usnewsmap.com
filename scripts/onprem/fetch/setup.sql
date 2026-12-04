@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     sources jsonb NOT NULL CHECK (
         jsonb_typeof(sources) = 'array'
         AND jsonb_array_length(sources) > 0
-        AND NOT jsonb_path_exists(sources, '$[*] ? (@.type() != "string")')
+        AND NOT jsonb_path_exists(sources, 'strict $[*] ? (@.type() != "string")')
     ),
     priority integer NOT NULL DEFAULT 0,
     requested_by text NOT NULL CHECK (requested_by <> ''),

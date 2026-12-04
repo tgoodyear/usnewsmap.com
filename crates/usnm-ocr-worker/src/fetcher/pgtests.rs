@@ -110,10 +110,12 @@ async fn pg_fetch_budget_is_one_rate_for_every_handle() {
         PgBudgets::new(Arc::clone(&db), &egress).of(&p),
         PgBudgets::new(Arc::clone(&db), &egress).of(&p),
     );
-    // Slots are a gap apart, whichever handle takes them, and in step under contention.
+    // Slots are at least a gap apart, whichever handle takes them, and in step under
+    // contention. The second is later than one gap when the database took longer than that
+    // to answer.
     let (first, generation) = a.reserve(0).await.unwrap();
     let (second, _) = b.reserve(0).await.unwrap();
-    assert_eq!(second - first, 100);
+    assert!(second - first >= 100, "{first} then {second}");
     let mut taken = Vec::new();
     let (ra, rb) = tokio::join!(
         async {
