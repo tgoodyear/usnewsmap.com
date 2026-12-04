@@ -105,20 +105,20 @@ def row_from_record(rec, split, image_path, width, height):
 
 def convert(data_dir, out_dir, limit=None):
     import pyarrow.parquet as pq
-    summary = {}
+    cols = ["image", "page_id", "image_filename", "width", "height", "text", "ocr_text",
+            "reading_order", "regions"]
+    # A split may come in several parquet shards; all of them go into the split's one JSONL.
+    by_split = {}
     for fn in sorted(os.listdir(os.path.join(data_dir, "data"))):
-        if not fn.endswith(".parquet"):
-            continue
-        split = fn.split("-")[0]
-        path = os.path.abspath(os.path.join(data_dir, "data", fn))
-        pf = pq.ParquetFile(path)
-        cols = ["image", "page_id", "image_filename", "width", "height", "text", "ocr_text",
-                "reading_order", "regions"]
-
+        if fn.endswith(".parquet"):
+            by_split.setdefault(fn.split("-")[0], []).append(fn)
+    summary = {}
+    for split, fns in sorted(by_split.items()):
         def rows():
-            n = 0
-            for batch in pf.iter_batches(batch_size=2, columns=cols):
-                for rec in batch.to_pylist():
+            for fn in fns:
+                path = os.path.abspath(os.path.join(data_dir, "data", fn))
+                n = 0  # row number within this shard; --limit is per shard
+                for rec in shard_records(pq.ParquetFile(path), cols, limit):
                     img = rec.pop("image")
                     w, h = common.image_size(img["bytes"])
                     if (w, h) != (rec["width"], rec["height"]):
@@ -126,19 +126,29 @@ def convert(data_dir, out_dir, limit=None):
                             rec["page_id"], (w, h), (rec["width"], rec["height"])))
                     yield row_from_record(rec, split, "%s#row=%d" % (path, n), w, h)
                     n += 1
-                    if limit and n >= limit:
-                        return
         out = os.path.join(out_dir, "%s__%s.jsonl" % (DIRNAME, split))
         summary[split] = common.write_jsonl(out, rows())
-        common.log("europeana %s: wrote %d rows to %s" % (split, summary[split], out))
+        common.log("europeana %s: wrote %d rows from %d files to %s" % (
+            split, summary[split], len(fns), out))
     return summary
+
+
+def shard_records(pf, cols, limit=None):
+    """The records of one parquet file in row order, at most `limit` of them."""
+    n = 0
+    for batch in pf.iter_batches(batch_size=2, columns=cols):
+        for rec in batch.to_pylist():
+            yield rec
+            n += 1
+            if limit and n >= limit:
+                return
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--limit", type=int)
+    ap.add_argument("--limit", type=int, help="rows per parquet file (smoke tests)")
     a = ap.parse_args(argv)
     os.makedirs(a.out_dir, exist_ok=True)
     print(convert(a.data_dir, a.out_dir, a.limit))
