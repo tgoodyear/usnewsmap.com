@@ -371,9 +371,7 @@ pub async fn layout(
         // its version is served with, and the `ETag` names that version.
         let snap = state.snapshot.load_full();
         return match (fallback, snap.loc_alto.get()) {
-            (true, Some(index)) => {
-                loc_layout(&state, &snap, &index, id, &request_headers).await
-            }
+            (true, Some(index)) => loc_layout(&state, &snap, &index, id, &request_headers).await,
             (true, None) => Err(ApiError::NotFound(format!(
                 "no layout for page `{id}`: we hold no stored ALTO of ours for it, and this \
                  replica holds no copy of LoC's ALTO for the release `{}`",
