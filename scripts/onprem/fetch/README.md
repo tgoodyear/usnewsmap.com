@@ -77,8 +77,9 @@ read counts as slowed until an operator resets it, as with the file.
 
 ## The `fetch` command
 
-`usnm-ocr-worker fetch` works on a queue here. No other command uses it yet:
-`bulk-ocr`, `ghn-fetch` and the rest keep their state in files. Every
+`usnm-ocr-worker fetch` works on a queue here. No other command reads or
+writes it yet: `bulk-ocr`, `ghn-fetch` and the rest keep their state in files,
+and `prefetch` can write a file of jobs for `add` (below). Every
 subcommand takes `--db` (`USNM_FETCH_DB`, a location as under [Tests](#tests))
 and `--queue` (`USNM_FETCH_QUEUE`).
 
@@ -109,6 +110,13 @@ https://example.org/files/one.tar.bz2
 `--dest-dir/<name>`, and one with no `size` and no `sha256` is capped at
 `--max-bytes`. `--dry-run` prints the jobs without touching the database.
 `add` asks no outside host anything.
+
+`usnm-ocr-worker prefetch --queue-stage-dir <dir> --queue-jobs-file <file>`
+writes such lines for page scans only LoC has, with `dest` under `<dir>`, and
+takes each staged file on a later run
+([design](../../../docs/design/12-onprem-ocr-pipeline.md), "Scans through the
+queue"). Give the file to `add`, and make `<dir>` one of `run`'s
+`--dest-root`s. Both options are off by default.
 
 `run` needs the `fetch_service` role. It asks a host only through its policy
 (the built-in ones, or `--policies <dir>` / `USNM_FETCH_POLICIES`), so a URL no

@@ -30,6 +30,16 @@
 //! `<out>/sources-<tag>.jsonl` ([`SourceLine`]); the sidecar is the same as
 //! for LoC's.
 //!
+//! **The fetch queue** ([`Options::queue`], off by default; #1413): a
+//! full-size JP2 the batch places, which neither LoC's bucket nor a mirror
+//! has, is not asked of LoC's storage service. A job for it
+//! ([`QueueJob`]) is appended to a file for `usnm-ocr-worker fetch add`,
+//! and the page is counted in the status's `queued_for_fetch` and left for
+//! a later run. That run reads the file the queue's fetcher staged before
+//! it asks anyone else, checks it against the bag's md5, records it as a
+//! mirror's with source `queue` (`fetched_queue`), and removes the staged
+//! file once the scan and its sidecar are written.
+//!
 //! **LoC's bucket** ([`crate::loc::bucket`], off unless the client is given
 //! it): LoC's own S3 copy of the batches it holds, asked before
 //! `tile.loc.gov` for the bag manifest and the METS (inside the client) and
