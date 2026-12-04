@@ -87,6 +87,12 @@ const OPEN_FILES: u64 = 256;
 /// Where the slot holds the engine's view of the build.
 const ENGINE_DIR: &str = "usnm_engine";
 const TMP_DIR: &str = "usnm_tmp";
+/// In the slot, how the engine ended the page the unit failed ([`engine::EngineFailure`] as
+/// JSON): the unit writes it and the task, which sees only the unit's exit status, reads it
+/// back so that its own last stderr line can carry it (#1869).
+const ENGINE_FAILURE_FILE: &str = "usnm_engine_failure.json";
+/// The most of [`ENGINE_FAILURE_FILE`] the task reads: several times a valid record.
+const MAX_ENGINE_FAILURE: u64 = 8 << 10;
 /// The engine's path, which the unit runs directly on Windows and the `tesseract` link execs on
 /// Unix.
 pub(crate) const REAL_TESSERACT_ENV: &str = "USNM_TESSERACT_REAL";
@@ -584,6 +590,8 @@ fn supervise(
         if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
             return Ok(Ended::Stopped(reason));
         }
+        // One left by a unit that was killed says nothing about the unit started now.
+        let _ = std::fs::remove_file(work.join(ENGINE_FAILURE_FILE));
         let mut child = start()?;
         control.set_child_pgid(Some(child.id()));
         loop {
@@ -592,11 +600,25 @@ fn supervise(
                 if let Some(reason) = control.should_exit() {
                     return Ok(Ended::Stopped(reason));
                 }
-                if status.code() == Some(i32::from(CPU_LIMIT_EXIT)) {
-                    return Err(anyhow::Error::new(CpuLimit { secs: cpu_secs }));
+                if status.success() {
+                    return Ok(Ended::Finished);
                 }
-                ensure!(status.success(), "the unit failed: {status}");
-                return Ok(Ended::Finished);
+                let failure = take_engine_failure(work);
+                if status.code() == Some(i32::from(CPU_LIMIT_EXIT)) {
+                    // The status alone says the engine ran out of time, whatever the unit
+                    // managed to leave.
+                    let failure = failure.unwrap_or_else(|| engine::EngineFailure {
+                        class: "timeout".into(),
+                        exit_status: None,
+                        signal: None,
+                        stderr_tail: None,
+                    });
+                    return Err(anyhow::Error::new(CpuLimit {
+                        secs: cpu_secs,
+                        failure: Some(failure),
+                    }));
+                }
+                return Err(anyhow::Error::new(UnitFailed { status, failure }));
             }
             if let Some(reason) = control.should_exit() {
                 kill_group(&mut child)?;
@@ -627,12 +649,69 @@ pub const CPU_LIMIT_EXIT: u8 = 117;
 #[error("too slow: SIGXCPU at timeout_secs {secs}")]
 pub struct CpuLimit {
     pub secs: u64,
+    /// How the engine ended, which this error stands in for: kept so the last stderr line can
+    /// still say it (#1869).
+    pub failure: Option<engine::EngineFailure>,
 }
 
-/// The last line of the unit's stderr for `error` when the engine failed the page: how it
-/// ended, as [`usnm_ocr_worker::engine::EngineFailure::line`] writes it (#1869).
+/// The unit, the task's child, failed. `failure` is how the engine ended when the unit left
+/// that in [`ENGINE_FAILURE_FILE`]; a unit that failed for another reason leaves none.
+#[derive(Debug, thiserror::Error)]
+#[error("the unit failed: {status}")]
+pub struct UnitFailed {
+    pub status: std::process::ExitStatus,
+    pub failure: Option<engine::EngineFailure>,
+}
+
+/// How the engine ended the page behind `error`, if the engine failed it: read from the
+/// engine's own error in the unit, and from what the unit left for the task
+/// ([`CpuLimit::failure`], [`UnitFailed::failure`]).
+fn engine_failure(error: &anyhow::Error) -> Option<engine::EngineFailure> {
+    engine::EngineFailure::from_error(error).or_else(|| {
+        error.chain().find_map(|cause| {
+            if let Some(limit) = cause.downcast_ref::<CpuLimit>() {
+                return limit.failure.clone();
+            }
+            cause.downcast_ref::<UnitFailed>()?.failure.clone()
+        })
+    })
+}
+
+/// The last line of stderr for `error` when the engine failed the page: how it ended, as
+/// [`usnm_ocr_worker::engine::EngineFailure::line`] writes it (#1869). The unit and the task
+/// that started it each end their stderr with it, so it is last whichever wrote last.
 pub fn engine_failure_line(error: &anyhow::Error) -> Option<String> {
-    usnm_ocr_worker::engine::EngineFailure::from_error(error).map(|failure| failure.line())
+    engine_failure(error).map(|failure| failure.line())
+}
+
+/// Leaves how the engine ended in the slot `work` for the task to read back. Best effort: a
+/// unit that can't write it still fails with its own status.
+fn leave_engine_failure(work: &Path, error: &anyhow::Error) {
+    if let Some(failure) = engine_failure(error) {
+        if let Ok(json) = serde_json::to_vec(&failure) {
+            let _ = write_atomic(&work.join(ENGINE_FAILURE_FILE), &json);
+        }
+    }
+}
+
+/// What the unit left in the slot `work` with [`leave_engine_failure`], removed. None when it
+/// left nothing, or something that is not a valid record of a worker's class.
+fn take_engine_failure(work: &Path) -> Option<engine::EngineFailure> {
+    use std::io::Read as _;
+    let path = work.join(ENGINE_FAILURE_FILE);
+    let mut json = Vec::new();
+    let read = std::fs::File::open(&path).and_then(|file| {
+        file.take(MAX_ENGINE_FAILURE + 1)
+            .read_to_end(&mut json)
+            .map(|_| ())
+    });
+    let _ = std::fs::remove_file(&path);
+    read.ok()?;
+    if json.len() as u64 > MAX_ENGINE_FAILURE {
+        return None;
+    }
+    let failure: engine::EngineFailure = serde_json::from_slice(&json).ok()?;
+    (failure.is_valid() && failure.class != "no_output").then_some(failure)
 }
 
 /// The status the process exits with for `error`: [`CPU_LIMIT_EXIT`] when it is a
@@ -650,7 +729,8 @@ pub fn exit_code(error: &anyhow::Error) -> u8 {
 fn classify_unit_error(error: anyhow::Error, secs: Option<u64>) -> anyhow::Error {
     match secs {
         Some(secs) if usnm_ocr_worker::engine::exited_cpu_limit(&error) => {
-            anyhow::Error::new(CpuLimit { secs }).context(format!("{error:#}"))
+            let failure = engine::EngineFailure::from_error(&error);
+            anyhow::Error::new(CpuLimit { secs, failure }).context(format!("{error:#}"))
         }
         _ => error,
     }
@@ -779,9 +859,11 @@ pub async fn run_unit(work: &Path) -> anyhow::Result<()> {
     let secs = std::env::var(CPU_DEADLINE_ENV)
         .ok()
         .and_then(|secs| secs.parse().ok());
-    crate::worker::run(work)
-        .await
-        .map_err(|error| classify_unit_error(error, secs))
+    crate::worker::run(work).await.map_err(|error| {
+        let error = classify_unit_error(error, secs);
+        leave_engine_failure(work, &error);
+        error
+    })
 }
 
 #[cfg(unix)]
