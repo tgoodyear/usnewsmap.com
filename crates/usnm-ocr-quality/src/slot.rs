@@ -167,8 +167,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Normalizes early NDNP ALTO 1.x files (`http://schema.ccs-gmbh.com/ALTO`)
-/// to the LoC ALTO v2 namespace (`http://www.loc.gov/standards/alto/ns-v2#`)
-/// so `usnm_alto::check` and `usnm_alto::parse` accept 2008-era NDNP batches.
+/// to the LoC ALTO v2 namespace (`http://www.loc.gov/standards/alto/ns-v2#`).
+/// `usnm_alto` reads the CCS namespace itself since #2169, so parsing no
+/// longer needs this. It stays for the bytes: quality staging writes the
+/// normalized file into the unit that hosts receive and records its hash, and
+/// pages already staged must keep the same bytes.
 pub fn normalize_alto_ns(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     const CCS_NS: &[u8] = b"http://schema.ccs-gmbh.com/ALTO";
     const V2_NS: &[u8] = b"http://www.loc.gov/standards/alto/ns-v2#";
@@ -193,12 +196,11 @@ pub fn normalize_alto_ns(xml: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// scales it, so the units never matter.
 pub fn parse_alto(xml: &[u8], width: f64, height: f64) -> anyhow::Result<Page> {
     ensure!(width > 0.0 && height > 0.0, "page has no size");
-    let xml = normalize_alto_ns(xml);
     let opts = ParseOptions::default();
-    let mut page = match usnm_alto::parse(&xml, &opts) {
+    let mut page = match usnm_alto::parse(xml, &opts) {
         Ok(p) => p,
         Err(ParseError::NeedsDpi(_)) => usnm_alto::parse(
-            &xml,
+            xml,
             &ParseOptions {
                 dpi: Some(1200.0),
                 ..opts
@@ -1154,6 +1156,28 @@ fn run_slot_with_mode(work: &Path, native_lifecycle: bool) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Early NDNP ALTO 1.x reads without the namespace rewrite, and to the same page as with it
+    /// (#2169).
+    #[test]
+    fn parse_alto_reads_the_ccs_namespace_itself() {
+        let ccs = br#"<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://schema.ccs-gmbh.com/ALTO">
+<Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
+<Layout><Page ID="P1" HEIGHT="8000" WIDTH="4000" PHYSICAL_IMG_NR="1"><PrintSpace>
+<TextBlock ID="TB1" HPOS="400" VPOS="400" WIDTH="3200" HEIGHT="400">
+<TextLine ID="TL1" HPOS="400" VPOS="400" WIDTH="3200" HEIGHT="160"><String CONTENT="EVENING" HPOS="400" VPOS="400" WIDTH="1200" HEIGHT="160"/><SP/><String CONTENT="TIMES." HPOS="1700" VPOS="400" WIDTH="1200" HEIGHT="160"/></TextLine>
+</TextBlock>
+</PrintSpace></Page></Layout></alto>"#;
+        let direct = parse_alto(ccs, 1000.0, 2000.0).unwrap();
+        assert_eq!((direct.width, direct.height), (1000.0, 2000.0));
+        let word = &direct.blocks[0].lines[0].words[0];
+        assert_eq!(word.text, "EVENING");
+        assert_eq!(word.rect, usnm_alto::Rect::new(100.0, 100.0, 400.0, 140.0));
+        let rewritten = normalize_alto_ns(ccs);
+        assert!(matches!(rewritten, std::borrow::Cow::Owned(_)));
+        assert_eq!(parse_alto(&rewritten, 1000.0, 2000.0).unwrap(), direct);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TestDir(PathBuf);

@@ -35,11 +35,11 @@ if [[ -n $local_image ]]; then
   image="$name-source"
 fi
 echo "full fixture server image: $source_id"
-docker build --platform linux/amd64 --memory 1536m -f boinc/scripts/db-tls/FullContainerfile \
+scripts/ci/registry-retry.sh docker build --platform linux/amd64 --memory 1536m -f boinc/scripts/db-tls/FullContainerfile \
   --build-arg SERVER_IMAGE="$image" -t "$tag" .
 # A native private DB avoids emulating InnoDB on ARM; neither container has
 # ingress/egress. The reviewed BOINC runtime remains amd64 and unmodified.
-docker build -f boinc/scripts/db-tls/Containerfile -t "$tag-db" .
+scripts/ci/registry-retry.sh docker build -f boinc/scripts/db-tls/Containerfile -t "$tag-db" .
 docker volume create "$name-db" >/dev/null
 docker volume create "$name-app" >/dev/null
 docker volume create "$name-keys" >/dev/null

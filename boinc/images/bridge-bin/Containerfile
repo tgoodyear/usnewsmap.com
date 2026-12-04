@@ -5,7 +5,7 @@
 # tag is missing; the bridge image copies it out.
 #
 #   docker build -f boinc/images/bridge-bin/Containerfile .   (context: the repository)
-FROM mirror.gcr.io/library/rust:1-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
+FROM ghcr.io/tgoodyear/mirror/rust:1-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
 ARG BUILD_JOBS=2
 WORKDIR /src
 COPY . .
