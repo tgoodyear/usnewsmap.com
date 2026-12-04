@@ -259,6 +259,18 @@ class TargetedStrandedTests(unittest.TestCase):
         self.assertEqual(S.cancel(db, "usnm_x")[0], True)
         self.assertTrue(any("UPDATE result" in sql for sql in db.cur.sql))
 
+    def test_the_database_config_follows_the_project_unless_one_is_named(self):
+        seen = []
+        kept, S.run = S.run, lambda args: seen.append(args.config) or 0
+        try:
+            S.main(["plan"])
+            S.main(["settle", "--project", "/project/other"])
+            S.main(["settle", "--project", "/project/other", "--config", "/tmp/c.xml"])
+        finally:
+            S.run = kept
+        self.assertEqual(seen, [f"{S.DEFAULT_PROJECT}/config.xml",
+                                "/project/other/config.xml", "/tmp/c.xml"])
+
     def test_a_file_that_is_not_the_list_is_never_overwritten(self):
         path = self.dir / "list.json"
         path.write_text(json.dumps({"schema": 1, "pages": {}}))

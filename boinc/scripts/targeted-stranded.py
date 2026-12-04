@@ -365,8 +365,9 @@ def main(argv=None):
                        help="least age at which a unit with no result is stranded, when its "
                             "delay_bound is shorter (default 6)")
         p.add_argument("--handoff", default=DEFAULT_HANDOFF, help="the bridge's journals")
-        p.add_argument("--project", default=DEFAULT_PROJECT)
-        p.add_argument("--config", default=f"{DEFAULT_PROJECT}/config.xml")
+        p.add_argument("--project", default=DEFAULT_PROJECT,
+                       help=f"the project directory whose config.xml names the database (default {DEFAULT_PROJECT})")
+        p.add_argument("--config", help="the project config to read instead of <project>/config.xml")
         p.add_argument("--db-ca", default="/usr/local/share/usnm/mysql-ca.pem")
         p.add_argument("--db-defaults", default="/usr/local/share/usnm/mysql-tls.cnf")
         if name == "settle":
@@ -385,6 +386,8 @@ def main(argv=None):
         parser.error("--stale-hours is not negative")
     if args.command == "settle" and args.late_result_wait_secs < 0:
         parser.error("--late-result-wait-secs is not negative")
+    if args.command != "count" and args.config is None:
+        args.config = f"{args.project}/config.xml"
     return run(args)
 
 
