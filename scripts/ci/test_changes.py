@@ -856,7 +856,7 @@ class BuildInputs(unittest.TestCase):
             (["crates/usnm-api/src/main.rs"], api),
             (["docker/Dockerfile.api"], api),
             (["crates/usnm-ingest/src/lib.rs"], ingest),
-            (["crates/usnm-ocr-route/src/lib.rs"], ingest),
+            (["crates/usnm-ocr-route/src/lib.rs"], ["api", "ingest"]),
             (["infra/quickwit-image.json"], ingest),
             (["docker/Dockerfile.ingest"], ingest),
             (["ocr/ja-ocr/jaocr.py"], ja_ocr),
