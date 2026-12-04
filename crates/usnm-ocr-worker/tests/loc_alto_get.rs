@@ -64,4 +64,17 @@ fn stdout_is_the_page_and_nothing_else() {
     assert!(!none.status.success());
     assert!(none.stdout.is_empty());
     assert!(String::from_utf8_lossy(&none.stderr).contains("doesn't hold"));
+
+    // An index that isn't in an `index` directory: no packs are looked for beside it.
+    let copy = out.join("t1.idx");
+    std::fs::copy(out.join("index/t1.idx"), &copy).unwrap();
+    let moved = Command::new(env!("CARGO_BIN_EXE_usnm-ocr-worker"))
+        .args(["loc-alto-get", "--index"])
+        .arg(&copy)
+        .args(["--doc-id", "sn1_1900-01-02_ed-1_seq-1"])
+        .output()
+        .unwrap();
+    assert!(!moved.status.success());
+    assert!(moved.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&moved.stderr).contains("<out>/index/<label>.idx"));
 }

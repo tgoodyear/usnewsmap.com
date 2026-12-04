@@ -1419,11 +1419,12 @@ fn stop_signal() -> watch::Receiver<bool> {
 /// `loc-alto-get`: one page's ALTO from the packs, to stdout and nothing else there.
 fn loc_alto_get(index: &std::path::Path, doc_id: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    let packs = index
-        .parent()
-        .and_then(std::path::Path::parent)
-        .map(|out| out.join("packs"))
-        .ok_or_else(|| anyhow::anyhow!("--index is `<out>/index/<label>.idx`"))?;
+    let packs = usnm_store::pack::packs_dir_of(index).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--index: `{}` isn't `<out>/index/<label>.idx`",
+            index.display()
+        )
+    })?;
     let found = usnm_store::pack::PackIndex::open(index, &packs)?.get(
         doc_id,
         usnm_ocr_worker::loc_alto_pack::MAX_PAGE_BYTES as usize,
