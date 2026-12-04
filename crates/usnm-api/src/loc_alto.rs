@@ -119,7 +119,13 @@ mod tests {
 
     #[test]
     fn an_index_outside_an_index_directory_is_refused() {
-        for path in ["x.idx", "out/x.idx", "out/other/x.idx", "out/index/x.json", "out/index"] {
+        for path in [
+            "x.idx",
+            "out/x.idx",
+            "out/other/x.idx",
+            "out/index/x.json",
+            "out/index",
+        ] {
             let e = open(Path::new(path)).unwrap_err();
             assert!(e.contains("<out>/index/<label>.idx"), "{path}: {e}");
         }

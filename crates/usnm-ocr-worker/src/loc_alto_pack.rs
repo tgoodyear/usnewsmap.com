@@ -1052,8 +1052,14 @@ mod tests {
 
     #[test]
     fn the_listing_keeps_archives_only_and_sorts_them() {
-        let entries = ["b_x_ver02.tar.bz2", "notes.txt", ".a_x_ver01.tar.bz2", "a_x_ver01.tar.bz2", "x.tar.bz2"]
-            .map(|n| Ok(n.into()));
+        let entries = [
+            "b_x_ver02.tar.bz2",
+            "notes.txt",
+            ".a_x_ver01.tar.bz2",
+            "a_x_ver01.tar.bz2",
+            "x.tar.bz2",
+        ]
+        .map(|n| Ok(n.into()));
         assert_eq!(
             archive_names(Path::new("in"), entries.into_iter()).unwrap(),
             ["a_x_ver01.tar.bz2", "b_x_ver02.tar.bz2"]
