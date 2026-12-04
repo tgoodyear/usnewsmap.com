@@ -1230,9 +1230,41 @@ fn stop_signal() -> watch::Receiver<bool> {
     rx
 }
 
+/// `loc-alto-get`: one page's ALTO from the packs, to stdout and nothing else there.
+fn loc_alto_get(index: &std::path::Path, doc_id: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    let packs = index
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|out| out.join("packs"))
+        .ok_or_else(|| anyhow::anyhow!("--index is `<out>/index/<label>.idx`"))?;
+    let found = usnm_store::pack::PackIndex::open(index, &packs)?.get(
+        doc_id,
+        usnm_ocr_worker::loc_alto_pack::MAX_PAGE_BYTES as usize,
+    )?;
+    let Some((_, xml)) = found else {
+        anyhow::bail!("the index doesn't hold `{doc_id}`");
+    };
+    let mut out = std::io::stdout().lock();
+    out.write_all(&xml)?;
+    out.flush()?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    // `loc-alto-get` writes a page to stdout, which is also where the log goes, at start and
+    // at shutdown. It runs with no log subscriber and no telemetry, and reports to stderr.
+    if let Command::LocAltoGet { index, doc_id } = &cli.command {
+        return match loc_alto_get(index, doc_id) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("usnm-ocr-worker loc-alto-get: {e:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // `run` reports as its node; with no connection string, logs only.
     let node = match &cli.command {
         Command::Run { node_id, .. } if check_node_id(node_id).is_ok() => Some(node_id.as_str()),
@@ -1857,24 +1889,8 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             anyhow::ensure!(!s.stopped_low_disk, "stopped: too little disk free");
             Ok(())
         }
-        Command::LocAltoGet { index, doc_id } => {
-            use std::io::Write;
-            let packs = index
-                .parent()
-                .and_then(std::path::Path::parent)
-                .map(|out| out.join("packs"))
-                .ok_or_else(|| anyhow::anyhow!("--index is `<out>/index/<label>.idx`"))?;
-            let found = usnm_store::pack::PackIndex::open(&index, &packs)?.get(
-                &doc_id,
-                usnm_ocr_worker::loc_alto_pack::MAX_PAGE_BYTES as usize,
-            )?;
-            // Nothing is logged here: the log goes to stdout, where the page goes.
-            let Some((_, xml)) = found else {
-                anyhow::bail!("the index doesn't hold `{doc_id}`");
-            };
-            std::io::stdout().write_all(&xml)?;
-            Ok(())
-        }
+        // `main` answers this one before the log is set up.
+        Command::LocAltoGet { index, doc_id } => loc_alto_get(&index, &doc_id),
         Command::LocSoftware {
             archives,
             out,

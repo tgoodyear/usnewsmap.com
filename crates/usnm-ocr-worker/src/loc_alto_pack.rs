@@ -14,8 +14,8 @@
 //! it is refused.
 //!
 //! A page whose ALTO has no word is packed and marked ([`KIND_LOC_ALTO_NO_WORDS`]); a page
-//! whose ALTO breaks before its first word, or is over [`MAX_PAGE_BYTES`], is left out and
-//! counted. Pages the archives don't hold at all are counted as absent when `--expect` lists
+//! whose ALTO breaks before its first word (an empty or cut-off file included), or is over
+//! [`MAX_PAGE_BYTES`], is left out and counted. Pages the archives don't hold at all are counted as absent when `--expect` lists
 //! the pages to look for. None of these fails the run.
 
 use std::collections::HashSet;
@@ -64,16 +64,29 @@ pub struct PackSummary {
     pub zstd_level: i32,
 }
 
-/// Whether the ALTO has a `String` element. Stops at the first one.
-pub fn has_words(xml: &[u8]) -> Result<bool, quick_xml::Error> {
+/// Whether the ALTO has a `String` element. Stops at the first one. A file with none is
+/// wordless only if it is a whole document, a root element opened and closed: an empty or
+/// cut-off file is an error.
+pub fn has_words(xml: &[u8]) -> anyhow::Result<bool> {
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
+    let (mut depth, mut root) = (0usize, false);
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "String" => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"String" => {
                 return Ok(true)
             }
-            Event::Eof => return Ok(false),
+            Event::Start(_) => {
+                root = true;
+                depth += 1;
+            }
+            Event::Empty(_) => root = true,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            Event::Eof => {
+                anyhow::ensure!(root, "no XML element");
+                anyhow::ensure!(depth == 0, "the XML ends inside an element");
+                return Ok(false);
+            }
             _ => {}
         }
         buf.clear();
@@ -290,6 +303,9 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         ..Summary::default()
     };
     let mut jobs = Vec::new();
+    // Archives whose pack isn't of the archive as it is now, or can't be read: no label
+    // covers such a pack.
+    let mut rejected: HashSet<&str> = HashSet::new();
     for name in &names {
         let stem = name.trim_end_matches(".tar.bz2");
         let pack = packs.join(pack_name(stem));
@@ -300,11 +316,13 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
                 Ok((p, _, _)) => {
                     s.failed += 1;
                     s.changed += 1;
+                    rejected.insert(name.as_str());
                     tracing::error!(archive = %name, packed = p.archive_bytes, now = size,
                         "the archive changed since it was packed; its pack is left as it is");
                 }
                 Err(e) => {
                     s.failed += 1;
+                    rejected.insert(name.as_str());
                     tracing::error!(archive = %name, error = %format!("{e:#}"),
                         "the pack can't be read; it is left as it is");
                 }
@@ -359,7 +377,7 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
         if missing > 0 && !opts.allow_partial {
             s.index = Some(format!("not written: {missing} archives have no pack"));
         } else {
-            let (state, manifest) = write_label(opts, &packs, label, &names)?;
+            let (state, manifest) = write_label(opts, &packs, label, &names, &rejected)?;
             s.index = Some(state.to_owned());
             s.manifest = Some(manifest);
         }
@@ -368,12 +386,14 @@ pub fn run(opts: &Options) -> anyhow::Result<Summary> {
 }
 
 /// Writes `<out>/index/<label>.idx`, `.absent.txt` (with `--expect`) and `.json`, the manifest
-/// last. If the manifest is already there, it must be of the same packs.
+/// last. If the manifest is already there, it must be of the same packs. The packs of the
+/// `rejected` archives are left out, so a label written without them is not `complete`.
 fn write_label(
     opts: &Options,
     packs: &Path,
     label: &str,
     archives: &[String],
+    rejected: &HashSet<&str>,
 ) -> anyhow::Result<(&'static str, Manifest)> {
     let dir = opts.out.join("index");
     std::fs::create_dir_all(&dir)?;
@@ -384,7 +404,7 @@ fn write_label(
     for name in archives {
         let pack = pack_name(name.trim_end_matches(".tar.bz2"));
         let path = packs.join(&pack);
-        if !path.is_file() {
+        if rejected.contains(name.as_str()) || !path.is_file() {
             continue;
         }
         let (sum, bytes, _) = summary_of(&path)?;
@@ -478,13 +498,16 @@ fn write_label(
         pack_bytes,
         index_bytes,
     };
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&json)?;
-    out.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
-    out.write_all(b"\n")?;
-    out.sync_all()?;
+    // As the index: whole under a `.part` name, then linked. A manifest that has its name is
+    // complete, so an interrupted run leaves none and the label can be written again.
+    let part = dir.join(format!(".{label}.json.part"));
+    {
+        let mut out = std::fs::File::create(&part)?;
+        out.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+        out.write_all(b"\n")?;
+        out.sync_all()?;
+    }
+    publish(&part, &json)?;
     Ok(("written", manifest))
 }
 
@@ -536,6 +559,60 @@ mod tests {
         assert!(!has_words(NO_WORDS.as_bytes()).unwrap());
         assert!(has_words(br#"<a:alto xmlns:a="x"><a:String CONTENT="w"/></a:alto>"#).unwrap());
         assert!(has_words(b"<alto><Layout></Wrong></alto>").is_err());
+    }
+
+    #[test]
+    fn a_file_with_no_word_is_wordless_only_when_it_is_a_whole_document() {
+        assert!(!has_words(b"<alto/>").unwrap());
+        for cut in ["", "  \n", "<?xml version=\"1.0\"?>", "<alto><Layout>", "<!-- c -->"] {
+            assert!(has_words(cut.as_bytes()).is_err(), "{cut:?}");
+        }
+        // A word before the cut is still a word: the page is packed as it is.
+        assert!(has_words(b"<alto><String CONTENT=\"w\"/>").unwrap());
+    }
+
+    #[test]
+    fn an_empty_page_is_unreadable_and_absent_not_wordless() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options {
+            expect: Some(dir.path().join("expect.txt")),
+            ..options(dir.path())
+        };
+        std::fs::create_dir(&opts.archives).unwrap();
+        std::fs::write(dir.path().join("expect.txt"), "sn1_1900-01-02_ed-1_seq-1\n").unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", "")],
+        );
+        let m = run(&opts).unwrap().manifest.unwrap();
+        assert_eq!((m.pages, m.no_words, m.unreadable), (0, 0, 1));
+        assert_eq!((m.expected, m.absent), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn a_manifest_left_part_written_does_not_block_its_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        std::fs::create_dir(&opts.archives).unwrap();
+        archive(
+            &opts.archives,
+            "a_x_ver01.tar.bz2",
+            &[("sn1/1900/01/02/ed-1/seq-1/ocr.xml", ALTO)],
+        );
+        // What a run stopped while writing the manifest leaves: an index, and a cut-off
+        // manifest under its `.part` name only.
+        let index = opts.out.join("index");
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(index.join("t1.idx"), b"half").unwrap();
+        std::fs::write(index.join(".t1.json.part"), b"{\"format\": 1,").unwrap();
+        let s = run(&opts).unwrap();
+        assert_eq!(s.index.as_deref(), Some("written"));
+        let m: Manifest =
+            serde_json::from_slice(&std::fs::read(index.join("t1.json")).unwrap()).unwrap();
+        assert_eq!(Some(m), s.manifest);
+        assert!(!index.join(".t1.json.part").exists());
+        assert_eq!(run(&opts).unwrap().index.as_deref(), Some("already"));
     }
 
     #[test]
@@ -696,6 +773,20 @@ mod tests {
         .unwrap();
         assert_eq!((s.packed, s.failed, s.changed), (0, 1, 1));
         assert_eq!(std::fs::read(&pack).unwrap(), before);
+        // No label covers the stale pack, with or without --allow-partial.
+        let s = run(&opts).unwrap();
+        assert_eq!(
+            s.index.as_deref(),
+            Some("not written: 1 archives have no pack")
+        );
+        let s = run(&Options {
+            allow_partial: true,
+            ..opts.clone()
+        })
+        .unwrap();
+        assert_eq!((s.failed, s.changed), (1, 1));
+        let m = s.manifest.unwrap();
+        assert_eq!((m.complete, m.archives, m.packs, m.pages), (false, 1, 0, 0));
     }
 
     #[test]
