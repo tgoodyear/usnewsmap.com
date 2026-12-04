@@ -10,17 +10,17 @@ Work item 3 of [#1438](https://github.com/tgoodyear/usnewsmap.com/issues/1438): 
 
 **Answer.**
 
-- On a seeded sample of 1,166 scored Tesseract re-read pages (`ocr-local`), 46.7% (95% limits 42.5 to 50.9) of LoC's words have a word of ours on the same spot at IoU 0.5, and 47.0% (43.6 to 50.3) of those pairs carry the same text. These pages were chosen for re-reading because LoC's text looked damaged, so low agreement is expected and says nothing about which reading is right.
-- Where both found words, the order agrees: the median page has a Kendall tau of 0.810, and 97.5% of matched words that follow each other in LoC's file also follow each other in ours.
+- On a seeded sample of 1,178 Tesseract re-read pages (`ocr-local`), 47.3% (95% limits 43.3 to 51.4) of LoC's words have a word of ours on the same spot at IoU 0.5, and 47.6% (44.2 to 51.2) of those pairs carry the same text. These pages were chosen for re-reading because LoC's text looked damaged, so low agreement is expected and says nothing about which reading is right.
+- Where both found words, the order agrees: the median page has a Kendall tau of 0.812, and 97.6% of matched words that follow each other in LoC's file also follow each other in ours.
 - The Japanese pages (`ocr-ja`) can't be scored this way. Our Japanese ALTO has one box per vertical line and LoC's has one per word, so 1.8% of LoC's words match and the figure measures the difference in units, not the readings.
 - On the 10 gold pages (`en-as`), Tesseract and LoC agree far more: 82.7% (69.2 to 93.2) of LoC's words matched at IoU 0.5, 82.6% of them with the same text. Against the human transcriptions, LoC's ALTO has a CER (character error rate) of 7.7% over the 507 crops and a whole-page Tesseract reading clipped to the same crops has 8.9%.
 - The threshold matters for the matched share and little for the text. On the gold pages the matched share of LoC's words is 93.4%, 82.7% and 66.2% at 0.3, 0.5 and 0.7, while the same-text share among matched words stays at 81.7%, 82.6% and 83.1%. So on those pages most pairs that 0.5 drops and 0.3 keeps are the same word with boxes of different tightness. The threshold stays the maintainer's decision; this run does not change the default.
 
 **What it means.**
 
-- `alto-position` works on production pages: 1,366 of 1,378 sampled pages scored, and the 12 that did not are one tool gap (below).
+- `alto-position` works on production pages: all 1,378 sampled pages scored. The first scoring left out 12 pages whose LoC files are in the CCS namespace; they were scored in a second pass (below).
 - The matched share is not a quality measure for the re-read campaign. It mixes box tightness, missed regions and real disagreement, and LoC is not the reference.
-- Still open: LoC ALTO in the CCS namespace is refused; line-level ALTO needs its own comparison; the gold pages have no production ALTO; this is a sample, not every page with both readings.
+- Still open: line-level ALTO needs its own comparison; the gold pages have no production ALTO; this is a sample, not every page with both readings.
 
 ## Data and method
 
@@ -29,7 +29,7 @@ Work item 3 of [#1438](https://github.com/tgoodyear/usnewsmap.com/issues/1438): 
 | Input                        | Version                                                                                                                                                                                                                                                                                                                          |
 | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Code                         | commit `f1ff1232` of this branch (main at `e9c0f677` plus `--min-iou`), rustc 1.100.1                                                                                                                                                                                                                                            |
-| `usnm-ocr-survey` binary     | SHA-256 `4138d19b6591891af25b5090355664ce98f0a8cabe674d119fe528ed66ee7362`                                                                                                                                                                                                                                                       |
+| `usnm-ocr-survey` binary     | SHA-256 `4138d19b6591891af25b5090355664ce98f0a8cabe674d119fe528ed66ee7362`; second scoring: commit `998ceca2`, SHA-256 `58b41c5607b73ee728ad410292bf4274cdb162f8b717cdde0aa65d97be8b5f20`                                                                                                                                                                                                                                                       |
 | `usnm-ocr-worker` binary     | SHA-256 `b714c23da96a2840957da1254b184257ade510b3e4d0b460a236e677c6964a25`                                                                                                                                                                                                                                                       |
 | Our ALTO                     | `curated/ocr-local/alto` and `curated/ocr-ja/alto` in the lake, as they stood on 2 Dec 2026                                                                                                                                                                                                                                      |
 | LoC's ALTO                   | the bulk OCR archives (`<batch>.tar.bz2`), 3,016 archives                                                                                                                                                                                                                                                                        |
@@ -83,18 +83,18 @@ Agreement, not accuracy. The row in bold is the primary threshold.
 
 | Pages       | Least IoU | Pages scored |  LoC words matched |  Our words matched |          Same text | CER in matched words |            Position WER | Median Kendall tau | Median adjacent in order | Text-order CER |
 | ----------- | --------- | -----------: | -----------------: | -----------------: | -----------------: | -------------------: | ----------------------: | -----------------: | -----------------------: | -------------: |
-| `ocr-local` | **0.5**   |        1,166 | 46.7% (42.5 to 50.9) | 56.2% (52.1 to 60.2) | 47.0% (43.6 to 50.3) | 30.6% (27.6 to 33.6) | 114.4% (109.0 to 120.1) |              0.810 |                    0.975 |          66.0% |
-| `ocr-local` | 0.3       |        1,166 |              58.5% |              70.5% |              40.6% |                38.3% |                  100.7% |              0.804 |                    0.968 |          66.0% |
-| `ocr-local` | 0.7       |        1,166 |              37.1% |              44.6% |              52.7% |                25.6% |                  126.4% |              0.822 |                    0.974 |          66.0% |
+| `ocr-local` | **0.5**   |        1,178 | 47.3% (43.3 to 51.4) | 56.8% (52.7 to 60.6) | 47.6% (44.2 to 51.2) | 30.1% (27.1 to 33.1) | 113.5% (107.8 to 119.0) |              0.812 |                    0.976 |          65.4% |
+| `ocr-local` | 0.3       |        1,178 |              59.0% |              70.8% |              41.3% |                37.8% |                  100.0% |              0.807 |                    0.969 |          65.4% |
+| `ocr-local` | 0.7       |        1,178 |              37.7% |              45.3% |              53.3% |                25.2% |                  125.4% |              0.825 |                    0.974 |          65.4% |
 | `ocr-ja`    | **0.5**   |          200 |   1.8% (1.2 to 2.6) |   1.5% (0.9 to 2.3) | 12.2% (5.0 to 21.3) | 76.1% (65.3 to 86.3) | 216.2% (180.5 to 291.9) |              0.782 |                    0.800 |         286.7% |
 | `ocr-ja`    | 0.3       |          200 |               6.8% |               5.8% |               3.3% |               122.3% |                  211.2% |              0.757 |                    0.799 |         286.7% |
 | `ocr-ja`    | 0.7       |          200 |               0.6% |               0.5% |              35.8% |                47.2% |                  217.4% |              0.756 |                    0.764 |         286.7% |
 
-`ocr-local`: 6,748,066 words of LoC's and 5,601,993 of ours on the scored pages. Pages differ widely: the share of LoC's words matched at 0.5 is 7.4%, 22.5%, 47.8%, 68.3% and 82.2% at the 10th, 25th, 50th, 75th and 90th percentile of pages.
+`ocr-local`: 6,846,602 words of LoC's and 5,702,813 of ours on the scored pages. Pages differ widely: the share of LoC's words matched at 0.5 is 7.5%, 22.7%, 48.4%, 68.8% and 83.3% at the 10th, 25th, 50th, 75th and 90th percentile of pages.
 
 `ocr-ja`: 30,461 words of LoC's and 36,011 boxes of ours. A box of ours is a whole vertical line (for example 192 by 2,516 pixels), so it can't reach IoU 0.5 with a word. These rows are kept to show that, and should not be read as agreement between the readings.
 
-**Not scored.** 12 `ocr-local` pages, all from one draw (title `sn90059522`, 1884 to 1885). LoC's files for them use the namespace `http://schema.ccs-gmbh.com/ALTO`, and the reader refuses a root that is not in an ALTO namespace it knows.
+**Not scored.** None. The first scoring refused 12 `ocr-local` pages, all from one draw (title `sn90059522`, 1884 to 1885): LoC's files for them use the namespace `http://schema.ccs-gmbh.com/ALTO`, which the reader did not accept then. It does since [#2276](https://github.com/tgoodyear/usnewsmap.com/pull/2276). The `score` step was run again on 4 Dec 2026 with the reader built at commit `998ceca2` of this branch, which has that change, on the same selection and the same extracted files. The 12 pages scored, and the rows of the other 1,366 pages came out identical to the first scoring at all three thresholds. The `ocr-local` figures in this report are from the second scoring, over all 1,178 pages; with the 12 pages left out the matched share of LoC's words at 0.5 was 46.7% (42.5 to 50.9).
 
 **Is the frame the same?** A check outside the tool, on the `ocr-local` sample: the page aspect ratio of LoC's file and ours is within 1% on 98% of pages. On 145 pages, the median offset from a LoC word to the nearest word of ours is between −0.05 and 0.02 LoC word heights across and between 0.00 and 0.04 down (10th to 90th percentile of pages), so there is no steady shift. The median word box of LoC's is between 0.82 and 1.45 times the height of ours, and between 0.79 and 1.28 times the width. The script for this check is not in the repository.
 
@@ -127,7 +127,7 @@ LoC's row reproduces the LoC column published for `en-as` (7.71%, 19.16%, median
 - **Not a random sample of the corpus.** `ocr-local` holds the pages the re-read campaign has reached, worst first by LoC's damage rate ([#1415](https://github.com/tgoodyear/usnewsmap.com/issues/1415)). Agreement on the rest of the corpus may be higher; this run can't say.
 - **Agreement is not accuracy.** A word of ours with no partner may be a region LoC missed, or the reverse. Only the gold crops say which reading is closer to the print, and they are 10 English pages.
 - **Japanese.** Line boxes against word boxes; the rows are not usable. A comparison of lines, or of characters inside lines, is needed.
-- **CCS namespace.** 12 pages refused. The share of LoC's archives that use this namespace is not known from this run.
+- **CCS namespace.** 12 sampled pages have LoC files in this namespace. The share of LoC's archives that use it is not known from this run.
 - **Gold pages are not production output.** Same engine, run on the dev node on the set's JPEGs.
 - **Greedy matching.** Each word takes its best free partner; a word LoC split in two and we read as one gives at most one match.
 - **`en-op`** (frozen 12 Nov, 18 pages) was not run: the plan names the newest frozen set only.
