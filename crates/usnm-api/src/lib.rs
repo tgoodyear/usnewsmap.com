@@ -373,6 +373,8 @@ pub fn v1_routes() -> Vec<(&'static str, MethodRouter<Arc<AppState>>)> {
         ("/versions", get(routes::versions)),
         ("/openapi.json", get(openapi::openapi)),
         ("/pages/{doc_id}/layout", get(routes::layout)),
+        ("/pages/{doc_id}/alto", get(routes::page_alto)),
+        ("/pages/{doc_id}/words", get(routes::page_words)),
         ("/beacon", post(routes::beacon)),
         ("/search-report", post(routes::search_report)),
         ("/word-feedback", post(routes::word_feedback)),
@@ -388,7 +390,13 @@ pub fn app(state: Arc<AppState>) -> Router {
         .collect();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET]);
+        .allow_methods([Method::GET])
+        // A page's text says where it came from in these (#1907).
+        .expose_headers([
+            routes::page_text::RELEASE_HEADER,
+            routes::page_text::SOURCE_HEADER,
+            routes::page_text::ENGINE_HEADER,
+        ]);
 
     let v1 = v1_routes()
         .into_iter()

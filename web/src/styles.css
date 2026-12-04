@@ -2142,6 +2142,26 @@ details.status-error > summary {
   background: #fbfaf6;
   color: #1b1b1b;
 }
+/* The tiled scan (#2088): the viewer fills the box and the word layer is moved over it. */
+.pv-deep {
+  position: relative;
+  height: calc(100vh - 11rem);
+  min-height: 20rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: #d9d6cd;
+}
+.pv-deep__osd {
+  position: absolute;
+  inset: 0;
+}
+.pv-deep__page {
+  background: transparent;
+}
+/* The same look as a faded scan under the words: the paper colour, mostly opaque, over it. */
+.pv--overlay .pv-deep__page {
+  background: rgb(251 250 246 / 65%);
+}
 .pv-scan {
   position: absolute;
   inset: 0;

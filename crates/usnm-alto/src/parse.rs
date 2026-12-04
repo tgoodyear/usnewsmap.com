@@ -38,6 +38,51 @@ impl Default for ParseOptions {
     }
 }
 
+/// The `softwareName` of the `postProcessingStep` a line merge writes (#1621): the stored
+/// file is LoC's page with some lines read again, not a reading of the whole page.
+pub const LINE_MERGE_SOFTWARE: &str = "usnm-boinc line merge";
+
+/// Whether stored ALTO says it is a line merge: its `Description` has a `postProcessingStep`
+/// whose software is [`LINE_MERGE_SOFTWARE`]. The file doesn't say which lines were read
+/// again. `xml` is taken as already checked; one that doesn't read is `false`.
+pub fn is_line_merge(xml: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(xml) else {
+        return false;
+    };
+    let mut reader = quick_xml::Reader::from_str(text);
+    let (mut in_post, mut in_name) = (false, false);
+    let mut name = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                // The steps are in the Description, which comes first.
+                "Layout" => return false,
+                "postProcessingStep" => in_post = true,
+                "softwareName" if in_post => {
+                    in_name = true;
+                    name.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_name => {
+                name.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "postProcessingStep" => in_post = false,
+                "softwareName" if in_name => {
+                    if name.trim() == LINE_MERGE_SOFTWARE {
+                        return true;
+                    }
+                    in_name = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(_) => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum ParseError {
     #[error("ALTO refused: {0}")]
@@ -436,6 +481,34 @@ mod tests {
         let mm = KRAKEN.replace("inch1200", "mm10");
         let p = parse(mm.as_bytes(), &opts).unwrap();
         assert!((p.width - 2400.0 * 300.0 / 254.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_merge_is_told_by_its_post_processing_step() {
+        let doc = |ocr: &str, post: &str, word: &str| {
+            format!(
+                r#"<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit>
+<OCRProcessing ID="OCR_0"><ocrProcessingStep><processingSoftware><softwareName>{ocr}</softwareName></processingSoftware></ocrProcessingStep>{post}</OCRProcessing></Description>
+<Layout><Page ID="p" WIDTH="100" HEIGHT="100"><PrintSpace><TextBlock HPOS="0" VPOS="0" WIDTH="100" HEIGHT="50">
+<TextLine HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"><String CONTENT="{word}" HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"/></TextLine>
+</TextBlock></PrintSpace></Page></Layout></alto>"#
+            )
+        };
+        let post = |name: &str| {
+            format!("<postProcessingStep><processingSoftware><softwareCreator>c</softwareCreator><softwareName>{name}</softwareName></processingSoftware></postProcessingStep>")
+        };
+        let merged = doc("tesseract", &post(LINE_MERGE_SOFTWARE), "a");
+        parse(merged.as_bytes(), &ParseOptions::default()).unwrap();
+        assert!(is_line_merge(merged.as_bytes()));
+        // Another post step, no post step, and the name anywhere else are not a merge.
+        assert!(!is_line_merge(
+            doc("tesseract", &post("deskew"), "a").as_bytes()
+        ));
+        assert!(!is_line_merge(doc("tesseract", "", "a").as_bytes()));
+        assert!(!is_line_merge(
+            doc(LINE_MERGE_SOFTWARE, "", LINE_MERGE_SOFTWARE).as_bytes()
+        ));
+        assert!(!is_line_merge(b"not xml <"));
     }
 
     #[test]

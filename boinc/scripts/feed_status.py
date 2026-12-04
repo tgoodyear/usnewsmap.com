@@ -110,12 +110,19 @@ REPLICA_LAG_S = 5 * 60
 DUMP_MAX_AGE_S = 26 * 3600        # a nightly dump, with two hours of slack
 BINLOG_MAX_AGE_S = 15 * 60        # shipped every 5 minutes
 DRILL_MAX_AGE_S = 35 * 86400      # a monthly drill, with a few days of slack
+# The hand-off root's optional R2 copy (#1898), on only when the config sets "handoff_r2_copy".
+# Its timer runs every 30 minutes and a run may take an hour, so two hours without a finished
+# copy means runs are being missed. One failed copy is retried by the next run: it fires once
+# the last finished copy has stayed a failed one for the hold, which is time and not a count of
+# runs, so it can fire while a retry longer than the hold is still running.
+HANDOFF_R2_MAX_AGE_S = 2 * 3600
+HANDOFF_R2_FAILED_HOLD_S = 45 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
-                "gpu_shortage", "feeder_allocation", "general_admission")),
+                "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy")),
     ("controller", ("controller_tick", "plan_discovery") + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
@@ -453,6 +460,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
         check("feeder_allocation", drift, FEEDER_DRIFT_HOLD_S,
               generation=guard["reason"] + ":" + ",".join(map(str, guard["app_ids"])),
               reason=guard["reason"], app_ids=guard["app_ids"])
+    copy = facts.get("handoff_r2_copy")
+    if copy is not None:
+        handoff_r2_check(check, copy, now)
     admission = facts.get("general_admission")
     if admission is not None:
         # Opt-in (#1715): a class the newest cohort journal left generally admitted that the policy
@@ -515,6 +525,24 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
              "maintenance_failure_at": maintenance_at,
              "collection_elapsed": carried, "archive_runs": archived_runs}
     return document, state
+
+
+def handoff_r2_check(check, copy, now):
+    """handoff_r2_copy (#1898) from the server source's record of the copy's status file. No
+    status file is as bad as an old one, since the check is turned on only with the timer; a
+    file that can't be read, or a server source that doesn't report one, proves nothing."""
+    if copy["status"] == "unknown":
+        missing = copy["reason"] == "status_missing"
+        check("handoff_r2_copy", True if missing else None, generation=copy["reason"], reason=copy["reason"])
+        return
+    age = max(0, now - copy["finished_at"])
+    if age > HANDOFF_R2_MAX_AGE_S:
+        check("handoff_r2_copy", True, generation="copy_stale", reason="copy_stale", seconds=age)
+    elif copy["status"] == "failed":
+        check("handoff_r2_copy", True, HANDOFF_R2_FAILED_HOLD_S, generation="copy_failed", reason="copy_failed",
+              seconds=age)
+    else:
+        check("handoff_r2_copy", False, seconds=age)
 
 
 def db_checks(check, parts, now):

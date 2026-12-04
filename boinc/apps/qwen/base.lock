@@ -1,0 +1,10 @@
+# The apt base of the usnm_qwen image (#1683): the Containerfile's apt-qwen stage, built once from
+# the Ubuntu snapshot by .github/workflows/tesseract-base.yml and published to
+# ghcr.io/tgoodyear/usnm-tesseract-base. One <build argument>=<image>@sha256:<digest> line.
+# scripts/ci/apt-base.sh --app qwen prints it for `--build-arg` and, with --check-label, checks the
+# base's labels against the Containerfile: its SNAPSHOT and the hash of its apt-qwen stage, the
+# install script and LLAMA_DIGEST.
+#
+# An empty value means not pinned yet: the build then installs from the snapshot, as the
+# Containerfile's default does.
+QWEN_BASE=

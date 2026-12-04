@@ -789,12 +789,24 @@ class BuildInputs(unittest.TestCase):
 
     def test_the_native_build_runs_for_its_apt_base_and_the_script_that_reads_it(self):
         # The native build's apt base (#1683): its lock is under boinc/apps/native/, and the script
-        # that reads both locks starts the native build too (boinc-iris.yml isn't selector-gated).
-        for path in ["boinc/apps/native/base.lock", "scripts/ci/apt-base.sh"]:
+        # that reads the locks starts the native build too (boinc-iris.yml isn't selector-gated).
+        on = self.select("boinc/apps/native/base.lock")
+        self.assertIn("boinc_ocr_native", on)
+        self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+        # The script reads the Qwen and Surya locks as well, so it starts those builds too.
+        on = self.select("scripts/ci/apt-base.sh")
+        self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen", "boinc_surya"}, on)
+
+    def test_the_qwen_and_surya_builds_run_for_their_apt_bases(self):
+        # #1683: each lock is under the app's directory; the script that installs both apps' apt
+        # packages from the Ubuntu snapshot starts both builds and nothing else.
+        for path, want in [("boinc/apps/qwen/base.lock", {"boinc_qwen"}),
+                           ("boinc/apps/surya/base.lock", {"boinc_surya"}),
+                           ("boinc/apps/apt-ubuntu-snapshot.sh", {"boinc_qwen", "boinc_surya"})]:
             with self.subTest(path=path):
                 on = self.select(path)
-                self.assertIn("boinc_ocr_native", on)
-                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+                self.assertLessEqual(want, on)
+                self.assertFalse(on & {"boinc_worker", "boinc_ndlocr", "boinc_ocr_native", "image"}, on)
 
     def test_the_native_build_runs_for_the_windows_scripts(self):
         # The Windows job (#1779) builds Tesseract with its own script and smoke-tests with a
@@ -856,7 +868,7 @@ class BuildInputs(unittest.TestCase):
             (["crates/usnm-api/src/main.rs"], api),
             (["docker/Dockerfile.api"], api),
             (["crates/usnm-ingest/src/lib.rs"], ingest),
-            (["crates/usnm-ocr-route/src/lib.rs"], ingest),
+            (["crates/usnm-ocr-route/src/lib.rs"], ["api", "ingest"]),
             (["infra/quickwit-image.json"], ingest),
             (["docker/Dockerfile.ingest"], ingest),
             (["ocr/ja-ocr/jaocr.py"], ja_ocr),

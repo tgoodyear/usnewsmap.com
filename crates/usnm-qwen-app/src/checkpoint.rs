@@ -37,10 +37,16 @@ pub struct QwenCheckpoint {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restart_log: Vec<String>,
     /// Crops the server refused (a 4xx reply, such as a request past the context) or that could
-    /// not be cut, in order: each fails alone and is left out of the readings, so the rest of
+    /// not be cut, in order, and page-mode regions whose reading was over its budget, in the
+    /// order they finished: each fails alone and is left out of the readings, so the rest of
     /// the unit is still read. Counted with the readings for where a resumed task goes on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crop_errors: Vec<String>,
+    /// Completion tokens of the generations whose reading was discarded as over its region's
+    /// budget, by crop id. The text is gone but the GPU made it, so the page's share of the
+    /// unit's GPU time still counts these.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub discarded_tokens: std::collections::BTreeMap<String, u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -69,12 +75,18 @@ impl QwenCheckpoint {
             return None;
         }
         if job.page_mode.is_some() {
-            // Regions finish in any order: each reading must be one of the job's, once.
+            // Regions finish in any order: each reading, and each region that failed alone,
+            // must be one of the job's, once.
             let mut seen = std::collections::BTreeSet::new();
             let known: std::collections::BTreeSet<&str> =
                 job.crops.iter().map(|c| c.id.as_str()).collect();
-            for got in &cp.readings {
-                if !known.contains(got.id.as_str()) || !seen.insert(got.id.as_str()) {
+            for id in cp
+                .readings
+                .iter()
+                .map(|r| r.id.as_str())
+                .chain(cp.crop_errors.iter().map(String::as_str))
+            {
+                if !known.contains(id) || !seen.insert(id) {
                     return None;
                 }
             }
@@ -159,6 +171,7 @@ mod tests {
             run_ms: 0,
             restart_log: vec![],
             crop_errors: errors,
+            discarded_tokens: Default::default(),
         };
         let check = |c: QwenCheckpoint| {
             c.save(tmp.path()).unwrap();
@@ -179,5 +192,39 @@ mod tests {
         )
         .unwrap();
         assert!(QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_mode_checkpoint_keeps_regions_that_failed_alone_in_any_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job = crate::test_support::write_page_unit(tmp.path(), 4, None);
+        let cp = |readings: Vec<Reading>, errors: &[&str]| QwenCheckpoint {
+            v: VERSION,
+            job_id: job.id.clone(),
+            engine: job.engine.clone(),
+            model: "m".into(),
+            device: "cpu".into(),
+            readings,
+            generation_metadata: Default::default(),
+            temporary_exits: 0,
+            llama_restarts: 0,
+            gpu_ms: 0,
+            run_ms: 0,
+            restart_log: vec![],
+            crop_errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+            discarded_tokens: Default::default(),
+        };
+        let check = |c: QwenCheckpoint| {
+            c.save(tmp.path()).unwrap();
+            QwenCheckpoint::load_valid(tmp.path(), &job, "m", "cpu")
+        };
+        // Regions finish in any order, so the last may have failed before the first was read.
+        let ok = check(cp(vec![reading("r001")], &["r003"])).unwrap();
+        assert_eq!(ok.crop_errors, ["r003"]);
+        // A region both read and failed, one failed twice, or one the job does not have.
+        assert!(check(cp(vec![reading("r001")], &["r001"])).is_none());
+        assert!(check(cp(vec![], &["r003", "r003"])).is_none());
+        assert!(check(cp(vec![], &["nope"])).is_none());
     }
 }
