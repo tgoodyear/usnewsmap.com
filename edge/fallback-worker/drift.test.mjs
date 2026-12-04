@@ -181,10 +181,12 @@ test("no access_required means Access is not checked", () => {
 
 /**
  * Replaces `fetch` for one test with Cloudflare API responses that match
- * zone-expected.json. `apps` are the account's Access apps, two to a page, and
- * `policies` maps an app id to its policies. Returns the paths requested.
+ * zone-expected.json. `apps` are the account's Access apps, `perPage` to a page
+ * (two unless given), and `policies` maps an app id to its policies. `info` makes
+ * the app list's `result_info` from the page count and the app count. Returns the
+ * paths requested.
  */
-function mockCloudflare(t, apps, policies) {
+function mockCloudflare(t, apps, policies, { perPage = 2, info = (pages) => ({ total_pages: pages }) } = {}) {
   const s = live();
   const paths = [];
   const results = {
@@ -201,8 +203,8 @@ function mockCloudflare(t, apps, policies) {
     paths.push(path + url.search);
     if (path === "/accounts/a1/access/apps") {
       const page = Number(url.searchParams.get("page"));
-      const result = apps.slice((page - 1) * 2, page * 2);
-      return Response.json({ success: true, result, result_info: { total_pages: Math.ceil(apps.length / 2) } });
+      const result = apps.slice((page - 1) * perPage, page * perPage);
+      return Response.json({ success: true, result, result_info: info(Math.ceil(apps.length / perPage), apps.length) });
     }
     if (!(path in results)) {
       return Response.json({ success: false, errors: [{ message: "not found" }] }, { status: 404 });
@@ -229,6 +231,45 @@ test("read fetches every page of Access apps and the policies of the covering ap
       "/accounts/a1/access/apps/p3/policies?page=1&per_page=50",
     ],
   );
+});
+
+test("read fetches later pages of Access apps when the response has no total_pages", async (t) => {
+  const phoenix = { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" };
+  const other = (i) => ({ id: `o${i}`, name: `other ${i}`, type: "warp" });
+  const appPages = (paths) => paths.filter((p) => p.startsWith("/accounts/a1/access/apps?")).length;
+
+  // total_count only: the app is on the second page.
+  let paths = mockCloudflare(t, [other(1), other(2), phoenix], { p3: [{ decision: "allow" }] }, {
+    info: (_pages, count) => ({ page: 1, per_page: 2, total_count: count }),
+  });
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
+  assert.equal(appPages(paths), 2);
+  t.mock.restoreAll();
+
+  // No result_info: a full page means there may be another, a short one is the last.
+  const full = Array.from({ length: 50 }, (_, i) => other(i));
+  paths = mockCloudflare(t, [...full, phoenix], { p3: [{ decision: "allow" }] }, { perPage: 50, info: () => undefined });
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
+  assert.equal(appPages(paths), 2);
+  t.mock.restoreAll();
+
+  // A list that fills exactly one page ends on the empty page after it.
+  paths = mockCloudflare(t, [...full.slice(1), phoenix], { p3: [{ decision: "allow" }] }, { perPage: 50, info: () => undefined });
+  assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
+  assert.equal(appPages(paths), 2);
+});
+
+test("read stops when a list never ends", async (t) => {
+  const full = Array.from({ length: 50 }, (_, i) => ({ id: `o${i}`, name: `other ${i}`, type: "warp" }));
+  // Every page is the same full page, as from an endpoint that ignores `page`.
+  mockCloudflare(t, full, {}, { perPage: 50, info: () => undefined });
+  const fetched = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    const first = new URL(url);
+    first.searchParams.set("page", "1");
+    return fetched(first, init);
+  });
+  await assert.rejects(read("t0ken", "a1", expected), /GET \/accounts\/a1\/access\/apps: more than 200 pages/);
 });
 
 test("read finds a missing app, an app without policies and an empty app list", async (t) => {

@@ -130,14 +130,28 @@ async function get(token, path, query = {}) {
   return (await request(token, path, query)).result;
 }
 
-/** Every page of a paginated list. */
+const PER_PAGE = 50;
+const MAX_PAGES = 200;
+
+/**
+ * Every page of a paginated list. The last page is the one `result_info.total_pages`
+ * names. A response without it ends the list when `total_count` items have been read,
+ * and one with neither when a page comes back short or empty.
+ */
 async function list(token, path) {
   const all = [];
-  for (let page = 1; ; page++) {
-    const body = await request(token, path, { page, per_page: 50 });
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const body = await request(token, path, { page, per_page: PER_PAGE });
     all.push(...body.result);
-    if (!body.result.length || page >= (body.result_info?.total_pages ?? 1)) return all;
+    if (!body.result.length) return all;
+    const { total_pages: pages, total_count: count } = body.result_info ?? {};
+    if (Number.isInteger(pages)) {
+      if (page >= pages) return all;
+    } else if (Number.isInteger(count)) {
+      if (all.length >= count) return all;
+    } else if (body.result.length < PER_PAGE) return all;
   }
+  throw new Error(`GET ${path}: more than ${MAX_PAGES} pages`);
 }
 
 /**
