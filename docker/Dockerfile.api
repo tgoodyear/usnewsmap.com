@@ -32,6 +32,8 @@ COPY web/src/examples.json ./web/src/examples.json
 COPY web/public/og-image.png ./web/public/og-image.png
 # The reconstructed build records of early index versions, for /v1/versions (include_str!).
 COPY ops/index-history.json ./ops/index-history.json
+# The OCR engine catalog, for the names of engines in page text (usnm-ocr-route include_str!).
+COPY ocr/engines/engines.toml ./ocr/engines/engines.toml
 RUN cargo build --release --locked -p usnm-api
 
 FROM node:24-bookworm-slim AS share-browser
