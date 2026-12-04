@@ -2159,6 +2159,23 @@ class StrandedRetryTests(ReconcileFixture):
         self.assertEqual(code, 0)
         self.assertIsNone(summary["run"])
 
+    def test_a_page_the_plan_still_keeps_state_for_is_passed_over(self):
+        path = self.paths[self.DRAINING][1] / "state.json"
+        clean = json.loads(path.read_text())
+        for key, entry, page in (("selected", page_key(20), 20), ("held_since", job_id(31), 30),
+                                 ("dead_lettered", job_id(30), 30)):
+            path.write_text(json.dumps(dict(clean, **{key: {entry: 1700000000}}), sort_keys=True) + "\n")
+            kept = path.read_bytes()
+            code, summary, _ = run(self.retry_argv())
+            self.assertEqual(code, 0, summary)
+            self.assertEqual(summary["found"], {"stranded-retry": 1})
+            self.assertEqual({reason: item["first"] for reason, item in summary["skipped"].items()},
+                             {"unclaimed_with_controller_state": [page_key(page)]})
+            code, _, errors = run(self.retry_argv("--page", page_key(page)))
+            self.assertEqual(code, 1)
+            self.assertIn("not a reserved retry child outside", errors[-1]["error"])
+            self.assertEqual(path.read_bytes(), kept)
+
     def test_anything_else_is_refused_or_passed_over(self):
         self.put_pair(22, 23)                   # its child reached BOINC
         self.bridge.write_text(self.bridge.read_text() + job_id(23) + "\n")

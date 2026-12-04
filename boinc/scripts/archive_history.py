@@ -1370,10 +1370,12 @@ def stranded_retries(scheduler, plan, blobs, records, bridge):
     """The plan's reviewed retries stranded outside its allocation (#1981), and the pages passed
     over with why. Such a page has no claim in the plan's state, and the plan's journals of it
     are one lineage (or the child alone) that ends in a reserved retry child that never reached BOINC: no bridge
-    journal, no spool output and not kept by a held scope. A tick refuses every journal of that
+    journal, no spool output, not kept by a held scope, and no selected, held_since or
+    dead_lettered entry left in the plan's state. A tick refuses every journal of that
     lineage (the page is not allocated to the plan), so all of them leave the live hand-off: the
     child, and the failed parents a retry wrote back beside it."""
-    claims = plan.state.get("claims", {})
+    state = plan.state
+    claims = state.get("claims", {})
     mine = {}
     for record in records:
         page = record["job"]["message"]["page"]
@@ -1393,6 +1395,12 @@ def stranded_retries(scheduler, plan, blobs, records, bridge):
             reason = "reserved_with_bridge_journal"
         elif child["job"]["id"] in spooled:
             reason = "reserved_with_spool_output"
+        elif page in state.get("selected", {}) or any(
+                record["job"]["id"] in state.get(key, {})
+                for key in ("held_since", "dead_lettered") for record in chain):
+            # This kind changes no controller state: an entry the plan still keeps for the page
+            # or one of the lineage's jobs is for a person to look at first.
+            reason = "unclaimed_with_controller_state"
         else:
             found.append({"page": page, "jobs": sorted(record["job"]["id"] for record in chain),
                           "child": child["job"]["id"]})
