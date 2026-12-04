@@ -254,7 +254,9 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         return;
     };
     let queue = unique("queue");
-    let dir = PathBuf::from("/nowhere");
+    // A claim makes a job's destination directory, so the root is one that can hold it.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
     let url = "http://127.0.0.1:9/x";
     let jobs = [
         new_job("a.bin", &dir, url, b"a", 0),
@@ -439,7 +441,8 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
         return;
     };
     let queue = unique("queue");
-    let (dir, url) = (PathBuf::from("/nowhere"), "http://127.0.0.1:9/x");
+    let root = tempfile::tempdir().unwrap();
+    let (dir, url) = (root.path().canonicalize().unwrap(), "http://127.0.0.1:9/x");
     let mut once = new_job("in.bin", &dir, url, b"a", 0);
     once.max_attempts = 1;
     let out = new_job("out.bin", Path::new("/elsewhere"), url, b"b", 5);
