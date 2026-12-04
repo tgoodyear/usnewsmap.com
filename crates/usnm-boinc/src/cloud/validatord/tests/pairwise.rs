@@ -1431,3 +1431,92 @@ async fn ocr_init_checks_hashes_alto_completion_time_and_job() {
     }
     assert_eq!(r["results"][cases.len()], json!({"id": 9}));
 }
+
+/// A store whose `put_new` takes a while, counts how many run at once, and fails for one path.
+#[derive(Debug)]
+struct Slow {
+    inner: usnm_store::LocalStore,
+    running: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    fail: Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Slow {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        ct: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.running.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(n, SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.running.fetch_sub(1, SeqCst);
+        if self.fail.lock().unwrap().as_deref() == Some(path) {
+            return Err(usnm_store::StoreError::Io("the store is down".into()));
+        }
+        self.inner.put_new(path, body, ct).await
+    }
+    async fn put(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, ct).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn pair_lines_are_written_several_at_a_time_and_create_only() {
+    use super::super::pairwise::{store_lines, LINE_WRITES};
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Slow {
+        inner: usnm_store::LocalStore::new(dir.path()),
+        running: Default::default(),
+        peak: Default::default(),
+        fail: Mutex::new(None),
+    };
+    let lines: Vec<(String, Vec<u8>)> = (0..40)
+        .map(|i| (format!("k{i:02}"), format!("{{\"n\":{i}}}").into_bytes()))
+        .collect();
+    let read = |key: &str| std::fs::read(dir.path().join(format!("quality/pairs/{key}.json")));
+
+    // A line that is already there is kept as it is.
+    store
+        .inner
+        .put_new(
+            "quality/pairs/k07.json",
+            b"first".to_vec(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    // One write fails: that is the call's error, naming the line.
+    *store.fail.lock().unwrap() = Some("quality/pairs/k20.json".into());
+    let err = store_lines(&store, &lines).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("storing pair line k20"),
+        "{err:#}"
+    );
+    assert!(read("k20").is_err());
+
+    // The server's next call writes what is missing and leaves the rest.
+    *store.fail.lock().unwrap() = None;
+    // The failed call dropped the writes that were still running, before they counted down.
+    store.running.store(0, SeqCst);
+    store.peak.store(0, SeqCst);
+    store_lines(&store, &lines).await.unwrap();
+    let peak = store.peak.load(SeqCst);
+    assert!(peak > 1 && peak <= LINE_WRITES, "{peak} writes at once");
+    for (key, line) in &lines {
+        let want: &[u8] = if key == "k07" { b"first" } else { line };
+        assert_eq!(read(key).unwrap(), want, "{key}");
+    }
+    // No lines is no work.
+    store_lines(&store, &[]).await.unwrap();
+}

@@ -125,6 +125,15 @@ pub struct Check {
     /// controller_cap: the cap nearest its limit, as a percentage.
     pub cap: Option<String>,
     pub percent: Option<f64>,
+    /// controller_cap (#2054): the cap's net change an hour over the evaluator's window, negative
+    /// while an archive removes more than comes in. An older evaluator doesn't send it.
+    pub per_hour: Option<f64>,
+    /// controller_cap: hours until the cap at that rate, only while it grows.
+    pub hours_to_cap: Option<f64>,
+    /// tick_trend (#2054): the median of the last hour's tick durations, which the check judges
+    /// (`seconds` is still the p90), and the median it fires over.
+    pub p50_s: Option<f64>,
+    pub threshold_p50_s: Option<f64>,
     pub ownership_conflicts: Option<u64>,
     /// The source an unknown check waits on, such as "source:server".
     pub cause: Option<String>,
@@ -324,6 +333,24 @@ mod tests {
         assert_eq!(view.checks.len(), CHECKS.len() + 4);
         assert_eq!(view.checks[0].cause.as_deref(), Some("source:server"));
         assert_eq!(view.checks[CHECKS.len()].percent, Some(96.1));
+        // #2054's fields, as the evaluator writes them: the cap's rate (no hours while it
+        // falls) and the tick median with the median it fires over.
+        let checks = value["checks"].as_array_mut().unwrap();
+        checks[CHECKS.len()]["per_hour"] = json!(-12.5);
+        checks[CHECKS.len()]["hours_to_cap"] = json!(null);
+        let trend = checks.last_mut().unwrap();
+        trend["seconds"] = json!(1501.4);
+        trend["p50_s"] = json!(998.0);
+        trend["threshold_p50_s"] = json!(1320);
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        let cap = &view.checks[CHECKS.len()];
+        assert_eq!((cap.per_hour, cap.hours_to_cap), (Some(-12.5), None));
+        let trend = view.checks.last().unwrap();
+        assert_eq!(trend.code, "tick_trend");
+        assert_eq!(
+            (trend.seconds, trend.p50_s, trend.threshold_p50_s),
+            (Some(1501.4), Some(998.0), Some(1320.0))
+        );
         assert!(read(Some(Path::new("/no-such-feed-file")), now).stale);
     }
 

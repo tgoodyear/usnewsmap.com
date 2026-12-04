@@ -113,6 +113,13 @@
 #                               QWEN_ENGINE=<campaign>/engine.json [QWEN_MAX=20]
 #                               [QWEN_DOC_IDS=legacy|sample] (default legacy; sample names each crop
 #                               by its dataset sample id and needs a new QWEN_CAMPAIGN, #983)
+#                               [QWEN_PROMPT_VERSION=<n>] (--prompt-version; default 1)
+#                               [QWEN_MODEL=<engine's one model>] (--model; pins every job to it)
+#                               [QWEN_BUNDLE_SIZE=<1-32>] (--bundle-size; default 1, a unit per crop)
+#                               [QWEN_UNSCORED=1] (--unscored: crops carry no reference text and
+#                               collect writes readings and coverage, no CER/WER; #2309's canary)
+#                               Each unset keeps usnm-boinc's default; a campaign keeps the values
+#                               it was staged with.
 #                               stages public gold crops; references stay on the share
 #   BRIDGE_STEP=qwen-benchmark-prepare [QWEN_SELECTION=transcription-audited-20261015]
 #                               resolves a committed audit against the converted gold cache,
@@ -575,10 +582,30 @@ case "$step" in
       ${doc_ids_args[@]+"${doc_ids_args[@]}"} ;;
   qwen-benchmark-stage)
     qwen_doc_ids_args
+    # Optional reader settings (#2309); each unset adds nothing to the command line.
+    reader_args=()
+    if [ -n "${QWEN_PROMPT_VERSION:-}" ]; then
+      [[ "$QWEN_PROMPT_VERSION" =~ ^[1-9][0-9]{0,2}$ ]] || fail "QWEN_PROMPT_VERSION must be a positive integer"
+      reader_args+=(--prompt-version "$QWEN_PROMPT_VERSION")
+    fi
+    if [ -n "${QWEN_MODEL:-}" ]; then
+      [[ "$QWEN_MODEL" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || fail "QWEN_MODEL must be 1-32 of [a-z0-9-]"
+      reader_args+=(--model "$QWEN_MODEL")
+    fi
+    if [ -n "${QWEN_BUNDLE_SIZE:-}" ]; then
+      [[ "$QWEN_BUNDLE_SIZE" =~ ^[1-9][0-9]?$ ]] && [ "$QWEN_BUNDLE_SIZE" -le 32 ] ||
+        fail "QWEN_BUNDLE_SIZE must be 1 to 32"
+      reader_args+=(--bundle-size "$QWEN_BUNDLE_SIZE")
+    fi
+    case "${QWEN_UNSCORED:-0}" in
+      0) ;;
+      1) reader_args+=(--unscored) ;;
+      *) fail "QWEN_UNSCORED must be 0 or 1" ;;
+    esac
     exec usnm-boinc qwen benchmark-stage --root "$QWEN" \
       --crops "${QWEN_CROPS:-$QWEN/test/crops.jsonl}" \
       --engine "${QWEN_ENGINE:-$QWEN/engine.json}" --max-crops "${QWEN_MAX:-20}" \
-      ${doc_ids_args[@]+"${doc_ids_args[@]}"} ;;
+      ${doc_ids_args[@]+"${doc_ids_args[@]}"} ${reader_args[@]+"${reader_args[@]}"} ;;
   qwen-benchmark-collect)
     exec usnm-boinc qwen benchmark-collect --root "$QWEN" \
       --spool "${QWEN_SPOOL:?set QWEN_SPOOL}" --out "$QWEN/out" ;;

@@ -1,0 +1,12 @@
+# Docker Hub library images this repository builds on, by name:tag@digest. The
+# base-images workflow copies each, unchanged and with its digest, to the public
+# GHCR package ghcr.io/tgoodyear/mirror/<name>:<tag>, which is where the
+# repository pulls them from. mirror.gcr.io's shared per-minute quota made those
+# pulls fail with 429 (#1716). To add or move a pin, change it here, merge, let
+# the workflow copy it, then point the references at the GHCR copy.
+almalinux:9@sha256:9819dc675b67b595c2b59e42be7763fca1a8bb217fa5944e04daa22e9a64db16
+almalinux:10@sha256:838c2fafefb1a8a0d7f8cdbc3b0551c2a2b1eb0cd87aad6d62aecadb18311f1b
+debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
+mysql:8.4@sha256:24989179f58856db763f418010c1169fecc944e3ec1ea7e921572d83eb070f70
+rust:1-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6

@@ -1,0 +1,39 @@
+name: base-images
+# Copies the Docker Hub library images in scripts/ci/base-images.txt, unchanged and
+# with their digests, to the public GHCR package ghcr.io/tgoodyear/mirror/<name>.
+# The repository pulls its base images from there: mirror.gcr.io's per-minute quota
+# is shared by everyone who uses it, and CI kept failing on its 429s (#1716). Runs
+# when the list changes on main, and by hand. Images already copied are skipped.
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/ci/base-images.txt
+      - scripts/ci/base-images.sh
+      - .github/workflows/base-images.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: base-images
+  cancel-in-progress: false
+jobs:
+  copy:
+    name: copy base images to GHCR
+    # Only main, so what is published went through review and branch protection.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+      - name: Copy
+        run: scripts/ci/base-images.sh --copy

@@ -138,6 +138,49 @@ pub(super) fn at_a_glance(v: &View, o: &mut String) {
     feed_panel(&v.feed, o);
 }
 
+/// A whole number of seconds with thousands separators; nothing for a value that isn't a
+/// number of seconds (the feed is checked for its codes, not for each number's range).
+fn whole_seconds(n: f64) -> Option<String> {
+    (n.is_finite() && n >= 0.0).then(|| format!("{}s", int(n.round() as u64)))
+}
+
+/// tick_trend's evidence: the median of the last hour's ticks, which the check judges, the
+/// median it fires over as the evaluator sent it, and the p90 for reference (#2055). An
+/// evaluator from before #2054 sends the p90 only; it is shown without a limit, since no limit
+/// applies to it any more.
+fn tick_trend_detail(check: &crate::feed::Check) -> Option<String> {
+    let p50 = check.p50_s.and_then(whole_seconds).map(|p50| {
+        match check.threshold_p50_s.and_then(whole_seconds) {
+            Some(limit) => format!("p50 {p50} (fires over {limit})"),
+            None => format!("p50 {p50}"),
+        }
+    });
+    let p90 = check
+        .seconds
+        .and_then(whole_seconds)
+        .map(|p90| format!("p90 {p90}"));
+    match (p50, p90) {
+        (Some(p50), Some(p90)) => Some(format!("{p50}; {p90}")),
+        (p50, p90) => p50.or(p90),
+    }
+}
+
+/// controller_cap's evidence: the cap nearest its limit, and how fast it moves: its net change
+/// an hour and, while it grows, the hours until the cap at that rate (#2055).
+fn cap_detail(check: &crate::feed::Check) -> Option<String> {
+    let (cap, percent) = check.cap.as_ref().zip(check.percent)?;
+    let mut detail = format!("{cap} at {percent:.1}% (alert at 85%)");
+    if let Some(rate) = check.per_hour.filter(|r| r.is_finite()) {
+        // `{:+.1}` of a small negative is "-0.0"; a rate that rounds to nothing has no sign.
+        let rate = if rate.abs() < 0.05 { 0.0 } else { rate };
+        let _ = write!(detail, "; {rate:+.1} an hour");
+        if let Some(hours) = check.hours_to_cap.filter(|h| h.is_finite() && *h >= 0.0) {
+            let _ = write!(detail, ", {hours:.1} h to the cap at that rate");
+        }
+    }
+    Some(detail)
+}
+
 fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
     use crate::feed::State;
     o.push_str("<section class=\"wide\" id=\"boinc-feed-health\"><h2>BOINC feed / stale data</h2>");
@@ -188,18 +231,12 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                     (seconds, reason) => seconds.or(reason),
                 }
             }
-            "controller_cap" => check
-                .cap
-                .as_ref()
-                .zip(check.percent)
-                .map(|(cap, percent)| format!("{cap} at {percent:.1}% (alert at 85%)")),
+            "controller_cap" => cap_detail(check),
             "ownership_conflict" => check
                 .ownership_conflicts
                 .map(|n| format!("{n} claimed pages passed over")),
             "controller_progress" => check.backlog.map(|n| format!("{n} pending")),
-            "tick_trend" => check
-                .seconds
-                .map(|n| format!("p90 {n:.0}s (warn over 630s)")),
+            "tick_trend" => tick_trend_detail(check),
             "usnm_ocr_no_work" | "usnm_qwen_no_work" => {
                 check.backlog.map(|n| format!("{n} backlogged"))
             }
@@ -1093,4 +1130,80 @@ pub(super) fn queues(v: &View, o: &mut String) {
         "<p class=\"note\">{}</p></section>",
         esc(v.azure.queues_note)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn check(code: &str, fields: serde_json::Value) -> crate::feed::Check {
+        let mut check =
+            json!({"code": code, "state": "healthy", "duration_s": 0, "threshold_s": 0});
+        for (name, value) in fields.as_object().unwrap() {
+            check[name] = value.clone();
+        }
+        serde_json::from_value(check).unwrap()
+    }
+
+    #[test]
+    fn tick_trend_shows_the_median_and_the_limit_it_was_sent() {
+        let trend = |fields| tick_trend_detail(&check("tick_trend", fields));
+        assert_eq!(
+            trend(json!({"seconds": 1501.4, "p50_s": 998.0, "threshold_p50_s": 1320})).as_deref(),
+            Some("p50 998s (fires over 1,320s); p90 1,501s")
+        );
+        // The limit is the evaluator's, not a number of the dashboard's.
+        assert_eq!(
+            trend(json!({"seconds": 700, "p50_s": 62.4, "threshold_p50_s": 900})).as_deref(),
+            Some("p50 62s (fires over 900s); p90 700s")
+        );
+        // No tick in the hour: the evaluator sends nulls.
+        assert_eq!(
+            trend(json!({"seconds": null, "p50_s": null, "threshold_p50_s": 1320})),
+            None
+        );
+        // An evaluator from before the median: the p90, without the limit that no longer holds.
+        assert_eq!(
+            trend(json!({"seconds": 640.0})).as_deref(),
+            Some("p90 640s")
+        );
+        assert_eq!(trend(json!({"p50_s": 700.0})).as_deref(), Some("p50 700s"));
+        assert_eq!(
+            trend(json!({"p50_s": -1.0, "seconds": 5.0})).as_deref(),
+            Some("p90 5s")
+        );
+    }
+
+    #[test]
+    fn the_cap_shows_its_rate_and_the_hours_left() {
+        let cap = |fields| cap_detail(&check("controller_cap", fields));
+        let base = json!({"cap": "dispatch_journals", "percent": 96.1});
+        assert_eq!(
+            cap(base.clone()).as_deref(),
+            Some("dispatch_journals at 96.1% (alert at 85%)")
+        );
+        let with = |per_hour: serde_json::Value, hours: serde_json::Value| {
+            let mut fields = base.clone();
+            fields["per_hour"] = per_hour;
+            fields["hours_to_cap"] = hours;
+            cap(fields).unwrap()
+        };
+        assert_eq!(
+            with(json!(120.46), json!(3.2)),
+            "dispatch_journals at 96.1% (alert at 85%); +120.5 an hour, 3.2 h to the cap at that rate"
+        );
+        // Falling: an archive removes more than comes in, and there is no time to the cap.
+        assert_eq!(
+            with(json!(-300), json!(null)),
+            "dispatch_journals at 96.1% (alert at 85%); -300.0 an hour"
+        );
+        assert_eq!(
+            with(json!(-0.01), json!(null)),
+            "dispatch_journals at 96.1% (alert at 85%); +0.0 an hour"
+        );
+        assert_eq!(with(json!(null), json!(null)), cap(base.clone()).unwrap());
+        // No cap named: nothing to show, whatever else came.
+        assert_eq!(cap(json!({"per_hour": 5.0, "hours_to_cap": 1.0})), None);
+    }
 }

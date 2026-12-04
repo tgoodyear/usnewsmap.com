@@ -402,8 +402,21 @@ pub fn read_alto(dir: &Path, gold: &Gold) -> anyhow::Result<Predictions> {
         // checked first.
         let (xml, written) =
             checked_illustrations(&xml).with_context(|| format!("reading `{}`", path.display()))?;
-        let page = usnm_alto::parse(&xml, &ParseOptions::default())
-            .with_context(|| format!("reading `{}`", path.display()))?;
+        // Boxes are scored as fractions of the page, so a file in 1/1200
+        // inch or 1/10 mm (LoC's own ALTO, early NDNP's 1.x included) needs
+        // no real dpi: it is read at the dpi that keeps its own units.
+        let opts = ParseOptions::default();
+        let page = match usnm_alto::parse(&xml, &opts) {
+            Err(usnm_alto::ParseError::NeedsDpi(unit)) => usnm_alto::parse(
+                &xml,
+                &ParseOptions {
+                    dpi: Some(if unit == "mm10" { 254.0 } else { 1200.0 }),
+                    ..opts
+                },
+            ),
+            read => read,
+        }
+        .with_context(|| format!("reading `{}`", path.display()))?;
         let blocks: Vec<_> = page
             .blocks
             .iter()
@@ -870,6 +883,52 @@ mod tests {
         assert_eq!(s.total.recall, Some(0.25));
         assert_eq!(s.on_pages_with_input.annotated, 2);
         assert_eq!(s.on_pages_with_input.recall, Some(0.5));
+    }
+
+    /// Early NDNP ALTO 1.x: the CCS namespace, in 1/1200 inch (#2169).
+    #[test]
+    fn scores_early_ndnp_alto_in_its_own_units() {
+        let gold = Gold::parse(COCO.as_bytes()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = alto(
+            r#"<Illustration ID="a" HPOS="100" VPOS="200" WIDTH="300" HEIGHT="400"/>
+               <Illustration ID="b" HPOS="0" VPOS="1500" WIDTH="100" HEIGHT="100"/>"#,
+        );
+        write(dir.path(), "1.xml", &pixels);
+        let want = read_alto(dir.path(), &gold).unwrap();
+        // The same page at 300 dpi: every number times 4.
+        let ccs = alto(
+            r#"<Illustration ID="a" HPOS="400" VPOS="800" WIDTH="1200" HEIGHT="1600"/>
+               <Illustration ID="b" HPOS="0" VPOS="6000" WIDTH="400" HEIGHT="400"/>"#,
+        )
+        .replace(
+            "http://www.loc.gov/standards/alto/ns-v3#",
+            "http://schema.ccs-gmbh.com/ALTO",
+        )
+        .replace(">pixel<", ">inch1200<")
+        .replace(
+            r#"WIDTH="1000" HEIGHT="2000""#,
+            r#"WIDTH="4000" HEIGHT="8000""#,
+        )
+        .replace(
+            r#"HPOS="0" VPOS="0" WIDTH="1000" HEIGHT="100""#,
+            r#"HPOS="0" VPOS="0" WIDTH="4000" HEIGHT="400""#,
+        );
+        assert!(ccs.contains("ccs-gmbh") && ccs.contains("inch1200") && ccs.contains("8000"));
+        write(dir.path(), "1.xml", &ccs);
+        let got = read_alto(dir.path(), &gold).unwrap();
+        assert_eq!(got.counts, want.counts);
+        assert_eq!(got.counts.predictions_unusable, 0);
+        let (a, b) = (
+            score_source(&gold, &got, 0.5),
+            score_source(&gold, &want, 0.5),
+        );
+        let (a, b) = (&a.pages["1"].tally, &b.pages["1"].tally);
+        assert_eq!(
+            (a.annotated, a.predicted, a.matched),
+            (b.annotated, b.predicted, b.matched)
+        );
+        assert_eq!((a.predicted, a.matched), (2, 1));
     }
 
     #[test]
