@@ -63,7 +63,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/tgoodyear/usnm-boinc-worker
   # Each architecture's pinned Debian base and Rust build image, for check and publish alike.
-  AMD64_BASE: mirror.gcr.io/library/debian@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
+  AMD64_BASE: ghcr.io/tgoodyear/mirror/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
   AMD64_RUST: docker.io/library/rust@sha256:b36c246742b4d323472588f789601be34eb4af053255e2af53969078ee8dcec7
   ARM64_BASE: docker.io/library/debian@sha256:a2ca65377c251208de42e1a2722cb949211236c161b634f6f3663754e2d06850
   ARM64_RUST: docker.io/library/rust@sha256:e393e07b3c3c39f238de676b0eb60c03dc7aefe5d6e37be6d29c686bf4d7e256

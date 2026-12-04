@@ -27,7 +27,7 @@
 # org.usnewsmap.debian-snapshot and in its apt sources, and the hash of the apt-* stage's text in
 # org.usnewsmap.apt-recipe: the build fails when the sources name another snapshot, and
 # scripts/ci/apt-base.sh --check-label when either label differs from this file.
-ARG BASE=mirror.gcr.io/library/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
+ARG BASE=ghcr.io/tgoodyear/mirror/debian:trixie-slim@sha256:918311b7b6c4c6f68b232ba516584925f6c78ad82b6fd534b98979df6438e483
 ARG SNAPSHOT=20261001T000000Z
 ARG NATIVE_BASE=apt-native
 

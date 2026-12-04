@@ -164,7 +164,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       mysql:
-        image: mirror.gcr.io/library/mysql:8.4@sha256:24989179f58856db763f418010c1169fecc944e3ec1ea7e921572d83eb070f70
+        image: ghcr.io/tgoodyear/mirror/mysql:8.4@sha256:24989179f58856db763f418010c1169fecc944e3ec1ea7e921572d83eb070f70
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: 'yes'
         ports:
@@ -353,7 +353,7 @@ jobs:
           docker run --rm --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges \
             -v "$PWD/target/client-archive-check/boinc-node-client/install:/client:ro" \
-            mirror.gcr.io/library/almalinux:10@sha256:838c2fafefb1a8a0d7f8cdbc3b0551c2a2b1eb0cd87aad6d62aecadb18311f1b \
+            ghcr.io/tgoodyear/mirror/almalinux:10@sha256:838c2fafefb1a8a0d7f8cdbc3b0551c2a2b1eb0cd87aad6d62aecadb18311f1b \
             /bin/sh -ec 'ldd /client/bin/boinc; ldd /client/bin/boinccmd; /client/bin/boinc --version; /client/bin/boinccmd --version'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -380,7 +380,24 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       # BuildKit follows the dependency graph: base/server and Rust bridge-bin
       # can build concurrently, without shipping large images between runners.
-      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+      # mirror.gcr.io sometimes answers 429 while resolving the pinned bases.
+      # The bake action holds the GitHub cache token, so a shell retry cannot
+      # wrap it: a failed first bake waits, then bakes once more. A real build
+      # failure fails the second attempt too, and that one fails the job.
+      - id: bake
+        continue-on-error: true
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
+        with:
+          source: .
+          files: boinc/images/ci.hcl
+          targets: ci
+        env:
+          CI_CACHE_WRITE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+      - name: Wait before the second bake
+        if: steps.bake.outcome == 'failure'
+        run: sleep 60
+      - if: steps.bake.outcome == 'failure'
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7
         with:
           source: .
           files: boinc/images/ci.hcl
@@ -395,7 +412,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python3 -m unittest -v boinc/scripts/test_full_db_tls.py boinc/images/server/test_refresh_project_code.py
-          shellcheck -x -S warning boinc/scripts/check-full-db-tls.sh
+          shellcheck -x -S warning boinc/scripts/check-full-db-tls.sh scripts/ci/registry-retry.sh
           boinc/scripts/check-full-db-tls.sh --local-server-image usnm-boinc-server:check --check-feeder-guard
       # crates/usnm-boinc arrives with PR #441; until then there is no bridge binary to build.
       - name: The bridge image builds
@@ -530,6 +547,11 @@ jobs:
           QW_LISTEN_ADDRESS: 0.0.0.0
           QW_DATA_DIR: /quickwit/qwdata
           QW_CONFIG: /quickwit/config/quickwit.yaml
+          # Each test's nodes write to their own temporary directory, removed
+          # when the test ends, and a writer node's output is otherwise only
+          # its last lines in memory. With this the writer nodes and the
+          # cluster test's nodes keep all of it here, for the upload below.
+          USNM_WRITER_LOG_DIR: ${{ runner.temp }}/qw-pipeline
       - name: Test binary timings
         if: always()
         run: |
@@ -538,6 +560,15 @@ jobs:
           fi
       - if: failure() && matrix.suite == 'parity'
         run: tail -n 200 "$RUNNER_TEMP"/qw/*.log
+      # Quickwit's own output for a failed pipeline run (#1664): one file for
+      # each writer node, starting with the thread (the test) that started it.
+      - if: failure() && matrix.suite == 'pipeline'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quickwit-logs-pipeline
+          path: ${{ runner.temp }}/qw-pipeline/*.log
+          retention-days: 7
+          if-no-files-found: warn
 
   quickwit:
     name: quickwit (parity, ingest release)
@@ -678,7 +709,7 @@ jobs:
       # is not a pull request, builds both, as the release carries both.
       BUILD_WORKER: ${{ needs.changes.outputs.ocr_worker == 'true' || github.event_name != 'pull_request' }}
     container:
-      image: mirror.gcr.io/library/almalinux:9@sha256:9819dc675b67b595c2b59e42be7763fca1a8bb217fa5944e04daa22e9a64db16
+      image: ghcr.io/tgoodyear/mirror/almalinux:9@sha256:9819dc675b67b595c2b59e42be7763fca1a8bb217fa5944e04daa22e9a64db16
     steps:
       - name: Build tools
         run: dnf -y -q install gcc binutils git-core tar gzip && dnf clean all
@@ -747,7 +778,7 @@ jobs:
       - name: It runs on AlmaLinux 10 (RHEL 10)
         run: >-
           docker run --rm -v "$PWD/dist:/w:ro"
-          mirror.gcr.io/library/almalinux:10@sha256:838c2fafefb1a8a0d7f8cdbc3b0551c2a2b1eb0cd87aad6d62aecadb18311f1b
+          ghcr.io/tgoodyear/mirror/almalinux:10@sha256:838c2fafefb1a8a0d7f8cdbc3b0551c2a2b1eb0cd87aad6d62aecadb18311f1b
           /w/usnm-ocr-worker --version
       - name: Build the Tesseract image
         run: |
@@ -914,6 +945,7 @@ jobs:
   # Every change, documentation included: no private (RFC 1918) address
   # may be committed anywhere, and the Rust version is the one in rust-toolchain.toml
   # (scripts/ci/check-rust-toolchain.py; a change to one workflow must not skip it).
+  # Docker Hub base images are pulled from their GHCR copies (scripts/ci/base-images.sh).
   private-addresses:
     name: no private addresses
     runs-on: ubuntu-latest
@@ -924,6 +956,8 @@ jobs:
       - run: scripts/ci/no-private-addresses.sh
       - name: Rust toolchain pin agrees across workflows and images
         run: scripts/ci/check-rust-toolchain.py
+      - name: Base images come from the GHCR copies, not mirror.gcr.io
+        run: scripts/ci/base-images.sh --check
 
   infra-checks:
     name: infra configuration checks
@@ -1267,39 +1301,50 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # A slower run for an older commit must not replace newer images: only
-      # the commit main points at publishes, or an older one when none of
-      # main's newer commits change the images (their runs publish nothing).
+      # Every commit that gets here pushes its images under its own tag: a
+      # commit tag names one build, so a late run replaces nothing. When
+      # merges landed faster than runs finished, no run was still main's head
+      # at this step and no image was published for hours (#1842). The moving
+      # `main` tag is what deployments follow (scheduled ingest, on-prem
+      # serving, spare-roll), and a slower run for an older commit must not
+      # move it back: only the commit main points at moves it, or an older
+      # one when none of main's newer commits change the images (their runs
+      # publish nothing).
       - name: Is this still the head of main?
         id: head
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/head-of-main.sh --unless-changed image
-      - if: steps.head.outputs.current == 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ vars.USNM_CI_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - if: steps.head.outputs.current == 'true'
-        run: az acr login --name "${ACR%%.*}"
+      - run: az acr login --name "${ACR%%.*}"
       # Before the ingest image, which is built on it: our Quickwit build if
       # infra/quickwit-image.json lists this environment (it must be in the
       # registry already), otherwise upstream's, copied in by digest.
       - name: The registry has the pinned Quickwit image
         id: quickwit
-        if: steps.head.outputs.current == 'true'
         env:
           ENVIRONMENT: ${{ matrix.environment }}
         run: scripts/ci/quickwit-image.sh
       # As in `image`: Docker Hub base images through mirror.gcr.io.
-      - if: steps.head.outputs.current == 'true'
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
-      - if: steps.head.outputs.current == 'true'
+      # A run that doesn't move `main` keeps a commit tag the registry already
+      # has (a rerun, or a second run of the commit): a second build can have
+      # another digest, and `main` may still name the first while on-prem
+      # serving checks that the two tags agree. A run that moves `main` builds
+      # and moves both tags together.
+      - name: Which of this commit's tags does the registry already have?
+        id: have
+        if: steps.head.outputs.current != 'true'
+        run: scripts/ci/commit-image-tags.sh
+      - if: steps.have.outputs.api == ''
         id: api
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -1308,9 +1353,9 @@ jobs:
           push: true
           cache-from: type=gha,scope=api
           tags: |
-            ${{ env.ACR }}/usnewsmap-api:main
+            ${{ steps.head.outputs.current == 'true' && format('{0}/usnewsmap-api:main', env.ACR) || '' }}
             ${{ env.ACR }}/usnewsmap-api:${{ github.sha }}
-      - if: steps.head.outputs.current == 'true'
+      - if: steps.have.outputs.ingest == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -1321,9 +1366,9 @@ jobs:
             USNM_GIT_SHA=${{ github.sha }}
             QUICKWIT_IMAGE=${{ steps.quickwit.outputs.image }}
           tags: |
-            ${{ env.ACR }}/usnewsmap-ingest:main
+            ${{ steps.head.outputs.current == 'true' && format('{0}/usnewsmap-ingest:main', env.ACR) || '' }}
             ${{ env.ACR }}/usnewsmap-ingest:${{ github.sha }}
-      - if: steps.head.outputs.current == 'true'
+      - if: steps.have.outputs.ja_ocr == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -1331,19 +1376,20 @@ jobs:
           push: true
           cache-from: type=gha,scope=ja-ocr
           tags: |
-            ${{ env.ACR }}/usnewsmap-ja-ocr:main
+            ${{ steps.head.outputs.current == 'true' && format('{0}/usnewsmap-ja-ocr:main', env.ACR) || '' }}
             ${{ env.ACR }}/usnewsmap-ja-ocr:${{ github.sha }}
       # A build provenance attestation for the API image, for an origin that
       # checks it before it runs the image (#955), as hosts check the OCR
       # worker release's. On-prem serving deploys an image once it is
       # attested (scripts/onprem/serving/update-api.sh). Its subject is the
-      # digest the push returned, the one `usnewsmap-api:<sha>` names.
+      # digest the push returned, the one `usnewsmap-api:<sha>` names, or the
+      # digest a kept tag names: an earlier attempt may have pushed it and
+      # failed before this step.
       - name: Attest the API image
-        if: steps.head.outputs.current == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.ACR }}/usnewsmap-api
-          subject-digest: ${{ steps.api.outputs.digest }}
+          subject-digest: ${{ steps.api.outputs.digest || steps.have.outputs.api }}
 
   # Only a dispatched run with roll_api rolls the API (bootstrap, or by hand).
   # Prod's Azure API is the cold spare (ADR-0029): a roll on every merge
