@@ -268,7 +268,9 @@ mod tests {
         std::fs::create_dir_all(&index).unwrap();
         let names = vec!["batch_fixture_ver01.pack".to_owned()];
         let mut w = PackWriter::new(std::fs::File::create(packs.join(&names[0])).unwrap()).unwrap();
-        assert!(w.add("sn1_1900-01-01_ed-1_seq-1", KIND_LOC_ALTO, b"<alto/>", 3).unwrap());
+        assert!(w
+            .add("sn1_1900-01-01_ed-1_seq-1", KIND_LOC_ALTO, b"<alto/>", 3)
+            .unwrap());
         w.finish(b"{}").unwrap();
         let (entries, _) = pack::merge(&packs, &names).unwrap();
         let idx = index.join(format!("{label}.idx"));
@@ -303,15 +305,19 @@ mod tests {
         let e = open_for(dir.path(), "v1").unwrap_err();
         assert!(e.contains("is of the label `v0`"), "{e}");
         // Written with `--allow-partial`.
-        label(dir.path(), "v2", |size| {
-            serde_json::json!({"label": "v2", "complete": false, "index_bytes": size})
-        });
+        label(
+            dir.path(),
+            "v2",
+            |size| serde_json::json!({"label": "v2", "complete": false, "index_bytes": size}),
+        );
         let e = open_for(dir.path(), "v2").unwrap_err();
         assert!(e.contains("`complete` is false"), "{e}");
         // An index that isn't the one the manifest was written for.
-        label(dir.path(), "v3", |size| {
-            serde_json::json!({"label": "v3", "complete": true, "index_bytes": size + 1})
-        });
+        label(
+            dir.path(),
+            "v3",
+            |size| serde_json::json!({"label": "v3", "complete": true, "index_bytes": size + 1}),
+        );
         let e = open_for(dir.path(), "v3").unwrap_err();
         assert!(e.contains("its manifest says"), "{e}");
         // A manifest without its index, and one that isn't a manifest.
