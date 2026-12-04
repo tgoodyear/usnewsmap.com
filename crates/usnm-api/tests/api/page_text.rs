@@ -308,7 +308,7 @@ async fn the_parameters_are_checked() {
             let s = s.clone();
             async move { get(&s, &uri(LAYOUT_DOC, &format!("{route}?{query}"))).await }
         };
-        // LoC's ALTO isn't held.
+        // This replica has no packs of LoC's ALTO.
         let (status, _, body) = get("source=loc").await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["type"], "/errors/unsupported");
@@ -388,5 +388,287 @@ async fn a_browser_on_the_site_may_read_the_provenance_headers() {
     let exposed = header_str(resp.headers(), header::ACCESS_CONTROL_EXPOSE_HEADERS).to_owned();
     for name in ["x-usnm-release", "x-usnm-source", "x-usnm-engine"] {
         assert!(exposed.contains(name), "{exposed}");
+    }
+}
+
+/// A page of LoC's ALTO as the bulk archives hold it: `inch1200`, one line.
+const LOC_ALTO: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://schema.ccs-gmbh.com/ALTO">
+  <Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
+  <Layout><Page ID="P1" HEIGHT="26400" WIDTH="19200"><PrintSpace>
+    <TextBlock ID="B1"><TextLine HPOS="1200" VPOS="2400" WIDTH="4800" HEIGHT="240">
+      <String HPOS="1200" VPOS="2400" WIDTH="1800" HEIGHT="240" CONTENT="Liberty" WC="0.91"/>
+      <SP/>
+      <String HPOS="3300" VPOS="2400" WIDTH="2700" HEIGHT="240" CONTENT="Gazette" WC="0.5"/>
+    </TextLine></TextBlock>
+  </PrintSpace></Page></Layout>
+</alto>
+"#;
+
+/// LoC's ALTO for a page it gave no words.
+const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://schema.ccs-gmbh.com/ALTO">
+  <Description><MeasurementUnit>inch1200</MeasurementUnit></Description>
+  <Layout><Page ID="P1" HEIGHT="26400" WIDTH="19200"><PrintSpace/></Page></Layout>
+</alto>
+"#;
+
+/// A LoC page that only the packs hold.
+const LOC_ONLY_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-2";
+const NO_WORDS_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-3";
+const PACK: &str = "batch_fixture_ver01.pack";
+
+/// A pack and its index as `usnm-ocr-worker loc-alto-pack` lays them out,
+/// holding LoC's ALTO for the fixture page, a page we never read and a page
+/// with no words. The directory lives as long as the returned guard.
+fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
+    use usnm_store::pack::{self, PackWriter, KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
+    let dir = tempfile::tempdir().unwrap();
+    let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::create_dir_all(&index).unwrap();
+    let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
+    for (id, kind, body) in [
+        (LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO),
+        (LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO),
+        (NO_WORDS_DOC, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
+    ] {
+        assert!(w.add(id, kind, body.as_bytes(), 3).unwrap());
+    }
+    w.finish(b"{}").unwrap();
+    let names = vec![PACK.to_owned()];
+    let (entries, _) = pack::merge(&packs, &names).unwrap();
+    let idx = index.join("fixture.idx");
+    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
+    (Arc::new(usnm_api::loc_alto::open(&idx).unwrap()), dir)
+}
+
+/// The fixture state with the packs, whose release holds our text for the
+/// fixture page when `engine` is given and LoC's for every page otherwise.
+async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, tempfile::TempDir) {
+    let (index, dir) = loc_packs();
+    let mut rd = refdata().await;
+    if let Some(engine) = engine {
+        rd.batches = vec!["batch_fixture_ver01".into()];
+        rd.ocr_local = OcrLocalPages {
+            engines: vec![Engine {
+                source: "usnm-tesseract".into(),
+                engine: engine.into(),
+            }],
+            entries: vec![Entry {
+                hash: doc_hash(LAYOUT_DOC),
+                engine: 0,
+                batch: 0,
+            }],
+        };
+    }
+    let state = AppState::new(config(), Arc::new(fixture_backend()), rd)
+        .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
+        .with_loc_alto(index);
+    (Arc::new(state), dir)
+}
+
+#[tokio::test]
+async fn locs_alto_is_served_from_the_packs_byte_for_byte_and_labelled() {
+    let (s, _dir) = state_with_packs(None).await;
+    for doc in [LOC_ONLY_DOC.to_owned(), format!("loc:{LOC_ONLY_DOC}")] {
+        let (status, headers, body) = bytes(&s, &uri(&doc, "alto?source=loc"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, LOC_ALTO.as_bytes());
+        assert_eq!(
+            header_str(&headers, header::CONTENT_TYPE),
+            "application/xml"
+        );
+        assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+        assert_eq!(header_of(&headers, "x-usnm-release"), VERSION);
+        assert!(!headers.contains_key("x-usnm-engine"));
+        // The pack and the offset in it name the bytes.
+        let etag = header_str(&headers, header::ETAG).to_owned();
+        assert!(etag.starts_with("\"loc.batch_fixture_ver01."), "{etag}");
+        assert!(etag.ends_with(&format!(".{VERSION}\"")), "{etag}");
+        for route in ["alto?source=loc", "words?source=loc"] {
+            let (status, headers, body) = bytes(&s, &uri(&doc, route), Some(&etag)).await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED, "{route}");
+            assert!(body.is_empty());
+            assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+        }
+    }
+    // Asked for by name, LoC's is served for a page we have read too, and
+    // the release's engine for our text isn't put on it.
+    let (ours, _dir) = state_with_packs(Some("tesseract/5.5.0 eng")).await;
+    let (status, headers, body) = bytes(&ours, &uri(LAYOUT_DOC, "alto?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, LOC_ALTO.as_bytes());
+    assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+    assert!(!headers.contains_key("x-usnm-engine"));
+}
+
+#[tokio::test]
+async fn locs_words_keep_the_units_of_locs_alto() {
+    let (s, _dir) = state_with_packs(None).await;
+    let (status, headers, body) = get(&s, &uri(LOC_ONLY_DOC, "words?source=loc")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+    assert_eq!(body["doc_id"], format!("loc:{LOC_ONLY_DOC}"));
+    assert_eq!(body["release"], VERSION);
+    assert_eq!(
+        body["source"],
+        json!({"kind": "loc", "engine": null, "batch": null, "stamp": null, "node": null,
+               "pack": PACK})
+    );
+    // Nothing is converted: the file's own numbers, and the unit's name.
+    assert_eq!(body["units"], "alto_inch1200");
+    assert_eq!(
+        (body["width"].as_u64(), body["height"].as_u64()),
+        (Some(19200), Some(26400))
+    );
+    assert_eq!(
+        body["lines"],
+        json!([{"box": [1200, 2400, 4800, 240], "source": "loc", "words": [
+            {"t": "Liberty", "box": [1200, 2400, 1800, 240], "wc": 0.91},
+            {"t": "Gazette", "box": [3300, 2400, 2700, 240], "wc": 0.5},
+        ]}])
+    );
+    // A page LoC gave no words is a page with no lines, not an error.
+    let (status, _, body) = get(&s, &uri(NO_WORDS_DOC, "words?source=loc")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["lines"], json!([]));
+    let (status, _, alto) = bytes(&s, &uri(NO_WORDS_DOC, "alto?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(alto, LOC_ALTO_NO_WORDS.as_bytes());
+}
+
+#[tokio::test]
+async fn current_falls_back_to_locs_only_where_the_release_holds_no_text_of_ours() {
+    // The release holds a page job's reading of the fixture page: ours,
+    // although the packs have LoC's for it too.
+    let (ours, _dir) = state_with_packs(Some("tesseract/5.5.0 eng")).await;
+    for route in ["words", "alto?source=current"] {
+        let (status, headers, _) = bytes(&ours, &uri(LAYOUT_DOC, route), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
+        assert_eq!(header_of(&headers, "x-usnm-engine"), "tesseract/5.5.0 eng");
+    }
+    let (_, _, body) = get(&ours, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(body["units"], "image_px");
+    assert_eq!(body["source"]["kind"], "ours");
+    // A page the release holds no text of ours for: LoC's, labelled.
+    for route in ["words", "alto?source=current"] {
+        let (status, headers, _) = bytes(&ours, &uri(LOC_ONLY_DOC, route), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+        assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+        assert!(!headers.contains_key("x-usnm-engine"));
+    }
+    let (_, _, body) = get(&ours, &uri(LOC_ONLY_DOC, "words")).await;
+    assert_eq!(body["source"]["kind"], "loc");
+    assert_eq!(body["lines"][0]["source"], "loc");
+    // A page read after the release was built: the release's text is still
+    // LoC's, so `current` is, and `ours` gives the stored reading.
+    let (later, _dir) = state_with_packs(None).await;
+    let (status, headers, _) = bytes(&later, &uri(LAYOUT_DOC, "alto"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+    let (status, headers, _) = bytes(&later, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
+    // A merged page is neither file, with or without the packs.
+    let (merged, _dir) = state_with_packs(Some(&line_job_engine())).await;
+    let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn pages_the_packs_lack_are_404() {
+    let (s, _dir) = state_with_packs(None).await;
+    for doc in [
+        // No archive held it.
+        "sn99000001_1896-05-04_ed-1_seq-9",
+        // Not a LoC page: the packs are keyed by LoC's ids.
+        "ghn:sn99000001_1896-05-04_ed-1_seq-2",
+    ] {
+        for route in ["alto?source=loc", "words?source=loc", "alto", "words"] {
+            let (status, _, body) = get(&s, &uri(doc, route)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{doc} {route}");
+            assert_eq!(body["type"], "/errors/not-found");
+        }
+    }
+    let (status, _, body) = get(&s, &uri("not-a-page", "alto?source=loc")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+#[tokio::test]
+async fn current_is_not_locs_for_a_page_whose_release_text_is_our_latin_script_reading() {
+    // The release's other list of our text names the page: its document
+    // holds our reading, so LoC's file isn't the release's text for it.
+    let (index, _dir) = loc_packs();
+    let mut rd = refdata().await;
+    rd.ja_latin.insert(
+        LOC_ONLY_DOC.to_owned(),
+        usnm_state::state::JaLatinPage {
+            batch: "batch_fixture_ver01".into(),
+            loc_text: "garbled".into(),
+            ocr_source: "usnm-tesseract".into(),
+            ocr_engine: "tesseract/5.5.0 eng".into(),
+        },
+    );
+    let s = Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), rd)
+            .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
+            .with_loc_alto(index),
+    );
+    for route in ["words", "alto", "alto?source=current"] {
+        let (status, _, body) = get(&s, &uri(LOC_ONLY_DOC, route)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route} {body}");
+        assert!(
+            body["detail"].as_str().unwrap().contains("Latin-script"),
+            "{body}"
+        );
+    }
+    // Asked for by name, LoC's is still served, labelled as LoC's.
+    let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "alto?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
+}
+
+#[tokio::test]
+async fn a_page_whose_hash_finds_another_pages_entry_is_404_whatever_is_cached() {
+    use usnm_store::pack::{self, key_hash, PackWriter, KIND_LOC_ALTO};
+    // An index in which a second page's hash leads to the first page's
+    // bytes, as two ids with one hash would.
+    const OTHER: &str = "sn99000001_1896-05-04_ed-1_seq-7";
+    let dir = tempfile::tempdir().unwrap();
+    let (packs, index) = (dir.path().join("packs"), dir.path().join("index"));
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::create_dir_all(&index).unwrap();
+    let mut w = PackWriter::new(std::fs::File::create(packs.join(PACK)).unwrap()).unwrap();
+    assert!(w
+        .add(LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO.as_bytes(), 3)
+        .unwrap());
+    w.finish(b"{}").unwrap();
+    let names = vec![PACK.to_owned()];
+    let (mut entries, _) = pack::merge(&packs, &names).unwrap();
+    entries.push(pack::Entry {
+        hash: key_hash(OTHER),
+        ..entries[0]
+    });
+    entries.sort_by_key(|e| e.hash);
+    let idx = index.join("fixture.idx");
+    pack::write_index(std::fs::File::create(&idx).unwrap(), &names, &entries).unwrap();
+    let s = Arc::new(
+        AppState::new(config(), Arc::new(fixture_backend()), refdata().await)
+            .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
+            .with_loc_alto(Arc::new(usnm_api::loc_alto::open(&idx).unwrap())),
+    );
+    // The first page's words are built and cached.
+    let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "words?source=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let etag = header_str(&headers, header::ETAG).to_owned();
+    // The second page's place is the same, and the read says the bytes
+    // aren't its: a 404, not the first page's words or a 304.
+    for route in ["words?source=loc", "alto?source=loc", "words", "alto"] {
+        for condition in [None, Some(etag.as_str())] {
+            let (status, _, _) = bytes(&s, &uri(OTHER, route), condition).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route} {condition:?}");
+        }
     }
 }

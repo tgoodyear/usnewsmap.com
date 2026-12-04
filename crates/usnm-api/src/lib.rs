@@ -29,6 +29,7 @@ pub(crate) mod edge;
 pub mod error;
 pub mod flights;
 pub mod layout_index;
+pub mod loc_alto;
 mod mcp;
 pub mod ocr_requests;
 pub mod openapi;
@@ -249,6 +250,9 @@ pub struct AppState {
     /// The curated store, read for `/v1/pages/{doc_id}/layout`. `None`
     /// makes every page's layout a 404.
     pub alto: Option<Arc<dyn ObjectStore>>,
+    /// LoC's ALTO in packs (#1907), for the pages we hold no text of our
+    /// own for. `None`: this replica has no packs.
+    pub loc_alto: Option<Arc<usnm_store::pack::PackIndex>>,
     /// Which pages have stored ALTO, listed in the background (`links.layout`).
     pub layout_ids: layout_index::LayoutIndex,
     /// The layout builds in flight and the permits that bound them.
@@ -302,6 +306,7 @@ impl AppState {
             ocr_requests: None,
             word_feedback: None,
             alto: None,
+            loc_alto: None,
             layout_ids: layout_index::LayoutIndex::default(),
             layouts: routes::layout::Builds::default(),
             openapi: std::sync::OnceLock::new(),
@@ -329,6 +334,13 @@ impl AppState {
     /// Accept readers' per-word marks (`/v1/word-feedback`) into `feedback`.
     pub fn with_word_feedback(mut self, feedback: Arc<word_feedback::WordFeedback>) -> Self {
         self.word_feedback = Some(feedback);
+        self
+    }
+
+    /// Serve LoC's ALTO (`/v1/pages/{doc_id}/alto` and `/words`) from the
+    /// packs `index` covers.
+    pub fn with_loc_alto(mut self, index: Arc<usnm_store::pack::PackIndex>) -> Self {
+        self.loc_alto = Some(index);
         self
     }
 

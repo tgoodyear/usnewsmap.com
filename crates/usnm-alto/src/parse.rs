@@ -170,17 +170,30 @@ struct OpenBlock {
 /// element had its own, or the `granularity` its `processingStepSettings`
 /// declare if that is coarser (stored ALTO writes a box on every String).
 pub fn parse(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, false)
+    parse_inner(xml, opts, false, false).map(|(page, _)| page)
 }
 
 /// [`parse`], keeping each TextBlock's `LANGUAGE` (or `LANG`) attribute, lowercased, as its
 /// block's `lang`: for reading LoC's own ALTO, whose blocks say which are Cherokee (#1621),
 /// never for an engine's.
 pub fn parse_with_languages(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, true)
+    parse_inner(xml, opts, true, false).map(|(page, _)| page)
 }
 
-fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page, ParseError> {
+/// [`parse`], leaving every box in the file's own unit, and that unit
+/// (`pixel`, `inch1200` or `mm10`): for a file whose image's dpi isn't known,
+/// LoC's. `opts.dpi` isn't used. The unit is the one [`parse`] would have
+/// converted from, so the two can't disagree about a file.
+pub fn parse_in_file_units(xml: &[u8], opts: &ParseOptions) -> Result<(Page, String), ParseError> {
+    parse_inner(xml, opts, false, true)
+}
+
+fn parse_inner(
+    xml: &[u8],
+    opts: &ParseOptions,
+    languages: bool,
+    file_units: bool,
+) -> Result<(Page, String), ParseError> {
     let version = check(xml, &opts.limits)?.version;
     // Only elements in the document's own ALTO namespace count: ALTO
     // allows foreign XML (under `Tags/XmlData`), whose `Page` or
@@ -327,6 +340,7 @@ fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page,
         return Err(ParseError::Value(format!("dpi {d}")));
     }
     let scale = match unit.as_str() {
+        "pixel" | "inch1200" | "mm10" if file_units => 1.0,
         "pixel" => 1.0,
         "inch1200" => opts.dpi.ok_or_else(|| ParseError::NeedsDpi(unit.clone()))? / 1200.0,
         "mm10" => opts.dpi.ok_or_else(|| ParseError::NeedsDpi(unit.clone()))? / 254.0,
@@ -422,12 +436,15 @@ fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page,
             _ => None,
         });
     let granularity = declared.map_or(granularity, |d| d.max(granularity));
-    Ok(Page {
-        width: page_rect.x1,
-        height: page_rect.y1,
-        granularity,
-        blocks,
-    })
+    Ok((
+        Page {
+            width: page_rect.x1,
+            height: page_rect.y1,
+            granularity,
+            blocks,
+        },
+        unit,
+    ))
 }
 
 #[cfg(test)]
@@ -622,6 +639,27 @@ mod tests {
             "<Tags><OtherTag ID=\"t\"><XmlData><x:Page xmlns:x=\"urn:x\" WIDTH=\"9\" HEIGHT=\"9\"/><x:MeasurementUnit xmlns:x=\"urn:x\">pixel</x:MeasurementUnit></XmlData></OtherTag></Tags><Layout>",
         );
         assert_eq!(parse(foreign.as_bytes(), &opts).unwrap().width, 600.0);
+        // In the file's unit nothing is scaled, with or without a dpi,
+        // and the unit is the page's, not the foreign one or a comment's.
+        let noted = foreign.replace(
+            "<Description>",
+            "<!-- <MeasurementUnit>mm10</MeasurementUnit> --><Description>",
+        );
+        for o in [&opts, &ParseOptions::default()] {
+            let (p, unit) = parse_in_file_units(noted.as_bytes(), o).unwrap();
+            assert_eq!(
+                (p.width, p.height, unit.as_str()),
+                (2400.0, 3600.0, "inch1200")
+            );
+        }
+        let spaced = KRAKEN.replace("<MeasurementUnit>", "<MeasurementUnit >");
+        let (_, unit) = parse_in_file_units(spaced.as_bytes(), &opts).unwrap();
+        assert_eq!(unit, "inch1200");
+        let odd = KRAKEN.replace("inch1200", "furlong");
+        assert!(matches!(
+            parse_in_file_units(odd.as_bytes(), &opts),
+            Err(ParseError::Unit(_))
+        ));
         // Boxes past the page are clamped to it.
         let wide = KRAKEN.replace(
             "HPOS=\"600\" VPOS=\"120\" WIDTH=\"400\"",
