@@ -1020,10 +1020,11 @@ async fn pg_fetch_a_job_whose_directory_cannot_be_made_is_left_exhausted() {
     let queue = unique("queue");
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().canonicalize().unwrap();
-    // A file where the job's directory would have to go: under the root, and not a directory.
+    // A file where the job's directory would have to be: it resolves under the root, so the
+    // roots allow it, and it can't be made a directory.
     std::fs::write(dir.join("taken"), b"a file").unwrap();
     let url = "http://127.0.0.1:9/x";
-    let blocked = new_job("blocked.bin", &dir.join("taken/sub"), url, b"a", 5);
+    let blocked = new_job("blocked.bin", &dir.join("taken"), url, b"a", 5);
     let fine = new_job("fine.bin", &dir.join("new/sub"), url, b"b", 0);
     assert_eq!(
         PgJobs::add(&producer, &queue, &[blocked, fine])
@@ -1049,7 +1050,7 @@ async fn pg_fetch_a_job_whose_directory_cannot_be_made_is_left_exhausted() {
         error.contains("can't create the destination directory"),
         "{error}"
     );
-    assert!(error.contains("taken/sub"), "{error}");
+    assert!(error.contains("taken"), "{error}");
     assert!(dir.join("taken").is_file());
     // It is not offered again in this pass, and no claim is left on it.
     assert!(store.claim().await.unwrap().is_none());
