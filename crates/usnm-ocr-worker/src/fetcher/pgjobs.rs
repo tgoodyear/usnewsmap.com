@@ -5,16 +5,22 @@
 //!
 //! A job is `queued`, then `claimed` by one fetcher, then `done`; a failed try
 //! puts it back in the queue after a wait, and its last allowed try leaves it
-//! `exhausted` for an operator. A claim not renewed within the lease (its
+//! `exhausted` for an operator. A claim lasts for its fetcher's lease from
+//! the last time the fetcher renewed it; one not renewed in that time (its
 //! fetcher died) may be taken by another fetcher.
+//!
+//! Whoever may add jobs names each one's destination, so a fetcher writes
+//! only under the destination roots it was started with: a job for anywhere
+//! else is left `exhausted`, unfetched.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
+use tokio::sync::watch;
 
 use super::job::{Attempt, HeldBack, Job, JobStore, Status};
 use super::pg::{signed, unsigned, Db};
@@ -43,9 +49,11 @@ pub fn check(job: &Job) -> anyhow::Result<()> {
         job.dest.is_absolute(),
         "{name}: the destination has to be an absolute path"
     );
+    let dest = job.dest.to_str();
+    anyhow::ensure!(dest.is_some(), "{name}: the destination isn't UTF-8");
     anyhow::ensure!(
-        job.dest.to_str().is_some(),
-        "{name}: the destination isn't UTF-8"
+        dest.is_some_and(direct),
+        "{name}: the destination has `.` or `..` in it"
     );
     anyhow::ensure!(!job.sources.is_empty(), "{name}: no source");
     for s in &job.sources {
@@ -64,14 +72,23 @@ pub fn check(job: &Job) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a destination names its file without `.` or `..`, so that the
+/// directories in its text are the ones it is under.
+fn direct(dest: &str) -> bool {
+    !dest.split('/').any(|part| part == "." || part == "..")
+}
+
 /// How [`PgJobs`] treats claims and failures.
 #[derive(Debug, Clone)]
 pub struct QueueOptions {
-    /// A claim older than this, not renewed by [`PgJobs::heartbeat`], may be
-    /// taken by another fetcher.
+    /// How long a claim of this fetcher's lasts from when it was made or last
+    /// renewed by [`PgJobs::heartbeat`]. After that another fetcher may take it.
     pub lease: Duration,
     /// How long a failed job waits before its next try.
     pub retry_after: Duration,
+    /// The directories this fetcher may write under. A job whose destination
+    /// is under none of them is not fetched; with none, no job is.
+    pub dest_roots: Vec<PathBuf>,
 }
 
 impl Default for QueueOptions {
@@ -79,7 +96,20 @@ impl Default for QueueOptions {
         Self {
             lease: Duration::from_secs(15 * 60),
             retry_after: Duration::from_secs(60 * 60),
+            dest_roots: Vec::new(),
         }
+    }
+}
+
+impl QueueOptions {
+    /// Whether this fetcher may write `dest`.
+    fn allows(&self, dest: &Path) -> bool {
+        dest.is_absolute()
+            && dest.to_str().is_some_and(direct)
+            && self
+                .dest_roots
+                .iter()
+                .any(|root| dest != root && dest.starts_with(root))
     }
 }
 
@@ -147,6 +177,18 @@ impl PgJobs {
         Ok(added)
     }
 
+    /// Put an exhausted job back in the queue, with its tries to spend again;
+    /// false if `queue` has no exhausted job of that name. For the producer's
+    /// role: it is the one change to a job's state that role may make.
+    pub async fn requeue(db: &Db, queue: &str, name: &str) -> anyhow::Result<bool> {
+        let row = db
+            .client()
+            .await?
+            .query_one("SELECT usnm_fetch.requeue($1, $2)", &[&queue, &name])
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// Jobs this pass could claim now.
     pub async fn waiting(&self) -> anyhow::Result<u64> {
         let row = self
@@ -156,25 +198,47 @@ impl PgJobs {
             .query_one(
                 "SELECT count(*) FROM usnm_fetch.jobs
                  WHERE queue=$1 AND ((state='queued' AND not_before <= now())
-                   OR (state='claimed' AND claimed_at < now() - make_interval(secs => $2)))",
-                &[&self.queue, &self.opts.lease.as_secs_f64()],
+                   OR (state='claimed' AND claim_expires < now()))",
+                &[&self.queue],
             )
             .await?;
         Ok(unsigned(row.get(0)))
     }
 
-    /// Renew this fetcher's claims. Call it more often than the lease.
-    pub async fn heartbeat(&self) -> anyhow::Result<()> {
-        self.db
+    /// Renew the claims this pass holds for another lease. Call it more often
+    /// than the lease. Returns the destinations of jobs whose claim is no
+    /// longer this pass's (it ran out and another fetcher took the job):
+    /// whatever is still writing one of those has to stop.
+    pub async fn heartbeat(&self) -> anyhow::Result<Vec<PathBuf>> {
+        let held = self.held.lock().expect("jobs lock").0.clone();
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<i64> = held.values().copied().collect();
+        let kept: Vec<i64> = self
+            .db
             .client()
             .await?
-            .execute(
-                "UPDATE usnm_fetch.jobs SET claimed_at=now()
-                 WHERE queue=$1 AND claimed_by=$2 AND state='claimed'",
-                &[&self.queue, &self.owner],
+            .query(
+                "UPDATE usnm_fetch.jobs SET claim_expires = now() + make_interval(secs => $3)
+                 WHERE id = ANY($1) AND claimed_by=$2 AND state='claimed'
+                 RETURNING id",
+                &[&ids, &self.owner, &self.opts.lease.as_secs_f64()],
             )
-            .await?;
-        Ok(())
+            .await?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        // A job this pass settled while the renewal ran is no longer claimed and no longer
+        // held: it was put down before it was settled, so it is not a lost claim.
+        let still = self.held.lock().expect("jobs lock").0.clone();
+        let mut lost: Vec<PathBuf> = held
+            .into_iter()
+            .filter(|(dest, id)| !kept.contains(id) && still.get(dest) == Some(id))
+            .map(|(dest, _)| dest)
+            .collect();
+        lost.sort();
+        Ok(lost)
     }
 
     /// The id of a job this pass holds; the pass is finished with it either way.
@@ -209,47 +273,73 @@ impl PgJobs {
 #[async_trait]
 impl JobStore for PgJobs {
     async fn claim(&self) -> anyhow::Result<Option<Job>> {
-        let skip = self.held.lock().expect("jobs lock").1.clone();
-        let row = self
-            .db
-            .client()
-            .await?
-            .query_opt(
-                "UPDATE usnm_fetch.jobs SET state='claimed', claimed_by=$2, claimed_at=now(), updated_at=now()
-                 WHERE id = (
-                   SELECT id FROM usnm_fetch.jobs
-                   WHERE queue=$1 AND id <> ALL($3)
-                     AND ((state='queued' AND not_before <= now())
-                       OR (state='claimed' AND claimed_at < now() - make_interval(secs => $4)))
-                   ORDER BY priority DESC, id
-                   FOR UPDATE SKIP LOCKED LIMIT 1)
-                 RETURNING id, name, size, sha256, dest, sources",
-                &[&self.queue, &self.owner, &skip, &self.opts.lease.as_secs_f64()],
-            )
-            .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let id: i64 = row.get(0);
-        let job = Job {
-            name: row.get(1),
-            size: unsigned(row.get(2)),
-            sha256: row.get(3),
-            dest: PathBuf::from(row.get::<_, String>(4)),
-            sources: serde_json::from_value(row.get(5)).context("a job's sources")?,
-        };
-        self.held
-            .lock()
-            .expect("jobs lock")
-            .0
-            .insert(job.dest.clone(), id);
-        Ok(Some(job))
+        let client = self.db.client().await?;
+        loop {
+            let skip = self.held.lock().expect("jobs lock").1.clone();
+            let row = client
+                .query_opt(
+                    "UPDATE usnm_fetch.jobs SET state='claimed', claimed_by=$2, claimed_at=now(),
+                       claim_expires = now() + make_interval(secs => $4), updated_at=now()
+                     WHERE id = (
+                       SELECT id FROM usnm_fetch.jobs
+                       WHERE queue=$1 AND id <> ALL($3)
+                         AND ((state='queued' AND not_before <= now())
+                           OR (state='claimed' AND claim_expires < now()))
+                       ORDER BY priority DESC, id
+                       FOR UPDATE SKIP LOCKED LIMIT 1)
+                     RETURNING id, name, size, sha256, dest, sources",
+                    &[
+                        &self.queue,
+                        &self.owner,
+                        &skip,
+                        &self.opts.lease.as_secs_f64(),
+                    ],
+                )
+                .await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let id: i64 = row.get(0);
+            let name: String = row.get(1);
+            let dest = PathBuf::from(row.get::<_, String>(4));
+            if !self.opts.allows(&dest) {
+                // Whoever may add jobs doesn't decide where this fetcher writes.
+                let why = format!(
+                    "{name}: the destination {} is outside this fetcher's destination roots",
+                    dest.display()
+                );
+                tracing::error!(file = %name, dest = %dest.display(), "a job's destination is outside this fetcher's destination roots; left exhausted");
+                client
+                    .execute(
+                        "UPDATE usnm_fetch.jobs SET state='exhausted', last_error=$3,
+                           claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
+                         WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
+                        &[&id, &self.owner, &why],
+                    )
+                    .await?;
+                self.held.lock().expect("jobs lock").1.push(id);
+                continue;
+            }
+            let job = Job {
+                name,
+                size: unsigned(row.get(2)),
+                sha256: row.get(3),
+                dest,
+                sources: serde_json::from_value(row.get(5)).context("a job's sources")?,
+            };
+            self.held
+                .lock()
+                .expect("jobs lock")
+                .0
+                .insert(job.dest.clone(), id);
+            return Ok(Some(job));
+        }
     }
 
     async fn release(&self, job: &Job) -> anyhow::Result<()> {
         self.settle(
             job,
-            "UPDATE usnm_fetch.jobs SET state='queued', claimed_by=NULL, claimed_at=NULL, updated_at=now()
+            "UPDATE usnm_fetch.jobs SET state='queued', claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
              WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
             &[],
         )
@@ -270,7 +360,7 @@ impl JobStore for PgJobs {
                 self.settle(
                     job,
                     "UPDATE usnm_fetch.jobs SET state='done', source=$3, bytes=$4, got_size=$5, got_sha256=$6,
-                       last_error=NULL, claimed_by=NULL, claimed_at=NULL, updated_at=now()
+                       last_error=NULL, claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
                      WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
                     &[&source, &signed(*bytes), &signed(*size), sha256],
                 )
@@ -282,7 +372,7 @@ impl JobStore for PgJobs {
                     "UPDATE usnm_fetch.jobs SET attempts=attempts+1, last_error=$3,
                        state=CASE WHEN attempts+1 >= max_attempts THEN 'exhausted' ELSE 'queued' END,
                        not_before=now() + make_interval(secs => $4),
-                       claimed_by=NULL, claimed_at=NULL, updated_at=now()
+                       claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
                      WHERE id=$1 AND claimed_by=$2 AND state='claimed'",
                     &[message, &self.opts.retry_after.as_secs_f64()],
                 )
@@ -358,5 +448,194 @@ impl JobStore for PgJobs {
             )
             .await?;
         Ok(())
+    }
+}
+
+/// Why a pass has to stop after a renewal, if it has to. A claim another fetcher took is
+/// reason at once: two fetchers may not write one file. A renewal that failed is reason once
+/// the next try would come after claims last confirmed `since_confirmed` ago could have run
+/// out, so the pass stops while every claim is still its own.
+fn must_stop(
+    renewal: &anyhow::Result<Vec<PathBuf>>,
+    since_confirmed: Duration,
+    lease: Duration,
+    renew: Duration,
+) -> Option<String> {
+    match renewal {
+        Ok(lost) if lost.is_empty() => None,
+        Ok(lost) => Some(format!(
+            "another fetcher took {} of this pass's claims: {}",
+            lost.len(),
+            lost.iter()
+                .map(|d| d.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Err(e) if since_confirmed + renew >= lease => Some(format!(
+            "claims not renewed for {} s of a {} s lease: {e:#}",
+            since_confirmed.as_secs(),
+            lease.as_secs()
+        )),
+        Err(_) => None,
+    }
+}
+
+/// A pass's claims being renewed, until this is dropped.
+pub struct KeptClaims {
+    /// True once the caller's stop signal is, or once the pass may no longer write: give this
+    /// to the runner in place of the caller's signal.
+    pub stop: watch::Receiver<bool>,
+    why: Arc<Mutex<Option<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl KeptClaims {
+    /// Why the renewals stopped the pass, if they did.
+    pub fn gave_up(&self) -> Option<String> {
+        self.why.lock().expect("claims lock").clone()
+    }
+}
+
+impl Drop for KeptClaims {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PgJobs {
+    /// Renew this pass's claims every third of its lease, so a download can outlast the
+    /// lease. The returned signal stops the runner when `stop` does, when another fetcher
+    /// has taken one of the pass's claims, and when renewals have failed for so long that a
+    /// claim could run out before the next one.
+    pub fn keep_claims(self: &Arc<Self>, stop: watch::Receiver<bool>) -> KeptClaims {
+        let store = Arc::clone(self);
+        let lease = store.opts.lease;
+        let renew = (lease / 3).max(Duration::from_millis(100));
+        let (halt, halted) = watch::channel(*stop.borrow());
+        let why = Arc::new(Mutex::new(None));
+        let said = Arc::clone(&why);
+        let task = tokio::spawn(async move {
+            let mut outside = stop;
+            let mut outside_open = true;
+            let mut tick = tokio::time::interval(renew);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut confirmed = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    stopped = async { outside.wait_for(|s| *s).await.is_ok() }, if outside_open => {
+                        if stopped {
+                            halt.send_replace(true);
+                            return;
+                        }
+                        // The caller's signal is gone and can no longer stop the pass.
+                        outside_open = false;
+                        continue;
+                    }
+                }
+                let asked = Instant::now();
+                let renewal = match tokio::time::timeout(renew, store.heartbeat()).await {
+                    Ok(renewal) => renewal,
+                    Err(_) => Err(anyhow::anyhow!("no answer in {} ms", renew.as_millis())),
+                };
+                if matches!(&renewal, Ok(lost) if lost.is_empty()) {
+                    confirmed = asked;
+                    continue;
+                }
+                match must_stop(&renewal, confirmed.elapsed(), lease, renew) {
+                    Some(reason) => {
+                        tracing::error!(reason, "stopping the pass");
+                        *said.lock().expect("claims lock") = Some(reason);
+                        halt.send_replace(true);
+                        return;
+                    }
+                    None => {
+                        if let Err(e) = &renewal {
+                            tracing::warn!(error = format!("{e:#}"), "claims not renewed");
+                        }
+                    }
+                }
+            }
+        });
+        KeptClaims {
+            stop: halted,
+            why,
+            task,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_stops_for_a_lost_claim_or_before_an_unrenewed_one_runs_out() {
+        let lease = Duration::from_secs(900);
+        let renew = lease / 3;
+        let secs = Duration::from_secs;
+        assert_eq!(must_stop(&Ok(Vec::new()), secs(0), lease, renew), None);
+        // A claim another fetcher took stops the pass at once.
+        let lost = must_stop(
+            &Ok(vec![PathBuf::from("/data/in/a.bin")]),
+            secs(0),
+            lease,
+            renew,
+        );
+        assert!(lost.unwrap().contains("/data/in/a.bin"));
+        // One failed renewal leaves time for another; the second leaves none.
+        let failed = || Err(anyhow::anyhow!("no database"));
+        assert_eq!(must_stop(&failed(), secs(300), lease, renew), None);
+        assert_eq!(must_stop(&failed(), secs(599), lease, renew), None);
+        let late = must_stop(&failed(), secs(600), lease, renew).unwrap();
+        assert!(
+            late.contains("600 s of a 900 s lease") && late.contains("no database"),
+            "{late}"
+        );
+    }
+
+    #[test]
+    fn a_fetcher_writes_only_under_its_destination_roots() {
+        let opts = QueueOptions {
+            dest_roots: vec![PathBuf::from("/data/in"), PathBuf::from("/data/else")],
+            ..QueueOptions::default()
+        };
+        for dest in ["/data/in/a.bin", "/data/in/sub/a.bin", "/data/else/a.bin"] {
+            assert!(opts.allows(Path::new(dest)), "{dest}");
+        }
+        for dest in [
+            "/data/in",
+            "/data/inside/a.bin",
+            "/data/a.bin",
+            "/data/in/../a.bin",
+            "/data/in/./../../etc/a.bin",
+            "/etc/a.bin",
+            "data/in/a.bin",
+            "",
+        ] {
+            assert!(!opts.allows(Path::new(dest)), "{dest}");
+        }
+        assert!(!QueueOptions::default().allows(Path::new("/data/in/a.bin")));
+    }
+
+    #[test]
+    fn a_destination_with_dots_in_its_path_is_not_a_job() {
+        let job = |dest: &str| Job {
+            name: "a.bin".into(),
+            size: 1,
+            sha256: None,
+            dest: PathBuf::from(dest),
+            sources: vec!["https://example.org/a.bin".into()],
+        };
+        assert!(check(&job("/data/in/a.bin")).is_ok());
+        assert!(check(&job("/data/in/a..b.bin")).is_ok());
+        for dest in [
+            "/data/in/../a.bin",
+            "/data/./a.bin",
+            "/data/in/..",
+            "in/a.bin",
+        ] {
+            assert!(check(&job(dest)).is_err(), "{dest}");
+        }
     }
 }

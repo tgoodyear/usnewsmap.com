@@ -7,7 +7,8 @@
 -- Every role logs in only with a client certificate whose CN is the role, as the queue
 -- database's roles do (../queue/setup.sql); none has a password.
 --   fetch_service   the fetcher: claims and settles jobs, keeps budgets, byte counts and status.
---   fetch_producer  whoever asks for files: adds jobs and reads their state.
+--   fetch_producer  whoever asks for files: adds jobs, reads their state, and puts an
+--                   exhausted job back in the queue with usnm_fetch.requeue.
 --   dash_reader     dashboards and alert checks: reads everything, changes nothing.
 \set ON_ERROR_STOP on
 
@@ -29,14 +30,17 @@ REVOKE ALL ON SCHEMA usnm_fetch FROM PUBLIC;
 -- One row per wanted file. `queue` names the set of jobs one service instance works through;
 -- a destination is asked for once per queue. `sources` is a JSON array of URLs in preference
 -- order, all for the same bytes. `sha256` is null for a file no catalogue lists; `size` is
--- then the most it may be.
+-- then the most it may be. `dest` is an absolute path with no `.` or `..` in it; a fetcher
+-- writes only under the destination roots it was started with, whatever a job asks for.
+-- A claim is its fetcher's until `claim_expires`, which the fetcher moves on by its own
+-- lease each time it renews.
 CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     queue text NOT NULL,
     name text NOT NULL CHECK (name <> '' AND name !~ '[/\\]' AND name !~ '^\.'),
     size bigint NOT NULL CHECK (size >= 0),
     sha256 text CHECK (sha256 ~ '^[0-9a-f]{64}$'),
-    dest text NOT NULL CHECK (dest <> ''),
+    dest text NOT NULL CHECK (dest ~ '^/' AND dest !~ '/\.\.?(/|$)'),
     sources jsonb NOT NULL CHECK (jsonb_typeof(sources) = 'array' AND jsonb_array_length(sources) > 0),
     priority integer NOT NULL DEFAULT 0,
     requested_by text NOT NULL CHECK (requested_by <> ''),
@@ -47,6 +51,7 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     not_before timestamptz NOT NULL DEFAULT now(),
     claimed_by text,
     claimed_at timestamptz,
+    claim_expires timestamptz,
     last_error text,
     -- What a finished job got: the URL it came from, bytes over the network, and the file's
     -- size and SHA-256.
@@ -56,6 +61,7 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     got_sha256 text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((state = 'claimed') = (claim_expires IS NOT NULL)),
     UNIQUE (queue, dest),
     -- The name is also the name of the partial download.
     UNIQUE (queue, name)
@@ -126,6 +132,21 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.daily_bytes (
     PRIMARY KEY (egress, policy, day)
 );
 
+-- Put an exhausted job back in the queue with its tries to spend again. Nothing else about
+-- a job's state is a producer's to change: a claimed job stays its fetcher's.
+CREATE OR REPLACE FUNCTION usnm_fetch.requeue(the_queue text, the_name text) RETURNS boolean
+    LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+  WITH put_back AS (
+    UPDATE usnm_fetch.jobs SET state = 'queued', attempts = 0, not_before = now(), updated_at = now()
+    WHERE queue = the_queue AND name = the_name AND state = 'exhausted'
+    RETURNING id)
+  SELECT EXISTS (SELECT FROM put_back)
+$$;
+REVOKE ALL ON FUNCTION usnm_fetch.requeue(text, text) FROM PUBLIC;
+
+-- Grants start from nothing, so a role keeps no privilege an earlier version of this file gave it.
+REVOKE ALL ON ALL TABLES IN SCHEMA usnm_fetch FROM fetch_service, fetch_producer, dash_reader;
 GRANT USAGE ON SCHEMA usnm_fetch TO fetch_service, fetch_producer, dash_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA usnm_fetch TO fetch_service, fetch_producer, dash_reader;
 -- fetch_service settles jobs but never adds or removes one.
@@ -133,6 +154,8 @@ GRANT UPDATE ON usnm_fetch.jobs TO fetch_service;
 GRANT INSERT, UPDATE ON usnm_fetch.checksum_failures, usnm_fetch.runs, usnm_fetch.budgets,
     usnm_fetch.budget_stamps, usnm_fetch.daily_bytes TO fetch_service;
 GRANT INSERT, UPDATE, DELETE ON usnm_fetch.held_back TO fetch_service;
--- fetch_producer adds jobs, and may put an exhausted one back in the queue.
-GRANT INSERT ON usnm_fetch.jobs TO fetch_producer;
-GRANT UPDATE (state, attempts, not_before, last_error, priority, updated_at) ON usnm_fetch.jobs TO fetch_producer;
+-- fetch_producer adds jobs, giving only what a job asks for: state, claims and results are
+-- never a producer's to write. It changes a job only through usnm_fetch.requeue.
+GRANT INSERT (queue, name, size, sha256, dest, sources, priority, requested_by, batch, max_attempts)
+    ON usnm_fetch.jobs TO fetch_producer;
+GRANT EXECUTE ON FUNCTION usnm_fetch.requeue(text, text) TO fetch_producer;

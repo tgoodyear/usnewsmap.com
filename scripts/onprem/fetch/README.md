@@ -17,7 +17,7 @@ psql -v ON_ERROR_STOP=1 -d <database> -f setup.sql
 | Role             | May                                                                           |
 | ---------------- | ----------------------------------------------------------------------------- |
 | `fetch_service`  | Claim and settle jobs; keep budgets, byte counts, held-back files, run status |
-| `fetch_producer` | Add jobs, read their state, put an exhausted job back in the queue            |
+| `fetch_producer` | Add jobs, read their state, put an exhausted job back with `requeue`          |
 | `dash_reader`    | Read everything                                                               |
 
 Each role logs in only with a client certificate whose CN is the role, as the
@@ -37,11 +37,29 @@ Each role logs in only with a client certificate whose CN is the role, as the
 | `held_back`         | Files a preferred source can't be used for                                    |
 | `runs`              | Each queue's latest run status                                                |
 
-A job is `queued`, `claimed`, `done` or `exhausted`. A claim is a lease: a
-fetcher renews it while it works, and a claim whose fetcher died is taken by
-the next one once the lease is over. A failed try puts the job back with a
-wait; after `max_attempts` tries it is `exhausted` and stays so until a
-producer queues it again.
+A job is `queued`, `claimed`, `done` or `exhausted`. A claim is a lease: it
+lasts until its `claim_expires`, which its fetcher moves on by its own lease
+each time it renews, so the lease of a fetcher that asks later doesn't decide
+when another's claim ends. A claim whose fetcher died is taken by the next one
+once it has expired, and the renewal tells a fetcher which of its claims it no
+longer has. A pass renews every third of its lease (`PgJobs::keep_claims`) and
+stops its transfers when another fetcher has taken one of its claims, or when
+renewals have failed for two thirds of the lease, which is before any of its
+claims can run out. A failed try puts the job back with a wait; after `max_attempts`
+tries it is `exhausted` and stays so until a producer queues it again.
+
+A producer names each job's destination, so the two roles are kept apart in
+three places:
+
+- `fetch_producer` may insert only the columns a job asks with (queue, name,
+  size, SHA-256, destination, sources, priority, who asked, batch, tries). It
+  can't write a job's state, claim or result, and can't update or delete a row.
+- Its one change to a job is `usnm_fetch.requeue(queue, name)`, which puts an
+  `exhausted` job back with its tries to spend again and touches no other job.
+- A destination is an absolute path with no `.` or `..` in it, and a fetcher
+  writes only under the destination roots it was started with
+  (`QueueOptions::dest_roots`). A job for anywhere else is left `exhausted`
+  with the reason, unfetched. A fetcher with no roots fetches nothing.
 
 A budget row is the state the pacer's file held, as JSON, changed only where
 its `version` is the one the change was computed from. A state that can't be
