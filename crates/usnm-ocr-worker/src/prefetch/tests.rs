@@ -2267,7 +2267,9 @@ async fn a_staged_jp2_that_is_not_the_bags_is_left_and_not_asked_for_again() {
 }
 
 /// The relocated batch with the hand-off on, `concurrency` pages at once.
-async fn relocated_batch_with_the_queue(concurrency: usize) -> (tempfile::TempDir, StandIn, Options, Status) {
+async fn relocated_batch_with_the_queue(
+    concurrency: usize,
+) -> (tempfile::TempDir, StandIn, Options, Status) {
     // As the relocated batch above, with the bucket's JP2s not the bag's.
     const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
     const REDIRECT: &str = "/data/batches/xx_test_ver01/manifest-md5.txt";
@@ -2344,9 +2346,15 @@ async fn a_jobs_file_the_queue_would_refuse_stops_the_run() {
     let err = run(opts.clone(), batch_loc(&s, &dir.path().join("batches")), rx)
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("would refuse the jobs file"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("would refuse the jobs file"),
+        "{err:#}"
+    );
     assert_eq!(s.hits(".jp2"), 0);
-    assert_eq!(std::fs::read_to_string(jobs).unwrap(), "{\"sources\":[\"https://loc.example/a");
+    assert_eq!(
+        std::fs::read_to_string(jobs).unwrap(),
+        "{\"sources\":[\"https://loc.example/a"
+    );
 }
 
 #[tokio::test]

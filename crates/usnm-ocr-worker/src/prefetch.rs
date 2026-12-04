@@ -282,8 +282,7 @@ pub fn queue_job(stage: &Path, url: &str) -> Option<QueueJob> {
 /// Whether `fetch add --urls-file` takes `job`'s line: its own parser and
 /// checks, so nothing is counted as queued that the queue would refuse.
 fn importable(job: &QueueJob) -> anyhow::Result<()> {
-    crate::fetcher::command::parse_jobs(&serde_json::to_string(job)?, &queue_defaults())
-        .map(|_| ())
+    crate::fetcher::command::parse_jobs(&serde_json::to_string(job)?, &queue_defaults()).map(|_| ())
 }
 
 /// What `fetch add` fills in for a line that leaves it out; a job line
