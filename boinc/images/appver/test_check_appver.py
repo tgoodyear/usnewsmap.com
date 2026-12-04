@@ -286,6 +286,32 @@ class CheckAppver(unittest.TestCase):
                 with self.assertRaisesRegex(ca.Refused, "missing required bundle files: libggml-vulkan.so"):
                     ca.check(directory, sigs, self.key, str(self.crypt), kind="native")
 
+    def test_linux_cuda_publication_refuses_a_missing_cuda_runtime(self):
+        # #2314: a Linux CUDA bundle needs the CUDA backend and the CUDA runtime it links.
+        for missing in ("libggml-cuda.so", "libcublasLt.so.12"):
+            with self.subTest(missing=missing):
+                project = self.root / f"cuda-{missing}"
+                project.mkdir()
+                (project / "config.xml").write_text("<boinc/>")
+                binary = self.root / "native"
+                binary.write_bytes(b"native fixture")
+                extras = ["llama-server", "llama.lock", "weights.lock", "libggml.so", "libggml-base.so",
+                          "libggml-cuda.so", "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12",
+                          "libllama-server-impl.so", "libllama-common.so.0"]
+                directory = install.install(
+                    project, version="1.0", app="usnm_qwen", plan_class="nvidia_cuda_8b",
+                    kind="native", binary=binary, extra_files=[f"{name}={binary}" for name in extras])
+                spec = ca.ET.parse(directory / "version.xml").getroot()
+                entry = next(f for f in spec.findall("file") if f.findtext("logical_name") == missing)
+                (directory / entry.findtext("physical_name")).unlink()
+                spec.remove(entry)
+                ca.ET.ElementTree(spec).write(directory / "version.xml", encoding="unicode")
+                sigs = self.root / f"cuda-{missing}-sigs"
+                sigs.mkdir()
+                self.sign_all(directory, sigs)
+                with self.assertRaisesRegex(ca.Refused, f"missing required bundle files: {missing}"):
+                    ca.check(directory, sigs, self.key, str(self.crypt), kind="native")
+
     def stage_native_ocr(self, app, platform="x86_64-pc-linux-gnu", manifest_platform=None, **changes):
         """A native OCR build staged by install.py: (version dir, sigs dir)."""
         build = self.root / f"ocr-build-{platform}"

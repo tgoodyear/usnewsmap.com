@@ -74,7 +74,7 @@ class InventoryTests(unittest.TestCase):
     def test_limits_and_invalid_counts(self):
         with patch.object(inventory, "MAX_JOBS", 0), self.assertRaises(ValueError):
             self.payload()
-        with patch.object(inventory, "MAX_FILES", 0), self.assertRaises(ValueError):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 0), self.assertRaises(ValueError):
             self.payload()
         with self.assertRaises(ValueError):
             inventory.inventory(self.root, self.results, [-1, 2], "b" * 32)
@@ -113,20 +113,20 @@ class InventoryTests(unittest.TestCase):
         for i in range(50):
             (self.spool / f"usnm_quality_{i}").write_text("other app")
         self.write("_error")
-        with patch.object(inventory, "MAX_FILES", 10):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 10):
             result = self.payload()
         self.assertEqual((result["spool_entries"], result["spool_entries_limit"]), (2, 10))
         self.assertEqual(result["jobs"][self.job]["spool"], str(self.spool))
 
     def test_the_cap_counts_what_the_walk_visits(self):
-        with patch.object(inventory, "MAX_FILES", 1):  # batch1 only
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 1):  # batch1 only
             self.assertEqual(self.payload()["spool_entries"], 1)
         self.write("_error")
-        with patch.object(inventory, "MAX_FILES", 1), self.assertRaisesRegex(ValueError, "spool limit"):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 1), self.assertRaisesRegex(ValueError, "spool limit"):
             self.payload()  # batch1 and the job's file
         for i in range(3):
             (self.results / f"batch{i + 2}").mkdir()
-        with patch.object(inventory, "MAX_FILES", 3), self.assertRaisesRegex(ValueError, "spool limit"):
+        with patch.object(inventory, "DEFAULT_MAX_SPOOL_ENTRIES", 3), self.assertRaisesRegex(ValueError, "spool limit"):
             self.payload()  # four entries listed
 
     def test_directory_and_lookup_limits_fail_closed(self):
@@ -254,6 +254,23 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("assignment.target_type = 1", inventory.QUERY)
         self.assertNotIn("native_host_units", self.payload())
 
+    def test_reports_native_results_in_progress_by_platform(self):
+        # #1971: the status page counts an app's results across every platform.
+        payload = self.run_main("2\nnplat\twindows_x86_64\t94\nnplat\tx86_64-pc-linux-gnu\t3\n")
+        self.assertEqual(payload["native_in_progress_by_platform"],
+                         {"windows_x86_64": 94, "x86_64-pc-linux-gnu": 3})
+        self.assertEqual(self.run_main("0\n")["native_in_progress_by_platform"], {})
+        for bad in ("nplat\twindows x86\t1", "nplat\twindows_x86_64\t-1", "nplat\twindows_x86_64",
+                    "nplat\twindows_x86_64\t1\nnplat\twindows_x86_64\t2"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "native platform inventory"):
+                self.run_main(f"2\n{bad}\n")
+        many = "".join(f"nplat\tp{n}\t1\n" for n in range(inventory.MAX_PLATFORMS + 1))
+        with self.assertRaisesRegex(ValueError, "native platform inventory"):
+            self.run_main("2\n" + many)
+        self.assertIn("result.server_state = 4", inventory.QUERY)
+        self.assertIn("app_version.id = result.app_version_id", inventory.QUERY)
+        self.assertNotIn("native_in_progress_by_platform", self.payload())
+
     def test_reports_the_native_trusted_hosts_only_when_given(self):
         # #1780: from `usnm-boinc host-trust native-trusted`, on the host that holds trust.json.
         digest = "sha256:" + "4" * 64
@@ -347,6 +364,29 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("LIMIT 75001", inventory.query(75000))
         self.assertNotIn("{limit}", inventory.query())
 
+    def test_the_spool_cap_is_read_from_the_environment(self):
+        # #1864: the default is unchanged, bridge.env can raise or lower it within the ceiling,
+        # and the inventory enforces and reports the value in force.
+        self.assertEqual(inventory.max_spool_entries({}), 100000)
+        self.assertEqual(inventory.max_spool_entries({"USNM_MAX_SPOOL_ENTRIES": " 250000 "}), 250000)
+        for value in ("0", "-1", "1e5", "abc", str(inventory.MAX_SPOOL_ENTRIES_CEILING + 1)):
+            with self.assertRaisesRegex(ValueError, "USNM_MAX_SPOOL_ENTRIES"):
+                inventory.max_spool_entries({"USNM_MAX_SPOOL_ENTRIES": value})
+        self.assertEqual(self.run_main("2\n")["spool_entries_limit"], 100000)
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "7"}):
+            self.assertEqual(self.run_main("2\n")["spool_entries_limit"], 7)
+        for i in range(3):
+            (self.results / f"batch{i + 2}").mkdir()
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "3"}), \
+                self.assertRaisesRegex(ValueError, "spool limit"):
+            self.run_main("2\n")  # four entries listed
+        with patch.dict(inventory.os.environ, {"USNM_MAX_SPOOL_ENTRIES": "many"}), \
+                self.assertRaisesRegex(ValueError, "USNM_MAX_SPOOL_ENTRIES"):
+            self.run_main("2\n")
+        with self.assertRaisesRegex(ValueError, "spool entry limit"):
+            inventory.inventory(self.root, self.results, [1, 2], "b" * 32,
+                                spool_limit=inventory.MAX_SPOOL_ENTRIES_CEILING + 1)
+
     def test_a_truncated_workunit_read_is_refused_before_bundles_expand(self):
         # Bundles with no journals left add no pages, so the row count, not the page count, shows
         # that the LIMIT cut the read short.
@@ -393,11 +433,15 @@ CREATE TEMPORARY TABLE host (id INTEGER NOT NULL PRIMARY KEY, rpc_time DOUBLE NO
 CREATE TEMPORARY TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL,
  min_version INTEGER NOT NULL DEFAULT 0);
 CREATE TEMPORARY TABLE platform (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
-CREATE TEMPORARY TABLE app_version (appid INTEGER NOT NULL, platformid INTEGER NOT NULL,
- version_num INTEGER NOT NULL, plan_class VARCHAR(254) NOT NULL, deprecated SMALLINT NOT NULL);
+CREATE TEMPORARY TABLE app_version (id INTEGER NOT NULL AUTO_INCREMENT PRIMARY KEY, appid INTEGER NOT NULL,
+ platformid INTEGER NOT NULL, version_num INTEGER NOT NULL, plan_class VARCHAR(254) NOT NULL, deprecated SMALLINT NOT NULL);
+CREATE TEMPORARY TABLE result (appid INTEGER NOT NULL, app_version_id INTEGER NOT NULL, server_state INTEGER NOT NULL);
 INSERT INTO app (id, name) VALUES (1,'usnm_ocr'),(2,'usnm_qwen'),(3,'usnm_idle'),(4,'usnm_ocr_native');
-INSERT INTO platform VALUES (1,'x86_64-pc-linux-gnu');
-INSERT INTO app_version VALUES (1,1,106,'docker',0),(1,1,107,'docker',1),(2,1,200,'docker',0);
+INSERT INTO platform VALUES (1,'x86_64-pc-linux-gnu'),(2,'windows_x86_64');
+INSERT INTO app_version (appid, platformid, version_num, plan_class, deprecated) VALUES
+ (1,1,106,'docker',0),(1,1,107,'docker',1),(2,1,200,'docker',0),(4,2,300,'',0),(4,1,300,'',0);
+-- Native results in progress count by their app version's platform (#1971); one that is over, and another app's, don't.
+INSERT INTO result VALUES (4,4,4),(4,4,4),(4,5,4),(4,4,5),(1,1,4);
 INSERT INTO workunit (assimilate_state, name, appid) VALUES (0,'other-app',2),(1,'usnm_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',1),
  (2,'done',2),(2,'usnm_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',1),(9,'unknown',2),
  (0,'usnm_ocrb_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',1),(0,'usnm_ocrb_short',1),(0,'orphan',7),
@@ -410,7 +454,7 @@ INSERT INTO host VALUES (1,0,4),(2,UNIX_TIMESTAMP()-90000,8),(13,UNIX_TIMESTAMP(
         )
         self.assertEqual(result.stdout.strip(),
                          "2\nhost\t3\t2\nhost\t13\t24\nminver\t0\nversion\tx86_64-pc-linux-gnu\tdocker\t106\napp\t\t1\napp\tusnm_ocr\t3\napp\tusnm_ocr_native\t1\napp\tusnm_qwen\t2\n"
-                         "native\t13\tusnm_" + "d" * 64 + "\nusnm_" + "a" * 64 + "\t1\nusnm_" + "b" * 64 + "\t2\nusnm_"
+                         "native\t13\tusnm_" + "d" * 64 + "\nnplat\twindows_x86_64\t2\nnplat\tx86_64-pc-linux-gnu\t1\nusnm_" + "a" * 64 + "\t1\nusnm_" + "b" * 64 + "\t2\nusnm_"
                          + "d" * 64 + "\t0\nusnm_" + "e" * 64 + "\t2\nusnm_ocrb_" + "c" * 64 + "\t0")
 
 

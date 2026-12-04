@@ -374,6 +374,24 @@ python3 boinc/scripts/qwen_vulkan_bundle.py verify --bundle target/qwen-amd-win 
   --same-runtime-as boinc/infra/boinc/releases/prod-onprem-usnm_qwen-1.20-amd_vulkan_8b-windows_x86_64.json
 ```
 
+For `nvidia_cuda_8b` on `x86_64-pc-linux-gnu` (#2314), `build-cuda` assembles the same layout as
+`build` from the `llama.lock`-pinned `ubuntu-cuda-12.8-x64` tarball, which carries
+`libggml-cuda.so` in place of `libggml-vulkan.so`. It adds `libcudart.so.12`, `libcublas.so.12`
+and `libcublasLt.so.12` from the pinned `ubuntu-cuda-12.8-runtime-x64` tarball (nothing else from
+it), and `release.json` records that tarball as `cuda_runtime`. The bundle is about 1.1 GB, inside
+the 2 GiB envelope in `disk-policy.json`; `libcublasLt.so.12` alone is about 750 MB. The locks are
+the checkout's, so run it from a checkout of `COMMIT`. `install.py` and `check_appver.py` refuse a
+Linux CUDA version without the CUDA backend and those three libraries. Any CUDA app version for
+volunteers needs the maintainer's approval, and the class stays closed (`min_wu_id`/`max_wu_id`)
+until an audited workunit is opened:
+
+```sh
+python3 boinc/scripts/qwen_vulkan_bundle.py build-cuda --archive llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz \
+  --cuda-runtime cudart-llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz \
+  --binary boinc-native-x86_64-pc-linux-gnu/usnm_qwen_x86_64-pc-linux-gnu \
+  --libgomp-deb libgomp1.deb --source-commit COMMIT --plan-class nvidia_cuda_8b --out target/qwen-cuda
+```
+
 For `arm64-apple-darwin` (`apple_gpu_8b`, `apple_gpu_x08`), `build-macos` takes the
 `llama.lock`-pinned `macos-arm64` tarball's `llama-server` and the ten dylibs the reviewed 1.20
 release ships (links copied as files; nothing else from the tarball), and from the merged

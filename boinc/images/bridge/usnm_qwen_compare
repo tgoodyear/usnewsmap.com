@@ -1,8 +1,9 @@
 #!/bin/sh
 # script_validator's compare script for usnm_qwen (#522), called as
 # `usnm_qwen_compare files files2`: two results' files, three each, in output template order.
-# Exit 0 when they agree under the rule in force. Every pair is appended to
-# <project>/qwen/pairs.jsonl. Linked into bin/.
+# Exit 0 when they agree under the rule in force. Every call is appended to
+# <project>/qwen/pairs.jsonl, so a pair the validator revisits has several lines: count agreement
+# per unit, not per line (#1857). Linked into bin/.
 #
 # The rule is `strict-v1` (per crop, both read or neither, and the word-bag Dice floor) unless
 # <project>/qwen/validator-rule holds `crop-consensus-v2`; then each pair's crop states are kept

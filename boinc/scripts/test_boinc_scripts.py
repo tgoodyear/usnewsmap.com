@@ -2746,6 +2746,46 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertIn("QWEN_DOC_IDS must be legacy or sample", r.stderr)
             self.assertEqual(len(self.calls()), before)
 
+        # #2309: optional reader settings pass through; unset adds nothing (checked above).
+        before = len(self.calls())
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", "QWEN_PROMPT_VERSION": "3",
+                 "QWEN_MODEL": "qwen3-vl-8b-q4km", "QWEN_BUNDLE_SIZE": "16", "QWEN_UNSCORED": "1"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.calls()[before:]
+        self.assertTrue(
+            call.endswith("--max-crops 20 --prompt-version 3 --model qwen3-vl-8b-q4km --bundle-size 16 --unscored"),
+            call,
+        )
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", "QWEN_UNSCORED": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.calls()[-1].endswith("--max-crops 20"), self.calls()[-1])
+        for name, value, message in [
+            ("QWEN_PROMPT_VERSION", "0", "QWEN_PROMPT_VERSION must be a positive integer"),
+            ("QWEN_PROMPT_VERSION", "3 --unscored", "QWEN_PROMPT_VERSION must be a positive integer"),
+            ("QWEN_MODEL", "../weights", "QWEN_MODEL must be 1-32 of [a-z0-9-]"),
+            ("QWEN_MODEL", "Qwen3", "QWEN_MODEL must be 1-32 of [a-z0-9-]"),
+            ("QWEN_BUNDLE_SIZE", "33", "QWEN_BUNDLE_SIZE must be 1 to 32"),
+            ("QWEN_BUNDLE_SIZE", "08", "QWEN_BUNDLE_SIZE must be 1 to 32"),
+            ("QWEN_UNSCORED", "yes", "QWEN_UNSCORED must be 0 or 1"),
+        ]:
+            before = len(self.calls())
+            r = subprocess.run(
+                [bridge_copy], cwd=ROOT,
+                env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", name: value},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r.returncode, 0, (name, value))
+            self.assertIn(message, r.stderr)
+            self.assertEqual(len(self.calls()), before, (name, value))
+
         python_stub = os.path.join(self.tmp, "bin", "python3")
         with open(python_stub, "w") as dst:
             dst.write('#!/usr/bin/env bash\nprintf "prepare %s\\n" "$*" >> "$STUB_LOG"\nexit "${PREP_FAIL:-0}"\n')

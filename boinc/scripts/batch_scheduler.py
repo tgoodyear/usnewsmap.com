@@ -82,7 +82,12 @@ NATIVE_HOSTS_FROM_TRUST = "trusted"
 SURYA_APP_NAME = "usnm_surya"
 SURYA_DEFAULTS = {"timeout_secs": 600, "stage_pages": 50, "submit_units": 200}
 SURYA_REPLICAS = 2  # results per unit: --target_nresults in crates/usnm-boinc/src/surya/submit.rs
-SUPPORTED_COHORT_PLATFORMS = ("all",)
+# A native plan may name the platform its build is for (#1971), one of the four a native build
+# can be bound on (crates/usnm-boinc/src/submit.rs): its report then counts the results in
+# progress on that platform only. A container plan's accounting is across all platforms.
+NATIVE_COHORT_PLATFORMS = ("x86_64-pc-linux-gnu", "windows_x86_64", "arm64-apple-darwin",
+                           "x86_64-apple-darwin")
+SUPPORTED_COHORT_PLATFORMS = ("all",) + NATIVE_COHORT_PLATFORMS
 SUPPORTED_COHORT_RESOURCES = ("cpu",)
 APP_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
 ZERO_WORK_LINE = re.compile(r"(?:No tasks sent|Got 0 new tasks|Sending reply to \[HOST#\d+\]: 0 results)")
@@ -145,8 +150,13 @@ OPTIONAL_FIELDS = {
     "app", "platform", "resource", "cohort", "cohorts",
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
-    "units_per_cpu", "native_spot_check", "spot_check",
+    "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
 }
+# The most units one host may hold (#2029). A plan's pages_per_host is at most 100 unless its
+# config raises the ceiling with pages_per_host_max, which is itself at most 1,000 and at most
+# the plan's max_pending.
+PAGES_PER_HOST_MAX = 100
+PAGES_PER_HOST_HARD_MAX = 1000
 # OCR bundles (#1059): at most this many pages of one queue in one usnm_ocr workunit
 # (crates/usnm-ocr-contract/src/boinc.rs, bundle::MAX_PAGES), 1 (a page alone) by default.
 MAX_PAGES_PER_UNIT = 32
@@ -205,6 +215,8 @@ def _validate_native_plan(config):
     if not native:
         require("native_hosts" not in config, f"native_hosts is for {NATIVE_APP_NAME} plans")
         require("units_per_cpu" not in config, f"units_per_cpu is for {NATIVE_APP_NAME} plans")
+        for spec in (config, *(config.get("cohorts") or {}).values()):
+            normalize_cohort_platform(spec.get("platform", "all"), OCR_APP_NAME)
         for spec in (config.get("cohorts") or {}).values():
             require(spec.get("app", OCR_APP_NAME) == OCR_APP_NAME,
                     f"a {NATIVE_APP_NAME} cohort needs a {NATIVE_APP_NAME} plan")
@@ -228,12 +240,29 @@ def _validate_native_plan(config):
             f"a {NATIVE_APP_NAME} unit is one page")
 
 
-def normalize_cohort_platform(platform):
-    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS:
+def normalize_cohort_platform(platform, app=None):
+    """A supported `platform`. With `app`, the plan's app, also one that app may name: "all", or
+    for a native plan one of NATIVE_COHORT_PLATFORMS."""
+    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS or \
+            (platform != "all" and app not in (None, NATIVE_APP_NAME)):
         raise ConfigError(
             f"unsupported cohort platform; {OCR_APP_NAME} queue accounting is application-scoped across all platforms"
+            f" (a {NATIVE_APP_NAME} plan may name one of {', '.join(NATIVE_COHORT_PLATFORMS)})"
         )
     return platform
+
+
+def native_in_progress_by_platform(snapshot):
+    """{platform: usnm_ocr_native results in progress} from the inventory (#1971), or None from
+    an inventory without the count."""
+    counts = snapshot.get("native_in_progress_by_platform")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and len(counts) <= 32 and all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,254}", name)
+        and type(n) is int and 0 <= n <= MAX_STATUS_COUNT
+        for name, n in counts.items()), "invalid native platform inventory")
+    return counts
 
 
 def normalize_cohort_resource(resource):
@@ -244,7 +273,11 @@ def normalize_cohort_resource(resource):
     return resource
 
 
-def _validate_cohort_spec(spec):
+def pages_per_host_ceiling(config):
+    return config.get("pages_per_host_max", PAGES_PER_HOST_MAX)
+
+
+def _validate_cohort_spec(spec, pages_per_host_max=PAGES_PER_HOST_MAX):
     require(isinstance(spec, dict) and set(spec) <= {
         "app", "platform", "resource", "low_watermark", "high_watermark", "pages_per_host",
     }, "invalid cohort configuration")
@@ -255,7 +288,8 @@ def _validate_cohort_spec(spec):
     if "resource" in spec:
         normalize_cohort_resource(spec["resource"])
     if "pages_per_host" in spec:
-        require(type(spec["pages_per_host"]) is int and 1 <= spec["pages_per_host"] <= 100,
+        require(type(spec["pages_per_host"]) is int and
+                1 <= spec["pages_per_host"] <= pages_per_host_max,
                 "invalid cohort pages_per_host")
     if "high_watermark" in spec:
         require(type(spec["high_watermark"]) is int and 1 <= spec["high_watermark"] <= MAX_JOBS,
@@ -480,8 +514,17 @@ def load_config(path):
                 and ".." not in config[key], f"invalid {key}")
     require(not config["manifest"].startswith("/") and
             config["manifest"].endswith("/manifest.parquet"), "invalid manifest snapshot path")
-    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000), ("pages_per_host", 100)):
+    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000)):
         require(type(config[key]) is int and 1 <= config[key] <= maximum, f"invalid {key}")
+    if "pages_per_host_max" in config:
+        ceiling = config["pages_per_host_max"]
+        require(type(ceiling) is int and
+                PAGES_PER_HOST_MAX <= ceiling <= min(PAGES_PER_HOST_HARD_MAX, config["max_pending"]),
+                f"pages_per_host_max: {PAGES_PER_HOST_MAX} to {PAGES_PER_HOST_HARD_MAX}, "
+                "at most max_pending")
+    ceiling = pages_per_host_ceiling(config)
+    require(type(config["pages_per_host"]) is int and 1 <= config["pages_per_host"] <= ceiling,
+            "invalid pages_per_host")
     if "app" in config or "platform" in config or "resource" in config or \
             "low_watermark" in config or "high_watermark" in config:
         _validate_cohort_spec({
@@ -497,7 +540,7 @@ def load_config(path):
         for cohort_key, cohort_spec in config["cohorts"].items():
             require(isinstance(cohort_key, str) and
                     re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", cohort_key), "invalid cohort key")
-            _validate_cohort_spec(cohort_spec)
+            _validate_cohort_spec(cohort_spec, ceiling)
     if "max_global_pending" in config:
         require(type(config["max_global_pending"]) is int and
                 1 <= config["max_global_pending"] <= MAX_GLOBAL_PENDING, "invalid max_global_pending")
@@ -564,8 +607,10 @@ def load_config(path):
 
 
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
-# (#1780) are widened one at a time, by hand.
-UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check")
+# (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
+# pages_per_host may be, and pages_per_host is allocation.
+UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
+               "pages_per_host_max")
 
 
 def digest(config):
@@ -2931,7 +2976,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
         allow_single_default=(explicit_cohort is None),
     )
-    _validate_cohort_spec(cohort_cfg)
+    _validate_cohort_spec(cohort_cfg, pages_per_host_ceiling(config))
     app = normalize_cohort_apps(cohort_cfg.get("app", app))
     platform = normalize_cohort_platform(cohort_cfg.get("platform", platform))
     resource = normalize_cohort_resource(cohort_cfg.get("resource", resource))
@@ -2943,6 +2988,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
     )
     require(isinstance(status_cohort, dict), "invalid status cohort entry")
+    normalize_cohort_platform(platform, app)
     active_hosts = snapshot.get("cohort_active_hosts",
                                 status_cohort.get("active_hosts", snapshot["active_hosts"]))
     if native_slots is not None:
@@ -5372,6 +5418,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if name != ocr_app
         )
         ocr_in_flight = global_in_flight
+    # The status page counts an app's results across every platform. A native plan that names
+    # its platform reports that platform's results in progress, from the inventory (#1971): on
+    # 13 Nov a Linux plan's alert showed 94 in progress, all of them on two silent Windows hosts.
+    native_platforms = native_in_progress_by_platform(snapshot) if native else None
+    if native_platforms is not None and cohort_info["platform"] != "all":
+        ocr_in_progress = native_platforms.get(cohort_info["platform"], 0)
 
     other_pending = max(0, global_in_flight - ocr_in_flight)
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
@@ -5858,6 +5910,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "active_hosts": active_hosts,
         "unsent": effective_unsent,
         "in_progress": ocr_in_progress,
+        "in_progress_by_platform": native_platforms,
         "runnable_pending": cohort_pending,
         "low_watermark": low_target,
         "high_watermark": high_target,
@@ -5947,6 +6000,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             "active_hosts": active_hosts,
             "unsent": effective_unsent,
             "in_progress": ocr_in_progress,
+            # A native plan's: every platform's usnm_ocr_native results in progress (#1971).
+            "in_progress_by_platform": native_platforms,
             "runnable_pending": cohort_pending,
             "low_watermark": low_target,
             "high_watermark": high_target,

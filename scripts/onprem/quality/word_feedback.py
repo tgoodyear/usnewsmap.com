@@ -27,9 +27,10 @@ import load  # noqa: E402
 
 # Marks that were sent while checking a deploy, not by a reader (#2044). The store is
 # create-only, so they stay in their day file; each entry leaves out that many marks of that
-# (day, doc_id, word_id).
+# (day, doc_id, word_id, verdict). The verdict is part of the key because a day file's lines
+# are in no fixed order: a reader's mark with the other verdict must never be the one left out.
 SKIP = {
-    ("2026-11-17", "2017270200_1891-10-08_ed-1_seq-2", "20261012T034307209479Z:0:0:0"): 1,
+    ("2026-11-17", "2017270200_1891-10-08_ed-1_seq-2", "20261012T034307209479Z:0:0:0", "right"): 1,
 }
 
 COLS = ["day", "doc_id", "word_id", "stamp", "engine", "marks_right", "marks_wrong"]
@@ -65,15 +66,29 @@ def engine_of(head):
     return None
 
 
-def alto_engine(alto_dir, doc_id, stamp):
-    """The engine of the stored file with this stamp; None when there is no such file."""
-    for path in sorted(glob.glob(os.path.join(glob.escape(alto_dir), f"{glob.escape(doc_id)}.*.{stamp}.xml"))):
-        node = os.path.basename(path)[len(doc_id) + 1:-len(stamp) - 5]
-        if not NODE_RE.match(node):
-            continue
-        with open(path, "rb") as f:
-            return engine_of(f.read(HEAD_BYTES).decode("utf-8", "replace"))
-    return None
+def alto_files(alto_dir):
+    """{(doc_id, stamp): path} of the stored files in a directory, from one listing of it.
+
+    A doc id, a node and a stamp hold no dot, so `<doc_id>.<node>.<stamp>.xml` splits one way.
+    Where two nodes stored a file with one stamp, the first by name is taken.
+    """
+    files = {}
+    with os.scandir(alto_dir) as entries:
+        for name in sorted(e.name for e in entries):
+            parts = name.split(".")
+            if len(parts) != 4 or parts[3] != "xml" or not NODE_RE.match(parts[1]):
+                continue
+            files.setdefault((parts[0], parts[2]), os.path.join(alto_dir, name))
+    return files
+
+
+def alto_engine(files, doc_id, stamp):
+    """The engine of the stored file with this stamp; None when `alto_files` lists no such file."""
+    path = files.get((doc_id, stamp))
+    if path is None:
+        return None
+    with open(path, "rb") as f:
+        return engine_of(f.read(HEAD_BYTES).decode("utf-8", "replace"))
 
 
 def parse_mark(line):
@@ -110,8 +125,8 @@ def day_rows(day, lines, engine):
             bad += 1
             continue
         doc, word, stamp, verdict = mark
-        if skip.get((doc, word), 0) > 0:
-            skip[(doc, word)] -= 1
+        if skip.get((doc, word, verdict), 0) > 0:
+            skip[(doc, word, verdict)] -= 1
             skipped += 1
             continue
         counts[(doc, word)][verdict == "wrong"] += 1
@@ -154,9 +169,19 @@ def main(argv=None):
     for day in days:
         if not DAY_RE.match(day):
             sys.exit(f"not a day: {day!r}")
+    # The directory is listed once for the run, and a file's head is read once, however many
+    # days name it.
+    files = alto_files(a.alto)
+    engines = {}
+
+    def engine(doc, stamp):
+        if (doc, stamp) not in engines:
+            engines[(doc, stamp)] = alto_engine(files, doc, stamp)
+        return engines[(doc, stamp)]
+
     for day in days:
         with open(os.path.join(a.days, f"{day}.jsonl"), encoding="utf-8", errors="replace") as f:
-            rows, bad, skipped = day_rows(day, f, lambda doc, stamp: alto_engine(a.alto, doc, stamp))
+            rows, bad, skipped = day_rows(day, f, engine)
         sql = day_sql(day, rows)
         if a.print:
             sys.stdout.write(sql)
