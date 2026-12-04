@@ -3648,7 +3648,7 @@ def native_submit_untouched(transport, job_ids, clock):
 # native-spot). Off unless the plan has native_spot_check; with it, a host's room is its full room only while its checks run.
 NATIVE_SPOT_KEY = "native_spot_check"
 NATIVE_SPOT_FIELDS = {"share", "canary_pages_per_host", "max_outstanding_per_peer", "fresh_hours", "peers",
-                      "lock_wait_secs", "cross_build", "third_peers"}
+                      "lock_wait_secs", "cross_build", "third_peers", "max_per_tick", "budget_secs"}
 # 1 page in 20 by default: a systematic fault on a host shows within about 20 of its pages,
 # and a peer reading for one other host spends about 5% of that host's output on it.
 NATIVE_SPOT_SHARE = 0.05
@@ -3659,6 +3659,14 @@ NATIVE_SPOT_FRESH_HOURS = 48
 # submit; past this wait it is skipped for the tick and tried again on the next one.
 NATIVE_SPOT_LOCK_WAIT_SECS = 10
 NATIVE_SPOT_MAX_LOCK_WAIT_SECS = 60
+# How much of a tick the native-spot step may take (#1940): at most max_per_tick replays made and
+# compared, and, with budget_secs, in runs of NATIVE_SPOT_RUN items, none started once that long
+# has passed. The bridge's step has no budget of its own, as container-spot's has, so the
+# controller bounds it from outside, to budget_secs and one run. Without the two, the step is
+# as before: one run of up to 100 comparisons and 100 new replays, however long it takes.
+NATIVE_SPOT_PER_TICK = 200
+NATIVE_SPOT_MAX_BUDGET_SECS = 600
+NATIVE_SPOT_RUN = 5
 # Skipped on a busy lock for this long in a row: native_spot_lock_busy is raised. Well inside
 # fresh_hours' default, after which the hosts fall back to canary size.
 NATIVE_SPOT_LOCK_BUSY_ALERT_SECS = 6 * 3600
@@ -3744,6 +3752,12 @@ def _validate_native_spot(config):
     wait = spec.get("lock_wait_secs", NATIVE_SPOT_LOCK_WAIT_SECS)
     require(type(wait) is int and 0 <= wait <= NATIVE_SPOT_MAX_LOCK_WAIT_SECS,
             f"{NATIVE_SPOT_KEY}.lock_wait_secs: 0 to {NATIVE_SPOT_MAX_LOCK_WAIT_SECS}")
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    require(type(per_tick) is int and 1 <= per_tick <= NATIVE_SPOT_PER_TICK,
+            f"{NATIVE_SPOT_KEY}.max_per_tick: 1 to {NATIVE_SPOT_PER_TICK}")
+    budget = spec.get("budget_secs")
+    require("budget_secs" not in spec or type(budget) is int and 1 <= budget <= NATIVE_SPOT_MAX_BUDGET_SECS,
+            f"{NATIVE_SPOT_KEY}.budget_secs: 1 to {NATIVE_SPOT_MAX_BUDGET_SECS}")
     cross_build = spec.get("cross_build", False)
     require(type(cross_build) is bool, f"{NATIVE_SPOT_KEY}.cross_build: true or false")
     # With "trusted" (#1780) the hosts aren't known until a tick: a peer is left out of them then.
@@ -3995,14 +4009,17 @@ def native_replay_room(config, snapshot, others, targets, from_trust):
 def native_queued_replays(config, state, now, active=None, target_room=None):
     """The queued spot replays this tick's replay step could make (#2081): unexpired, to an active
     host (`active`; None: not known), within its peer's shared room (`target_room`, as the step
-    takes it; None: no limit), at most the step's 100. The refill leaves them room under the
+    takes it; None: no limit), at most the step's 100 and what max_per_tick leaves after the
+    comparisons, which the step takes first (#1940). The refill leaves them room under the
     global cap, so ordinary work can't fill it ahead of them tick after tick."""
     if NATIVE_SPOT_KEY not in config:
         return 0
+    per_tick = (config.get(NATIVE_SPOT_KEY) or {}).get("max_per_tick", NATIVE_SPOT_PER_TICK)
     room = None if target_room is None else dict(target_room)
-    queued = 0
+    queued = submitted = 0
     for entry in _spot(state).get("pending", {}).values():
         target = entry.get("target")
+        submitted += entry.get("stage") == "submitted"
         if (entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
                 or (active is not None and target not in active)):
             continue
@@ -4011,10 +4028,11 @@ def native_queued_replays(config, state, now, active=None, target_room=None):
                 continue
             room[target] -= 1
         queued += 1
-    return min(100, queued)
+    return max(0, min(100, queued, per_tick - min(100, submitted)))
 
 
-def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None):
+def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None,
+                     clock=time.monotonic):
     """Run the bridge's native-spot step for the queued replays and the submitted ones, and act on
     what it reports: a match refreshes the host's checks and settles its unchecked pages up to
     that one; a mismatch holds both hosts (here and, already, in trust.json) with the pages each
@@ -4022,7 +4040,18 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     dropped. A step that fails marks the checks failing, which caps every host. A step that never
     started because the BOINC host's step lock stayed held for its short wait (#1919) is skipped:
     everything stays as it was for the next tick, and the streak is kept in `lock_busy`.
-    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed"."""
+    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed".
+
+    At most max_per_tick items a tick (#1940), the comparisons first (they finish replays already
+    out), then new replays. With budget_secs the items go to the bridge in runs of
+    NATIVE_SPOT_RUN, and no run starts once the budget has passed: what is left (`deferred`)
+    stays as it was for the next tick, so the step takes at most the budget and one run. A run
+    after the first that finds the step lock busy ends the step for the tick the same way.
+    `deferred` also counts what max_per_tick kept out of a step that started; a skipped step,
+    which leaves everything, counts only in `lock_busy`."""
+    spec = config.get(NATIVE_SPOT_KEY) or {}
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    budget = spec.get("budget_secs")
     spot = _spot(state)
     pending = spot.get("pending", {})
     counts = spot.setdefault("counts", {})
@@ -4059,39 +4088,76 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
                 room[entry["target"]] -= 1
                 fits.append((job_id, entry))
         queued = fits
-    queued = queued[:max(0, min(100, submit_room))]
     # The 100 least recently polled, so every replay is looked at in turn, however many are out.
     submitted = sorted(((j, e) for j, e in pending.items() if e["stage"] == "submitted"),
                        key=lambda item: (item[1].get("polled", 0), item[0]))[:100]
+    queued = queued[:max(0, min(100, submit_room))]
+    # What max_per_tick keeps out of a step that would have taken it: counted as deferred once
+    # the step has started, so the counter shows the cap's backlog as it shows the budget's.
+    uncapped = len(submitted) + len(queued)
+    submitted = submitted[:per_tick]
+    queued = queued[:max(0, per_tick - len(submitted))]
+    capped = uncapped - len(submitted) - len(queued)
     if not queued and not submitted:
         # Nothing to make or ask: no run of skips goes on, so none is left to alert on.
         spot.pop("lock_busy", None)
         return "idle"
-    try:
-        report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in queued),
-                                       ",".join(_spot_item(j, e, True) for j, e in submitted))
-    except StepLockTimeout:
-        # Nothing ran: no replay was made and none compared. The queued ones keep their place
-        # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
-        # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
-        busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
-        spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
-        counts["lock_busy"] = counts.get("lock_busy", 0) + 1
-        return "skipped"
-    except (RuntimeError, OSError, ValueError, KeyError) as error:
-        # The step may have started: these go to the back of the line, so one replay that keeps
-        # failing the step can't keep the same 100 in front of the rest.
-        for _, entry in submitted:
-            entry["polled"] = int(now)
+    # One run for everything, or, under a budget, short runs of comparisons and then of replays.
+    items = [(True, item) for item in submitted] + [(False, item) for item in queued]
+    size = len(items) if budget is None else NATIVE_SPOT_RUN
+    runs = [items[i:i + size] for i in range(0, len(items), size)]
+    started = clock()
+    for number, run in enumerate(runs):
+        run_queued = [item for check, item in run if not check]
+        run_submitted = [item for check, item in run if check]
+        if number and clock() - started >= budget:
+            counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+            break
+        try:
+            report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in run_queued),
+                                           ",".join(_spot_item(j, e, True) for j, e in run_submitted))
+        except StepLockTimeout:
+            if number:
+                # Another step took the lock between two runs: the rest waits for the next tick.
+                counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+                break
+            # Nothing ran: no replay was made and none compared. The queued ones keep their place
+            # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
+            # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
+            busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
+            spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
+            counts["lock_busy"] = counts.get("lock_busy", 0) + 1
+            return "skipped"
+        except (RuntimeError, OSError, ValueError, KeyError) as error:
+            # The runs after this one are not started: their items wait for the next tick, as
+            # what the cap kept out does.
+            waiting = sum(len(r) for r in runs[number + 1:]) + (0 if number else capped)
+            if waiting:
+                counts["deferred"] = counts.get("deferred", 0) + waiting
+            # The step may have started: these go to the back of the line, so one replay that keeps
+            # failing the step can't keep the same 100 in front of the rest.
+            for _, entry in run_submitted:
+                entry["polled"] = int(now)
+            spot.pop("lock_busy", None)
+            spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
+            return "failed"
         spot.pop("lock_busy", None)
-        spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
-        return "failed"
-    spot.pop("lock_busy", None)
-    spot.pop("failing", None)
-    # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
-    # started nothing, leaves the order as it was.
-    for _, entry in submitted:
-        entry["polled"] = int(now)
+        spot.pop("failing", None)
+        if capped and not number:
+            counts["deferred"] = counts.get("deferred", 0) + capped
+        # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
+        # started nothing, leaves the order as it was.
+        for _, entry in run_submitted:
+            entry["polled"] = int(now)
+        native_spot_report(config, state, report, now, expire)
+    return "ran"
+
+
+def native_spot_report(config, state, report, now, expire):
+    """Act on one native-spot report (native_spot_step); `expire` gives up a replay not back in time."""
+    spot = _spot(state)
+    pending = spot.get("pending", {})
+    counts = spot.setdefault("counts", {})
     for outcome in report.get("submitted", []):
         entry = pending.get(outcome["job"])
         if entry is None:
@@ -4148,7 +4214,6 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
         else:
             spot["last_unverified"] = {"job": job_id, "at": int(now), "status": status,
                                        "detail": outcome["detail"][:500]}
-    return "ran"
 
 
 def native_spot_unsettled(spot, job_id, entry, now):
