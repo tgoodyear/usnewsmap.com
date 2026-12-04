@@ -31,6 +31,9 @@ Three steps, each on the host that holds its stores, in this order for every bat
             dead-lettered pages, claims without a journal and exported jobs that never reached
             BOINC. Their state entries and hand-off blobs are archived as dispatch archives a
             batch's, once every plan given accepts its journals afterwards (owned_records).
+            --kind stranded-retry, alone, gives back reviewed retries journaled under a plan
+            that has no claim of their page (#1981): the reserved child that never reached BOINC
+            and the failed parents written back beside it. No state entry is involved.
 
 Each step writes an intent file before it changes anything and a receipt when it is done, so
 a step stopped half way is resumed by running it again with the same arguments.
@@ -1227,6 +1230,8 @@ def restore_held(args):
 # --- reconcile: a draining plan's stranded pages, given back (#1685) ---------------------------
 
 RECONCILE_KINDS = ("dead-lettered", "journal-less", "unsubmitted")
+# Asked for by name and alone (#1981): the pages it gives back are the ones the plan has no claim of.
+STRANDED_RETRY = "stranded-retry"
 RECONCILE_LISTED = 500
 
 
@@ -1361,12 +1366,61 @@ def stranded(scheduler, plan, blobs, records, bridge, kinds):
     return found, {reason: sorted(pages) for reason, pages in sorted(skipped.items())}
 
 
+def stranded_retries(scheduler, plan, blobs, records, bridge):
+    """The plan's reviewed retries stranded outside its allocation (#1981), and the pages passed
+    over with why. Such a page has no claim in the plan's state, and the plan's journals of it
+    are one lineage (or the child alone) that ends in a reserved retry child that never reached BOINC: no bridge
+    journal, no spool output, not kept by a held scope, and no selected, held_since or
+    dead_lettered entry left in the plan's state. A tick refuses every journal of that
+    lineage (the page is not allocated to the plan), so all of them leave the live hand-off: the
+    child, and the failed parents a retry wrote back beside it."""
+    state = plan.state
+    claims = state.get("claims", {})
+    mine = {}
+    for record in records:
+        page = record["job"]["message"]["page"]
+        if record["plan"] == plan.name and page not in claims:
+            mine.setdefault(page, []).append(record)
+    spooled = {blob["job"] for name, blob in blobs.items() if name.startswith("spool/")}
+    found, skipped = [], {}
+    for page, history in sorted(mine.items()):
+        # One lineage from its root, or the child alone where no parent was written back.
+        chain = lineage(history) or (history if len(history) == 1 else None)
+        child = chain[-1] if chain else None
+        if child is None or not child.get("retry") or child["stage"] != "reserved":
+            reason = "unclaimed_not_a_reserved_retry"
+        elif scheduler.kept_by_policy(child):
+            reason = "reserved_held_by_scope"
+        elif child["job"]["id"] in bridge:
+            reason = "reserved_with_bridge_journal"
+        elif child["job"]["id"] in spooled:
+            reason = "reserved_with_spool_output"
+        elif page in state.get("selected", {}) or any(
+                record["job"]["id"] in state.get(key, {})
+                for key in ("held_since", "dead_lettered") for record in chain):
+            # This kind changes no controller state: an entry the plan still keeps for the page
+            # or one of the lineage's jobs is for a person to look at first.
+            reason = "unclaimed_with_controller_state"
+        else:
+            found.append({"page": page, "jobs": sorted(record["job"]["id"] for record in chain),
+                          "child": child["job"]["id"]})
+            continue
+        skipped.setdefault(reason, []).append(page)
+    return {STRANDED_RETRY: found}, {reason: sorted(pages) for reason, pages in sorted(skipped.items())}
+
+
 def plan_reconcile(scheduler, target, plans, container, bridge, args):
     """The manifest of what reconcile moves out of the draining plan, and a summary with every
     plan's owned_records before and after."""
     blobs = list_job_blobs(container)
     records = read_records(container, blobs)
-    found, skipped = stranded(scheduler, target, blobs, records, bridge, args.kinds)
+    if args.kinds == [STRANDED_RETRY]:
+        found, skipped = stranded_retries(scheduler, target, blobs, records, bridge)
+        other = sorted(set(args.page or []) - {item["page"] for item in found[STRANDED_RETRY]})
+        require(not other, f"not a reserved retry child outside {target.name}'s allocation that never reached "
+                           f"BOINC: {other[:5]}; nothing was changed")
+    else:
+        found, skipped = stranded(scheduler, target, blobs, records, bridge, args.kinds)
     only = set(args.page or [])
     if only:
         found = {kind: [item for item in items if item["page"] in only] for kind, items in found.items()}
@@ -1492,15 +1546,26 @@ def reconcile(args):
     args.kinds = sorted(set(args.kind or RECONCILE_KINDS))
     args.page = sorted(set(args.page or []))
     require(not args.confirm_collision_only or args.page, "--confirm-collision-only needs --page")
+    retries_only = args.kinds == [STRANDED_RETRY]
+    require(retries_only or STRANDED_RETRY not in args.kinds,
+            f"--kind {STRANDED_RETRY} is given alone: it gives back pages the plan has no claim of")
+    require(not retries_only or not args.confirm_collision_only,
+            f"--kind {STRANDED_RETRY} needs --confirm-plan-draining, not --confirm-collision-only")
 
     def require_claimed():
-        unknown = sorted(set(args.page) - set(target.state.get("claims", {})))
+        claims = set(target.state.get("claims", {}))
+        if retries_only:
+            held = sorted(set(args.page) & claims)
+            require(not held, f"{target.name} holds a claim on {held[:5]}: --kind {STRANDED_RETRY} gives back "
+                              "only pages outside the plan's allocation; nothing was changed")
+            return
+        unknown = sorted(set(args.page) - claims)
         require(not unknown, f"{target.name} has no claim on {unknown[:5]}: nothing was changed")
 
     if not args.apply:
         require_claimed()
     bridge = None
-    if "unsubmitted" in args.kinds:
+    if "unsubmitted" in args.kinds or retries_only:
         require(args.bridge_jobs is not None,
                 "--bridge-jobs is needed to find unsubmitted jobs (or leave out --kind unsubmitted)")
         bridge = read_bridge_jobs(args.bridge_jobs)
@@ -1525,7 +1590,7 @@ def reconcile(args):
     require(archive is not None, "--apply needs --archive-dir")
     require(lease in FREE_LEASE_STATES, f"the controller lease is {lease}: a tick may be running")
     expected = {"dead-lettered": args.expect_dead_lettered, "journal-less": args.expect_journal_less,
-                "unsubmitted": args.expect_unsubmitted}
+                "unsubmitted": args.expect_unsubmitted, STRANDED_RETRY: args.expect_stranded_retry}
     missing = sorted(f"--expect-{kind}" for kind in args.kinds if expected[kind] is None)
     require(not missing, f"--apply needs the dry run's counts: {', '.join(missing)}")
     locks = [plan.state_dir / "controller.lock" for plan in plans]
@@ -1539,11 +1604,27 @@ def reconcile(args):
                     and manifest["plan"] == target.name
                     and manifest["config_sha256"] == scheduler.digest(target.config),
                     f"reconcile run {batch.name} was planned for another plan")
+            require((manifest["kinds"] == [STRANDED_RETRY]) == retries_only,
+                    f"reconcile run {batch.name} was planned for {manifest['kinds']}; resume it with those kinds")
+            if retries_only:
+                # Still outside the allocation: a page the plan has claimed since is its own again.
+                claimed = sorted({page["page"] for page in manifest["pages"]} & set(target.state.get("claims", {})))
+                require(not claimed, f"{target.name} now holds a claim on {claimed[:5]}, which reconcile run "
+                                     f"{batch.name} gives back as stranded retries; stop and reconcile by hand")
+                # Nor any other entry: this kind was planned to change no controller state.
+                kept = sorted({page["page"] for page in manifest["pages"]
+                               if page["page"] in target.state.get("selected", {})
+                               or any(job in target.state.get(key, {})
+                                      for key in ("held_since", "dead_lettered") for job in page["jobs"])})
+                require(not kept, f"{target.name} now keeps a selected, held_since or dead_lettered entry for "
+                                  f"{kept[:5]}, which reconcile run {batch.name} gives back as stranded "
+                                  "retries; stop and reconcile by hand")
             # A submission changes only the bridge journal, never the hand-off blobs, so their
             # ETags can't show that a planned unsubmitted job reached BOINC since: a listing
             # taken after the run was planned must still not name any of them.
-            unsubmitted = sorted(job for page in manifest["pages"] if page["kind"] == "unsubmitted"
-                                 for job in page["jobs"])
+            # (A stranded retry's parents did reach BOINC, and failed there: only its child is checked.)
+            unsubmitted = sorted(job for page in manifest["pages"] if page["kind"] in ("unsubmitted", STRANDED_RETRY)
+                                 for job in ([page["child"]] if page["kind"] == STRANDED_RETRY else page["jobs"]))
             if unsubmitted:
                 require(args.bridge_jobs is not None,
                         f"reconcile run {batch.name} gives back unsubmitted jobs: resuming needs a fresh "
@@ -1635,7 +1716,7 @@ def reconcile(args):
             "finished_at": int(time.time()), "manifest_sha256": manifest_sha, "plan": target.name,
             "pages": len(manifest["pages"]),
             "by_kind": {kind: sum(1 for page in manifest["pages"] if page["kind"] == kind)
-                        for kind in RECONCILE_KINDS},
+                        for kind in ((STRANDED_RETRY,) if retries_only else RECONCILE_KINDS)},
             "jobs": len(manifest["jobs"]), "before": manifest["before"],
             "after": {"journals": sum(1 for name in blobs if RECORD_BLOB.fullmatch(name)),
                       "state_sha256": sha256_file(target.state_path),
@@ -2223,17 +2304,19 @@ def main(argv=None):
                            "(repeatable; each with its --check-state-dir, in the same order)")
     five.add_argument("--check-state-dir", type=Path, action="append",
                       help="that plan's state directory (repeatable)")
-    five.add_argument("--kind", action="append", choices=RECONCILE_KINDS,
-                      help="what to give back (repeatable; default: all three)")
+    five.add_argument("--kind", action="append", choices=RECONCILE_KINDS + (STRANDED_RETRY,),
+                      help=f"what to give back (repeatable; default: the first three). {STRANDED_RETRY}, given "
+                           "alone, gives back reserved retry children of pages the plan has no claim of (#1981)")
     five.add_argument("--bridge-jobs", type=Path,
                       help="a listing of the BOINC host's $HANDOFF_DIR/jobs, taken with the controller "
                            "stopped (needed for --kind unsubmitted)")
     five.add_argument("--archive-dir", type=Path, help="where runs are archived (required with --apply)")
-    for kind in RECONCILE_KINDS:
+    for kind in RECONCILE_KINDS + (STRANDED_RETRY,):
         five.add_argument(f"--expect-{kind}", type=int, metavar="N",
                           help=f"the dry run's count of {kind} pages (required with --apply)")
     five.add_argument("--page", action="append",
-                      help="restrict reconcile to this page (repeatable; every page must be claimed by the plan)")
+                      help="restrict reconcile to this page (repeatable; every page must be claimed by the plan, "
+                           f"or with --kind {STRANDED_RETRY} by no claim of it)")
     five.add_argument("--confirm-plan-draining", action="store_true",
                       help="the plan named by --config runs with --drain, or not at all")
     five.add_argument("--confirm-collision-only", action="store_true",

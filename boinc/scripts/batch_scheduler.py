@@ -82,7 +82,12 @@ NATIVE_HOSTS_FROM_TRUST = "trusted"
 SURYA_APP_NAME = "usnm_surya"
 SURYA_DEFAULTS = {"timeout_secs": 600, "stage_pages": 50, "submit_units": 200}
 SURYA_REPLICAS = 2  # results per unit: --target_nresults in crates/usnm-boinc/src/surya/submit.rs
-SUPPORTED_COHORT_PLATFORMS = ("all",)
+# A native plan may name the platform its build is for (#1971), one of the four a native build
+# can be bound on (crates/usnm-boinc/src/submit.rs): its report then counts the results in
+# progress on that platform only. A container plan's accounting is across all platforms.
+NATIVE_COHORT_PLATFORMS = ("x86_64-pc-linux-gnu", "windows_x86_64", "arm64-apple-darwin",
+                           "x86_64-apple-darwin")
+SUPPORTED_COHORT_PLATFORMS = ("all",) + NATIVE_COHORT_PLATFORMS
 SUPPORTED_COHORT_RESOURCES = ("cpu",)
 APP_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
 ZERO_WORK_LINE = re.compile(r"(?:No tasks sent|Got 0 new tasks|Sending reply to \[HOST#\d+\]: 0 results)")
@@ -210,6 +215,8 @@ def _validate_native_plan(config):
     if not native:
         require("native_hosts" not in config, f"native_hosts is for {NATIVE_APP_NAME} plans")
         require("units_per_cpu" not in config, f"units_per_cpu is for {NATIVE_APP_NAME} plans")
+        for spec in (config, *(config.get("cohorts") or {}).values()):
+            normalize_cohort_platform(spec.get("platform", "all"), OCR_APP_NAME)
         for spec in (config.get("cohorts") or {}).values():
             require(spec.get("app", OCR_APP_NAME) == OCR_APP_NAME,
                     f"a {NATIVE_APP_NAME} cohort needs a {NATIVE_APP_NAME} plan")
@@ -233,12 +240,29 @@ def _validate_native_plan(config):
             f"a {NATIVE_APP_NAME} unit is one page")
 
 
-def normalize_cohort_platform(platform):
-    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS:
+def normalize_cohort_platform(platform, app=None):
+    """A supported `platform`. With `app`, the plan's app, also one that app may name: "all", or
+    for a native plan one of NATIVE_COHORT_PLATFORMS."""
+    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS or \
+            (platform != "all" and app not in (None, NATIVE_APP_NAME)):
         raise ConfigError(
             f"unsupported cohort platform; {OCR_APP_NAME} queue accounting is application-scoped across all platforms"
+            f" (a {NATIVE_APP_NAME} plan may name one of {', '.join(NATIVE_COHORT_PLATFORMS)})"
         )
     return platform
+
+
+def native_in_progress_by_platform(snapshot):
+    """{platform: usnm_ocr_native results in progress} from the inventory (#1971), or None from
+    an inventory without the count."""
+    counts = snapshot.get("native_in_progress_by_platform")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and len(counts) <= 32 and all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,254}", name)
+        and type(n) is int and 0 <= n <= MAX_STATUS_COUNT
+        for name, n in counts.items()), "invalid native platform inventory")
+    return counts
 
 
 def normalize_cohort_resource(resource):
@@ -2964,6 +2988,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
     )
     require(isinstance(status_cohort, dict), "invalid status cohort entry")
+    normalize_cohort_platform(platform, app)
     active_hosts = snapshot.get("cohort_active_hosts",
                                 status_cohort.get("active_hosts", snapshot["active_hosts"]))
     if native_slots is not None:
@@ -3056,6 +3081,19 @@ def other_app_workunits(snapshot, app):
                                              for name, n in counts.items()),
             "invalid per-app inventory counts")
     return min(snapshot["pending_workunits"], sum(n for name, n in counts.items() if name != app))
+
+
+def assigned_no_result(snapshot):
+    """{app: workunits assigned to one host that have no result after their deadline}, by the
+    server's count (#1944), or None from a server image without it. Nothing replaces such a unit
+    until `native-stranded.py` or `targeted-stranded.py` settles it; a tick only reports them."""
+    counts = snapshot.get("assigned_no_result_by_app")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and all(isinstance(name, str) and type(n) is int and n > 0
+                                             for name, n in counts.items()),
+            "invalid stale assignment inventory counts")
+    return dict(sorted(counts.items()))
 
 
 def counted_pending(info, pending, other):
@@ -5064,6 +5102,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(type(existing_workunits) is int and 0 <= existing_workunits <= existing_limit,
             "invalid existing workunit inventory")
     existing_jobs = set(existing_jobs)
+    # Checked with the rest of the inventory, before gold or any other step that submits (#1944).
+    stale_assigned = assigned_no_result(snapshot)
     server = snapshot["jobs"]
     require(isinstance(server, dict) and len(server) <= MAX_JOBS, "invalid server job inventory")
     for job_id, job in server.items():
@@ -5458,6 +5498,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if name != ocr_app
         )
         ocr_in_flight = global_in_flight
+    # The status page counts an app's results across every platform. A native plan that names
+    # its platform reports that platform's results in progress, from the inventory (#1971): on
+    # 13 Nov a Linux plan's alert showed 94 in progress, all of them on two silent Windows hosts.
+    native_platforms = native_in_progress_by_platform(snapshot) if native else None
+    if native_platforms is not None and cohort_info["platform"] != "all":
+        ocr_in_progress = native_platforms.get(cohort_info["platform"], 0)
 
     other_pending = max(0, global_in_flight - ocr_in_flight)
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
@@ -5944,6 +5990,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "active_hosts": active_hosts,
         "unsent": effective_unsent,
         "in_progress": ocr_in_progress,
+        "in_progress_by_platform": native_platforms,
         "runnable_pending": cohort_pending,
         "low_watermark": low_target,
         "high_watermark": high_target,
@@ -6019,6 +6066,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "global_pending": global_pending,
         "global_pending_counted": global_pending_counted,
         "other_app_workunits": other_workunits,
+        "assigned_no_result": stale_assigned,
         "cohort_pending_results": cohort_pending_results,
         "other_app_pending_results": other_app_pending_results,
         "global_pending_results": global_pending_results,
@@ -6033,6 +6081,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             "active_hosts": active_hosts,
             "unsent": effective_unsent,
             "in_progress": ocr_in_progress,
+            # A native plan's: every platform's usnm_ocr_native results in progress (#1971).
+            "in_progress_by_platform": native_platforms,
             "runnable_pending": cohort_pending,
             "low_watermark": low_target,
             "high_watermark": high_target,
