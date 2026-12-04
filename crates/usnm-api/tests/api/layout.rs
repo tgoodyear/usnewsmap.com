@@ -14,6 +14,7 @@ use usnm_store::LocalStore;
 use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
+use crate::page_text::{state_with_packs, BROKEN_DOC, LOC_ONLY_DOC, NO_WORDS_DOC, PACK};
 
 const STAMP: &str = "20261101T120000Z";
 /// The fixture reference data's index version, the last part of every ETag.
@@ -68,8 +69,10 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
         json!({
             "doc_id": format!("loc:{LAYOUT_DOC}"),
             "engine": null,
+            "source": "ours",
             "stamp": STAMP,
             "node": "node1",
+            "units": "image_px",
             "width": 1000,
             "height": 1400,
             "granularity": "word",
@@ -613,4 +616,114 @@ async fn a_refresh_picks_up_a_new_file_and_drops_a_removed_one() {
     std::fs::remove_file(&file).unwrap();
     s.layout_ids.refresh(store.as_ref()).await.unwrap();
     assert!(!s.layout_ids.has(LAYOUT_DOC));
+}
+
+/// With `fallback=loc`, a page we hold no stored ALTO of ours for gets its
+/// layout from LoC's ALTO in the packs, labelled as LoC's and in the unit of
+/// LoC's file (#1907).
+#[tokio::test]
+async fn the_fallback_gives_locs_layout_labelled_and_in_locs_units() {
+    let (s, _dir) = state_with_packs(None).await;
+    let (status, headers, body) = get(&s, &format!("{}?fallback=loc", uri(LOC_ONLY_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-usnm-source"], "loc");
+    assert_eq!(
+        header_str(&headers, header::CACHE_CONTROL),
+        "public, max-age=86400"
+    );
+    let etag = header_str(&headers, header::ETAG).to_owned();
+    assert!(
+        etag.starts_with("\"loc.") && etag.ends_with(&format!(".{VERSION}\"")),
+        "{etag}"
+    );
+    assert_eq!(
+        body,
+        json!({
+            "doc_id": format!("loc:{LOC_ONLY_DOC}"),
+            "engine": null,
+            "source": "loc",
+            "stamp": null,
+            "node": null,
+            "pack": PACK,
+            // Nothing is converted: the file's own numbers, and the unit's name.
+            "units": "alto_inch1200",
+            "width": 19200,
+            "height": 26400,
+            "granularity": "word",
+            "image": null,
+            "lines": [
+                {"b": 0, "l": 0, "rect": [1200, 2400, 4800, 240], "words": [
+                    {"i": 0, "t": "Liberty", "rect": [1200, 2400, 1800, 240], "c": 0.91},
+                    {"i": 1, "t": "Gazette", "rect": [3300, 2400, 2700, 240], "c": 0.5},
+                ]},
+            ],
+        })
+    );
+    // The ETag answers a conditional request, with the label.
+    let path = format!("{}?fallback=loc", uri(LOC_ONLY_DOC));
+    let (status, headers, bytes) = raw_bytes(&s, &path, Some(&etag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers["x-usnm-source"], "loc");
+    assert!(bytes.is_empty());
+    // A page LoC gave no words is a layout with no lines.
+    let (status, _, body) = get(&s, &format!("{}?fallback=loc", uri(NO_WORDS_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "loc");
+    assert_eq!(body["lines"], json!([]));
+}
+
+/// The fallback is only for a page with no stored ALTO of ours, and only
+/// when asked for.
+#[tokio::test]
+async fn the_fallback_is_asked_for_and_never_replaces_our_alto() {
+    let (s, _dir) = state_with_packs(None).await;
+    // The packs hold the fixture page too, and its layout is still ours.
+    let (_, _, plain) = get(&s, &uri(LAYOUT_DOC)).await;
+    let (status, headers, body) = get(&s, &format!("{}?fallback=loc", uri(LAYOUT_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-usnm-source"], "ours");
+    assert_eq!(body["source"], "ours");
+    assert_eq!(body, plain);
+    // Without the parameter the packs aren't read.
+    let (status, _, body) = get(&s, &uri(LOC_ONLY_DOC)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["type"], "/errors/not-found");
+}
+
+#[tokio::test]
+async fn the_fallback_has_no_layout_for_pages_it_cant_give() {
+    let (s, _dir) = state_with_packs(None).await;
+    for (doc, why) in [
+        // No archive held it.
+        ("sn99000001_1896-05-04_ed-1_seq-9", "the packs hold no ALTO"),
+        // Not a LoC page: the packs are keyed by LoC's ids.
+        (
+            "ghn:sn99000001_1896-05-04_ed-1_seq-2",
+            "the packs hold no ALTO",
+        ),
+        // The file in the packs isn't ALTO.
+        (BROKEN_DOC, "can't be read as words"),
+    ] {
+        let (status, _, body) = get(&s, &format!("{}?fallback=loc", uri(doc))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{doc}: {body}");
+        assert_eq!(body["type"], "/errors/not-found");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(why), "{doc}: {detail}");
+    }
+    // A replica without the packs says so.
+    let s = layout_state().await;
+    let path = format!("{}?fallback=loc", uri(LOC_ONLY_DOC));
+    let (status, _, body) = get(&s, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("holds no copy of LoC's ALTO"), "{detail}");
+}
+
+#[tokio::test]
+async fn the_query_is_checked() {
+    let s = layout_state().await;
+    for query in ["fallback=ours", "fallback=LOC", "source=loc", "x=1"] {
+        let (status, _, body) = get(&s, &format!("{}?{query}", uri(LAYOUT_DOC))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
 }

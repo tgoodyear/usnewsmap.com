@@ -524,7 +524,7 @@ enum Whose {
 }
 
 /// What the response calls LoC's ALTO's unit.
-fn loc_units(unit: &str) -> Option<&'static str> {
+pub(super) fn loc_units(unit: &str) -> Option<&'static str> {
     match unit {
         "pixel" => Some("alto_pixel"),
         "inch1200" => Some("alto_inch1200"),
