@@ -6081,9 +6081,19 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # submitted and replayed nothing.
         event["admission"] = {"held": admitted, "waited_seconds": round(admission.waited, 1),
                               "extra_workunits": admission_extra}
-    if state.pop("native_pause_clear_pending", None) is not None:
-        persist()  # this summary carries the alert
     return with_timings(event, transport)
+
+
+def acknowledge_native_pause_clear(state, event, persist):
+    """Drop the owed pause-clear alert (#1961) once a summary that carries it is out. main() calls
+    this after the controller lock is released and the summary line is written and flushed: a
+    tick whose release or output fails keeps the marker, so its failure line and the next tick's
+    summary still say the pause was cleared."""
+    if state.get("native_pause_clear_pending") is None:
+        return
+    if any(alert.get("code") == "native_pause_cleared" for alert in event.get("alerts", [])):
+        del state["native_pause_clear_pending"]
+        persist()
 
 
 def main(argv=None):
@@ -6403,7 +6413,8 @@ def main(argv=None):
                     admission.release()
             # Again after the lease is released, so the line counts the release too.
             event["timings"] = timings.summary()
-            print(json.dumps(event, sort_keys=True))
+            print(json.dumps(event, sort_keys=True), flush=True)
+            acknowledge_native_pause_clear(state, event, lambda: save(path, state))
         return 0
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
         # No command output, credentials, page contents or exception chains in telemetry.

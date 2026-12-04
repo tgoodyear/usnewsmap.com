@@ -1861,8 +1861,12 @@ class NativePlanTests(unittest.TestCase):
         self.fake = NativeFake([message(number) for number in range(1, 40)], {13: 24})
         self.fake.assertions = []
 
-    def tick(self, **kwargs):
-        return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+    def tick(self, acknowledge=True, **kwargs):
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+        if acknowledge:
+            # As main() does once the summary is out.
+            batch.acknowledge_native_pause_clear(self.state, event, lambda: None)
+        return event
 
     def native_submissions(self):
         return [unit for action in self.fake.actions if action[0] == "submit-native" for unit in action[1]]
@@ -2190,11 +2194,21 @@ class NativePlanTests(unittest.TestCase):
         self.assertNotIn("native_paused", self.state)
         self.assertEqual(self.state["native_pause_clear_pending"], self.state["native_pause_clears"][-1])
         self.fake.claim = claim
-        event = self.tick()
-        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
-        self.assertEqual((cleared["count"], cleared["paused_at"]), (4, NOW))
-        self.assertEqual(event["native"]["pause_cleared"], self.state["native_pause_clears"][-1])
+        # A tick whose summary never got out (the lock release failed, say) leaves the alert owed:
+        # the tick itself never drops the marker.
+        for _ in range(2):
+            event = self.tick(acknowledge=False)
+            (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+            self.assertEqual((cleared["count"], cleared["paused_at"]), (4, NOW))
+            self.assertEqual(event["native"]["pause_cleared"], self.state["native_pause_clears"][-1])
+            self.assertIn("native_pause_clear_pending", self.state)
+        # A summary without the alert acknowledges nothing; one with it does, and is saved.
+        saved = []
+        batch.acknowledge_native_pause_clear(self.state, {"alerts": []}, lambda: saved.append(1))
+        self.assertIn("native_pause_clear_pending", self.state)
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
         self.assertNotIn("native_pause_clear_pending", self.state)
+        self.assertEqual(saved, [1])
         event = self.tick()
         self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
 
@@ -5245,6 +5259,62 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(set(timings["phases"]), {"lock", "unlock"})
         phases = [json.loads(line)["phase"] for line in err.getvalue().splitlines()]
         self.assertEqual(phases, ["lock", "unlock"])
+
+    def test_main_drops_the_owed_pause_clear_alert_only_after_the_lock_is_released_and_the_summary_is_out(self):
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+        cleared = {"event": "boinc_batch_tick", "alerts": [{"code": "native_pause_cleared", **pending}]}
+
+        class Releasing:
+            release_fails = False
+
+            def __init__(self, timings):
+                self.timings = timings
+
+            @contextlib.contextmanager
+            def lock(self):
+                yield
+                if self.release_fails:
+                    raise RuntimeError("hand-off storage failed; inspect the execution privately before retrying")
+
+        class Closed(io.StringIO):
+            def flush(self):
+                raise OSError("stdout is gone")
+
+        def run(out):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = batch.main(["--config", "c.json", "--state-dir", d, "--apply"])
+            state = json.loads((Path(d) / "state.json").read_text())
+            return code, state, [json.loads(line) for line in err.getvalue().splitlines()]
+
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "Transport", side_effect=lambda *a, **k: Releasing(k["timings"])), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch, "tick", return_value=dict(cleared)), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps(
+                {"config_sha256": "x", "native_pause_clear_pending": pending}))
+            # The lease release fails after the tick: no summary, so the marker stays and the
+            # failure line says the pause was cleared.
+            Releasing.release_fails = True
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual((code, out.getvalue()), (1, ""))
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], pending)
+            # The summary can't be written out: the same.
+            Releasing.release_fails = False
+            code, state, lines = run(Closed())
+            self.assertEqual(code, 1)
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], pending)
+            # Released and written: acknowledged, on disk.
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["alerts"][0]["code"], "native_pause_cleared")
+            self.assertNotIn("native_pause_clear_pending", state)
 
     def test_main_prints_phases_and_a_failed_tick_says_how_far_it_got(self):
         class Failing:
