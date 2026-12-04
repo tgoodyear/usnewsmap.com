@@ -1001,7 +1001,9 @@ jobs:
       # actions/setup-python has no Debian builds; the on-prem runners use Debian 13's Python in a
       # venv, so pip installs land in this job's temp directory, not the runner's home.
       - name: Python venv (on-prem runners)
-        if: runner.environment == 'self-hosted'
+        if: >-
+          runner.environment == 'self-hosted'
+          && (needs.changes.outputs.infra == 'true' || needs.changes.outputs.ocr_gold == 'true')
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
