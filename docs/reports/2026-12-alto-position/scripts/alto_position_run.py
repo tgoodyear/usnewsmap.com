@@ -22,6 +22,7 @@ import hashlib
 import json
 import random
 import statistics
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -165,11 +166,30 @@ def extract_one(batch, doc_ids, archives, work):
     return batch, len(members), len(found)
 
 
+def drop_stale(work, batches):
+    """Remove what an earlier selection left under `work` for `loc-alto-words` to read.
+
+    `loc-alto-words` reads every archive in words-archives, so an archive of a
+    batch the selection no longer has would put its pages back in the words
+    table. The table itself (words) was made from the earlier archives, so it
+    goes too and the next `loc-alto-words` writes it afresh."""
+    stale = sorted(
+        a for a in (work / "words-archives").glob("*.tar.bz2") if a.name.removesuffix(".tar.bz2") not in batches
+    )
+    for archive in stale:
+        archive.unlink()
+    shutil.rmtree(work / "words", ignore_errors=True)
+    return [a.name for a in stale]
+
+
 def extract(args):
     work, archives = Path(args.work), Path(args.archives)
     by_batch = collections.defaultdict(set)
     for row in read_selection(args.selection):
         by_batch[row["batch"]].add(row["doc_id"])
+    stale = drop_stale(work, set(by_batch))
+    if stale:
+        print(f"{len(stale)} archives of batches not in this selection removed")
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
         jobs = [pool.submit(extract_one, b, by_batch[b], archives, work) for b in sorted(by_batch)]
         missing = 0
@@ -233,6 +253,13 @@ def tesseract_output(base):
     return Path(f"{base}.xml")
 
 
+def check_image(path, want):
+    """Stop unless the page image is the one the frozen manifest hashed."""
+    got = sha256(path)
+    if got != want:
+        sys.exit(f"{path}: SHA-256 {got}, not the manifest's page_image_sha256 {want}")
+
+
 def gold(args):
     work, root = Path(args.work) / "gold", Path(args.gold_root)
     gold_set = Path(args.gold_set)
@@ -246,14 +273,18 @@ def gold(args):
         crop = json.loads(line)
         truth[crop["crop_id"]] = crop["transcription"]
     loc_alto = {p["file"]: root / p["alto"] for p in json.load(open(args.provenance, encoding="utf-8"))}
-    pages = {}
+    pages, hashes = {}, {}
     for row in manifest:
         pages[row["page_id"]] = (row["source_image"], row["master_size"])
+        hashes[row["page_id"]] = row["page_image_sha256"]
     (work / "tess").mkdir(parents=True, exist_ok=True)
     (work / "text").mkdir(exist_ok=True)
 
     def tesseract(page_id):
         done = work / "tess" / f"{page_id}.xml"
+        # Checked whether the ALTO is made now or kept from an earlier call: a kept one
+        # was read from whatever image had this name then, so `--work` is for one image set.
+        check_image(Path(args.page_images) / pages[page_id][0], hashes[page_id])
         if not done.is_file():
             # Tesseract creates its output file before it has read the page.
             part = work / "tess" / f"{page_id}.part"

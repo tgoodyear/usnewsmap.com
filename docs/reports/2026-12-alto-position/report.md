@@ -11,7 +11,7 @@ Work item 3 of [#1438](https://github.com/tgoodyear/usnewsmap.com/issues/1438): 
 **Answer.**
 
 - On a seeded sample of 1,178 Tesseract re-read pages (`ocr-local`), 47.3% (95% limits 43.3 to 51.4) of LoC's words have a word of ours on the same spot at IoU 0.5, and 47.6% (44.2 to 51.2) of those pairs carry the same text. These pages were chosen for re-reading because LoC's text looked damaged, so low agreement is expected and says nothing about which reading is right.
-- Where both found words, the order agrees: the median page has a Kendall tau of 0.812, and 97.6% of matched words that follow each other in LoC's file also follow each other in ours.
+- Where both found words, the order agrees: the median page has a Kendall tau of 0.812, and on the median page 97.6% of the pairs of matched words that are neighbours in LoC's order come in the same order in our file. That is an order check, not an adjacency check: other words of ours may sit between the two.
 - The Japanese pages (`ocr-ja`) can't be scored this way. Our Japanese ALTO has one box per vertical line and LoC's has one per word, so 1.8% of LoC's words match and the figure measures the difference in units, not the readings.
 - On the 10 gold pages (`en-as`), Tesseract and LoC agree far more: 82.7% (69.2 to 93.2) of LoC's words matched at IoU 0.5, 82.6% of them with the same text. Against the human transcriptions, LoC's ALTO has a CER (character error rate) of 7.7% over the 507 crops and a whole-page Tesseract reading clipped to the same crops has 8.9%.
 - The threshold matters for the matched share and little for the text. On the gold pages the matched share of LoC's words is 93.4%, 82.7% and 66.2% at 0.3, 0.5 and 0.7, while the same-text share among matched words stays at 81.7%, 82.6% and 83.1%. So on those pages most pairs that 0.5 drops and 0.3 keeps are the same word with boxes of different tightness. The threshold stays the maintainer's decision; this run does not change the default.
@@ -59,7 +59,7 @@ The columns:
 - **Same text**: share of matched pairs whose text is equal.
 - **CER in matched words**: character edits between the paired words over LoC's characters in them.
 - **Position WER**: (different text + LoC words with no partner + our words with no partner) over LoC's words. It can pass 100%.
-- **Kendall tau**, **adjacent in order**: over matched words, how far our file order agrees with LoC's. Median over pages.
+- **Kendall tau**, **adjacent in order**: over matched words, how far our file order agrees with LoC's. Adjacent in order is, for one page, the share of pairs of matched words next to each other in LoC's order whose words come in the same order in our file, with any number of our words between them. Both are computed for each page and the tables give the median over pages, not a share of all words.
 - **Text-order CER**: our whole text against LoC's whole text, each in its file order, with no use of position. It does not depend on the threshold.
 
 Rates are pooled: sums over all pages, then the ratio. The 95% limits are from 2,000 resamples (seed 1438) of the draws for `ocr-local`, since pages from one archive are alike, and of pages for `ocr-ja` and `en-as`. Sensitivity rows have no limits.
@@ -141,8 +141,9 @@ cargo build --release -p usnm-ocr-survey -p usnm-ocr-worker
 S=docs/reports/2026-12-alto-position/scripts/alto_position_run.py
 SEL=docs/reports/2026-12-alto-position/selection.tsv
 
-# A new draw (different pages as the directory grows; skip it to score the committed draw).
-python3 $S --step select --out "$WORK/selection.tsv" --seed 1438 --draws 100 --per-draw 12 --ja-pages 200 \
+# A new draw (different pages as the directory grows; skip both lines to score the committed draw).
+SEL="$WORK/selection.tsv"
+python3 $S --step select --out "$SEL" --seed 1438 --draws 100 --per-draw 12 --ja-pages 200 \
   --ours-local "$LAKE/curated/ocr-local/alto" --ours-ja "$LAKE/curated/ocr-ja/alto" --locstats "$STATS"
 
 python3 $S --step extract --work "$WORK" --selection $SEL --archives "$ARCHIVES" --workers 4
@@ -156,4 +157,4 @@ python3 $S --step gold --work "$WORK" --survey-bin target/release/usnm-ocr-surve
 python3 $S --step tables --work "$WORK"
 ```
 
-`tables` prints the three tables above from what the `score` and `gold` steps wrote under `$WORK`.
+`tables` prints the three tables above from what the `score` and `gold` steps wrote under `$WORK`. `extract` removes the small archives of batches the selection does not have and the words table an earlier call left under `$WORK`, so a second selection in the same `$WORK` is not mixed with the first. `gold` stops if a page image's SHA-256 is not the `page_image_sha256` the frozen manifest gives for it.

@@ -49,7 +49,33 @@ class Extract(unittest.TestCase):
             self.assertFalse((work / "words-archives" / f"{BATCH}.tar.bz2").exists())
 
 
+    def test_a_new_selection_drops_the_earlier_one_s_archives_and_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "words-archives").mkdir()
+            (work / "words").mkdir()
+            for batch in (BATCH, "batch_two_ver01"):
+                (work / "words-archives" / f"{batch}.tar.bz2").write_bytes(b"")
+            (work / "words" / "part-0.parquet").write_bytes(b"")
+            self.assertEqual(run.drop_stale(work=work, batches={BATCH}), ["batch_two_ver01.tar.bz2"])
+            self.assertEqual([a.name for a in (work / "words-archives").iterdir()], [f"{BATCH}.tar.bz2"])
+            self.assertFalse((work / "words").exists())
+            # Nothing to drop in a new work directory.
+            self.assertEqual(run.drop_stale(work=work / "new", batches={BATCH}), [])
+
+
 class Gold(unittest.TestCase):
+    def test_a_page_image_must_have_the_manifest_s_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "page.jpg"
+            image.write_bytes(b"the frozen page")
+            frozen = run.sha256(path=image)
+            run.check_image(path=image, want=frozen)
+            image.write_bytes(b"another page with the same name")
+            with self.assertRaises(SystemExit) as stopped:
+                run.check_image(path=image, want=frozen)
+            self.assertIn("page_image_sha256", str(stopped.exception))
+
     def test_tesseract_s_file_is_the_whole_base_with_xml_added(self):
         base = Path("work") / "tess" / "page-1.part"
         self.assertEqual(run.tesseract_output(base=base), Path("work") / "tess" / "page-1.part.xml")
