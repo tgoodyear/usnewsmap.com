@@ -191,11 +191,13 @@ pub struct CostRow {
     pub ctx_size: Option<u32>,
     pub load_ms: u64,
     pub engine_ms: u64,
-    /// The page's share of the unit's completion tokens.
+    /// The page's share of the unit's completion tokens: the worker's own split when the result
+    /// lists a refused crop (it counts a discarded generation), else the readings' tokens.
     pub page_share: f64,
     /// `(load_ms + engine_ms) * page_share / 1000`.
     pub gpu_seconds: f64,
     pub regions: usize,
+    /// Completion tokens of the page's readings; a discarded generation's are not here.
     pub tokens: u64,
     pub chars_out: usize,
     pub gpu_mem_peak_mib: Option<u64>,
@@ -290,6 +292,27 @@ fn diag_u32(r: &Readings, key: &str) -> Option<u32> {
     r.diag.get(key)?.parse().ok()
 }
 
+/// The worker's own split of a unit's GPU time over its `pages` pages, in milliseconds, from the
+/// result's `gpu_ms_by_page` diag entries (`0=ms,1=ms,...`, sixteen pages to an entry). The
+/// worker splits by the tokens of every generation, the discarded ones included. None unless
+/// every page has exactly one value.
+fn worker_split(r: &Readings, pages: usize) -> Option<Vec<u64>> {
+    let mut ms = vec![None; pages];
+    for (key, value) in &r.diag {
+        if key != "gpu_ms_by_page" && !key.starts_with("gpu_ms_by_page_") {
+            continue;
+        }
+        for entry in value.split(',') {
+            let (page, v) = entry.split_once('=')?;
+            let slot = ms.get_mut(page.parse::<usize>().ok()?)?;
+            if slot.replace(v.parse::<u64>().ok()?).is_some() {
+                return None;
+            }
+        }
+    }
+    ms.into_iter().collect()
+}
+
 /// The checked results under `--seen`, listed once for the whole collection and grouped by
 /// workunit: a directory is `<workunit>_<n>`, BOINC's result name.
 struct Seen {
@@ -372,7 +395,16 @@ fn cost_rows(
     let mut rows = Vec::new();
     for (i, (name, m, r)) in results.iter().enumerate() {
         let total: u64 = r.readings.iter().map(|x| u64::from(x.tokens)).sum();
-        for p in pages {
+        // A result's readings carry every generation's tokens unless one was discarded: a
+        // region whose reading was over its budget is listed as refused and has no reading, so
+        // its tokens are only in the worker's own split. Without that split the readings' token
+        // share is used, which puts the discarded generation's GPU time on the other pages.
+        let split = if r.refused.is_empty() {
+            None
+        } else {
+            worker_split(r, pages.len()).filter(|ms| ms.iter().any(|v| *v > 0))
+        };
+        for (at, p) in pages.iter().enumerate() {
             let mine: Vec<_> = r
                 .readings
                 .iter()
@@ -381,7 +413,9 @@ fn cost_rows(
             let tokens: u64 = mine.iter().map(|x| u64::from(x.tokens)).sum();
             // A result that read nothing still held the GPU: its time goes to the pages in
             // equal shares.
-            let page_share = if total > 0 {
+            let page_share = if let Some(ms) = &split {
+                ms[at] as f64 / ms.iter().map(|v| *v as f64).sum::<f64>()
+            } else if total > 0 {
                 tokens as f64 / total as f64
             } else {
                 1.0 / pages.len() as f64
@@ -794,6 +828,36 @@ mod tests {
         };
         j.id = j.identity().unwrap();
         j
+    }
+
+    #[test]
+    fn the_workers_split_is_read_only_when_every_page_has_one_value() {
+        let with = |entries: &[(&str, &str)]| Readings {
+            refused: vec!["a:r1".into()],
+            v: VERSION,
+            job_id: "j".into(),
+            device: "cuda".into(),
+            diag: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            model: None,
+            outcome: Outcome::Ok,
+            prompt_version: PROMPT_VERSION_XIAOMI,
+            readings: Vec::new(),
+        };
+        // Page 0's only generation was discarded: its readings have no tokens, its split does.
+        let r = with(&[("gpu_ms_by_page", "0=900,1=100"), ("slots", "2")]);
+        assert_eq!(worker_split(&r, 2), Some(vec![900, 100]));
+        let long = with(&[("gpu_ms_by_page", "0=1"), ("gpu_ms_by_page_2", "1=2")]);
+        assert_eq!(worker_split(&long, 2), Some(vec![1, 2]));
+        // A page missing, listed twice or past the unit, or a value that is not a number.
+        assert_eq!(worker_split(&r, 3), None);
+        assert_eq!(worker_split(&r, 1), None);
+        assert_eq!(worker_split(&with(&[("slots", "2")]), 2), None);
+        let twice = with(&[("gpu_ms_by_page", "0=1,1=2"), ("gpu_ms_by_page_2", "1=2")]);
+        assert_eq!(worker_split(&twice, 2), None);
+        assert_eq!(worker_split(&with(&[("gpu_ms_by_page", "0=x,1=2")]), 2), None);
     }
 
     /// A finished Xiaomi result of `job` reading `texts`, as the worker writes it: the three

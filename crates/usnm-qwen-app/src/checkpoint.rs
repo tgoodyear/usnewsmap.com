@@ -42,6 +42,11 @@ pub struct QwenCheckpoint {
     /// the unit is still read. Counted with the readings for where a resumed task goes on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crop_errors: Vec<String>,
+    /// Completion tokens of the generations whose reading was discarded as over its region's
+    /// budget, by crop id. The text is gone but the GPU made it, so the page's share of the
+    /// unit's GPU time still counts these.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub discarded_tokens: std::collections::BTreeMap<String, u32>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -166,6 +171,7 @@ mod tests {
             run_ms: 0,
             restart_log: vec![],
             crop_errors: errors,
+            discarded_tokens: Default::default(),
         };
         let check = |c: QwenCheckpoint| {
             c.save(tmp.path()).unwrap();
@@ -207,6 +213,7 @@ mod tests {
             run_ms: 0,
             restart_log: vec![],
             crop_errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+            discarded_tokens: Default::default(),
         };
         let check = |c: QwenCheckpoint| {
             c.save(tmp.path()).unwrap();

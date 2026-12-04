@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
     sync::{
@@ -642,6 +642,8 @@ fn worker(sh: &Shared<'_, '_>) {
                         256,
                     );
                     cp.crop_errors.push(crop.id.clone());
+                    // The reading is discarded; what it cost is not.
+                    cp.discarded_tokens.insert(crop.id.clone(), tokens);
                     cp.run_ms = sh.load_cost_ms + crate::ms(sh.started);
                     let _ = cp.save(sh.work);
                     let done = cp.readings.len() + cp.crop_errors.len();
@@ -831,19 +833,29 @@ pub(crate) fn in_crop_order(job: &Job, readings: Vec<Reading>) -> Vec<Reading> {
 }
 
 /// Completion tokens per page of the unit, in `job.pages` order (one page for a single-page
-/// unit).
-pub(crate) fn tokens_by_page(job: &Job, readings: &[Reading]) -> Vec<u64> {
+/// unit): those of its readings and those of its generations that were discarded as over
+/// budget (`discarded`, by crop id), since the GPU made both.
+pub(crate) fn tokens_by_page(
+    job: &Job,
+    readings: &[Reading],
+    discarded: &BTreeMap<String, u32>,
+) -> Vec<u64> {
+    let made = || {
+        readings
+            .iter()
+            .map(|r| (r.id.as_str(), r.tokens))
+            .chain(discarded.iter().map(|(id, t)| (id.as_str(), *t)))
+    };
     if job.pages.is_empty() {
-        return vec![readings.iter().map(|r| u64::from(r.tokens)).sum()];
+        return vec![made().map(|(_, t)| u64::from(t)).sum()];
     }
     job.pages
         .iter()
         .map(|p| {
             let prefix = format!("{}:", p.doc_id);
-            readings
-                .iter()
-                .filter(|r| r.id.starts_with(&prefix))
-                .map(|r| u64::from(r.tokens))
+            made()
+                .filter(|(id, _)| id.starts_with(&prefix))
+                .map(|(_, t)| u64::from(t))
                 .sum()
         })
         .collect()
@@ -1135,6 +1147,7 @@ mod tests {
             run_ms: 0,
             restart_log: vec![],
             crop_errors: vec![],
+            discarded_tokens: Default::default(),
         };
         assert!(!server_was_lost(&cp));
         cp.llama_restarts = 1;
@@ -1165,6 +1178,9 @@ mod tests {
             out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
             ["r1", "r2", "r3"]
         );
-        assert_eq!(tokens_by_page(&job, &out), [6]);
+        assert_eq!(tokens_by_page(&job, &out, &BTreeMap::new()), [6]);
+        // A discarded generation's tokens count for its page.
+        let discarded = BTreeMap::from([("r9".to_owned(), 10)]);
+        assert_eq!(tokens_by_page(&job, &out, &discarded), [16]);
     }
 }
