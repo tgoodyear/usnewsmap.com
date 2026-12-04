@@ -16,6 +16,8 @@ use futures::Stream;
 pub mod blob;
 pub mod credential;
 pub mod local;
+/// Many small documents in a few immutable files, each read with one seek (#1907).
+pub mod pack;
 pub mod pgmq;
 pub mod queue;
 pub mod queue_move;
