@@ -700,24 +700,50 @@ class Terminated(BaseException):
     like Ctrl-C does, and the locks are released on the way out (#1698)."""
 
 
+# SIGTERM while the controller lease is being given back: `deferred` counts the teardowns under
+# way, `pending` says a SIGTERM arrived during one and has not been raised yet.
+SIGTERM_STATE = {"deferred": 0, "pending": False}
+
+
 @contextlib.contextmanager
 def terminated_on_sigterm():
     """Raise Terminated in the main thread on the first SIGTERM, and ignore the later ones so the
-    release of the locks is not cut short. The earlier handler is restored on the way out. Off the
-    main thread, where no handler can be set, this does nothing."""
+    release of the locks is not cut short. A first SIGTERM that arrives while the release itself
+    runs (sigterm_deferred) is held until the release has ended. The earlier handler is restored
+    on the way out. Off the main thread, where no handler can be set, this does nothing."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
 
     def handler(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if SIGTERM_STATE["deferred"]:
+            SIGTERM_STATE["pending"] = True
+            return
         raise Terminated()
 
+    SIGTERM_STATE.update(deferred=0, pending=False)
     earlier = signal.signal(signal.SIGTERM, handler)
     try:
         yield
     finally:
         signal.signal(signal.SIGTERM, earlier)
+
+
+@contextlib.contextmanager
+def sigterm_deferred():
+    """Hold a first SIGTERM back while the body runs: the release of the controller lease, which
+    an exception raised in the middle would leave half done with nothing to retry it (#1698).
+    When the body has ended normally, a SIGTERM held back is raised as Terminated. When the body
+    failed, its own error goes on and main() still reports the termination."""
+    SIGTERM_STATE["deferred"] += 1
+    try:
+        yield
+    finally:
+        SIGTERM_STATE["deferred"] -= 1
+    if SIGTERM_STATE["pending"] and not SIGTERM_STATE["deferred"]:
+        SIGTERM_STATE["pending"] = False
+        raise Terminated()
 
 
 class StepLockTimeout(RuntimeError):
@@ -902,6 +928,10 @@ OWN_LEASE_RECORD = "controller-lease.json"
 # How long an acquire request whose release was refused stays in the record while the lock blob
 # shows no lease: longer than a killed tick's orphaned `az` child keeps retrying its request.
 OWN_LEASE_REQUEST_SETTLE_SECS = 3600
+# The most a tick spends releasing recorded requests before it reads the lock's lease state, and
+# the most one of those storage calls may take. Requests not reached stay for the next tick.
+OWN_LEASE_RECOVERY_SECS = 300
+OWN_LEASE_CALL_TIMEOUT_SECS = 60
 # Most requests the record holds; the oldest go first. A tick adds one, and one failing every
 # minute for the settle time stays under it.
 OWN_LEASE_REQUESTS_KEPT = 100
@@ -1209,11 +1239,11 @@ class Transport:
             raise RuntimeError(f"{label} failed; inspect the execution privately before retrying")
         return done.stdout
 
-    def az(self, *args):
+    def az(self, *args, timeout=2100):
         require(self.handoff_root is None and not self.ssh_reads, "Azure handoff access forbidden in local mode")
         return self.run(["az", "storage", "blob", *args, "--auth-mode", "login",
                          "--account-name", self.config["account"], "--container-name",
-                         "boinc-handoff", "--only-show-errors"], "hand-off storage")
+                         "boinc-handoff", "--only-show-errors"], "hand-off storage", timeout=timeout)
 
     def _ssh_object(self, name, optional=False):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*", name)
@@ -1432,19 +1462,23 @@ class Transport:
             failure = error
             raise
         finally:
-            # Released whenever it was taken, even if something after the acquire failed.
+            # Released whenever it was taken, even if something after the acquire failed. A first
+            # SIGTERM that arrives now waits for the release and the record: raised in the middle,
+            # it would leave the infinite lease held with nothing here to try again.
             if lease is not None:
-                try:
-                    with self.timings.phase("unlock"):
-                        self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
-                except RuntimeError as error:
-                    # The record stays: the next tick releases this lease before it takes its own.
-                    if failure is not None:
-                        raise_transport_errors([error, failure])
-                    raise
-                # This tick's request is done. Earlier ones that may still arrive stay.
-                self._record_own_leases(record, name, [
-                    row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
+                with sigterm_deferred():
+                    try:
+                        with self.timings.phase("unlock"):
+                            self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
+                    except RuntimeError as error:
+                        # The record stays: the next tick releases this lease before it takes its own.
+                        if failure is not None:
+                            raise_transport_errors([error, failure])
+                        raise
+                    # This tick's request is done: its acquire was answered, so nothing of it can
+                    # still arrive. Earlier ones that may stay.
+                    self._record_own_leases(record, name, [
+                        row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
 
     def _own_lease_requests(self, record, name):
         """The acquire requests the record still holds for `name`, oldest first, as
@@ -1492,15 +1526,19 @@ class Transport:
         live tick's. Only recorded lease ids are released, and the storage service refuses one if
         the lease is another holder's by now, so nobody else's lease is touched.
 
-        A request leaves the record once its release went through. One whose release failed
-        stays while its acquire may still be on the way: a tick killed outright can leave its
-        `az` child running, and that child can take the lease after this tick has seen the blob
-        unleased. So an unleased blob drops only the requests older than
-        OWN_LEASE_REQUEST_SETTLE_SECS; a younger one is kept, tried again by the next tick, and
-        does not stop this one. A release that failed while the blob is still leased, or while
-        its lease state can't be read, proves nothing about the recorded lease (a timeout looks
-        the same as a refusal here), so every request stays and the tick stops: with the blob
-        leased its own acquire could not succeed either."""
+        A request stays in the record, released or not, until it is OWN_LEASE_REQUEST_SETTLE_SECS
+        old: a tick killed outright can leave its `az` child running, and that child can retry
+        its acquire and take the lease after this tick released the id or saw the blob unleased.
+        A kept id is tried again by the next tick and does not stop this one. A release that
+        failed while the blob is still leased, or while its lease state can't be read, proves
+        nothing about the recorded lease (a timeout looks the same as a refusal here), so every
+        request stays and the tick stops: with the blob leased its own acquire could not succeed
+        either.
+
+        The releases are bounded: newest request first (the likeliest holder), each call at most
+        OWN_LEASE_CALL_TIMEOUT_SECS, all of them at most OWN_LEASE_RECOVERY_SECS, and none after
+        one that timed out or could not be started. The requests not reached stay, whatever their
+        age, for the next tick."""
         requests = self._own_lease_requests(record, name)
         if requests == []:
             return
@@ -1510,30 +1548,40 @@ class Transport:
             with contextlib.suppress(OSError):
                 record.unlink()
             return
-        released, unresolved = False, []
-        for row in requests:
+        released, refused, tried = False, False, set()
+        deadline = time.monotonic() + OWN_LEASE_RECOVERY_SECS
+        for row in reversed(requests):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            tried.add(row["lease"])
             try:
-                self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none")
+                self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none",
+                        timeout=max(1, min(OWN_LEASE_CALL_TIMEOUT_SECS, int(left))))
                 released = True
-            except RuntimeError:
-                unresolved.append(row)
+            except RuntimeError as error:
+                refused = True
+                if isinstance(error.__cause__, (OSError, subprocess.SubprocessError)):
+                    break  # no answer: the next call would likely wait as long
         stop = False
-        if unresolved and not released:
+        if refused and not released:
             try:
                 state = self.az("show", "--name", name, "--query", "properties.lease.state",
-                                "-o", "tsv").strip()
+                                "-o", "tsv", timeout=OWN_LEASE_CALL_TIMEOUT_SECS).strip()
             except RuntimeError:
                 state = None
             stop = state is None or state == "leased"
+        kept = requests
         if not stop:
             # The blob held no lease, or the one it held was just given back: a request this old
-            # has ended one way or the other.
+            # that was tried has ended one way or the other.
             limit = int(time.time()) - OWN_LEASE_REQUEST_SETTLE_SECS
-            unresolved = [row for row in unresolved if row["asked_at"] > limit]
+            kept = [row for row in requests if row["lease"] not in tried or row["asked_at"] > limit]
         print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
-                          "released": released, "record_kept": stop, "requests_kept": len(unresolved)}),
+                          "released": released, "record_kept": stop, "requests_kept": len(kept),
+                          "requests_tried": len(tried)}),
               file=sys.stderr)
-        self._record_own_leases(record, name, unresolved)
+        self._record_own_leases(record, name, kept)
         if stop:
             raise RuntimeError("the controller lease an earlier tick recorded could not be released "
                                "and the lock is still leased or unreadable; the record is kept")
@@ -6148,7 +6196,13 @@ def main(argv=None):
     failure line on stderr and the exit status a killed process has (128 + 15)."""
     try:
         with terminated_on_sigterm():
-            return run_main(argv)
+            status = run_main(argv)
+            if not SIGTERM_STATE["pending"]:
+                return status
+            # It arrived while a release that then failed was under way: the tick still ends as
+            # terminated, after run_main reported the failure.
+            SIGTERM_STATE["pending"] = False
+            raise Terminated()
     except Terminated:
         print(json.dumps({"event": "boinc_batch_failure", "schema_version": 1, "at": int(time.time()),
                           "error": "terminated by SIGTERM"}),
