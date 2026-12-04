@@ -318,23 +318,40 @@ impl PgJobs {
 
     /// The claim this pass holds on a job; the pass is finished with it either way.
     fn put_down(&self, job: &Job) -> anyhow::Result<Claim> {
-        let mut held = self.held.lock().expect("jobs lock");
-        let claim = held
+        self.held
+            .lock()
+            .expect("jobs lock")
             .0
             .remove(&job.dest)
-            .with_context(|| format!("{}: not a job this pass claimed", job.name))?;
-        held.1.push(claim.id);
-        Ok(claim)
+            .with_context(|| format!("{}: not a job this pass claimed", job.name))
     }
 
-    /// Settle a claim, if it is still this pass's.
+    /// Settle a claim, if it is still this pass's. `ended` says the statement leaves the job
+    /// in a state no claim takes it from. Then the pass need not remember to skip it, so the
+    /// list sent with every claim grows with the jobs put back and not with the jobs done.
     async fn settle(
         &self,
         job: &Job,
+        ended: bool,
         sql: &str,
         more: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> anyhow::Result<()> {
         let claim = self.put_down(job)?;
+        let settled = self.settle_claim(job, claim, sql, more).await;
+        if !(ended && matches!(settled, Ok(true))) {
+            self.held.lock().expect("jobs lock").1.push(claim.id);
+        }
+        settled.map(|_| ())
+    }
+
+    /// Whether the statement settled the claim: false if the claim was no longer this pass's.
+    async fn settle_claim(
+        &self,
+        job: &Job,
+        claim: Claim,
+        sql: &str,
+        more: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> anyhow::Result<bool> {
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
             vec![&claim.id, &claim.no];
         params.extend_from_slice(more);
@@ -342,7 +359,7 @@ impl PgJobs {
         if n == 0 {
             tracing::warn!(file = %job.name, "the claim on this job was lost before it was settled; it has been claimed again");
         }
-        Ok(())
+        Ok(n > 0)
     }
 }
 
@@ -382,13 +399,21 @@ impl JobStore for PgJobs {
             };
             let name: String = row.get(1);
             let dest = PathBuf::from(row.get::<_, String>(4));
-            if !self.opts.really_allows(&dest).await {
-                // Whoever may add jobs doesn't decide where this fetcher writes.
-                let why = format!(
+            let sources: Option<Vec<String>> = serde_json::from_value(row.get(5)).ok();
+            // Whoever may add jobs doesn't decide where this fetcher writes. And a job whose
+            // sources can't be read is no reason to end the pass, now or at each later claim.
+            let why = if !self.opts.really_allows(&dest).await {
+                Some(format!(
                     "{name}: the destination {} is outside this fetcher's destination roots",
                     dest.display()
-                );
-                tracing::error!(file = %name, dest = %dest.display(), "a job's destination is outside this fetcher's destination roots; left exhausted");
+                ))
+            } else if sources.is_none() {
+                Some(format!("{name}: the sources are not a list of URLs"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                tracing::error!(file = %name, dest = %dest.display(), why, "a job this fetcher can't take; left exhausted");
                 client
                     .execute(
                         "UPDATE usnm_fetch.jobs SET state='exhausted', last_error=$3,
@@ -405,7 +430,7 @@ impl JobStore for PgJobs {
                 size: unsigned(row.get(2)),
                 sha256: row.get(3),
                 dest,
-                sources: serde_json::from_value(row.get(5)).context("a job's sources")?,
+                sources: sources.unwrap_or_default(),
             };
             self.held
                 .lock()
@@ -419,6 +444,7 @@ impl JobStore for PgJobs {
     async fn release(&self, job: &Job) -> anyhow::Result<()> {
         self.settle(
             job,
+            false,
             "UPDATE usnm_fetch.jobs SET state='queued', claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
              WHERE id=$1 AND claim_no=$2 AND state='claimed'",
             &[],
@@ -439,6 +465,7 @@ impl JobStore for PgJobs {
                     .map_or_else(|_| source.clone(), |u| super::plain(&u));
                 self.settle(
                     job,
+                    true,
                     "UPDATE usnm_fetch.jobs SET state='done', source=$3, bytes=$4, got_size=$5, got_sha256=$6,
                        last_error=NULL, claimed_by=NULL, claimed_at=NULL, claim_expires=NULL, updated_at=now()
                      WHERE id=$1 AND claim_no=$2 AND state='claimed'",
@@ -449,6 +476,7 @@ impl JobStore for PgJobs {
             Attempt::Failed { message } => {
                 self.settle(
                     job,
+                    false,
                     "UPDATE usnm_fetch.jobs SET attempts=attempts+1, last_error=$3,
                        state=CASE WHEN attempts+1 >= max_attempts THEN 'exhausted' ELSE 'queued' END,
                        not_before=now() + make_interval(secs => $4),

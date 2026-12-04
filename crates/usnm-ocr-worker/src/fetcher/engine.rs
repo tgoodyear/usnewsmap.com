@@ -965,6 +965,12 @@ impl Engine {
                 .await
                 .map_err(|e| Fail::Transient(format!("{}: {e}", part.display())))?;
         }
+        // A stop that came during the last write or the sync can mean the claim on this job
+        // has run out, and then the partial copy may be another fetcher's by now. It is left
+        // as it is: not published, not removed.
+        if *stop.borrow() {
+            return Err(Fail::Stopped);
+        }
         let got = usnm_core::digest::hex(&hash.finalize());
         match &job.sha256 {
             Some(want) if have != job.size || got != *want => {

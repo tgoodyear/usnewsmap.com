@@ -43,7 +43,12 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.jobs (
     size bigint NOT NULL CHECK (size >= 0),
     sha256 text CHECK (sha256 ~ '^[0-9a-f]{64}$'),
     dest text NOT NULL CHECK (dest ~ '^/' AND dest !~ '/\.\.?(/|$)' AND dest !~ '//' AND dest !~ '/$'),
-    sources jsonb NOT NULL CHECK (jsonb_typeof(sources) = 'array' AND jsonb_array_length(sources) > 0),
+    -- A list of URLs: an array with at least one element, every element a string.
+    sources jsonb NOT NULL CHECK (
+        jsonb_typeof(sources) = 'array'
+        AND jsonb_array_length(sources) > 0
+        AND NOT jsonb_path_exists(sources, 'strict $[*] ? (@.type() != "string")')
+    ),
     priority integer NOT NULL DEFAULT 0,
     requested_by text NOT NULL CHECK (requested_by <> ''),
     batch text,

@@ -110,10 +110,12 @@ async fn pg_fetch_budget_is_one_rate_for_every_handle() {
         PgBudgets::new(Arc::clone(&db), &egress).of(&p),
         PgBudgets::new(Arc::clone(&db), &egress).of(&p),
     );
-    // Slots are a gap apart, whichever handle takes them, and in step under contention.
+    // Slots are at least a gap apart, whichever handle takes them, and in step under
+    // contention. The second is later than one gap when the database took longer than that
+    // to answer.
     let (first, generation) = a.reserve(0).await.unwrap();
     let (second, _) = b.reserve(0).await.unwrap();
-    assert_eq!(second - first, 100);
+    assert!(second - first >= 100, "{first} then {second}");
     let mut taken = Vec::new();
     let (ra, rb) = tokio::join!(
         async {
@@ -463,6 +465,22 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
             )
             .await;
         assert!(refused.is_err(), "{dest}");
+    }
+    // Nor sources with an element that isn't a string: the fetcher reads a list of URLs.
+    for sources in [
+        "[null]",
+        "[1]",
+        "[\"http://127.0.0.1:9/x\", null]",
+        "[[\"http://127.0.0.1:9/x\"]]",
+    ] {
+        let refused = as_producer
+            .execute(
+                "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by)
+                 VALUES($1, 'bad.bin', 1, '/nowhere/bad.bin', $2::text::jsonb, 'test')",
+                &[&queue, &sources],
+            )
+            .await;
+        assert!(refused.is_err(), "{sources}");
     }
     // A producer can't add a job that is already claimed or done, and can't change a job's
     // state, claim or result itself.
