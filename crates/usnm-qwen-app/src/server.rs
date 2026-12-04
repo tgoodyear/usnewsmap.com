@@ -136,7 +136,16 @@ pub(crate) fn library_env(server_bin: &Path) -> Option<(&'static str, std::ffi::
     std::env::join_paths(paths).ok().map(|j| (lib_var, j))
 }
 
+#[cfg(test)]
 pub fn clean_reading(s: &str) -> String {
+    clean_reading_cut(s).0
+}
+
+/// A reading as it is kept: without control characters other than newline and tab, trimmed,
+/// and at most [`MAX_CROP_TEXT`] bytes. Also whether the cleaned text was over that limit and
+/// so was cut to it. A cut reading is a partial one: its generation record carries
+/// [`CUT_AT_SIZE_LIMIT`], and page mode fails the region instead of keeping it (#2004).
+fn clean_reading_cut(s: &str) -> (String, bool) {
     let mut out: String = s
         .chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -145,14 +154,28 @@ pub fn clean_reading(s: &str) -> String {
     if trimmed < out.len() {
         out = out.trim().to_owned();
     }
-    if out.len() > MAX_CROP_TEXT {
+    let over = out.len() > MAX_CROP_TEXT;
+    if over {
         let mut end = MAX_CROP_TEXT;
         while !out.is_char_boundary(end) {
             end -= 1;
         }
         out.truncate(end);
     }
-    out
+    (out, over)
+}
+
+/// The generation flag of a reading that was longer than [`MAX_CROP_TEXT`] after cleaning and
+/// was cut to it.
+pub(crate) const CUT_AT_SIZE_LIMIT: &str = "reading_cut_at_size_limit";
+
+/// Whether a generation record ([`generation_record`]'s third value) says the reading was cut
+/// at the size limit. A record that does not parse says nothing, so this is false for it.
+pub(crate) fn cut_at_size_limit(metadata: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()
+        .and_then(|m| m.get("generation_flags")?.as_array().cloned())
+        .is_some_and(|flags| flags.iter().any(|f| f == CUT_AT_SIZE_LIMIT))
 }
 
 /// Finds `llama-server` (`llama-server` or `llama-server.exe`) from
@@ -618,7 +641,7 @@ struct Generation<'a> {
 fn generation_record(text: &str, g: Generation<'_>) -> anyhow::Result<(String, u32, String)> {
     let tokens = g.tokens_reported.or(g.stream_deltas).unwrap_or(0);
     let cut = g.guard.and_then(|_| loop_cut(text));
-    let cleaned = clean_reading(cut.as_deref().unwrap_or(text));
+    let (cleaned, over_size_limit) = clean_reading_cut(cut.as_deref().unwrap_or(text));
     let mut flags = Vec::new();
     if g.finish_invalid {
         flags.push("invalid_or_oversized_finish_reason");
@@ -636,6 +659,9 @@ fn generation_record(text: &str, g: Generation<'_>) -> anyhow::Result<(String, u
     }
     if cut.is_some() {
         flags.push("repetition_loop_guard_cut");
+    }
+    if over_size_limit {
+        flags.push(CUT_AT_SIZE_LIMIT);
     }
     if cleaned.is_empty() {
         flags.push("empty_reading");
@@ -1378,10 +1404,35 @@ mod completion_tests {
         assert_eq!(m["repetition_scope"], "raw_content_before_cleaning");
         assert_eq!(
             m["generation_flags"],
-            serde_json::json!(["tail_periodic_repetition", "consecutive_duplicate_lines"])
+            serde_json::json!([
+                "tail_periodic_repetition",
+                "reading_cut_at_size_limit",
+                "consecutive_duplicate_lines"
+            ])
         );
+        assert!(cut_at_size_limit(&metadata));
         assert_eq!(m["raw_content_bytes"], raw.len());
         assert_eq!(m["cleaning_changed_content"], true);
+    }
+
+    #[test]
+    fn only_a_reading_over_the_size_limit_after_cleaning_is_flagged_as_cut() {
+        let flagged = |content: &str| {
+            let response = serde_json::to_vec(&serde_json::json!({
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+            let (reading, _, metadata) = parse_completion(&response, 20000, None).unwrap();
+            assert!(reading.len() <= MAX_CROP_TEXT);
+            cut_at_size_limit(&metadata)
+        };
+        // Exactly at the limit is whole, and so is one that only its surrounding blanks put over.
+        assert!(!flagged(&"a".repeat(MAX_CROP_TEXT)));
+        assert!(!flagged(&format!("  {}\n\n", "a".repeat(MAX_CROP_TEXT))));
+        assert!(flagged(&"a".repeat(MAX_CROP_TEXT + 1)));
+        // Cut on a character boundary: the reading is shorter than the limit, and still flagged.
+        assert!(flagged(&"é".repeat(MAX_CROP_TEXT / 2 + 1)));
+        assert!(!cut_at_size_limit("not a record"));
     }
 
     fn completion(content: &str, finish: &str, tokens: u32) -> Vec<u8> {

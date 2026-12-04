@@ -622,14 +622,21 @@ fn worker(sh: &Shared<'_, '_>) {
                 // The stager sized readings.json for a reading within the region's budget. One
                 // past it fails alone, like a region the server refused: it has no reading, so
                 // LoC's text for it stays, and the rest of the unit is still read.
+                // A reading the size limit cut is over any budget, whatever is left of it: the
+                // cut happens before this check, so its length here no longer shows it.
                 let budget = sh.job.reading_budget(crop);
-                if text.len() > budget {
+                let cut = crate::server::cut_at_size_limit(&metadata);
+                if cut || text.len() > budget {
+                    let read = if cut {
+                        format!("over {} bytes read", usnm_ocr_contract::qwen::MAX_CROP_TEXT)
+                    } else {
+                        format!("{} bytes read", text.len())
+                    };
                     sh.diag.lock().unwrap().section(
                         "reading over the region's budget",
                         &format!(
-                            "{}: {} bytes read, {budget} allowed for {} bytes of LoC text",
+                            "{}: {read}, {budget} allowed for {} bytes of LoC text",
                             crop.id,
-                            text.len(),
                             crop.loc_text.len()
                         ),
                         256,
