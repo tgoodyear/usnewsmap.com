@@ -1230,9 +1230,9 @@ jobs:
     name: web end-to-end (Playwright + axe)
     needs: changes
     if: needs.changes.outputs.e2e == 'true'
-    # GitHub-hosted: on the CI CTs 7 of its 248 tests failed waiting for the map to draw
-    # (basemap and overlay readiness, 4 Dec 2026); it moves once that is understood.
-    runs-on: ubuntu-latest
+    # On-prem: Playwright runs 4 workers in CI (web/playwright.config.ts); at one per
+    # visible core (16) the map tests timed out on the CTs' shared memory.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
