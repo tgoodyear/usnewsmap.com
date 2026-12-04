@@ -73,7 +73,7 @@ pub fn has_words(xml: &[u8]) -> anyhow::Result<bool> {
     let (mut depth, mut root) = (0usize, false);
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"String" => {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "String" => {
                 return Ok(true)
             }
             Event::Start(_) => {
@@ -564,7 +564,13 @@ mod tests {
     #[test]
     fn a_file_with_no_word_is_wordless_only_when_it_is_a_whole_document() {
         assert!(!has_words(b"<alto/>").unwrap());
-        for cut in ["", "  \n", "<?xml version=\"1.0\"?>", "<alto><Layout>", "<!-- c -->"] {
+        for cut in [
+            "",
+            "  \n",
+            "<?xml version=\"1.0\"?>",
+            "<alto><Layout>",
+            "<!-- c -->",
+        ] {
             assert!(has_words(cut.as_bytes()).is_err(), "{cut:?}");
         }
         // A word before the cut is still a word: the page is packed as it is.
@@ -780,6 +786,7 @@ mod tests {
             Some("not written: 1 archives have no pack")
         );
         let s = run(&Options {
+            label: Some("t2".into()),
             allow_partial: true,
             ..opts.clone()
         })

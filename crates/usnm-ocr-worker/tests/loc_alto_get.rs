@@ -44,7 +44,10 @@ fn stdout_is_the_page_and_nothing_else() {
         Command::new(env!("CARGO_BIN_EXE_usnm-ocr-worker"))
             // Set, and at the default log level, the worker's other commands log to stdout
             // when they start; a value that isn't a connection string is a warning there.
-            .env("APPLICATIONINSIGHTS_CONNECTION_STRING", "not a connection string")
+            .env(
+                "APPLICATIONINSIGHTS_CONNECTION_STRING",
+                "not a connection string",
+            )
             .env_remove("RUST_LOG")
             .args(["loc-alto-get", "--index"])
             .arg(out.join("index/t1.idx"))
