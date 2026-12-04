@@ -77,6 +77,13 @@ SELECT 'native', assignment.target_id, workunit.name FROM workunit
  WHERE app.name = 'usnm_ocr_native' AND workunit.assimilate_state != 2
  ORDER BY assignment.target_id, workunit.name
  LIMIT {native_limit};
+SELECT 'nplat', platform.name, COUNT(*) FROM result
+ JOIN app ON app.id = result.appid
+ JOIN app_version ON app_version.id = result.app_version_id
+ JOIN platform ON platform.id = app_version.platformid
+ WHERE app.name = 'usnm_ocr_native' AND result.server_state = 4
+ GROUP BY platform.name
+ ORDER BY platform.name;
 SELECT name, assimilate_state FROM workunit
  WHERE name REGEXP '^usnm_(ocrb_)?[0-9a-f]{64}$'
  ORDER BY name
@@ -130,6 +137,22 @@ def native_host_units(rows):
         if job:
             entry["jobs"].append(job[1])
     return hosts
+
+
+# Native OCR results in progress, by the platform of the app version each was sent with (#1971):
+# the status page counts an app's results across every platform, so a Linux plan's report showed
+# the Windows hosts' units as its own. One row per platform that has any.
+MAX_PLATFORMS = 32
+PLATFORM_ROW = re.compile(r"nplat\t([A-Za-z0-9_.-]{1,254})\t([0-9]{1,9})")
+
+
+def native_in_progress(rows):
+    """{platform: usnm_ocr_native results in progress} from the nplat rows. Raises on anything
+    malformed, a repeated platform, or more than MAX_PLATFORMS."""
+    matches = [PLATFORM_ROW.fullmatch(row) for row in rows]
+    if not all(matches) or len(matches) > MAX_PLATFORMS or len({m[1] for m in matches}) != len(matches):
+        raise ValueError("invalid native platform inventory")
+    return {m[1]: int(m[2]) for m in matches}
 
 
 # The hosts the trust list admits for native OCR (#1780), as `usnm-boinc host-trust
@@ -254,7 +277,7 @@ def _ids(values, message, limit=MAX_JOBS):
 def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
               pending_bundles=(), existing_bundles=None, pending_by_app=None,
               existing_limit=DEFAULT_MAX_EXISTING_WORKUNITS, app_versions=None, cpus=None,
-              native_units=None, native_trusted=None, spool_limit=None):
+              native_units=None, native_trusted=None, native_platforms=None, spool_limit=None):
     """pending_ids/existing_ids are single-page workunits' job ids; pending_bundles and
     existing_bundles are OCR bundle workunits' bundle ids (#1059), reported as their pages,
     which the server's journals name (record["bundle"]). pending_by_app is each app's
@@ -374,6 +397,9 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
     if native_units is not None:
         # Host id -> its unassimilated usnm_ocr_native units and their job ids (#1780).
         payload["native_host_units"] = native_units
+    if native_platforms is not None:
+        # Platform -> usnm_ocr_native results in progress on it (#1971).
+        payload["native_in_progress_by_platform"] = native_platforms
     if native_trusted is not None:
         # Build digest -> page language -> the hosts submission would admit (#1780). Without
         # it, a native plan with "native_hosts": "trusted" has no hosts.
@@ -408,8 +434,9 @@ def main():
     versioned = [value for value in output[1:] if value.startswith(("minver\t", "version\t"))]
     cpus = host_cpus([value for value in output[1:] if value.startswith("host\t")])
     native_units = native_host_units([value for value in output[1:] if value.startswith("native\t")])
+    native_platforms = native_in_progress([value for value in output[1:] if value.startswith("nplat\t")])
     names = [value for value in output[1:]
-             if not value.startswith(("app\t", "minver\t", "version\t", "host\t", "native\t"))]
+             if not value.startswith(("app\t", "minver\t", "version\t", "host\t", "native\t", "nplat\t"))]
     native_trusted = None
     if args.native_trusted is not None:
         if args.native_trusted.stat().st_size > 16 << 20:
@@ -437,7 +464,7 @@ def main():
                         pending_by_app={app[1]: int(app[2]) for app in apps if app[1]},
                         existing_limit=existing_limit, app_versions=ocr_app_versions(versioned),
                         cpus=cpus, native_units=native_units, native_trusted=native_trusted,
-                        spool_limit=spool_limit)
+                        native_platforms=native_platforms, spool_limit=spool_limit)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
