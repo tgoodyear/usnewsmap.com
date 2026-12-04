@@ -691,6 +691,56 @@ async fn the_fallback_is_asked_for_and_never_replaces_our_alto() {
     assert_eq!(body["type"], "/errors/not-found");
 }
 
+/// A stored line merge is LoC's page with some lines of ours, so its layout
+/// isn't labelled `ours`, on a 200 or on a 304.
+#[tokio::test]
+async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
+    let page = usnm_alto::parse(&fixture_xml(), &usnm_alto::ParseOptions::default()).unwrap();
+    let step = |name: &str| usnm_alto::Step {
+        software: usnm_alto::Software {
+            creator: "usnewsmap.com".into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+        },
+        ..Default::default()
+    };
+    let write = |post: Option<usnm_alto::Step>| {
+        usnm_alto::write(
+            &page,
+            &usnm_alto::Description {
+                file_name: "https://example.org/scan.jp2".into(),
+                ocr: step("tesseract"),
+                post,
+                ..Default::default()
+            },
+            "eng",
+        )
+    };
+    let file = format!("{LAYOUT_DOC}.node1.{STAMP}.xml");
+    let etag = format!("\"node1.{STAMP}.{VERSION}\"");
+    let cases = [
+        ("merged", Some(step(usnm_alto::LINE_MERGE_SOFTWARE))),
+        ("ours", None),
+    ];
+    for (label, post) in cases {
+        let xml = write(post).into_bytes();
+        // A conditional request first, on a cold cache, then the body, then
+        // a conditional request the cached body answers.
+        let s = state_over(&format!("label-{label}"), &[(file.clone(), xml)]).await;
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        let (status, headers, body) = raw(&s, &uri(LAYOUT_DOC), None).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {body}");
+        assert_eq!(headers["x-usnm-source"], label);
+        assert_eq!(body["source"], label);
+        assert_eq!(body["units"], "image_px", "{label}");
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+    }
+}
+
 #[tokio::test]
 async fn the_fallback_has_no_layout_for_pages_it_cant_give() {
     let (s, _dir) = state_with_packs(None).await;

@@ -127,9 +127,11 @@ struct LayoutResponse {
     /// version doesn't hold our text for it (a page read after the version
     /// was built, or one whose text LoC's kept).
     engine: Option<String>,
-    /// Whose ALTO the layout is from: `ours`, or `loc` for LoC's, which is
-    /// given only when `fallback=loc` asked for it and we hold no stored
-    /// ALTO of our own for the page.
+    /// Whose ALTO the layout is from: `ours`; `merged` for a stored file
+    /// that is LoC's page with some lines read again by us (the file
+    /// doesn't say which lines); or `loc` for LoC's, which is given only
+    /// when `fallback=loc` asked for it and we hold no stored ALTO for the
+    /// page.
     source: &'static str,
     /// The ALTO file's stamp. A word's id is `{stamp}:{b}:{l}:{i}`, which
     /// names that word in this file only: a later reading has another stamp.
@@ -386,14 +388,6 @@ pub async fn layout(
     let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
     let etag = format!("\"{node}.{stamp}.{version}\"");
-    if not_modified(&request_headers, &etag) {
-        return Ok(with_cache(
-            StatusCode::NOT_MODIFIED.into_response(),
-            &etag,
-            version,
-            OURS,
-        ));
-    }
     let key = format!("layout|{version}|{}", found.path);
     let engine = {
         let ocr = &snap.refdata.ocr_local;
@@ -406,13 +400,39 @@ pub async fn layout(
         let doc = doc.clone();
         Box::new(move |xml: &[u8]| build(xml, doc, engine, stamp, node))
     };
+    // The body comes before the 304, because only the file says whether it
+    // is a line merge, and a 304 carries the label too. The body is cached,
+    // so a conditional request reads the file only when the cache is cold.
     let body = built(&state, key, found.into(), doc, render).await?;
-    Ok(with_cache(json(&body), &etag, version, OURS))
+    let source = stored_source(&body);
+    if not_modified(&request_headers, &etag) {
+        return Ok(with_cache(
+            StatusCode::NOT_MODIFIED.into_response(),
+            &etag,
+            version,
+            source,
+        ));
+    }
+    Ok(with_cache(json(&body), &etag, version, source))
 }
 
-/// `X-Usnm-Source` and the body's `source` for our ALTO and for LoC's.
+/// `X-Usnm-Source` and the body's `source`: a reading of ours, a line
+/// merge (LoC's page with some lines read again by us, #1621) and LoC's.
 const OURS: &str = "ours";
+const MERGED: &str = "merged";
 const LOC: &str = "loc";
+
+/// The `source` that [`build`] wrote into a stored file's body.
+fn stored_source(body: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        source: &'a str,
+    }
+    match serde_json::from_slice::<Head>(body) {
+        Ok(Head { source: MERGED }) => MERGED,
+        _ => OURS,
+    }
+}
 
 fn json(body: &Arc<Vec<u8>>) -> Response {
     let mut resp = body.as_ref().clone().into_response();
@@ -635,7 +655,13 @@ fn build(
         LayoutResponse {
             doc_id,
             engine,
-            source: OURS,
+            // A line merge's file is LoC's page with some lines of ours, and
+            // doesn't say which, so it isn't labelled as a reading of ours.
+            source: if usnm_alto::is_line_merge(xml) {
+                MERGED
+            } else {
+                OURS
+            },
             stamp: Some(stamp),
             node: Some(node),
             pack: None,
