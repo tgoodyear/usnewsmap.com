@@ -156,7 +156,7 @@ contents, not all possible future files under those directories.
   Historic Newspapers (Digital Library of Georgia), with the address, size
   and SHA-256 of each scan. check-lines-manifest.jsonl and
   check-glyph-index.jsonl hold words and line positions from the paper's
-  1828-1831 pages: LOC's OCR text and this project's readings of the same
+  1828-1833 pages: LOC's OCR text and this project's readings of the same
   lines. advocate-holdings.jsonl holds counts of issues and pages by year
   for the Cherokee Advocate, taken from the Gateway to Oklahoma History's
   OAI-PMH metadata on 12 November 2026; it holds no records, only counts.
