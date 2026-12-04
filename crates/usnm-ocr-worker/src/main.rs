@@ -496,6 +496,22 @@ enum Command {
         /// the bucket can't serve them. None by default.
         #[arg(long, env = "USNM_PREFETCH_NO_LOC_PREFIXES", value_delimiter = ',')]
         no_loc_prefixes: Vec<String>,
+        /// Hand JP2s that only LoC has to the fetch queue (#1413): the
+        /// absolute directory the queue's fetcher puts them in, one of its
+        /// `--dest-roots` or under one, which this run can also read and
+        /// delete from. With it, a page the batch places whose JP2 neither
+        /// LoC's bucket nor a mirror has is not asked of LoC's storage
+        /// service: a job line is appended to `--queue-jobs-file` and the
+        /// page is left for a later run (`queued_for_fetch` in the
+        /// status), which takes the staged JP2 when it matches the bag's
+        /// md5. Off by default.
+        #[arg(long, env = "USNM_PREFETCH_QUEUE_STAGE_DIR", requires = "queue_jobs_file")]
+        queue_stage_dir: Option<PathBuf>,
+        /// The file the fetch queue's job lines are appended to, for
+        /// `fetch add --urls-file`. Adding the same line twice changes
+        /// nothing in the queue.
+        #[arg(long, env = "USNM_PREFETCH_QUEUE_JOBS_FILE", requires = "queue_stage_dir")]
+        queue_jobs_file: Option<PathBuf>,
     },
     /// Chronicling America's bulk OCR archives (ALTO with word confidence),
     /// one at a time, inside the host's global LoC budget (#962).
@@ -1884,6 +1900,8 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             loc_in_flight,
             awardees,
             no_loc_prefixes,
+            queue_stage_dir,
+            queue_jobs_file,
         } => {
             let mirrors = {
                 let cfg = usnm_ocr_worker::loc::mirror::MirrorConfig {
@@ -1950,6 +1968,9 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
                     .map(|a| a.trim().to_owned())
                     .filter(|a| !a.is_empty())
                     .collect(),
+                queue: queue_stage_dir
+                    .zip(queue_jobs_file)
+                    .map(|(stage, jobs)| prefetch::QueueHandoff { stage, jobs }),
             };
             let status = prefetch::run(opts, loc, stop_signal()).await?;
             println!("{}", serde_json::to_string(&status)?);

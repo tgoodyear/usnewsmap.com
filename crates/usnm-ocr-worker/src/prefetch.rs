@@ -198,6 +198,74 @@ pub struct Options {
     /// manifests and METS still come from LoC when the bucket can't serve
     /// them. None by default.
     pub no_loc_prefixes: Vec<String>,
+    /// Hand full-size JP2s that only LoC has to the fetch queue (#1413)
+    /// instead of asking LoC's storage service for them; none by default.
+    pub queue: Option<QueueHandoff>,
+}
+
+/// Handing JP2s to the fetch queue (#1413). A page the batch places, whose
+/// JP2 neither LoC's bucket nor a mirror has, is not asked of LoC's storage
+/// service by this run: a job for it is appended to `jobs`, for
+/// `usnm-ocr-worker fetch add --urls-file`, and the page is left for a later
+/// run. That run takes the JP2 the queue's fetcher put under `stage`, when
+/// its bytes match the bag's md5, as it takes a mirror's, and removes the
+/// staged file once the scan is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueHandoff {
+    /// Where the queue's fetcher puts the JP2s: an absolute directory both
+    /// it and this run can reach.
+    pub stage: PathBuf,
+    /// The file the job lines are appended to.
+    pub jobs: PathBuf,
+}
+
+/// The source name of a JP2 the fetch queue staged, in `sources-<tag>.jsonl`.
+pub const QUEUE: &str = "queue";
+
+/// The most a queued JP2 may be: the limit a JP2 from LoC has here.
+const QUEUE_MAX_BYTES: u64 = crate::loc::MAX_IMAGE_BYTES as u64;
+
+/// A job for the fetch queue: one line of a `fetch add --urls-file` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QueueJob {
+    pub sources: Vec<String>,
+    pub name: String,
+    /// A ceiling: the bag lists an md5, not a size or a SHA-256.
+    pub size: u64,
+    pub dest: PathBuf,
+}
+
+/// The path of the JP2 at `url`, without its host: its parts, when each is
+/// a plain name.
+fn url_parts(url: &str) -> Option<Vec<&str>> {
+    let path = url.split_once("://")?.1.split_once('/')?.1;
+    let parts: Vec<&str> = path.split('/').collect();
+    let plain = |p: &&str| {
+        !p.is_empty()
+            && *p != "."
+            && *p != ".."
+            && !p.contains(['\\', '?', '#', ':', '%'])
+    };
+    (parts.iter().all(plain)).then_some(parts)
+}
+
+/// Where the queue's fetcher is asked to put the JP2 at `url`: the URL's
+/// path under `stage`. `None` for a URL whose path isn't plain names.
+pub fn staged_path(stage: &Path, url: &str) -> Option<PathBuf> {
+    Some(url_parts(url)?.iter().fold(stage.to_owned(), |p, part| p.join(part)))
+}
+
+/// The queue job for the JP2 at `url`. Its name is the URL's path with `:`
+/// for `/`, so one file is one job however often it is asked for.
+pub fn queue_job(stage: &Path, url: &str) -> Option<QueueJob> {
+    let parts = url_parts(url)?;
+    let name = parts.join(":");
+    (!name.starts_with('.')).then(|| QueueJob {
+        sources: vec![url.to_owned()],
+        name,
+        size: QUEUE_MAX_BYTES,
+        dest: staged_path(stage, url).expect("the parts are plain"),
+    })
 }
 
 /// Whether `manifest` lives in a directory whose name starts with one of
@@ -267,6 +335,7 @@ impl Default for Options {
             mirrors: None,
             awardees: Vec::new(),
             no_loc_prefixes: Vec::new(),
+            queue: None,
         }
     }
 }
@@ -333,6 +402,14 @@ pub struct Status {
     /// may ask LoC. Counted in `finished`, not as failures.
     #[serde(default)]
     pub deferred_needs_loc: u64,
+    /// Pages whose JP2 this run asked the fetch queue for
+    /// ([`Options::queue`]) and left for a later run. Counted in `finished`,
+    /// not as failures.
+    #[serde(default)]
+    pub queued_for_fetch: u64,
+    /// Of `fetched_mirror`: JP2s the fetch queue had staged.
+    #[serde(default)]
+    pub fetched_queue: u64,
     /// Pages whose JP2 is cut short at LoC (#1457): fetched in this run and
     /// not written, or listed in `source-truncated.jsonl` by an earlier one.
     /// Counted in `finished`, not as failures.
@@ -408,6 +485,8 @@ struct Counts {
     buffer_written: AtomicU64,
     failed_item_error: AtomicU64,
     deferred_needs_loc: AtomicU64,
+    queued_for_fetch: AtomicU64,
+    fetched_queue: AtomicU64,
     kept_unverified: AtomicU64,
     source_truncated: AtomicU64,
 }
@@ -457,6 +536,8 @@ struct Run {
     deferred: Mutex<Vec<(DateTime<Utc>, ManifestRow)>>,
     /// JP2s only from LoC's bucket or a mirror ([`Options::no_loc_prefixes`]).
     no_loc: bool,
+    /// The fetch queue's jobs file ([`Options::queue`]).
+    queue_jobs: Option<Lines>,
     /// `source-truncated.jsonl`, and the pages it lists.
     truncated_lines: Lines,
     truncated: Mutex<std::collections::HashSet<TruncatedKey>>,
@@ -478,6 +559,8 @@ impl Run {
         s.failed_transient = c.failed_transient.load(Ordering::SeqCst);
         s.failed_item_error = c.failed_item_error.load(Ordering::SeqCst);
         s.deferred_needs_loc = c.deferred_needs_loc.load(Ordering::SeqCst);
+        s.queued_for_fetch = c.queued_for_fetch.load(Ordering::SeqCst);
+        s.fetched_queue = c.fetched_queue.load(Ordering::SeqCst);
         s.source_truncated = c.source_truncated.load(Ordering::SeqCst);
         s.kept_unverified = c.kept_unverified.load(Ordering::SeqCst);
         (s.issues_cooling, s.issues_item_permanent) = self.cooling.counts();
@@ -553,6 +636,7 @@ impl Run {
             failed_transient = s.failed_transient,
             failed_item_error = s.failed_item_error,
             deferred_needs_loc = s.deferred_needs_loc,
+            queued_for_fetch = s.queued_for_fetch,
             source_truncated = s.source_truncated,
             kept_unverified = s.kept_unverified,
             issues_cooling = s.issues_cooling,
@@ -773,6 +857,20 @@ impl Run {
                 // is the bag's, from LoC's bucket and then a mirror, saves
                 // tile.loc.gov the image.
                 if size == ImageSize::Full {
+                    if let Some(q) = &self.opts.queue {
+                        match staged(&q.stage, &p).await {
+                            Staged::Hit(scan, hit) => {
+                                return Fetched::Scan(scan, storage_issue, Via::Mirror(hit));
+                            }
+                            // Asking the queue again would change nothing: its job is done.
+                            Staged::NotTheBags => {
+                                return Fetched::NeedsLoc(
+                                    "the JP2 the fetch queue staged isn't the bag's",
+                                );
+                            }
+                            Staged::None => {}
+                        }
+                    }
                     if let Some((scan, hit)) = self.loc.bucket_jp2(&p).await {
                         return Fetched::Scan(scan, storage_issue, Via::Mirror(hit));
                     }
@@ -780,6 +878,20 @@ impl Run {
                         if let Some((scan, hit)) = m.jp2(&row.batch, key, &p).await {
                             return Fetched::Scan(scan, storage_issue, Via::Mirror(hit));
                         }
+                    }
+                }
+                if size == ImageSize::Full {
+                    if let (Some(q), Some(jobs)) = (&self.opts.queue, &self.queue_jobs) {
+                        return match queue_job(&q.stage, &p.url).map(|job| jobs.push(&job)) {
+                            Some(Ok(())) => Fetched::Queued,
+                            Some(Err(e)) => {
+                                tracing::error!(doc_id = row.doc_id, error = %e, "couldn't write the fetch queue's job");
+                                Fetched::NeedsLoc("its job for the fetch queue couldn't be written")
+                            }
+                            None => Fetched::NeedsLoc(
+                                "its JP2's URL has no plain path for the fetch queue",
+                            ),
+                        };
                     }
                 }
                 if self.no_loc {
@@ -916,6 +1028,12 @@ impl Run {
                 tracing::info!(doc_id = row.doc_id, why, "deferred: needs LoC");
                 Ok(Outcome::Done)
             }
+            // The same: the fetch queue asks LoC, inside its own budget.
+            Fetched::Queued => {
+                c.queued_for_fetch.fetch_add(1, Ordering::SeqCst);
+                tracing::info!(doc_id = row.doc_id, "left for a later run: its JP2 was asked of the fetch queue");
+                Ok(Outcome::Done)
+            }
             Fetched::Scan(scan, route, via) => {
                 if scan.format == ScanFormat::Jp2 {
                     if let Some(reason) = jp2::truncation(&scan.bytes) {
@@ -964,6 +1082,14 @@ impl Run {
                             &c.fetched_mirror
                         }
                         .fetch_add(1, Ordering::SeqCst);
+                        if hit.source == QUEUE {
+                            c.fetched_queue.fetch_add(1, Ordering::SeqCst);
+                            // The scan and its sidecar are written: the staged copy has
+                            // served. One left behind is taken again only if the scan goes.
+                            if let Err(e) = tokio::fs::remove_file(&hit.url).await {
+                                tracing::warn!(path = hit.url, error = %e, "couldn't remove a staged JP2");
+                            }
+                        }
                         if let Some(lines) = self.sources.get(&t) {
                             lines.push(&SourceLine {
                                 doc_id: side.doc_id.clone(),
@@ -1047,6 +1173,60 @@ enum Fetched {
     Skip(Check, &'static str),
     /// Only LoC has it, and this run doesn't ask LoC for JP2s.
     NeedsLoc(&'static str),
+    /// Only LoC has it, and this run asked the fetch queue for it.
+    Queued,
+}
+
+/// What the fetch queue's staging directory has for a page.
+enum Staged {
+    /// The JP2, matching the bag's md5, and the file it was read from.
+    Hit(Scan, mirror::Hit),
+    /// A file is there and its bytes aren't the bag's. It is left as it is.
+    NotTheBags,
+    None,
+}
+
+/// The JP2 the fetch queue staged for `page`, checked against the bag's md5
+/// as a mirror's is.
+async fn staged(stage: &Path, page: &crate::loc::BatchPage) -> Staged {
+    let Some(path) = staged_path(stage, &page.url) else {
+        return Staged::None;
+    };
+    let started = Instant::now();
+    let body = match tokio::fs::read(&path).await {
+        Ok(body) => Bytes::from(body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Staged::None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "couldn't read a staged JP2");
+            return Staged::None;
+        }
+    };
+    let md5 = crate::batch::md5(&body);
+    if md5 != page.md5 {
+        tracing::error!(
+            path = %path.display(),
+            bytes = body.len(),
+            md5 = crate::batch::hex(&md5),
+            bag = crate::batch::hex(&page.md5),
+            "a staged JP2 isn't the bag's; left as it is"
+        );
+        return Staged::NotTheBags;
+    }
+    Staged::Hit(
+        Scan {
+            iiif_base: page.iiif_base.clone(),
+            url: page.url.clone(),
+            format: ScanFormat::Jp2,
+            bytes: body,
+            md5: Some(crate::batch::hex(&md5)),
+            download: started.elapsed(),
+            from_cache: false,
+        },
+        mirror::Hit {
+            source: QUEUE,
+            url: path.display().to_string(),
+        },
+    )
 }
 
 /// How a scan was fetched.
@@ -1186,7 +1366,9 @@ pub async fn run(
                 Lines::open(&opts.out.join(format!("failures-{t}.jsonl")))?,
             );
             // Only full-size pages are asked of LoC's bucket or a mirror.
-            if (opts.mirrors.is_some() || loc.has_bucket()) && size == ImageSize::Full {
+            if (opts.mirrors.is_some() || loc.has_bucket() || opts.queue.is_some())
+                && size == ImageSize::Full
+            {
                 sources.insert(
                     t.clone(),
                     Lines::open(&opts.out.join(format!("sources-{t}.jsonl")))?,
@@ -1276,6 +1458,17 @@ pub async fn run(
         cooling,
         deferred: Mutex::new(Vec::new()),
         no_loc,
+        queue_jobs: match &opts.queue {
+            Some(q) => {
+                anyhow::ensure!(
+                    q.stage.is_absolute(),
+                    "the fetch queue's staging directory {} is not an absolute path",
+                    q.stage.display()
+                );
+                Some(Lines::open(&q.jobs)?)
+            }
+            None => None,
+        },
         truncated_lines: Lines::open(&truncated_path)?,
         truncated: Mutex::new(truncated),
         opts,

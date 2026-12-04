@@ -2065,3 +2065,181 @@ async fn a_batch_loc_keeps_elsewhere_has_the_redirects_urls_in_its_sidecars() {
         assert!(!cache.join("xx_test_ver01/url.guessed").exists(), "{case}");
     }
 }
+
+#[test]
+fn a_queue_job_is_named_and_placed_by_the_urls_path() {
+    let stage = Path::new("/stage/jp2");
+    let url = "https://tile.loc.gov/storage-services/service/ndnp/xx/batch_xx_test_ver01/data/sn1/0001A/1890050301/0011.jp2";
+    let job = queue_job(stage, url).unwrap();
+    assert_eq!(
+        job.name,
+        "storage-services:service:ndnp:xx:batch_xx_test_ver01:data:sn1:0001A:1890050301:0011.jp2"
+    );
+    assert_eq!(
+        job.dest,
+        Path::new("/stage/jp2/storage-services/service/ndnp/xx/batch_xx_test_ver01/data/sn1/0001A/1890050301/0011.jp2")
+    );
+    assert_eq!(staged_path(stage, url).as_deref(), Some(job.dest.as_path()));
+    assert_eq!(job.sources, vec![url.to_owned()]);
+    assert_eq!(job.size, 128 * 1024 * 1024);
+    // The line is one `fetch add --urls-file` reads: these names, no other.
+    let line = serde_json::to_value(&job).unwrap();
+    let mut names: Vec<&str> = line.as_object().unwrap().keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["dest", "name", "size", "sources"]);
+    // No path outside the staging directory, and no name the queue refuses.
+    for bad in [
+        "https://h/a/../b.jp2",
+        "https://h/a/./b.jp2",
+        "https://h/a//b.jp2",
+        "https://h/a/b.jp2?x=1",
+        "https://h/a/b.jp2#x",
+        "https://h/a\\b.jp2",
+        "https://h/a:b.jp2",
+        "https://h/a%2Fb.jp2",
+        "https://h/.a/b.jp2",
+        "https://h/",
+        "https://h",
+        "no-scheme/a.jp2",
+    ] {
+        assert_eq!(queue_job(stage, bad), None, "{bad}");
+    }
+}
+
+/// One issue whose JP2 only LoC has, a manifest for its page, and the
+/// options of a run that hands such JP2s to the fetch queue.
+async fn queue_fixture(dir: &Path) -> (StandIn, ManifestRow, Options, PathBuf) {
+    let s = StandIn::start().await;
+    s.add_issue(
+        BATCH,
+        "sn1",
+        "0001A",
+        "1890050301",
+        &[Page {
+            seq: 1,
+            frame: "0011",
+            jp2: b"jp2 one",
+        }],
+    );
+    let row = batch_row("sn1", "1890-05-03", 1);
+    let stage = dir.join("stage");
+    let opts = Options {
+        manifest: write_manifest(dir, vec![row.clone()]),
+        out: dir.join("scans"),
+        concurrency: 1,
+        // One failure would stop it, if queueing were a failure.
+        max_failures_in_a_row: 1,
+        stop_min_titles: 1,
+        queue: Some(QueueHandoff {
+            stage: stage.clone(),
+            jobs: dir.join("queue-jobs.jsonl"),
+        }),
+        ..Options::default()
+    };
+    let staged = stage.join(format!(
+        "{}data/sn1/0001A/1890050301/0011.jp2",
+        BATCH.trim_start_matches('/')
+    ));
+    (s, row, opts, staged)
+}
+
+fn queue_jobs(opts: &Options) -> Vec<QueueJob> {
+    std::fs::read_to_string(&opts.queue.as_ref().unwrap().jobs)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_jp2_only_loc_has_goes_to_the_fetch_queue_and_a_later_run_takes_the_staged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, row, opts, staged) = queue_fixture(dir.path()).await;
+    let out = opts.out.clone();
+    let cache = dir.path().join("batches");
+    let (_tx, rx) = watch::channel(false);
+    let st = run(opts.clone(), batch_loc(&s, &cache), rx.clone())
+        .await
+        .unwrap();
+    assert_eq!(st.state, "done");
+    assert_eq!(
+        (
+            st.finished,
+            st.fetched,
+            st.queued_for_fetch,
+            st.deferred_needs_loc,
+            st.failed_transient,
+            st.failed_permanent,
+            st.issues_cooling
+        ),
+        (1, 0, 1, 0, 0, 0, 0)
+    );
+    // LoC was asked where the page is, and not for its JP2.
+    assert_eq!(s.hits(".jp2"), 0);
+    assert_eq!(there(&out, &row, ImageSize::Full).await, None);
+    let jobs = queue_jobs(&opts);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    assert_eq!(jobs[0].dest, staged);
+    assert_eq!(
+        jobs[0].sources,
+        vec![format!("{}{BATCH}data/sn1/0001A/1890050301/0011.jp2", s.root)]
+    );
+    assert_eq!(serde_json::to_value(&st).unwrap()["queued_for_fetch"], 1);
+
+    // The queue's fetcher puts the file where the job says.
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, b"jp2 one").unwrap();
+    let st = run(opts.clone(), batch_loc(&s, &cache), rx)
+        .await
+        .unwrap();
+    assert_eq!(
+        (st.fetched, st.fetched_mirror, st.fetched_queue, st.queued_for_fetch),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(s.hits(".jp2"), 0);
+    assert!(there(&out, &row, ImageSize::Full).await.is_some());
+    assert!(!staged.exists(), "the staged copy is removed once the scan is written");
+    let sources = std::fs::read_to_string(out.join("sources-full.jsonl")).unwrap();
+    assert!(sources.contains("\"queue\""), "{sources}");
+    // No second job for a page that is done.
+    assert_eq!(queue_jobs(&opts).len(), 1);
+}
+
+#[tokio::test]
+async fn a_staged_jp2_that_is_not_the_bags_is_left_and_not_asked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, row, opts, staged) = queue_fixture(dir.path()).await;
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, b"something else").unwrap();
+    let (_tx, rx) = watch::channel(false);
+    let st = run(opts.clone(), batch_loc(&s, &dir.path().join("batches")), rx)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            st.finished,
+            st.fetched,
+            st.queued_for_fetch,
+            st.deferred_needs_loc,
+            st.failed_transient,
+            st.failed_permanent
+        ),
+        (1, 0, 0, 1, 0, 0)
+    );
+    assert_eq!(s.hits(".jp2"), 0);
+    assert_eq!(there(&opts.out, &row, ImageSize::Full).await, None);
+    assert_eq!(std::fs::read(&staged).unwrap(), b"something else");
+    assert!(queue_jobs(&opts).is_empty());
+}
+
+#[tokio::test]
+async fn a_relative_staging_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _row, mut opts, _staged) = queue_fixture(dir.path()).await;
+    opts.queue.as_mut().unwrap().stage = PathBuf::from("stage");
+    let (_tx, rx) = watch::channel(false);
+    let err = run(opts, batch_loc(&s, &dir.path().join("batches")), rx)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not an absolute path"), "{err:#}");
+}
