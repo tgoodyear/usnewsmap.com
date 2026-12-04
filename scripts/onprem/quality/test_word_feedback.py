@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import word_feedback as m  # noqa: E402
@@ -117,9 +118,33 @@ class Engines(unittest.TestCase):
                                (f"{DOC}_x.node1.{STAMP}.xml", ALTO4)]:
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(body)
-            self.assertEqual(m.alto_engine(d, DOC, STAMP), "tesseract 5.5.0")
-            self.assertEqual(m.alto_engine(d, DOC, "20261201T000000Z"), "Surya & co 0.17")
-            self.assertIsNone(m.alto_engine(d, DOC, "20260101T000000Z"))
+            for name in [f"{DOC}.{STAMP}.xml", f"{DOC}.node 3.20260101T000000Z.xml", "notes.txt"]:
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(ALTO4)
+            files = m.alto_files(d)
+            self.assertEqual(len(files), 3)
+            self.assertEqual(m.alto_engine(files, DOC, STAMP), "tesseract 5.5.0")
+            self.assertEqual(m.alto_engine(files, DOC, "20261201T000000Z"), "Surya & co 0.17")
+            self.assertIsNone(m.alto_engine(files, DOC, "20260101T000000Z"))
+
+    def test_a_run_lists_the_alto_directory_and_reads_a_file_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "days"))
+            os.mkdir(os.path.join(d, "alto"))
+            for day in ("2026-11-20", "2026-11-21", "2026-11-22"):
+                with open(os.path.join(d, "days", f"{day}.jsonl"), "w", encoding="utf-8") as f:
+                    f.write(mark() + "\n" + mark(word=f"{STAMP}:0:0:1") + "\n")
+            with open(os.path.join(d, "alto", f"{DOC}.node1.{STAMP}.xml"), "w", encoding="utf-8") as f:
+                f.write(ALTO3)
+            out = io.StringIO()
+            with mock.patch.object(m.os, "scandir", wraps=os.scandir) as listed, \
+                    mock.patch.object(m, "engine_of", wraps=m.engine_of) as read, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                m.main(["--days", os.path.join(d, "days"), "--alto", os.path.join(d, "alto"), "--print"])
+            # Listing the day files goes through scandir too.
+            self.assertEqual([c.args[0] for c in listed.call_args_list].count(os.path.join(d, "alto")), 1)
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(out.getvalue().count("tesseract 5.5.0"), 6)
 
     def test_print_writes_sql_only_to_stdout(self):
         with tempfile.TemporaryDirectory() as d:
