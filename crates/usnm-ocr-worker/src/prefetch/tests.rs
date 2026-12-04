@@ -2269,6 +2269,7 @@ async fn a_staged_jp2_that_is_not_the_bags_is_left_and_not_asked_for_again() {
 /// The relocated batch with the hand-off on, `concurrency` pages at once.
 async fn relocated_batch_with_the_queue(
     concurrency: usize,
+    no_loc: bool,
 ) -> (tempfile::TempDir, StandIn, Options, Status) {
     // As the relocated batch above, with the bucket's JP2s not the bag's.
     const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
@@ -2285,8 +2286,15 @@ async fn relocated_batch_with_the_queue(
         );
     }
     let rows: Vec<ManifestRow> = (1..=2).map(|q| batch_row("sn1", "1890-05-03", q)).collect();
+    let mdir = dir.path().join("queue-quality-1");
+    std::fs::create_dir_all(&mdir).unwrap();
     let opts = Options {
-        manifest: write_manifest(dir.path(), rows),
+        manifest: write_manifest(&mdir, rows),
+        no_loc_prefixes: if no_loc {
+            vec!["queue-quality-".into()]
+        } else {
+            Vec::new()
+        },
         out: dir.path().join("scans"),
         concurrency,
         queue: Some(QueueHandoff {
@@ -2306,7 +2314,7 @@ async fn relocated_batch_with_the_queue(
 #[tokio::test]
 async fn a_batch_placed_by_a_guess_is_not_queued_until_loc_settles_where_it_is() {
     const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
-    let (_dir, s, opts, st) = relocated_batch_with_the_queue(1).await;
+    let (_dir, s, opts, st) = relocated_batch_with_the_queue(1, false).await;
     // The first page went to LoC under the guess, which found the batch;
     // the second was queued where the batch is.
     assert_eq!((st.fetched, st.queued_for_fetch), (1, 1));
@@ -2324,7 +2332,7 @@ async fn a_job_written_while_another_page_moves_the_batch_has_the_url_loc_gave()
     // the batch, no job names the place the batch's name guessed.
     const ELSEWHERE: &str = "/storage-services/service/ndnp/yy/batch_xx_test_ver01/";
     for _ in 0..5 {
-        let (_dir, s, opts, st) = relocated_batch_with_the_queue(2).await;
+        let (_dir, s, opts, st) = relocated_batch_with_the_queue(2, false).await;
         assert_eq!(st.fetched + st.queued_for_fetch, 2, "{st:?}");
         for job in queue_jobs(&opts) {
             assert!(
@@ -2333,6 +2341,21 @@ async fn a_job_written_while_another_page_moves_the_batch_has_the_url_loc_gave()
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_no_loc_manifest_whose_batch_is_placed_by_a_guess_is_deferred_and_not_queued() {
+    // The no-LoC rule keeps LoC from settling where the batch is, and a job
+    // can't be written for a guess: each page is deferred, on every run (#2336).
+    let (_dir, s, opts, st) = relocated_batch_with_the_queue(1, true).await;
+    assert!(st.no_loc);
+    assert_eq!(
+        (st.fetched, st.queued_for_fetch, st.deferred_needs_loc),
+        (0, 0, 2),
+        "{st:?}"
+    );
+    assert_eq!(s.hits(".jp2"), 0);
+    assert!(queue_jobs(&opts).is_empty());
 }
 
 #[tokio::test]

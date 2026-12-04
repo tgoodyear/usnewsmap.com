@@ -1000,7 +1000,15 @@ impl Run {
                     }
                 }
                 if self.no_loc {
-                    return Fetched::NeedsLoc("neither LoC's bucket nor a mirror has its JP2");
+                    // With the hand-off on, a full-size page gets here only when its
+                    // batch's URL is still the guess, which this rule keeps LoC
+                    // from settling: deferred on every run until that changes (#2336).
+                    let guessed = size == ImageSize::Full && self.queue_jobs.is_some();
+                    return Fetched::NeedsLoc(if guessed {
+                        "its batch's URL is a guess the no-LoC rule keeps LoC from checking, so it can't go to the fetch queue"
+                    } else {
+                        "neither LoC's bucket nor a mirror has its JP2"
+                    });
                 }
                 self.loc.scan_resolved(key, &p, size).await
             }
