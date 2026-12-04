@@ -332,6 +332,72 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertEqual(checks["collection"]["state"], "pending")
 
+    def test_handoff_r2_copy_is_opt_in_and_fires_on_a_failed_stale_or_missing_copy(self):
+        self.assertNotIn("handoff_r2_copy", self.tick(0))
+        self.state = {}
+        copy = self.facts["handoff_r2_copy"] = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 600}
+        checks = self.tick(0)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["seconds"]), ("healthy", 600))
+        # One failed copy waits for the next run; a second failure in a row fires.
+        copy.update(status="failed", reason="copy_failed", finished_at=NOW + 60)
+        for at in range(60, 60 + F.HANDOFF_R2_FAILED_HOLD_S, 60):
+            checks = self.tick(at)
+            self.assertEqual(checks["handoff_r2_copy"]["state"], "pending")
+            if at == 1860:
+                copy["finished_at"] = NOW + 1860
+        checks = self.tick(60 + F.HANDOFF_R2_FAILED_HOLD_S)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                         ("firing", "copy_failed"))
+        copy.update(status="ok", reason="copy_ok", finished_at=NOW + 3660)
+        self.assertEqual(self.tick(3720)["handoff_r2_copy"]["state"], "healthy")
+        # No finished copy for two hours fires at once, whatever the last result was.
+        at = 3660 + F.HANDOFF_R2_MAX_AGE_S
+        self.assertEqual(self.tick(at)["handoff_r2_copy"]["state"], "healthy")
+        checks = self.tick(at + 60)
+        self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                         ("firing", "copy_stale"))
+        self.facts["handoff_r2_copy"] = {"status": "unknown", "reason": "status_missing", "finished_at": None}
+        self.assertEqual(self.tick(at + 120)["handoff_r2_copy"]["state"], "firing")
+        for reason in ("status_unreadable", "status_invalid", "not_reported"):
+            self.facts["handoff_r2_copy"] = {"status": "unknown", "reason": reason, "finished_at": None}
+            checks = self.tick(at + 180)
+            self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                             ("unknown", reason))
+            self.assertNotEqual(checks["collection"]["state"], "healthy")
+
+    def test_general_admission_is_opt_in_and_a_closure_with_no_journal_fires_after_the_hold(self):
+        # #1715: the newest cohort journal left a class generally admitted and the policy bounds it.
+        self.assertNotIn("general_admission", self.tick(0))
+        self.state = {}
+        self.facts["general_admission"] = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        self.assertEqual(self.tick(0)["general_admission"]["state"], "healthy")
+        self.facts["general_admission"] = {"status": "closed", "reason": "closed_without_journal",
+                                           "plan_classes": ["intel_vulkan_8b"]}
+        for at in range(60, 660, 60):
+            checks = self.tick(at)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["duration_s"]),
+                         ("pending", F.ADMISSION_CLOSED_HOLD_S - 60))
+        checks = self.tick(660)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["plan_classes"],
+                          checks["general_admission"]["reason"]),
+                         ("firing", ["intel_vulkan_8b"], "closed_without_journal"))
+        self.assertEqual(checks["collection"]["state"], "healthy")
+        # Another class closing is a new condition, not a continuation.
+        self.facts["general_admission"]["plan_classes"] = ["intel_vulkan_8b", "nvidia_vulkan_8b"]
+        self.assertEqual(self.tick(720)["general_admission"]["state"], "pending")
+        self.facts["general_admission"] = {"status": "match", "reason": "policy_matches_journal", "plan_classes": []}
+        self.assertEqual(self.tick(780)["general_admission"]["state"], "healthy")
+        self.facts["general_admission"] = {"status": "unknown", "reason": "journal_unreadable", "plan_classes": []}
+        checks = self.tick(840)
+        self.assertEqual((checks["general_admission"]["state"], checks["general_admission"]["reason"]),
+                         ("unknown", "journal_unreadable"))
+        self.assertEqual(checks["collection"]["state"], "pending")
+        # With the server source down, it waits on that source like the server's other checks.
+        self.facts["general_admission"] = {"status": "unknown", "reason": "server_unavailable", "plan_classes": []}
+        self.facts["sources"] = {**self.facts.get("sources", {}),
+                                 "server": {"observed_at": None, "state": "unknown", "reason": "timeout"}}
+        self.assertEqual(self.tick(900)["general_admission"].get("cause"), "source:server")
+
     def test_collection_fires_after_three_minutes_of_unknown_and_a_single_blip_never_fires(self):
         self.tick(0)
         self.assertEqual(self.tick(60)["collection"]["state"], "healthy")

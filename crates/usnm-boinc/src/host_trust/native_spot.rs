@@ -1385,6 +1385,7 @@ mod tests {
             unbundled: None,
             held: None,
             origin: None,
+            engine_failure: None,
         };
         crate::save(&jobs, &record).unwrap();
         for d in ["results/0", "results/7", "host-trust"] {

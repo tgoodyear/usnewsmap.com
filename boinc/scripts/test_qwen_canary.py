@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -426,6 +427,76 @@ class PlanPolicyRefresh(unittest.TestCase):
         stopped = ET.parse(self.target).find("plan_class[name='intel_vulkan_8b']")
         self.assertEqual((stopped.findtext("min_wu_id"), stopped.findtext("max_wu_id")), ("2", "1"))
         self.assertNotIn(POLICY.INTEL_GENERAL_MARKER, self.target.read_text())
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_journal_intent_keeps_an_unjournalled_closure_through_an_unrelated_window(self):
+        # #1715: a record's general_admission is the policy its change left, so the first
+        # unrelated window after a refresh closed Intel no longer listed Intel at all.
+        (self.root / "config.xml").write_text("<boinc/>")
+        helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
+        base = ["php", str(helper), "--project", str(self.root)]
+        both = ["intel_vulkan_8b", "nvidia_vulkan_8b"]
+
+        def records():
+            found = (self.root / "ops-issue-559/native-cohort").glob("*.json")
+            return sorted(found, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+        def general(plan_class):
+            subprocess.run(base + ["--plan-class", plan_class, "--general", "--apply"],
+                           text=True, capture_output=True, check=True)
+            return json.loads(records()[-1].read_text())
+
+        self.assertEqual(general("nvidia_vulkan_8b")["general_intent"], ["nvidia_vulkan_8b"])
+        nvidia_only = self.target.read_text()
+        self.assertEqual(general("intel_vulkan_8b")["general_intent"], both)
+        self.target.write_text(nvidia_only)  # Intel closed, and no record says so
+        code = ("$_SERVER['SCRIPT_FILENAME'] = ''; require " + json.dumps(str(helper)) + "; "
+                "native_qwen_cohort_write(" + json.dumps(str(self.root)) + ", 'amd_vulkan_8b', 17300, true);")
+        subprocess.run(["php", "-r", code], text=True, capture_output=True, check=True)
+        window = json.loads(records()[-1].read_text())
+        self.assertEqual(window["plan_class"], "amd_vulkan_8b")
+        self.assertEqual(window["general_admission"], ["nvidia_vulkan_8b"])
+        self.assertEqual(window["general_intent"], both)
+        # Records written within one second still have one newest record.
+        self.assertEqual(len({int(path.stat().st_mtime) for path in records()}), 3)
+        # Reopening the class and then stopping it is a journalled closure.
+        self.assertEqual(general("intel_vulkan_8b")["general_intent"], both)
+        subprocess.run(base + ["--stop", "--apply"], text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(records()[-1].read_text())["general_intent"], [])
+        self.assertEqual(len(records()), 5)
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_journal_intent_orders_older_records_that_share_a_second_by_their_hashes(self):
+        # Records from before general_intent can share a whole second, which is all PHP reads of a
+        # modification time. The collector orders them by nanoseconds; the tool by the hash chain.
+        helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
+        require = "$_SERVER['SCRIPT_FILENAME'] = ''; require " + json.dumps(str(helper)) + "; "
+        nvidia_only = subprocess.run(
+            ["php", "-r", require + "echo native_qwen_general_xml(" + json.dumps(self.source.read_text())
+             + ", 'nvidia_vulkan_8b');"], text=True, capture_output=True, check=True).stdout
+        journal = self.root / "ops-issue-559/native-cohort"
+        both, nvidia = ["nvidia_vulkan_8b", "intel_vulkan_8b"], ["nvidia_vulkan_8b"]
+        first, second, third = "1" * 64, "2" * 64, "3" * 64
+        # (the older record's list, the newer record's list, whether they carry hashes, the intent)
+        for older, newer, hashed, intent in ((nvidia, both, True, sorted(both)), (both, nvidia, True, nvidia),
+                                             (nvidia, both, False, sorted(both)), (both, nvidia, False, sorted(both))):
+            with self.subTest(older=older, newer=newer, hashed=hashed):
+                shutil.rmtree(self.root / "ops-issue-559", ignore_errors=True)
+                journal.mkdir(parents=True)
+                self.target.write_text(nvidia_only)  # Intel is closed, whatever the records say
+                # The older record's name sorts last, so the name can't stand in for the order.
+                for name, admitted, hashes, nanoseconds in (("z.json", older, (first, second), 1),
+                                                            ("a.json", newer, (second, third), 2)):
+                    record = {"plan_class": "intel_vulkan_8b", "general_admission": admitted}
+                    if hashed:
+                        record |= {"before_sha256": hashes[0], "after_sha256": hashes[1]}
+                    (journal / name).write_text(json.dumps(record))
+                    os.utime(journal / name, ns=(10**18 + nanoseconds, 10**18 + nanoseconds))
+                code = require + "native_qwen_cohort_write(" + json.dumps(str(self.root)) + ", 'amd_vulkan_8b', 17300, true);"
+                subprocess.run(["php", "-r", code], text=True, capture_output=True, check=True)
+                written = max(journal.glob("*.json"), key=lambda path: path.stat().st_mtime_ns)
+                self.assertNotIn(written.name, ("a.json", "z.json"))
+                self.assertEqual(json.loads(written.read_text())["general_intent"], intent)
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_other_windows_keep_nvidia_general_admission_and_its_own_window_replaces_it(self):

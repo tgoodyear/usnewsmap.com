@@ -640,6 +640,14 @@ class ProvisioningHelper(Workspace):
 
 
 class ClientProbe(Workspace):
+    def setUp(self):
+        super().setUp()
+        # The probe reads the free space where the client lives; a fixed 100 GiB disk keeps these
+        # tests from depending on the disk of the machine that runs them (PROFILE needs 40 GiB).
+        disk = patch.object(C.shutil, 'disk_usage', return_value=MagicMock(total=100 * 1024**3, used=0, free=100 * 1024**3))
+        disk.start()
+        self.addCleanup(disk.stop)
+
     def test_runtime_accepts_bounded_monitor_reader_without_changing_fallback(self):
         podman = b'{"host":{"arch":"amd64"},"store":{"graphRoot":"/fixture"}}'
         with patch.object(C.platform, 'system', return_value='Linux'), \

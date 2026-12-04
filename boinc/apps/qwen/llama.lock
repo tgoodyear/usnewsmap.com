@@ -40,6 +40,18 @@
       "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12084/llama-b12084-bin-ubuntu-x64.tar.gz",
       "sha256": "f97352d5a0b72e470de0f891d48ca91abf14c0532a4ca27c35bf39a2f107dcfe"
     },
+    "ubuntu-cuda-12.8-x64": {
+      "boinc_platform": "x86_64-pc-linux-gnu",
+      "file": "llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12084/llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "eb442037954eebc666377eeb9b96fe1e033bbfefe9302864e36690dd188d5982"
+    },
+    "ubuntu-cuda-12.8-runtime-x64": {
+      "boinc_platform": "x86_64-pc-linux-gnu",
+      "file": "cudart-llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b12084/cudart-llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "1ece09e835d093044ca249ad55360b325c897874b077df8972663c43de334209"
+    },
     "ubuntu-vulkan-x64": {
       "boinc_platform": "x86_64-pc-linux-gnu",
       "file": "llama-b12084-bin-ubuntu-vulkan-x64.tar.gz",

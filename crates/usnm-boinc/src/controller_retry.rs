@@ -498,6 +498,9 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     // The controller reads a retry's lineage from the live journals: the parent is there, failed.
     // Checked before anything is reserved, written after the child is.
     let parent_write = plan_parent(stores.handoff, &parent).await?;
+    if matches!(parent_write, ParentWrite::Create(_)) {
+        refuse_unowned(&parent)?;
+    }
     if request.dry_run {
         return Ok(Outcome::Checked);
     }
@@ -659,6 +662,30 @@ async fn preflight(parent: &Record, stores: &Stores<'_>) -> anyhow::Result<DateT
         "only a message-bound settled permanent failure may be retried"
     );
     Ok(outcome.at)
+}
+
+/// Refuses a parent whose plan can no longer own its child (#1981), given that the live hand-off
+/// has no journal for it. The child is journaled under the plan the parent's journal names (not
+/// the ledger row's, which is the batch's), and the controller owns a journal only for a page in
+/// its plan's allocation, with the whole lineage live.
+///
+/// A queue-fed plan's allocation is its claims, and a page's claim leaves the plan's state when
+/// its journals are archived. So a queue-fed parent that is only in an archive is a page its plan
+/// no longer holds: written back with a child, both would be journals of a page outside the
+/// allocation, and every later tick of that plan would refuse ("plan already exists with a
+/// different allocation/image"). A failed retry's journal that is gone took its lineage with it,
+/// whatever the plan. A fixed page list keeps its pages, so its archived root is still retried.
+fn refuse_unowned(parent: &Record) -> anyhow::Result<()> {
+    let (id, plan) = (&parent.job.id, &parent.plan);
+    ensure!(
+        parent.retry.is_none(),
+        "the live hand-off has no journal for {id}, a retry's own journal: its lineage in plan {plan} is archived,          so no plan's tick can own a child of it (#1981); nothing was reserved"
+    );
+    ensure!(
+        parent.ledger.is_none(),
+        "the live hand-off has no journal for {id}: the page was archived out of queue-fed plan {plan}, which          no longer holds its claim, so that plan cannot own a retry child and its ticks would refuse the journals          (#1981); nothing was reserved. Retry a page while its journal is live in its plan"
+    );
+    Ok(())
 }
 
 /// What the live hand-off needs for the parent's journal to be failed, with the proof the retry

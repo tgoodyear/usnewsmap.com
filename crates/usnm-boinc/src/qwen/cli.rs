@@ -47,6 +47,9 @@ pub enum QwenCommands {
         /// crops into bundle units, each crop a page whose JPEG bytes are unchanged.
         #[arg(long, default_value_t = 1)]
         bundle_size: usize,
+        /// Crops carry no reference text: collect writes readings and coverage, no CER/WER.
+        #[arg(long)]
+        unscored: bool,
     },
     /// Score canonical benchmark outputs; missing hypotheses count as deletions.
     BenchmarkCollect {
@@ -118,6 +121,16 @@ pub enum QwenCommands {
         /// one; collectors tag every reading `crop_res` from it.
         #[arg(long, value_enum, default_value_t = super::stage::CropRes::Half)]
         crop_res: super::stage::CropRes,
+        /// With `--bundle-size` over 1, cut each bundle's crops now and ship those images
+        /// instead of the pages (#2089). `png` is the supported format: lossless, so the model
+        /// reads the same pixels. `jpeg` is experimental and not for production units: the
+        /// model reads a re-encoded image, and it stays experimental until the equivalence
+        /// test recorded on #2089 passes. A bundle that would not be smaller ships its pages.
+        /// Hosts on an app version from before pre-cut units fail them, so use it only once
+        /// every dispatchable app version reads them. Not for `--page-mode`, and refused on a
+        /// root the refill controller admits from (one with an `audit.json`).
+        #[arg(long, value_enum)]
+        precut: Option<super::stage::SnippetFormat>,
         /// Xiaomi-OCR-0 page mode (#1998): one region per LoC text block (long blocks split at
         /// line boundaries), every region of the page read, small pages packed into bundles.
         /// Reads the page and ALTO from `--quality-root` and fetches nothing. Pins the model to
@@ -396,6 +409,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             prompt_version,
             model,
             bundle_size,
+            unscored,
         } => {
             let engine = serde_json::from_slice(&std::fs::read(engine)?)?;
             let staged = x::benchmark::stage(&x::benchmark::Options {
@@ -408,6 +422,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 prompt_version,
                 model,
                 bundle_size,
+                unscored,
             })?;
             eprintln!("{staged} benchmark units staged");
         }
@@ -433,6 +448,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
             max_hold_secs,
             crop_rule,
             crop_res,
+            precut,
             page_mode,
             campaign,
             strata,
@@ -450,8 +466,9 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                 // refuse the crop options rather than drop them silently.
                 anyhow::ensure!(
                     crop_rule == usnm_ocr_quality::crops::WidthRule::default()
-                        && crop_res == super::stage::CropRes::Half,
-                    "--crop-rule and --crop-res are for crop staging, not --page-mode"
+                        && crop_res == super::stage::CropRes::Half
+                        && precut.is_none(),
+                    "--crop-rule, --crop-res and --precut are for crop staging, not --page-mode"
                 );
                 let model = model.unwrap_or_else(|| x::XIAOMI_MODEL.to_owned());
                 let (models, _) = x::stage_reader(Some(&model), prompt_version)?;
@@ -507,6 +524,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                     max_hold_secs,
                     crop_rule,
                     crop_res,
+                    precut,
                 },
                 members.as_deref(),
             )

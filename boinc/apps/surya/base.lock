@@ -1,0 +1,12 @@
+# The apt bases of the usnm_surya image (#1683): the Containerfile's apt-surya-cuda and
+# apt-surya-vulkan stages, built once from the Ubuntu snapshot by
+# .github/workflows/tesseract-base.yml and published to ghcr.io/tgoodyear/usnm-tesseract-base. One
+# <build argument>=<image>@sha256:<digest> per line. scripts/ci/apt-base.sh --app surya prints them
+# for `--build-arg` and, with --check-label, checks each base's labels against the Containerfile:
+# its SNAPSHOT and the hash of its apt-* stages, the install script and engine.lock's llama.cpp
+# digests.
+#
+# An empty value means not pinned yet: the build then installs from the snapshot, as the
+# Containerfile's defaults do. Both are pinned or neither.
+SURYA_CUDA_BASE=
+SURYA_VULKAN_BASE=

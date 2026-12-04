@@ -324,6 +324,23 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "branching"):
             batch.owned_records(self.config, [parent, child, branch])
 
+    def test_a_retry_lineage_of_a_page_outside_the_allocation_is_refused(self):
+        # #1981: on 14 Nov a drain plan with no claims was given twelve retry children (and
+        # their parents, written back from an archive). The refusal is the allocation check,
+        # whatever the child's image: a plan owns journals only of pages it holds.
+        page = self.config["pages"][0]["page"]
+        parent = record(page, 1, "failed")
+        child = record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0,
+                          "app_version_num": 27}
+        self.config["pages"] = []  # what a queue-fed plan restores from no claims
+        for image in (self.config["image"], "sha256:" + "b" * 64):
+            child["job"]["engine"]["image"] = image
+            for rows in ([parent, child], [child], [parent]):
+                with self.assertRaisesRegex(ValueError, "different allocation/image"):
+                    batch.owned_records(self.config, rows)
+
     def test_the_bridge_reported_existing_workunit_cap_applies(self):
         # Finished workunits stay in the database for delete_delay_hours, so the bridge reports
         # its own existing-workunit cap (#1483); the controller checks and warns against it.
@@ -1174,6 +1191,47 @@ class SchedulerTests(unittest.TestCase):
             (directory / "config.json").unlink()
             directory.rmdir()
 
+    def test_pages_per_host_ceiling_is_100_unless_the_config_raises_it(self):
+        # #2029: the ceiling stays 100 by default; pages_per_host_max raises it, to at most
+        # 1,000 and at most max_pending, and is not part of the allocation digest.
+        directory = Path(__file__).parent.resolve() / (".pages-per-host-test-" + uuid.uuid4().hex)
+        directory.mkdir()
+        path = directory / "config.json"
+
+        def load(**changes):
+            path.write_text(json.dumps({**self.config, **changes}))
+            return batch.load_config(path)
+
+        try:
+            self.assertEqual(load(pages_per_host=100, max_pending=100)["pages_per_host"], 100)
+            raised = load(pages_per_host=240, max_pending=480, pages_per_host_max=240)
+            self.assertEqual(raised["pages_per_host"], 240)
+            self.assertEqual(load(pages_per_host=1000, max_pending=1000,
+                                  pages_per_host_max=1000)["pages_per_host"], 1000)
+            self.assertEqual(
+                batch.digest(load(pages_per_host=50, max_pending=480)),
+                batch.digest(load(pages_per_host=50, max_pending=480, pages_per_host_max=240)))
+            cohorts = {"usnm_ocr:cpu": {"pages_per_host": 240}}
+            self.assertEqual(load(max_pending=480, pages_per_host_max=240, cohorts=cohorts)
+                             ["cohorts"], cohorts)
+            for changes in (
+                {"pages_per_host": 101},
+                {"pages_per_host": 0},
+                {"pages_per_host": 241, "max_pending": 480, "pages_per_host_max": 240},
+                # The ceiling is at most max_pending and at most 1,000, and never below 100.
+                {"max_pending": 200, "pages_per_host_max": 201},
+                {"max_pending": 2000, "pages_per_host_max": 1001},
+                {"max_pending": 480, "pages_per_host_max": 99},
+                {"max_pending": 480, "pages_per_host_max": True},
+                {"max_pending": 480, "pages_per_host_max": None},
+                {"max_pending": 480, "cohorts": cohorts},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    load(**changes)
+        finally:
+            path.unlink()
+            directory.rmdir()
+
     def test_batch_validation_matches_native_base_batch_shape_and_bound(self):
         directory = Path(__file__).parent.resolve() / (".batch-name-test-" + uuid.uuid4().hex)
         directory.mkdir()
@@ -1340,6 +1398,18 @@ class GoldOnboardingTests(unittest.TestCase):
                          {"gold-onboard": "ok", "gold-promote": "ok"})
         # Gold runs before any feed work in the tick.
         self.assertEqual(self.fake.actions[:2], [("step", "gold-onboard"), ("step", "gold-promote")])
+
+    def test_a_malformed_stale_assignment_count_stops_the_tick_before_gold_submits(self):
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": -1}}
+        with self.assertRaisesRegex(ValueError, "stale assignment"):
+            self.tick()
+        self.assertEqual(self.fake.steps, [])
+        self.assertEqual(self.fake.actions, [])
+        # The same tick with a well-formed count runs gold.
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": 1}}
+        self.assertEqual(self.tick()["assigned_no_result"], {"usnm_ocr": 1})
+        self.assertEqual(self.fake.actions[:1], [("step", "gold-onboard")])
 
     def test_its_steps_are_timed_as_the_gold_phase(self):
         self.fake.timings = batch.Timings()
@@ -1861,8 +1931,12 @@ class NativePlanTests(unittest.TestCase):
         self.fake = NativeFake([message(number) for number in range(1, 40)], {13: 24})
         self.fake.assertions = []
 
-    def tick(self, **kwargs):
-        return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+    def tick(self, acknowledge=True, **kwargs):
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+        if acknowledge:
+            # As main() does once the summary is out.
+            batch.acknowledge_native_pause_clear(self.state, event, lambda: None)
+        return event
 
     def native_submissions(self):
         return [unit for action in self.fake.actions if action[0] == "submit-native" for unit in action[1]]
@@ -1961,16 +2035,28 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(event["native"]["paused"]["jobs"], alert["jobs"])
         self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "export", "submit-native")])
         self.assertTrue(all(row["stage"] != "published" for row in self.fake.rows))
-        # Paused until an operator resumes it, even once the result could be published.
+        self.assertEqual((alert["count"], alert["unpublished"], alert["kept"]), (4, 4, 0))
+        # Still failing: still paused, since the first failure.
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The tick whose collect publishes them all clears the pause itself, with an alert
+        # (#1961), and goes on to submit.
         self.fake.hold = False
         self.fake.actions.clear()
         event = self.tick()
-        self.assertEqual(event["backpressure_reason"], "native_paused")
-        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
-        event = self.tick(resume_native=True)
         self.assertNotIn("native_paused", self.state)
         self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_paused"])
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual((cleared["count"], cleared["collected"], cleared["paused_at"]), (4, 4, NOW))
+        self.assertEqual(event["native"]["pause_cleared"]["jobs"], alert["jobs"])
+        self.assertEqual(len(self.state["native_pause_clears"]), 1)
         self.assertTrue(self.native_submissions())
+        # Alerted once: the next tick has neither alert.
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"].startswith("native_pause")])
+        self.assertIsNone(event["native"]["pause_cleared"])
         # Only a native plan can be resumed; a container plan still stops on a held result
         # (test_trust_hold_and_terminal_failures_stop_feed).
         with self.assertRaisesRegex(ValueError, "--resume-native"):
@@ -2022,12 +2108,338 @@ class NativePlanTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("held scope", self.state["native_paused"]["reason"])
-        # Kept results are never collected again, and they still keep the plan paused: a resume
-        # while they are there pauses it again, and claims nothing.
+        self.assertEqual((self.state["native_paused"]["kept"], self.state["native_paused"]["count"]), (4, 4))
+        # Kept results are not collected again by a tick, and they keep the plan paused.
         self.fake.actions.clear()
-        event = self.tick(resume_native=True)
+        event = self.tick()
         self.assertFalse([a for a in self.fake.actions if a[0] in ("collect", "claim", "submit-native")])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A resume collects each once more (#1993). Still held: kept again, paused again, nothing
+        # claimed, and no clear.
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_recollect", self.state)
+        # Once only: the next tick collects none of them.
+        self.fake.actions.clear()
+        self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+
+    def test_a_resume_publishes_kept_results_whose_hold_was_released(self):
+        # 15 Nov 2026 (#1993): the hold was released, the records still said `held`, and the
+        # pause came straight back after every resume.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.fake.actions.clear()
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertTrue(all(row["stage"] == "published" for row in self.fake.rows[:4]))
+        self.assertNotIn("native_paused", self.state)
+        self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertTrue(self.native_submissions())
+
+    def test_kept_results_are_collected_again_a_step_at_a_time_and_the_pause_shows_the_count(self):
+        self.config["pages_per_host"] = 24
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        paused = event["native"]["paused"]
+        self.assertEqual((len(paused["jobs"]), paused["count"], paused["kept"], paused["unpublished"]), (5, 10, 10, 0))
+        self.fake.scope_held = False
+        self.config["batch_size"] = 4
+        for left, cleared in ((6, False), (2, False), (0, True)):
+            self.fake.actions.clear()
+            event = self.tick(resume_native=True) if left == 6 else self.tick()
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+            self.assertEqual("native_paused" not in self.state, cleared)
+            if not cleared:
+                self.assertEqual(event["native"]["paused"]["count"], left)
+                self.assertFalse(self.native_submissions())
+        self.assertTrue([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_kept_result_whose_second_collect_fails_is_tried_once_and_stays_paused(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+        # This transport stops at the first failure: the three results after it were never
+        # tried, so they stay on the list, and the one that was tried is off it.
+        tried = []
+        for left in (3, 2, 1, 0):
+            self.fake.actions.clear()
+            with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+                self.tick(resume_native=True) if left == 3 else self.tick()
+            tried += [a[1] for a in self.fake.actions if a[0] == "collect"]
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+        self.assertEqual(len(tried), 4)
+        self.assertEqual(len(set(tried)), 4)
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_transport_that_tries_every_job_leaves_no_kept_result_on_the_list(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertNotIn("native_recollect", self.state)
+
+    def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
+        # Two results kept under a hold, two more returned since. One collect step takes all four
+        # and all four fail: the new ones stay unpublished, which used to let the tick end as a
+        # success although the kept results' one more try had failed and was off the list.
+        self.tick()
+        jobs = list(self.fake.jobs.values())
+        for job in jobs[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.scope_held = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["kept"], 2)
+        self.results_in()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        # Tried once, and the pause is on record before the tick fails.
+        self.assertNotIn("native_recollect", self.state)
+        paused = self.state["native_paused"]
+        self.assertEqual((paused["cause"], paused["unpublished"], paused["kept"]), ("collect", 2, 2))
+        # The next tick has no second try in its collect: it goes on, paused, as before.
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 2)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_collect_never_turns_a_submission_pause_into_one_that_clears_itself(self):
+        # A refused submission pauses the plan while an earlier unit's result is still out.
+        self.tick()
+        self.fake.refuse = {13}
+        list(self.fake.jobs.values())[0]["spool"] = "/project/usnmocr/results/0"
+        self.config["pages_per_host"] = 24
+        event = self.tick()
+        paused = dict(self.state["native_paused"])
+        self.assertEqual(paused["cause"], "submit")
+        self.assertIn("trust refuses host 13", paused["reason"])
+        # That result comes back and is kept by a held scope: the pause is still the submission's.
+        self.fake.refuse = set()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        now = self.state["native_paused"]
+        self.assertEqual((now["cause"], now["reason"], now["jobs"], now["at"]),
+                         ("submit", paused["reason"], paused["jobs"], paused["at"]))
+        self.assertEqual(now["collect"]["cause"], "collect")
+        self.assertGreater(now["collect"]["kept"], 0)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # The hold is released and the results collected by hand: a clean tick does not clear it.
+        self.fake.scope_held = False
+        for row in self.fake.rows:
+            row["stage"] = "published"
+            row.pop("held", None)
+        for _ in range(2):
+            event = self.tick()
+            self.assertEqual(event["backpressure_reason"], "native_paused")
+            self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("collect", self.state["native_paused"])
+        self.assertNotIn("native_pause_clears", self.state)
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_clear_is_still_alerted_when_the_tick_that_made_it_fails_later(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        # Cleared and on record, with the alert still owed.
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(self.state["native_pause_clear_pending"], [self.state["native_pause_clears"][-1]])
+        self.fake.claim = claim
+        # A tick whose summary never got out (the lock release failed, say) leaves the alert owed:
+        # the tick itself never drops the marker.
+        for _ in range(2):
+            event = self.tick(acknowledge=False)
+            (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+            self.assertEqual((cleared["count"], cleared["paused_at"]), (4, NOW))
+            self.assertEqual(event["native"]["pause_cleared"], self.state["native_pause_clears"][-1])
+            self.assertIn("native_pause_clear_pending", self.state)
+        # A summary without the alert acknowledges nothing; one with it does, and is saved.
+        saved = []
+        batch.acknowledge_native_pause_clear(self.state, {"alerts": []}, lambda: saved.append(1))
+        self.assertIn("native_pause_clear_pending", self.state)
+
+        def unwritable():
+            raise OSError("read-only")
+
+        # The summary is out by then: a state file that can't be written is a warning, the
+        # marker stays, and the next tick repeats the alert.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            batch.acknowledge_native_pause_clear(self.state, event, unwritable)
+        self.assertIn("native_pause_clear_pending", self.state)
+        self.assertIn("could not be marked as sent", err.getvalue())
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
+        self.assertNotIn("native_pause_clear_pending", self.state)
+        self.assertEqual(saved, [1])
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_second_clear_never_replaces_an_alert_still_owed(self):
+        # Pause A cleared, pause B set and cleared, and no summary got out in between: both
+        # clears are owed, and each is dropped only by a summary that carried its alert.
+        first = {"at": NOW - 600, "paused_at": NOW - 900, "reason": "collect left a native result unpublished",
+                 "jobs": ["a" * 64], "count": 1, "collected": 1}
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        # The marker's first form, one clear as an object, is the queue's first entry.
+        self.state["native_pause_clear_pending"] = dict(first)
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        self.fake.claim = claim
+        second = self.state["native_pause_clears"][-1]
+        self.assertEqual(self.state["native_pause_clear_pending"], [first, second])
+        event = self.tick(acknowledge=False)
+        alerts = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual([(a["at"], a["paused_at"], a["count"]) for a in alerts],
+                         [(first["at"], first["paused_at"], 1), (second["at"], second["paused_at"], 4)])
+        self.assertEqual(event["native"]["pause_cleared"], second)
+        # A summary that carried only the second clear's alert leaves the first owed.
+        saved = []
+        partial = {"alerts": [a for a in alerts if a["at"] == second["at"]]}
+        batch.acknowledge_native_pause_clear(self.state, partial, lambda: saved.append(1))
+        self.assertEqual((self.state["native_pause_clear_pending"], saved), ([first], [1]))
+        event = self.tick(acknowledge=False)
+        (alert,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(alert["at"], first["at"])
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
+        self.assertNotIn("native_pause_clear_pending", self.state)
+
+    def test_a_partial_collect_never_clears_the_pause(self):
+        # Two results fail to collect and pause the plan; then all ten are in, collected four a
+        # tick. Only the tick that takes the last of them clears it.
+        self.config["pages_per_host"] = 24
+        self.tick()
+        for job in list(self.fake.jobs.values())[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.hold = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["count"], 2)
+        self.fake.hold = False
+        self.results_in()
+        self.config["batch_size"] = 4
+        for cleared in (False, False, True):
+            event = self.tick()
+            self.assertEqual("native_paused" not in self.state, cleared)
+            self.assertEqual(bool([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), cleared)
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows[:10]), 10)
+
+    def test_a_collect_that_fails_part_way_never_clears_the_pause(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # The next collect publishes the first result and fails on the second.
+        collect, seen = self.fake.collect, []
+
+        def failing(job_id, spool):
+            seen.append(job_id)
+            self.fake.hold = len(seen) > 1
+            collect(job_id, spool)
+        self.fake.collect = failing
+        event = self.tick()
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows), 1)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertEqual(event["native"]["paused"]["count"], 3)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_pause_clears", self.state)
+
+    def test_a_tick_with_nothing_to_collect_clears_the_pause_only_on_freshly_read_journals(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # Nothing to collect (no spool reported) and the results still unpublished: paused.
+        spools = {job_id: job["spool"] for job_id, job in self.fake.jobs.items()}
+        for job in self.fake.jobs.values():
+            job["spool"] = None
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # Collected by hand since: the tick reads the journals again and clears it, alerting.
+        for row in self.fake.rows:
+            if row["job"]["id"] in spools:
+                row["stage"] = "published"
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["collected"], 0)
+
+    def test_a_pause_from_before_this_version_clears_by_its_reason_and_a_submit_pause_never_does(self):
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [],
+                                       "reason": "collect left a native result unpublished (boom)"}
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], NOW - 60)
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [], "reason": "trust refuses host 13"}
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
 
     def test_a_refused_submission_creates_nothing_and_pauses_the_plan(self):
         self.fake.refuse = {13}
@@ -2035,9 +2447,11 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(self.fake.jobs, {})
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("trust refuses host 13", self.state["native_paused"]["reason"])
+        # Not the collect step's pause: no tick clears it (#1961), only --resume-native.
         self.fake.actions.clear()
-        self.tick()
+        event = self.tick()
         self.assertEqual(self.native_submissions(), [])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
 
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
@@ -2218,6 +2632,47 @@ class NativePlanTests(unittest.TestCase):
         self.fake.cpus = {13: 24, 21: 8}
         self.trusted({self.config["image"]: {"eng": [13, 21]}}, {})
         self.assertEqual(self.tick()["native"]["hosts"], [13])
+
+    def test_a_native_plan_reports_its_own_platforms_results_in_progress(self):
+        # #1971: the status page counts usnm_ocr_native across every platform. On 13 Nov a Linux
+        # plan's alert showed 94 in progress, all on two silent Windows hosts.
+        status = {"apps": {"usnm_ocr_native": {"unsent": 0, "in_progress": 97}}}
+        counts = {"windows_x86_64": 94, "x86_64-pc-linux-gnu": 3}
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        batch._validate_native_plan(self.config)
+        batch._validate_cohort_spec({"app": "usnm_ocr_native", "platform": "x86_64-pc-linux-gnu"})
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["platform"], "x86_64-pc-linux-gnu")
+        self.assertEqual(event["cohort"]["in_progress"], 3)
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.assertEqual(event["alerts"][0]["in_progress"], 3)
+        self.assertEqual(event["alerts"][0]["in_progress_by_platform"], counts)
+        # The other platform's units take none of this plan's room: admission counts its own.
+        self.assertEqual(len(self.native_submissions()), 4)
+        # A platform with nothing in progress has no row.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "arm64-apple-darwin"
+        self.assertEqual(self.tick(server_status=status)["cohort"]["in_progress"], 0)
+        # Without a platform, or from an inventory without the count, the app's count stands.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        event = self.tick(server_status=status)
+        self.assertEqual((event["cohort"]["platform"], event["cohort"]["in_progress"]), ("all", 97))
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.setUp()
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["in_progress"], 97)
+        self.assertIsNone(event["cohort"]["in_progress_by_platform"])
+        for bad in ({"windows x86": 1}, {"windows_x86_64": -1}, {"windows_x86_64": "1"}, [1]):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": bad}
+                with self.assertRaisesRegex(ValueError, "native platform inventory"):
+                    self.tick()
 
     def test_a_hosts_room_is_shared_by_every_native_plan(self):
         # #1780: host 13's room is 4. Another plan has 3 units on it, and a spot replay one, so
@@ -4377,6 +4832,17 @@ class BatchedStepsTests(unittest.TestCase):
             ("bridge", "spool-out", self.J1), ("handoff", "collect", self.J1),
             ("bridge", "spool-out", self.J2), ("handoff", "collect", self.J2)])
 
+    def test_off_a_failure_says_which_jobs_it_got_to(self):
+        t = batch.Transport(queue_config(), Path("."))
+
+        def step(target, name, **v):
+            if (name, v.get("JOB_ID")) == ("collect", self.J1):
+                raise RuntimeError("handoff/collect failed")
+
+        with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError) as raised:
+            t.collect_batch(pair for pair in [(self.J1, self.S1), (self.J2, self.S2)])
+        self.assertEqual(raised.exception.attempted, [self.J1])
+
     def test_off_a_failure_stops_the_per_job_flow_as_before(self):
         t = batch.Transport(queue_config(), Path("."))
         sent = []
@@ -4991,6 +5457,62 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(set(timings["phases"]), {"lock", "unlock"})
         phases = [json.loads(line)["phase"] for line in err.getvalue().splitlines()]
         self.assertEqual(phases, ["lock", "unlock"])
+
+    def test_main_drops_the_owed_pause_clear_alert_only_after_the_lock_is_released_and_the_summary_is_out(self):
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+        cleared = {"event": "boinc_batch_tick", "alerts": [{"code": "native_pause_cleared", **pending}]}
+
+        class Releasing:
+            release_fails = False
+
+            def __init__(self, timings):
+                self.timings = timings
+
+            @contextlib.contextmanager
+            def lock(self):
+                yield
+                if self.release_fails:
+                    raise RuntimeError("hand-off storage failed; inspect the execution privately before retrying")
+
+        class Closed(io.StringIO):
+            def flush(self):
+                raise OSError("stdout is gone")
+
+        def run(out):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = batch.main(["--config", "c.json", "--state-dir", d, "--apply"])
+            state = json.loads((Path(d) / "state.json").read_text())
+            return code, state, [json.loads(line) for line in err.getvalue().splitlines()]
+
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "Transport", side_effect=lambda *a, **k: Releasing(k["timings"])), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch, "tick", return_value=dict(cleared)), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps(
+                {"config_sha256": "x", "native_pause_clear_pending": pending}))
+            # The lease release fails after the tick: no summary, so the marker stays and the
+            # failure line says the pause was cleared.
+            Releasing.release_fails = True
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual((code, out.getvalue()), (1, ""))
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
+            # The summary can't be written out: the same.
+            Releasing.release_fails = False
+            code, state, lines = run(Closed())
+            self.assertEqual(code, 1)
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
+            # Released and written: acknowledged, on disk.
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["alerts"][0]["code"], "native_pause_cleared")
+            self.assertNotIn("native_pause_clear_pending", state)
 
     def test_main_prints_phases_and_a_failed_tick_says_how_far_it_got(self):
         class Failing:
@@ -6120,6 +6642,19 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         self.assertEqual(event["global_pending_counted"], 1000)
         self.assertEqual(self.fake.jobs, {})
 
+    def test_a_tick_reports_the_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
+        # #1944: the server's count by app, passed through; None from an image without it.
+        caps = {"low_watermark": 1, "high_watermark": 4}
+        self.assertIsNone(self.tick(**caps)["assigned_no_result"])
+        inventory = self.fake.inventory
+        stale = {"usnm_ocr_native": 2, "usnm_ocr": 190}
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": stale}
+        self.assertEqual(self.tick(**caps)["assigned_no_result"], {"usnm_ocr": 190, "usnm_ocr_native": 2})
+        for bad in ({"usnm_ocr": -1}, {"usnm_ocr": "3"}, ["usnm_ocr"]):
+            stale = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "stale assignment"):
+                self.tick(**caps)
+
     def test_non_ocr_cohort_app_selectors_are_rejected(self):
         # Regression for comment 4308954020 and Round-4 selector validation:
         # Transport.submit() and BOINC status/inventory accounting only support
@@ -6133,15 +6668,26 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                 with self.assertRaisesRegex(batch.ConfigError, "only dispatches usnm_ocr"):
                     batch.resolve_watermarks({**self.config, "app": bad_app},
                                              self.fake.inventory())
+        # A platform is for a native plan only (#1971), and only one a native build can be bound on.
         for bad_platform in ("x86_64-pc-linux-gnu", "arm64-apple-darwin", "linux"):
             with self.subTest(platform=bad_platform):
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch.normalize_cohort_platform(bad_platform)
+                    batch.normalize_cohort_platform(bad_platform, "usnm_ocr")
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch._validate_cohort_spec({"platform": bad_platform})
+                    batch._validate_native_plan({**self.config, "platform": bad_platform})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_native_plan({**self.config, "cohorts": {"c": {"platform": bad_platform}}})
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
                     batch.resolve_watermarks({**self.config, "platform": bad_platform},
                                              self.fake.inventory())
+        for unknown in ("linux", "aarch64-unknown-linux-gnu", 7):
+            with self.subTest(platform=unknown):
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown)
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_cohort_spec({"platform": unknown})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown, "usnm_ocr_native")
         for bad_resource in ("gpu", "cuda", "mps"):
             with self.subTest(resource=bad_resource):
                 with self.assertRaisesRegex(batch.ConfigError, "CPU-only"):

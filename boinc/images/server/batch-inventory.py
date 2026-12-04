@@ -14,7 +14,10 @@ from pathlib import Path
 ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
 MAX_JOBS = 10000
-MAX_FILES = 100000
+# Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
+# in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
+DEFAULT_MAX_SPOOL_ENTRIES = 100000
+MAX_SPOOL_ENTRIES_CEILING = 1000000
 # Directories the spool lookup searches: `results` and its batch directories (#2008).
 MAX_SPOOL_DIRS = 1000
 # Output-name lookups a run may make (directories times names): at 5 names for each of 10,000
@@ -34,6 +37,16 @@ def max_existing_workunits(environ=None):
         return DEFAULT_MAX_EXISTING_WORKUNITS
     if not value.isdecimal() or not 1 <= int(value) <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid USNM_MAX_EXISTING_WORKUNITS")
+    return int(value)
+
+
+def max_spool_entries(environ=None):
+    environ = os.environ if environ is None else environ
+    value = environ.get("USNM_MAX_SPOOL_ENTRIES", "").strip()
+    if not value:
+        return DEFAULT_MAX_SPOOL_ENTRIES
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_SPOOL_ENTRIES_CEILING:
+        raise ValueError("invalid USNM_MAX_SPOOL_ENTRIES")
     return int(value)
 
 
@@ -64,11 +77,49 @@ SELECT 'native', assignment.target_id, workunit.name FROM workunit
  WHERE app.name = 'usnm_ocr_native' AND workunit.assimilate_state != 2
  ORDER BY assignment.target_id, workunit.name
  LIMIT {native_limit};
+SELECT 'nplat', platform.name, COUNT(*) FROM result
+ JOIN app ON app.id = result.appid
+ JOIN app_version ON app_version.id = result.app_version_id
+ JOIN platform ON platform.id = app_version.platformid
+ WHERE app.name = 'usnm_ocr_native' AND result.server_state = 4
+ GROUP BY platform.name
+ ORDER BY platform.name;
 SELECT name, assimilate_state FROM workunit
  WHERE name REGEXP '^usnm_(ocrb_)?[0-9a-f]{64}$'
  ORDER BY name
  LIMIT {limit}
 """
+
+
+# Workunits targeted at one host (TRANSITION_NO_NEW_RESULTS and a host assignment) that have no
+# result at all after their deadline, creation plus delay_bound, by app (#1944). The transitioner
+# never replaces such a unit, so each stays open until `native-stranded.py` (native OCR) or
+# `targeted-stranded.py` (every other app) settles it. It runs after QUERY, in the same read.
+STALE_ASSIGNED_QUERY = """SELECT 'stale', COALESCE(app.name, ''), COUNT(DISTINCT workunit.id) FROM assignment
+ JOIN workunit ON workunit.id = assignment.workunitid
+ LEFT JOIN app ON app.id = workunit.appid
+ WHERE assignment.target_type = 1 AND workunit.transitioner_flags = 2 AND workunit.error_mask = 0
+ AND workunit.canonical_resultid = 0 AND workunit.create_time + workunit.delay_bound < UNIX_TIMESTAMP()
+ AND NOT EXISTS (SELECT 1 FROM result WHERE result.workunitid = workunit.id)
+ GROUP BY app.name
+ ORDER BY app.name"""
+STALE_ROW = re.compile(r"stale\t([A-Za-z0-9_.-]{1,254})?\t([0-9]+)")
+
+
+def stale_assigned(rows):
+    """{app: units assigned to a host with no result after their deadline} from the stale rows,
+    apps with none left out. Units of no known app are dropped. Raises on anything malformed, a
+    repeated app, or more apps than an inventory can hold."""
+    matches = [STALE_ROW.fullmatch(row) for row in rows]
+    if not all(matches) or len(matches) > MAX_APPS or len({m[1] for m in matches}) != len(matches):
+        raise ValueError("invalid stale assignment inventory")
+    return {m[1]: int(m[2]) for m in matches if m[1] and int(m[2])}
+
+
+def split_stale(output):
+    """The query's output without its stale rows, and those rows."""
+    return ([value for value in output if not value.startswith("stale\t")],
+            [value for value in output if value.startswith("stale\t")])
 
 
 def query(limit=DEFAULT_MAX_EXISTING_WORKUNITS):
@@ -117,6 +168,22 @@ def native_host_units(rows):
         if job:
             entry["jobs"].append(job[1])
     return hosts
+
+
+# Native OCR results in progress, by the platform of the app version each was sent with (#1971):
+# the status page counts an app's results across every platform, so a Linux plan's report showed
+# the Windows hosts' units as its own. One row per platform that has any.
+MAX_PLATFORMS = 32
+PLATFORM_ROW = re.compile(r"nplat\t([A-Za-z0-9_.-]{1,254})\t([0-9]{1,9})")
+
+
+def native_in_progress(rows):
+    """{platform: usnm_ocr_native results in progress} from the nplat rows. Raises on anything
+    malformed, a repeated platform, or more than MAX_PLATFORMS."""
+    matches = [PLATFORM_ROW.fullmatch(row) for row in rows]
+    if not all(matches) or len(matches) > MAX_PLATFORMS or len({m[1] for m in matches}) != len(matches):
+        raise ValueError("invalid native platform inventory")
+    return {m[1]: int(m[2]) for m in matches}
 
 
 # The hosts the trust list admits for native OCR (#1780), as `usnm-boinc host-trust
@@ -184,7 +251,7 @@ APP_ROW = re.compile(rf"app\t({APP_NAME})?\t([0-9]+)")
 MAX_APPS = 100
 
 
-def spool_candidates(results, jobs, bundles=()):
+def spool_candidates(results, jobs, bundles=(), limit=None):
     """The regular files under `results` named as a known job's assimilator output, with their
     name match. The walk looks up only the paths the inventory needs (#2008): it lists `results`
     itself, whose entries are the batch directories (the assimilator writes one directory per
@@ -195,15 +262,16 @@ def spool_candidates(results, jobs, bundles=()):
     results tree (#932 made the walk a scandir, which still listed all of them). A spool
     nested deeper than results/<batch>/ isn't looked for. Symlinks are neither followed nor
     returned. Returns the matches and the number of entries visited: the entries of `results`
-    and the output files found. More than MAX_FILES of them, more than MAX_SPOOL_DIRS
-    directories or more than MAX_LOOKUPS lookups fail closed. The inventory reports the
-    count (#1483)."""
+    and the output files found. More than `limit` of them (DEFAULT_MAX_SPOOL_ENTRIES when
+    None), more than MAX_SPOOL_DIRS directories or more than MAX_LOOKUPS lookups fail closed.
+    The inventory reports the count (#1483)."""
+    limit = DEFAULT_MAX_SPOOL_ENTRIES if limit is None else limit
     count = 0
     directories = [results]
     with os.scandir(results) as entries:
         for entry in entries:
             count += 1
-            if count > MAX_FILES:
+            if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
             if entry.is_dir(follow_symlinks=False):
                 directories.append(Path(entry.path))
@@ -225,7 +293,7 @@ def spool_candidates(results, jobs, bundles=()):
             if not stat.S_ISREG(mode):
                 continue
             count += 1
-            if count > MAX_FILES:
+            if count > limit:
                 raise ValueError("inventory spool limit reached; archive drained results")
             found.append((path, pattern.fullmatch(name)))
     return found, count
@@ -240,7 +308,7 @@ def _ids(values, message, limit=MAX_JOBS):
 def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
               pending_bundles=(), existing_bundles=None, pending_by_app=None,
               existing_limit=DEFAULT_MAX_EXISTING_WORKUNITS, app_versions=None, cpus=None,
-              native_units=None, native_trusted=None):
+              native_units=None, native_trusted=None, native_platforms=None, spool_limit=None):
     """pending_ids/existing_ids are single-page workunits' job ids; pending_bundles and
     existing_bundles are OCR bundle workunits' bundle ids (#1059), reported as their pages,
     which the server's journals name (record["bundle"]). pending_by_app is each app's
@@ -259,6 +327,9 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("invalid/oversized pending job inventory")
     existing_ids = pending_ids if existing_ids is None else existing_ids
     existing_bundles = pending_bundles if existing_bundles is None else existing_bundles
+    spool_limit = DEFAULT_MAX_SPOOL_ENTRIES if spool_limit is None else spool_limit
+    if type(spool_limit) is not int or not 0 <= spool_limit <= MAX_SPOOL_ENTRIES_CEILING:
+        raise ValueError("invalid spool entry limit")
     if type(existing_limit) is not int or not 1 <= existing_limit <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid existing workunit limit")
     _ids(pending_bundles, "invalid/oversized pending bundle inventory")
@@ -302,7 +373,7 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         raise ValueError("invalid/oversized existing workunit inventory")
     seen = {}
     locations = {}
-    candidates, spool_entries = spool_candidates(results, jobs, members)
+    candidates, spool_entries = spool_candidates(results, jobs, members, spool_limit)
     for path, match in candidates:
         if not path.resolve().is_relative_to(results.resolve()):
             raise ValueError("spool escapes results directory")
@@ -340,12 +411,12 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         "existing_jobs_limit": existing_limit,
         "active_hosts": counts[1],
         "jobs": jobs,
-        # Entries visited by the spool lookup, towards MAX_FILES, so the controller can warn
+        # Entries visited by the spool lookup, towards the spool cap, so the controller can warn
         # before the limit stops it (#1483): the entries of the results directory and the
         # job output files found. Other apps' results under the batch directories aren't visited
         # and aren't counted (#2008).
         "spool_entries": spool_entries,
-        "spool_entries_limit": MAX_FILES,
+        "spool_entries_limit": spool_limit,
     }
     if pending_by_app is not None:
         payload["pending_workunits_by_app"] = pending_by_app
@@ -357,6 +428,9 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
     if native_units is not None:
         # Host id -> its unassimilated usnm_ocr_native units and their job ids (#1780).
         payload["native_host_units"] = native_units
+    if native_platforms is not None:
+        # Platform -> usnm_ocr_native results in progress on it (#1971).
+        payload["native_in_progress_by_platform"] = native_platforms
     if native_trusted is not None:
         # Build digest -> page language -> the hosts submission would admit (#1780). Without
         # it, a native plan with "native_hosts": "trusted" has no hosts.
@@ -378,20 +452,23 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.database):
         parser.error("invalid database name")
     existing_limit = max_existing_workunits()
+    spool_limit = max_spool_entries()
     output = subprocess.run(
         ["mysql", f"--defaults-extra-file={args.mysql_defaults_file}", "--ssl",
          "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
          "--batch", "--raw", "--skip-column-names", f"--database={args.database}",
-         "--execute", query(existing_limit)],
+         "--execute", query(existing_limit) + ";\n" + STALE_ASSIGNED_QUERY],
         check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60,
     ).stdout.strip().splitlines()
+    output, stale = split_stale(output)
     hosts = output[0] if output else ""
     apps = [APP_ROW.fullmatch(value) for value in output[1:] if value.startswith("app\t")]
     versioned = [value for value in output[1:] if value.startswith(("minver\t", "version\t"))]
     cpus = host_cpus([value for value in output[1:] if value.startswith("host\t")])
     native_units = native_host_units([value for value in output[1:] if value.startswith("native\t")])
+    native_platforms = native_in_progress([value for value in output[1:] if value.startswith("nplat\t")])
     names = [value for value in output[1:]
-             if not value.startswith(("app\t", "minver\t", "version\t", "host\t", "native\t"))]
+             if not value.startswith(("app\t", "minver\t", "version\t", "host\t", "native\t", "nplat\t"))]
     native_trusted = None
     if args.native_trusted is not None:
         if args.native_trusted.stat().st_size > 16 << 20:
@@ -418,8 +495,11 @@ def main():
                         [name for name, _ in bundles],
                         pending_by_app={app[1]: int(app[2]) for app in apps if app[1]},
                         existing_limit=existing_limit, app_versions=ocr_app_versions(versioned),
-                        cpus=cpus, native_units=native_units, native_trusted=native_trusted)
+                        cpus=cpus, native_units=native_units, native_trusted=native_trusted,
+                        native_platforms=native_platforms, spool_limit=spool_limit)
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    # App -> its units assigned to one host with no result after their deadline (#1944).
+    payload["assigned_no_result_by_app"] = stale_assigned(stale)
     args.out.write_text(json.dumps(payload, sort_keys=True) + "\n")
 
 

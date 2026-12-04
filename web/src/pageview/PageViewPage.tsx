@@ -21,6 +21,8 @@ import {
   type PlacedWord,
 } from "./placement";
 import { loadMarks, saveMark } from "./marks";
+import { DeepZoom, type DeepZoomHandle, type DeepZoomState } from "./DeepZoom";
+import { canDeepZoom, DEEP_STEP } from "./deepzoom";
 
 const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
 
@@ -120,6 +122,14 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   const [scanFailed, setScanFailed] = useState(false);
   const hasScan = scan !== null && !scanFailed;
   const shown: Mode = hasScan ? mode : "text";
+  // The scan is shown as a tiled deep-zoom image (#2088); if the viewer or its tiles fail, the
+  // page falls back to the one full image below, and from there to text alone.
+  const iiif = layout.image?.iiif_base;
+  const [deepFailed, setDeepFailed] = useState(false);
+  const deep = hasScan && shown !== "text" && !deepFailed && canDeepZoom(iiif, layout.width, layout.height);
+  const deepRef = useRef<DeepZoomHandle>(null);
+  const [deepState, setDeepState] = useState<DeepZoomState | null>(null);
+  const failDeep = useCallback(() => setDeepFailed(true), []);
 
   // Measured once per layout, with a canvas: no DOM layout for 10,000 words.
   const words = useMemo(() => placeWords(layout, canvasMeasure()), [layout]);
@@ -127,7 +137,12 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   const popover = popoverRaw && popoverRaw.words === words ? popoverRaw : null;
   // In Scan view the buttons are hidden, so the words stay readable to a screen reader as text.
   const transcript = useMemo(() => layout.lines.map((l) => l.words.map((w) => w.t).join(" ")).join("\n"), [layout]);
+  // The word layer is mounted again when the view moves between the tiled scan and the plain
+  // page, and the viewer mounts it a moment after it is asked to: `mounts` counts those, so
+  // what is written onto the buttons is written again on the new ones.
   const wordsRef = useRef<HTMLDivElement>(null);
+  const [mounts, setMounts] = useState(0);
+  const layerMounted = useCallback(() => setMounts((n) => n + 1), []);
   const active = useRef(0);
   // This reader's marks on this page: a Viewer is mounted per page, so read once.
   const [marks, setMarks] = useState(() => loadMarks(docId));
@@ -138,21 +153,30 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
 
   const el = (i: number) => wordsRef.current?.children[i] as HTMLButtonElement | undefined;
 
-  const setActive = useCallback((i: number, focus: boolean) => {
-    const prev = wordsRef.current?.children[active.current] as HTMLElement | undefined;
-    if (prev) prev.tabIndex = -1;
-    active.current = i;
-    const next = wordsRef.current?.children[i] as HTMLElement | undefined;
-    if (next) {
-      next.tabIndex = 0;
-      if (focus) next.focus();
-    }
-  }, []);
+  const setActive = useCallback(
+    (i: number, focus: boolean) => {
+      const prev = wordsRef.current?.children[active.current] as HTMLElement | undefined;
+      if (prev) prev.tabIndex = -1;
+      active.current = i;
+      const next = wordsRef.current?.children[i] as HTMLElement | undefined;
+      if (next) {
+        next.tabIndex = 0;
+        // Over the tiled scan the viewer pans to the word (see `onFocus`); the browser's own
+        // scrolling would move the layer inside the viewer instead.
+        if (focus) next.focus({ preventScroll: deep });
+      }
+    },
+    [deep],
+  );
 
   // One tab stop for the whole page; arrow keys move it. Reapply the reader's marks.
+  const tabStopFor = useRef<PlacedWord[] | null>(null);
   useEffect(() => {
-    setActive(0, false);
-  }, [words, setActive]);
+    // A new layout starts at its first word; a layer mounted again keeps the reader's place.
+    const same = tabStopFor.current === words;
+    tabStopFor.current = words;
+    setActive(same ? Math.min(active.current, Math.max(0, words.length - 1)) : 0, false);
+  }, [words, deep, mounts, setActive]);
   useEffect(() => {
     // A new layout's buttons are reused by index: drop the last layout's marks first.
     wordsRef.current?.querySelectorAll("[data-verdict]").forEach((n) => n.removeAttribute("data-verdict"));
@@ -165,7 +189,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
         node?.setAttribute("data-verdict", verdict);
       }
     }
-  }, [marks, words, wordLevel]);
+  }, [marks, words, wordLevel, deep, mounts]);
 
   const indexOf = (target: EventTarget | null): number | null => {
     const node = (target as HTMLElement | null)?.closest?.("[data-i]") as HTMLElement | null;
@@ -179,20 +203,29 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
     if (next !== null) {
       e.preventDefault();
       setActive(next, true);
-      el(next)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (!deep) el(next)?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
   };
 
   const onFocus = (e: React.FocusEvent) => {
     const i = indexOf(e.target);
-    if (i !== null && i !== active.current) setActive(i, false);
+    if (i === null) return;
+    if (i !== active.current) setActive(i, false);
+    if (deep) deepRef.current?.reveal(e.target as HTMLElement);
+  };
+
+  const openAt = (i: number) => {
+    if (!wordLevel) return;
+    const box = el(i)?.getBoundingClientRect();
+    if (box) setPopover({ words, index: i, x: box.left, y: box.bottom });
   };
 
   const onClick = (e: React.MouseEvent) => {
+    // Over the tiled scan a pointer's click comes from the viewer, which can tell it from a
+    // drag (`openAt` below); only a keyboard click, which has no detail, is taken here.
+    if (deep && e.detail !== 0) return;
     const i = indexOf(e.target);
-    if (i === null || !wordLevel) return;
-    const box = el(i)?.getBoundingClientRect();
-    if (box) setPopover({ words, index: i, x: box.left, y: box.bottom });
+    if (i !== null) openAt(i);
   };
 
   const choose = (verdict: WordVerdict) => {
@@ -220,6 +253,22 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
   };
 
   const marked = Object.keys(marks).length;
+  const dz = deep ? deepState : null;
+  const percent = Math.round((deep ? (dz?.zoom ?? 1) : zoom) * 100);
+  // The words are in reading order; a roving tabindex keeps them to one tab stop.
+  const wordLayer = (
+    <div
+      ref={wordsRef}
+      className="pv-words"
+      role="group"
+      aria-label="Words on the page"
+      onKeyDown={onKeyDown}
+      onFocus={onFocus}
+      onClick={onClick}
+    >
+      <Words words={words} />
+    </div>
+  );
   return (
     <>
       <div className="pv-toolbar">
@@ -247,21 +296,25 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
           <button
             type="button"
             aria-label="Zoom out"
-            disabled={zoom <= MIN_ZOOM}
-            onClick={() => setZoom((z) => clampZoom(z - ZOOM_STEP))}
+            disabled={deep ? !dz || dz.zoom <= dz.min * 1.001 : zoom <= MIN_ZOOM}
+            onClick={() => (deep ? deepRef.current?.zoomBy(1 / DEEP_STEP) : setZoom((z) => clampZoom(z - ZOOM_STEP)))}
           >
             −
           </button>
-          <output aria-live="polite">{Math.round(zoom * 100)}%</output>
+          <output aria-live="polite">{percent}%</output>
           <button
             type="button"
             aria-label="Zoom in"
-            disabled={zoom >= MAX_ZOOM}
-            onClick={() => setZoom((z) => clampZoom(z + ZOOM_STEP))}
+            disabled={deep ? !dz || dz.zoom >= dz.max / 1.001 : zoom >= MAX_ZOOM}
+            onClick={() => (deep ? deepRef.current?.zoomBy(DEEP_STEP) : setZoom((z) => clampZoom(z + ZOOM_STEP)))}
           >
             +
           </button>
-          <button type="button" disabled={zoom === 1} onClick={() => setZoom(1)}>
+          <button
+            type="button"
+            disabled={deep ? !dz : zoom === 1}
+            onClick={() => (deep ? deepRef.current?.reset() : setZoom(1))}
+          >
             Reset
           </button>
         </div>
@@ -301,31 +354,36 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
         </p>
       )}
       {shown === "scan" && <p className="visually-hidden">{transcript}</p>}
-      <div className="pv-scroll" tabIndex={0} role="region" aria-label="Page">
-        <div className={`pv-sizer pv--${shown}${conf ? " pv--conf" : ""}`} style={sizerStyle(layout, zoom)}>
-          <div
-            className="pv-layer"
-            style={{ width: `${100 / zoom}%`, height: `${100 / zoom}%`, transform: `scale(${zoom})` }}
-          >
-            {hasScan && shown !== "text" && (
-              // Decorative: the words are the text alternative.
-              <img className="pv-scan" src={scan} alt="" decoding="async" onError={() => setScanFailed(true)} />
-            )}
-            {/* The words are in reading order; a roving tabindex keeps them to one tab stop. */}
+      {deep ? (
+        <DeepZoom
+          ref={deepRef}
+          iiifBase={iiif}
+          width={layout.width}
+          height={layout.height}
+          className={`pv-deep pv--${shown}${conf ? " pv--conf" : ""}`}
+          onZoom={setDeepState}
+          onFail={failDeep}
+          onLayer={layerMounted}
+          onWordClick={openAt}
+        >
+          {wordLayer}
+        </DeepZoom>
+      ) : (
+        <div className="pv-scroll" tabIndex={0} role="region" aria-label="Page">
+          <div className={`pv-sizer pv--${shown}${conf ? " pv--conf" : ""}`} style={sizerStyle(layout, zoom)}>
             <div
-              ref={wordsRef}
-              className="pv-words"
-              role="group"
-              aria-label="Words on the page"
-              onKeyDown={onKeyDown}
-              onFocus={onFocus}
-              onClick={onClick}
+              className="pv-layer"
+              style={{ width: `${100 / zoom}%`, height: `${100 / zoom}%`, transform: `scale(${zoom})` }}
             >
-              <Words words={words} />
+              {hasScan && shown !== "text" && (
+                // Decorative: the words are the text alternative.
+                <img className="pv-scan" src={scan} alt="" decoding="async" onError={() => setScanFailed(true)} />
+              )}
+              {wordLayer}
             </div>
           </div>
         </div>
-      </div>
+      )}
       {popover && (
         <Popover
           word={words[popover.index]!}

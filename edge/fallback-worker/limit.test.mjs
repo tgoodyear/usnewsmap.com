@@ -96,6 +96,8 @@ test("a page's layout counts under both prefixes, whatever the page id", async (
     "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/layout",
     "/api/v1/pages/loc:sn99000001_1896-05-04_ed-1_seq-1/layout",
     "/v1/pages/loc%3Asn99000001_1896-05-04_ed-1_seq-1/layout",
+    "/v1/pages/sn99000001_1896-05-04_ed-1_seq-1/alto",
+    "/api/v1/pages/loc:sn99000001_1896-05-04_ed-1_seq-1/words",
   ]) {
     const { response, calls } = await run(search(path), { SEARCH_LIMIT: binding(0) });
     assert.equal(response.status, 429, path);

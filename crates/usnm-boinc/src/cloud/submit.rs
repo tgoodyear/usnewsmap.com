@@ -1187,6 +1187,7 @@ mod tests {
             unbundled: None,
             held: None,
             origin: None,
+            engine_failure: None,
         };
         mutate(&mut r);
         r

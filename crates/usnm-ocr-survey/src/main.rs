@@ -43,6 +43,10 @@ enum Commands {
         /// Also list each side's words with no match (index, text and box).
         #[arg(long)]
         list_unmatched: bool,
+        /// The least box IoU for two words to match, above 0 and at most 1. The default is the
+        /// published threshold; another value is for reporting sensitivity to it.
+        #[arg(long, default_value_t = position::MIN_IOU)]
+        min_iou: f64,
     },
     /// Clips a word-level ALTO to a crop's box and compares the words, in the ALTO's reading
     /// order, with the crop's text (#1438): text-order CER and WER and the word-bag overlap, as
@@ -242,7 +246,12 @@ async fn main() -> anyhow::Result<()> {
             reference,
             hypothesis,
             list_unmatched,
+            min_iou,
         } => {
+            anyhow::ensure!(
+                min_iou > 0.0 && min_iou <= 1.0,
+                "--min-iou must be above 0 and at most 1"
+            );
             let read = |p: &PathBuf| {
                 std::fs::read(p)
                     .with_context(|| format!("reading {}", p.display()))
@@ -251,7 +260,7 @@ async fn main() -> anyhow::Result<()> {
                     })
             };
             let page = read(&reference)?;
-            let c = position::compare(&page, &read(&hypothesis)?, list_unmatched);
+            let c = position::compare_at(&page, &read(&hypothesis)?, list_unmatched, min_iou);
             let mut out = serde_json::json!({
                 "reference": reference,
                 "hypothesis": hypothesis,

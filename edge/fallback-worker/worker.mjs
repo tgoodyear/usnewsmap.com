@@ -110,8 +110,9 @@ export const LIMITED_PATHS = new Set([
 // A page's layout (/v1/pages/{doc_id}/layout, #2026) counts too: each request lists the
 // store's blobs, so a flood of made-up page ids would cost the origin even when it answers 404.
 // It shares the searches' budget, and has a pattern because its path carries the page id.
+// A page's ALTO and words (#1907) list the store the same way, so they count too.
 // The word-feedback POST (#2026) is in LIMITED_PATHS: it writes to the origin's store.
-export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/layout$/;
+export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/(?:layout|alto|words)$/;
 const MCP_ORIGINS = ["https://usnewsmap.com", "https://api.usnewsmap.com"];
 // Both bindings count over 10 seconds (wrangler.jsonc), so a limited client waits that long.
 const LIMIT_PERIOD_SECS = 10;

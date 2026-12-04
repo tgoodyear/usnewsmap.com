@@ -356,16 +356,7 @@ pub(super) async fn evaluate(cfg: &Config, req: &Request) -> anyhow::Result<(Val
     if let Some(seen) = &judged.seen {
         store_tree(&*cfg.state, seen, "quality/seen").await?;
     }
-    for (key, line) in &judged.lines {
-        cfg.state
-            .put_new(
-                &format!("quality/pairs/{key}.json"),
-                line.clone(),
-                "application/json",
-            )
-            .await
-            .with_context(|| format!("storing pair line {key}"))?;
-    }
+    store_lines(&*cfg.state, &judged.lines).await?;
     drop(work);
     let out: Vec<Value> = judged
         .verdicts
@@ -379,6 +370,45 @@ pub(super) async fn evaluate(cfg: &Config, req: &Request) -> anyhow::Result<(Val
     let all_final = !judged.verdicts.iter().any(|(_, v)| *v == Verdict::Retry);
     let matches: Vec<Value> = judged.pairs.iter().map(|(a, b)| json!([a, b])).collect();
     Ok((json!({ "results": out, "matches": matches }), all_final))
+}
+
+/// How many pair lines are written at once.
+pub(super) const LINE_WRITES: usize = 16;
+
+/// Stores each pair line at `quality/pairs/<key>.json`, create-only, up to [`LINE_WRITES`] at a
+/// time: one after another, a large quorum on R2 could take most of the call's time. The first
+/// failure is the error, and the writes still running are dropped. A line that is already there
+/// stays as it is, so the server's next call writes only what is missing.
+pub(super) async fn store_lines(
+    store: &dyn usnm_store::ObjectStore,
+    lines: &[(String, Vec<u8>)],
+) -> anyhow::Result<()> {
+    use futures::{StreamExt, TryStreamExt};
+    // Nothing runs until the stream polls it, at most LINE_WRITES at a time.
+    let writes: Vec<_> = lines
+        .iter()
+        .map(|(key, line)| store_line(store, key, line))
+        .collect();
+    futures::stream::iter(writes)
+        .buffer_unordered(LINE_WRITES)
+        .try_collect::<()>()
+        .await
+}
+
+async fn store_line(
+    store: &dyn usnm_store::ObjectStore,
+    key: &str,
+    line: &[u8],
+) -> anyhow::Result<()> {
+    store
+        .put_new(
+            &format!("quality/pairs/{key}.json"),
+            line.to_vec(),
+            "application/json",
+        )
+        .await
+        .with_context(|| format!("storing pair line {key}"))?;
+    Ok(())
 }
 
 /// At most one blocking judge per CPU runs at once, across calls.
