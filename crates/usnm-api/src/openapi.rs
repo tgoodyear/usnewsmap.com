@@ -660,7 +660,7 @@ fn operation(op: &Op, config: &Config) -> Value {
     if op.path == "/pages/{doc_id}/layout" {
         ok_headers.insert(
             "X-Usnm-Source".into(),
-            json!({ "description": "Whose ALTO the layout is from: `ours`, or `loc` with `fallback=loc`.", "schema": { "type": "string" } }),
+            json!({ "description": "Whose ALTO the layout is from: `ours`, `merged` for a stored file that is LoC's page with some lines read again by us, or `loc` with `fallback=loc`.", "schema": { "type": "string" } }),
         );
     }
     if is_page_text(op.path) {
