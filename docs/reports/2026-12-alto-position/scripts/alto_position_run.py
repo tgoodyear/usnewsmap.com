@@ -149,7 +149,10 @@ def extract_one(batch, doc_ids, archives, work):
         )
     found = [m for m in members if (dest / m).is_file()]
     small = work / "words-archives" / f"{batch}.tar.bz2"
-    if found and not small.is_file():
+    # Packed again on every call: an archive left by an earlier call may hold
+    # fewer pages than are extracted now.
+    small.unlink(missing_ok=True)
+    if found:
         small.parent.mkdir(parents=True, exist_ok=True)
         part = small.with_suffix(".part")
         subprocess.run(
@@ -222,6 +225,14 @@ def score(args):
     print(f"{len(rows)} pages scored at {len(THRESHOLDS)} thresholds")
 
 
+def tesseract_output(base):
+    """The file Tesseract writes for an output base: the base with ".xml" added.
+
+    Not Path.with_suffix, which would replace ".part" and name a file Tesseract
+    never writes."""
+    return Path(f"{base}.xml")
+
+
 def gold(args):
     work, root = Path(args.work) / "gold", Path(args.gold_root)
     gold_set = Path(args.gold_set)
@@ -254,7 +265,7 @@ def gold(args):
                 capture_output=True,
                 env={"OMP_THREAD_LIMIT": "1", "PATH": "/usr/local/bin:/usr/bin:/bin"},
             )
-            part.with_suffix(".xml").rename(done)
+            tesseract_output(part).rename(done)
         return page_id
 
     with concurrent.futures.ThreadPoolExecutor(args.workers) as pool:
