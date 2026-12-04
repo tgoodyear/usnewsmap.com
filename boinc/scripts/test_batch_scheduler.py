@@ -1341,6 +1341,18 @@ class GoldOnboardingTests(unittest.TestCase):
         # Gold runs before any feed work in the tick.
         self.assertEqual(self.fake.actions[:2], [("step", "gold-onboard"), ("step", "gold-promote")])
 
+    def test_a_malformed_stale_assignment_count_stops_the_tick_before_gold_submits(self):
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": -1}}
+        with self.assertRaisesRegex(ValueError, "stale assignment"):
+            self.tick()
+        self.assertEqual(self.fake.steps, [])
+        self.assertEqual(self.fake.actions, [])
+        # The same tick with a well-formed count runs gold.
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": 1}}
+        self.assertEqual(self.tick()["assigned_no_result"], {"usnm_ocr": 1})
+        self.assertEqual(self.fake.actions[:1], [("step", "gold-onboard")])
+
     def test_its_steps_are_timed_as_the_gold_phase(self):
         self.fake.timings = batch.Timings()
         self.tick()

@@ -4991,6 +4991,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(type(existing_workunits) is int and 0 <= existing_workunits <= existing_limit,
             "invalid existing workunit inventory")
     existing_jobs = set(existing_jobs)
+    # Checked with the rest of the inventory, before gold or any other step that submits (#1944).
+    stale_assigned = assigned_no_result(snapshot)
     server = snapshot["jobs"]
     require(isinstance(server, dict) and len(server) <= MAX_JOBS, "invalid server job inventory")
     for job_id, job in server.items():
@@ -5390,7 +5392,6 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
     # full, having taken room under the cap.
     other_workunits = other_app_workunits(snapshot, ocr_app)
-    stale_assigned = assigned_no_result(snapshot)
     budgeted_other = other_workunits or 0
     ocr_in_flight += bundled_pages
     cohort_uncollected = uncollected_not_pending

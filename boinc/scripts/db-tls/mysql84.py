@@ -275,8 +275,16 @@ def targeted_stale():
     assert state("running") == ("0", "4,0"), state("running")
     assert state("unsent") == ("16", "5,5"), state("unsent")
     assert sql(f"SELECT COUNT(*) FROM fixture.assignment WHERE target_id={host}") == "7"
-    print(json.dumps({"case": "mysql84-targeted-stale", "listed": 3, "cancelled": 3, "left_alone": 2}),
-          flush=True)
+    # A scheduler request that read the unit before its cancel committed creates a result after it.
+    done = [names[case] for case in ("stale", "failed", "unsent")]
+    assert stranded.late_results(db, done) == {}, stranded.late_results(db, done)
+    fixture.insert_row(
+        sql, "fixture", "result", create_time=now, workunitid=units["stale"], appid=app, batch=9,
+        name=f"{names['stale']}_0", server_state=4, outcome=0, hostid=host, sent_time=now,
+        report_deadline=now + day, random=1, size_class=-1)
+    assert stranded.late_results(db, done) == {names["stale"]: [host]}, stranded.late_results(db, done)
+    print(json.dumps({"case": "mysql84-targeted-stale", "listed": 3, "cancelled": 3, "left_alone": 2,
+                      "late_results": 1}), flush=True)
 
 
 def main():

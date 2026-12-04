@@ -61,7 +61,7 @@ class TargetedStrandedTests(unittest.TestCase):
         values = dict(command=command, out=str(self.dir / "list.json"), stale_hours=6.0,
                       handoff=str(self.dir), project="/p", config="", db_ca="", db_defaults="",
                       app=None, any_name=False, apply=False, max_units=None, confirm_count=None,
-                      journal=None)
+                      journal=None, late_result_wait_secs=5.0)
         values.update(extra)
         return types.SimpleNamespace(**values), (lambda args: Db(rows))
 
@@ -145,10 +145,18 @@ class TargetedStrandedTests(unittest.TestCase):
         self.assertEqual(calls, [])
         args, connect = self.args("settle", rows, apply=True, app="usnm_ocr", **full)
         out = io.StringIO()
-        self.assertEqual(S.run(args, out, connect, canceller), 1)
+        checked = []
+
+        def none_late(db, names):
+            checked.append(list(names))
+            return {}
+
+        self.assertEqual(S.run(args, out, connect, canceller, none_late, checked.append), 1)
         self.assertEqual(calls, ["usnm_" + JOB[0], "usnm_" + JOB[1]])
+        # After the wait, only the unit that was cancelled is read again.
+        self.assertEqual(checked, [5.0, ["usnm_" + JOB[0]]])
         report = json.loads(out.getvalue())
-        self.assertEqual((report["cancelled"], report["skipped"]), (1, 1))
+        self.assertEqual((report["cancelled"], report["skipped"], report["late_results"]), (1, 1, 0))
         units = S.load_list(args.out)
         self.assertIn("settled_at", units["usnm_" + JOB[0]])
         self.assertNotIn("settled_at", units["usnm_" + JOB[1]])
@@ -167,8 +175,51 @@ class TargetedStrandedTests(unittest.TestCase):
 
         args, connect = self.args("settle", rows, apply=True, app="usnm_ocr", any_name=True, max_units=2,
                                   confirm_count=3, journal=str(self.dir / "journal.jsonl"))
-        self.assertEqual(S.run(args, io.StringIO(), connect, canceller), 0)
+        self.assertEqual(S.run(args, io.StringIO(), connect, canceller, lambda db, names: {}, lambda secs: None), 0)
         self.assertEqual(calls, ["usnm_" + JOB[0], "usnm_gold_host13_7"])
+
+    def test_a_result_the_scheduler_created_during_the_cancel_is_reported_and_fails_the_run(self):
+        rows = [row(1), row(5)]
+        journal = str(self.dir / "journal.jsonl")
+        args, connect = self.args("settle", rows, apply=True, app="usnm_ocr", max_units=2, confirm_count=2,
+                                  journal=journal, late_result_wait_secs=0.0)
+        out = io.StringIO()
+        waits = []
+        late = lambda db, names: {"usnm_" + JOB[4]: [13]}
+        self.assertEqual(S.run(args, out, connect, lambda db, name: (True, "cancelled"), late, waits.append), 1)
+        self.assertEqual(waits, [0.0])
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["cancelled"], report["skipped"], report["late_results"]), (2, 0, 1))
+        units = S.load_list(args.out)
+        self.assertEqual(units["usnm_" + JOB[4]]["late_result_hosts"], [13])
+        self.assertIn("settled_at", units["usnm_" + JOB[4]])
+        self.assertNotIn("late_result_hosts", units["usnm_" + JOB[0]])
+        last = json.loads(Path(journal).read_text().splitlines()[-1])
+        self.assertEqual((last["workunit"], last["late_result_hosts"]), ("usnm_" + JOB[4], [13]))
+        # A later plan keeps the note.
+        args, connect = self.args("plan", rows)
+        self.assertEqual(S.run(args, io.StringIO(), connect), 0)
+        self.assertEqual(S.load_list(args.out)["usnm_" + JOB[4]]["late_result_hosts"], [13])
+        # Nothing cancelled: no wait and no second read.
+        args, connect = self.args("settle", rows, apply=True, app="usnm_ocr", max_units=2, confirm_count=2,
+                                  journal=journal)
+        self.assertEqual(S.run(args, io.StringIO(), connect, lambda db, name: (False, "left"),
+                               lambda db, names: self.fail("read again"), waits.append), 1)
+        self.assertEqual(waits, [0.0])
+
+    def test_the_late_result_query_asks_for_unsent_and_in_progress_results_of_the_given_units(self):
+        class Conn(Db):
+            commits = 0
+
+            def commit(self):
+                self.commits += 1
+
+        db = Conn([("usnm_b", 13), ("usnm_b", 14)])
+        self.assertEqual(S.late_results(db, ["usnm_a", "usnm_b"]), {"usnm_b": [13, 14]})
+        self.assertIn("w.name IN (%s, %s) AND r.server_state IN (%s, %s)", db.cur.sql[0])
+        self.assertEqual(db.cur.params[0], ["usnm_a", "usnm_b", S.UNSENT, S.IN_PROGRESS])
+        self.assertEqual(db.commits, 1)
+        self.assertEqual(S.late_results(db, []), {})
 
     def test_the_cancel_transaction_leaves_a_unit_with_a_result_alone(self):
         class Cur:

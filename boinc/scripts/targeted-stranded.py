@@ -36,6 +36,17 @@ other name (gold onboarding's, a benchmark's) is listed and counted but only can
 assignment row is never dropped and nothing is deleted. A unit that gained a result is left
 alone and counted as `skipped`. `count` reads the list file only.
 
+The cancel does not stop BOINC's scheduler from sending the unit at the same moment. The
+scheduler reads a targeted unit's error mask outside any transaction and then creates the
+result without reading it again (`send_targeted_jobs` in `sched/sched_assign.cpp`), so a
+request from the assigned host that read the unit just before the cancel committed can still
+create and send a result. `settle --apply` therefore waits `--late-result-wait-secs` (default
+5) after its last cancel and reads the cancelled units' results again. A unit with an unsent
+or in-progress result by then is counted as `late_results`, gets `late_result_hosts` on the
+list and a line in the journal, and the run exits 1. The unit stays cancelled: the host
+computes a result nothing uses, and the page is still retried from the failed unit. To rule
+the window out, run `settle --apply` while the scheduler is stopped for maintenance.
+
 Run `plan` and `settle` inside the BOINC server container, as root:
 
     ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - plan' \\
@@ -52,6 +63,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 
 # BOINC result states and outcomes (`common_defs.h`).
@@ -169,7 +181,7 @@ def merge(units, found, now_iso):
         old = units.get(entry["workunit"], {})
         entry = {**entry, **{k: old[k] for k in KEPT if entry.get(k) is None and old.get(k) is not None}}
         units[entry["workunit"]] = {**entry, "first_seen": old.get("first_seen", now_iso),
-                                    **({"settled_at": old["settled_at"]} if "settled_at" in old else {})}
+                                    **{k: old[k] for k in ("settled_at", "late_result_hosts") if k in old}}
     return units
 
 
@@ -224,6 +236,25 @@ def cancel(db, name):
     return changed > 0, "cancelled" if changed else "left alone: a result is in progress or successful"
 
 
+def late_results(db, names):
+    """{workunit: [host, ...]} for the cancelled units that have an unsent or in-progress result
+    now. The cancel ended every unsent result and left the unit alone if one was in progress, so
+    such a result was created by a scheduler request that read the unit before the cancel
+    committed."""
+    if not names:
+        return {}
+    cur = db.cursor()
+    marks = ", ".join(["%s"] * len(names))
+    cur.execute("SELECT w.name, r.hostid FROM result r JOIN workunit w ON w.id = r.workunitid "
+                f"WHERE w.name IN ({marks}) AND r.server_state IN (%s, %s) ORDER BY w.name, r.hostid",
+                [*names, UNSENT, IN_PROGRESS])
+    late = {}
+    for name, host in cur.fetchall():
+        late.setdefault(name, []).append(int(host))
+    db.commit()
+    return late
+
+
 def connect(args):
     import MySQLdb  # only in the server image
 
@@ -246,7 +277,7 @@ def positive(text):
     return value
 
 
-def run(args, out=sys.stdout, connect_db=connect, canceller=cancel):
+def run(args, out=sys.stdout, connect_db=connect, canceller=cancel, late=late_results, wait=time.sleep):
     if args.command == "count":
         print(json.dumps(counts(load_list(args.out)), sort_keys=True), file=out)
         return 0
@@ -285,6 +316,7 @@ def run(args, out=sys.stdout, connect_db=connect, canceller=cancel):
     write_list(args.out, units)  # a unit is on the list before anything about it changes
     writer = connect_db(args)
     done = skipped = 0
+    cancelled = []
     with journal:
         for entry in chosen[: args.max_units]:
             ok, detail = canceller(writer, entry["workunit"])
@@ -299,9 +331,24 @@ def run(args, out=sys.stdout, connect_db=connect, canceller=cancel):
             units[entry["workunit"]]["settled_at"] = now_iso
             write_list(args.out, units)
             done += 1
-    report.update(cancelled=done, skipped=skipped)
+            cancelled.append(entry["workunit"])
+        # A scheduler request that read a unit before its cancel committed may still create a
+        # result for it (see the module text): give such a request time to end, then look.
+        raced = {}
+        if cancelled:
+            wait(args.late_result_wait_secs)
+            raced = late(writer, cancelled)
+        for name, hosts in sorted(raced.items()):
+            units[name]["late_result_hosts"] = hosts
+            journal.write(json.dumps({"at": now_iso, "workunit": name, "late_result_hosts": hosts,
+                                      "detail": "a result was created while the unit was cancelled"},
+                                     sort_keys=True) + "\n")
+        if raced:
+            journal.flush()
+            write_list(args.out, units)
+    report.update(cancelled=done, skipped=skipped, late_results=len(raced))
     print(json.dumps(report, sort_keys=True), file=out)
-    return 0 if skipped == 0 else 1
+    return 0 if skipped == 0 and not raced else 1
 
 
 def main(argv=None):
@@ -330,9 +377,14 @@ def main(argv=None):
             p.add_argument("--max-units", type=positive, help="most units to cancel in this run")
             p.add_argument("--confirm-count", type=int, help="the preview's settle.units")
             p.add_argument("--journal", help="append-only JSON-lines record of every cancel")
+            p.add_argument("--late-result-wait-secs", type=float, default=5.0,
+                           help="how long after the last cancel the cancelled units' results are "
+                                "read again for one the scheduler created meanwhile (default 5)")
     args = parser.parse_args(argv)
     if args.command != "count" and args.stale_hours < 0:
         parser.error("--stale-hours is not negative")
+    if args.command == "settle" and args.late_result_wait_secs < 0:
+        parser.error("--late-result-wait-secs is not negative")
     return run(args)
 
 
