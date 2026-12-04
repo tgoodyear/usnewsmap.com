@@ -428,6 +428,43 @@ class PlanPolicyRefresh(unittest.TestCase):
         self.assertNotIn(POLICY.INTEL_GENERAL_MARKER, self.target.read_text())
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
+    def test_journal_intent_keeps_an_unjournalled_closure_through_an_unrelated_window(self):
+        # #1715: a record's general_admission is the policy its change left, so the first
+        # unrelated window after a refresh closed Intel no longer listed Intel at all.
+        (self.root / "config.xml").write_text("<boinc/>")
+        helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
+        base = ["php", str(helper), "--project", str(self.root)]
+        both = ["intel_vulkan_8b", "nvidia_vulkan_8b"]
+
+        def records():
+            found = (self.root / "ops-issue-559/native-cohort").glob("*.json")
+            return sorted(found, key=lambda path: (path.stat().st_mtime_ns, path.name))
+
+        def general(plan_class):
+            subprocess.run(base + ["--plan-class", plan_class, "--general", "--apply"],
+                           text=True, capture_output=True, check=True)
+            return json.loads(records()[-1].read_text())
+
+        self.assertEqual(general("nvidia_vulkan_8b")["general_intent"], ["nvidia_vulkan_8b"])
+        nvidia_only = self.target.read_text()
+        self.assertEqual(general("intel_vulkan_8b")["general_intent"], both)
+        self.target.write_text(nvidia_only)  # Intel closed, and no record says so
+        code = ("$_SERVER['SCRIPT_FILENAME'] = ''; require " + json.dumps(str(helper)) + "; "
+                "native_qwen_cohort_write(" + json.dumps(str(self.root)) + ", 'amd_vulkan_8b', 17300, true);")
+        subprocess.run(["php", "-r", code], text=True, capture_output=True, check=True)
+        window = json.loads(records()[-1].read_text())
+        self.assertEqual(window["plan_class"], "amd_vulkan_8b")
+        self.assertEqual(window["general_admission"], ["nvidia_vulkan_8b"])
+        self.assertEqual(window["general_intent"], both)
+        # Records written within one second still have one newest record.
+        self.assertEqual(len({int(path.stat().st_mtime) for path in records()}), 3)
+        # Reopening the class and then stopping it is a journalled closure.
+        self.assertEqual(general("intel_vulkan_8b")["general_intent"], both)
+        subprocess.run(base + ["--stop", "--apply"], text=True, capture_output=True, check=True)
+        self.assertEqual(json.loads(records()[-1].read_text())["general_intent"], [])
+        self.assertEqual(len(records()), 5)
+
+    @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_other_windows_keep_nvidia_general_admission_and_its_own_window_replaces_it(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         def run(xml_fn):

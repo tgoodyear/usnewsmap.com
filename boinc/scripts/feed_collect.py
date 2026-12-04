@@ -866,12 +866,15 @@ def feeder_allocation(guard, project, container=None, container_project="/projec
 
 
 def general_admission(project, plans):
-    """A class the newest cohort journal left generally admitted that `plans` (the policy just
+    """A class the cohort journal means to be generally admitted that `plans` (the policy just
     read) bounds or lacks: a closure nothing journalled (#1715), as when a policy refresh from an
-    older image dropped Intel's admission. The newest record's `general_admission` names every
-    class its change left generally admitted, so a later journalled window or stop for a class
-    takes it off the list. No journal yet is a match. A journal that can't be listed, read or
-    understood is unknown, never the server source's failure."""
+    older image dropped Intel's admission. The newest record's `general_intent` carries every
+    class a journalled change opened and no journalled change has closed since, so an unrelated
+    later window (the refill journals them all day) does not hide the closure, and a journalled
+    window or stop that itself closes a class takes it off the list. A record from before the
+    field has only `general_admission`, the classes its own change left admitted. No journal yet
+    is a match. A journal that can't be listed, read or understood is unknown, never the server
+    source's failure."""
     def unknown(reason):
         return {"status": "unknown", "reason": reason, "plan_classes": []}
 
@@ -895,7 +898,7 @@ def general_admission(project, plans):
         return {"status": "match", "reason": "no_journal", "plan_classes": []}
     try:
         record = json.loads(read_file(directory / newest[1]))
-        admitted = record["general_admission"]
+        admitted = record["general_intent"] if "general_intent" in record else record["general_admission"]
         if (not isinstance(admitted, list) or len(admitted) > MAX_ADMISSION_CLASSES
                 or any(not isinstance(name, str) or not NAME.fullmatch(name) for name in admitted)):
             raise ValueError("invalid journal record")

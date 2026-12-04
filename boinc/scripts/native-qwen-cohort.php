@@ -109,6 +109,44 @@ function native_qwen_general_admitted($xml) {
     return $open;
 }
 
+// The classes the journal means to be generally admitted after a change from $original to
+// $updated (#1715), and the newest earlier record's modification time. A record's
+// general_admission is only the policy that change left, so a closure nothing journalled (a
+// refresh from an older image) dropped out of it at the next unrelated window. The intent
+// starts from the newest earlier record's general_intent (its general_admission before the
+// field existed), loses a class only when this change itself closes that class's general
+// admission, and gains every class this change leaves admitted. An earlier record that can't
+// be read counts as no intent: a damaged journal must not block a stop.
+function native_qwen_general_intent($journal, $original, $updated) {
+    $newest = null;
+    $names = is_dir($journal) ? scandir($journal) : [];
+    if ($names === false) throw new RuntimeException("Cannot list journal");
+    foreach ($names as $name) {
+        $file = "$journal/$name";
+        if (substr($name, -5) !== ".json" || is_link($file) || !is_file($file)) continue;
+        $time = filemtime($file);
+        if ($time === false) throw new RuntimeException("Cannot read journal");
+        if ($newest === null || $time > $newest[0] || ($time === $newest[0] && strcmp($name, $newest[1]) > 0)) {
+            $newest = [$time, $name];
+        }
+    }
+    $intent = [];
+    if ($newest !== null) {
+        $text = file_get_contents("$journal/$newest[1]");
+        $record = $text === false ? null : json_decode($text, true);
+        $earlier = is_array($record) ? ($record["general_intent"] ?? $record["general_admission"] ?? []) : [];
+        foreach (is_array($earlier) ? $earlier : [] as $name) {
+            if (is_string($name) && isset(GENERAL_MARKERS[$name])) $intent[$name] = true;
+        }
+    }
+    $after = native_qwen_general_admitted($updated);
+    foreach (array_diff(native_qwen_general_admitted($original), $after) as $name) unset($intent[$name]);
+    foreach ($after as $name) $intent[$name] = true;
+    $intent = array_keys($intent);
+    sort($intent);
+    return [$intent, $newest === null ? null : $newest[0]];
+}
+
 // $keep_general (with --stop only) closes this scope's bounded windows as --stop does and
 // leaves general admission; independent windows keep their own stops.
 function native_qwen_cohort_xml($xml, $plan_class, $workunit_id, $last_id = null, $keep_general = false) {
@@ -546,15 +584,23 @@ function native_qwen_cohort_write($project, $plan_class, $workunit_id, $apply, $
                 throw new RuntimeException("Refusing symlinked journal directory");
             }
             if (!is_dir($journal) && !mkdir($journal, 0700, true)) throw new RuntimeException("Cannot create journal");
+            [$intent, $earlier] = native_qwen_general_intent($journal, $original, $updated);
             $id = bin2hex(random_bytes(16));
             $record = fopen("$journal/$id.json", "x");
             if (!$record) throw new RuntimeException("Cannot create journal");
-            $bytes = json_encode($proof + ["original_xml" => $original], JSON_PRETTY_PRINT)."\n";
+            $bytes = json_encode($proof + ["general_intent" => $intent, "original_xml" => $original], JSON_PRETTY_PRINT)."\n";
             if (fwrite($record, $bytes) !== strlen($bytes) || !fflush($record) || !fsync($record)) {
                 fclose($record);
                 throw new RuntimeException("Cannot persist original policy");
             }
             fclose($record);
+            // Readers take the newest record by modification time, and this function reads it
+            // in whole seconds: keep each record strictly newer than the one before it.
+            clearstatcache();
+            if ($earlier !== null && filemtime("$journal/$id.json") <= $earlier
+                && !touch("$journal/$id.json", $earlier + 1)) {
+                throw new RuntimeException("Cannot order journal");
+            }
             $staged = "$project/.native-qwen-cohort-$id";
             $stream = fopen($staged, "x");
             if (!$stream) throw new RuntimeException("Cannot stage cohort policy");

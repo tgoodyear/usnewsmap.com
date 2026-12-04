@@ -1524,6 +1524,21 @@ class CollectionTests(unittest.TestCase):
             # A journalled window or stop for the class is the newest record and no longer lists it.
             write("a.json", ["nvidia_vulkan_8b"], 300, "closed")
             self.assertEqual(C.general_admission(root, refreshed), match)
+            # The tool's general_intent wins over that record's own general_admission: a window
+            # for another class journalled after the refresh closed Intel still means Intel open.
+            (journal / "c.json").write_text(json.dumps({
+                "plan_class": "amd_vulkan_8b", "admission_mode": "bounded", "general_admission": ["nvidia_vulkan_8b"],
+                "general_intent": ["intel_vulkan_8b", "nvidia_vulkan_8b"], "original_xml": "<plan_classes/>"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), closed)
+            self.assertEqual(C.general_admission(root, open_plans), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": ["intel_vulkan_8b"], "general_intent": []}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed), match)
+            (journal / "c.json").write_text(json.dumps({"general_admission": [], "general_intent": "intel_vulkan_8b"}))
+            os.utime(journal / "c.json", (310, 310))
+            self.assertEqual(C.general_admission(root, refreshed)["reason"], "journal_invalid")
+            (journal / "c.json").unlink()
             # Other files, directories and symlinks in the journal directory are not records.
             (journal / "notes.txt").write_text("x")
             (journal / "d.json").mkdir()
