@@ -179,6 +179,8 @@ pub struct PgJobs {
     opts: QueueOptions,
     /// Claimed jobs by destination, and the ids this pass is finished with.
     held: Mutex<(HashMap<PathBuf, Claim>, Vec<i64>)>,
+    /// Held by a claim and by a settlement while its statement runs.
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl PgJobs {
@@ -189,6 +191,7 @@ impl PgJobs {
             owner: owner.to_owned(),
             opts,
             held: Mutex::new((HashMap::new(), Vec::new())),
+            turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -318,17 +321,20 @@ impl PgJobs {
 
     /// The claim this pass holds on a job; the pass is finished with it either way.
     fn put_down(&self, job: &Job) -> anyhow::Result<Claim> {
-        self.held
-            .lock()
-            .expect("jobs lock")
+        let mut held = self.held.lock().expect("jobs lock");
+        let claim = held
             .0
             .remove(&job.dest)
-            .with_context(|| format!("{}: not a job this pass claimed", job.name))
+            .with_context(|| format!("{}: not a job this pass claimed", job.name))?;
+        held.1.push(claim.id);
+        Ok(claim)
     }
 
-    /// Settle a claim, if it is still this pass's. `ended` says the statement leaves the job
-    /// in a state no claim takes it from. Then the pass need not remember to skip it, so the
-    /// list sent with every claim grows with the jobs put back and not with the jobs done.
+    /// Settle a claim, if it is still this pass's. The job is in the pass's skip list before
+    /// the statement runs, and no claim is made while it does, so a job put back is never
+    /// claimed again by this pass. `ended` says the statement leaves the job in a state no
+    /// claim takes it from: once that is confirmed the job leaves the skip list, which is
+    /// sent with every claim and so grows with the jobs put back and not with the jobs done.
     async fn settle(
         &self,
         job: &Job,
@@ -336,10 +342,14 @@ impl PgJobs {
         sql: &str,
         more: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> anyhow::Result<()> {
+        let _turn = self.turn.lock().await;
         let claim = self.put_down(job)?;
         let settled = self.settle_claim(job, claim, sql, more).await;
-        if !(ended && matches!(settled, Ok(true))) {
-            self.held.lock().expect("jobs lock").1.push(claim.id);
+        if ended && matches!(settled, Ok(true)) {
+            let skip = &mut self.held.lock().expect("jobs lock").1;
+            if let Some(at) = skip.iter().rposition(|id| *id == claim.id) {
+                skip.swap_remove(at);
+            }
         }
         settled.map(|_| ())
     }
@@ -368,6 +378,9 @@ impl JobStore for PgJobs {
     async fn claim(&self) -> anyhow::Result<Option<Job>> {
         let client = self.db.client().await?;
         loop {
+            // One at a time with the settlements: a claim never runs with a skip list read
+            // before a job was put back.
+            let turn = self.turn.lock().await;
             let skip = self.held.lock().expect("jobs lock").1.clone();
             let row = client
                 .query_opt(
@@ -390,6 +403,7 @@ impl JobStore for PgJobs {
                     ],
                 )
                 .await?;
+            drop(turn);
             let Some(row) = row else {
                 return Ok(None);
             };
