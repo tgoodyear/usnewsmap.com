@@ -125,6 +125,14 @@ class InstallTest(unittest.TestCase):
         result = self.run_it()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("inside the destination root", result.stderr)
+        # A link inside the root to a directory outside it, made or still to make.
+        (self.root / "data/in/link").symlink_to(self.root / "data/other")
+        for part in ("data/in/link", "data/in/link/.part", "data/in/link/a/.part"):
+            self.part = self.root / part
+            result = self.run_it()
+            self.assertNotEqual(result.returncode, 0, part)
+            self.assertIn("link", result.stderr)
+        self.assertFalse((self.root / "data/other/.part").exists())
         # A mount inside the root, with the part directory made or still to make.
         mount = self.root / "data/in/mount"
         mount.mkdir()

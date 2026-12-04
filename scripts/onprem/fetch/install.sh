@@ -43,6 +43,10 @@ for root in "${ROOTS[@]}"; do
 done
 plain_path "$PART" || die "--part-dir must be an absolute path of letters, digits, '.', '_' and '-'"
 [ ! -L "$PART" ] || die "--part-dir is a link"
+# No link anywhere on the way: the service may write the root as named, and
+# a part directory reached through a link would be somewhere it can't write.
+[ "$(realpath -m -- "${ROOTS[0]}")" = "${ROOTS[0]}" ] || die "the destination root has a link in its path; name the directory itself"
+[ "$(realpath -m -- "$PART")" = "$PART" ] || die "--part-dir has a link in its path; name the directory itself"
 [[ $PART == "${ROOTS[0]}"/* ]] || die "--part-dir must be inside the destination root, so a finished download can be hard-linked to its name"
 # The nearest directory that exists, for a part directory not yet made.
 same_filesystem() {
