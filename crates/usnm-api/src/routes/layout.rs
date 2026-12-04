@@ -2,6 +2,12 @@
 //! their boxes from our own OCR's stored ALTO, so the site can redraw the
 //! page in the layout of the scan.
 //!
+//! With `fallback=loc`, a page with no stored ALTO of ours gets its layout
+//! from LoC's ALTO in the packs (`crate::loc_alto`, #1907), on a replica
+//! that has them. That layout is labelled `loc` in the body and in
+//! `X-Usnm-Source`, and its boxes are in the unit of LoC's file. LoC's ALTO
+//! is a fallback source of layout here and nothing compares it with ours.
+//!
 //! The ALTO is at `curated/ocr-local/alto/<doc_id>.<node>.<stamp>.xml`
 //! (12 §12.5 Step 8), one create-only blob per import, so a page re-read
 //! has several. One listing by the name stem `<doc_id>.` finds them (a
@@ -12,11 +18,11 @@
 //! node, stamp and version.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::telemetry::ServedVersion;
-use axum::extract::{Path, State};
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -26,10 +32,16 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use usnm_alto::{Granularity, ParseOptions};
 use usnm_core::page_id::{PageId, Source};
+use usnm_core::params::RawParams;
 use usnm_store::ObjectStore;
 
+use super::page_text::SOURCE_HEADER;
 use crate::error::ApiError;
+use crate::loc_alto::LocPage;
 use crate::AppState;
+
+/// The query key the route takes.
+pub(crate) const KEYS: &[&str] = &["fallback"];
 
 /// The largest ALTO file read. A newspaper page's is about 1 to 3 MB; the
 /// ingest's own check allows 32 MiB.
@@ -115,13 +127,28 @@ struct LayoutResponse {
     /// version doesn't hold our text for it (a page read after the version
     /// was built, or one whose text LoC's kept).
     engine: Option<String>,
+    /// Whose ALTO the layout is from: `ours`; `merged` for a stored file
+    /// that is LoC's page with some lines read again by us (the file
+    /// doesn't say which lines); or `loc` for LoC's, which is given only
+    /// when `fallback=loc` asked for it and we hold no stored ALTO for the
+    /// page.
+    source: &'static str,
     /// The ALTO file's stamp. A word's id is `{stamp}:{b}:{l}:{i}`, which
     /// names that word in this file only: a later reading has another stamp.
-    stamp: String,
-    /// The OCR node that wrote the file.
-    node: String,
-    /// The page's size in pixels of the IIIF full image, the unit of every
-    /// `rect`.
+    /// `null` for LoC's ALTO, whose words have no id.
+    stamp: Option<String>,
+    /// The OCR node that wrote the file; `null` for LoC's ALTO.
+    node: Option<String>,
+    /// For LoC's ALTO, the pack file it was read from, named after the bulk
+    /// OCR archive it was packed from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack: Option<String>,
+    /// The unit of `width`, `height` and every `rect`. `image_px` (our
+    /// ALTO): pixels of the IIIF full image. `alto_inch1200`, `alto_mm10` or
+    /// `alto_pixel` (LoC's ALTO): the unit LoC's file is in, unconverted,
+    /// because the scan's resolution isn't known for every page.
+    units: &'static str,
+    /// The page's size in that unit.
     width: u32,
     height: u32,
     /// The finest level at which the engine gave real boxes: `word`,
@@ -129,7 +156,8 @@ struct LayoutResponse {
     granularity: Granularity,
     /// The scan's image at LoC, from the address our OCR wrote into the
     /// stored ALTO when it read the page (the API never asks loc.gov for
-    /// one while answering). `null` when the file names no LoC image.
+    /// one while answering). `null` when the file names no LoC image, and
+    /// for LoC's ALTO.
     image: Option<ImageOut>,
     /// The text lines in reading order, from blocks with text.
     lines: Vec<LineOut>,
@@ -153,7 +181,7 @@ struct LineOut {
     b: u32,
     /// The line's place in its block.
     l: u32,
-    /// `[x, y, width, height]` in pixels from the top left.
+    /// `[x, y, width, height]` in `units` from the top left.
     rect: [u32; 4],
     words: Vec<WordOut>,
 }
@@ -165,7 +193,7 @@ struct WordOut {
     i: u32,
     /// The text.
     t: String,
-    /// `[x, y, width, height]` in pixels from the top left.
+    /// `[x, y, width, height]` in `units` from the top left.
     rect: [u32; 4],
     /// The engine's confidence, 0 to 1; `null` when it gave none.
     c: Option<f64>,
@@ -240,11 +268,12 @@ pub(super) fn not_modified(headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
-fn with_cache(mut resp: Response, etag: &str, version: &str) -> Response {
+fn with_cache(mut resp: Response, etag: &str, version: &str, source: &'static str) -> Response {
     // The snapshot's version, which the ETag carries: telemetry records it.
     resp.extensions_mut()
         .insert(ServedVersion(version.to_owned()));
     let headers = resp.headers_mut();
+    headers.insert(SOURCE_HEADER, HeaderValue::from_static(source));
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(CACHE_CONTROL),
@@ -274,15 +303,28 @@ pub(super) async fn stored(
     raw: &str,
     not_found: impl Fn(&PageId) -> ApiError,
 ) -> Result<Stored, ApiError> {
-    let id: PageId = raw
-        .parse()
-        .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))?;
+    let id = page_id(raw)?;
+    match stored_of(state, &id).await? {
+        Some(found) => Ok(found),
+        None => Err(not_found(&id)),
+    }
+}
+
+/// The page id `raw` names; a malformed one is a 400.
+fn page_id(raw: &str) -> Result<PageId, ApiError> {
+    raw.parse()
+        .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))
+}
+
+/// The newest stored ALTO of ours for `id`: `None` for an id of another
+/// source, a page with no stored ALTO and a replica with no curated store.
+async fn stored_of(state: &AppState, id: &PageId) -> Result<Option<Stored>, ApiError> {
     // Only LoC pages have stored ALTO under their bare id.
     if id.source() != Source::Loc {
-        return Err(not_found(&id));
+        return Ok(None);
     }
     let Some(store) = state.alto.clone() else {
-        return Err(not_found(&id));
+        return Ok(None);
     };
     let doc_id = id.local().to_owned();
     let stem = format!("{ALTO_DIR}/{doc_id}.");
@@ -291,43 +333,76 @@ pub(super) async fn stored(
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?;
     let Some((path, node, stamp)) = newest(&paths, &doc_id) else {
-        return Err(not_found(&id));
+        return Ok(None);
     };
     let (path, node, stamp) = (path.to_owned(), node.to_owned(), stamp.to_owned());
-    Ok(Stored {
-        id,
+    Ok(Some(Stored {
+        id: id.clone(),
         doc_id,
         store,
         path,
         node,
         stamp,
-    })
+    }))
 }
 
 /// One page's layout.
 pub async fn layout(
     State(state): State<Arc<AppState>>,
     Path(raw): Path<String>,
+    OriginalUri(uri): OriginalUri,
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let found = stored(&state, &raw, |id| {
-        ApiError::NotFound(format!("no layout for page `{id}`"))
-    })
-    .await?;
+    let params = RawParams::parse(uri.query().unwrap_or(""))?;
+    params.reject_only(KEYS)?;
+    // `get` reads an empty value as absent; here a `fallback` that was
+    // sent is `loc` or a 400, `?fallback=` and `?fallback` included.
+    let fallback = match params.get("fallback") {
+        Some("loc") => true,
+        None if !params.has("fallback") => false,
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "`fallback` is `loc`, not `{}`",
+                other.unwrap_or_default()
+            )))
+        }
+    };
+    let id = page_id(&raw)?;
+    let Some(found) = stored_of(&state, &id).await? else {
+        // One snapshot for the fallback: the index of LoC's ALTO is the one
+        // its version is served with, and the `ETag` names that version.
+        let snap = state.snapshot.load_full();
+        return match (fallback, snap.loc_alto.get()) {
+            (true, Some(index)) => loc_layout(&state, &snap, &index, id, &request_headers).await,
+            (true, None) => Err(ApiError::NotFound(format!(
+                "no layout for page `{id}`: we hold no stored ALTO of ours for it, and this \
+                 replica holds no copy of LoC's ALTO for the release `{}`",
+                snap.refdata.version()
+            ))),
+            (false, _) => Err(ApiError::NotFound(format!("no layout for page `{id}`"))),
+        };
+    };
     let (node, stamp) = (found.node.clone(), found.stamp.clone());
     // One snapshot for the whole request: the engine below comes from it,
     // so its version is part of both identities.
     let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
-    let etag = format!("\"{node}.{stamp}.{version}\"");
-    if not_modified(&request_headers, &etag) {
-        return Ok(with_cache(
-            StatusCode::NOT_MODIFIED.into_response(),
-            &etag,
-            version,
-        ));
-    }
+    let etag = format!("\"{node}.{stamp}.{version}.{FORMAT}\"");
     let key = format!("layout|{version}|{}", found.path);
+    // The file's label is cached beside its body, so a 304 needs neither
+    // the file nor the body once the page has been built.
+    let label_key = format!("layout-source|{version}|{}", found.path);
+    let known = state.cache.get(&label_key).await.map(|l| label(&l));
+    if let Some(source) = known {
+        if not_modified(&request_headers, &etag) {
+            return Ok(with_cache(
+                StatusCode::NOT_MODIFIED.into_response(),
+                &etag,
+                version,
+                source,
+            ));
+        }
+    }
     let engine = {
         let ocr = &snap.refdata.ocr_local;
         ocr.get(&found.doc_id)
@@ -335,17 +410,150 @@ pub async fn layout(
             .map(|e| e.source.clone())
     };
     let doc = found.id.to_string();
+    // The build leaves the label here when it is this request's.
+    let seen = Arc::new(OnceLock::new());
     let render: Render = {
-        let doc = doc.clone();
-        Box::new(move |xml: &[u8]| build(xml, doc, engine, stamp, node))
+        let (doc, seen) = (doc.clone(), seen.clone());
+        Box::new(move |xml: &[u8]| {
+            let source = stored_label(xml);
+            let _ = seen.set(source);
+            build(xml, doc, engine, source, stamp, node)
+        })
     };
     let body = built(&state, key, found.into(), doc, render).await?;
+    let source = match known.or_else(|| seen.get().copied()) {
+        Some(source) => source,
+        // Built by another request, with the label not cached yet or
+        // dropped from the cache since: read from the body, off the
+        // async workers, and kept.
+        None => {
+            let body = body.clone();
+            tokio::task::spawn_blocking(move || body_label(&body))
+                .await
+                .map_err(|e| ApiError::Backend(e.to_string()))?
+        }
+    };
+    if known.is_none() {
+        state
+            .cache
+            .insert(label_key, Arc::new(source.as_bytes().to_vec()))
+            .await;
+        // Only the file says which it is, so without a cached label the
+        // 304 comes after the body.
+        if not_modified(&request_headers, &etag) {
+            return Ok(with_cache(
+                StatusCode::NOT_MODIFIED.into_response(),
+                &etag,
+                version,
+                source,
+            ));
+        }
+    }
+    Ok(with_cache(json(&body), &etag, version, source))
+}
+
+/// The revision of the stored layout's body, the last part of its `ETag`:
+/// it changes when the body gains or loses a field, so a client holding an
+/// older body gets the new one instead of a 304. `l2` added `source` and
+/// `units` (#1907); bodies before it had no revision in the `ETag`.
+const FORMAT: &str = "l2";
+
+/// `X-Usnm-Source` and the body's `source`: a reading of ours, a line
+/// merge (LoC's page with some lines read again by us, #1621) and LoC's.
+const OURS: &str = "ours";
+const MERGED: &str = "merged";
+const LOC: &str = "loc";
+
+/// A stored file's label: `merged` for a line merge, which is LoC's page
+/// with some lines of ours and doesn't say which, and `ours` otherwise.
+fn stored_label(xml: &[u8]) -> &'static str {
+    if usnm_alto::is_line_merge(xml) {
+        MERGED
+    } else {
+        OURS
+    }
+}
+
+/// A cached label as the constant it was written from.
+fn label(cached: &[u8]) -> &'static str {
+    if cached == MERGED.as_bytes() {
+        MERGED
+    } else {
+        OURS
+    }
+}
+
+/// The `source` that [`build`] wrote into a stored file's body.
+fn body_label(body: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        source: &'a str,
+    }
+    match serde_json::from_slice::<Head>(body) {
+        Ok(Head { source: MERGED }) => MERGED,
+        _ => OURS,
+    }
+}
+
+fn json(body: &Arc<Vec<u8>>) -> Response {
     let mut resp = body.as_ref().clone().into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    Ok(with_cache(resp, &etag, version))
+    resp
+}
+
+/// The layout of a page we hold no stored ALTO of ours for, from LoC's ALTO
+/// in the packs. A page the packs don't hold, an id that isn't LoC's and a
+/// file that can't be read as words are each a 404 that says which.
+async fn loc_layout(
+    state: &Arc<AppState>,
+    snap: &crate::Snapshot,
+    index: &Arc<usnm_store::pack::PackIndex>,
+    id: PageId,
+    request_headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let none = |id: &PageId| {
+        ApiError::NotFound(format!(
+            "no layout for page `{id}`: we hold no stored ALTO of ours for it, and the packs \
+             hold no ALTO of LoC's for it"
+        ))
+    };
+    if id.source() != Source::Loc {
+        return Err(none(&id));
+    }
+    let Some(page) = LocPage::find(index, id.local()).await? else {
+        return Err(none(&id));
+    };
+    let version = snap.refdata.version();
+    let etag = format!("\"loc.{}.{version}\"", page.place());
+    // The page as well as the place: an entry found by its hash can be
+    // another page's, which only the read tells.
+    let key = format!("layout|{version}|loc|{id}|{}", page.place());
+    let doc = id.to_string();
+    let pack = page.pack();
+    let render: Render = {
+        let doc = doc.clone();
+        Box::new(move |xml: &[u8]| build_loc(xml, doc, pack))
+    };
+    // Built, or found in the cache, before a 304: the read is what tells
+    // that the packs' entry is this page's.
+    let body = match built(state, key, Fetch::Loc(page), doc, render).await {
+        Ok(body) => body,
+        // The entry was another page's.
+        Err(ApiError::NotFound(why)) if why.starts_with(NO_STORED) => return Err(none(&id)),
+        Err(e) => return Err(e),
+    };
+    if not_modified(request_headers, &etag) {
+        return Ok(with_cache(
+            StatusCode::NOT_MODIFIED.into_response(),
+            &etag,
+            version,
+            LOC,
+        ));
+    }
+    Ok(with_cache(json(&body), &etag, version, LOC))
 }
 
 /// What turns a stored ALTO file into a response body.
@@ -470,9 +678,7 @@ impl Job {
         }
         let Some(xml) = fetch.read().await? else {
             // Gone since the listing.
-            return Err(ApiError::NotFound(format!(
-                "no stored ALTO for page `{doc}`"
-            )));
+            return Err(ApiError::NotFound(format!("{NO_STORED} `{doc}`")));
         };
         // The permit stays with the parse until it ends.
         tokio::task::spawn_blocking(move || {
@@ -485,11 +691,15 @@ impl Job {
     }
 }
 
-/// The response body for one ALTO file.
+/// How the 404 of a file that wasn't there when it was read starts.
+const NO_STORED: &str = "no stored ALTO for page";
+
+/// The response body for one ALTO file of ours.
 fn build(
     xml: &[u8],
     doc_id: String,
     engine: Option<String>,
+    source: &'static str,
     stamp: String,
     node: String,
 ) -> Result<Vec<u8>, ApiError> {
@@ -498,6 +708,68 @@ fn build(
         tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
         ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
     })?;
+    let image = super::scan_image::iiif_base(xml).map(|iiif_base| ImageOut {
+        full: super::scan_image::full(&iiif_base),
+        iiif_base,
+    });
+    respond(
+        page,
+        LayoutResponse {
+            doc_id,
+            engine,
+            source,
+            stamp: Some(stamp),
+            node: Some(node),
+            pack: None,
+            units: "image_px",
+            width: 0,
+            height: 0,
+            granularity: Granularity::Word,
+            image,
+            lines: Vec::new(),
+        },
+    )
+}
+
+/// The response body for LoC's ALTO of a page: its boxes in the file's own
+/// unit, which the response names, no engine, no word ids and no image.
+fn build_loc(xml: &[u8], doc_id: String, pack: Option<String>) -> Result<Vec<u8>, ApiError> {
+    // LoC's file, so a file that can't be read is a fact about the page and
+    // not a fault of ours: a 404 that says why.
+    let unreadable = |why: String| {
+        tracing::warn!(%doc_id, why, "LoC's ALTO doesn't parse");
+        ApiError::NotFound(format!(
+            "no layout for page `{doc_id}`: we hold no stored ALTO of ours for it, and LoC's \
+             ALTO for it can't be read as words ({why})"
+        ))
+    };
+    let (page, unit) = usnm_alto::parse_in_file_units(xml, &ParseOptions::default())
+        .map_err(|e| unreadable(e.to_string()))?;
+    let Some(units) = super::page_text::loc_units(&unit) else {
+        return Err(unreadable(format!("its unit is `{unit}`")));
+    };
+    respond(
+        page,
+        LayoutResponse {
+            doc_id,
+            engine: None,
+            source: LOC,
+            stamp: None,
+            node: None,
+            pack,
+            units,
+            width: 0,
+            height: 0,
+            granularity: Granularity::Word,
+            image: None,
+            lines: Vec::new(),
+        },
+    )
+}
+
+/// `head` with `page`'s size, granularity and lines, as the response body:
+/// a 422 if the page has more than [`MAX_WORDS`] words.
+fn respond(page: usnm_alto::Page, mut head: LayoutResponse) -> Result<Vec<u8>, ApiError> {
     let frame = (page.width.round() as u32, page.height.round() as u32);
     let words: usize = page
         .blocks
@@ -532,21 +804,10 @@ fn build(
             });
         }
     }
-    serde_json::to_vec(&LayoutResponse {
-        doc_id,
-        engine,
-        stamp,
-        node,
-        width: frame.0,
-        height: frame.1,
-        granularity: page.granularity,
-        image: super::scan_image::iiif_base(xml).map(|iiif_base| ImageOut {
-            full: super::scan_image::full(&iiif_base),
-            iiif_base,
-        }),
-        lines,
-    })
-    .map_err(|e| ApiError::Backend(e.to_string()))
+    (head.width, head.height) = frame;
+    head.granularity = page.granularity;
+    head.lines = lines;
+    serde_json::to_vec(&head).map_err(|e| ApiError::Backend(e.to_string()))
 }
 
 #[cfg(test)]
@@ -592,9 +853,10 @@ mod tests {
     #[test]
     fn both_responses_carry_the_served_version() {
         for resp in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
-            let resp = with_cache(resp.into_response(), "\"n.s.v9\"", "v9");
+            let resp = with_cache(resp.into_response(), "\"n.s.v9\"", "v9", OURS);
             let served = resp.extensions().get::<ServedVersion>();
             assert_eq!(served.map(|v| v.0.as_str()), Some("v9"));
+            assert_eq!(resp.headers()[SOURCE_HEADER], "ours");
         }
     }
 

@@ -217,10 +217,18 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
                           the scan's IIIF full image, grouped in lines in reading order. `doc_id` is \
                           a LoC page id, bare (`sn85055101_1917-04-03_ed-1_seq-3`) or source-qualified \
                           (`loc:sn85055101_1917-04-03_ed-1_seq-3`). A word's id is `{stamp}:{b}:{l}:{i}`. \
-                          A page with no stored reading of ours is a 404; the route doesn't \
-                          fetch LoC's text. Not version-scoped, but the `ETag` is the file's node, its stamp and the served index version (the engine comes from it).",
+                          A page with no stored reading of ours is a 404, unless `fallback=loc` asks \
+                          for LoC's ALTO in its place. That layout is labelled: `source` is `loc`, as is \
+                          `X-Usnm-Source`; `units` names the unit of LoC's file, which the boxes are in \
+                          unconverted (they aren't pixels of an image); `engine`, `stamp`, `node` and \
+                          `image` are null, so its words have no id. LoC's ALTO is a fallback source of \
+                          layout, and nothing here compares it with ours. With `fallback=loc`, a page \
+                          that the packs don't hold, or whose file from LoC can't be read as words, is a 404, \
+                          as is every such page on a replica without the packs. \
+                          Not version-scoped, but the `ETag` is the file's node, its stamp and the served index version (the engine comes from it); \
+                          for LoC's ALTO it is `loc`, the file's place in the packs and that version.",
             kind: Kind::Plain,
-            keys: Vec::new(),
+            keys: crate::routes::layout::KEYS.to_vec(),
             body: spec::layout(gen).to_value(),
             errors: &[400, 404, 422],
             cache: "public, max-age=86400",
@@ -426,6 +434,14 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             false,
             "Front pages only. Newspapers only: not with `source=congress`.".into(),
             json!({ "type": "string", "enum": ["true", "false", "1", "0"], "default": "false" }),
+        ),
+        "fallback" => query_param(
+            "fallback",
+            false,
+            "`loc`: for a page we hold no stored ALTO of ours for, give the layout from LoC's \
+             ALTO, labelled `loc`, where this replica has the packs."
+                .into(),
+            json!({ "type": "string", "enum": ["loc"] }),
         ),
         "source" if is_page_text(path) => query_param(
             "source",
@@ -638,7 +654,13 @@ fn operation(op: &Op, config: &Config) -> Value {
     if op.path.starts_with("/pages/{doc_id}/") {
         ok_headers.insert(
             "ETag".into(),
-            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version.", "schema": { "type": "string" } }),
+            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version. The layout's ends in a revision of its body, `.l2`, and LoC's ALTO has the file's place in the packs for the first two parts.", "schema": { "type": "string" } }),
+        );
+    }
+    if op.path == "/pages/{doc_id}/layout" {
+        ok_headers.insert(
+            "X-Usnm-Source".into(),
+            json!({ "description": "Whose ALTO the layout is from: `ours`, `merged` for a stored file that is LoC's page with some lines read again by us, or `loc` with `fallback=loc`.", "schema": { "type": "string" } }),
         );
     }
     if is_page_text(op.path) {

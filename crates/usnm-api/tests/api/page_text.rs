@@ -415,13 +415,15 @@ const LOC_ALTO_NO_WORDS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 /// A LoC page that only the packs hold.
-const LOC_ONLY_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-2";
-const NO_WORDS_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-3";
-const PACK: &str = "batch_fixture_ver01.pack";
+pub(crate) const LOC_ONLY_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-2";
+pub(crate) const NO_WORDS_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-3";
+/// A page whose ALTO in the packs isn't ALTO.
+pub(crate) const BROKEN_DOC: &str = "sn99000001_1896-05-04_ed-1_seq-4";
+pub(crate) const PACK: &str = "batch_fixture_ver01.pack";
 
 /// A pack and its index as `usnm-ocr-worker loc-alto-pack` lays them out,
-/// holding LoC's ALTO for the fixture page, a page we never read and a page
-/// with no words. The directory lives as long as the returned guard.
+/// holding LoC's ALTO for the fixture page, a page we never read, a page
+/// with no words and a page whose file isn't ALTO. The directory lives as long as the returned guard.
 fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
     use usnm_store::pack::{self, PackWriter, KIND_LOC_ALTO, KIND_LOC_ALTO_NO_WORDS};
     let dir = tempfile::tempdir().unwrap();
@@ -433,6 +435,7 @@ fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
         (LAYOUT_DOC, KIND_LOC_ALTO, LOC_ALTO),
         (LOC_ONLY_DOC, KIND_LOC_ALTO, LOC_ALTO),
         (NO_WORDS_DOC, KIND_LOC_ALTO_NO_WORDS, LOC_ALTO_NO_WORDS),
+        (BROKEN_DOC, KIND_LOC_ALTO, "<alto><Layout>"),
     ] {
         assert!(w.add(id, kind, body.as_bytes(), 3).unwrap());
     }
@@ -446,7 +449,7 @@ fn loc_packs() -> (Arc<usnm_store::pack::PackIndex>, tempfile::TempDir) {
 
 /// The fixture state with the packs, whose release holds our text for the
 /// fixture page when `engine` is given and LoC's for every page otherwise.
-async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, tempfile::TempDir) {
+pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, tempfile::TempDir) {
     let (index, dir) = loc_packs();
     let mut rd = refdata().await;
     if let Some(engine) = engine {
@@ -845,7 +848,14 @@ async fn a_page_whose_hash_finds_another_pages_entry_is_404_whatever_is_cached()
             .with_alto_store(Arc::new(LocalStore::new(curated_dir())))
             .with_loc_alto(Arc::new(usnm_api::loc_alto::open(&idx).unwrap())),
     );
-    // The first page's words are built and cached.
+    // The first page's layout and words are built and cached.
+    let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "layout?fallback=loc"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let layout_etag = header_str(&headers, header::ETAG).to_owned();
+    for condition in [None, Some(layout_etag.as_str())] {
+        let (status, _, _) = bytes(&s, &uri(OTHER, "layout?fallback=loc"), condition).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "layout {condition:?}");
+    }
     let (status, headers, _) = bytes(&s, &uri(LOC_ONLY_DOC, "words?source=loc"), None).await;
     assert_eq!(status, StatusCode::OK);
     let etag = header_str(&headers, header::ETAG).to_owned();
