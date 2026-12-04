@@ -34,6 +34,17 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Where jobs run. Pushes, manual runs and pull requests from branches of this repository use
+  # the on-prem runners (home-infra docs/lab.md, "GitHub Actions runners on the R640s"); a fork's
+  # pull request stays on GitHub's runners. All of the account's repositories share one
+  # GitHub-hosted concurrency limit, which this workflow used to fill on its own.
+  #   usnm-rust:  one per CT, with sudo and Rust: Rust builds and jobs that apt-get.
+  #   usnm-light: two per CT, no sudo, no Rust: short Python, Node and shell checks. The Debian
+  #               packages they need (php-cli, shellcheck, chromium, ...) are installed on the CT.
+  # A job stays on GitHub when it needs Docker or podman, or holds deploy or release credentials;
+  # each says why. The runs-on line is only routing: each runner's job-started hook refuses fork
+  # pull requests and other repositories itself.
+  #
   # What each job checks, when it runs, how long it takes and which ones a pull request
   # needs green: docs/guides/development.md, "What CI runs".
   #
@@ -41,7 +52,7 @@ jobs:
   # skipped, so an infra-only fix doesn't wait on Rust, web and image builds.
   changes:
     name: changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.f.outputs.rust }}
       quickwit: ${{ steps.f.outputs.quickwit }}
@@ -131,6 +142,7 @@ jobs:
     name: queue (PostgreSQL + pgmq, live)
     needs: changes
     if: needs.changes.outputs.queue == 'true'
+    # GitHub-hosted: Docker: the PostgreSQL + pgmq fixture is a container (scripts/onprem/queue/ci-fixture.sh).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -161,6 +173,7 @@ jobs:
     name: contrib-compute (xml, shell, bicep)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
+    # GitHub-hosted: Docker: the MySQL service container.
     runs-on: ubuntu-latest
     services:
       mysql:
@@ -285,7 +298,7 @@ jobs:
     name: boinc pages (php lint)
     needs: changes
     if: needs.changes.outputs.boinc_pages == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -297,6 +310,7 @@ jobs:
     name: BOINC actual database TLS (private disposable fixture)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
+    # GitHub-hosted: Docker: builds and runs the database fixture image.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -312,6 +326,7 @@ jobs:
     name: BOINC actual database TLS (private MySQL 8.4)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
+    # GitHub-hosted: Docker: runs MySQL 8.4 in a container.
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -326,6 +341,7 @@ jobs:
     name: BOINC stable node client (EL9 build, no host installation)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
+    # GitHub-hosted: Docker: builds the client in an EL9 container and loads it on EL10.
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -367,6 +383,7 @@ jobs:
     name: contrib-compute (server and bridge images)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
+    # GitHub-hosted: Docker: BuildKit image builds.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -435,7 +452,7 @@ jobs:
     name: page language samples
     needs: changes
     if: needs.changes.outputs.page_language == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -452,7 +469,7 @@ jobs:
     name: edge (fallback worker tests)
     needs: changes
     if: needs.changes.outputs.edge == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -469,7 +486,8 @@ jobs:
       - run: shellcheck -x -S warning edge/fallback-worker/deploy.sh edge/fallback-worker/drift.sh
 
   # check.usnewsmap.com (edge/check, #1620): the Worker's and page layout's node:test tests
-  # (layout.test.mjs needs Chrome, which the runner has, and fails without it since CI is set),
+  # (layout.test.mjs needs Chrome, which GitHub's runner has and the on-prem ones have as Debian's
+  # chromium, and fails without it since CI is set),
   # the language configurations, a Wrangler dry-run build of what deploy.sh ships, shellcheck of
   # its scripts and the task-building tools' unit tests. check-site-deploy.yml deploys it after
   # this workflow passes on main.
@@ -477,7 +495,7 @@ jobs:
     name: check site (check.usnewsmap.com)
     needs: changes
     if: needs.changes.outputs.check == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -495,6 +513,8 @@ jobs:
       - run: shellcheck -x -S warning edge/check/*.sh edge/check/dev/*.sh edge/check/backup/backup.sh
       - run: python3 -m py_compile edge/check/tools/*.py edge/check/dev/*.py
       - run: |
+          # The on-prem runners have python3-pil installed and no sudo.
+          /usr/bin/python3 -c 'import PIL' 2> /dev/null && exit 0
           for attempt in 1 2 3; do
             sudo apt-get -o Acquire::Retries=3 update -qq \
               && sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3-pil && break
@@ -508,7 +528,7 @@ jobs:
     name: quickwit (${{ matrix.suite }})
     needs: changes
     if: needs.changes.outputs.quickwit == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -574,7 +594,7 @@ jobs:
     name: quickwit (parity, ingest release)
     needs: [changes, quickwit-tests]
     if: always() && needs.changes.outputs.quickwit == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: All selected isolated suites must pass
         env:
@@ -585,7 +605,7 @@ jobs:
     name: fixtures are reproducible
     needs: changes
     if: needs.changes.outputs.fixtures == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -597,7 +617,7 @@ jobs:
     name: ops data (version snapshots, index history)
     needs: changes
     if: needs.changes.outputs.ops == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -620,6 +640,7 @@ jobs:
     name: container image (${{ matrix.image }})
     needs: changes
     if: needs.changes.outputs.image == 'true'
+    # GitHub-hosted: Docker: BuildKit image builds and container smoke tests.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -689,7 +710,7 @@ jobs:
     name: container image builds
     needs: [changes, image-tests]
     if: always() && needs.changes.outputs.image == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: All image builds and smoke tests must pass
         env:
@@ -702,6 +723,7 @@ jobs:
     name: ocr worker (EL9 build, glibc)
     needs: changes
     if: needs.changes.outputs.ocr_worker == 'true' || needs.changes.outputs.ocr_dash == 'true'
+    # GitHub-hosted: Docker: the job runs in an AlmaLinux 9 container.
     runs-on: ubuntu-latest
     env:
       # A pull request that changes only the dashboard builds only the
@@ -765,6 +787,7 @@ jobs:
     if: >-
       needs.changes.outputs.ocr_worker == 'true'
       || (needs.changes.outputs.ocr_dash == 'true' && github.event_name != 'pull_request')
+    # GitHub-hosted: Docker and podman: runs the worker on AlmaLinux 10 and builds the Tesseract image.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -838,7 +861,7 @@ jobs:
     # Skipped, like the other aggregates, when `changes` fails or never gets a runner: that
     # required check already blocks the merge, and this one would only repeat it (#1585).
     if: always() && needs.changes.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Every applicable worker and BOINC check must pass
         env:
@@ -897,6 +920,7 @@ jobs:
       always() && (needs.changes.outputs.ocr_worker == 'true' || needs.changes.outputs.ocr_dash == 'true')
       && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # GitHub-hosted: Publishes a release with write and attestation tokens, so it stays off-prem.
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -948,7 +972,7 @@ jobs:
   # Docker Hub base images are pulled from their GHCR copies (scripts/ci/base-images.sh).
   private-addresses:
     name: no private addresses
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -968,11 +992,18 @@ jobs:
     # The OCR gold steps follow `ocr_gold`.
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # actions/setup-python has no Debian builds; the on-prem runners use Debian 13's Python in a
+      # venv, so pip installs land in this job's temp directory, not the runner's home.
+      - name: Python venv (on-prem runners)
+        if: runner.environment == 'self-hosted'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Install Bicep
         if: needs.changes.outputs.infra == 'true'
         run: scripts/ci/install-bicep.sh
@@ -1094,7 +1125,7 @@ jobs:
     name: script tests (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.infra == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1104,8 +1135,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment == 'github-hosted'
         with:
           python-version: "3.12"
+      # actions/setup-python has no Debian builds; the on-prem runners use Debian 13's Python in a
+      # venv, so pip installs land in this job's temp directory, not the runner's home.
+      - name: Python venv (on-prem runners)
+        if: runner.environment == 'self-hosted'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Install pinned picture evaluation dependency
         run: python -m pip install -r scripts/pictures/requirements.txt
       - name: Install pinned Bicep for ARM contract tests
@@ -1126,7 +1165,7 @@ jobs:
     name: infra (bicep lint, build)
     needs: [changes, infra-checks, script-tests]
     if: always() && needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Configuration and all relevant script shards must pass
         env:
@@ -1145,7 +1184,7 @@ jobs:
     name: web (lint, typecheck, test, build)
     needs: changes
     if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: web
@@ -1171,7 +1210,7 @@ jobs:
     name: markdown (format)
     needs: changes
     if: needs.changes.outputs.markdown == 'true' && needs.changes.outputs.web != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: web
@@ -1188,7 +1227,7 @@ jobs:
     name: web end-to-end (Playwright + axe)
     needs: changes
     if: needs.changes.outputs.e2e == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1240,7 +1279,7 @@ jobs:
     if: >-
       needs.changes.outputs.provision == 'true'
       && github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     permissions: {}
     steps:
       - name: Ask for a provision
@@ -1280,6 +1319,7 @@ jobs:
       matrix:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
+    # GitHub-hosted: Deploys: Azure OIDC sign-in and registry pushes, kept off-prem.
     runs-on: ubuntu-latest
     # id-token: the Azure sign-in below uses OIDC, so no secret is stored;
     # the API image's attestation step needs it too, for its Sigstore
@@ -1410,6 +1450,7 @@ jobs:
       matrix:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
+    # GitHub-hosted: Deploys: Azure OIDC sign-in, kept off-prem.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1471,6 +1512,7 @@ jobs:
       matrix:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
+    # GitHub-hosted: Holds deploy credentials (Azure OIDC), kept off-prem.
     runs-on: ubuntu-latest
     permissions:
       contents: write
