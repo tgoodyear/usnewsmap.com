@@ -17,6 +17,7 @@
 //! hosts and limits all come from the caller's options and the policies.
 
 mod budget;
+pub mod command;
 mod daily;
 mod engine;
 mod job;

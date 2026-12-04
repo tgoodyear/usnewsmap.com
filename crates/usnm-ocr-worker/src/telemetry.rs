@@ -16,14 +16,16 @@ pub const SERVICE: usnm_telemetry::Service = usnm_telemetry::Service {
 };
 
 /// Install logging and, if the connection string is set, the exporters,
-/// reporting as `node`. Without it, logs go to stdout only. Call
+/// reporting as `node`. Without it, logs only. They go to stdout, or to stderr
+/// when `log_to_stderr` is set, for a command whose stdout is its result. Call
 /// [`Telemetry::shutdown`] before the process exits.
-pub fn init(node: Option<&str>) -> Telemetry {
+pub fn init(node: Option<&str>, log_to_stderr: bool) -> Telemetry {
     usnm_telemetry::init_with(
         SERVICE,
         usnm_telemetry::Options {
             instance: node.map(str::to_owned),
             page_views: false,
+            log_to_stderr,
         },
     )
 }
@@ -134,7 +136,7 @@ mod tests {
             eprintln!("{CONNECTION_STRING_VAR} is set; skipping");
             return;
         }
-        let t = init(Some("nuc1"));
+        let t = init(Some("nuc1"), false);
         assert!(!t.is_on());
         let m = Metrics::global();
         m.pages_done

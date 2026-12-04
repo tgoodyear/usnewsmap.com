@@ -254,7 +254,9 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         return;
     };
     let queue = unique("queue");
-    let dir = PathBuf::from("/nowhere");
+    // A claim makes a job's destination directory, so the root is one that can hold it.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().canonicalize().unwrap();
     let url = "http://127.0.0.1:9/x";
     let jobs = [
         new_job("a.bin", &dir, url, b"a", 0),
@@ -290,6 +292,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let one = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
     let two = PgJobs::new(Arc::clone(&service), &queue, "two", opts.clone());
@@ -370,6 +373,7 @@ async fn pg_fetch_jobs_are_claimed_once_in_order_and_settled() {
         lease: Duration::from_secs(3),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let heir = PgJobs::new(Arc::clone(&service), &queue, "heir", quick.clone());
     assert_eq!(two.heartbeat().await.unwrap(), Vec::<PathBuf>::new());
@@ -437,7 +441,8 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
         return;
     };
     let queue = unique("queue");
-    let (dir, url) = (PathBuf::from("/nowhere"), "http://127.0.0.1:9/x");
+    let root = tempfile::tempdir().unwrap();
+    let (dir, url) = (root.path().canonicalize().unwrap(), "http://127.0.0.1:9/x");
     let mut once = new_job("in.bin", &dir, url, b"a", 0);
     once.max_attempts = 1;
     let out = new_job("out.bin", Path::new("/elsewhere"), url, b"b", 5);
@@ -504,6 +509,7 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
         lease: Duration::from_secs(600),
         retry_after: Duration::ZERO,
         dest_roots: vec![dir.clone()],
+        ..QueueOptions::default()
     };
     let store = PgJobs::new(Arc::clone(&service), &queue, "one", opts.clone());
     let claimed = store.claim().await.unwrap().unwrap();
@@ -717,6 +723,7 @@ async fn pg_fetch_a_run_works_through_the_queue() {
                     lease: Duration::from_secs(600),
                     retry_after: Duration::ZERO,
                     dest_roots: vec![out.clone()],
+                    ..QueueOptions::default()
                 },
             ));
             let waiting = store.waiting().await.unwrap();
@@ -786,4 +793,219 @@ async fn pg_fetch_a_run_works_through_the_queue() {
     assert_eq!((state.as_str(), attempts), ("queued", 1));
     assert!(error.unwrap().contains("bad.bin"));
     assert!(!out.join("bad.bin").exists());
+}
+
+/// A pass's options for the stand-in server's files under `dir`.
+fn a_pass(queue: &str, egress: &str, owner: &str, dir: &Path) -> command::Pass {
+    // Neither directory exists yet: a first pass on a new host makes them. The partials are
+    // under the destination root, as the README has them.
+    let (out, part) = (dir.join("out"), dir.join("out/.part"));
+    command::Pass {
+        queue: queue.to_owned(),
+        egress: egress.to_owned(),
+        owner: owner.to_owned(),
+        claims: QueueOptions {
+            lease: Duration::from_secs(600),
+            retry_after: Duration::ZERO,
+            dest_roots: vec![out.clone()],
+            ..QueueOptions::default()
+        },
+        run: run::RunOptions {
+            part_dir: part,
+            out,
+            workers: 2,
+            run_for: Duration::from_secs(60),
+            min_free_bytes: 0,
+            limit: None,
+            max_checksum_failures: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn pg_fetch_command_adds_from_a_file_runs_a_pass_and_reports() {
+    let Some((service, producer)) = dbs() else {
+        return;
+    };
+    let s = StandIn::start().await;
+    let root = s.iiif_root().trim_end_matches("/iiif/").to_owned();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let (queue, egress) = (unique("queue"), unique("egress"));
+    s.put("/files/one.bin", b"first file".to_vec());
+    s.put("/files/two.bin", b"second file".to_vec());
+    s.put("/files/three.bin", b"third file".to_vec());
+
+    // One line is only a URL, one says everything, one is for a file that isn't there. One
+    // goes to a directory nothing has made, and one would go among the partial downloads.
+    let text = format!(
+        "# a batch\n{root}/files/one.bin\n\n{}\n{root}/files/gone.bin\n{}\n{}\n",
+        serde_json::json!({
+            "sources": [format!("{root}/files/two.bin")],
+            "name": "second.bin",
+            "size": 11,
+            "sha256": sha(b"second file"),
+            "priority": 5,
+        }),
+        serde_json::json!({
+            "sources": [format!("{root}/files/three.bin")],
+            "dest": out.join("deep/new/three.bin"),
+        }),
+        serde_json::json!({
+            "sources": [format!("{root}/files/three.bin")],
+            "name": "sneak.bin",
+            "dest": command::partials_dir(&out.join(".part"), &queue).join("one.bin.part"),
+        }),
+    );
+    let defaults = command::Defaults {
+        dest_dir: Some(out.clone()),
+        max_bytes: Some(1000),
+        priority: 0,
+        requested_by: "test".into(),
+        batch: Some("first".into()),
+        max_attempts: 1,
+    };
+    let jobs = command::parse_jobs(&text, &defaults).unwrap();
+    let added = command::add(&producer, &queue, &jobs).await.unwrap();
+    assert_eq!((added.listed, added.added, added.already_there), (5, 5, 0));
+    // The same file again adds nothing.
+    let again = command::add(&producer, &queue, &jobs).await.unwrap();
+    assert_eq!((again.added, again.already_there), (0, 5));
+
+    let before = command::status(&service, &queue).await.unwrap();
+    assert_eq!((before.total.queued, before.waiting), (5, 5));
+    assert_eq!(before.total.bytes_left, 1000 + 11 + 1000 + 1000 + 1000);
+    assert_eq!(before.last_run, None);
+    let quiet = command::AlertOptions {
+        queue: queue.clone(),
+        egress: Some(egress.clone()),
+        stalled_after: Duration::from_secs(3600),
+    };
+    assert_eq!(command::alerts(&service, &quiet).await.unwrap(), []);
+    // Nothing has worked through it: with no patience at all, that is a stalled queue.
+    let impatient = command::AlertOptions {
+        stalled_after: Duration::ZERO,
+        ..quiet.clone()
+    };
+    let found = command::alerts(&service, &impatient).await.unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        (found[0].kind, found[0].subject.as_str()),
+        ("stalled", &*queue)
+    );
+    assert!(found[0].detail.contains("no pass has ever run"));
+
+    let p = policy(
+        "standin",
+        "requests_per_minute = 60000\nattempts = 1\ndaily_byte_budget = 1000000\n",
+    );
+    let (_keep, stop) = watch::channel(false);
+    let status = command::pass(
+        Arc::clone(&service),
+        Policies::new(vec![p]).unwrap(),
+        a_pass(&queue, &egress, "fetcher-one", dir.path()),
+        stop,
+    )
+    .await
+    .unwrap();
+    assert_eq!((status.archives, status.fetched_this_run), (5, 3));
+    // The byte total is the jobs' listed sizes, as `status` gave them before the pass.
+    assert_eq!(status.bytes_total, 1000 + 11 + 1000 + 1000 + 1000);
+    // Partials went under the queue's own directory, not beside another queue's.
+    let partials = command::partials_dir(&out.join(".part"), &queue);
+    assert!(partials.is_dir());
+    // The pass made the directory a job named, and wrote nothing among the partials.
+    assert_eq!(
+        std::fs::read(out.join("deep/new/three.bin")).unwrap(),
+        b"third file"
+    );
+    assert!(!partials.join("one.bin.part").exists());
+    let (state, attempts, error) = state_of(&service, &queue, "sneak.bin").await;
+    assert_eq!((state.as_str(), attempts), ("exhausted", 0));
+    assert!(error.unwrap().contains("inside a directory it reserves"));
+    assert_eq!(s.hits("/files/three.bin"), 1);
+    assert_eq!(std::fs::read(out.join("one.bin")).unwrap(), b"first file");
+    assert_eq!(
+        std::fs::read(out.join("second.bin")).unwrap(),
+        b"second file"
+    );
+    assert_eq!(s.hits("/files/one.bin"), 1);
+
+    let after = command::status(&service, &queue).await.unwrap();
+    assert_eq!(
+        (after.total.done, after.total.exhausted, after.total.queued),
+        (3, 2, 0)
+    );
+    assert_eq!(
+        (after.waiting, after.total.bytes_fetched),
+        (0, 10 + 11 + 10)
+    );
+    assert_eq!(after.batches.keys().collect::<Vec<_>>(), ["first"]);
+    assert_eq!(after.batches["first"], after.total);
+    let last = after.last_run.expect("the pass wrote its status");
+    assert_eq!(last.owner, "fetcher-one");
+    assert_eq!(last.status["fetched_this_run"], 3);
+    // The job that used up its one try and the refused one are all there is to look at; a
+    // reader's role sees them.
+    let found = command::alerts(&producer, &impatient).await.unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].kind, "exhausted");
+    let detail = &found[0].detail;
+    assert!(
+        detail.starts_with("2 job(s) used up their tries: "),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("gone.bin") && detail.contains("sneak.bin"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn pg_fetch_alerts_name_slowed_budgets_and_checksum_failures() {
+    let Some((service, _)) = dbs() else { return };
+    let (queue, egress) = (unique("queue"), unique("egress"));
+    let p = policy("standin", "requests_per_minute = 60000\n");
+    let budgets = PgBudgets::new(Arc::clone(&service), &egress);
+    let budget = budgets.of(&p);
+    budget.slow_down("test: 429 from the host").await;
+    let store = PgJobs::new(Arc::clone(&service), &queue, "one", QueueOptions::default());
+    let bad = new_job(
+        "bad.bin",
+        Path::new("/tmp"),
+        "http://127.0.0.1/bad.bin",
+        b"bad",
+        0,
+    )
+    .job;
+    store
+        .checksum_failed(&bad, "size 3, listed 4")
+        .await
+        .unwrap();
+
+    let o = command::AlertOptions {
+        queue: queue.clone(),
+        egress: Some(egress.clone()),
+        stalled_after: Duration::from_secs(3600),
+    };
+    let found = command::alerts(&service, &o).await.unwrap();
+    let kinds: Vec<_> = found.iter().map(|a| a.kind).collect();
+    assert_eq!(kinds, ["slowed", "checksum_failures"], "{found:?}");
+    assert_eq!(found[0].subject, format!("{egress}/standin"));
+    assert!(found[0].detail.contains("429 from the host"));
+    assert!(found[1].detail.starts_with("1 download(s)"));
+    assert_eq!(
+        command::status(&service, &queue)
+            .await
+            .unwrap()
+            .checksum_failures,
+        1
+    );
+    // Another egress's budget isn't this one's alert.
+    let other = command::AlertOptions {
+        egress: Some(unique("other")),
+        queue: unique("empty"),
+        ..o
+    };
+    assert_eq!(command::alerts(&service, &other).await.unwrap(), []);
 }

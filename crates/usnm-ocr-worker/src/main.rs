@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use usnm_ocr_worker::cache::CachedScans;
 use usnm_ocr_worker::contract::{ContractEngine, ContractOptions, Launch};
 use usnm_ocr_worker::engine::{Engine, Limits, Remote, Runner, Tesseract, TesseractOptions};
+use usnm_ocr_worker::fetcher;
 use usnm_ocr_worker::loc::global::NotStarted;
 use usnm_ocr_worker::loc::{ImageSize, LocClient, LocConfig, STORAGE_SERVICE_ROOT};
 use usnm_ocr_worker::message::{OcrMessage, Reason};
@@ -608,6 +609,12 @@ enum Command {
         #[arg(long)]
         unchecked_rights: bool,
     },
+    /// The fetch queue in PostgreSQL (#1413): add jobs, work through them for one pass, and
+    /// report how the queue stands. No other command uses it yet.
+    Fetch {
+        #[command(subcommand)]
+        command: FetchCommand,
+    },
     /// LoC's own text of pages a bulk OCR archive lacks, a page at a time from loc.gov's item
     /// API, inside the host's global LoC budget (#1419).
     LocText {
@@ -880,6 +887,67 @@ mod cli_tests {
     }
 
     #[test]
+    fn fetch_commands_parse_with_their_defaults() {
+        let _env = env_lock();
+        let parse = |args: &[&str]| {
+            let all = ["usnm-ocr-worker", "fetch"].iter().chain(args);
+            match Cli::try_parse_from(all).map(|c| c.command) {
+                Ok(Command::Fetch { command }) => Ok(command),
+                Ok(_) => panic!("not the fetch command"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let at = ["--db", "postgres://db.example/q", "--queue", "q"];
+        let with = |first: &[&'static str]| [first, &at[..]].concat();
+        match parse(&with(&["alerts"])).unwrap() {
+            FetchCommand::Alerts {
+                at,
+                egress,
+                stalled_mins,
+            } => {
+                assert_eq!((at.queue.as_str(), egress), ("q", None));
+                assert_eq!(stalled_mins, 360);
+            }
+            _ => panic!("not alerts"),
+        }
+        assert!(matches!(
+            parse(&with(&["status"])).unwrap(),
+            FetchCommand::Status { .. }
+        ));
+        // Who asked is never assumed, and a job gets at least one try.
+        let add = with(&["add", "--urls-file", "jobs.txt"]);
+        assert!(parse(&add).unwrap_err().contains("--requested-by"));
+        let add = [&add[..], &["--requested-by", "me"]].concat();
+        assert!(matches!(
+            parse(&add).unwrap(),
+            FetchCommand::Add {
+                max_attempts: 5,
+                priority: 0,
+                dry_run: false,
+                ..
+            }
+        ));
+        assert!(parse(&[&add[..], &["--max-attempts", "0"]].concat()).is_err());
+        // A pass names its egress and itself.
+        let run = with(&["run", "--part-dir", "/p", "--out", "/o"]);
+        assert!(parse(&run).is_err());
+        let run = [&run[..], &["--egress", "home", "--owner", "one"]].concat();
+        // Where it may write is never assumed either.
+        assert!(parse(&run).unwrap_err().contains("--dest-root"));
+        let run = [&run[..], &["--dest-root", "/o/a", "--dest-root", "/o/b"]].concat();
+        assert!(matches!(
+            parse(&run).unwrap(),
+            FetchCommand::Run {
+                workers: 2,
+                lease_mins: 15,
+                retry_mins: 60,
+                limit: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn run_metadata_flag_and_environment_are_opt_in() {
         let _env = env_lock();
         const NAME: &str = "USNM_OCR_RUN_METADATA_DIR";
@@ -1084,6 +1152,124 @@ enum EnginesCommand {
     },
 }
 
+/// Which queue, in which database.
+#[derive(Debug, clap::Args)]
+struct FetchQueue {
+    /// The database: `postgres://host:port/dbname?user=...&sslcert=...&sslkey=...&sslrootcert=...`.
+    #[arg(long, env = "USNM_FETCH_DB")]
+    db: String,
+    /// The queue's name.
+    #[arg(long, env = "USNM_FETCH_QUEUE")]
+    queue: String,
+}
+
+#[derive(Debug, Subcommand)]
+enum FetchCommand {
+    /// Add the jobs a file lists; ones the queue already has are left as they are. Prints the
+    /// counts as JSON. Needs the `fetch_producer` role. Asks no outside host anything.
+    Add {
+        #[command(flatten)]
+        at: FetchQueue,
+        /// One job a line: a URL, or a JSON object with `sources` (URLs for the same bytes,
+        /// in preference order) and any of `name`, `size`, `sha256`, `dest` and `priority`.
+        /// Blank lines and lines starting with `#` are skipped.
+        #[arg(long)]
+        urls_file: PathBuf,
+        /// Where a job with no `dest` goes, under its name. Absolute.
+        #[arg(long)]
+        dest_dir: Option<PathBuf>,
+        /// The most a job with no `size` may be, in bytes.
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Higher goes first.
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        priority: i32,
+        /// Who wants these.
+        #[arg(long)]
+        requested_by: String,
+        /// What these belong to, for progress by batch.
+        #[arg(long)]
+        batch: Option<String>,
+        /// Failed tries before a job is left for an operator.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        max_attempts: u32,
+        /// Read the file and print what would be added, without touching the database.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Work through the queue for one pass, inside each host's policy and its budget in the
+    /// database. Prints the pass's status as JSON. Needs the `fetch_service` role.
+    Run {
+        #[command(flatten)]
+        at: FetchQueue,
+        /// A name for the address requests leave from; budgets are kept per egress.
+        #[arg(long, env = "USNM_FETCH_EGRESS")]
+        egress: String,
+        /// This fetcher's name, for its claims. No two running fetchers may share one.
+        #[arg(long, env = "USNM_FETCH_OWNER")]
+        owner: String,
+        /// A directory of host policies (one `<name>.toml` each), instead of the built-in ones.
+        #[arg(long, env = "USNM_FETCH_POLICIES")]
+        policies: Option<PathBuf>,
+        /// Where partial downloads go: an absolute path on the destinations' filesystem.
+        /// Each queue gets a directory of its own under it, and no job may write in it.
+        #[arg(long, env = "USNM_FETCH_PART_DIR")]
+        part_dir: PathBuf,
+        /// The filesystem `--min-free-gb` is measured on.
+        #[arg(long, env = "USNM_FETCH_OUT")]
+        out: PathBuf,
+        /// A directory this fetcher may write under, as an absolute path; give it once for
+        /// each. A job whose
+        /// destination is under none is left exhausted, unfetched: whoever adds jobs names
+        /// their destinations, and this is what keeps them inside the fetcher's own directories.
+        #[arg(
+            long = "dest-root",
+            env = "USNM_FETCH_DEST_ROOTS",
+            value_delimiter = ',',
+            required = true
+        )]
+        dest_roots: Vec<PathBuf>,
+        #[arg(long, env = "USNM_FETCH_WORKERS", default_value_t = 2)]
+        workers: usize,
+        /// Stop starting jobs after this many hours.
+        #[arg(long, env = "USNM_FETCH_MAX_HOURS", default_value_t = 20.0)]
+        max_hours: f64,
+        /// Keep at least this many GB free.
+        #[arg(long, env = "USNM_FETCH_MIN_FREE_GB", default_value_t = 50)]
+        min_free_gb: u64,
+        /// At most this many files fetched this pass.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Stop, and refuse to start, at this many uncleared verification failures.
+        #[arg(long, env = "USNM_FETCH_MAX_CHECKSUM_FAILURES")]
+        max_checksum_failures: Option<u64>,
+        /// A claim not renewed for this long may be taken by another fetcher.
+        #[arg(long, env = "USNM_FETCH_LEASE_MINS", default_value_t = 15)]
+        lease_mins: u64,
+        /// How long a failed job waits before its next try.
+        #[arg(long, env = "USNM_FETCH_RETRY_MINS", default_value_t = 60)]
+        retry_mins: u64,
+    },
+    /// How the queue stands, as JSON: jobs by state and batch, and the latest pass. Reads only.
+    Status {
+        #[command(flatten)]
+        at: FetchQueue,
+    },
+    /// What needs an operator, as a JSON array: a slowed budget, jobs that used up their
+    /// tries, uncleared verification failures, a stalled queue. Exits 2 when there is any.
+    /// Reads only.
+    Alerts {
+        #[command(flatten)]
+        at: FetchQueue,
+        /// Only this egress's budgets, instead of every egress's.
+        #[arg(long, env = "USNM_FETCH_EGRESS")]
+        egress: Option<String>,
+        /// Work waiting this long with no status from a fetcher is a stalled queue.
+        #[arg(long, env = "USNM_FETCH_STALLED_MINS", default_value_t = 360)]
+        stalled_mins: u64,
+    },
+}
+
 #[derive(Subcommand)]
 enum LocTextCommand {
     /// Queue the batch's pages its curated counts have no page of on their title-day, planned
@@ -1270,7 +1456,9 @@ async fn main() -> std::process::ExitCode {
         Command::Run { node_id, .. } if check_node_id(node_id).is_ok() => Some(node_id.as_str()),
         _ => None,
     };
-    let telemetry = telemetry::init(node);
+    // A `fetch` command's stdout is one JSON value, its result: its log goes to stderr.
+    let log_to_stderr = matches!(&cli.command, Command::Fetch { .. });
+    let telemetry = telemetry::init(node, log_to_stderr);
     let not_started = not_started_code(&cli.command);
     let result = command(cli).await;
     let code = match &result {
@@ -1279,6 +1467,11 @@ async fn main() -> std::process::ExitCode {
         Err(e) if e.downcast_ref::<NotStarted>().is_some() => {
             tracing::info!("{e}");
             std::process::ExitCode::from(not_started)
+        }
+        // `fetch alerts` found some: its output says which.
+        Err(e) if e.downcast_ref::<fetcher::command::Raised>().is_some() => {
+            tracing::info!("{e}");
+            std::process::ExitCode::from(2)
         }
         Err(e) => {
             tracing::info_span!("ocr_worker_exit")
@@ -1299,6 +1492,136 @@ fn not_started_code(command: &Command) -> u8 {
     match command {
         Command::Prefetch { .. } => 75,
         _ => 0,
+    }
+}
+
+/// The `fetch` subcommand: the queue in PostgreSQL (#1413).
+async fn fetch(command: FetchCommand) -> anyhow::Result<()> {
+    use fetcher::command as queue;
+    let mins = |m: u64| Duration::from_secs(m.saturating_mul(60));
+    match command {
+        FetchCommand::Add {
+            at,
+            urls_file,
+            dest_dir,
+            max_bytes,
+            priority,
+            requested_by,
+            batch,
+            max_attempts,
+            dry_run,
+        } => {
+            let text = tokio::fs::read_to_string(&urls_file)
+                .await
+                .with_context(|| urls_file.display().to_string())?;
+            let jobs = queue::parse_jobs(
+                &text,
+                &queue::Defaults {
+                    dest_dir,
+                    max_bytes,
+                    priority,
+                    requested_by,
+                    batch,
+                    max_attempts,
+                },
+            )
+            .with_context(|| urls_file.display().to_string())?;
+            if dry_run {
+                let listed: Vec<_> = jobs
+                    .iter()
+                    .map(|j| {
+                        serde_json::json!({
+                            "name": j.job.name,
+                            "size": j.job.size,
+                            "sha256": j.job.sha256,
+                            "dest": j.job.dest,
+                            "sources": j.job.sources,
+                            "priority": j.priority,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&listed)?);
+                return Ok(());
+            }
+            let added = queue::add(&fetcher::Db::new(&at.db)?, &at.queue, &jobs).await?;
+            println!("{}", serde_json::to_string(&added)?);
+            Ok(())
+        }
+        FetchCommand::Run {
+            at,
+            egress,
+            owner,
+            policies,
+            part_dir,
+            out,
+            dest_roots,
+            workers,
+            max_hours,
+            min_free_gb,
+            limit,
+            max_checksum_failures,
+            lease_mins,
+            retry_mins,
+        } => {
+            let policies = match policies {
+                Some(dir) => fetcher::Policies::load_dir(&dir)?,
+                None => fetcher::Policies::builtin(),
+            };
+            let status = queue::pass(
+                Arc::new(fetcher::Db::new(&at.db)?),
+                policies,
+                queue::Pass {
+                    queue: at.queue,
+                    egress,
+                    owner,
+                    claims: fetcher::QueueOptions {
+                        lease: mins(lease_mins.max(1)),
+                        retry_after: mins(retry_mins),
+                        dest_roots,
+                        ..fetcher::QueueOptions::default()
+                    },
+                    run: fetcher::run::RunOptions {
+                        part_dir,
+                        out,
+                        workers: workers.max(1),
+                        run_for: Duration::from_secs_f64(max_hours.clamp(0.0, 8760.0) * 3600.0),
+                        min_free_bytes: min_free_gb.saturating_mul(1_000_000_000),
+                        limit,
+                        max_checksum_failures,
+                    },
+                },
+                stop_signal(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&status)?);
+            Ok(())
+        }
+        FetchCommand::Status { at } => {
+            let status = queue::status(&fetcher::Db::new(&at.db)?, &at.queue).await?;
+            println!("{}", serde_json::to_string(&status)?);
+            Ok(())
+        }
+        FetchCommand::Alerts {
+            at,
+            egress,
+            stalled_mins,
+        } => {
+            let alerts = queue::alerts(
+                &fetcher::Db::new(&at.db)?,
+                &queue::AlertOptions {
+                    queue: at.queue,
+                    egress,
+                    stalled_after: mins(stalled_mins),
+                },
+            )
+            .await?;
+            println!("{}", serde_json::to_string(&alerts)?);
+            if alerts.is_empty() {
+                Ok(())
+            } else {
+                Err(queue::Raised(alerts.len()).into())
+            }
+        }
     }
 }
 
@@ -1750,6 +2073,7 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             println!("{}", serde_json::to_string(&status)?);
             Ok(())
         }
+        Command::Fetch { command } => fetch(command).await,
         Command::LocText {
             command:
                 LocTextCommand::Enqueue {
