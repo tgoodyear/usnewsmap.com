@@ -464,6 +464,22 @@ async fn pg_fetch_a_producer_adds_and_requeues_jobs_and_changes_nothing_else() {
             .await;
         assert!(refused.is_err(), "{dest}");
     }
+    // Nor sources with an element that isn't a string: the fetcher reads a list of URLs.
+    for sources in [
+        "[null]",
+        "[1]",
+        "[\"http://127.0.0.1:9/x\", null]",
+        "[[\"http://127.0.0.1:9/x\"]]",
+    ] {
+        let refused = as_producer
+            .execute(
+                "INSERT INTO usnm_fetch.jobs(queue, name, size, dest, sources, requested_by)
+                 VALUES($1, 'bad.bin', 1, '/nowhere/bad.bin', $2::text::jsonb, 'test')",
+                &[&queue, &sources],
+            )
+            .await;
+        assert!(refused.is_err(), "{sources}");
+    }
     // A producer can't add a job that is already claimed or done, and can't change a job's
     // state, claim or result itself.
     for sql in [
