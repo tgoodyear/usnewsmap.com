@@ -352,6 +352,14 @@ class OursReadings(unittest.TestCase):
         export[1] = settled(by_word[7], "loc")
         rep = ow.watch(export, {t["id"]: t for t in tasks}, "qwen-loc-v1")
         self.assertEqual((rep["ours_wins"], rep["ours_wins_far_from_both"], rep["outcomes"]), (1, 0, {"loc": 1, "qwen": 1}))
+        # a bad crop whose LoC reading has a stray @ is a defect, not a Qwen win; a win missing from the build is
+        # counted in ours_wins but not in the share's denominator
+        bad = dict(settled(by_word[7], "qwen"), outcome="bad_crop", a="@ourse", b="relevance")
+        gone = dict(settled(by_word[1], "qwen"), id="it/qwen-loc-v1/elsewhere~1")
+        rep = ow.watch([settled(by_word[1], "qwen"), bad, gone], {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual(rep["outcomes"], {"bad_crop": 1, "qwen": 2})
+        self.assertEqual((rep["ours_wins"], rep["ours_wins_in_build"], rep["tasks_missing_from_build"]), (2, 1, 1))
+        self.assertEqual((rep["ours_wins_far_from_both"], rep["ours_wins_far_from_both_share"], rep["to_check"]), (0, 0.0, []))
 
     def test_bad_readings_files_are_refused(self):
         for rows in ([{"crop_key": "a", "text": "x", "reader": "loc"}],

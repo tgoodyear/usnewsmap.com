@@ -7,11 +7,12 @@ reading although it is far from both other readings, which is where an invented 
 --tasks is the build's tasks.jsonl, which stays on the build host: the export does not carry Tesseract's reading of a
 word (`private.tess_word_text`) or the normalised readings, so they are joined in by task id. A settled task is read
 as en_pick_analysis.verdict reads it: `a` or `b` is a win for that side's reader, and the other outcomes are counted.
+A task settled as `bad_crop` (a build defect) is counted as such before anything else and is never a win.
 
 A settled win for our reading is flagged when our normalised reading differs from both LoC's and Tesseract's by at
 least --far edits (case ignored). Such a word was read by no other reader, so a person should look at its crop
 (`word`, the clip key, under the build's clips/) and say whether it is printed there. In the canary, Qwen made 4 such
-readings in 608 English words and none in 83 Italian ones.
+readings in 608 English words (3 invented real words and 1 misread, Miss as M1) and none in 83 Italian ones.
 """
 import argparse
 import json
@@ -30,13 +31,16 @@ def far(a: str, b: str) -> int:
 
 def watch(export: list, tasks: dict, set_name: str, far_at: int = 3) -> dict:
     rows = [r for r in export if r.get("set") == set_name]
-    out, flagged, missing = Counter(), [], 0
+    out, flagged, missing, matched_wins = Counter(), [], 0, 0
     reader = None
     for r in rows:
-        v = an.verdict(r)
-        if v is None:
+        if not r.get("settled"):
             out["unsettled"] += 1
             continue
+        if r.get("outcome") == "bad_crop":  # checked first: verdict's stray-@ rule must not make a defect a win
+            out["bad_crop"] += 1
+            continue
+        v = an.verdict(r)
         out[v] += 1
         t = tasks.get(r["id"])
         if t is None:
@@ -46,17 +50,19 @@ def watch(export: list, tasks: dict, set_name: str, far_at: int = 3) -> dict:
         reader = p["ours"]["reader"]
         if v != reader:
             continue
+        matched_wins += 1
         n = p["normalised"]
         dl, dt = far(n[reader], n["loc"]), far(n[reader], n["tesseract"])
         if dl >= far_at and dt >= far_at:
             flagged.append({"id": r["id"], "word": t["word"], "ours": n[reader], "loc": n["loc"],
                             "tesseract": n["tesseract"], "edits_from_loc": dl, "edits_from_tesseract": dt})
     settled = sum(v for k, v in out.items() if k != "unsettled")
-    wins = out[reader] if reader else 0
     return {"set": set_name, "reader": reader, "tasks": len(rows), "settled": settled,
             "outcomes": dict(sorted(out.items())), "tasks_missing_from_build": missing,
-            "far": far_at, "ours_wins": wins, "ours_wins_far_from_both": len(flagged),
-            "ours_wins_far_from_both_share": round(len(flagged) / wins, 4) if wins else None,
+            "far": far_at, "ours_wins": out[reader] if reader else 0, "ours_wins_in_build": matched_wins,
+            "ours_wins_far_from_both": len(flagged),
+            # over the wins whose build row was found, the only ones that could be flagged
+            "ours_wins_far_from_both_share": round(len(flagged) / matched_wins, 4) if matched_wins else None,
             "to_check": sorted(flagged, key=lambda f: f["id"])}
 
 
