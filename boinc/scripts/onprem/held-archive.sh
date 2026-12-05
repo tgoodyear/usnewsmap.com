@@ -33,7 +33,7 @@
 #                   [--min-age-hours N] [--max-batches N] [--wait-mins N] [--tool FILE]
 #                   [--check-state-dir DIR]... [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
-#                   [--max-pause-mins N]
+#                   [--max-pause-mins N] [--bridge-unpaused]
 #                   [--skip-if-busy] [--skip-if-idle]
 #
 # --lock-wait-mins N (#2052; default 30, 0 = fail at once) is how long the run waits for another
@@ -88,6 +88,25 @@
 # FIRST_BATCH_PAGES when there is none. A batch that takes longer than N is never cut short; the
 # next one is only smaller. The pages per hour stay about the same: more, shorter batches.
 #
+# --bridge-unpaused (29 Nov 2026; needs --gap-mins) lets the controller go as soon as a batch is
+# dispatched, and runs its bridge step while the plans tick: the gap begins at the bridge, not
+# after it. Only the dispatch changes the controller's state, lease and journals. The bridge
+# step works on the BOINC host's bridge journals and results of jobs the dispatch has already
+# taken out of the hand-off, which no tick reads, under the host's bridge step locks, so it
+# never runs between a tick's own bridge steps. A run that stops between the two leaves the
+# batch dispatched and not bridged, as it always could, and the next run bridges it first,
+# paused. The controller then pauses for the dispatch alone: about 0.3 s a page of the 0.9 s
+# a batch took (29 Nov), so --max-pause-mins sizes batches by the dispatch time.
+# What it costs today: the archive's bridge step holds the BOINC host's step lock and hand-off
+# lock exclusively (onprem-step.sh), and every host step of a tick needs one of them. A tick that
+# meets the bridge fails at that step unless the host or the caller sets a lock wait (the
+# default is 0 s), or waits for the bridge to end. Until those locks are split
+# (docs/boinc/server/host-locking-design.md, L2), the plans get little from the ticks this
+# allows, so the flag is off by default and no unit file sets it.
+# Under --max-minutes the budget still counts the whole batch, bridge included; when it ends
+# after a last batch's bridge, the run ends as it does in a gap ("budget_ended": true, no
+# closing dry run), with the controller already running.
+#
 # --max-minutes N (default 0, no limit) is a budget for the whole run. No further batch starts
 # once the run is N minutes old, or when what is left cannot cover a typical batch: the longest
 # batch this run has taken, or --batch-mins N (default 10) until it has run one. A wait on the
@@ -136,7 +155,7 @@ CONFIG=/etc/usnm/boinc-priority-controller.json
 STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
-PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
+PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0 BRIDGE_UNPAUSED=false
 SKIP_IF_IDLE=false
 # The most the --skip-if-idle dry run may take, in seconds (the variable is for tests).
 IDLE_CHECK_SECS=${USNM_HELD_ARCHIVE_IDLE_CHECK_SECS:-600}
@@ -162,6 +181,7 @@ while [ $# -gt 0 ]; do
     --gap-mins) [ $# -ge 2 ] || usage; GAP_MINS=$2; shift 2 ;;
     --max-minutes) [ $# -ge 2 ] || usage; MAX_MINUTES=$2; shift 2 ;;
     --pre-batch-tick) PRE_TICK=true; shift ;;
+    --bridge-unpaused) BRIDGE_UNPAUSED=true; shift ;;
     --batch-mins) [ $# -ge 2 ] || usage; BATCH_MINS=$2; shift 2 ;;
     --skip-if-busy) SKIP_IF_BUSY=true; shift ;;
     --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
@@ -185,6 +205,7 @@ for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUT
 done
 # Without a gap the controller stays paused from one batch to the next, so a shorter batch frees nothing.
 [ "$MAX_PAUSE_MINS" -eq 0 ] || [ "$GAP_MINS" -ge 1 ] || die "--max-pause-mins needs --gap-mins"
+! $BRIDGE_UNPAUSED || [ "$GAP_MINS" -ge 1 ] || die "--bridge-unpaused needs --gap-mins"
 [ "$MAX_BATCHES" -ge 1 ] && [ "$WAIT_MINS" -ge 1 ] || die "--max-batches and --wait-mins are at least 1"
 [ -f "$TOOL" ] || die "no $TOOL"
 [ -d "$ARCHIVE/batches" ] || die "no $ARCHIVE/batches: the archive's own dataset isn't mounted"
@@ -465,11 +486,18 @@ tick_before_batch() {
   rm -f "$GAP_FILE"
   pause_controller
 }
-gap() {
+# --bridge-unpaused: after a dispatch, lets the controller's locks go and starts it, as a gap does.
+RELEASED=false
+release_pause() {
   : > "$GAP_FILE"
   flock -u 9
   if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
-  start_controller || die "the controller did not start between batches"
+  start_controller || die "the controller did not start for the bridge"
+  RELEASED=true
+}
+gap() {
+  # Already let go for the bridge (--bridge-unpaused): the gap goes on from there.
+  $RELEASED || release_pause
   local started=$SECONDS limit seen=false ticked=false st
   limit=$((SECONDS + $(gap_secs)))
   while [ $SECONDS -lt $limit ]; do
@@ -501,6 +529,7 @@ gap() {
   flock -w 60 9 || die "the archive lock is held by another process after the gap"
   rm -f "$GAP_FILE"
   pause_controller
+  RELEASED=false
 }
 
 sha256() { sha256sum "$1" | cut -d' ' -f1; }
@@ -654,20 +683,36 @@ import json, sys
 print(sum(1 for p in json.load(open(sys.argv[1]))["pages"] if p.get("held")))
 ' "$ARCHIVE/batches/$n/manifest.json")))
   batches+=("$n")
+  paused_secs=$((SECONDS - batch_start))
+  $BRIDGE_UNPAUSED && release_pause
   bridge "$n"
   # The longest batch so far is what the next one is expected to take.
   if ! $MEASURED || [ $((SECONDS - batch_start)) -gt "$LONGEST" ]; then LONGEST=$((SECONDS - batch_start)); fi
   MEASURED=true
+  # The pause a batch took: with --bridge-unpaused, its dispatch alone.
+  $BRIDGE_UNPAUSED || paused_secs=$((SECONDS - batch_start))
   if $resumed; then
     printf '{"event": "boinc_held_archive_batch_size", "pages": %s, "resumed": true, "next_pages": %s}\n' "$batch_pages" "$BATCH_PAGES"
   else
-    size_next_batch "$batch_pages" $((SECONDS - batch_start))
+    size_next_batch "$batch_pages" "$paused_secs"
   fi
 done
+# A last batch bridged unpaused, with the budget spent or too short for another batch: the same
+# place a gap ends such a run. The controller is left running and the closing dry run, which
+# needs the pause, is skipped: the wait for that pause is capped to what is left of the budget,
+# and the tick release_pause started may still be running.
+if $RELEASED && over_budget; then BUDGET_ENDED=true; fi
 if $BUDGET_ENDED; then
   printf '{"event": "boinc_held_archive", "batches": %s, "pages": %s, "held": %s, "budget_ended": true, "closing_dry_run": "skipped"}\n' \
     "$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1].split()))' "${batches[*]:-}")" "$pages" "$held"
   exit 0
+fi
+# The closing dry run reads the state paused, as before: a last batch bridged unpaused pauses again.
+if $RELEASED; then
+  flock -w 60 9 || die "the archive lock is held by another process after the bridge"
+  rm -f "$GAP_FILE"
+  pause_controller
+  RELEASED=false
 fi
 # The counts after: a dry run for the journals and what is left, and the state file.
 # In the background as well, so a stop doesn't wait for it.
