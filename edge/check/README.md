@@ -401,6 +401,25 @@ python3 tools/en_pick.py --pages pages-pilot.jsonl --set xiaomi-loc-v1 --languag
 
 **An @ inside a word.** A reading with an @ touching a letter (`@ourse` for `course`, SN84020107, 1895-03-15) is plainly wrong: print has @ only between quantities and prices (`10 bbls @ $4.50`, `6@7c`). `build_tasks.stray_at` is the rule, and a bare @ or one beside digits is left alone. `en_pick.py` and `build_tasks.py` never make a task of such a word; `report.json` counts them as `left_out_stray_at_loc`, `_xiaomi` and `_both` by the reading that had it, so the other reading wins outright. `en_pick_analysis.py` applies the same rule to words already loaded: a settled word whose reading has one is a win for the other reading whatever was picked, and `neither` when both have one.
 
+## Blind picks: our reading against LoC on English, Italian and Polish (#2122, #2243, #2309)
+
+`tools/tess_pick.py` makes the `en-read`, `it` and `pl` word picks: our Tesseract reading against LoC's OCR, with the two readings' words paired by their boxes on the scan, and the words where they differ made into blind tasks (`private.a_is` and `b_is` are `tesseract` and `loc`, drawn from a secret side key as for `en`). Its docstring has the input format, the alignment rules and every count in `report.json` and `pages.jsonl`.
+
+**Qwen as ours, disputed words only (#2309).** The [production canary](https://github.com/tgoodyear/usnewsmap.com/issues/2309#issuecomment-7439820365) found Qwen (`qwen3-vl-8b-q4km`, the q8b-cap engine block, prompt v3) reads English and Italian disputed words better than Tesseract. That allows one change to task building: in a new set, Qwen's reading of a disputed word (one where our Tesseract reading and LoC's disagree) is shown as ours instead of Tesseract's. It is not a full-page reader change, and the open `it` and `pl` `tess-loc-v1` sets and the `en-read` sets are not changed. Qwen gives no word boxes, so Tesseract's boxes still pair the words and choose the crop. It takes two runs with the same pages, `--lang`, `--set` and crop flags:
+
+```sh
+# 1. List every disputed word's crop (all of them, not only the sampled ones) and write those clips. No tasks.
+python3 tools/tess_pick.py --pages pages.jsonl --lang it --set qwen-loc-v1 --language-config languages/it.json \
+  --out-dir it/qwen --list-ours-crops it/qwen/crops.jsonl
+# Compute reads each listed clip with Qwen and returns one line per crop:
+#   {"crop_key": "<crop_key from crops.jsonl>", "text": "...", "reader": "qwen", "build": "...", ...}
+# 2. Build the tasks with Qwen's reading as ours.
+python3 tools/tess_pick.py --pages pages.jsonl --lang it --set qwen-loc-v1 --language-config languages/it.json \
+  --out-dir it/qwen --ours-readings qwen.jsonl
+```
+
+In run 2 each disputed word is looked up by its word clip key, which is the picture its task shows. `private.a_is` and `b_is` are then `qwen` (the file's `reader`) and `loc`; `private.tess_word_text` keeps Tesseract's reading and `private.ours` the file's provenance fields. A word gets no task when it has no Qwen reading (`no_ours_reading`; Tesseract's reading is never used instead), when Qwen's reading is empty, punctuation only or more than one word (`ours_left_out_empty`, `_punctuation_only`, `_several_words`), or when it equals LoC's once normalised (`ours_agrees_loc`: no dispute is left). `--per-page` then samples among the words still disputed (`ours_candidates`), and a task's `page_candidates` is that count, so weights reach those words; `candidates` stays the Tesseract-LoC count, and the docstring gives how the counts add up. A new `--set` name gives task ids and clip keys that differ from the Tesseract set's on the same pages. `--gold` cannot be used with `--ours-readings`.
+
 ## Column gutter judgments (#2107)
 
 `en-gutter` is a separate language with its own queue, page (`/en-gutter`) and export (`/api/export?lang=en-gutter`). Each task is one crop of a newspaper page with a vertical line drawn over it, and one question: does this line run down a gap between columns of text without crossing any printed text? It uses the pick page's answers, sessions and settling rule (two thirds of at least three answers); there is no schema change.
