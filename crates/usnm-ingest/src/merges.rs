@@ -200,9 +200,13 @@ pub async fn seal(
     match tokio::time::timeout(wait.timeout + wait.poll, polls).await {
         Ok(result) => result,
         Err(_) => {
+            // `closed` is set as the wait enters its finalize step, so the
+            // message names the step it was in, as the wait's own deadline does.
+            let finalizing = closed.load(Ordering::SeqCst);
+            let step = if finalizing { "finalize" } else { "settle" };
             // A rerun of the final merges may have reopened the index: close
             // it again before the caller stops the writer.
-            let reclosed = if closed.load(Ordering::SeqCst) {
+            let reclosed = if finalizing {
                 match tokio::time::timeout(CLOSE_TIMEOUT, node.close(index_id)).await {
                     Ok(Ok(())) => String::new(),
                     Ok(Err(e)) => format!(", and closing it again failed: {e:#}"),
@@ -212,8 +216,8 @@ pub async fn seal(
                 String::new()
             };
             bail!(
-                "merges into `{index_id}` did not finish within {} s (a request to the writer was \
-                 still waiting){reclosed}; not publishing",
+                "merges into `{index_id}` did not finish within {} s ({step}: a request to the \
+                 writer was still waiting){reclosed}; not publishing",
                 wait.timeout.as_secs()
             )
         }
@@ -872,6 +876,8 @@ mod tests {
     struct Fake {
         polls: AtomicU32,
         closed_at: Mutex<Option<u32>>,
+        /// Once the index is closed, `/metrics` stops answering.
+        hang_after_close: AtomicBool,
     }
 
     impl Fake {
@@ -901,6 +907,10 @@ mod tests {
             .route(
                 "/metrics",
                 get(move || async move {
+                    let closed = f1.closed_at.lock().unwrap().is_some();
+                    if closed && f1.hang_after_close.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
                     f1.polls.fetch_add(1, Ordering::SeqCst);
                     let (running, _) = f1.phase();
                     format!(
@@ -1208,8 +1218,40 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("did not finish"), "{err}");
-        assert!(err.contains("finalize"), "{err}");
+        // Either side of the deadline may end it: the loop's own check, or the
+        // timeout around it while a request to the fake writer is in flight (a
+        // loaded machine can take longer than one 5 ms poll to answer). Both name
+        // the step; the stall guard says "did not finish in N tries" instead.
+        assert!(err.contains("did not finish within 3 s"), "{err}");
+        assert!(err.contains("(finalize: "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_stops_answering_during_finalize_says_so() {
+        let events = Arc::new(NodeEvents::default());
+        let (base, fake) = fake_node(None).await;
+        fake.hang_after_close.store(true, Ordering::SeqCst);
+        let http = reqwest::Client::new();
+        let node = Node {
+            http: &http,
+            base: &base,
+        };
+        let wait = MergeWait {
+            timeout: Duration::from_secs(2),
+            finalize_stall: Duration::from_secs(30),
+            ..quick()
+        };
+        let err = seal(&node, "idx", 1000, T, Some(&events), &wait, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(fake.closed_at.lock().unwrap().is_some(), "{err}");
+        assert!(
+            err.contains(
+                "did not finish within 2 s (finalize: a request to the writer was still waiting)"
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -1241,6 +1283,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("did not finish within"), "{err}");
+        assert!(
+            err.contains("(settle: a request to the writer was still waiting)"),
+            "{err}"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
