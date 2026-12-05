@@ -331,6 +331,28 @@ class OursReadings(unittest.TestCase):
         self.assertEqual((tasks[0]["private"]["page_candidates"], tasks[0]["private"]["page_sampled"]), (2, 1))
         self.assertEqual((pg["ours_candidates"], pg["sampled"]), (2, 1))
 
+    def test_watch_flags_wins_far_from_both_readings(self):
+        import ours_watch as ow
+        texts = {**QWEN8, 7: "Relevance"}
+        tasks, _, _ = self.build("ours", "--per-page", "100", "--ours-readings", self.readings(self.listed(), texts))
+        by_word = {int(t["id"].rsplit("~", 1)[1]): t for t in tasks}
+
+        def settled(t, winner):
+            p = t["private"]
+            return {"id": t["id"], "set": "qwen-loc-v1", "page": t["page"], "a": t["a"], "b": t["b"],
+                    "a_is": p["a_is"], "b_is": p["b_is"], "settled": 1, "outcome": "a" if p["a_is"] == winner else "b"}
+        export = [settled(by_word[1], "qwen"), settled(by_word[7], "qwen"),
+                  {"id": "it/tess-loc-v1/x~1", "set": "tess-loc-v1", "settled": 1, "outcome": "a", "a_is": "loc"}]
+        rep = ow.watch(export, {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual((rep["reader"], rep["tasks"], rep["settled"], rep["ours_wins"]), ("qwen", 2, 2, 2))
+        self.assertEqual(rep["ours_wins_far_from_both"], 1)
+        self.assertEqual(rep["to_check"][0]["id"], by_word[7]["id"])
+        self.assertEqual((rep["to_check"][0]["ours"], rep["to_check"][0]["loc"]), ("relevance", "run"))
+        # "the" for LoC's "tbe" is one edit from LoC and none from Tesseract: not flagged; a LoC win is never flagged
+        export[1] = settled(by_word[7], "loc")
+        rep = ow.watch(export, {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual((rep["ours_wins"], rep["ours_wins_far_from_both"], rep["outcomes"]), (1, 0, {"loc": 1, "qwen": 1}))
+
     def test_bad_readings_files_are_refused(self):
         for rows in ([{"crop_key": "a", "text": "x", "reader": "loc"}],
                      [{"crop_key": "a", "text": "x", "reader": "qwen"}, {"crop_key": "b", "text": "y", "reader": "xiaomi"}],
