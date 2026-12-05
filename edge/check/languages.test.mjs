@@ -10,7 +10,7 @@ const dir = new URL("./languages/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
 const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "title", "unit"]);
 // The period typefaces public/style.css bundles for letter keys, and public/app.js accepts in a key (KEY_FONTS there).
-const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English"];
+const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English", "Noto Sans Cherokee"];
 const strings = (obj) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === "string" && v);
 
 test("there are language configurations", () => assert.ok(files.length > 0));
@@ -114,7 +114,8 @@ test("a synced configuration keeps the site's examples and drops the build optio
   assert.equal(canonical(desired({ intro: "old", name: "Cherokee", title: "T" }, live)), canonical(live));
   // The Worker keeps the stored examples itself, so sync never sends a copy of them.
   assert.deepEqual(sent({ drop_examples: "Ꮛ", examples: {}, intro: "new", name: "Cherokee" }), { intro: "new", name: "Cherokee" });
-  assert.deepEqual(sent({ glyph_font: "UnifrakturMaguntia", glyph_ligatures: ["ch"], glyphs: ["a"], intro: "new", name: "German" }), { intro: "new", name: "German" });
+  // glyph_font is served: a letter key or guide with no picture of a letter draws it in the language's typeface
+  assert.deepEqual(sent({ glyph_font: "UnifrakturMaguntia", glyph_ligatures: ["ch"], glyphs: ["a"], intro: "new", name: "German" }), { glyph_font: "UnifrakturMaguntia", intro: "new", name: "German" });
 });
 
 test("Serbian labels give the Latin equivalent of every Cyrillic letter, both cases", () => {

@@ -925,6 +925,36 @@ impl ObjectStore for ObservedStore {
 }
 
 #[tokio::test]
+async fn an_export_of_500_pages_from_one_batch_reserves_them_all() {
+    // 29 Nov: an export step takes up to 500 pages; its cohort reservation takes them all.
+    let fx = Fixture::new("eng").await;
+    fx.cohort(500, 0);
+    let ids = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 500);
+    assert_eq!(
+        ledger::load(fx.stores.curated.as_ref())
+            .await
+            .unwrap()
+            .queued
+            .len(),
+        500
+    );
+    for id in ids {
+        assert_eq!(
+            usnm_boinc::load(&fx.options.root, &id).unwrap().stage,
+            Stage::Reserved
+        );
+    }
+}
+
+#[tokio::test]
 async fn cohort_filters_unrelated_pages_and_reads_snapshot_and_ledger_once() {
     let fx = Fixture::new("eng").await;
     fx.cohort(3, 1000);
@@ -2898,6 +2928,7 @@ mod queue_feed {
             lease: Duration::from_secs(3600),
         };
         let dir = f.fx.tmp.path().join("claims");
+        // Pages with no ledger row: unusable for a reason that can't only wait, so sent back.
         let first = pull_options(&f, &dir, None, &opts).await;
         assert_eq!(
             (first.claims.len(), first.received, first.released),
@@ -2913,7 +2944,7 @@ mod queue_feed {
     }
 
     #[tokio::test]
-    async fn priority_does_not_hide_untrusted_pages_or_loop_on_send_back() {
+    async fn priority_hides_untrusted_pages_for_a_while_instead_of_sending_them_back() {
         let f = fed(true).await;
         let queue = f.fx.stores.queue.as_ref();
         queue.send(PRIORITY, &f.message.encode()).await.unwrap();
@@ -2930,14 +2961,165 @@ mod queue_feed {
             },
         )
         .await;
+        // Hidden for PRIORITY_UNTRUSTED_HIDE (29 Nov): read once, not again on every step.
         assert_eq!(
-            (report.claims.len(), report.received, report.released),
-            (0, 2, 2)
+            (
+                report.claims.len(),
+                report.received,
+                report.released,
+                report.hidden
+            ),
+            (0, 1, 0, 1)
         );
-        assert_eq!(
-            queue.peek(PRIORITY, 32).await.unwrap(),
-            vec![f.message.encode()]
-        );
+        assert!(queue.peek(PRIORITY, 32).await.unwrap().is_empty());
+    }
+
+    /// How [`RecordingQueue`]'s `extend` ends.
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    enum ExtendEnds {
+        #[default]
+        Forwarded,
+        /// The queue says it can't move the lease, and changes nothing.
+        Refused,
+        /// The update is made, then the response is lost.
+        ResponseLost,
+    }
+
+    /// Forwards to a queue and records each lease [`claim::pull`] asks `extend` for.
+    #[derive(Debug)]
+    struct RecordingQueue {
+        inner: Arc<dyn usnm_store::queue::Queue>,
+        extends: std::sync::Mutex<Vec<Duration>>,
+        ends: ExtendEnds,
+    }
+    #[async_trait::async_trait]
+    impl usnm_store::queue::Queue for RecordingQueue {
+        async fn receive(
+            &self,
+            queue: &str,
+            visibility: Duration,
+        ) -> anyhow::Result<Option<usnm_store::queue::Received>> {
+            self.inner.receive(queue, visibility).await
+        }
+        async fn delete(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.delete(msg).await
+        }
+        async fn send(&self, queue: &str, text: &str) -> anyhow::Result<()> {
+            self.inner.send(queue, text).await
+        }
+        async fn approximate_count(&self, queue: &str) -> anyhow::Result<u64> {
+            self.inner.approximate_count(queue).await
+        }
+        async fn peek(&self, queue: &str, n: u32) -> anyhow::Result<Vec<String>> {
+            self.inner.peek(queue, n).await
+        }
+        async fn release(&self, msg: &usnm_store::queue::Received) -> anyhow::Result<()> {
+            self.inner.release(msg).await
+        }
+        async fn extend(
+            &self,
+            msg: &usnm_store::queue::Received,
+            visibility: Duration,
+        ) -> anyhow::Result<usnm_store::queue::Received> {
+            self.extends.lock().unwrap().push(visibility);
+            match self.ends {
+                ExtendEnds::Forwarded => self.inner.extend(msg, visibility).await,
+                ExtendEnds::Refused => Err(usnm_store::queue::ExtendRefused(msg.id.clone()).into()),
+                ExtendEnds::ResponseLost => {
+                    self.inner.extend(msg, visibility).await?;
+                    anyhow::bail!("update message: connection reset")
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn priority_hides_ask_for_five_minutes_or_an_hour() {
+        // The lease each wait asks for, not only that the message is hidden: it was received
+        // with an hour's lease, so a missing extend would look the same from the queue.
+        assert_eq!(claim::PRIORITY_NO_SCAN_HIDE, Duration::from_secs(300));
+        assert_eq!(claim::PRIORITY_UNTRUSTED_HIDE, Duration::from_secs(3600));
+        let eng: BTreeSet<String> = ["eng".to_string()].into();
+        for (cached, languages, why, secs) in [
+            (false, None, "no_cached_scan", 300),
+            (true, Some(&eng), "untrusted_language", 3600),
+        ] {
+            let mut f = fed(cached).await;
+            let recording = Arc::new(RecordingQueue {
+                inner: f.fx.stores.queue.clone(),
+                extends: Default::default(),
+                ends: ExtendEnds::Forwarded,
+            });
+            f.fx.stores.queue = recording.clone() as Arc<dyn usnm_store::queue::Queue>;
+            f.fx.stores
+                .queue
+                .send(PRIORITY, &f.message.encode())
+                .await
+                .unwrap();
+            let report = pull_options(
+                &f,
+                &f.fx.tmp.path().join("claims"),
+                languages,
+                &claim::Options {
+                    queues: vec![PRIORITY.into()],
+                    max: 1,
+                    max_receives: 1,
+                    lease: Duration::from_secs(3600),
+                },
+            )
+            .await;
+            assert_eq!((report.hidden, report.released), (1, 0), "{why}");
+            assert_eq!(report.skipped.get(why), Some(&1), "{why}");
+            assert_eq!(
+                *recording.extends.lock().unwrap(),
+                vec![Duration::from_secs(secs)],
+                "{why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_priority_hide_with_an_unknown_outcome_is_not_sent_back() {
+        // An update that may have been made (its response lost) must not be followed by a
+        // send-back, which would leave a second copy: it counts as hidden, and the message
+        // comes back when its lease runs out. Only a queue that refused to move the lease
+        // sends the message back.
+        for (ends, released, hidden) in [
+            (ExtendEnds::ResponseLost, 0, 1),
+            (ExtendEnds::Refused, 1, 0),
+        ] {
+            let mut f = fed(false).await;
+            let inner = f.fx.stores.queue.clone();
+            f.fx.stores.queue = Arc::new(RecordingQueue {
+                inner: inner.clone(),
+                extends: Default::default(),
+                ends,
+            }) as Arc<dyn usnm_store::queue::Queue>;
+            inner.send(PRIORITY, &f.message.encode()).await.unwrap();
+            let report = pull_options(
+                &f,
+                &f.fx.tmp.path().join("claims"),
+                None,
+                &claim::Options {
+                    queues: vec![PRIORITY.into()],
+                    max: 1,
+                    max_receives: 1,
+                    lease: Duration::from_secs(3600),
+                },
+            )
+            .await;
+            assert_eq!(
+                (report.released, report.hidden),
+                (released, hidden),
+                "{ends:?}"
+            );
+            // One copy either way.
+            assert_eq!(
+                inner.approximate_count(PRIORITY).await.unwrap(),
+                1,
+                "{ends:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2957,17 +3139,31 @@ mod queue_feed {
             },
         )
         .await;
+        // Hidden for a few minutes (PRIORITY_NO_SCAN_HIDE), not claimed and not sent back.
         assert_eq!(
-            (report.claims.len(), report.received, report.released),
-            (0, 1, 1)
+            (
+                report.claims.len(),
+                report.received,
+                report.released,
+                report.hidden
+            ),
+            (0, 1, 0, 1)
         );
-        let visible = queue
+        assert!(queue
             .receive(PRIORITY, Duration::from_secs(60))
             .await
             .unwrap()
-            .unwrap();
-        assert_eq!(visible.text, f.message.encode());
-        assert_eq!(visible.dequeue_count, 1);
+            .is_none());
+        assert_eq!(
+            claim::priority_hide("no_cached_scan"),
+            Some(claim::PRIORITY_NO_SCAN_HIDE)
+        );
+        assert_eq!(
+            claim::priority_hide("untrusted_language"),
+            Some(claim::PRIORITY_UNTRUSTED_HIDE)
+        );
+        // Anything else unusable still goes back for the next reader.
+        assert_eq!(claim::priority_hide("ledger_mismatch"), None);
     }
 
     /// Queue pages `seqs` of the fixture's title on `queue`, each with a ledger row,
@@ -3063,10 +3259,10 @@ mod queue_feed {
                     queue: PRIORITY.into(),
                     claimed: 0,
                     received: 300,
-                    released: 300,
+                    released: 0,
                     stale: 0,
                     held: 0,
-                    hidden: 0,
+                    hidden: 300,
                 },
                 claim::QueueReport {
                     queue: BULK.into(),
@@ -3081,9 +3277,10 @@ mod queue_feed {
         );
         assert_eq!(
             (report.received, report.released, report.stale),
-            (400, 300, 0)
+            (400, 0, 0)
         );
-        // Every unclaimable request is still on the queue, none of them hidden.
+        // Every unclaimable request is still on the queue: the 300 read are hidden for
+        // PRIORITY_NO_SCAN_HIDE (29 Nov), so the next step reads the others, not these again.
         let queue = f.fx.stores.queue.as_ref();
         assert_eq!(queue.approximate_count(PRIORITY).await.unwrap(), 500);
         assert_eq!(queue.peek(PRIORITY, 32).await.unwrap().len(), 32);
@@ -3113,10 +3310,14 @@ mod queue_feed {
         // The fixture's own bulk page was sent first, so it is among the 70.
         assert_eq!(claimed_from(&report, BULK), 70);
         assert!(report.claims[..30].iter().all(|c| c.queue == PRIORITY));
-        // The 51st receive meets a copy sent back this run, puts it back, and stops.
+        // The 20 unfetched ones are hidden for a few minutes, none sent back (29 Nov).
         assert_eq!(
-            (report.queues[0].received, report.queues[0].released),
-            (51, 21)
+            (
+                report.queues[0].received,
+                report.queues[0].released,
+                report.queues[0].hidden
+            ),
+            (50, 0, 20)
         );
         assert_eq!(report.queues[1].received, 70);
 
@@ -3159,11 +3360,21 @@ mod queue_feed {
         assert_eq!(
             (
                 report.queues[0].received,
-                report.queues[0].released,
+                report.queues[0].hidden,
                 report.queues[0].claimed
             ),
             (15, 15, 0)
         );
+        // Hidden for a few minutes, so the next step reads past them to the fetched ones.
+        let next = pull_options(
+            &f,
+            &f.fx.tmp.path().join("claims2"),
+            None,
+            &priority_first(5),
+        )
+        .await;
+        assert_eq!(claimed_from(&next, PRIORITY), 0);
+        assert_eq!(next.queues[0].hidden, 15);
         assert_eq!(
             (report.queues[1].received, report.queues[1].claimed),
             (1, 1)

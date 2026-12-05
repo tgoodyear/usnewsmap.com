@@ -30,14 +30,17 @@ patterns=(
   '\$\{\{[^}]*\bsecrets\b|secrets: *inherit'
 )
 
-# Lines that name a pattern without authenticating with it; no exceptions
-# remain (ADR-0009). Exact lines (file, then the whole line), so any change
-# to one is checked again.
+# Lines that name a pattern without authenticating with it, and one
+# exception: the Cloudflare Terraform token (ADR-0024 item 6), which
+# Cloudflare can't replace with an Entra identity. Exact lines (file, then
+# the whole line), so any change to one is checked again.
 allow=$(cat <<'ALLOW'
 infra/modules/deployer.bicep:          'Microsoft.App/containerApps/listSecrets/action'
 scripts/azure/bootstrap.sh:  gh secret delete AZURE_STATIC_WEB_APPS_API_TOKEN -R "$REPO" 2> /dev/null &&
 scripts/azure/bootstrap.sh:    echo "deleted secret AZURE_STATIC_WEB_APPS_API_TOKEN" || true
 crates/usnm-store/src/blob.rs:            "https://acct.blob.core.windows.net/c?sv=2024&sig=x",
+.github/workflows/cloudflare.yml:            echo "CLOUDFLARE_API_TOKEN=$token"
+infra/cloudflare/versions.tf:# Reads CLOUDFLARE_API_TOKEN from the environment.
 ALLOW
 )
 

@@ -793,16 +793,71 @@ esac
 lock_started=$SECONDS
 # Who holds a lock, for the failure text: the sidecar files handoff_lock.py note-holder writes.
 holders_of() { python3 "$LOCK_TOOL" --root "$HANDOFF_LOCK_ROOT" holders --lock-dir "$RUN_DIR" --lock "$1" 2> /dev/null || echo "$1 holder unknown"; }
+# Lock telemetry (host locking design, stage 0): one JSON line per lock taken, refused and let
+# go, with the wait and the hold in seconds, to the host journal (`logger -t usnm-boinc-lock`),
+# or appended to USNM_BOINC_LOCK_LOG when that is set (tests). USNM_BOINC_LOCK_TELEMETRY=0 turns
+# it off. Best effort: a sink that fails never fails the step. It changes no lock.
+lock_now() { printf '%s' "${EPOCHREALTIME:-$(date +%s)}"; }
+lock_secs() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", b - a }'; }
+lock_event() {
+  [ "${USNM_BOINC_LOCK_TELEMETRY:-1}" != 0 ] || return 0
+  local line
+  line=$(printf '{"event": "boinc_lock", "phase": "%s", "lock": "%s", "mode": "%s", "target": "%s", "step": "%s", "plan": "%s", "pid": %s, "secs": %s}' \
+    "$1" "$2" "$3" "$TARGET" "$STEP" "${PLAN_SCOPE:-}" "$$" "$4")
+  if [ -n "${USNM_BOINC_LOCK_LOG:-}" ]; then
+    printf '%s\n' "$line" >> "$USNM_BOINC_LOCK_LOG" 2> /dev/null || true
+  else
+    # Bounded: a journal socket that blocks must not hold the step, or its locks, up.
+    timeout -k 1 2 logger -t usnm-boinc-lock -- "$line" 2> /dev/null || true
+  fi
+}
+# The locks this run holds, for their release events: name, mode and the moment each was taken.
+held_locks=()
+# lock_released LOCKFILE: the release event of a lock let go before the run ends (the gate).
+lock_released() {
+  local i entry now mode taken
+  now=$(lock_now)
+  for i in "${!held_locks[@]}"; do
+    entry=${held_locks[i]}
+    [ "${entry%% *}" = "$1" ] || continue
+    read -r _ mode taken <<< "$entry"
+    lock_event released "$1" "$mode" "$(lock_secs "$taken" "$now")"
+    unset 'held_locks[i]'
+  done
+}
+# At exit, every lock still held goes with the process. They are let go first (their file
+# descriptors closed), so the events' own time is never spent holding them.
+locks_released() {
+  local entry now name mode taken
+  exec 7>&- 8>&- 9>&-
+  now=$(lock_now)
+  for entry in "${held_locks[@]+"${held_locks[@]}"}"; do
+    read -r name mode taken <<< "$entry"
+    lock_event released "$name" "$mode" "$(lock_secs "$taken" "$now")"
+  done
+  held_locks=()
+}
 # take_lock FD LOCKFILE [FLOCK OPTION]: waits for the lock on FD for what is left of the lock wait.
 take_lock() {
-  local left
+  local left mode=exclusive started taken
+  [ "${3:-}" != -s ] || mode=shared
+  started=$(lock_now)
   if [ "$lock_wait" -eq 0 ]; then
-    flock -n ${3:+"$3"} "$1" || die "another bridge step is running on this host - wait for it to end first ($(holders_of "$2"))"
+    flock -n ${3:+"$3"} "$1" || {
+      lock_event refused "$2" "$mode" "$(lock_secs "$started" "$(lock_now)")"
+      die "another bridge step is running on this host - wait for it to end first ($(holders_of "$2"))"
+    }
   else
     left=$((lock_wait - (SECONDS - lock_started)))
     [ "$left" -gt 0 ] || left=0
-    flock -w "$left" ${3:+"$3"} "$1" || die "another bridge step still holds the lock after ${lock_wait}s ($(holders_of "$2"))"
+    flock -w "$left" ${3:+"$3"} "$1" || {
+      lock_event refused "$2" "$mode" "$(lock_secs "$started" "$(lock_now)")"
+      die "another bridge step still holds the lock after ${lock_wait}s ($(holders_of "$2"))"
+    }
   fi
+  taken=$(lock_now)
+  lock_event acquired "$2" "$mode" "$(lock_secs "$started" "$taken")"
+  held_locks+=("$2 $mode $taken")
 }
 # note_holder LOCKFILE [--shared]: records this runner as a holder, removed when it ends.
 holder_files=()
@@ -813,7 +868,7 @@ note_holder() {
   if [ "${1:-}" = --shared ]; then holder_files+=("$RUN_DIR/$lock.holder.$$"); else holder_files+=("$RUN_DIR/$lock.holder"); fi
 }
 clear_holders() { [ ${#holder_files[@]} -eq 0 ] || rm -f "${holder_files[@]}"; }
-trap 'rm -f "${held_stdin:-}" "${archive_stdin:-}"; clear_holders' EXIT
+trap 'rm -f "${held_stdin:-}" "${archive_stdin:-}"; clear_holders; locks_released' EXIT
 # The hand-off lock goes through its gate (writer preference): an exclusive taker holds the gate
 # while it waits, so a stream of shared steps cannot starve it; a shared taker takes the gate
 # exclusively too, but only until it holds the hand-off lock. The order is gate, hand-off lock, plan lock.
@@ -827,7 +882,7 @@ exec 9> "$RUN_DIR/$lock_file"
 if [ -n "$plan_lock" ]; then
   take_lock 9 "$lock_file" -s
   # Turnstile: the gate goes at once, before the holder-recording subprocess.
-  [ -z "$gate_file" ] || exec 8>&-
+  [ -z "$gate_file" ] || { exec 8>&-; lock_released "$gate_file"; }
   note_holder "$lock_file" --shared
   exec 7> "$RUN_DIR/$plan_lock"
   take_lock 7 "$plan_lock"
@@ -835,7 +890,7 @@ if [ -n "$plan_lock" ]; then
 else
   take_lock 9 "$lock_file"
   note_holder "$lock_file"
-  [ -z "$gate_file" ] || exec 8>&-
+  [ -z "$gate_file" ] || { exec 8>&-; lock_released "$gate_file"; }
 fi
 step_timeout=$((step_timeout - (SECONDS - lock_started)))
 [ "$step_timeout" -gt 0 ] || die "step deadline expired while waiting for the bridge lock"
@@ -859,7 +914,7 @@ if [ -n "$archive_stdin" ]; then
   exit "$rc"
 fi
 envfile=$(mktemp "$RUN_DIR/usnm-boinc-step.XXXXXX")
-trap 'rm -f "${held_stdin:-}" "${archive_stdin:-}" "$envfile"; clear_holders' EXIT
+trap 'rm -f "${held_stdin:-}" "${archive_stdin:-}" "$envfile"; clear_holders; locks_released' EXIT
 # The settings as parsed above, one per line, so a file without a final newline can't run its
 # last setting into the step's own.
 if [ "$TARGET" = publish ]; then

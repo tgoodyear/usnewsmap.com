@@ -355,6 +355,13 @@ impl Shared {
                     let n = self.store.checksum_failed(job, &detail).await?;
                     self.track().status.checksum_failures = n;
                     if self.opts.max_checksum_failures.is_some_and(|l| n >= l) {
+                        // The try is the job's whether or not the run goes on: settled
+                        // here, it counts against the job's tries and its claim is not
+                        // left to run out.
+                        let how = Attempt::Failed {
+                            message: format!("{}: {detail}", job.name),
+                        };
+                        self.store.finished(job, &how).await?;
                         self.halt(
                             "checksum",
                             anyhow::anyhow!("{n} verification failures; stopping"),

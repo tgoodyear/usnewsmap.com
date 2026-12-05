@@ -62,17 +62,6 @@ fn line_text(l: &Line, keep: &(Vec<bool>, bool)) -> String {
     s
 }
 
-/// Early NDNP files name ALTO 1.x's CCS namespace; read them as v2.
-fn normalize(xml: Vec<u8>) -> Vec<u8> {
-    const CCS: &[u8] = b"http://schema.ccs-gmbh.com/ALTO";
-    const V2: &[u8] = b"http://www.loc.gov/standards/alto/ns-v2#";
-    let head = &xml[..xml.len().min(4096)];
-    match head.windows(CCS.len()).position(|w| w == CCS) {
-        Some(i) => [&xml[..i], V2, &xml[i + CCS.len()..]].concat(),
-        None => xml,
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a = Args::parse();
     let opts = ParseOptions {
@@ -100,7 +89,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in paths {
         let page: Page = match std::fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|x| parse_with_languages(&normalize(x), &opts).map_err(|e| e.to_string()))
+            .and_then(|x| parse_with_languages(&x, &opts).map_err(|e| e.to_string()))
         {
             Ok(p) => p,
             Err(e) => {

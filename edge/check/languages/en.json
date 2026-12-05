@@ -1,4 +1,42 @@
 {
+  "confusions": [
+    [
+      "c",
+      "e"
+    ],
+    [
+      "n",
+      "u"
+    ],
+    [
+      "i",
+      "l"
+    ],
+    [
+      "h",
+      "b"
+    ],
+    [
+      "o",
+      "e"
+    ],
+    [
+      "r",
+      "t"
+    ],
+    [
+      "f",
+      "t"
+    ],
+    [
+      "l",
+      "1"
+    ],
+    [
+      "O",
+      "0"
+    ]
+  ],
   "glyph_font": "IM Fell English",
   "glyph_ligatures": [
     "ct",

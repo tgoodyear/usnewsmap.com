@@ -6,7 +6,9 @@ import importlib.util
 import io
 import json
 import math
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -323,6 +325,23 @@ class SchedulerTests(unittest.TestCase):
         branch["job"]["id"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "branching"):
             batch.owned_records(self.config, [parent, child, branch])
+
+    def test_a_retry_lineage_of_a_page_outside_the_allocation_is_refused(self):
+        # #1981: on 14 Nov a drain plan with no claims was given twelve retry children (and
+        # their parents, written back from an archive). The refusal is the allocation check,
+        # whatever the child's image: a plan owns journals only of pages it holds.
+        page = self.config["pages"][0]["page"]
+        parent = record(page, 1, "failed")
+        child = record(page, 2)
+        child["job"].update(v=2, attempt=1, retry_of=parent["job"]["id"])
+        child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0,
+                          "app_version_num": 27}
+        self.config["pages"] = []  # what a queue-fed plan restores from no claims
+        for image in (self.config["image"], "sha256:" + "b" * 64):
+            child["job"]["engine"]["image"] = image
+            for rows in ([parent, child], [child], [parent]):
+                with self.assertRaisesRegex(ValueError, "different allocation/image"):
+                    batch.owned_records(self.config, rows)
 
     def test_the_bridge_reported_existing_workunit_cap_applies(self):
         # Finished workunits stay in the database for delete_delay_hours, so the bridge reports
@@ -1174,6 +1193,47 @@ class SchedulerTests(unittest.TestCase):
             (directory / "config.json").unlink()
             directory.rmdir()
 
+    def test_pages_per_host_ceiling_is_100_unless_the_config_raises_it(self):
+        # #2029: the ceiling stays 100 by default; pages_per_host_max raises it, to at most
+        # 1,000 and at most max_pending, and is not part of the allocation digest.
+        directory = Path(__file__).parent.resolve() / (".pages-per-host-test-" + uuid.uuid4().hex)
+        directory.mkdir()
+        path = directory / "config.json"
+
+        def load(**changes):
+            path.write_text(json.dumps({**self.config, **changes}))
+            return batch.load_config(path)
+
+        try:
+            self.assertEqual(load(pages_per_host=100, max_pending=100)["pages_per_host"], 100)
+            raised = load(pages_per_host=240, max_pending=480, pages_per_host_max=240)
+            self.assertEqual(raised["pages_per_host"], 240)
+            self.assertEqual(load(pages_per_host=1000, max_pending=1000,
+                                  pages_per_host_max=1000)["pages_per_host"], 1000)
+            self.assertEqual(
+                batch.digest(load(pages_per_host=50, max_pending=480)),
+                batch.digest(load(pages_per_host=50, max_pending=480, pages_per_host_max=240)))
+            cohorts = {"usnm_ocr:cpu": {"pages_per_host": 240}}
+            self.assertEqual(load(max_pending=480, pages_per_host_max=240, cohorts=cohorts)
+                             ["cohorts"], cohorts)
+            for changes in (
+                {"pages_per_host": 101},
+                {"pages_per_host": 0},
+                {"pages_per_host": 241, "max_pending": 480, "pages_per_host_max": 240},
+                # The ceiling is at most max_pending and at most 1,000, and never below 100.
+                {"max_pending": 200, "pages_per_host_max": 201},
+                {"max_pending": 2000, "pages_per_host_max": 1001},
+                {"max_pending": 480, "pages_per_host_max": 99},
+                {"max_pending": 480, "pages_per_host_max": True},
+                {"max_pending": 480, "pages_per_host_max": None},
+                {"max_pending": 480, "cohorts": cohorts},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    load(**changes)
+        finally:
+            path.unlink()
+            directory.rmdir()
+
     def test_batch_validation_matches_native_base_batch_shape_and_bound(self):
         directory = Path(__file__).parent.resolve() / (".batch-name-test-" + uuid.uuid4().hex)
         directory.mkdir()
@@ -1212,6 +1272,423 @@ class SchedulerTests(unittest.TestCase):
                     raise RuntimeError("tick failure")
             self.assertEqual(az.call_args_list[1].args[:2], ("lease", "acquire"))
             self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+
+    def test_the_lease_a_dead_tick_left_is_released_before_the_next_acquire(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": stale}))
+            err = io.StringIO()
+            with patch.object(transport, "az", return_value="true") as az, contextlib.redirect_stderr(err):
+                with transport.lock():
+                    held = json.loads(record.read_text())
+                    self.assertEqual(held["schema_version"], 2)
+                    held["lease"] = held["requests"][-1]["lease"]
+                # Released, and kept through the settle time: its acquire may still be retried.
+                kept = json.loads(record.read_text())["requests"]
+                self.assertEqual([row["lease"] for row in kept], [stale])
+            calls = [call.args for call in az.call_args_list]
+            self.assertEqual(calls[0], ("lease", "release", "--blob-name", name, "--lease-id", stale, "-o", "none"))
+            self.assertEqual(calls[2][:2], ("lease", "acquire"))
+            self.assertEqual((held["blob"], held["lease"]), (name, calls[2][calls[2].index("--proposed-lease-id") + 1]))
+            self.assertEqual(calls[-1][:6], ("lease", "release", "--blob-name", name, "--lease-id", held["lease"]))
+            event = json.loads(err.getvalue().splitlines()[0])
+            self.assertEqual((event["event"], event["released"]), ("boinc_batch_stale_lease", True))
+            self.assertEqual((event["requests_kept"], event["requests_tried"]), (1, 1))
+            # Past the settle time the released request leaves the record.
+            kept[0]["asked_at"] -= batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": kept}))
+            with patch.object(transport, "az", return_value="true"), contextlib.redirect_stderr(io.StringIO()):
+                with transport.lock():
+                    pass
+            self.assertFalse(record.exists())
+
+    def test_a_refused_stale_release_drops_the_record_only_when_the_lock_holds_no_lease(self):
+        stale = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            ours = json.dumps({"schema_version": 2, "blob": name, "requests": [
+                {"lease": stale, "asked_at": int(time.time()) - batch.OWN_LEASE_REQUEST_SETTLE_SECS}]})
+
+            def storage(state):
+                def az(*args, **kwargs):
+                    if args[:2] == ("lease", "release") and stale in args:
+                        raise RuntimeError("hand-off storage failed")
+                    if args[0] == "show":
+                        if state is None:
+                            raise RuntimeError("hand-off storage failed")
+                        return state + "\n"
+                    return "true"
+                return az
+
+            def ticked(text, state):
+                record.write_text(text)
+                failed = False
+                with patch.object(transport, "az", side_effect=storage(state)) as az, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                calls = [call.args for call in az.call_args_list]
+                return failed, calls, json.loads(err.getvalue().splitlines()[0])
+
+            # No lease on the lock (released by hand, broken, never granted) and a request too old
+            # to still arrive: the tick goes on.
+            for state in ("available", "broken", "expired"):
+                failed, calls, event = ticked(ours, state)
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][:2] + (calls[0][calls[0].index("--lease-id") + 1],),
+                                 ("lease", "release", stale))
+                self.assertEqual(calls[1], ("show", "--name", name, "--query", "properties.lease.state", "-o", "tsv"))
+                self.assertIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
+                self.assertFalse(record.exists())
+
+            # Still leased, or its state can't be read: the release may never have arrived, so the
+            # recorded id stays for the next tick and this one stops before it asks for a lease.
+            for state in ("leased", None):
+                failed, calls, event = ticked(ours, state)
+                self.assertTrue(failed)
+                self.assertNotIn(("lease", "acquire"), [args[:2] for args in calls])
+                self.assertEqual((event["released"], event["record_kept"]), (False, True))
+                self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], [stale])
+
+            # A record that names nothing this tick could release is dropped without a request.
+            for text in (json.dumps({"blob": "other/controller.lock", "lease": stale}),
+                         json.dumps({"blob": name, "lease": "--account-name x"}),
+                         "not json"):
+                failed, calls, event = ticked(text, "leased")
+                self.assertFalse(failed)
+                self.assertEqual(calls[0][0], "exists")
+                self.assertEqual((event["released"], event["record_kept"]), (False, False))
+                self.assertFalse(record.exists())
+
+    def test_a_request_that_may_still_arrive_stays_recorded_while_the_lock_shows_no_lease(self):
+        # A tick killed outright can leave its az child running: the child takes the lease after
+        # the next tick saw the blob unleased. The id is kept until it is released or too old.
+        orphan = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            # The first form of the record has no time: its request counts as just asked.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            held = set()
+            arrives = {"at": None}
+            asked = []
+
+            def az(*args, **kwargs):
+                if args[0] == "show":
+                    return ("leased" if held else "available") + "\n"
+                if args[:2] == ("lease", "release"):
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease not in held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.discard(lease)
+                if args[0] == "exists" and arrives["at"] == "before the acquire":
+                    held.add(orphan)
+                if args[:2] == ("lease", "acquire"):
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    if held:
+                        raise RuntimeError("hand-off storage failed")
+                    held.add(asked[-1])
+                return "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az), \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                    if arrives["at"] == "after the tick":
+                        held.add(orphan)
+                kept = [row["lease"] for row in json.loads(record.read_text())["requests"]] if record.exists() else []
+                return failed, kept, json.loads(err.getvalue().splitlines()[0]) if err.getvalue() else None
+
+            # The orphan has not arrived: the tick runs, and the id is still there afterwards.
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept), (False, [orphan]))
+            self.assertEqual((event["released"], event["record_kept"], event["requests_kept"]), (False, False, 1))
+            # It arrives once this tick's own lease is gone: the next tick gives it back.
+            arrives["at"] = "after the tick"
+            self.assertEqual(tick()[:2], (False, [orphan]))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (False, [orphan], set()))
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 1))
+            # The orphan retries its acquire after that release and takes the lease again: the id
+            # is still recorded, so the next tick gives it back once more.
+            arrives["at"] = "after the tick"
+            self.assertEqual(tick()[:2], (False, [orphan]))
+            self.assertEqual(held, {orphan})
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (False, [orphan], set()))
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 1))
+
+            # It arrives between the lease-state read and this tick's acquire: the acquire fails,
+            # both ids stay, and the next tick releases the orphan's and goes on.
+            record.write_text(json.dumps({"schema_version": 1, "blob": name, "lease": orphan}))
+            arrives["at"] = "before the acquire"
+            failed, kept, event = tick()
+            self.assertEqual((failed, kept, held), (True, [orphan, asked[-1]], {orphan}))
+            arrives["at"] = None
+            failed, kept, event = tick()
+            self.assertEqual((failed, held), (False, set()))
+            self.assertEqual(kept, [orphan, asked[-2]])
+            self.assertEqual((event["released"], event["requests_kept"]), (True, 2))
+
+            # With the lock unleased, a request older than the settle time is dropped.
+            rows = json.loads(record.read_text())["requests"]
+            rows[0]["asked_at"] -= batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            younger = rows[1]["lease"]
+            self.assertEqual(tick()[:2], (False, [younger]))
+
+    def test_releasing_recorded_requests_is_bounded_in_time(self):
+        # Each release used to inherit the 2,100-second step timeout: 100 requests against a
+        # storage service that doesn't answer held the tick's locks for days.
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            old = int(time.time()) - 2 * batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": old} for n in range(5)]
+            ids = [row["lease"] for row in rows]
+
+            def ticked(state, **constants):
+                constants = constants or {"OWN_LEASE_RECOVERY_SECS": batch.OWN_LEASE_RECOVERY_SECS}
+                record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+
+                def az(*args, **kwargs):
+                    if args[:2] == ("lease", "release") and args[args.index("--lease-id") + 1] in ids:
+                        try:
+                            raise subprocess.TimeoutExpired("az", kwargs["timeout"])
+                        except subprocess.TimeoutExpired as error:
+                            raise RuntimeError("hand-off storage failed") from error
+                    return state + "\n" if args[0] == "show" else "true"
+                failed = False
+                with patch.object(transport, "az", side_effect=az) as called, \
+                        patch.multiple(batch, **constants), contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                kept = [row["lease"] for row in json.loads(record.read_text())["requests"]]
+                return failed, called.call_args_list, kept, json.loads(err.getvalue().splitlines()[0])
+
+            # A release that gets no answer ends the releases: one call, the newest request's, with
+            # its own short timeout. The lock is still leased, so the tick stops and every id stays.
+            failed, calls, kept, event = ticked("leased")
+            releases = [call for call in calls if call.args[:2] == ("lease", "release")]
+            self.assertEqual([call.args[call.args.index("--lease-id") + 1] for call in releases], [ids[-1]])
+            self.assertEqual(releases[0].kwargs, {"timeout": batch.OWN_LEASE_CALL_TIMEOUT_SECS})
+            self.assertEqual(calls[1].kwargs, {"timeout": batch.OWN_LEASE_CALL_TIMEOUT_SECS})  # the lease state
+            self.assertEqual((failed, kept), (True, ids))
+            self.assertEqual((event["record_kept"], event["requests_kept"], event["requests_tried"]), (True, 5, 1))
+            # With no lease on the lock the tick goes on. The requests it never tried stay whatever
+            # their age; the one it tried is old enough to drop.
+            failed, calls, kept, event = ticked("available")
+            self.assertEqual((failed, kept), (False, ids[:-1]))
+            self.assertEqual((event["record_kept"], event["requests_kept"], event["requests_tried"]), (False, 4, 1))
+            # The time for all the releases is used up: no further release is sent, a call's timeout
+            # is never longer than what is left, and nothing untried is dropped.
+            failed, calls, kept, event = ticked("available", OWN_LEASE_RECOVERY_SECS=0)
+            self.assertEqual((failed, kept, event["requests_tried"]), (False, ids, 0))
+            self.assertEqual([call.args[:2] for call in calls if call.args[0] != "exists"],
+                             [("lease", "acquire"), ("lease", "release")])
+            failed, calls, kept, event = ticked("available", OWN_LEASE_RECOVERY_SECS=7)
+            self.assertLessEqual(calls[0].kwargs["timeout"], 7)
+
+    def test_requests_a_recovery_did_not_reach_come_first_in_the_next_one(self):
+        # Newest first on every tick: newer requests took the whole time each tick and the older
+        # request that held the lease was never reached.
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            asked = int(time.time()) - 2 * batch.OWN_LEASE_REQUEST_SETTLE_SECS
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": asked + n} for n in range(5)]
+            ids = [row["lease"] for row in rows]
+            holder, clock, stopped_at = ids[0], [0.0], [None]
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release") and args[args.index("--lease-id") + 1] in ids:
+                    lease = args[args.index("--lease-id") + 1]
+                    if lease == stopped_at[0]:
+                        raise batch.Terminated()
+                    clock[0] += 200  # a slow answer: two of them use up the 300 seconds
+                    if lease != holder:
+                        raise RuntimeError("hand-off storage failed")
+                    return ""
+                return "leased\n" if args[0] == "show" else "true"
+
+            def tick():
+                failed = False
+                with patch.object(transport, "az", side_effect=az) as called, \
+                        patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        with transport.lock():
+                            pass
+                    except RuntimeError:
+                        failed = True
+                released = [call.args[call.args.index("--lease-id") + 1] for call in called.call_args_list
+                            if call.args[:2] == ("lease", "release")]
+                return failed, [ids.index(lease) for lease in released if lease in ids]
+
+            def saved():
+                return json.loads(record.read_text())["requests"]
+
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertEqual(tick(), (True, [4, 3]))
+            # Every request stays, in its order and with its age; the two tried say so.
+            self.assertEqual([(row["lease"], row["asked_at"]) for row in saved()],
+                             [(row["lease"], row["asked_at"]) for row in rows])
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            self.assertEqual(tick(), (True, [2, 1]))
+            # The third tick reaches the holder first. Its release goes through, so the tick goes on.
+            failed, released = tick()
+            self.assertEqual((failed, released[0]), (False, 0))
+
+            # Among requests already tried, the one tried longest ago comes first; the untried
+            # come before them, newest first.
+            holder = None
+            for row, tried_at in zip(rows, (None, 100, 50, None, 200)):
+                row.pop("tried_at", None)
+                if tried_at is not None:
+                    row["tried_at"] = tried_at
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(batch, "OWN_LEASE_RECOVERY_SECS", 10_000):
+                self.assertEqual(tick(), (True, [3, 0, 2, 1, 4]))
+
+            # A tick stopped by SIGTERM in the middle still writes what it tried.
+            for row in rows:
+                row.pop("tried_at", None)
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            stopped_at[0] = ids[3]
+            with self.assertRaises(batch.Terminated):
+                tick()
+            self.assertEqual(["tried_at" in row for row in saved()], [False, False, False, True, True])
+            stopped_at[0] = None
+            self.assertEqual(tick(), (True, [2, 1]))
+
+            # A tried_at that is not a time makes the record unreadable as one.
+            rows[0]["tried_at"] = "soon"
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            self.assertIsNone(transport._own_lease_requests(record, name))
+
+    def test_the_lease_record_holds_a_bounded_number_of_requests(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            name = transport.report_name("controller.lock")
+            rows = [{"lease": str(uuid.UUID(int=n)), "asked_at": int(time.time())}
+                    for n in range(batch.OWN_LEASE_REQUESTS_KEPT + 5)]
+            record.write_text(json.dumps({"schema_version": 2, "blob": name, "requests": rows}))
+            with patch.object(transport, "az", return_value="true"):
+                lease = transport._acquire(name, record)
+            kept = [row["lease"] for row in json.loads(record.read_text())["requests"]]
+            self.assertEqual(len(kept), batch.OWN_LEASE_REQUESTS_KEPT)
+            self.assertEqual(kept[-1], lease)
+            self.assertEqual(kept[:-1], [row["lease"] for row in rows[-(batch.OWN_LEASE_REQUESTS_KEPT - 1):]])
+
+    def test_the_lease_record_is_synced_to_disk_before_the_acquire_is_sent(self):
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+            order = []
+            real_fsync = os.fsync
+
+            def fsync(fd):
+                order.append("fsync")
+                return real_fsync(fd)
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    order.append("acquire")
+                    self.assertEqual(json.loads(record.read_text())["requests"][-1]["lease"],
+                                     args[args.index("--proposed-lease-id") + 1])
+                return "true"
+
+            with patch.object(transport, "az", side_effect=az), patch.object(batch.os, "fsync", side_effect=fsync):
+                with transport.lock():
+                    pass
+            # The file, then its directory, then the request.
+            self.assertEqual(order, ["fsync", "fsync", "acquire"])
+
+            with patch.object(transport, "az", return_value="true"), \
+                    patch.object(batch, "save", side_effect=OSError("read-only")), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with transport.lock():
+                    pass
+            self.assertIn("lease record could not be written", err.getvalue())
+
+    def test_the_lease_record_outlives_a_kill_a_failed_release_and_a_failed_acquire(self):
+        class Killed(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as d:
+            record = Path(d) / batch.OWN_LEASE_RECORD
+            transport = batch.Transport(self.config, Path(d))
+
+            def killed_in_acquire(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    raise Killed()
+                return "true"
+
+            with patch.object(transport, "az", side_effect=killed_in_acquire):
+                with self.assertRaises(Killed):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            def release_fails(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    raise RuntimeError("no route to the storage service")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=release_fails):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        pass
+            self.assertTrue(record.exists())
+            record.unlink()
+
+            # A failed acquire may have been granted before the failure reached this process, so
+            # the id it asked for stays, and the next tick releases exactly that id.
+            asked = []
+
+            def acquire_fails(*args, **kwargs):
+                if args[:2] == ("lease", "acquire"):
+                    asked.append(args[args.index("--proposed-lease-id") + 1])
+                    raise RuntimeError("the response never arrived")
+                return "true"
+
+            with patch.object(transport, "az", side_effect=acquire_fails):
+                with self.assertRaises(RuntimeError):
+                    with transport.lock():
+                        self.fail("the lock was never held")
+            self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
+            with patch.object(transport, "az", return_value="true") as az, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with transport.lock():
+                    pass
+            first = az.call_args_list[0].args
+            self.assertEqual(first[:2] + (first[first.index("--lease-id") + 1],), ("lease", "release", asked[0]))
+            # Released, and kept through the settle time.
+            self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
 
     def test_handoff_bounds_export_and_collect_to_exact_objects(self):
         directory = Path(__file__).parent.resolve() / (".handoff-test-" + uuid.uuid4().hex)
@@ -1340,6 +1817,18 @@ class GoldOnboardingTests(unittest.TestCase):
                          {"gold-onboard": "ok", "gold-promote": "ok"})
         # Gold runs before any feed work in the tick.
         self.assertEqual(self.fake.actions[:2], [("step", "gold-onboard"), ("step", "gold-promote")])
+
+    def test_a_malformed_stale_assignment_count_stops_the_tick_before_gold_submits(self):
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": -1}}
+        with self.assertRaisesRegex(ValueError, "stale assignment"):
+            self.tick()
+        self.assertEqual(self.fake.steps, [])
+        self.assertEqual(self.fake.actions, [])
+        # The same tick with a well-formed count runs gold.
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": {"usnm_ocr": 1}}
+        self.assertEqual(self.tick()["assigned_no_result"], {"usnm_ocr": 1})
+        self.assertEqual(self.fake.actions[:1], [("step", "gold-onboard")])
 
     def test_its_steps_are_timed_as_the_gold_phase(self):
         self.fake.timings = batch.Timings()
@@ -1861,8 +2350,12 @@ class NativePlanTests(unittest.TestCase):
         self.fake = NativeFake([message(number) for number in range(1, 40)], {13: 24})
         self.fake.assertions = []
 
-    def tick(self, **kwargs):
-        return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+    def tick(self, acknowledge=True, **kwargs):
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, **kwargs)
+        if acknowledge:
+            # As main() does once the summary is out.
+            batch.acknowledge_native_pause_clear(self.state, event, lambda: None)
+        return event
 
     def native_submissions(self):
         return [unit for action in self.fake.actions if action[0] == "submit-native" for unit in action[1]]
@@ -1961,16 +2454,28 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(event["native"]["paused"]["jobs"], alert["jobs"])
         self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "export", "submit-native")])
         self.assertTrue(all(row["stage"] != "published" for row in self.fake.rows))
-        # Paused until an operator resumes it, even once the result could be published.
+        self.assertEqual((alert["count"], alert["unpublished"], alert["kept"]), (4, 4, 0))
+        # Still failing: still paused, since the first failure.
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The tick whose collect publishes them all clears the pause itself, with an alert
+        # (#1961), and goes on to submit.
         self.fake.hold = False
         self.fake.actions.clear()
         event = self.tick()
-        self.assertEqual(event["backpressure_reason"], "native_paused")
-        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
-        event = self.tick(resume_native=True)
         self.assertNotIn("native_paused", self.state)
         self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_paused"])
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual((cleared["count"], cleared["collected"], cleared["paused_at"]), (4, 4, NOW))
+        self.assertEqual(event["native"]["pause_cleared"]["jobs"], alert["jobs"])
+        self.assertEqual(len(self.state["native_pause_clears"]), 1)
         self.assertTrue(self.native_submissions())
+        # Alerted once: the next tick has neither alert.
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"].startswith("native_pause")])
+        self.assertIsNone(event["native"]["pause_cleared"])
         # Only a native plan can be resumed; a container plan still stops on a held result
         # (test_trust_hold_and_terminal_failures_stop_feed).
         with self.assertRaisesRegex(ValueError, "--resume-native"):
@@ -2022,12 +2527,338 @@ class NativePlanTests(unittest.TestCase):
         event = self.tick()
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("held scope", self.state["native_paused"]["reason"])
-        # Kept results are never collected again, and they still keep the plan paused: a resume
-        # while they are there pauses it again, and claims nothing.
+        self.assertEqual((self.state["native_paused"]["kept"], self.state["native_paused"]["count"]), (4, 4))
+        # Kept results are not collected again by a tick, and they keep the plan paused.
         self.fake.actions.clear()
-        event = self.tick(resume_native=True)
+        event = self.tick()
         self.assertFalse([a for a in self.fake.actions if a[0] in ("collect", "claim", "submit-native")])
         self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A resume collects each once more (#1993). Still held: kept again, paused again, nothing
+        # claimed, and no clear.
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertFalse([a for a in self.fake.actions if a[0] in ("claim", "submit-native")])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_recollect", self.state)
+        # Once only: the next tick collects none of them.
+        self.fake.actions.clear()
+        self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+
+    def test_a_resume_publishes_kept_results_whose_hold_was_released(self):
+        # 15 Nov 2026 (#1993): the hold was released, the records still said `held`, and the
+        # pause came straight back after every resume.
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.fake.actions.clear()
+        event = self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertTrue(all(row["stage"] == "published" for row in self.fake.rows[:4]))
+        self.assertNotIn("native_paused", self.state)
+        self.assertNotEqual(event["backpressure_reason"], "native_paused")
+        self.assertTrue(self.native_submissions())
+
+    def test_kept_results_are_collected_again_a_step_at_a_time_and_the_pause_shows_the_count(self):
+        self.config["pages_per_host"] = 24
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        paused = event["native"]["paused"]
+        self.assertEqual((len(paused["jobs"]), paused["count"], paused["kept"], paused["unpublished"]), (5, 10, 10, 0))
+        self.fake.scope_held = False
+        self.config["batch_size"] = 4
+        for left, cleared in ((6, False), (2, False), (0, True)):
+            self.fake.actions.clear()
+            event = self.tick(resume_native=True) if left == 6 else self.tick()
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+            self.assertEqual("native_paused" not in self.state, cleared)
+            if not cleared:
+                self.assertEqual(event["native"]["paused"]["count"], left)
+                self.assertFalse(self.native_submissions())
+        self.assertTrue([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_kept_result_whose_second_collect_fails_is_tried_once_and_stays_paused(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+        # This transport stops at the first failure: the three results after it were never
+        # tried, so they stay on the list, and the one that was tried is off it.
+        tried = []
+        for left in (3, 2, 1, 0):
+            self.fake.actions.clear()
+            with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+                self.tick(resume_native=True) if left == 3 else self.tick()
+            tried += [a[1] for a in self.fake.actions if a[0] == "collect"]
+            self.assertEqual(len(self.state.get("native_recollect", [])), left)
+        self.assertEqual(len(tried), 4)
+        self.assertEqual(len(set(tried)), 4)
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "collect"])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_transport_that_tries_every_job_leaves_no_kept_result_on_the_list(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        self.assertNotIn("native_recollect", self.state)
+
+    def test_a_failed_second_collect_fails_the_tick_even_beside_another_unpublished_result(self):
+        # Two results kept under a hold, two more returned since. One collect step takes all four
+        # and all four fail: the new ones stay unpublished, which used to let the tick end as a
+        # success although the kept results' one more try had failed and was off the list.
+        self.tick()
+        jobs = list(self.fake.jobs.values())
+        for job in jobs[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.scope_held = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["kept"], 2)
+        self.results_in()
+        self.fake.scope_held = False
+        self.fake.hold = True
+
+        def collect_batch(pairs):
+            errors = []
+            for job_id, spool in pairs:
+                try:
+                    self.fake.collect(job_id, spool)
+                except RuntimeError as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
+        self.fake.collect_batch = collect_batch
+        self.fake.actions.clear()
+        with self.assertRaisesRegex(RuntimeError, "trust gate refused"):
+            self.tick(resume_native=True)
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 4)
+        # Tried once, and the pause is on record before the tick fails.
+        self.assertNotIn("native_recollect", self.state)
+        paused = self.state["native_paused"]
+        self.assertEqual((paused["cause"], paused["unpublished"], paused["kept"]), ("collect", 2, 2))
+        # The next tick has no second try in its collect: it goes on, paused, as before.
+        self.fake.actions.clear()
+        event = self.tick()
+        self.assertEqual(len([a for a in self.fake.actions if a[0] == "collect"]), 2)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+
+    def test_a_collect_never_turns_a_submission_pause_into_one_that_clears_itself(self):
+        # A refused submission pauses the plan while an earlier unit's result is still out.
+        self.tick()
+        self.fake.refuse = {13}
+        list(self.fake.jobs.values())[0]["spool"] = "/project/usnmocr/results/0"
+        self.config["pages_per_host"] = 24
+        event = self.tick()
+        paused = dict(self.state["native_paused"])
+        self.assertEqual(paused["cause"], "submit")
+        self.assertIn("trust refuses host 13", paused["reason"])
+        # That result comes back and is kept by a held scope: the pause is still the submission's.
+        self.fake.refuse = set()
+        self.results_in()
+        self.fake.scope_held = True
+        event = self.tick()
+        now = self.state["native_paused"]
+        self.assertEqual((now["cause"], now["reason"], now["jobs"], now["at"]),
+                         ("submit", paused["reason"], paused["jobs"], paused["at"]))
+        self.assertEqual(now["collect"]["cause"], "collect")
+        self.assertGreater(now["collect"]["kept"], 0)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # The hold is released and the results collected by hand: a clean tick does not clear it.
+        self.fake.scope_held = False
+        for row in self.fake.rows:
+            row["stage"] = "published"
+            row.pop("held", None)
+        for _ in range(2):
+            event = self.tick()
+            self.assertEqual(event["backpressure_reason"], "native_paused")
+            self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("collect", self.state["native_paused"])
+        self.assertNotIn("native_pause_clears", self.state)
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_clear_is_still_alerted_when_the_tick_that_made_it_fails_later(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        # Cleared and on record, with the alert still owed.
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(self.state["native_pause_clear_pending"], [self.state["native_pause_clears"][-1]])
+        self.fake.claim = claim
+        # A tick whose summary never got out (the lock release failed, say) leaves the alert owed:
+        # the tick itself never drops the marker.
+        for _ in range(2):
+            event = self.tick(acknowledge=False)
+            (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+            self.assertEqual((cleared["count"], cleared["paused_at"]), (4, NOW))
+            self.assertEqual(event["native"]["pause_cleared"], self.state["native_pause_clears"][-1])
+            self.assertIn("native_pause_clear_pending", self.state)
+        # A summary without the alert acknowledges nothing; one with it does, and is saved.
+        saved = []
+        batch.acknowledge_native_pause_clear(self.state, {"alerts": []}, lambda: saved.append(1))
+        self.assertIn("native_pause_clear_pending", self.state)
+
+        def unwritable():
+            raise OSError("read-only")
+
+        # The summary is out by then: a state file that can't be written is a warning, the
+        # marker stays, and the next tick repeats the alert.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            batch.acknowledge_native_pause_clear(self.state, event, unwritable)
+        self.assertIn("native_pause_clear_pending", self.state)
+        self.assertIn("could not be marked as sent", err.getvalue())
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
+        self.assertNotIn("native_pause_clear_pending", self.state)
+        self.assertEqual(saved, [1])
+        event = self.tick()
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
+    def test_a_second_clear_never_replaces_an_alert_still_owed(self):
+        # Pause A cleared, pause B set and cleared, and no summary got out in between: both
+        # clears are owed, and each is dropped only by a summary that carried its alert.
+        first = {"at": NOW - 600, "paused_at": NOW - 900, "reason": "collect left a native result unpublished",
+                 "jobs": ["a" * 64], "count": 1, "collected": 1}
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        self.fake.hold = False
+        # The marker's first form, one clear as an object, is the queue's first entry.
+        self.state["native_pause_clear_pending"] = dict(first)
+        claim = self.fake.claim
+
+        def down(count):
+            raise RuntimeError("queue down")
+        self.fake.claim = down
+        with self.assertRaisesRegex(RuntimeError, "queue down"):
+            self.tick()
+        self.fake.claim = claim
+        second = self.state["native_pause_clears"][-1]
+        self.assertEqual(self.state["native_pause_clear_pending"], [first, second])
+        event = self.tick(acknowledge=False)
+        alerts = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual([(a["at"], a["paused_at"], a["count"]) for a in alerts],
+                         [(first["at"], first["paused_at"], 1), (second["at"], second["paused_at"], 4)])
+        self.assertEqual(event["native"]["pause_cleared"], second)
+        # A summary that carried only the second clear's alert leaves the first owed.
+        saved = []
+        partial = {"alerts": [a for a in alerts if a["at"] == second["at"]]}
+        batch.acknowledge_native_pause_clear(self.state, partial, lambda: saved.append(1))
+        self.assertEqual((self.state["native_pause_clear_pending"], saved), ([first], [1]))
+        event = self.tick(acknowledge=False)
+        (alert,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(alert["at"], first["at"])
+        batch.acknowledge_native_pause_clear(self.state, event, lambda: saved.append(1))
+        self.assertNotIn("native_pause_clear_pending", self.state)
+
+    def test_a_partial_collect_never_clears_the_pause(self):
+        # Two results fail to collect and pause the plan; then all ten are in, collected four a
+        # tick. Only the tick that takes the last of them clears it.
+        self.config["pages_per_host"] = 24
+        self.tick()
+        for job in list(self.fake.jobs.values())[:2]:
+            job["spool"] = "/project/usnmocr/results/0"
+        self.fake.hold = True
+        self.tick()
+        self.assertEqual(self.state["native_paused"]["count"], 2)
+        self.fake.hold = False
+        self.results_in()
+        self.config["batch_size"] = 4
+        for cleared in (False, False, True):
+            event = self.tick()
+            self.assertEqual("native_paused" not in self.state, cleared)
+            self.assertEqual(bool([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), cleared)
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows[:10]), 10)
+
+    def test_a_collect_that_fails_part_way_never_clears_the_pause(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # The next collect publishes the first result and fails on the second.
+        collect, seen = self.fake.collect, []
+
+        def failing(job_id, spool):
+            seen.append(job_id)
+            self.fake.hold = len(seen) > 1
+            collect(job_id, spool)
+        self.fake.collect = failing
+        event = self.tick()
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows), 1)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertEqual(event["native"]["paused"]["count"], 3)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertNotIn("native_pause_clears", self.state)
+
+    def test_a_tick_with_nothing_to_collect_clears_the_pause_only_on_freshly_read_journals(self):
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        # Nothing to collect (no spool reported) and the results still unpublished: paused.
+        spools = {job_id: job["spool"] for job_id, job in self.fake.jobs.items()}
+        for job in self.fake.jobs.values():
+            job["spool"] = None
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # Collected by hand since: the tick reads the journals again and clears it, alerting.
+        for row in self.fake.rows:
+            if row["job"]["id"] in spools:
+                row["stage"] = "published"
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["collected"], 0)
+
+    def test_a_pause_from_before_this_version_clears_by_its_reason_and_a_submit_pause_never_does(self):
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [],
+                                       "reason": "collect left a native result unpublished (boom)"}
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], NOW - 60)
+        self.state["native_paused"] = {"at": NOW - 60, "jobs": [], "reason": "trust refuses host 13"}
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.tick(resume_native=True)
+        self.assertNotIn("native_paused", self.state)
 
     def test_a_refused_submission_creates_nothing_and_pauses_the_plan(self):
         self.fake.refuse = {13}
@@ -2035,9 +2866,11 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(self.fake.jobs, {})
         self.assertEqual(event["backpressure_reason"], "native_paused")
         self.assertIn("trust refuses host 13", self.state["native_paused"]["reason"])
+        # Not the collect step's pause: no tick clears it (#1961), only --resume-native.
         self.fake.actions.clear()
-        self.tick()
+        event = self.tick()
         self.assertEqual(self.native_submissions(), [])
+        self.assertEqual(event["backpressure_reason"], "native_paused")
 
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
@@ -2218,6 +3051,47 @@ class NativePlanTests(unittest.TestCase):
         self.fake.cpus = {13: 24, 21: 8}
         self.trusted({self.config["image"]: {"eng": [13, 21]}}, {})
         self.assertEqual(self.tick()["native"]["hosts"], [13])
+
+    def test_a_native_plan_reports_its_own_platforms_results_in_progress(self):
+        # #1971: the status page counts usnm_ocr_native across every platform. On 13 Nov a Linux
+        # plan's alert showed 94 in progress, all on two silent Windows hosts.
+        status = {"apps": {"usnm_ocr_native": {"unsent": 0, "in_progress": 97}}}
+        counts = {"windows_x86_64": 94, "x86_64-pc-linux-gnu": 3}
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        batch._validate_native_plan(self.config)
+        batch._validate_cohort_spec({"app": "usnm_ocr_native", "platform": "x86_64-pc-linux-gnu"})
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["platform"], "x86_64-pc-linux-gnu")
+        self.assertEqual(event["cohort"]["in_progress"], 3)
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.assertEqual(event["alerts"][0]["in_progress"], 3)
+        self.assertEqual(event["alerts"][0]["in_progress_by_platform"], counts)
+        # The other platform's units take none of this plan's room: admission counts its own.
+        self.assertEqual(len(self.native_submissions()), 4)
+        # A platform with nothing in progress has no row.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        self.config["platform"] = "arm64-apple-darwin"
+        self.assertEqual(self.tick(server_status=status)["cohort"]["in_progress"], 0)
+        # Without a platform, or from an inventory without the count, the app's count stands.
+        self.setUp()
+        self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": counts}
+        event = self.tick(server_status=status)
+        self.assertEqual((event["cohort"]["platform"], event["cohort"]["in_progress"]), ("all", 97))
+        self.assertEqual(event["cohort"]["in_progress_by_platform"], counts)
+        self.setUp()
+        self.config["platform"] = "x86_64-pc-linux-gnu"
+        event = self.tick(server_status=status)
+        self.assertEqual(event["cohort"]["in_progress"], 97)
+        self.assertIsNone(event["cohort"]["in_progress_by_platform"])
+        for bad in ({"windows x86": 1}, {"windows_x86_64": -1}, {"windows_x86_64": "1"}, [1]):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.fake.inventory = lambda: {**inventory(), "native_in_progress_by_platform": bad}
+                with self.assertRaisesRegex(ValueError, "native platform inventory"):
+                    self.tick()
 
     def test_a_hosts_room_is_shared_by_every_native_plan(self):
         # #1780: host 13's room is 4. Another plan has 3 units on it, and a spot replay one, so
@@ -2499,10 +3373,23 @@ class QueueModeTests(unittest.TestCase):
                     self.assertEqual(self.fake.actions[collects:],
                                      [("claim", 1), ("export", "test_batch", [message(3)["page"]]),
                                       ("submit", self.fake.rows[-1]["job"]["id"])])
-        # Never more than batch_size.
+        # Above batch_size too (29 Nov): batch_size is in the plan's allocation digest, so the
+        # cap is how a running plan's ticks grow. The cohort's target still bounds the claim.
         self.state, self.fake = {}, QueueFake([message(number) for number in range(1, 8)])
         event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
-        self.assertEqual((self.fake.actions[0], event["refill_cap"]), (("claim", 2), 2))
+        self.assertEqual(event["refill_cap"], 50)
+        claimed = self.fake.actions[0][1]
+        self.assertGreater(claimed, self.config["batch_size"])
+        # Its results all come in: the next tick collects them all, more than batch_size, so
+        # nothing is left held to stop the refill, and it claims again.
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        self.fake.actions.clear()
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_cap=50)
+        actions = [action[0] for action in self.fake.actions]
+        self.assertGreater(actions.count("collect"), self.config["batch_size"])
+        self.assertEqual(event["collection_backlog"], 0)
+        self.assertIn("claim", actions)
 
     def journal_soft_cap_setup(self):
         # Two pages out, each with a journal; then both results come in.
@@ -4364,6 +5251,17 @@ class BatchedStepsTests(unittest.TestCase):
             ("bridge", "spool-out", self.J1), ("handoff", "collect", self.J1),
             ("bridge", "spool-out", self.J2), ("handoff", "collect", self.J2)])
 
+    def test_off_a_failure_says_which_jobs_it_got_to(self):
+        t = batch.Transport(queue_config(), Path("."))
+
+        def step(target, name, **v):
+            if (name, v.get("JOB_ID")) == ("collect", self.J1):
+                raise RuntimeError("handoff/collect failed")
+
+        with patch.object(t, "step", side_effect=step), self.assertRaises(RuntimeError) as raised:
+            t.collect_batch(pair for pair in [(self.J1, self.S1), (self.J2, self.S2)])
+        self.assertEqual(raised.exception.attempted, [self.J1])
+
     def test_off_a_failure_stops_the_per_job_flow_as_before(self):
         t = batch.Transport(queue_config(), Path("."))
         sent = []
@@ -4476,6 +5374,27 @@ class BatchedStepsTests(unittest.TestCase):
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply", *bad]), 1)
                 self.assertIn(message, err.getvalue())
+
+    def test_export_sends_each_execution_only_its_pages_journals(self):
+        # 29 Nov: with a {job: page} map, each execution reads its own pages' journals, and a
+        # multi-batch one names each journal's page so each base batch's run reads only its own.
+        pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
+                 {"page": "sn2/1890-05-03/ed-1/seq-1", "batch": "dlc_aaa", "scan": "/tank/ocr/scans/keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"}]
+        journals = {"a" * 64: pages[0]["page"], "b" * 64: pages[1]["page"]}
+        cfg = queue_config()
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), batch_export=False)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        self.assertEqual({c.kwargs["HANDOFF_BATCH"]: c.kwargs["HANDOFF_JOBS"] for c in step.call_args_list},
+                         {"dlc_aaa": "b" * 64, "dlc_bbb": "a" * 64})
+        self.assertFalse(any("HANDOFF_JOB_PAGES" in c.kwargs for c in step.call_args_list))
+        t = batch.Transport(cfg, Path("."), batch_export=True)
+        with patch.object(t, "step") as step:
+            t.export(pages, journals)
+        sent = step.call_args.kwargs
+        self.assertEqual(sent["HANDOFF_JOBS"].split(","), ["a" * 64, "b" * 64])
+        self.assertEqual(sent["HANDOFF_JOB_PAGES"].split(","), [pages[0]["page"], pages[1]["page"]])
 
     def test_batch_export_sends_every_batch_in_one_execution(self):
         pages = [{"page": "sn1/1890-05-03/ed-1/seq-1", "batch": "dlc_bbb", "scan": "/tank/ocr/scans/keep/dlc_bbb/sn1/1890-05-03/1/1.jp2"},
@@ -4957,6 +5876,225 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(set(timings["phases"]), {"lock", "unlock"})
         phases = [json.loads(line)["phase"] for line in err.getvalue().splitlines()]
         self.assertEqual(phases, ["lock", "unlock"])
+
+    def test_sigterm_stops_the_tick_with_the_lease_released_and_a_failure_line(self):
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            # A second one while the first unwinds is ignored.
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        def step_that_swallows_errors(*args, **kwargs):
+            try:
+                terminated()
+            except Exception:
+                self.fail("SIGTERM was taken for a step failure")
+
+        earlier = signal.getsignal(signal.SIGTERM)
+        for tick in (terminated, step_that_swallows_errors):
+            out, err = io.StringIO(), io.StringIO()
+            with patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch.Transport, "az", return_value="true") as az, \
+                    patch.object(batch, "tick", side_effect=tick), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertFalse((Path(d) / batch.OWN_LEASE_RECORD).exists())
+            self.assertEqual(az.call_args_list[-1].args[:2], ("lease", "release"))
+            self.assertEqual(out.getvalue(), "")
+            failure = json.loads(err.getvalue().splitlines()[-1])
+            self.assertEqual((failure["event"], failure["error"]), ("boinc_batch_failure", "terminated by SIGTERM"))
+            self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
+
+    def test_a_sigterm_during_the_lease_release_waits_for_the_release(self):
+        # Raised in the middle of the release, it left the infinite lease held with nothing to try
+        # again. The release ends first, then the tick ends as terminated.
+        earlier = signal.getsignal(signal.SIGTERM)
+        for release_fails in (False, True):
+            done = []
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    done.append("release")
+                    if release_fails:
+                        raise RuntimeError("hand-off storage failed")
+                return "true"
+
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(release_fails=release_fails), \
+                    patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch.Transport, "az", side_effect=az), \
+                    patch.object(batch, "tick", return_value={}), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertEqual(done, ["release"])
+                # The record goes only when the release went through.
+                self.assertEqual((Path(d) / batch.OWN_LEASE_RECORD).exists(), release_fails)
+                failure = json.loads(err.getvalue().splitlines()[-1])
+                self.assertEqual((failure["event"], failure["error"]),
+                                 ("boinc_batch_failure", "terminated by SIGTERM"))
+                self.assertIs(signal.getsignal(signal.SIGTERM), earlier)
+                self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_between_the_tick_and_the_deferral_still_releases_the_lease(self):
+        # After the tick's work and before the release's deferral began, Terminated was raised
+        # with nothing released. The release now runs once, whole, before the tick ends.
+        deferred = batch.sigterm_deferred
+        for release_fails in (False, True):
+            entered, released = [], []
+
+            @contextlib.contextmanager
+            def signalled_first():
+                entered.append(1)
+                if len(entered) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    self.fail("SIGTERM did not arrive before the deferral")
+                with deferred():
+                    yield
+
+            def az(*args, **kwargs):
+                if args[:2] == ("lease", "release"):
+                    released.append(1)
+                    if release_fails:
+                        raise RuntimeError("hand-off storage failed")
+                return "true"
+
+            err = io.StringIO()
+            with self.subTest(release_fails=release_fails), \
+                    patch.object(batch, "load_config", return_value=queue_config()), \
+                    patch.object(batch, "digest", return_value="x"), \
+                    patch.object(batch, "sigterm_deferred", signalled_first), \
+                    patch.object(batch.Transport, "az", side_effect=az), \
+                    patch.object(batch, "tick", return_value={}), \
+                    tempfile.TemporaryDirectory() as d:
+                (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+                self.assertEqual((len(entered), len(released)), (2, 1))
+                self.assertEqual((Path(d) / batch.OWN_LEASE_RECORD).exists(), release_fails)
+                self.assertEqual(json.loads(err.getvalue().splitlines()[-1])["error"], "terminated by SIGTERM")
+
+    def test_a_release_that_fails_after_a_sigterm_in_the_tick_still_ends_as_terminated(self):
+        # The release's error took the place of Terminated and the tick exited 1 with no
+        # termination line. Both lines are written now, the error's first, and the exit is 143.
+        def az(*args, **kwargs):
+            if args[:2] == ("lease", "release"):
+                raise RuntimeError("hand-off storage failed")
+            return "true"
+
+        def terminated(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        err = io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", side_effect=az), \
+                patch.object(batch, "tick", side_effect=terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            self.assertTrue((Path(d) / batch.OWN_LEASE_RECORD).exists())
+        lines = [json.loads(line) for line in err.getvalue().splitlines()]
+        self.assertEqual([line["event"] for line in lines[-2:]], ["boinc_batch_failure"] * 2)
+        self.assertEqual([line["error"] for line in lines[-2:]],
+                         ["hand-off storage failed", "terminated by SIGTERM"])
+        self.assertEqual(batch.SIGTERM_STATE, {"deferred": 0, "pending": False, "received": False})
+
+    def test_a_sigterm_before_the_summary_still_says_which_pauses_were_cleared(self):
+        # The termination line was built apart from the failure line and left out what the state
+        # still owes: the cleared pause, the held results.
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+
+        def clears_then_terminated(config, state, transport, persist, **kwargs):
+            state["native_pause_clear_pending"] = [pending]
+            state["held_since"] = {"job": time.time() - 60}
+            persist()
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.fail("the tick went on after SIGTERM")
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch.Transport, "az", return_value="true"), \
+                patch.object(batch, "tick", side_effect=clears_then_terminated), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps({"config_sha256": "x"}))
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply"]), 143)
+            state = json.loads((Path(d) / "state.json").read_text())
+        failure = json.loads(err.getvalue().splitlines()[-1])
+        self.assertEqual((out.getvalue(), failure["error"]), ("", "terminated by SIGTERM"))
+        self.assertEqual(failure["native_pause_cleared"], [pending])
+        self.assertEqual(failure["collection_held"], 1)
+        self.assertIn("unlock", failure["timings"]["phases"])
+        # Still owed on disk: the next tick that finishes alerts it.
+        self.assertEqual(state["native_pause_clear_pending"], [pending])
+
+    def test_main_drops_the_owed_pause_clear_alert_only_after_the_lock_is_released_and_the_summary_is_out(self):
+        pending = {"at": 1700000000, "paused_at": 1699990000, "reason": "collect left a native result unpublished",
+                   "count": 4}
+        cleared = {"event": "boinc_batch_tick", "alerts": [{"code": "native_pause_cleared", **pending}]}
+
+        class Releasing:
+            release_fails = False
+
+            def __init__(self, timings):
+                self.timings = timings
+
+            @contextlib.contextmanager
+            def lock(self):
+                yield
+                if self.release_fails:
+                    raise RuntimeError("hand-off storage failed; inspect the execution privately before retrying")
+
+        class Closed(io.StringIO):
+            def flush(self):
+                raise OSError("stdout is gone")
+
+        def run(out):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = batch.main(["--config", "c.json", "--state-dir", d, "--apply"])
+            state = json.loads((Path(d) / "state.json").read_text())
+            return code, state, [json.loads(line) for line in err.getvalue().splitlines()]
+
+        with patch.object(batch, "load_config", return_value=queue_config()), \
+                patch.object(batch, "Transport", side_effect=lambda *a, **k: Releasing(k["timings"])), \
+                patch.object(batch, "digest", return_value="x"), \
+                patch.object(batch, "tick", return_value=dict(cleared)), \
+                tempfile.TemporaryDirectory() as d:
+            (Path(d) / "state.json").write_text(json.dumps(
+                {"config_sha256": "x", "native_pause_clear_pending": pending}))
+            # The lease release fails after the tick: no summary, so the marker stays and the
+            # failure line says the pause was cleared.
+            Releasing.release_fails = True
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual((code, out.getvalue()), (1, ""))
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
+            # The summary can't be written out: the same.
+            Releasing.release_fails = False
+            code, state, lines = run(Closed())
+            self.assertEqual(code, 1)
+            self.assertEqual(state["native_pause_clear_pending"], pending)
+            self.assertEqual(lines[-1]["native_pause_cleared"], [pending])
+            # Released and written: acknowledged, on disk.
+            out = io.StringIO()
+            code, state, lines = run(out)
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out.getvalue())["alerts"][0]["code"], "native_pause_cleared")
+            self.assertNotIn("native_pause_clear_pending", state)
 
     def test_main_prints_phases_and_a_failed_tick_says_how_far_it_got(self):
         class Failing:
@@ -5495,12 +6633,12 @@ class QueueTransportTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f, \
                 tempfile.TemporaryDirectory() as state:
             json.dump(config(), f); f.flush()
-            for flags, shown in (([], 2), (["--refill-cap", "1"], 1), (["--refill-cap", "9"], 2)):
+            for flags, shown in (([], 2), (["--refill-cap", "1"], 1), (["--refill-cap", "9"], 9)):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state, *flags]), 0)
                 self.assertEqual(json.loads(out.getvalue())["refill_cap"], shown)
-            for bad in ("0", "501"):
+            for bad in ("0", str(batch.MAX_TICK_PAGES + 1)):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,
@@ -6086,6 +7224,19 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         self.assertEqual(event["global_pending_counted"], 1000)
         self.assertEqual(self.fake.jobs, {})
 
+    def test_a_tick_reports_the_units_assigned_to_a_host_with_no_result_after_their_deadline(self):
+        # #1944: the server's count by app, passed through; None from an image without it.
+        caps = {"low_watermark": 1, "high_watermark": 4}
+        self.assertIsNone(self.tick(**caps)["assigned_no_result"])
+        inventory = self.fake.inventory
+        stale = {"usnm_ocr_native": 2, "usnm_ocr": 190}
+        self.fake.inventory = lambda: {**inventory(), "assigned_no_result_by_app": stale}
+        self.assertEqual(self.tick(**caps)["assigned_no_result"], {"usnm_ocr": 190, "usnm_ocr_native": 2})
+        for bad in ({"usnm_ocr": -1}, {"usnm_ocr": "3"}, ["usnm_ocr"]):
+            stale = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "stale assignment"):
+                self.tick(**caps)
+
     def test_non_ocr_cohort_app_selectors_are_rejected(self):
         # Regression for comment 4308954020 and Round-4 selector validation:
         # Transport.submit() and BOINC status/inventory accounting only support
@@ -6099,15 +7250,26 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                 with self.assertRaisesRegex(batch.ConfigError, "only dispatches usnm_ocr"):
                     batch.resolve_watermarks({**self.config, "app": bad_app},
                                              self.fake.inventory())
+        # A platform is for a native plan only (#1971), and only one a native build can be bound on.
         for bad_platform in ("x86_64-pc-linux-gnu", "arm64-apple-darwin", "linux"):
             with self.subTest(platform=bad_platform):
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch.normalize_cohort_platform(bad_platform)
+                    batch.normalize_cohort_platform(bad_platform, "usnm_ocr")
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
-                    batch._validate_cohort_spec({"platform": bad_platform})
+                    batch._validate_native_plan({**self.config, "platform": bad_platform})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_native_plan({**self.config, "cohorts": {"c": {"platform": bad_platform}}})
                 with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
                     batch.resolve_watermarks({**self.config, "platform": bad_platform},
                                              self.fake.inventory())
+        for unknown in ("linux", "aarch64-unknown-linux-gnu", 7):
+            with self.subTest(platform=unknown):
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown)
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch._validate_cohort_spec({"platform": unknown})
+                with self.assertRaisesRegex(batch.ConfigError, "application-scoped across all platforms"):
+                    batch.normalize_cohort_platform(unknown, "usnm_ocr_native")
         for bad_resource in ("gpu", "cuda", "mps"):
             with self.subTest(resource=bad_resource):
                 with self.assertRaisesRegex(batch.ConfigError, "CPU-only"):
@@ -6618,12 +7780,13 @@ class StepChunkingTests(unittest.TestCase):
             call()
         return sent
 
-    def test_batch_size_goes_up_to_500(self):
+    def test_batch_size_goes_up_to_max_tick_pages(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         path = directory / "plan.json"
-        path.write_text(json.dumps(dict(config(), batch_size=500)))
-        self.assertEqual(batch.load_config(path)["batch_size"], 500)
-        path.write_text(json.dumps(dict(config(), batch_size=501)))
+        top = batch.MAX_TICK_PAGES
+        path.write_text(json.dumps(dict(config(), batch_size=top)))
+        self.assertEqual(batch.load_config(path)["batch_size"], top)
+        path.write_text(json.dumps(dict(config(), batch_size=top + 1)))
         with self.assertRaisesRegex((ValueError, RuntimeError), "batch_size"):
             batch.load_config(path)
 
@@ -6667,6 +7830,26 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(batch.unit_steps([ids[:60], ids[60:110], ids[110:]]),
                          [[ids[:60]], [ids[60:110], ids[110:]]])
 
+    def test_claim_and_export_steps_take_up_to_wide_step_ids(self):
+        # 29 Nov: each step's ssh, podman and start-up cost 15-20 s whatever it took, so claim and
+        # export take WIDE_STEP_IDS (500) a step; the other steps keep STEP_IDS.
+        self.assertEqual((batch.WIDE_STEP_IDS, batch.STEP_IDS), (500, 100))
+        t = batch.Transport(queue_config(), Path("."))
+        asked = []
+
+        def step_claim(count):
+            asked.append(count)
+            return [message(len(asked) * 1000 + i) for i in range(count)]
+
+        with patch.object(t, "claim_step", side_effect=step_claim):
+            self.assertEqual(len(t.claim(1200)), 1200)
+        self.assertEqual(asked, [500, 500, 200])
+        script = (batch.REPO / "boinc/images/bridge/handoff-job.sh").read_text()
+        for limit in ('[ "$max" -le 500 ]', '[ "${#all_pages[@]}" -le 500 ]', '[ "${#jobs[@]}" -le 500 ]',
+                      '[ "${#scans[@]}" -le 500 ]', 'HANDOFF_PAGES is at most 500 queue-fed pages'):
+            self.assertIn(limit, script)
+
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_claim_takes_up_to_100_a_step_and_stops_when_the_queue_runs_dry(self):
         t = batch.Transport(queue_config(), Path("."))
         asked = []
@@ -6684,6 +7867,7 @@ class StepChunkingTests(unittest.TestCase):
             self.assertEqual(len(t.claim(30)), 30)
         self.assertEqual(asked, [30])
 
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_claim_goes_on_past_a_step_that_spent_its_receive_budget(self):
         # #1751: a step that reads past settled held or unusable messages to its budget takes
         # fewer pages than asked for while the queue still holds usable ones further back.
@@ -6757,6 +7941,7 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (root / "scheduler/held-pages").glob("*.json")),
                          [f"{plan}.0000.json"])
 
+    @patch.object(batch, "WIDE_STEP_IDS", 100)
     def test_a_later_claim_failure_keeps_every_earlier_claim(self):
         t = batch.Transport(queue_config(), Path("."))
         first = [message(i) for i in range(1, 101)]

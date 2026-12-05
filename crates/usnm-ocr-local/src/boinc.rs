@@ -142,6 +142,10 @@ impl Snapshot {
     }
 }
 
+/// The most pages one export's cohort may reserve or adopt: one export step's pages of a base
+/// batch (usnm-boinc's export selection, 29 Nov 2026).
+pub const MAX_COHORT_PAGES: usize = 500;
+
 /// Validate every row before writing a single create-only cohort part. Exact
 /// prior reservations are replays, including when publication of that part
 /// succeeded but its response (or the local journal update) was lost.
@@ -153,8 +157,8 @@ pub async fn reserve(
     run: &str,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !rows.is_empty() && rows.len() <= 100,
-        "reserve 1 to 100 pages"
+        !rows.is_empty() && rows.len() <= MAX_COHORT_PAGES,
+        "reserve 1 to {MAX_COHORT_PAGES} pages"
     );
     let owner = usnm_state::owner_id();
     let lease = take_waiting(state, &owner).await?;
@@ -392,8 +396,8 @@ pub async fn adopt(
     rows: &[ledger::Queued],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !rows.is_empty() && rows.len() <= 100,
-        "adopt 1 to 100 pages"
+        !rows.is_empty() && rows.len() <= MAX_COHORT_PAGES,
+        "adopt 1 to {MAX_COHORT_PAGES} pages"
     );
     let owner = usnm_state::owner_id();
     let lease = take_waiting(state, &owner).await?;
@@ -472,6 +476,52 @@ mod tests {
 
     fn state() -> State {
         State::new(Arc::new(MemoryDocs::default()))
+    }
+
+    fn rows(n: usize) -> Vec<ledger::Queued> {
+        (1..=n)
+            .map(|seq| ledger::Queued {
+                doc_id: format!("sn00000001_1900-01-01_ed-1_seq-{seq}"),
+                batch: "test_batch".into(),
+                batch_version: 1,
+                reason: "bulk".into(),
+                language: "eng".into(),
+                plan: "test".into(),
+                attempt: 1,
+                request_day: None,
+                queued_at: chrono::Utc::now(),
+                retry_message_at: None,
+                retry_run: None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_cohort_of_500_pages_passes_the_cap_and_501_does_not() {
+        // 29 Nov: an export step takes up to 500 pages of one base batch, on the manifest
+        // path (reserve) and the queue-fed one (adopt) alike. Past the cap, the next check
+        // (the published version, which this state lacks) is what refuses.
+        let s = state();
+        let dir = tempfile::tempdir().unwrap();
+        let curated = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let snapshot = Snapshot {
+            version: "v1".into(),
+            batches: Vec::new(),
+            titles: HashMap::new(),
+        };
+        for (n, cap) in [(500, false), (501, true), (0, true)] {
+            let rows = rows(n);
+            let reserved = reserve(&s, curated.as_ref(), &snapshot, &rows, "run")
+                .await
+                .unwrap_err()
+                .to_string();
+            let adopted = adopt(&s, curated.as_ref(), &snapshot, &rows)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert_eq!(reserved == "reserve 1 to 500 pages", cap, "{n}: {reserved}");
+            assert_eq!(adopted == "adopt 1 to 500 pages", cap, "{n}: {adopted}");
+        }
     }
 
     #[tokio::test]

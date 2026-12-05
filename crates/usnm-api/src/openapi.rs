@@ -217,11 +217,54 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
                           the scan's IIIF full image, grouped in lines in reading order. `doc_id` is \
                           a LoC page id, bare (`sn85055101_1917-04-03_ed-1_seq-3`) or source-qualified \
                           (`loc:sn85055101_1917-04-03_ed-1_seq-3`). A word's id is `{stamp}:{b}:{l}:{i}`. \
-                          A page with no stored reading of ours is a 404; the route doesn't \
-                          fetch LoC's text. Not version-scoped, but the `ETag` is the file's node, its stamp and the served index version (the engine comes from it).",
+                          A page with no stored reading of ours is a 404, unless `fallback=loc` asks \
+                          for LoC's ALTO in its place. That layout is labelled: `source` is `loc`, as is \
+                          `X-Usnm-Source`; `units` names the unit of LoC's file, which the boxes are in \
+                          unconverted (they aren't pixels of an image); `engine`, `stamp`, `node` and \
+                          `image` are null, so its words have no id. LoC's ALTO is a fallback source of \
+                          layout, and nothing here compares it with ours. With `fallback=loc`, a page \
+                          that the packs don't hold, or whose file from LoC can't be read as words, is a 404, \
+                          as is every such page on a replica without the packs. \
+                          Not version-scoped, but the `ETag` is the file's node, its stamp and the served index version (the engine comes from it); \
+                          for LoC's ALTO it is `loc`, the file's place in the packs and that version.",
             kind: Kind::Plain,
-            keys: Vec::new(),
+            keys: crate::routes::layout::KEYS.to_vec(),
             body: spec::layout(gen).to_value(),
+            errors: &[400, 404, 422],
+            cache: "public, max-age=86400",
+        },
+        Op {
+            path: "/pages/{doc_id}/alto",
+            id: "page_alto",
+            summary: "A page's ALTO",
+            description: "A page's ALTO XML, as stored. `doc_id` is as for \
+                          `/v1/pages/{doc_id}/layout`. `source=ours` is our newest reading, in \
+                          pixels of the scan's IIIF full image; a stored file that is itself \
+                          LoC's page with some lines of ours is a 404. `source=loc` is LoC's ALTO, byte \
+                          for byte, in LoC's units; it is a 422 on a replica without the LoC \
+                          ALTO packs, and the API never fetches it from loc.gov. \
+                          `source=current` (the default) is ours when the text the served \
+                          release holds for the page is wholly ours, and otherwise falls back to \
+                          LoC's where the packs have it; a page whose text there is LoC's with \
+                          some lines of ours, or our Latin-script reading, is a 404. `X-Usnm-Source` (`ours` or `loc`), \
+                          `X-Usnm-Release` and `X-Usnm-Engine` say where the text came from.",
+            kind: Kind::Plain,
+            keys: spec::PAGE_TEXT_KEYS.to_vec(),
+            body: json!({ "type": "string" }),
+            errors: &[400, 404, 422],
+            cache: "public, max-age=86400",
+        },
+        Op {
+            path: "/pages/{doc_id}/words",
+            id: "page_words",
+            summary: "A page's words as compact JSON",
+            description: "The same text as `/v1/pages/{doc_id}/alto`, with the same parameters, \
+                          answers and headers, as lines of words with each `box` \
+                          (`[x, y, width, height]`) in the unit `units` names: pixels of the \
+                          scan's IIIF full image for our text, the unit of LoC's ALTO for LoC's.",
+            kind: Kind::Plain,
+            keys: spec::PAGE_TEXT_KEYS.to_vec(),
+            body: spec::page_words(gen).to_value(),
             errors: &[400, 404, 422],
             cache: "public, max-age=86400",
         },
@@ -392,6 +435,22 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             "Front pages only. Newspapers only: not with `source=congress`.".into(),
             json!({ "type": "string", "enum": ["true", "false", "1", "0"], "default": "false" }),
         ),
+        "fallback" => query_param(
+            "fallback",
+            false,
+            "`loc`: for a page we hold no stored ALTO of ours for, give the layout from LoC's \
+             ALTO, labelled `loc`, where this replica has the packs."
+                .into(),
+            json!({ "type": "string", "enum": ["loc"] }),
+        ),
+        "source" if is_page_text(path) => query_param(
+            "source",
+            false,
+            "Whose text: `current` (what the served release holds for the page), `ours` (our \
+             stored reading) or `loc` (LoC's ALTO; a 422 on a replica without the packs)."
+                .into(),
+            json!({ "type": "string", "enum": ["current", "ours", "loc"], "default": "current" }),
+        ),
         "source" => query_param(
             "source",
             false,
@@ -487,6 +546,14 @@ fn param(path: &str, name: &str, config: &Config) -> Value {
             "By date, or most mentions first (`relevant`, which needs `q`).".into(),
             json!({ "type": "string", "enum": ["oldest", "newest", "relevant"], "default": "oldest" }),
         ),
+        "release" => query_param(
+            "release",
+            false,
+            "The index release (`index_version`) to answer for. Only the served one is held: \
+             another is a 404."
+                .into(),
+            json!({ "type": "string" }),
+        ),
         other => panic!("`{other}` on {path} has no description in the OpenAPI document"),
     }
 }
@@ -529,7 +596,8 @@ fn responses(problem_schema: &Value) -> Value {
              parse (`/errors/query-syntax`, with the `position`), or a page id isn't one."
         ),
         "NotFound": problem(
-            "An unknown place or newspaper, or a page with no stored layout (`/errors/not-found`)."
+            "An unknown place or newspaper, a page with no stored layout or text, or a release \
+             that isn't the served one (`/errors/not-found`)."
         ),
         "Unprocessable": problem(
             "An option this version or backend doesn't support (`/errors/unsupported`), a \
@@ -546,6 +614,11 @@ fn responses(problem_schema: &Value) -> Value {
     })
 }
 
+/// The routes that answer a page's text (#1907).
+fn is_page_text(path: &str) -> bool {
+    matches!(path, "/pages/{doc_id}/alto" | "/pages/{doc_id}/words")
+}
+
 fn operation(op: &Op, config: &Config) -> Value {
     let mut parameters: Vec<Value> = op.keys.iter().map(|k| param(op.path, k, config)).collect();
     if op.path == "/titles/{lccn}" {
@@ -560,7 +633,7 @@ fn operation(op: &Op, config: &Config) -> Value {
             }),
         );
     }
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         parameters.insert(
             0,
             json!({
@@ -578,11 +651,36 @@ fn operation(op: &Op, config: &Config) -> Value {
         "Cache-Control".into(),
         json!({ "description": op.cache, "schema": { "type": "string" } }),
     );
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         ok_headers.insert(
             "ETag".into(),
-            json!({ "description": "`\"{node}.{stamp}\"` of the ALTO file served.", "schema": { "type": "string" } }),
+            json!({ "description": "`\"{node}.{stamp}.{index_version}\"`: the ALTO file served and the served version. The layout's ends in a revision of its body, `.l2`, and LoC's ALTO has the file's place in the packs for the first two parts.", "schema": { "type": "string" } }),
         );
+    }
+    if op.path == "/pages/{doc_id}/layout" {
+        ok_headers.insert(
+            "X-Usnm-Source".into(),
+            json!({ "description": "Whose ALTO the layout is from: `ours`, `merged` for a stored file that is LoC's page with some lines read again by us, or `loc` with `fallback=loc`.", "schema": { "type": "string" } }),
+        );
+    }
+    if is_page_text(op.path) {
+        for (name, description) in [
+            (
+                "X-Usnm-Release",
+                "The index release (`index_version`) the text belongs to.",
+            ),
+            ("X-Usnm-Source", "Whose text it is: `ours`."),
+            (
+                "X-Usnm-Engine",
+                "The engine the release holds for the page, as `<family>/<version> <profile>`; \
+                 absent when the release doesn't hold our text for it.",
+            ),
+        ] {
+            ok_headers.insert(
+                name.into(),
+                json!({ "description": description, "schema": { "type": "string" } }),
+            );
+        }
     }
     if op.kind == Kind::Versioned {
         ok_headers.insert(
@@ -594,17 +692,22 @@ fn operation(op: &Op, config: &Config) -> Value {
             json!({ "description": "Without `v`: the canonical request with it.", "schema": { "type": "string" } }),
         );
     }
+    let media = if op.path == "/pages/{doc_id}/alto" {
+        "application/xml"
+    } else {
+        "application/json"
+    };
     let mut responses = Map::new();
     responses.insert(
         "200".into(),
         json!({
             "description": op.summary,
             "headers": ok_headers,
-            "content": { "application/json": { "schema": op.body } },
+            "content": { media: { "schema": op.body } },
         }),
     );
     let refer = |name: &str| json!({ "$ref": format!("#/components/responses/{name}") });
-    if op.path == "/pages/{doc_id}/layout" {
+    if op.path.starts_with("/pages/{doc_id}/") {
         responses.insert(
             "304".into(),
             json!({

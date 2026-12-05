@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import socket
 import sys
@@ -82,7 +83,12 @@ NATIVE_HOSTS_FROM_TRUST = "trusted"
 SURYA_APP_NAME = "usnm_surya"
 SURYA_DEFAULTS = {"timeout_secs": 600, "stage_pages": 50, "submit_units": 200}
 SURYA_REPLICAS = 2  # results per unit: --target_nresults in crates/usnm-boinc/src/surya/submit.rs
-SUPPORTED_COHORT_PLATFORMS = ("all",)
+# A native plan may name the platform its build is for (#1971), one of the four a native build
+# can be bound on (crates/usnm-boinc/src/submit.rs): its report then counts the results in
+# progress on that platform only. A container plan's accounting is across all platforms.
+NATIVE_COHORT_PLATFORMS = ("x86_64-pc-linux-gnu", "windows_x86_64", "arm64-apple-darwin",
+                           "x86_64-apple-darwin")
+SUPPORTED_COHORT_PLATFORMS = ("all",) + NATIVE_COHORT_PLATFORMS
 SUPPORTED_COHORT_RESOURCES = ("cpu",)
 APP_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
 ZERO_WORK_LINE = re.compile(r"(?:No tasks sent|Got 0 new tasks|Sending reply to \[HOST#\d+\]: 0 results)")
@@ -145,8 +151,13 @@ OPTIONAL_FIELDS = {
     "app", "platform", "resource", "cohort", "cohorts",
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
-    "units_per_cpu", "native_spot_check", "spot_check",
+    "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
 }
+# The most units one host may hold (#2029). A plan's pages_per_host is at most 100 unless its
+# config raises the ceiling with pages_per_host_max, which is itself at most 1,000 and at most
+# the plan's max_pending.
+PAGES_PER_HOST_MAX = 100
+PAGES_PER_HOST_HARD_MAX = 1000
 # OCR bundles (#1059): at most this many pages of one queue in one usnm_ocr workunit
 # (crates/usnm-ocr-contract/src/boinc.rs, bundle::MAX_PAGES), 1 (a page alone) by default.
 MAX_PAGES_PER_UNIT = 32
@@ -205,6 +216,8 @@ def _validate_native_plan(config):
     if not native:
         require("native_hosts" not in config, f"native_hosts is for {NATIVE_APP_NAME} plans")
         require("units_per_cpu" not in config, f"units_per_cpu is for {NATIVE_APP_NAME} plans")
+        for spec in (config, *(config.get("cohorts") or {}).values()):
+            normalize_cohort_platform(spec.get("platform", "all"), OCR_APP_NAME)
         for spec in (config.get("cohorts") or {}).values():
             require(spec.get("app", OCR_APP_NAME) == OCR_APP_NAME,
                     f"a {NATIVE_APP_NAME} cohort needs a {NATIVE_APP_NAME} plan")
@@ -228,12 +241,29 @@ def _validate_native_plan(config):
             f"a {NATIVE_APP_NAME} unit is one page")
 
 
-def normalize_cohort_platform(platform):
-    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS:
+def normalize_cohort_platform(platform, app=None):
+    """A supported `platform`. With `app`, the plan's app, also one that app may name: "all", or
+    for a native plan one of NATIVE_COHORT_PLATFORMS."""
+    if not isinstance(platform, str) or platform not in SUPPORTED_COHORT_PLATFORMS or \
+            (platform != "all" and app not in (None, NATIVE_APP_NAME)):
         raise ConfigError(
             f"unsupported cohort platform; {OCR_APP_NAME} queue accounting is application-scoped across all platforms"
+            f" (a {NATIVE_APP_NAME} plan may name one of {', '.join(NATIVE_COHORT_PLATFORMS)})"
         )
     return platform
+
+
+def native_in_progress_by_platform(snapshot):
+    """{platform: usnm_ocr_native results in progress} from the inventory (#1971), or None from
+    an inventory without the count."""
+    counts = snapshot.get("native_in_progress_by_platform")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and len(counts) <= 32 and all(
+        isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,254}", name)
+        and type(n) is int and 0 <= n <= MAX_STATUS_COUNT
+        for name, n in counts.items()), "invalid native platform inventory")
+    return counts
 
 
 def normalize_cohort_resource(resource):
@@ -244,7 +274,11 @@ def normalize_cohort_resource(resource):
     return resource
 
 
-def _validate_cohort_spec(spec):
+def pages_per_host_ceiling(config):
+    return config.get("pages_per_host_max", PAGES_PER_HOST_MAX)
+
+
+def _validate_cohort_spec(spec, pages_per_host_max=PAGES_PER_HOST_MAX):
     require(isinstance(spec, dict) and set(spec) <= {
         "app", "platform", "resource", "low_watermark", "high_watermark", "pages_per_host",
     }, "invalid cohort configuration")
@@ -255,7 +289,8 @@ def _validate_cohort_spec(spec):
     if "resource" in spec:
         normalize_cohort_resource(spec["resource"])
     if "pages_per_host" in spec:
-        require(type(spec["pages_per_host"]) is int and 1 <= spec["pages_per_host"] <= 100,
+        require(type(spec["pages_per_host"]) is int and
+                1 <= spec["pages_per_host"] <= pages_per_host_max,
                 "invalid cohort pages_per_host")
     if "high_watermark" in spec:
         require(type(spec["high_watermark"]) is int and 1 <= spec["high_watermark"] <= MAX_JOBS,
@@ -480,8 +515,17 @@ def load_config(path):
                 and ".." not in config[key], f"invalid {key}")
     require(not config["manifest"].startswith("/") and
             config["manifest"].endswith("/manifest.parquet"), "invalid manifest snapshot path")
-    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000), ("pages_per_host", 100)):
+    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000)):
         require(type(config[key]) is int and 1 <= config[key] <= maximum, f"invalid {key}")
+    if "pages_per_host_max" in config:
+        ceiling = config["pages_per_host_max"]
+        require(type(ceiling) is int and
+                PAGES_PER_HOST_MAX <= ceiling <= min(PAGES_PER_HOST_HARD_MAX, config["max_pending"]),
+                f"pages_per_host_max: {PAGES_PER_HOST_MAX} to {PAGES_PER_HOST_HARD_MAX}, "
+                "at most max_pending")
+    ceiling = pages_per_host_ceiling(config)
+    require(type(config["pages_per_host"]) is int and 1 <= config["pages_per_host"] <= ceiling,
+            "invalid pages_per_host")
     if "app" in config or "platform" in config or "resource" in config or \
             "low_watermark" in config or "high_watermark" in config:
         _validate_cohort_spec({
@@ -497,7 +541,7 @@ def load_config(path):
         for cohort_key, cohort_spec in config["cohorts"].items():
             require(isinstance(cohort_key, str) and
                     re.fullmatch(r"[A-Za-z0-9_.:-]{1,96}", cohort_key), "invalid cohort key")
-            _validate_cohort_spec(cohort_spec)
+            _validate_cohort_spec(cohort_spec, ceiling)
     if "max_global_pending" in config:
         require(type(config["max_global_pending"]) is int and
                 1 <= config["max_global_pending"] <= MAX_GLOBAL_PENDING, "invalid max_global_pending")
@@ -564,8 +608,10 @@ def load_config(path):
 
 
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
-# (#1780) are widened one at a time, by hand.
-UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check")
+# (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
+# pages_per_host may be, and pages_per_host is allocation.
+UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
+               "pages_per_host_max")
 
 
 def digest(config):
@@ -670,6 +716,64 @@ def timed(phase):
                 return method(self, *args, **kwargs)
         return run
     return wrap
+
+
+class Terminated(BaseException):
+    """SIGTERM reached the tick (a unit stop, a timer's timeout, a shutdown). Not an Exception, so
+    no step's own error handling takes it for a failed step and carries on: it unwinds the tick
+    like Ctrl-C does, and the locks are released on the way out (#1698)."""
+
+
+# SIGTERM while the controller lease is being given back: `deferred` counts the teardowns under
+# way, `pending` says a SIGTERM arrived during one and has not been raised yet. `received` says
+# one arrived at all during this run, whatever became of the exception: an error raised while
+# the tick unwinds can take the place of Terminated, and the tick still ends as terminated.
+SIGTERM_STATE = {"deferred": 0, "pending": False, "received": False}
+
+
+@contextlib.contextmanager
+def terminated_on_sigterm():
+    """Raise Terminated in the main thread on the first SIGTERM, and ignore the later ones so the
+    release of the locks is not cut short. A first SIGTERM that arrives while the release itself
+    runs (sigterm_deferred) is held until the release has ended. The earlier handler is restored
+    on the way out. Off the main thread, where no handler can be set, this does nothing."""
+    SIGTERM_STATE.update(deferred=0, pending=False, received=False)
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        SIGTERM_STATE["received"] = True
+        if SIGTERM_STATE["deferred"]:
+            SIGTERM_STATE["pending"] = True
+            return
+        raise Terminated()
+
+    earlier = signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, earlier)
+        SIGTERM_STATE.update(deferred=0, pending=False, received=False)
+
+
+@contextlib.contextmanager
+def sigterm_deferred():
+    """Hold a first SIGTERM back while the body runs: the release of the controller lease, which
+    an exception raised in the middle would leave half done with nothing to retry it (#1698).
+    When the body has ended normally, a SIGTERM held back is raised as Terminated. When the body
+    failed, its own error goes on and run_main() still reports the termination."""
+    SIGTERM_STATE["deferred"] += 1
+    try:
+        yield
+    finally:
+        SIGTERM_STATE["deferred"] -= 1
+        held = SIGTERM_STATE["pending"] and not SIGTERM_STATE["deferred"]
+        if held:
+            SIGTERM_STATE["pending"] = False
+    if held:
+        raise Terminated()
 
 
 class StepLockTimeout(RuntimeError):
@@ -794,11 +898,17 @@ EXPORT_BATCHES = 20
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
+# podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
+# hand-off job and usnm-boinc accept as many (claim's CLAIM_MAX, export's HANDOFF_PAGES/SCANS/
+# JOBS and its per-batch page list). An export of 500 pages runs about 8 minutes of the job's 30.
+WIDE_STEP_IDS = 500
 # A tick's claim goes on past a step that took fewer pages than it asked for when that step read
 # a queue to its receive budget (the queue may hold usable pages further back: settled held pages
 # and unusable ones are read past, not claimed), but starts no new step after this many seconds
-# of claiming, so the tick stays well inside its 15 minutes.
-CLAIM_SECONDS = 300
+# of claiming. A claim step takes 30-40 s for up to STEP_IDS pages (29 Nov), so 600 s is room
+# for about MAX_TICK_PAGES; at 300 s a tick never claimed much past 450, whatever its refill cap.
+CLAIM_SECONDS = 600
 # Held claims whose lease a tick renews at most (#2146): one renew step, so a tick spends about
 # a step on it. A plan holds a few hundred claims at a time; with a lease of a day or more and a
 # tick every few minutes, every due claim is renewed long before its lease runs out.
@@ -815,7 +925,10 @@ HELD_PAGES_PREFIX = "scheduler/held-pages/"
 # Pages in one part of a plan's held-pages list: about 7 MB, well inside the reader's 64 MiB a
 # part, so the 200,000 archived pages of each of several plans never make a part it refuses.
 HELD_PAGES_PER_PART = 50000
-MAX_TICK_PAGES = 500
+# 1000 (29 Nov): with the hand-off scans on NVMe a page costs about 2 s of a tick (claim, push,
+# export, submit), so 1000 pages stay well inside controller_tick's hour for a running tick,
+# and the journal soft cap's 1000-journal margin under MAX_JOBS still holds one such tick.
+MAX_TICK_PAGES = 1000
 # --rest-journals: requests at once, and the most changed journals a tick fetches one by one
 # before it takes one az download-batch of all of them (at this rate, a minute's work).
 JOURNAL_REQUESTS = 16
@@ -840,6 +953,18 @@ ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collec
 # The local expiring lock (--local-lock, #1367): the BOINC host holds the record, the controller
 # renews it every LOCK_HEARTBEAT_SECS, and a record unrenewed for LOCK_TTL_SECS is free.
 LOCK_HEARTBEAT_SECS = 30
+# The Azure controller lease this state directory's tick holds, kept while it is held (#1698).
+OWN_LEASE_RECORD = "controller-lease.json"
+# How long an acquire request whose release was refused stays in the record while the lock blob
+# shows no lease: longer than a killed tick's orphaned `az` child keeps retrying its request.
+OWN_LEASE_REQUEST_SETTLE_SECS = 3600
+# The most a tick spends releasing recorded requests before it reads the lock's lease state, and
+# the most one of those storage calls may take. Requests not reached stay for the next tick.
+OWN_LEASE_RECOVERY_SECS = 300
+OWN_LEASE_CALL_TIMEOUT_SECS = 60
+# Most requests the record holds; the oldest go first. A tick adds one, and one failing every
+# minute for the settle time stays under it.
+OWN_LEASE_REQUESTS_KEPT = 100
 # How long the end of a tick waits for a renewal in flight before giving the lock up anyway.
 LOCK_HEARTBEAT_JOIN_SECS = 5
 LOCK_TTL_SECS = 300
@@ -1144,11 +1269,11 @@ class Transport:
             raise RuntimeError(f"{label} failed; inspect the execution privately before retrying")
         return done.stdout
 
-    def az(self, *args):
+    def az(self, *args, timeout=2100):
         require(self.handoff_root is None and not self.ssh_reads, "Azure handoff access forbidden in local mode")
         return self.run(["az", "storage", "blob", *args, "--auth-mode", "login",
                          "--account-name", self.config["account"], "--container-name",
-                         "boinc-handoff", "--only-show-errors"], "hand-off storage")
+                         "boinc-handoff", "--only-show-errors"], "hand-off storage", timeout=timeout)
 
     def _ssh_object(self, name, optional=False):
         require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*", name)
@@ -1353,35 +1478,189 @@ class Transport:
             yield
             return
         # A scoped plan's own lease (#1836): two plans' ticks run side by side, and a second tick of
-        # the same plan, or one left by a tick that died, still fails it at once.
+        # the same plan still fails it at once.
         name = self.report_name("controller.lock")
+        record = self.directory / OWN_LEASE_RECORD
         lease = None
         failure = None
         try:
             with self.timings.phase("lock"):
-                lease = self._acquire(name)
+                self._release_own_stale_lease(name, record)
+                lease = self._acquire(name, record)
             yield
         except RuntimeError as error:
             failure = error
             raise
         finally:
-            # Released whenever it was taken, even if something after the acquire failed.
+            # Released whenever it was taken, even if something after the acquire failed. A first
+            # SIGTERM that arrives now waits for the release and the record: raised in the middle,
+            # it would leave the infinite lease held with nothing here to try again.
             if lease is not None:
+                begun = []
                 try:
-                    with self.timings.phase("unlock"):
-                        self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
-                except RuntimeError as error:
-                    if failure is not None:
-                        raise_transport_errors([error, failure])
+                    self._release_own_lease(name, record, lease, failure, begun)
+                except Terminated:
+                    if begun:
+                        raise  # held back until the release had ended
+                    # It arrived after the tick's work and before the deferral began, so nothing
+                    # was released. Later SIGTERMs are ignored by now: the release runs whole.
+                    self._release_own_lease(name, record, lease, failure, begun)
                     raise
 
-    def _acquire(self, name):
+    def _release_own_lease(self, name, record, lease, failure, begun):
+        """Give this tick's lease back and take its request out of the record, with a first
+        SIGTERM held back until both are done. `begun` gets an entry once the deferral holds."""
+        with sigterm_deferred():
+            begun.append(lease)
+            try:
+                with self.timings.phase("unlock"):
+                    self.az("lease", "release", "--blob-name", name, "--lease-id", lease, "-o", "none")
+            except RuntimeError as error:
+                # The record stays: the next tick releases this lease before it takes its own.
+                if failure is not None:
+                    raise_transport_errors([error, failure])
+                raise
+            # This tick's request is done: its acquire was answered, so nothing of it can
+            # still arrive. Earlier ones that may stay.
+            self._record_own_leases(record, name, [
+                row for row in self._own_lease_requests(record, name) or [] if row["lease"] != lease])
+
+    def _own_lease_requests(self, record, name):
+        """The acquire requests the record still holds for `name`, oldest first, as
+        `{"lease": id, "asked_at": epoch}`, with `"tried_at": epoch` once a recovery has tried to
+        release the id; None for a record that can't be read as one."""
+        try:
+            saved = json.loads(record.read_text())
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            return None
+        if not isinstance(saved, dict) or saved.get("blob") != name:
+            return None
+        rows = saved.get("requests")
+        if rows is None and "lease" in saved:
+            # The first form of the record: one id and no time. It counts as asked for just now.
+            rows = [{"lease": saved["lease"], "asked_at": int(time.time())}]
+        if not isinstance(rows, list):
+            return None
+        for row in rows:
+            if not (isinstance(row, dict) and isinstance(row.get("lease"), str)
+                    and re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", row["lease"])
+                    and type(row.get("asked_at")) is int
+                    and type(row.get("tried_at", 0)) is int):
+                return None
+        return rows
+
+    def _record_own_leases(self, record, name, requests):
+        """Keep the lease ids this state directory's ticks asked for in it, so a tick that dies
+        holding one (a kill, the OOM killer, a power loss) is followed by one that can give it
+        back (#1698). The lease is infinite; without the record only a break by hand frees it.
+        The record is on disk (file and directory synced) before an acquire is sent. With no
+        request left the file is removed. A record that can't be written never fails the tick."""
+        try:
+            if requests:
+                save(record, {"schema_version": 2, "blob": name, "requests": requests})
+            else:
+                with contextlib.suppress(FileNotFoundError):
+                    record.unlink()
+        except OSError:
+            print("warning: the controller lease record could not be written", file=sys.stderr)
+
+    def _release_own_stale_lease(self, name, record):
+        """Release the lease an earlier tick of this state directory left on `name`, or may have
+        left: a request also stays in the record after an acquire or a release that failed.
+        main() holds the state directory's lock for the whole run, so a request found here is no
+        live tick's. Only recorded lease ids are released, and the storage service refuses one if
+        the lease is another holder's by now, so nobody else's lease is touched.
+
+        A request stays in the record, released or not, until it is OWN_LEASE_REQUEST_SETTLE_SECS
+        old: a tick killed outright can leave its `az` child running, and that child can retry
+        its acquire and take the lease after this tick released the id or saw the blob unleased.
+        A kept id is tried again by the next tick and does not stop this one. A release that
+        failed while the blob is still leased, or while its lease state can't be read, proves
+        nothing about the recorded lease (a timeout looks the same as a refusal here), so every
+        request stays and the tick stops: with the blob leased its own acquire could not succeed
+        either.
+
+        The releases are bounded: each call at most OWN_LEASE_CALL_TIMEOUT_SECS, all of them at
+        most OWN_LEASE_RECOVERY_SECS, and none after one that timed out or could not be started.
+        The requests not reached stay, whatever their age, for the next tick. The order makes
+        sure that tick reaches them: requests no recovery has tried come first, then the ones
+        tried longest ago (`tried_at` in the record, written when a request is tried), and among
+        equals the newest, the likeliest holder. So a tick whose time went on newer requests
+        leaves the older ones at the front of the next tick's order, and each tick that gets an
+        answer for at least one id moves on. A tick stopped by a signal in the middle still
+        writes what it tried; one killed outright does not, and the next starts from the order
+        before it."""
+        requests = self._own_lease_requests(record, name)
+        if requests == []:
+            return
+        if requests is None:
+            print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
+                              "released": False, "record_kept": False, "requests_kept": 0}), file=sys.stderr)
+            with contextlib.suppress(OSError):
+                record.unlink()
+            return
+        released, refused, tried = False, False, set()
+        deadline = time.monotonic() + OWN_LEASE_RECOVERY_SECS
+        # A stable sort of the record from its newest end: equals stay newest first.
+        order = sorted(reversed(requests), key=lambda row: row.get("tried_at", 0))
+        try:
+            for row in order:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                tried.add(row["lease"])
+                row["tried_at"] = int(time.time())
+                try:
+                    self.az("lease", "release", "--blob-name", name, "--lease-id", row["lease"], "-o", "none",
+                            timeout=max(1, min(OWN_LEASE_CALL_TIMEOUT_SECS, int(left))))
+                    released = True
+                except RuntimeError as error:
+                    refused = True
+                    if isinstance(error.__cause__, (OSError, subprocess.SubprocessError)):
+                        break  # no answer: the next call would likely wait as long
+        except BaseException:
+            # Stopped in the middle (SIGTERM, Ctrl-C): what was tried is kept for the next tick.
+            self._record_own_leases(record, name, requests)
+            raise
+        stop = False
+        if refused and not released:
+            try:
+                state = self.az("show", "--name", name, "--query", "properties.lease.state",
+                                "-o", "tsv", timeout=OWN_LEASE_CALL_TIMEOUT_SECS).strip()
+            except RuntimeError:
+                state = None
+            stop = state is None or state == "leased"
+        kept = requests
+        if not stop:
+            # The blob held no lease, or the one it held was just given back: a request this old
+            # that was tried has ended one way or the other.
+            limit = int(time.time()) - OWN_LEASE_REQUEST_SETTLE_SECS
+            kept = [row for row in requests if row["lease"] not in tried or row["asked_at"] > limit]
+        print(json.dumps({"event": "boinc_batch_stale_lease", "schema_version": 1, "at": int(time.time()),
+                          "released": released, "record_kept": stop, "requests_kept": len(kept),
+                          "requests_tried": len(tried)}),
+              file=sys.stderr)
+        self._record_own_leases(record, name, kept)
+        if stop:
+            raise RuntimeError("the controller lease an earlier tick recorded could not be released "
+                               "and the lock is still leased or unreadable; the record is kept")
+
+    def _acquire(self, name, record=None):
         if self.az("exists", "--name", name, "--query", "exists", "-o", "tsv").strip() != "true":
             marker = self.directory / "lease-marker.json"
             marker.write_text('{"schema_version":1}\n')
             self.az("upload", "--name", name, "--file", str(marker), "--overwrite", "false", "-o", "none")
         lease = uuid.uuid4().hex
         lease = str(uuid.UUID(lease))
+        if record is not None:
+            # Before the request, so a tick killed while it is in flight is covered too. The
+            # request stays when the acquire fails: the storage service may have granted the lease
+            # before the failure reached this process, and the next tick releases only this id.
+            # Earlier requests that are still unresolved stay beside it.
+            earlier = (self._own_lease_requests(record, name) or [])[-(OWN_LEASE_REQUESTS_KEPT - 1):]
+            self._record_own_leases(record, name, earlier + [{"lease": lease, "asked_at": int(time.time())}])
         self.az("lease", "acquire", "--blob-name", name, "--lease-duration", "-1",
                 "--proposed-lease-id", lease, "-o", "none")
         return lease
@@ -1775,7 +2054,9 @@ class Transport:
         """Export `pages`, pushing again first any whose scan is not where this export reads it.
         Returns {page: why its JP2 is cut short at LoC} for the pages that push found cut short
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
-        and the caller settles them like a first push's."""
+        and the caller settles them like a first push's. `job_ids` may be a {job id: page} map:
+        each execution then reads only its own pages' journals, and a multi-batch one names each
+        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own."""
         queue = self.config.get("source") == "queue"
         truncated_pages = {}
         if queue:
@@ -1823,15 +2104,22 @@ class Transport:
                       for i in range(0, len(groups), EXPORT_BATCHES)]
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
+        job_pages = job_ids if isinstance(job_ids, dict) else None
         for batch, group in groups:
+            ids = list(job_ids)
+            if job_pages is not None:
+                in_group = {page["page"] for _, page in group}
+                ids = [job for job in ids if job_pages[job] in in_group]
             variables = dict(
                 HANDOFF_PAGES=",".join(page["page"] for _, page in group),
                 HANDOFF_PLAN=self.config["plan"],
                 HANDOFF_MANIFEST=self.config["manifest"], ENGINE_IMAGE=self.config["image"],
                 HANDOFF_SCANS=",".join(page["scan"][root:] for _, page in group),
-                HANDOFF_JOBS=",".join(job_ids))
+                HANDOFF_JOBS=",".join(ids))
             if batch is None:
                 variables["HANDOFF_BATCHES"] = ",".join(b for b, _ in group)
+                if job_pages is not None and ids:
+                    variables["HANDOFF_JOB_PAGES"] = ",".join(job_pages[job] for job in ids)
             else:
                 variables["HANDOFF_BATCH"] = batch
             if queue:
@@ -1844,13 +2132,13 @@ class Transport:
 
     @timed("claim")
     def claim(self, count):
-        """Take up to `count` usable pages off the work queues: one claim step per STEP_IDS,
+        """Take up to `count` usable pages off the work queues: one claim step per WIDE_STEP_IDS,
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all)."""
         claims = []
         started = time.monotonic()
         while len(claims) < count:
-            want = min(STEP_IDS, count - len(claims))
+            want = min(WIDE_STEP_IDS, count - len(claims))
             self.last_claim_summary = None
             try:
                 got = self.claim_step(want)
@@ -1943,7 +2231,7 @@ class Transport:
         return True
 
     def claim_step(self, count):
-        """Take up to `count` (at most STEP_IDS) pages: one hand-off claim step."""
+        """Take up to `count` (at most WIDE_STEP_IDS) pages: one hand-off claim step."""
         nonce = uuid.uuid4().hex
         failure = None
         languages = self.config.get("claim_languages")
@@ -2136,8 +2424,15 @@ class Transport:
         if not pairs:
             return
         if not (self.batch_spool_out or self.batch_collect):
+            attempted = []
             for job_id, spool in pairs:
-                self.collect(job_id, spool)
+                attempted.append(job_id)
+                try:
+                    self.collect(job_id, spool)
+                except RuntimeError as error:
+                    # The jobs after this one were not tried: the tick tells them by this.
+                    error.attempted = attempted
+                    raise
             return
         url = self.handoff_url
         errors = []
@@ -2913,7 +3208,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
         allow_single_default=(explicit_cohort is None),
     )
-    _validate_cohort_spec(cohort_cfg)
+    _validate_cohort_spec(cohort_cfg, pages_per_host_ceiling(config))
     app = normalize_cohort_apps(cohort_cfg.get("app", app))
     platform = normalize_cohort_platform(cohort_cfg.get("platform", platform))
     resource = normalize_cohort_resource(cohort_cfg.get("resource", resource))
@@ -2925,6 +3220,7 @@ def resolve_watermarks(config, snapshot, status=None, *,
         (cohort_name,) if explicit_cohort is not None else (cohort_name, app, resource),
     )
     require(isinstance(status_cohort, dict), "invalid status cohort entry")
+    normalize_cohort_platform(platform, app)
     active_hosts = snapshot.get("cohort_active_hosts",
                                 status_cohort.get("active_hosts", snapshot["active_hosts"]))
     if native_slots is not None:
@@ -3017,6 +3313,19 @@ def other_app_workunits(snapshot, app):
                                              for name, n in counts.items()),
             "invalid per-app inventory counts")
     return min(snapshot["pending_workunits"], sum(n for name, n in counts.items() if name != app))
+
+
+def assigned_no_result(snapshot):
+    """{app: workunits assigned to one host that have no result after their deadline}, by the
+    server's count (#1944), or None from a server image without it. Nothing replaces such a unit
+    until `native-stranded.py` or `targeted-stranded.py` settles it; a tick only reports them."""
+    counts = snapshot.get("assigned_no_result_by_app")
+    if counts is None:
+        return None
+    require(isinstance(counts, dict) and all(isinstance(name, str) and type(n) is int and n > 0
+                                             for name, n in counts.items()),
+            "invalid stale assignment inventory counts")
+    return dict(sorted(counts.items()))
 
 
 def counted_pending(info, pending, other):
@@ -3405,6 +3714,29 @@ def kept_by_policy(record):
     return record["stage"] not in ("published", "failed") and bool(record.get("held"))
 
 
+NATIVE_PAUSE_CLEARS = 5  # automatic clears of a native pause kept on record (#1961)
+NATIVE_COLLECT_PAUSE = ("collect left a native result unpublished", "a native result is kept by a held scope")
+
+
+def native_pause_from_collect(paused):
+    """Whether a native pause is the collect step's (an unpublished or kept result), the only
+    kind a tick clears by itself (#1961). A failed or refused submission's pause never is: it
+    waits for --resume-native. A pause written before `cause` existed is told by its reason."""
+    if "cause" in paused:
+        return paused["cause"] == "collect"
+    return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
+
+
+def owed_native_pause_clears(state):
+    """The automatic pause clears whose alert no flushed summary has carried yet (#1961), oldest
+    first. A queue: a second clear before the first was alerted is added, never written over the
+    first. The first form of the marker held one clear, as an object."""
+    owed = state.get("native_pause_clear_pending")
+    if isinstance(owed, dict):
+        return [owed]
+    return [clear for clear in owed if isinstance(clear, dict)] if isinstance(owed, list) else []
+
+
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, or kept
     by a held trust scope."""
@@ -3571,7 +3903,7 @@ def native_submit_untouched(transport, job_ids, clock):
 # native-spot). Off unless the plan has native_spot_check; with it, a host's room is its full room only while its checks run.
 NATIVE_SPOT_KEY = "native_spot_check"
 NATIVE_SPOT_FIELDS = {"share", "canary_pages_per_host", "max_outstanding_per_peer", "fresh_hours", "peers",
-                      "lock_wait_secs", "cross_build", "third_peers"}
+                      "lock_wait_secs", "cross_build", "third_peers", "max_per_tick", "budget_secs"}
 # 1 page in 20 by default: a systematic fault on a host shows within about 20 of its pages,
 # and a peer reading for one other host spends about 5% of that host's output on it.
 NATIVE_SPOT_SHARE = 0.05
@@ -3582,6 +3914,14 @@ NATIVE_SPOT_FRESH_HOURS = 48
 # submit; past this wait it is skipped for the tick and tried again on the next one.
 NATIVE_SPOT_LOCK_WAIT_SECS = 10
 NATIVE_SPOT_MAX_LOCK_WAIT_SECS = 60
+# How much of a tick the native-spot step may take (#1940): at most max_per_tick replays made and
+# compared, and, with budget_secs, in runs of NATIVE_SPOT_RUN items, none started once that long
+# has passed. The bridge's step has no budget of its own, as container-spot's has, so the
+# controller bounds it from outside, to budget_secs and one run. Without the two, the step is
+# as before: one run of up to 100 comparisons and 100 new replays, however long it takes.
+NATIVE_SPOT_PER_TICK = 200
+NATIVE_SPOT_MAX_BUDGET_SECS = 600
+NATIVE_SPOT_RUN = 5
 # Skipped on a busy lock for this long in a row: native_spot_lock_busy is raised. Well inside
 # fresh_hours' default, after which the hosts fall back to canary size.
 NATIVE_SPOT_LOCK_BUSY_ALERT_SECS = 6 * 3600
@@ -3667,6 +4007,12 @@ def _validate_native_spot(config):
     wait = spec.get("lock_wait_secs", NATIVE_SPOT_LOCK_WAIT_SECS)
     require(type(wait) is int and 0 <= wait <= NATIVE_SPOT_MAX_LOCK_WAIT_SECS,
             f"{NATIVE_SPOT_KEY}.lock_wait_secs: 0 to {NATIVE_SPOT_MAX_LOCK_WAIT_SECS}")
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    require(type(per_tick) is int and 1 <= per_tick <= NATIVE_SPOT_PER_TICK,
+            f"{NATIVE_SPOT_KEY}.max_per_tick: 1 to {NATIVE_SPOT_PER_TICK}")
+    budget = spec.get("budget_secs")
+    require("budget_secs" not in spec or type(budget) is int and 1 <= budget <= NATIVE_SPOT_MAX_BUDGET_SECS,
+            f"{NATIVE_SPOT_KEY}.budget_secs: 1 to {NATIVE_SPOT_MAX_BUDGET_SECS}")
     cross_build = spec.get("cross_build", False)
     require(type(cross_build) is bool, f"{NATIVE_SPOT_KEY}.cross_build: true or false")
     # With "trusted" (#1780) the hosts aren't known until a tick: a peer is left out of them then.
@@ -3918,14 +4264,17 @@ def native_replay_room(config, snapshot, others, targets, from_trust):
 def native_queued_replays(config, state, now, active=None, target_room=None):
     """The queued spot replays this tick's replay step could make (#2081): unexpired, to an active
     host (`active`; None: not known), within its peer's shared room (`target_room`, as the step
-    takes it; None: no limit), at most the step's 100. The refill leaves them room under the
+    takes it; None: no limit), at most the step's 100 and what max_per_tick leaves after the
+    comparisons, which the step takes first (#1940). The refill leaves them room under the
     global cap, so ordinary work can't fill it ahead of them tick after tick."""
     if NATIVE_SPOT_KEY not in config:
         return 0
+    per_tick = (config.get(NATIVE_SPOT_KEY) or {}).get("max_per_tick", NATIVE_SPOT_PER_TICK)
     room = None if target_room is None else dict(target_room)
-    queued = 0
+    queued = submitted = 0
     for entry in _spot(state).get("pending", {}).values():
         target = entry.get("target")
+        submitted += entry.get("stage") == "submitted"
         if (entry.get("stage") != "queued" or now - entry.get("at", now) > NATIVE_SPOT_MAX_AGE
                 or (active is not None and target not in active)):
             continue
@@ -3934,10 +4283,11 @@ def native_queued_replays(config, state, now, active=None, target_room=None):
                 continue
             room[target] -= 1
         queued += 1
-    return min(100, queued)
+    return max(0, min(100, queued, per_tick - min(100, submitted)))
 
 
-def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None):
+def native_spot_step(config, state, transport, now, submit_room=100, active=None, target_room=None,
+                     clock=time.monotonic):
     """Run the bridge's native-spot step for the queued replays and the submitted ones, and act on
     what it reports: a match refreshes the host's checks and settles its unchecked pages up to
     that one; a mismatch holds both hosts (here and, already, in trust.json) with the pages each
@@ -3945,7 +4295,18 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
     dropped. A step that fails marks the checks failing, which caps every host. A step that never
     started because the BOINC host's step lock stayed held for its short wait (#1919) is skipped:
     everything stays as it was for the next tick, and the streak is kept in `lock_busy`.
-    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed"."""
+    Returns what the step did: "ran", "idle" (nothing to make or ask), "skipped" or "failed".
+
+    At most max_per_tick items a tick (#1940), the comparisons first (they finish replays already
+    out), then new replays. With budget_secs the items go to the bridge in runs of
+    NATIVE_SPOT_RUN, and no run starts once the budget has passed: what is left (`deferred`)
+    stays as it was for the next tick, so the step takes at most the budget and one run. A run
+    after the first that finds the step lock busy ends the step for the tick the same way.
+    `deferred` also counts what max_per_tick kept out of a step that started; a skipped step,
+    which leaves everything, counts only in `lock_busy`."""
+    spec = config.get(NATIVE_SPOT_KEY) or {}
+    per_tick = spec.get("max_per_tick", NATIVE_SPOT_PER_TICK)
+    budget = spec.get("budget_secs")
     spot = _spot(state)
     pending = spot.get("pending", {})
     counts = spot.setdefault("counts", {})
@@ -3982,39 +4343,76 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
                 room[entry["target"]] -= 1
                 fits.append((job_id, entry))
         queued = fits
-    queued = queued[:max(0, min(100, submit_room))]
     # The 100 least recently polled, so every replay is looked at in turn, however many are out.
     submitted = sorted(((j, e) for j, e in pending.items() if e["stage"] == "submitted"),
                        key=lambda item: (item[1].get("polled", 0), item[0]))[:100]
+    queued = queued[:max(0, min(100, submit_room))]
+    # What max_per_tick keeps out of a step that would have taken it: counted as deferred once
+    # the step has started, so the counter shows the cap's backlog as it shows the budget's.
+    uncapped = len(submitted) + len(queued)
+    submitted = submitted[:per_tick]
+    queued = queued[:max(0, per_tick - len(submitted))]
+    capped = uncapped - len(submitted) - len(queued)
     if not queued and not submitted:
         # Nothing to make or ask: no run of skips goes on, so none is left to alert on.
         spot.pop("lock_busy", None)
         return "idle"
-    try:
-        report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in queued),
-                                       ",".join(_spot_item(j, e, True) for j, e in submitted))
-    except StepLockTimeout:
-        # Nothing ran: no replay was made and none compared. The queued ones keep their place
-        # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
-        # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
-        busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
-        spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
-        counts["lock_busy"] = counts.get("lock_busy", 0) + 1
-        return "skipped"
-    except (RuntimeError, OSError, ValueError, KeyError) as error:
-        # The step may have started: these go to the back of the line, so one replay that keeps
-        # failing the step can't keep the same 100 in front of the rest.
-        for _, entry in submitted:
-            entry["polled"] = int(now)
+    # One run for everything, or, under a budget, short runs of comparisons and then of replays.
+    items = [(True, item) for item in submitted] + [(False, item) for item in queued]
+    size = len(items) if budget is None else NATIVE_SPOT_RUN
+    runs = [items[i:i + size] for i in range(0, len(items), size)]
+    started = clock()
+    for number, run in enumerate(runs):
+        run_queued = [item for check, item in run if not check]
+        run_submitted = [item for check, item in run if check]
+        if number and clock() - started >= budget:
+            counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+            break
+        try:
+            report = transport.native_spot(",".join(_spot_item(j, e, False) for j, e in run_queued),
+                                           ",".join(_spot_item(j, e, True) for j, e in run_submitted))
+        except StepLockTimeout:
+            if number:
+                # Another step took the lock between two runs: the rest waits for the next tick.
+                counts["deferred"] = counts.get("deferred", 0) + sum(len(r) for r in runs[number:])
+                break
+            # Nothing ran: no replay was made and none compared. The queued ones keep their place
+            # and their age (a queued one is given up after NATIVE_SPOT_MAX_AGE), and the draw
+            # stays bounded by max_outstanding_per_peer, so a run of skips piles nothing up.
+            busy = spot.get("lock_busy") or {"since": int(now), "ticks": 0}
+            spot["lock_busy"] = {"since": busy["since"], "ticks": busy["ticks"] + 1, "last": int(now)}
+            counts["lock_busy"] = counts.get("lock_busy", 0) + 1
+            return "skipped"
+        except (RuntimeError, OSError, ValueError, KeyError) as error:
+            # The runs after this one are not started: their items wait for the next tick, as
+            # what the cap kept out does.
+            waiting = sum(len(r) for r in runs[number + 1:]) + (0 if number else capped)
+            if waiting:
+                counts["deferred"] = counts.get("deferred", 0) + waiting
+            # The step may have started: these go to the back of the line, so one replay that keeps
+            # failing the step can't keep the same 100 in front of the rest.
+            for _, entry in run_submitted:
+                entry["polled"] = int(now)
+            spot.pop("lock_busy", None)
+            spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
+            return "failed"
         spot.pop("lock_busy", None)
-        spot["failing"] = {"at": int(now), "reason": str(error)[:500]}
-        return "failed"
-    spot.pop("lock_busy", None)
-    spot.pop("failing", None)
-    # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
-    # started nothing, leaves the order as it was.
-    for _, entry in submitted:
-        entry["polled"] = int(now)
+        spot.pop("failing", None)
+        if capped and not number:
+            counts["deferred"] = counts.get("deferred", 0) + capped
+        # Asked: these go to the back of the line for the next tick's 100. A skipped step, which
+        # started nothing, leaves the order as it was.
+        for _, entry in run_submitted:
+            entry["polled"] = int(now)
+        native_spot_report(config, state, report, now, expire)
+    return "ran"
+
+
+def native_spot_report(config, state, report, now, expire):
+    """Act on one native-spot report (native_spot_step); `expire` gives up a replay not back in time."""
+    spot = _spot(state)
+    pending = spot.get("pending", {})
+    counts = spot.setdefault("counts", {})
     for outcome in report.get("submitted", []):
         entry = pending.get(outcome["job"])
         if entry is None:
@@ -4071,7 +4469,6 @@ def native_spot_step(config, state, transport, now, submit_room=100, active=None
         else:
             spot["last_unverified"] = {"job": job_id, "at": int(now), "status": status,
                                        "detail": outcome["detail"][:500]}
-    return "ran"
 
 
 def native_spot_unsettled(spot, job_id, entry, now):
@@ -4871,21 +5268,29 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     native = config.get("app") == NATIVE_APP_NAME
     require(native or not resume_native, f"--resume-native is for {NATIVE_APP_NAME} plans")
     if resume_native:
-        cleared = [state.pop("native_paused", None), state.pop("native_lock_retry", None)]
-        if any(value is not None for value in cleared):
-            persist()
+        state.pop("native_paused", None)
+        state.pop("native_lock_retry", None)
+        # The operator has looked: results kept under a hold are collected once more below, so
+        # one whose hold was released since is published rather than pausing the plan again
+        # with its old `held` text (#1993). One still held is kept again, and pauses again.
+        state["native_recollect"] = True
+        persist()
     if release_spot_hold is not None:
         require(native and NATIVE_SPOT_KEY in config, f"--release-native-spot-hold is for plans with {NATIVE_SPOT_KEY}")
         release_native_spot_hold(state, *release_spot_hold, time.time() if now is None else now)
+        state["native_recollect"] = True  # results kept under the released hold (#1993)
         persist()
     if release_container_hold is not None:
         require(not native and CONTAINER_SPOT_KEY in config,
                 f"--release-container-spot-hold is for {OCR_APP_NAME} plans with {CONTAINER_SPOT_KEY}")
         release_container_spot_hold(state, *release_container_hold, time.time() if now is None else now)
         persist()
-    # Claims, exports and submits per tick (#1447). Collection still takes up to batch_size, so a
-    # shorter tick doesn't leave held results that stop the next refill.
-    refill = config["batch_size"] if refill_cap is None else min(config["batch_size"], refill_cap)
+    # Claims, exports and submits per tick (#1447): batch_size, or --refill-cap, which may also be
+    # larger (up to MAX_TICK_PAGES) without changing the plan's allocation, since batch_size is
+    # in its digest. Collection takes at least as many, so a bigger refill isn't held up by its
+    # own results (collection_backlog), and a smaller one leaves no held results behind.
+    refill = config["batch_size"] if refill_cap is None else refill_cap
+    collect_size = max(config["batch_size"], refill)
     feed = (QueueFeed(config, state, transport, persist, sibling_archived, sibling_claimed)
             if config.get("source") == "queue" else None)
     if feed:
@@ -4957,6 +5362,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(type(existing_workunits) is int and 0 <= existing_workunits <= existing_limit,
             "invalid existing workunit inventory")
     existing_jobs = set(existing_jobs)
+    # Checked with the rest of the inventory, before gold or any other step that submits (#1944).
+    stale_assigned = assigned_no_result(snapshot)
     server = snapshot["jobs"]
     require(isinstance(server, dict) and len(server) <= MAX_JOBS, "invalid server job inventory")
     for job_id, job in server.items():
@@ -5211,9 +5618,17 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         native_spot_draw(config, state, persist, now, owned, server, native_room, active=spot_active, gate=True)
     kept_out = native_spot_kept_out(config, state)
     to_collect = []
+    # Kept results to collect once more after --resume-native or a spot-hold release (#1993):
+    # the job ids, fixed when asked for, each tried once, a collect step's worth a tick.
+    recollect = state.get("native_recollect") if native else None
+    if recollect is True:
+        recollect = sorted(record["job"]["id"] for record in owned.values()
+                           if kept_by_policy(record) and record["job"]["id"] not in elsewhere_held)
+    recollect = set(recollect or ())
+    collect_truncated = False
     # A gold tick collects one step's worth (STEP_IDS): a slow collect on top of gold (615 s on
     # 10 Nov, with blob-store timeouts) would take it past 15 minutes. The next tick takes the rest.
-    collect_limit = min(config["batch_size"], STEP_IDS) if gold_ran else config["batch_size"]
+    collect_limit = min(collect_size, STEP_IDS) if gold_ran else collect_size
     for page, record in owned.items():
         job_id = record["job"]["id"]
         remote = server.get(job_id)
@@ -5221,16 +5636,31 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 "uncertain BOINC submission; reconcile explicitly, never automatically resubmit")
         if record["stage"] == "failed":
             continue  # dead-lettered: settle_failed passed it
-        if kept_by_policy(record):
+        if kept_by_policy(record) and job_id not in recollect:
             continue  # its scope is held (#835): collected again only by hand, once lifted
         if job_id in kept_out:
             continue  # a cross-build spot pair is out of its limits: not imported until settled
-        if record["stage"] != "published" and remote and remote["spool"] and len(to_collect) < collect_limit:
+        if record["stage"] != "published" and remote and remote["spool"]:
+            if len(to_collect) >= collect_limit:
+                collect_truncated = True  # the rest is backlog, for the next tick
+                continue
             spool = remote["spool"]
             require(re.fullmatch(r"/[A-Za-z0-9_./-]+/results/[A-Za-z0-9_./-]+", spool)
                     and ".." not in spool, "invalid assimilator spool")
             to_collect.append((job_id, spool))
     collect_error = None
+    recollect_failed = False
+    if native and "native_recollect" in state:
+        # Each kept result gets one more try, whatever comes of it: off the list before the
+        # collect, so a failing one fails this tick and is not tried again every tick after.
+        # One a failed collect never got to is put back below.
+        left = sorted((recollect - {job_id for job_id, _ in to_collect})
+                      & {record["job"]["id"] for record in owned.values() if kept_by_policy(record)})
+        if left:
+            state["native_recollect"] = left
+        else:
+            del state["native_recollect"]
+        persist()
 
     def report_collected(found):
         """Log the pages this tick's collect published, as soon as collect ends, so the
@@ -5256,13 +5686,30 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             except (OSError, ValueError):
                 pass
 
+    attempted = None  # the jobs a failed collect got to, when it stops at the first failure
     try:
         if hasattr(transport, "collect_batch"):
             transport.collect_batch(to_collect)
         else:
+            attempted = []
             for job_id, spool in to_collect:
+                attempted.append(job_id)
                 transport.collect(job_id, spool)
     except RuntimeError as error:
+        attempted = getattr(error, "attempted", attempted)
+        if native and attempted is not None:
+            # A collect that stopped at its first failure never tried the jobs after it: the
+            # kept results among them go back on the list, so each still gets its one try.
+            untried = (recollect & {job_id for job_id, _ in to_collect}) - set(attempted)
+            if untried:
+                state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
+                persist()
+        if native:
+            # Whether the failure may be a kept result's one more try: the job a one-at-a-time
+            # collect stopped at, or any in a step collected together, which doesn't say which
+            # job failed. Such a failure fails the tick below, whatever else was collected.
+            tried = set(attempted[-1:]) if attempted is not None else {job_id for job_id, _ in to_collect}
+            recollect_failed = bool(recollect & tried & {job_id for job_id, _ in to_collect})
         # Pages collected before the failure count too.
         if to_collect:
             try:
@@ -5274,6 +5721,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             raise
         collect_error = error
     count = len(to_collect)
+    native_pause_cleared = None
     if count:
         records = read_records()
         owned = own(records)
@@ -5293,14 +5741,60 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         kept = sorted(record["job"]["id"] for record in owned.values() if kept_by_policy(record))
         if collect_error is not None and not collected & set(unpublished):
             raise collect_error
+        paused = state.get("native_paused")
         if unpublished or kept:
-            reasons = (["collect left a native result unpublished"
+            reasons = ([NATIVE_COLLECT_PAUSE[0]
                         + (f" ({collect_error})" if collect_error is not None else "")] if unpublished else [])
-            reasons += ["a native result is kept by a held scope"] if kept else []
-            since = (state.get("native_paused") or {}).get("at", int(now))
-            state["native_paused"] = {"at": since, "reason": "; ".join(reasons),
-                                      "jobs": (unpublished + kept)[:5]}
+            reasons += [NATIVE_COLLECT_PAUSE[1]] if kept else []
+            since = (paused or {}).get("at", int(now))
+            # `jobs` is the first five; the counts are of all of them (#1993).
+            found = {"at": since, "reason": "; ".join(reasons), "cause": "collect",
+                     "jobs": (unpublished + kept)[:5], "count": len(unpublished) + len(kept),
+                     "unpublished": len(unpublished), "kept": len(kept)}
+            if paused and not native_pause_from_collect(paused):
+                # A failed or refused submission's pause stays what it is, with its reason,
+                # jobs and time: only --resume-native lifts it, and a clean collect later must
+                # not. What this collect found is recorded beside it.
+                state["native_paused"] = {**paused, "cause": "submit", "collect": found}
+            else:
+                state["native_paused"] = found
             persist()
+            if recollect_failed:
+                # A kept result's one more try failed (#1993). It is off the list, so the tick
+                # that tried it must say so: it fails with the collect's error, the pause above
+                # on record, even when another result of the same collect is unpublished too.
+                raise collect_error
+        elif paused and not native_pause_from_collect(paused) and "collect" in paused:
+            # Nothing unpublished or kept any more: the submission pause goes on without it.
+            del paused["collect"]
+            persist()
+        elif paused and native_pause_from_collect(paused) and collect_error is None and not collect_truncated:
+            # The collect pause clears by itself (#1961), and fails closed: only in a tick whose
+            # collect step ran without an error and took every result waiting (none left past
+            # the step's size), and only if the journals, read again now, show nothing
+            # unpublished and nothing kept. A failed or partial collect, or one result still
+            # there, leaves the pause as it is. Each clear is alerted and kept on record.
+            if not count:
+                records = read_records()
+                owned = own(records)
+            still = sorted(record["job"]["id"] for record in owned.values()
+                           if kept_by_policy(record)
+                           or (not settled(record) and record["job"]["id"] in state["native_unpublished"]))
+            if not still:
+                native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
+                                        "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
+                                        "count": paused.get("count"), "collected": count}
+                del state["native_paused"]
+                state["native_pause_clears"] = (state.get("native_pause_clears", [])
+                                                + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
+                # Kept until a tick's summary has carried the alert: a tick that fails after
+                # this point reports it in its failure line, and the next tick alerts. Added
+                # to the clears still owed, so an earlier one keeps its alert.
+                state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
+                persist()
+    native_pause_clears_owed = owed_native_pause_clears(state) if native else []
+    if native_pause_cleared is None and native_pause_clears_owed:
+        native_pause_cleared = native_pause_clears_owed[-1]
     if native and NATIVE_SPOT_KEY in config:
         # The draw only: local, before the submit below prunes settled jobs from native_targets.
         # The replays are made and compared after submit (#1919).
@@ -5351,6 +5845,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if name != ocr_app
         )
         ocr_in_flight = global_in_flight
+    # The status page counts an app's results across every platform. A native plan that names
+    # its platform reports that platform's results in progress, from the inventory (#1971): on
+    # 13 Nov a Linux plan's alert showed 94 in progress, all of them on two silent Windows hosts.
+    native_platforms = native_in_progress_by_platform(snapshot) if native else None
+    if native_platforms is not None and cohort_info["platform"] != "all":
+        ocr_in_progress = native_platforms.get(cohort_info["platform"], 0)
 
     other_pending = max(0, global_in_flight - ocr_in_flight)
     # By the inventory's per-app count, which leaves out this tick's gold units: they count in
@@ -5525,11 +6025,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # retry adds its own, a bundle one for all its pages), so the pages a tick exports
             # bound the journals it adds by the room left under the mark, counted under the lock.
             export = export[:min(refill, journal_room())]
-            for group in chunks(export):  # an export step takes STEP_IDS pages and journals
+            for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
                 pages = {page["page"] for page in group}
-                journals = [record["job"]["id"] for record in records
-                            if record["job"]["message"]["page"] in pages]
-                require(len(journals) <= STEP_IDS,
+                # Each journal's page, so each execution reads only its own pages' journals.
+                journals = {record["job"]["id"]: record["job"]["message"]["page"] for record in records
+                            if record["job"]["message"]["page"] in pages}
+                require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)
                 if truncated and feed:
@@ -5663,7 +6164,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                             reason += (f"; {tries} step-lock timeouts in a row" if tries > NATIVE_LOCK_RETRY_LIMIT
                                        else "; could not prove that no workunit was created")
                     if not lock_retry:
-                        state["native_paused"] = {"at": int(now), "reason": reason, "jobs": to_submit[:5]}
+                        state["native_paused"] = {"at": int(now), "reason": reason, "cause": "submit",
+                                                  "jobs": to_submit[:5]}
                         persist()
                         native_paused = state["native_paused"]
                     to_submit = []
@@ -5836,6 +6338,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "active_hosts": active_hosts,
         "unsent": effective_unsent,
         "in_progress": ocr_in_progress,
+        "in_progress_by_platform": native_platforms,
         "runnable_pending": cohort_pending,
         "low_watermark": low_target,
         "high_watermark": high_target,
@@ -5855,6 +6358,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if native_paused:
         alerts.append({"code": "native_paused", "app": NATIVE_APP_NAME, **native_paused,
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
+    for clear in native_pause_clears_owed:
+        alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **clear,
+                       "message": "native OCR pause cleared by the tick: its collect ran clean and "
+                                  "left nothing unpublished or kept"})
     alerts += native_spot_alerts(config, state)
     alerts += container_spot_alerts(config, state, now)
     for run in gold_runs:
@@ -5911,6 +6418,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "global_pending": global_pending,
         "global_pending_counted": global_pending_counted,
         "other_app_workunits": other_workunits,
+        "assigned_no_result": stale_assigned,
         "cohort_pending_results": cohort_pending_results,
         "other_app_pending_results": other_app_pending_results,
         "global_pending_results": global_pending_results,
@@ -5925,6 +6433,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             "active_hosts": active_hosts,
             "unsent": effective_unsent,
             "in_progress": ocr_in_progress,
+            # A native plan's: every platform's usnm_ocr_native results in progress (#1971).
+            "in_progress_by_platform": native_platforms,
             "runnable_pending": cohort_pending,
             "low_watermark": low_target,
             "high_watermark": high_target,
@@ -5946,6 +6456,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 str(host): native_others.get(host, 0) for host in config["native_hosts"]},
             "outstanding": {str(host): sum(h == host for h in targets.values()) for host in config["native_hosts"]},
             "paused": native_paused,
+            "pause_cleared": native_pause_cleared,
         }
         if NATIVE_SPOT_KEY in config:
             event["native"]["spot_check"] = native_spot_summary(config, state, native_room, now, spot_active,
@@ -5960,7 +6471,76 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     return with_timings(event, transport)
 
 
+def acknowledge_native_pause_clear(state, event, persist):
+    """Drop the owed pause-clear alerts (#1961) that a summary now out has carried, and only
+    those: a clear the summary has no alert for stays owed. main() calls this after the
+    controller lock is released and the summary line is written and flushed: a tick whose release
+    or output fails keeps the queue, so its failure line and the next tick's summary still say
+    which pauses were cleared. The summary is already out here, so a state file that can't be
+    written is a warning and not a failed tick: the queue stays on disk and the next tick's
+    summary carries the alerts once more."""
+    owed = owed_native_pause_clears(state)
+    if not owed:
+        return
+    carried = [alert for alert in event.get("alerts", []) if alert.get("code") == "native_pause_cleared"]
+    left = [clear for clear in owed
+            if not any(all(key in alert and alert[key] == value for key, value in clear.items())
+                       for alert in carried)]
+    if len(left) == len(owed):
+        return
+    before = state["native_pause_clear_pending"]
+    if left:
+        state["native_pause_clear_pending"] = left
+    else:
+        del state["native_pause_clear_pending"]
+    try:
+        persist()
+    except OSError:
+        state["native_pause_clear_pending"] = before
+        print("warning: the pause-clear alert could not be marked as sent; the next tick repeats it",
+              file=sys.stderr)
+
+
 def main(argv=None):
+    """Run one tick. SIGTERM stops it the way Ctrl-C does, with the controller lock released, a
+    failure line on stderr and the exit status a killed process has (128 + 15)."""
+    try:
+        with terminated_on_sigterm():
+            return run_main(argv)
+    except Terminated:
+        # Outside run_main's own report (while the arguments were read, or while a failure line
+        # was being written): there is no state to report from here.
+        print(json.dumps(failure_event(TERMINATED_MESSAGE, None, None)), file=sys.stderr)
+        return 128 + signal.SIGTERM
+
+
+TERMINATED_MESSAGE = "terminated by SIGTERM"
+
+
+def failure_event(message, state, timings):
+    """The `boinc_batch_failure` line of a tick that stops, for a failed step and for SIGTERM
+    alike, with what the state says is still owed."""
+    failure = {"event": "boinc_batch_failure", "schema_version": 1,
+               "at": int(time.time()), "error": message}
+    if timings is not None:
+        # How far the tick got, and what that cost, before it failed.
+        failure["timings"] = timings.summary()
+    if isinstance(state, dict) and isinstance(state.get("held_since"), dict):
+        # A tick that stops at a held result still says how many are held and for how long,
+        # and what the last gold onboarding runs did (#901).
+        now = time.time()
+        held = state["held_since"]
+        failure["collection_held"] = len(held)
+        failure["oldest_held_seconds"] = int(max((now - at for at in held.values()), default=0))
+        failure["gold_onboarding"] = state.get("gold_onboarding", {})
+    if isinstance(state, dict) and owed_native_pause_clears(state):
+        # A tick cleared a native pause and none has got its summary out since (#1961): every
+        # clear still owed is said here, and alerted by the next tick that finishes.
+        failure["native_pause_cleared"] = owed_native_pause_clears(state)
+    return failure
+
+
+def run_main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)
@@ -5975,8 +6555,9 @@ def main(argv=None):
     parser.add_argument("--max-global-pending", type=int, default=None,
                         help="global safety cap on total unassimilated work across all BOINC apps")
     parser.add_argument("--refill-cap", type=int, default=None,
-                        help="claim, export and submit at most this many pages a tick (1-500, in steps of at most 100; never more than "
-                             "batch_size, the default); collection still takes up to batch_size (#1447)")
+                        help=f"claim, export and submit this many pages a tick (1-{MAX_TICK_PAGES}, in steps of at most 100; "
+                             "default batch_size, and above it too without an allocation change); collection takes at "
+                             "least as many, and at least batch_size (#1447)")
     parser.add_argument("--gold-refill-when-empty", action="store_true",
                         help="refill on a gold tick too while BOINC has none of the plan's app unsent "
                              "(per-app server status needed); a gold tick otherwise only collects")
@@ -6034,7 +6615,8 @@ def main(argv=None):
                              "Pages already claimed in it go on as before")
     parser.add_argument("--resume-native", action="store_true",
                         help=f"a {NATIVE_APP_NAME} plan paused on a native result it could not publish, or "
-                             "a refused submission (#1780): clear the pause and go on; a result still held "
+                             "a refused submission (#1780): clear the pause and go on, collecting the "
+                             "results it keeps under a hold once more (#1993); a result still held "
                              "pauses it again")
     parser.add_argument("--release-native-spot-hold", type=int, metavar="HOST",
                         help="a native plan with native_spot_check: release HOST's spot-check hold after "
@@ -6162,8 +6744,7 @@ def main(argv=None):
                 "local_lock": args.local_lock, "ssh_reads": args.ssh_reads,
                 "plan_scope": args.plan_scope,
                 "batch_size": config["batch_size"],
-                "refill_cap": (config["batch_size"] if args.refill_cap is None
-                               else min(config["batch_size"], args.refill_cap)),
+                "refill_cap": config["batch_size"] if args.refill_cap is None else args.refill_cap,
             }
             if args.low_watermark is not None or "low_watermark" in config:
                 plan_event["low_watermark"] = (args.low_watermark if args.low_watermark is not None
@@ -6276,26 +6857,20 @@ def main(argv=None):
                     admission.release()
             # Again after the lease is released, so the line counts the release too.
             event["timings"] = timings.summary()
-            print(json.dumps(event, sort_keys=True))
+            print(json.dumps(event, sort_keys=True), flush=True)
+            acknowledge_native_pause_clear(state, event, lambda: save(path, state))
         return 0
-    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError, Terminated) as error:
         # No command output, credentials, page contents or exception chains in telemetry.
-        message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
-        failure = {"event": "boinc_batch_failure", "schema_version": 1,
-                   "at": int(time.time()), "error": message}
-        if timings is not None:
-            # How far the tick got, and what that cost, before it failed.
-            failure["timings"] = timings.summary()
-        if isinstance(state, dict) and isinstance(state.get("held_since"), dict):
-            # A tick that stops at a held result still says how many are held and for how long,
-            # and what the last gold onboarding runs did (#901).
-            now = time.time()
-            held = state["held_since"]
-            failure["collection_held"] = len(held)
-            failure["oldest_held_seconds"] = int(max((now - at for at in held.values()), default=0))
-            failure["gold_onboarding"] = state.get("gold_onboarding", {})
-        print(json.dumps(failure), file=sys.stderr)
-        return 1
+        if not isinstance(error, Terminated):
+            message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
+            print(json.dumps(failure_event(message, state, timings)), file=sys.stderr)
+            if not SIGTERM_STATE["received"]:
+                return 1
+            # SIGTERM arrived too, and this error came up while the tick unwound (a lease release
+            # that failed, say): its line is out above, and the tick still ends as terminated.
+        print(json.dumps(failure_event(TERMINATED_MESSAGE, state, timings)), file=sys.stderr)
+        return 128 + signal.SIGTERM
 
 
 if __name__ == "__main__":

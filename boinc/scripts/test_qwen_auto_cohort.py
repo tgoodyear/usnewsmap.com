@@ -256,6 +256,22 @@ class BoincDb {
         shutil.rmtree(twin)
         self.assertEqual(R.bind_inputs(self.project, row, key, self.audit[key]), proof)
 
+    def test_a_precut_bundle_is_refused_by_name(self):
+        row = self.bundle(205, ["yid", "srp"])
+        key = row["unit"]["name"].removeprefix("usnm_qwen_")
+        download = self.project / "download" / "205_qwen_json"
+        job = json.loads(download.read_bytes())
+        # As `qwen stage --precut png` writes it: version 2, and the shipped file is the crops.
+        job["v"] = 2
+        job["precut"] = {"input": {"source": "precut:png", "bytes": 3, "sha256": R.sha(b"png")}, "snippets": []}
+        raw = json.dumps(job).encode()
+        download.write_bytes(raw)
+        (self.project / "download" / "205_page_jpg").write_bytes(b"png")
+        audit = dict(self.audit[key], job_sha256=R.sha(raw))
+        with self.assertRaisesRegex(ValueError, "Pre-cut unit .job version 2. on a controller-managed root") as caught:
+            R.bind_inputs(self.project, row, key, audit)
+        self.assertNotIsInstance(caught.exception, R.OutOfCohort)
+
     def test_a_bundle_page_with_an_empty_crop_id_is_refused_not_passed_over(self):
         row = self.bundle(210, ["yid", "spa"])
         key = row["unit"]["name"].removeprefix("usnm_qwen_")

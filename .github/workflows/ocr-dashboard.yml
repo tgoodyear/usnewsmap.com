@@ -29,7 +29,9 @@ jobs:
   # Not named `changes`: ci.yml's required check has that name.
   inputs:
     name: dashboard inputs
-    runs-on: ubuntu-latest
+    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
+    # request stays on GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       build: ${{ steps.f.outputs.ocr_dashboard }}
     steps:
@@ -43,7 +45,9 @@ jobs:
     name: dashboard (static Linux binary)
     needs: inputs
     if: needs.inputs.outputs.build == 'true'
-    runs-on: ubuntu-24.04
+    # The on-prem usnm-rust runners (see the note at the top of ci.yml's jobs); a fork's pull
+    # request stays on GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     timeout-minutes: 25
     env:
       RUSTFLAGS: -D warnings
@@ -60,7 +64,9 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           targets: x86_64-unknown-linux-musl
+      # The on-prem runners keep a persistent CARGO_TARGET_DIR; GitHub's cache would only re-download it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
       - name: Install musl linker
         run: |
           for attempt in 1 2 3; do
@@ -74,7 +80,7 @@ jobs:
       - name: Record artifact identity
         run: |
           mkdir dashboard-artifact
-          cp target/x86_64-unknown-linux-musl/release/usnm-ocrdash dashboard-artifact/
+          cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/usnm-ocrdash" dashboard-artifact/
           cd dashboard-artifact
           sha256sum usnm-ocrdash > SHA256SUMS
           printf '%s\n' "$GITHUB_SHA" > SOURCE_COMMIT

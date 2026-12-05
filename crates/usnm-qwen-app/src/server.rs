@@ -136,7 +136,16 @@ pub(crate) fn library_env(server_bin: &Path) -> Option<(&'static str, std::ffi::
     std::env::join_paths(paths).ok().map(|j| (lib_var, j))
 }
 
+#[cfg(test)]
 pub fn clean_reading(s: &str) -> String {
+    clean_reading_cut(s).0
+}
+
+/// A reading as it is kept: without control characters other than newline and tab, trimmed,
+/// and at most [`MAX_CROP_TEXT`] bytes. Also whether the cleaned text was over that limit and
+/// so was cut to it. A cut reading is a partial one: its generation record carries
+/// [`CUT_AT_SIZE_LIMIT`], and page mode fails the region instead of keeping it (#2004).
+fn clean_reading_cut(s: &str) -> (String, bool) {
     let mut out: String = s
         .chars()
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -145,14 +154,28 @@ pub fn clean_reading(s: &str) -> String {
     if trimmed < out.len() {
         out = out.trim().to_owned();
     }
-    if out.len() > MAX_CROP_TEXT {
+    let over = out.len() > MAX_CROP_TEXT;
+    if over {
         let mut end = MAX_CROP_TEXT;
         while !out.is_char_boundary(end) {
             end -= 1;
         }
         out.truncate(end);
     }
-    out
+    (out, over)
+}
+
+/// The generation flag of a reading that was longer than [`MAX_CROP_TEXT`] after cleaning and
+/// was cut to it.
+pub(crate) const CUT_AT_SIZE_LIMIT: &str = "reading_cut_at_size_limit";
+
+/// Whether a generation record ([`generation_record`]'s third value) says the reading was cut
+/// at the size limit. A record that does not parse says nothing, so this is false for it.
+pub(crate) fn cut_at_size_limit(metadata: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()
+        .and_then(|m| m.get("generation_flags")?.as_array().cloned())
+        .is_some_and(|flags| flags.iter().any(|f| f == CUT_AT_SIZE_LIMIT))
 }
 
 /// Finds `llama-server` (`llama-server` or `llama-server.exe`) from
@@ -189,6 +212,34 @@ pub fn find_llama_server(work: &Path) -> anyhow::Result<PathBuf> {
 
 fn free_port() -> anyhow::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// How many ports [`Server::start`] tries before a server that cannot bind is an error.
+const PORT_ATTEMPTS: u32 = 3;
+
+/// `llama-server` exited before it was ready because its port had been taken.
+#[derive(Debug)]
+struct PortTaken {
+    port: u16,
+    status: String,
+}
+
+impl std::fmt::Display for PortTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "llama-server exited ({}) before ready: port {} was taken",
+            self.status, self.port
+        )
+    }
+}
+
+impl std::error::Error for PortTaken {}
+
+/// Whether a `llama-server` log says it could not bind its port: llama.cpp's own message, or
+/// the OS error text (EADDRINUSE) a stand-in prints.
+fn port_was_taken(log: &str) -> bool {
+    log.contains("couldn't bind HTTP server socket") || log.contains("Address already in use")
 }
 
 pub fn http_request(
@@ -618,7 +669,7 @@ struct Generation<'a> {
 fn generation_record(text: &str, g: Generation<'_>) -> anyhow::Result<(String, u32, String)> {
     let tokens = g.tokens_reported.or(g.stream_deltas).unwrap_or(0);
     let cut = g.guard.and_then(|_| loop_cut(text));
-    let cleaned = clean_reading(cut.as_deref().unwrap_or(text));
+    let (cleaned, over_size_limit) = clean_reading_cut(cut.as_deref().unwrap_or(text));
     let mut flags = Vec::new();
     if g.finish_invalid {
         flags.push("invalid_or_oversized_finish_reason");
@@ -636,6 +687,9 @@ fn generation_record(text: &str, g: Generation<'_>) -> anyhow::Result<(String, u
     }
     if cut.is_some() {
         flags.push("repetition_loop_guard_cut");
+    }
+    if over_size_limit {
+        flags.push(CUT_AT_SIZE_LIMIT);
     }
     if cleaned.is_empty() {
         flags.push("empty_reading");
@@ -705,8 +759,60 @@ impl Server {
         !matches!(shutdown::try_reap(&mut self.child), Ok(None))
     }
 
+    /// Starts `llama-server` on a free port. The port is free when chosen but not held, so
+    /// another process can take it before the server binds; a server that exits for that reason
+    /// is started again on another port, up to [`PORT_ATTEMPTS`] times. All attempts share one
+    /// `load_deadline` of unsuspended time, so a retry cannot stretch the caller's budget.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
+        work: &Path,
+        server_bin: &Path,
+        model_path: &Path,
+        mmproj_path: &Path,
+        gpu: &GpuState,
+        threads: u32,
+        load_deadline: Duration,
+        image_min_tokens: Option<u32>,
+        ctx_size: u32,
+        parallel: u32,
+        control: &BoincControl,
+    ) -> anyhow::Result<(Self, u64)> {
+        let mut attempt = 1;
+        let mut active_elapsed = Duration::ZERO;
+        loop {
+            let port = free_port()?;
+            match Self::start_on(
+                port,
+                &mut active_elapsed,
+                work,
+                server_bin,
+                model_path,
+                mmproj_path,
+                gpu,
+                threads,
+                load_deadline,
+                image_min_tokens,
+                ctx_size,
+                parallel,
+                control,
+            ) {
+                Err(e)
+                    if attempt < PORT_ATTEMPTS
+                        && active_elapsed <= load_deadline
+                        && e.downcast_ref::<PortTaken>().is_some() =>
+                {
+                    eprintln!("{e}; starting llama-server again on another port");
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_on(
+        port: u16,
+        active_elapsed: &mut Duration,
         work: &Path,
         server_bin: &Path,
         model_path: &Path,
@@ -722,7 +828,6 @@ impl Server {
         if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
             bail!("boinc control requested exit ({reason})");
         }
-        let port = free_port()?;
         let log_path = work.join("llama-server.log");
         let log = std::fs::File::create(&log_path)?;
         let log_err = log.try_clone()?;
@@ -767,7 +872,7 @@ impl Server {
         if let Some(n) = image_min_tokens {
             cmd.args(["--image-min-tokens", &n.to_string()]);
         }
-        if gpu.partial_offload {
+        if gpu.cpu_projector {
             cmd.arg("--no-mmproj-offload");
         }
         cmd.stdin(Stdio::null())
@@ -780,11 +885,11 @@ impl Server {
         usnm_ocr_quality::slot::apply_gpu_cache_env(&mut cmd, work);
         // --device takes the names --list-devices printed. GGML_VK_VISIBLE_DEVICES would index
         // the unfiltered physical-device list instead, which can include llvmpipe.
-        // GPU projectors select their backend separately; the partial profile keeps it on CPU.
+        // GPU projectors select their backend separately; a CPU-projector profile keeps it on CPU.
         if let Some(dev) = gpu.vulkan_device {
             let name = format!("Vulkan{dev}");
             cmd.args(["--device", &name]);
-            if gpu.partial_offload {
+            if gpu.cpu_projector {
                 cmd.env_remove("MTMD_BACKEND_DEVICE");
             } else {
                 cmd.env("MTMD_BACKEND_DEVICE", &name);
@@ -811,7 +916,6 @@ impl Server {
             log_path,
             control: control.clone(),
         };
-        let mut active_elapsed = Duration::ZERO;
         loop {
             if let ControlFlow::Break(reason) = control.wait_if_suspended_or_should_exit() {
                 bail!("boinc control requested exit ({reason})");
@@ -819,6 +923,13 @@ impl Server {
             let step_start = Instant::now();
             if let Some(status) = shutdown::try_reap(&mut srv.child)? {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
+                if port_was_taken(&log_tail) {
+                    return Err(PortTaken {
+                        port,
+                        status: status.to_string(),
+                    }
+                    .into());
+                }
                 bail!(
                     "llama-server exited ({status}) before ready: {}",
                     startup_failure_excerpt(&log_tail, 512)
@@ -828,7 +939,7 @@ impl Server {
             {
                 return Ok((srv, ms(started)));
             }
-            if active_elapsed > load_deadline {
+            if *active_elapsed > load_deadline {
                 let log_tail = std::fs::read_to_string(&srv.log_path).unwrap_or_default();
                 bail!(
                     "llama-server did not become healthy in {}s: {}",
@@ -838,7 +949,7 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(200));
             if !control.is_suspended() {
-                active_elapsed += step_start.elapsed();
+                *active_elapsed += step_start.elapsed();
             }
         }
     }
@@ -1237,7 +1348,7 @@ mod completion_tests {
 
     #[cfg(unix)]
     #[test]
-    fn server_launch_uses_partial_layers_and_cpu_projector_only_for_the_explicit_profile() {
+    fn server_launch_uses_partial_layers_and_cpu_projector_only_for_the_explicit_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path();
         let bin = work.join("llama-server");
@@ -1248,7 +1359,9 @@ mod completion_tests {
         )
         .unwrap();
         let control = BoincControl::start(work);
-        for partial in [false, true] {
+        // (partial offload, CPU projector): full offload; the NVIDIA 6 GB profile; Intel 8B, whose
+        // layers all stay on the GPU while the projector runs on the CPU.
+        for (partial, cpu_projector) in [(false, false), (true, true), (false, true)] {
             let gpu = GpuState {
                 cuda_device: None,
                 vulkan_device: Some(3),
@@ -1256,6 +1369,7 @@ mod completion_tests {
                 used_before_mb: None,
                 use_gpu: true,
                 partial_offload: partial,
+                cpu_projector,
                 nvidia_2b: false,
                 device_label: "vulkan".into(),
                 probe_timed_out: false,
@@ -1285,11 +1399,75 @@ mod completion_tests {
             assert_eq!(value("-ngl"), if partial { "24" } else { "99" });
             assert_eq!(value("--ctx-size"), if partial { "4096" } else { "16384" });
             assert_eq!(value("--device"), "Vulkan3");
-            assert_eq!(args.contains(&"--no-mmproj-offload"), partial);
+            assert_eq!(args.contains(&"--no-mmproj-offload"), cpu_projector);
             assert_eq!(
                 std::fs::read_to_string(bin.with_extension("device")).unwrap(),
-                if partial { "unset" } else { "Vulkan3" }
+                if cpu_projector { "unset" } else { "Vulkan3" }
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn port_retries_share_one_load_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let bin = work.join("llama-server");
+        // Every launch finds its port taken after 0.6 s: inside a 1.2 s budget alone, not twice.
+        usnm_test_support::write_executable(
+            &bin,
+            "#!/bin/sh\necho launch >> \"$0.launches\"\nsleep 0.6\n\
+             echo \"couldn't bind HTTP server socket\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        let control = BoincControl::start(work);
+        let gpu = GpuState {
+            cuda_device: None,
+            vulkan_device: None,
+            free_mb: None,
+            used_before_mb: None,
+            use_gpu: false,
+            partial_offload: false,
+            cpu_projector: false,
+            nvidia_2b: false,
+            device_label: "cpu".into(),
+            probe_timed_out: false,
+        };
+        // The time a failed launch used is not given back to the next one, so the attempts stop
+        // short of PORT_ATTEMPTS; a budget large enough for all of them allows every attempt.
+        for (budget, enough) in [
+            (Duration::from_millis(1200), false),
+            (Duration::from_secs(30), true),
+        ] {
+            let _ = std::fs::remove_file(bin.with_extension("launches"));
+            let result = Server::start(
+                work,
+                &bin,
+                &work.join("model.gguf"),
+                &work.join("mmproj.gguf"),
+                &gpu,
+                1,
+                budget,
+                None,
+                4096,
+                1,
+                &control,
+            );
+            let error = match result {
+                Ok(_) => panic!("fixture server must never become ready"),
+                Err(error) => error,
+            };
+            let launches = std::fs::read_to_string(bin.with_extension("launches")).unwrap();
+            let launches = launches.lines().count() as u32;
+            if enough {
+                assert!(error.downcast_ref::<PortTaken>().is_some(), "{error:#}");
+                assert_eq!(launches, PORT_ATTEMPTS);
+            } else {
+                assert!(
+                    launches < PORT_ATTEMPTS,
+                    "{launches} launches in {budget:?}: {error:#}"
+                );
+            }
         }
     }
 
@@ -1375,10 +1553,35 @@ mod completion_tests {
         assert_eq!(m["repetition_scope"], "raw_content_before_cleaning");
         assert_eq!(
             m["generation_flags"],
-            serde_json::json!(["tail_periodic_repetition", "consecutive_duplicate_lines"])
+            serde_json::json!([
+                "tail_periodic_repetition",
+                "reading_cut_at_size_limit",
+                "consecutive_duplicate_lines"
+            ])
         );
+        assert!(cut_at_size_limit(&metadata));
         assert_eq!(m["raw_content_bytes"], raw.len());
         assert_eq!(m["cleaning_changed_content"], true);
+    }
+
+    #[test]
+    fn only_a_reading_over_the_size_limit_after_cleaning_is_flagged_as_cut() {
+        let flagged = |content: &str| {
+            let response = serde_json::to_vec(&serde_json::json!({
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}]
+            }))
+            .unwrap();
+            let (reading, _, metadata) = parse_completion(&response, 20000, None).unwrap();
+            assert!(reading.len() <= MAX_CROP_TEXT);
+            cut_at_size_limit(&metadata)
+        };
+        // Exactly at the limit is whole, and so is one that only its surrounding blanks put over.
+        assert!(!flagged(&"a".repeat(MAX_CROP_TEXT)));
+        assert!(!flagged(&format!("  {}\n\n", "a".repeat(MAX_CROP_TEXT))));
+        assert!(flagged(&"a".repeat(MAX_CROP_TEXT + 1)));
+        // Cut on a character boundary: the reading is shorter than the limit, and still flagged.
+        assert!(flagged(&"é".repeat(MAX_CROP_TEXT / 2 + 1)));
+        assert!(!cut_at_size_limit("not a record"));
     }
 
     fn completion(content: &str, finish: &str, tokens: u32) -> Vec<u8> {

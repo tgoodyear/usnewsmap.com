@@ -18,7 +18,8 @@ An instance (one printed letter) qualifies only when
     punctuation removed; case is kept, so a key never shows a capital under a small letter's label);
   * Tesseract's confidence in the letter (hOCR x_conf of its ocrx_cinfo) is at least --min-conf;
   * it is not on a line that holds a task's word: for every task on the page, the ALTO line of its word (`loc_word` in
-    its private part; a task without one, or one outside the page's ALTO, stops the build) and every Tesseract line that overlaps that line's box are left out whole, so no key shows the
+    its private part; with --line-from-id, a task without it names its ALTO line in its id instead, and that line must
+    hold the task's LoC reading; a task with neither, or one outside the page's ALTO, stops the build) and every Tesseract line that overlaps that line's box are left out whole, so no key shows the
     disputed word or its neighbours. A page's key serves all its tasks, so all their lines are left out;
   * its line is set in the page's body type: the line's type height (below) within --min-line-height..--max-line-height
     times the page's median (no headlines, no lines that ran into each other);
@@ -31,7 +32,10 @@ Then the quality checks (off with --no-quality-checks). Up to 20 candidates per 
 other page of the issue and each other issue of the title (sha256 order) are pooled, at most 60 (page first). Each is ink-snapped (ink_snap: its
 LSTM box refitted to the connected components of the word's ink, dilated a pixel vertically so broken strokes join; dropped when
 cut at the edge, joined to a neighbour, crowded by foreign ink, too small or too dark), then dropped when its size is
-outside --min-size..--max-size times the pool's median, then when its normalised shape (binarised, centred, 20 x 20) is
+outside --min-size..--max-size times the pool's median, then (twin checks, off with --no-twin-checks) when a marked letter is
+wider than 1.35 times its base letter's median width (Ż against Z: the box took in a neighbour) or a letter's height is nearer
+its other case's median than its own (З cut where з was printed), medians over the task's title, else the whole build,
+then when its normalised shape (binarised, centred, 20 x 20) is
 further from the pool's medoid than median + --mad-k x MAD. A passing picture shows the letter's own ink only (its
 components, grown a pixel): anything else in its rectangle is set to the paper. The glyph takes up to --per-glyph of the survivors, closest
 to the medoid first, from the first level that has any; with none it is drawn in the typeface. The report counts each
@@ -74,6 +78,7 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
@@ -312,6 +317,40 @@ def issue_of(page: str) -> str:
     return page.rsplit("/", 1)[0]
 
 
+def task_line_from_id(t: dict):
+    """(task id, line, LoC's reading or None) for a task built from a LoC line, or None. The line is an int, the line's
+    index among the ALTO's TextLines in document order as en_pick.parse_alto numbers them (serbian_lines.py,
+    yiddish_lines.py, german_lines.py: ids `<doc>_l<line>~<word>`; these need LoC's reading, the side whose `a_is`/`b_is`
+    is `loc`, to check the numbering), or a str, the TextLine's ALTO ID (phoenix_lines.py: `<doc>_P4_TL00082~<word>`,
+    exact, so LoC's reading is checked when the task has one and not required)."""
+    tid = t.get("id", "")
+    side = "a" if t.get("a_is") == "loc" else "b" if t.get("b_is") == "loc" else None
+    loc_text = t.get(side) if side else None
+    m = re.search(r"_l(\d+)~\d+$", tid)
+    if m:
+        return (tid, int(m.group(1)), loc_text) if loc_text else None
+    m = re.search(r"_(P\d+_TL\d+)~\d+$", tid)
+    if m:
+        return tid, m.group(1), loc_text or None
+    return None
+
+
+def line_holds(reading: str, words: list, equivalents: dict, part_of_word: bool = False) -> bool:
+    """Whether LoC's reading is on the line: equal to one of its words after the key's normalisation with invisible format
+    characters (Cf: LoC's left-to-right marks after Yiddish words) removed. With part_of_word (lines named by their exact
+    ALTO TextLine ID, where a Cherokee reading can be part of an ALTO word, `1(ᏜᎯᏰᏃ` read as `ᏜᎯᏰᏃ`), inside one also
+    counts. Lines named by number need the whole word, since a near-miss there could be a wrong line."""
+    def n(x):
+        return normalise("".join(c for c in x if unicodedata.category(c) != "Cf"), equivalents)
+    r = n(reading)
+    return bool(r) and any(r == n(w) or (part_of_word and r in n(w)) for w in words)
+
+
+def alto_line_ids(xml: bytes) -> list:
+    """The ALTO's TextLine IDs in document order: index i is en_pick.parse_alto's line i."""
+    return [el.get("ID") for el in ET.fromstring(xml).iter() if en_pick._local(el.tag) == "TextLine"]
+
+
 def title_of(page: str) -> str:
     return page.split("/", 1)[0]
 
@@ -344,14 +383,15 @@ def ikey(x: dict) -> tuple:
 
 
 def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, seed: str, font, snaps=None,
-           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5) -> list:
+           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5, sizes=None, twin_drops=None) -> list:
     """For the task page `page`: [{g, level, picks: [instance]}] in `glyphs` order. `pool` maps a page to its
     instances by glyph; `pages` maps a page to its record (only pages in it are sources).
 
     Without `snaps`, a glyph takes its first --per-glyph candidates (sha256 order) from the first level that has any.
     With `snaps` (key -> snap(), see ink_snap), the candidates of all three levels are pooled: those whose ink snap
     failed are dropped, then those whose size (against the line's type height) is outside `size_band` times the
-    pool's median, then those whose shape is further from the pool's medoid than median + mad_k x MAD (shape_filter).
+    pool's median, then (with `sizes`) those that hold more than the letter against its base letter or other case
+    (twin_filter), then those whose shape is further from the pool's medoid than median + mad_k x MAD (shape_filter).
     The glyph then takes up to --per-glyph survivors, closest to the medoid first, from the first level that has any;
     none at all, and it is drawn in the typeface."""
     out = []
@@ -367,6 +407,10 @@ def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, see
             # page first, then issue, then title, at most POOL_MAX: the shape matrix stays small however many issues a title has
             pooled = [(level, x) for level, cand in lv for x in cand if snaps.get(ikey(x), {}).get("ok")][:POOL_MAX]
             pooled = size_filter(pooled, snaps, size_band)
+            if sizes:
+                pooled, d = twin_filter(g, pooled, snaps, sizes_for(page, sizes))
+                if twin_drops is not None:
+                    twin_drops.update(d)
             dist = shape_filter([x for _, x in pooled], snaps, mad_k)
             for level in ("page", "issue", "title"):
                 keep = sorted((x for lvl, x in pooled if lvl == level and ikey(x) in dist), key=lambda x: (dist[ikey(x)], rank(seed, x)))
@@ -532,6 +576,62 @@ def size_filter(pooled: list, snaps: dict, band: tuple) -> list:
     mh = _median([snaps[ikey(x)]["rel"][1] for _, x in pooled])
     return [(lv, x) for lv, x in pooled
             if band[0] * mw <= snaps[ikey(x)]["rel"][0] <= band[1] * mw and band[0] * mh <= snaps[ikey(x)]["rel"][1] <= band[1] * mh]
+
+
+def base_letter(g: str) -> str:
+    """The letter without its marks (Ż -> Z, ì -> i), or g itself."""
+    b = "".join(c for c in unicodedata.normalize("NFD", g) if not unicodedata.combining(c))
+    return unicodedata.normalize("NFC", b) if b else g
+
+
+def glyph_sizes(cands: dict, snaps: dict, min_n: int = 5) -> dict:
+    """{glyph: (median width, median height)} in type heights, over every candidate whose ink snap passed, for glyphs
+    with at least min_n: the reference sizes twin_filter compares a letter with its base letter or its other case."""
+    by = {}
+    for x in cands:
+        sn = snaps.get(ikey(x))
+        if sn and sn.get("ok"):
+            by.setdefault(x["g"], []).append(sn["rel"])
+    return {g: (_median([r[0] for r in v]), _median([r[1] for r in v])) for g, v in by.items() if len(v) >= min_n}
+
+
+def title_sizes(cands: list, snaps: dict, min_n: int = 5) -> dict:
+    """{title: {glyph: sizes}} plus "" for the whole build. A key takes pictures from its own title only, and titles set
+    type in different proportions, so a title's own medians come first; the build's stand in for glyphs it has too few of."""
+    by = {}
+    for x in cands:
+        by.setdefault(title_of(x["page"]), []).append(x)
+    out = {t: glyph_sizes(xs, snaps, min_n) for t, xs in by.items()}
+    out[""] = glyph_sizes(cands, snaps, min_n)
+    return out
+
+
+def sizes_for(page: str, sizes: dict) -> dict:
+    """The reference sizes for a task page: its title's, else the build's, per glyph."""
+    return {**sizes.get("", {}), **sizes.get(title_of(page), {})} if sizes else {}
+
+
+def twin_filter(g: str, pooled: list, snaps: dict, sizes: dict, width: float = 1.35, case_gap: float = 0.15) -> tuple:
+    """Drop candidates that hold more than the letter (pooled, Counter of drops):
+      * a marked letter (Ż, ì, ù) wider than `width` times its base letter's median width (Z, i, u) took in a neighbour;
+      * a letter whose other case differs in height (by more than case_gap of the taller) is dropped when its height is
+        nearer the other case's median than its own: З cut where з was printed, or the reverse.
+    Medians come from all of the build's candidates (`sizes`), so a pool that is mostly wrong can't move them much."""
+    drops = Counter()
+    base = base_letter(g)
+    if base != g and base in sizes:
+        lim = width * sizes[base][0]
+        keep = [(lv, x) for lv, x in pooled if snaps[ikey(x)]["rel"][0] <= lim]
+        drops["wider_than_base"] += len(pooled) - len(keep)
+        pooled = keep
+    other = g.swapcase()
+    if len(other) == 1 and other != g and g in sizes and other in sizes:
+        own, twin = sizes[g][1], sizes[other][1]
+        if abs(own - twin) > case_gap * max(own, twin):
+            keep = [(lv, x) for lv, x in pooled if abs(snaps[ikey(x)]["rel"][1] - own) <= abs(snaps[ikey(x)]["rel"][1] - twin)]
+            drops["other_case_height"] += len(pooled) - len(keep)
+            pooled = keep
+    return pooled, drops
 
 
 def shape_distance(a: bytes, b: bytes) -> float:
@@ -713,13 +813,18 @@ def build(args) -> None:
         root = args.root or os.path.dirname(os.path.abspath(f))
         for p in read_jsonl(f):
             pages.setdefault(p["page"], dict(p, _root=root))
-    task_words = {}
+    task_words, task_lines = {}, {}
     for t in tasks:
         i = (t.get("private") or {}).get("loc_word")
-        if not isinstance(i, int):
-            # Without the ALTO word the task's line can't be left out of its key: refuse rather than risk showing it.
-            raise SystemExit(f"{t['id']}: no private.loc_word, so its line can't be left out of the key")
-        task_words.setdefault(t["page"], []).append(i)
+        if isinstance(i, int):
+            task_words.setdefault(t["page"], []).append(i)
+            continue
+        line = task_line_from_id(t) if args.line_from_id else None
+        if line is None:
+            # Without the ALTO word or line the task's line can't be left out of its key: refuse rather than risk showing it.
+            raise SystemExit(f"{t['id']}: no private.loc_word" + ("" if args.line_from_id else " (sets built from LoC lines: --line-from-id)")
+                             + ", so its line can't be left out of the key")
+        task_lines.setdefault(t["page"], []).append(line)
     stats = Counter()
     pool = {}
     gset = set(glyphs)
@@ -740,9 +845,24 @@ def build(args) -> None:
         with Image.open(_path(p["_root"], p["image"])) as img:
             size = img.size
         with open(_path(p["_root"], p["alto"]), "rb") as f:
-            loc = en_pick.parse_alto(f.read(), size)
+            alto_xml = f.read()
+        loc = en_pick.parse_alto(alto_xml, size)
+        line_ids = alto_line_ids(alto_xml) if any(isinstance(n, str) for _, n, _ in task_lines.get(page, [])) else []
         with open(hocr, encoding="utf-8") as f:
             tess = parse_hocr(f.read())
+        for tid, n, loc_text in task_lines.get(page, []):
+            by_id = isinstance(n, str)
+            if by_id:
+                if n not in line_ids:
+                    raise SystemExit(f"{tid}: its ALTO has no TextLine {n}; is it the ALTO the set was built from?")
+                n = line_ids.index(n)
+            on_line = [k for k, w in enumerate(loc) if w["line"] == n]
+            # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
+            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents, part_of_word=by_id):
+                raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
+            if not on_line:
+                raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")
+            task_words.setdefault(page, []).extend(on_line)
         bad = [i for i in task_words.get(page, []) if not 0 <= i < len(loc)]
         if bad:
             raise SystemExit(f"{page}: task words {bad} are not in its ALTO ({len(loc)} words); is it the ALTO the set was built from?")
@@ -777,8 +897,11 @@ def build(args) -> None:
                 quality.update(why)
                 snaps.update(sn)
                 tiles.update({k: Image.open(io.BytesIO(v)) for k, v in tl.items()})
+    sizes = title_sizes([x for c in cands.values() for x in c.values()], snaps) if args.quality_checks and args.twin_checks else None
+    twin_drops = Counter()
     chosen = {page: choose(page, pool, pages, glyphs, args.per_glyph, args.seed, font, snaps, CAPS,
-                           (args.min_size, args.max_size), args.mad_k) for page in sorted(needed)}
+                           (args.min_size, args.max_size), args.mad_k, sizes, twin_drops) for page in sorted(needed)}
+    quality.update(twin_drops)
     if not args.quality_checks:
         picks_by_source = {}
         for entries in chosen.values():
@@ -856,6 +979,11 @@ def main(argv=None) -> None:
     ap.add_argument("--min-size", type=float, default=0.6, help="a crop's width and height at least this times the glyph's median")
     ap.add_argument("--max-size", type=float, default=1.6, help="and at most this times it")
     ap.add_argument("--mad-k", type=float, default=1.5, help="shape cutoff: median + this x MAD of the distances to the medoid")
+    ap.add_argument("--no-twin-checks", dest="twin_checks", action="store_false",
+                    help="build: skip twin_filter (a marked letter against its base letter's width, a letter against its other case's height)")
+    ap.add_argument("--line-from-id", action="store_true",
+                    help="build: a task without private.loc_word names its LoC line in its id (<doc>_l<line>~<word>, the line-based "
+                         "sets); its line is left out, and the build stops unless that line holds the task's LoC reading")
     ap.add_argument("--font-only", action="store_true", help="draw every glyph in the language's glyph_font, with no crops")
     ap.add_argument("--seed", default="letter-key")
     ap.add_argument("--per-glyph", type=int, default=3)

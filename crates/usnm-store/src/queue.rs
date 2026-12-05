@@ -53,6 +53,14 @@ pub struct Received {
 #[error("lease on message `{0}` lost")]
 pub struct LeaseLost(pub String);
 
+/// The queue refused to move a lease, and said so: it can't (no Update Message), or this
+/// identity may not (HTTP 403). The message is untouched, still under the lease it was
+/// received with. Any other failure of [`Queue::extend`] leaves the outcome unknown: the
+/// update may have been made and its response lost.
+#[derive(Debug, thiserror::Error)]
+#[error("this queue can't move the lease on message `{0}`")]
+pub struct ExtendRefused(pub String);
+
 #[async_trait]
 pub trait Queue: Send + Sync + std::fmt::Debug {
     /// Take one message, hiding it for `visibility`.
@@ -85,10 +93,10 @@ pub trait Queue: Send + Sync + std::fmt::Debug {
     /// receipt that holds it from now on (the old one no longer does). Fails
     /// with [`LeaseLost`] if `msg`'s receipt isn't the current one: the message
     /// was deleted, or taken again after its lease ran out. By default a queue
-    /// can't extend a lease.
+    /// can't extend a lease, and fails with [`ExtendRefused`].
     async fn extend(&self, msg: &Received, visibility: Duration) -> anyhow::Result<Received> {
-        let _ = (msg, visibility);
-        bail!("this queue can't extend a lease")
+        let _ = visibility;
+        Err(ExtendRefused(msg.id.clone()).into())
     }
 }
 
@@ -437,6 +445,10 @@ impl Queue for AzureQueue {
             .await
             .map_err(|e| anyhow::anyhow!("update message: {}", e.without_url()))?;
         if resp.status() != StatusCode::NO_CONTENT {
+            // 403: this identity may not update messages; nothing was changed.
+            if resp.status() == StatusCode::FORBIDDEN {
+                return Err(ExtendRefused(msg.id.clone()).into());
+            }
             return Err(lease_error(resp.status(), msg, "update message"));
         }
         let receipt = resp
@@ -975,6 +987,10 @@ mod tests {
                                 S::NOT_FOUND.into_response()
                             } else if p["popreceipt"] == "taken" {
                                 S::BAD_REQUEST.into_response()
+                            } else if p["popreceipt"] == "denied" {
+                                S::FORBIDDEN.into_response()
+                            } else if p["popreceipt"] == "flaky" {
+                                S::INTERNAL_SERVER_ERROR.into_response()
                             } else {
                                 (S::NO_CONTENT, receipt).into_response()
                             }
@@ -1036,6 +1052,27 @@ mod tests {
                 .downcast_ref::<LeaseLost>()
                 .is_some());
         }
+        // 403: refused, nothing changed. 500: the outcome is unknown, so neither refused nor lost.
+        let denied = Received {
+            pop_receipt: "denied".into(),
+            ..m.clone()
+        };
+        assert!(q
+            .extend(&denied, Duration::from_secs(7200))
+            .await
+            .unwrap_err()
+            .downcast_ref::<ExtendRefused>()
+            .is_some());
+        let flaky = Received {
+            pop_receipt: "flaky".into(),
+            ..m.clone()
+        };
+        let unknown = q
+            .extend(&flaky, Duration::from_secs(7200))
+            .await
+            .unwrap_err();
+        assert!(unknown.downcast_ref::<ExtendRefused>().is_none());
+        assert!(unknown.downcast_ref::<LeaseLost>().is_none());
         let week_and_a_day = Duration::from_secs(8 * 24 * 3600);
         assert!(q.extend(&m, week_and_a_day).await.is_err());
         q.delete(&m).await.unwrap();
@@ -1050,6 +1087,8 @@ mod tests {
                 "update ocr-bulk m1 p/1+= 7200 \"\"",
                 "update ocr-bulk m1 stale 7200 \"\"",
                 "update ocr-bulk m1 taken 7200 \"\"",
+                "update ocr-bulk m1 denied 7200 \"\"",
+                "update ocr-bulk m1 flaky 7200 \"\"",
                 "delete ocr-bulk m1 p/1+=",
                 "put ocr-deadletter -1 <QueueMessage><MessageText>x&lt;y</MessageText></QueueMessage>",
                 "metadata ocr-bulk metadata",

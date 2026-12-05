@@ -1134,6 +1134,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
 
 
+def setUpModule():
+    # No lock telemetry to this machine's journal from the other tests.
+    patcher = mock.patch.dict(os.environ, {"USNM_BOINC_LOCK_TELEMETRY": "0"})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 class LockWaitTests(unittest.TestCase):
     """The bridge step waits for a lock another step holds, then takes all of them (#835)."""
 
@@ -1141,6 +1148,11 @@ class LockWaitTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.locks = [Path(tmp.name) / "step.lock", Path(tmp.name) / "handoff.lock"]
+        self.lock_log = Path(tmp.name) / "locks.jsonl"
+        env = mock.patch.dict(os.environ, {"USNM_BOINC_LOCK_TELEMETRY": "1",
+                                           "USNM_BOINC_LOCK_LOG": str(self.lock_log)})
+        env.start()
+        self.addCleanup(env.stop)
         retry = mock.patch.object(archive, "LOCK_RETRY_SECS", 0.05)
         retry.start()
         self.addCleanup(retry.stop)
@@ -1192,6 +1204,56 @@ class LockWaitTests(unittest.TestCase):
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         thread.join()
         self.assertEqual(seen, ["free"])
+
+    def lock_events(self):
+        if not self.lock_log.exists():
+            return []
+        return [json.loads(line) for line in self.lock_log.read_text().splitlines()]
+
+    def test_lock_telemetry_logs_the_wait_and_the_hold(self):
+        # Host locking design, stage 0: each lock's wait and hold, never on stdout.
+        held = self.hold(self.locks[1])
+        timer = threading.Timer(0.2, held.close)
+        timer.start()
+        with archive.flocked(self.locks, wait_secs=5):
+            time.sleep(0.1)
+        timer.join()
+        events = self.lock_events()
+        phases = [(e["phase"], e["lock"]) for e in events]
+        # Each try that found handoff.lock held took step.lock and let it go: both are logged.
+        retries = phases[:-4]
+        self.assertTrue(retries)
+        self.assertEqual(retries, [("acquired", "step.lock"), ("released", "step.lock")] * (len(retries) // 2))
+        self.assertEqual(phases[-4:], [("acquired", "step.lock"), ("acquired", "handoff.lock"),
+                                       ("released", "step.lock"), ("released", "handoff.lock")])
+        # The wait is the held lock's, not the free one's.
+        self.assertLess(events[-4]["secs"], 0.1)
+        self.assertGreaterEqual(events[-3]["secs"], 0.2)
+        self.assertGreaterEqual(events[-2]["secs"], 0.1)
+        self.assertEqual({(e["event"], e["mode"], e["target"], e["step"]) for e in events},
+                         {("boinc_lock", "exclusive", "archive", "archive")})
+        # A refusal is logged; a sink that can't be written, or telemetry off, changes nothing.
+        self.lock_log.unlink()
+        held = self.hold(self.locks[0])
+        self.addCleanup(held.close)
+        with self.assertRaises(archive.Refused):
+            with archive.flocked(self.locks):
+                self.fail("took a held lock")
+        self.assertEqual([(e["phase"], e["lock"]) for e in self.lock_events()], [("refused", "step.lock")])
+        # A caller names its step and plan.
+        held.close()
+        self.lock_log.unlink()
+        with archive.flocked(self.locks, step="bridge", plan="main"):
+            pass
+        self.assertEqual({(e["step"], e["plan"]) for e in self.lock_events()}, {("bridge", "main")})
+        self.lock_log.unlink()
+        for extra in ({"USNM_BOINC_LOCK_TELEMETRY": "0"},
+                      {"USNM_BOINC_LOCK_LOG": str(self.lock_log.parent / "missing" / "locks.jsonl")}):
+            with self.subTest(extra=extra), mock.patch.dict(os.environ, extra):
+                self.lock_log.unlink(missing_ok=True)
+                with archive.flocked(self.locks):
+                    pass
+                self.assertEqual(self.lock_events(), [])
 
     def test_refuses_when_the_wait_runs_out(self):
         held = self.hold(self.locks[0])
@@ -2003,6 +2065,208 @@ class ReconcileTests(ReconcileFixture):
         self.bridge.write_text("lost+found\n")
         code, _, errors = run(self.argv())
         self.assertIn("lists no bridge job", errors[-1]["error"])
+
+
+class StrandedRetryTests(ReconcileFixture):
+    """#1981: reviewed retries journaled under a plan that holds no claim of their pages. Each is
+    a failed parent written back to the live hand-off with its reserved child beside it; the
+    plan's tick refuses both."""
+
+    PAIRS = ((20, 21), (30, 31))
+
+    def setUp(self):
+        super().setUp()
+        for name in list(self.container.blobs):
+            match = archive.JOB_BLOB.fullmatch(name)
+            if match and match[1] != job_id(50):
+                del self.container.blobs[name]
+        self.write_state(self.DRAINING, {})
+        self.write_state(self.LIVE, {page_key(50): claim(50)})
+        for parent, child in self.PAIRS:
+            self.put_pair(parent, child)
+
+    def write_state(self, plan, claims):
+        config_path, state_dir = self.paths[plan]
+        state = {"claims": claims, "selected": {}, "dead_lettered": {}, "held_since": {}, "published": 1,
+                 "config_sha256": scheduler.digest(scheduler.load_config(config_path))}
+        (state_dir / "state.json").write_text(json.dumps(state, sort_keys=True) + "\n")
+
+    def put_pair(self, parent, child, stage="reserved"):
+        now = time.time() - DAY
+        for record in (journal(parent, page_key(parent), "failed", plan=self.DRAINING),
+                       journal(child, page_key(parent), stage, plan=self.DRAINING, parent=parent)):
+            job = record["job"]["id"]
+            self.container.put(f"dispatch/jobs/{job}/record.json", json.dumps(record).encode(), now)
+            self.container.put(f"dispatch/jobs/{job}/page", b"scan", now)
+        self.container.put(f"dispatch/retries/{job_id(parent)}.json", json.dumps({"child": job_id(child)}).encode(), now)
+        self.container.put(f"dispatch/retries/{job_id(parent)}.intent.json", b"{}", now)
+
+    def retry_argv(self, *extra, bridge=True):
+        return self.argv("--kind", "stranded-retry", *extra, bridge=bridge)
+
+    def retry_apply(self, *extra, expect="2"):
+        return run(self.retry_argv("--apply", "--confirm-controller-paused", "--confirm-plan-draining",
+                                   "--expect-stranded-retry", expect, *extra))
+
+    def test_the_plans_tick_refuses_them_and_a_dry_run_finds_them_reading_only(self):
+        before = self.snapshot()
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(before, self.snapshot())
+        self.assertEqual(self.container.acquired, 0)
+        self.assertFalse(summary["apply"])
+        self.assertEqual(summary["found"], {"stranded-retry": 2})
+        self.assertEqual(summary["pages"], {"stranded-retry": [page_key(20), page_key(30)]})
+        self.assertEqual((summary["jobs"], summary["blobs"], summary["skipped"]), (4, 8, {}))
+        self.assertEqual(summary["state_entries"], {"claims": 0, "selected": 0, "held_since": 0, "dead_lettered": 0})
+        # The refusal of 14 Nov: the pages are not in the plan's allocation.
+        self.assertIn("different allocation/image", summary["owned_records"]["before"][self.DRAINING]["error"])
+        self.assertTrue(summary["owned_records"]["before"][self.LIVE]["ok"])
+        self.assertEqual({plan: result["ok"] for plan, result in summary["owned_records"]["after"].items()},
+                         {self.DRAINING: True, self.LIVE: True})
+        # The other kinds look at claimed pages only, and do not see them.
+        code, summary, _ = run(self.argv())
+        self.assertEqual(summary["found"], {"dead-lettered": 0, "journal-less": 0, "unsubmitted": 0})
+        self.assertEqual(before, self.snapshot())
+
+    def test_apply_archives_the_child_and_the_parents_live_copy_and_nothing_else(self):
+        originals = self.container.snapshot()[0]
+        states = {plan: (self.paths[plan][1] / "state.json").read_bytes() for plan in (self.DRAINING, self.LIVE)}
+        code, receipt, _ = self.retry_apply()
+        self.assertEqual(code, 0, receipt)
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(receipt["by_kind"], {"stranded-retry": 2})
+        self.assertEqual((receipt["pages"], receipt["jobs"]), (2, 4))
+        self.assertTrue(all(result["ok"] for result in receipt["owned_records"].values()))
+        self.assertEqual(self.jobs_in_container(), {job_id(50)})
+        run_dir = self.archive_dir / "reconcile/0001"
+        gone = {job_id(number) for pair in self.PAIRS for number in pair}
+        for name, (_, data) in originals.items():
+            match = archive.JOB_BLOB.fullmatch(name)
+            if match and match[1] in gone:
+                self.assertEqual((run_dir / "handoff" / name).read_bytes(), data)
+            else:
+                # The live plan's job, and each retry's index and intent, are where they were.
+                self.assertEqual(self.container.blobs[name]["data"], data)
+        # No plan's state had an entry for these pages, and none is changed.
+        for plan, data in states.items():
+            self.assertEqual((self.paths[plan][1] / "state.json").read_bytes(), data)
+        manifest = json.loads((run_dir / "manifest.json").read_text())
+        self.assertEqual([(page["kind"], page["child"]) for page in manifest["pages"]],
+                         [("stranded-retry", job_id(21)), ("stranded-retry", job_id(31))])
+        # Nothing is left to give back.
+        code, summary, _ = self.retry_apply(expect="0")
+        self.assertEqual(code, 0)
+        self.assertIsNone(summary["run"])
+
+    def test_a_page_the_plan_still_keeps_state_for_is_passed_over(self):
+        path = self.paths[self.DRAINING][1] / "state.json"
+        clean = json.loads(path.read_text())
+        for key, entry, page in (("selected", page_key(20), 20), ("held_since", job_id(31), 30),
+                                 ("dead_lettered", job_id(30), 30)):
+            path.write_text(json.dumps(dict(clean, **{key: {entry: 1700000000}}), sort_keys=True) + "\n")
+            kept = path.read_bytes()
+            code, summary, _ = run(self.retry_argv())
+            self.assertEqual(code, 0, summary)
+            self.assertEqual(summary["found"], {"stranded-retry": 1})
+            self.assertEqual({reason: item["first"] for reason, item in summary["skipped"].items()},
+                             {"unclaimed_with_controller_state": [page_key(page)]})
+            code, _, errors = run(self.retry_argv("--page", page_key(page)))
+            self.assertEqual(code, 1)
+            self.assertIn("not a reserved retry child outside", errors[-1]["error"])
+            self.assertEqual(path.read_bytes(), kept)
+
+    def test_anything_else_is_refused_or_passed_over(self):
+        self.put_pair(22, 23)                   # its child reached BOINC
+        self.bridge.write_text(self.bridge.read_text() + job_id(23) + "\n")
+        self.put_pair(24, 25, stage="failed")   # a retry that ran and failed
+        self.put_pair(26, 27)                   # its child came back with output
+        self.container.put(f"spool/{job_id(27)}/usnm_{job_id(27)}__file_result.json", b"{}", time.time())
+        record = journal(28, page_key(28), "reserved", plan=self.DRAINING)  # a root, not a retry
+        self.container.put(f"dispatch/jobs/{job_id(28)}/record.json", json.dumps(record).encode(), time.time())
+        before = self.snapshot()
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["found"], {"stranded-retry": 2})
+        self.assertEqual({reason: item["first"] for reason, item in summary["skipped"].items()}, {
+            "reserved_with_bridge_journal": [page_key(22)],
+            "reserved_with_spool_output": [page_key(26)],
+            "unclaimed_not_a_reserved_retry": [page_key(24), page_key(28)],
+        })
+        # What is passed over still stops the plan's tick, so nothing is applied until it is dealt with.
+        self.assertFalse(summary["owned_records"]["after"][self.DRAINING]["ok"])
+        cases = [
+            (self.retry_apply(), "would still refuse its journals afterwards"),
+            (run(self.retry_argv("--page", page_key(22))), "not a reserved retry child outside"),
+            (run(self.retry_argv("--page", page_key(28))), "not a reserved retry child outside"),
+            (run(self.retry_argv("--kind", "unsubmitted")), "is given alone"),
+            (run(self.retry_argv(bridge=False)), "--bridge-jobs is needed"),
+            (run(self.retry_argv("--apply", "--confirm-controller-paused", "--confirm-plan-draining")),
+             "--expect-stranded-retry"),
+            (self.retry_apply(expect="3"), "not the counts given"),
+            (run(self.retry_argv("--apply", "--confirm-controller-paused", "--confirm-collision-only",
+                                 "--page", page_key(20), "--expect-stranded-retry", "1")),
+             "needs --confirm-plan-draining"),
+        ]
+        for (code, _, errors), message in cases:
+            with self.subTest(message=message):
+                self.assertEqual(code, 1)
+                self.assertIn(message, errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_retry_of_a_page_the_plan_holds_is_left(self):
+        self.write_state(self.DRAINING, {page_key(20): claim(20)})
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["pages"], {"stranded-retry": [page_key(30)]})
+        code, _, errors = run(self.retry_argv("--page", page_key(20)))
+        self.assertEqual(code, 1)
+        self.assertIn("holds a claim on", errors[-1]["error"])
+
+    def test_a_child_whose_parent_is_not_in_the_live_hand_off_is_given_back_alone(self):
+        for name in [name for name in self.container.blobs if f"dispatch/jobs/{job_id(30)}/" in name]:
+            del self.container.blobs[name]
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual((summary["found"], summary["jobs"], summary["skipped"]), ({"stranded-retry": 2}, 3, {}))
+        code, receipt, _ = self.retry_apply()
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.jobs_in_container(), {job_id(50)})
+
+    def test_a_run_stopped_half_way_resumes_with_a_fresh_bridge_listing(self):
+        self.container.fail_deletes_after = 1
+        code, _, errors = self.retry_apply()
+        self.assertEqual(code, 1)
+        self.container.fail_deletes_after = None
+        # The child reached BOINC meanwhile: the resume stops.
+        listing = self.bridge.read_text()
+        self.bridge.write_text(listing + job_id(31) + "\n")
+        os.utime(self.bridge, (time.time() + 5, time.time() + 5))
+        code, _, errors = self.retry_apply()
+        self.assertEqual(code, 1)
+        self.assertIn("now have a bridge journal", errors[-1]["error"])
+        self.bridge.write_text(listing)
+        os.utime(self.bridge, (time.time() + 5, time.time() + 5))
+        # Nor does it go on once the plan holds a claim of one of the pages.
+        self.write_state(self.DRAINING, {page_key(30): claim(30)})
+        code, _, errors = self.retry_apply()
+        self.assertEqual(code, 1)
+        self.assertIn("now holds a claim on", errors[-1]["error"])
+        self.write_state(self.DRAINING, {})
+        # Nor once the plan keeps any other entry for a page or one of its jobs.
+        path = self.paths[self.DRAINING][1] / "state.json"
+        clean = json.loads(path.read_text())
+        for key, entry in (("selected", page_key(20)), ("held_since", job_id(31)), ("dead_lettered", job_id(30))):
+            path.write_text(json.dumps(dict(clean, **{key: {entry: 1700000000}}), sort_keys=True) + "\n")
+            kept = path.read_bytes()
+            code, _, errors = self.retry_apply()
+            self.assertEqual(code, 1)
+            self.assertIn("now keeps a selected, held_since or dead_lettered entry", errors[-1]["error"])
+            self.assertEqual(path.read_bytes(), kept)
+        self.write_state(self.DRAINING, {})
+        code, receipt, _ = self.retry_apply()
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.jobs_in_container(), {job_id(50)})
 
 
 if __name__ == "__main__":

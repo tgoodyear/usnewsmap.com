@@ -38,7 +38,28 @@ function layout(full: string | null = SCAN, granularity = "word", engine: string
   };
 }
 
-async function mockLayout(page: Page, body: unknown, status = 200) {
+// One grey pixel: the viewer stretches it over each tile.
+const TILE = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mM88B8AAoUBwYF2lWkAAAAASUVORK5CYII=",
+  "base64",
+);
+
+/**
+ * Answers the scan's tile requests (#2088) and records their paths. No test reaches the real
+ * image server; with `ok` false every tile fails.
+ */
+async function mockTiles(page: Page, ok = true): Promise<string[]> {
+  const paths: string[] = [];
+  await page.route("https://tile.loc.gov/**", (route) => {
+    paths.push(new URL(route.request().url()).pathname);
+    return ok ? route.fulfill({ status: 200, contentType: "image/png", body: TILE }) : route.fulfill({ status: 404 });
+  });
+  return paths;
+}
+
+/** The layout route, and the scan's tiles unless the test has already set them up. */
+async function mockLayout(page: Page, body: unknown, status = 200, tiles = true) {
+  if (tiles) await mockTiles(page);
   await page.route("**/v1/pages/**/layout", (route) =>
     route.fulfill({
       status,
@@ -81,12 +102,19 @@ const wordButtons = (page: Page) => page.getByRole("group", { name: "Words on th
 test("redraws the page, switches views, colours by confidence and zooms", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await mockLayout(page, layout());
   await page.goto(PATH);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Page 3, Apr 3, 1917");
   await expect(page).toHaveTitle(/^Page 3, Apr 3, 1917 · US News Map$/);
   const words = wordButtons(page);
   await expect(words).toHaveCount(9);
+
+  // Text over the scan is the default when a scan exists; the scan is a tiled viewer, opened
+  // with the page as wide as its box.
+  await expect(page.locator(".pv-deep canvas")).toHaveCount(1);
+  await expect(page.locator(".pv-zoom output")).toHaveText("100%");
+  await expect(words.first()).toBeVisible();
 
   // The first word sits at 10% of the page's width and is 1200 of 5000 wide.
   const layer = page.locator(".pv-layer");
@@ -95,16 +123,19 @@ test("redraws the page, switches views, colours by confidence and zooms", async 
   expect(first.x - box.x).toBeCloseTo(box.width * 0.1, 0);
   expect(first.width).toBeCloseTo(box.width * 0.24, 0);
   expect(box.height / box.width).toBeCloseTo(1.4, 2);
+  const frame = (await page.locator(".pv-deep").boundingBox())!;
+  expect(box.width).toBeCloseTo(frame.width - 2, 0);
 
-  // Text over a faded scan is the default when a scan exists.
-  await expect(page.locator(".pv-scan")).toHaveCount(1);
   await page.getByLabel("Scan", { exact: true }).check();
   await expect(words.first()).toBeHidden();
   // The words stay readable as plain text when the buttons are hidden.
   await expect(page.locator("p.visually-hidden")).toContainText("Liberty bell rung");
   await page.getByLabel("Text", { exact: true }).check();
+  await expect(page.locator(".pv-deep")).toHaveCount(0);
   await expect(page.locator(".pv-scan")).toHaveCount(0);
   await expect(words.first()).toBeVisible();
+  // In Text view the page is the plain layer, and its zoom is the layer's own.
+  const plain = (await words.first().boundingBox())!;
 
   await expect(page.locator(".pv--conf")).toHaveCount(0);
   await page.getByLabel("Colour by confidence").check();
@@ -114,9 +145,124 @@ test("redraws the page, switches views, colours by confidence and zooms", async 
   await page.getByRole("button", { name: "Zoom in" }).click();
   await expect(page.locator(".pv-zoom output")).toHaveText("150%");
   const zoomed = (await words.first().boundingBox())!;
-  expect(zoomed.width).toBeCloseTo(first.width * 1.5, 0);
+  expect(zoomed.width).toBeCloseTo(plain.width * 1.5, 0);
   await page.getByRole("button", { name: "Reset" }).click();
   expect(errors).toEqual([]);
+});
+
+test("the scan is a deep-zoom image: tiles only, zoom and pan move the words with it, a drag is not a click", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const tiles = await mockTiles(page);
+  await mockLayout(page, layout(), 200, false);
+  await mockFeedback(page);
+  await page.goto(PATH);
+  const words = wordButtons(page);
+  await expect(words).toHaveCount(9);
+  await expect(page.locator(".pv-deep canvas")).toHaveCount(1);
+  await expect(page.locator(".pv-zoom output")).toHaveText("100%");
+  await expect(words.first()).toBeVisible();
+
+  // Only tiles of the scan are asked for, as images: never the server's description of it.
+  await expect.poll(() => tiles.length).toBeGreaterThan(0);
+  const tile = /^\/image-services\/iiif\/example\/(full|[\d,]+)\/\d+,\d*\/0\/default\.jpg$/;
+  expect(tiles.filter((p) => !tile.test(p))).toEqual([]);
+
+  const width = async () => (await words.first().boundingBox())!.width;
+  const first = await width();
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(page.locator(".pv-zoom output")).toHaveText("150%");
+  await expect.poll(width).toBeCloseTo(first * 1.5, 0);
+  await expectAccessible(page);
+
+  // A drag that starts on a word pans the page and opens nothing.
+  const before = (await words.nth(4).boundingBox())!;
+  await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(before.x + before.width / 2 - 60, before.y + before.height / 2 - 40, { steps: 6 });
+  await page.mouse.up();
+  await expect.poll(async () => (await words.nth(4).boundingBox())!.x).toBeLessThan(before.x - 30);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  // A click on a word opens its dialog.
+  await words.nth(4).click();
+  await expect(page.getByRole("dialog", { name: "Mark the word from" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Reset goes back to the page at the width of its box, and zooming out shows the whole page.
+  await page.getByRole("button", { name: "Reset" }).click();
+  await expect(page.locator(".pv-zoom output")).toHaveText("100%");
+  await expect.poll(width).toBeCloseTo(first, 0);
+  // (On a tall screen the page at full width is already the whole page.)
+  const out = page.getByRole("button", { name: "Zoom out" });
+  for (let i = 0; i < 8 && (await out.isEnabled()); i++) await out.click();
+  await expect(out).toBeDisabled();
+  const frame = (await page.locator(".pv-deep").boundingBox())!;
+  await expect
+    .poll(async () => (await page.locator(".pv-layer").boundingBox())!.height)
+    .toBeLessThanOrEqual(frame.height);
+  expect(errors).toEqual([]);
+});
+
+test("the arrow keys bring a word outside the zoomed view back into it", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockLayout(page, layout());
+  await page.goto(PATH);
+  const words = wordButtons(page);
+  await expect(words).toHaveCount(9);
+  await expect(page.locator(".pv-zoom output")).toHaveText("100%");
+  for (let i = 0; i < 3; i++) await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(page.locator(".pv-zoom output")).not.toHaveText("100%");
+  await words.first().focus();
+  await page.keyboard.press("End");
+  await expect(words.nth(8)).toBeFocused();
+  const frame = (await page.locator(".pv-deep").boundingBox())!;
+  await expect
+    .poll(async () => {
+      const b = (await words.nth(8).boundingBox())!;
+      return b.x >= frame.x && b.x + b.width <= frame.x + frame.width && b.y >= frame.y;
+    })
+    .toBe(true);
+  // The words still sit on the scan: the layer has not been scrolled away from it.
+  const layer = (await page.locator(".pv-layer").boundingBox())!;
+  const last = (await words.nth(8).boundingBox())!;
+  expect((last.x - layer.x) / layer.width).toBeCloseTo((500 + 2 * 1300) / 5000, 2);
+});
+
+test("when the tiles fail the scan falls back to the one plain image", async ({ page }) => {
+  await mockTiles(page, false);
+  await mockLayout(page, layout(), 200, false);
+  await page.goto(PATH);
+  const words = wordButtons(page);
+  await expect(words).toHaveCount(9);
+  await expect(page.locator(".pv-scan")).toHaveCount(1);
+  await expect(page.locator(".pv-deep")).toHaveCount(0);
+  await expect(page.getByLabel("Text over scan")).toBeChecked();
+  // The plain page keeps its own zoom and the words stay markable.
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(page.locator(".pv-zoom output")).toHaveText("150%");
+  await words.first().click();
+  await expect(page.getByRole("dialog", { name: "Mark the word Liberty" })).toBeVisible();
+});
+
+test("when the viewer's code never arrives the scan falls back after the wait", async ({ page }) => {
+  await page.clock.install();
+  let asked = 0;
+  // The request is left unanswered.
+  await page.route("**/assets/openseadragon*.js", () => {
+    asked += 1;
+  });
+  await mockLayout(page, layout());
+  await page.goto(PATH);
+  await expect.poll(() => asked).toBe(1);
+  await expect(page.locator(".pv-scan")).toHaveCount(0);
+  await page.clock.fastForward(10_000);
+  await expect(page.locator(".pv-scan")).toHaveCount(1);
+  await expect(page.locator(".pv-deep")).toHaveCount(0);
+  await expect(wordButtons(page)).toHaveCount(9);
 });
 
 test("keyboard: one tab stop, arrows move between words, Enter marks a word and the mark is remembered", async ({

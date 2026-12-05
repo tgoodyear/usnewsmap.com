@@ -57,6 +57,97 @@ pub struct State {
     pub generation: u64,
 }
 
+impl State {
+    /// What stands in for a state that can't be read: it was cut off or
+    /// damaged, and that must never undo a hold or a slow-down, so it is
+    /// slowed, held for a slow gap, until an operator resets it.
+    pub(crate) fn unreadable(now_ms: u64, why: &str) -> Self {
+        Self {
+            next_ms: now_ms + u64::try_from(SLOW_GAP.as_millis()).unwrap_or(u64::MAX),
+            slowed: Some(Slowed {
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                why: why.to_owned(),
+                until_ms: None,
+            }),
+            sent: 0,
+            hold_until_ms: now_ms,
+            generation: 1,
+        }
+    }
+
+    /// Lift a slow-down whose time is up; it is returned for the log.
+    pub(crate) fn lift(&mut self, now_ms: u64) -> Option<Slowed> {
+        match &self.slowed {
+            Some(s) if s.until_ms.is_some_and(|u| u <= now_ms) => {
+                self.generation += 1;
+                self.slowed.take()
+            }
+            _ => None,
+        }
+    }
+
+    /// Take the next slot at or after `not_before_ms`; returns it and the
+    /// generation it was taken in.
+    pub(crate) fn reserve(
+        &mut self,
+        now_ms: u64,
+        not_before_ms: u64,
+        normal: Duration,
+        slow: Duration,
+    ) -> (u64, u64) {
+        let at = self
+            .next_ms
+            .max(now_ms)
+            .max(self.hold_until_ms)
+            .max(not_before_ms);
+        let gap = if self.slowed.is_some() { slow } else { normal };
+        self.next_ms = at + u64::try_from(gap.as_millis()).unwrap_or(u64::MAX);
+        self.sent += 1;
+        (at, self.generation)
+    }
+
+    /// Whether a slot taken in `generation` still stands.
+    pub(crate) fn still_good(&self, now_ms: u64, generation: u64) -> bool {
+        self.generation == generation && self.hold_until_ms <= now_ms
+    }
+
+    /// No request before `until_ms`.
+    pub(crate) fn hold_until(&mut self, until_ms: u64) {
+        self.next_ms = self.next_ms.max(until_ms);
+        self.hold_until_ms = self.hold_until_ms.max(until_ms);
+        self.generation += 1;
+    }
+
+    /// The host pushed back at `at`: slow until `until_ms` (None: until
+    /// reset). A push-back while slowed keeps the first reason and starts the
+    /// time again; one with no end time stays that way. Returns whether this
+    /// is a new slow-down, and when it ends.
+    pub(crate) fn slow_down(
+        &mut self,
+        at: &str,
+        why: &str,
+        until_ms: Option<u64>,
+    ) -> (bool, Option<u64>) {
+        match &mut self.slowed {
+            None => {
+                self.generation += 1;
+                self.slowed = Some(Slowed {
+                    at: at.to_owned(),
+                    why: why.to_owned(),
+                    until_ms,
+                });
+                (true, until_ms)
+            }
+            Some(old) => {
+                if let (Some(was), Some(new)) = (old.until_ms, until_ms) {
+                    old.until_ms = Some(was.max(new));
+                }
+                (false, old.until_ms)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slowed {
     /// RFC 3339.
@@ -178,27 +269,10 @@ fn with_state<T>(
         State::default()
     } else {
         serde_json::from_str(&text).unwrap_or_else(|_| {
-            let now = now_ms();
-            State {
-                next_ms: now + u64::try_from(SLOW_GAP.as_millis()).unwrap_or(u64::MAX),
-                slowed: Some(Slowed {
-                    at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    why: "the pacer's state file couldn't be read".into(),
-                    until_ms: None,
-                }),
-                sent: 0,
-                hold_until_ms: now,
-                generation: 1,
-            }
+            State::unreadable(now_ms(), "the pacer's state file couldn't be read")
         })
     };
-    let lifted = match &state.slowed {
-        Some(s) if s.until_ms.is_some_and(|u| u <= now_ms()) => {
-            state.generation += 1;
-            state.slowed.take()
-        }
-        _ => None,
-    };
+    let lifted = state.lift(now_ms());
     let out = f(&mut state);
     let body = serde_json::to_vec(&state).map_err(std::io::Error::other)?;
     file.set_len(0)?;
@@ -282,17 +356,7 @@ impl GlobalPacer {
     /// generation it was taken in.
     pub fn reserve_at(&self, not_before_ms: u64) -> std::io::Result<(u64, u64)> {
         let (normal, slow) = (self.normal, self.slow);
-        self.locked(|s| {
-            let at = s
-                .next_ms
-                .max(now_ms())
-                .max(s.hold_until_ms)
-                .max(not_before_ms);
-            let gap = if s.slowed.is_some() { slow } else { normal };
-            s.next_ms = at + u64::try_from(gap.as_millis()).unwrap_or(u64::MAX);
-            s.sent += 1;
-            (at, s.generation)
-        })
+        self.locked(|s| s.reserve(now_ms(), not_before_ms, normal, slow))
     }
 
     #[cfg(test)]
@@ -303,7 +367,7 @@ impl GlobalPacer {
     /// Whether a slot taken in `generation` still stands: no hold or
     /// slow-down came since, and no hold is running.
     pub(crate) fn is_still_good(&self, generation: u64) -> bool {
-        self.locked(|s| s.generation == generation && s.hold_until_ms <= now_ms())
+        self.locked(|s| s.still_good(now_ms(), generation))
             .unwrap_or(false)
     }
 
@@ -325,11 +389,7 @@ impl GlobalPacer {
     /// Hold every process for at least `d` from now.
     pub fn hold(&self, d: Duration) {
         let until = now_ms() + u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        if let Err(e) = self.locked(|s| {
-            s.next_ms = s.next_ms.max(until);
-            s.hold_until_ms = s.hold_until_ms.max(until);
-            s.generation += 1;
-        }) {
+        if let Err(e) = self.locked(|s| s.hold_until(until)) {
             tracing::warn!(error = %e, "can't record a hold in the global LoC pacer");
         }
     }
@@ -341,23 +401,7 @@ impl GlobalPacer {
     pub fn slow_down(&self, why: &str) {
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let until = self.slow_for.map(epoch_ms_in);
-        let res = self.locked(|s| match &mut s.slowed {
-            None => {
-                s.generation += 1;
-                s.slowed = Some(Slowed {
-                    at: at.clone(),
-                    why: why.to_owned(),
-                    until_ms: until,
-                });
-                (true, until)
-            }
-            Some(old) => {
-                if let (Some(was), Some(new)) = (old.until_ms, until) {
-                    old.until_ms = Some(was.max(new));
-                }
-                (false, old.until_ms)
-            }
-        });
+        let res = self.locked(|s| s.slow_down(&at, why, until));
         let rate = 60_000 / self.slow.as_millis().max(1);
         let until_text = |u: Option<u64>| {
             u.and_then(|ms| chrono::DateTime::from_timestamp_millis(i64::try_from(ms).ok()?))

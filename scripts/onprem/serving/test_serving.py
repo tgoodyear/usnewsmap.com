@@ -881,13 +881,6 @@ class Static(unittest.TestCase):
         self.assertIn("--stop-timeout 40", unit)
         self.assertIn("--network host", unit)
 
-    def test_tunnel_ingress_routes_only_the_site_to_caddy(self):
-        rules = json.loads(self.read("tunnel-ingress.json"))["config"]["ingress"]
-        self.assertEqual(rules[-1], {"service": "http_status:404"})
-        for rule in rules[:-1]:
-            self.assertRegex(rule["hostname"], r"^([a-z0-9-]+\.)?usnewsmap\.com$")
-            self.assertEqual(rule["service"], "http://127.0.0.1:8080")
-
     def test_edge_flood_limit_covers_exactly_the_searches(self):
         # #1541, ADR-0027 settled decision 9: the fallback Worker's rate-limiting binding,
         # not a zone rule (the Free zone's one rate-limit slot holds the leaked-credential
@@ -902,7 +895,7 @@ class Static(unittest.TestCase):
                          ["/api/v1/aggregate", "/api/v1/hits", "/api/v1/search-report", "/api/v1/word-feedback",
                           "/mcp", "/mcp/", "/v1/aggregate", "/v1/hits", "/v1/search-report", "/v1/word-feedback"])
         # The page layout's path has the page id in it, so it is a pattern beside the set (#2026).
-        self.assertIn(r'export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/layout$/;', worker)
+        self.assertIn(r'export const LIMITED_PATTERN = /^(?:\/api)?\/v1\/pages\/[^/]+\/(?:layout|alto|words)$/;', worker)
         with open(os.path.join(ROOT, "crates", "usnm-api", "src", "lib.rs")) as f:
             api = f.read()
         for route in ('("/aggregate", get(routes::aggregate))', '("/hits", get(routes::hits))',

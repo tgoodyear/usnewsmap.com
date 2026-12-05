@@ -675,6 +675,7 @@ async fn site_embeds_metadata_and_summary_from_the_served_snapshot() {
         refdata: rd,
         backend: s.snapshot.load().backend.clone(),
         congress_dropped: false,
+        loc_alto: Default::default(),
     }));
     let (status, headers, html) = get_if_none_match(&s, "/", &home_tag).await;
     assert_eq!(status, StatusCode::OK);

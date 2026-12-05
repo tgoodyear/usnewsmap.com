@@ -1,0 +1,143 @@
+name: cloudflare
+
+# Terraform for the usnewsmap.com zone's settings that the Worker deploys don't own (infra/cloudflare): Cache
+# Rules, Configuration Rules and request tracing. Tunnels are home-infra's. Pull requests are
+# checked offline (format, validate, tests with the provider mocked). Pushes to main, a daily run and a run by
+# hand plan against Cloudflare and apply. The daily run puts back anything changed in the dashboard.
+on:
+  pull_request:
+    paths:
+      - infra/cloudflare/**
+      - scripts/onprem/serving/*.json
+      - .github/workflows/cloudflare.yml
+  push:
+    branches: [main]
+    paths:
+      - infra/cloudflare/**
+      - scripts/onprem/serving/*.json
+      - .github/workflows/cloudflare.yml
+  schedule:
+    - cron: "41 13 * * *"
+  workflow_dispatch:
+    inputs:
+      allow-destroy:
+        description: Apply even if the plan deletes or replaces something (read the plan first)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: 1.17.2
+  # terraform_1.17.2_linux_amd64.zip, from releases.hashicorp.com's SHA256SUMS.
+  TF_SHA256: e6f16b2f0b137ee5729caa8c4e79a3bae4ee261acd198a1fcfa8584a6296605b
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  # No credentials: a pull request's plan against Cloudflare would need the prod environment's token.
+  check:
+    if: github.event_name == 'pull_request'
+    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
+    # request stays on GitHub's.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra/cloudflare
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Terraform
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo tf.zip "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          echo "$TF_SHA256  tf.zip" | sha256sum -c -
+          # Into the job's own bin directory: the on-prem runners have no sudo.
+          mkdir -p bin && unzip -q tf.zip terraform -d bin && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - run: terraform test
+
+  terraform:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 15
+    concurrency:
+      group: cloudflare-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: infra/cloudflare
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Terraform
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo tf.zip "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          echo "$TF_SHA256  tf.zip" | sha256sum -c -
+          unzip -q tf.zip terraform && sudo install terraform /usr/local/bin/
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.USNM_CI_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      # The token (ADR-0024 item 6), the account id, for the state endpoint, and the home address, for the BOINC
+      # config rule (infra/cloudflare/variables.tf), come from Key Vault into this job's environment only. R2's
+      # S3 API takes the token's id as the access key and the SHA-256 of its value as the secret.
+      - name: Credentials
+        run: |
+          vault=usnmtlskvprodffapzy
+          read_secret() { az keyvault secret show --vault-name "$vault" -n "$1" --query value -o tsv --only-show-errors; }
+          token=$(read_secret usnm-prod-cloudflare-tf-token)
+          token_id=$(read_secret usnm-prod-cloudflare-tf-token-id)
+          account=$(read_secret usnm-prod-cloudflare-account-id)
+          home_ip=$(read_secret usnm-prod-home-egress-ip)
+          [ -n "$token" ] && [ -n "$token_id" ] && [[ $account =~ ^[0-9a-f]{32}$ ]] && [[ $home_ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || {
+            echo "::error::usnm-prod-cloudflare-tf-token, -tf-token-id, -account-id or usnm-prod-home-egress-ip is missing in $vault (infra/cloudflare/README.md)"
+            exit 1
+          }
+          secret=$(printf %s "$token" | sha256sum | cut -d' ' -f1)
+          for v in "$token" "$token_id" "$secret" "$account" "$home_ip"; do echo "::add-mask::$v"; done
+          {
+            echo "CLOUDFLARE_API_TOKEN=$token"
+            echo "AWS_ACCESS_KEY_ID=$token_id"
+            echo "AWS_SECRET_ACCESS_KEY=$secret"
+            echo "TF_VAR_home_egress_ip=$home_ip"
+          } >> "$GITHUB_ENV"
+          printf 'endpoints = { s3 = "https://%s.r2.cloudflarestorage.com" }\n' "$account" > backend.hcl
+      - run: terraform fmt -check -recursive
+      - run: terraform init -input=false -backend-config=backend.hcl
+      - run: terraform validate
+      - run: terraform plan -input=false -out=tfplan
+      # The ruleset guards (modules/entrypoint) stop a plan that would delete a rule no file names. This
+      # catches the rest: a delete or a replacement is applied only from a run by hand that allows it.
+      - name: Check the plan deletes nothing
+        id: destroy
+        env:
+          ALLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.allow-destroy }}
+        run: |
+          gone=$(terraform show -json tfplan | jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | .address')
+          if [ -n "$gone" ]; then
+            echo "The plan deletes or replaces:"; echo "$gone"
+            [ "$ALLOW" = true ] || { echo "::error::the plan deletes or replaces resources; run the workflow by hand with allow-destroy to apply it"; exit 1; }
+          fi
+      # A re-run of an older main run checks out its own commit; applying it would undo newer changes. Apply
+      # only what main points at now.
+      - name: Do not apply an older commit
+        id: head
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/head-of-main.sh
+      - name: Apply
+        if: steps.head.outputs.current == 'true'
+        run: terraform apply -input=false tfplan

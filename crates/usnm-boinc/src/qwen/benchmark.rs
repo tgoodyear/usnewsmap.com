@@ -47,6 +47,13 @@ fn notice(provenance: &Value) -> anyhow::Result<Vec<u8>> {
     } else if upper.contains("APACHE-2.0") {
         // American Stories' transcriptions (#968's en-as); its page images are public domain.
         "https://www.apache.org/licenses/LICENSE-2.0"
+    } else if upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|p| p == "NKC")
+    {
+        // rightsstatements.org "No Known Copyright" (#2309's Chronicling America crops). A
+        // rights statement, not a licence or a public-domain mark.
+        "http://rightsstatements.org/vocab/NKC/1.0/"
     } else {
         anyhow::bail!("unsupported source licence");
     };
@@ -83,6 +90,9 @@ pub struct Options {
     /// crop a bundle page with its own doc id and its JPEG bytes unchanged in the bundle's
     /// `page.jpg`.
     pub bundle_size: usize,
+    /// Stage crops that carry no reference text (#2309's canary): rows must have no
+    /// transcription, and collect writes readings and coverage but no CER/WER.
+    pub unscored: bool,
 }
 
 /// How a campaign spells each crop's `doc_id`. Both pass every released worker's check.
@@ -115,6 +125,9 @@ struct Manifest {
     /// The entries' own jobs are then never sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bundles: Vec<Bundle>,
+    /// Staged with `--unscored`: no entry has a reference text, and collect scores nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unscored: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -223,10 +236,27 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
     let source = std::fs::read(&opts.crops)?;
     let rows = score::read_jsonl(&opts.crops)?;
     ensure!(!rows.is_empty(), "no benchmark crops");
-    ensure!(
-        score::invalid_crops(&rows, true).is_empty(),
-        "benchmark requires valid, reviewed human transcriptions"
-    );
+    if opts.unscored {
+        ensure!(
+            rows.iter().all(|r| r
+                .get("transcription")
+                .is_none_or(|t| t.as_str().is_some_and(|t| t.is_empty()))),
+            "an unscored benchmark carries no reference text"
+        );
+        // invalid_crops' duplicate check still applies: a repeated crop id would stage two
+        // entries for one reading and fail at collect.
+        let mut seen = std::collections::BTreeSet::new();
+        ensure!(
+            rows.iter()
+                .all(|r| seen.insert(r.get("crop_id").map(|c| c.to_string()))),
+            "duplicate crop_id in an unscored benchmark"
+        );
+    } else {
+        ensure!(
+            score::invalid_crops(&rows, true).is_empty(),
+            "benchmark requires valid, reviewed human transcriptions"
+        );
+    }
     let base = opts
         .crops
         .parent()
@@ -320,6 +350,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
             prompt_version: opts.prompt_version,
             model: opts.model.clone(),
             page_mode: None,
+            precut: None,
         };
         job.id = job.identity()?;
         job.validate()?;
@@ -348,6 +379,7 @@ pub fn stage(opts: &Options) -> anyhow::Result<usize> {
         source_manifest_sha256: sha256(&source_manifest),
         entries,
         bundles,
+        unscored: opts.unscored,
     };
     std::fs::create_dir_all(&opts.root)?;
     let path = opts.root.join(MANIFEST);
@@ -621,6 +653,11 @@ pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary>
             detail["gpu_mem_peak_mib"] = serde_json::to_value(result.gpu_mem_peak_mib)?;
             detail["unit_error"] = serde_json::to_value(&result.unit_error)?;
         }
+        if manifest.unscored {
+            hypotheses.insert(cid.to_string(), text);
+            statuses.push(detail);
+            continue;
+        }
         let truth = entry.reference["transcription"]
             .as_str()
             .context("missing reference text")?;
@@ -640,14 +677,16 @@ pub fn collect(root: &Path, spool: &Path, out: &Path) -> anyhow::Result<Summary>
         statuses.push(detail);
         references.push(entry.reference.clone());
     }
-    ensure!(
-        score::invalid_crops(&references, true).is_empty(),
-        "invalid benchmark references"
-    );
     let hyps: BTreeMap<_, _> = [(model.context("benchmark has no model")?, hypotheses)].into();
-    let scored = score::score(&references, &hyps, true)?;
     std::fs::create_dir_all(out)?;
-    score::write_csvs(out, &scored)?;
+    if !manifest.unscored {
+        ensure!(
+            score::invalid_crops(&references, true).is_empty(),
+            "invalid benchmark references"
+        );
+        let scored = score::score(&references, &hyps, true)?;
+        score::write_csvs(out, &scored)?;
+    }
     atomic(
         &out.join("coverage.json"),
         &serde_json::to_vec_pretty(&summary)?,
@@ -706,6 +745,7 @@ mod tests {
             prompt_version: usnm_ocr_contract::qwen::PROMPT_VERSION,
             model: None,
             bundle_size: 1,
+            unscored: false,
         }
     }
 
@@ -1152,6 +1192,104 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unsupported source licence"));
+    }
+
+    #[test]
+    fn a_no_known_copyright_source_gets_the_rights_statement_and_nd_is_still_refused() {
+        let base = serde_json::json!({
+            "source_url": "https://chroniclingamerica.loc.gov/lccn/sn00000000/",
+            "source_attribution": "Library of Congress, Chronicling America",
+        });
+        for license in ["NKC", "NKC-1.0", "nkc 1.0"] {
+            let mut row = base.clone();
+            row["source_license"] = license.into();
+            let notice = String::from_utf8(notice(&row).unwrap()).unwrap();
+            assert!(
+                notice.contains("Licence terms: http://rightsstatements.org/vocab/NKC/1.0/"),
+                "{notice}"
+            );
+            assert!(!notice.contains("publicdomain"), "{notice}");
+        }
+        for license in ["NKCX", "PDM-1.0", "NoC-US"] {
+            let mut row = base.clone();
+            row["source_license"] = license.into();
+            assert!(notice(&row).is_err(), "{license}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = fixture(tmp.path());
+        let path = tmp.path().join("manifest.jsonl");
+        let mut row: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        row["source_license"] = "NKC-1.0".into();
+        std::fs::write(&path, row.to_string()).unwrap();
+        stage(&opts).unwrap();
+        row["source_license"] = "NKC-1.0 ND".into();
+        std::fs::write(&path, row.to_string()).unwrap();
+        let mut other = opts.clone();
+        other.root = tmp.path().join("nd");
+        assert!(stage(&other)
+            .unwrap_err()
+            .to_string()
+            .contains("NoDerivatives"));
+    }
+
+    #[test]
+    fn an_unscored_root_stages_without_truth_and_collects_readings_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut opts = fixture(tmp.path());
+        let row = serde_json::json!({
+            "crop_id": "public-001", "image": "image.jpg", "group": "canary",
+            "lang": "eng", "for_scoring": true
+        });
+        std::fs::write(tmp.path().join("crops.jsonl"), row.to_string()).unwrap();
+        // Without --unscored a row with no reviewed transcription is refused, as before.
+        assert!(stage(&opts)
+            .unwrap_err()
+            .to_string()
+            .contains("reviewed human transcriptions"));
+        opts.unscored = true;
+        // A repeated crop id is refused before anything is written.
+        std::fs::write(tmp.path().join("crops.jsonl"), format!("{row}\n{row}\n")).unwrap();
+        assert!(stage(&opts)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate crop_id"));
+        assert!(!opts.root.join(MANIFEST).exists());
+        std::fs::write(tmp.path().join("crops.jsonl"), row.to_string()).unwrap();
+        let manifest = staged(&opts);
+        assert!(manifest.unscored);
+        let job = manifest.entries[0].job.clone();
+        let raw = std::fs::read_to_string(opts.root.join(MANIFEST)).unwrap();
+        assert!(raw.contains("\"unscored\": true"), "{raw}");
+        assert!(!raw.contains("transcription"), "{raw}");
+        // Re-staging the same unscored root is idempotent.
+        assert_eq!(stage(&opts).unwrap(), 1);
+        let spool = tmp.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        spool_result(
+            &spool,
+            &job,
+            Outcome::Ok,
+            &[("public-001".into(), "A READING".into())],
+        );
+        let out = tmp.path().join("out");
+        let s = collect(&opts.root, &spool, &out).unwrap();
+        assert_eq!((s.expected, s.returned, s.pending), (1, 1, 0));
+        assert!(!out.join("cer-summary.csv").exists());
+        let hyps = score::read_jsonl(&out.join("hypotheses.jsonl")).unwrap();
+        assert_eq!(hyps[0]["text"], "A READING");
+        let details = score::read_jsonl(&out.join("by-crop.jsonl")).unwrap();
+        assert!(details[0].get("counts").is_none());
+        // Truth text never enters an unscored root.
+        let row = serde_json::json!({
+            "crop_id": "public-001", "image": "image.jpg", "group": "canary",
+            "lang": "eng", "for_scoring": true, "transcription": "HELLO"
+        });
+        std::fs::write(tmp.path().join("crops.jsonl"), row.to_string()).unwrap();
+        opts.root = tmp.path().join("leaky");
+        assert!(stage(&opts)
+            .unwrap_err()
+            .to_string()
+            .contains("carries no reference text"));
     }
 
     #[test]

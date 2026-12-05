@@ -2,12 +2,37 @@
 
 Plan class `intel_vulkan_8b` runs the same Qwen3-VL-8B Q4_K_M reading as the CUDA and Metal
 classes, through the pinned llama.cpp Vulkan build (`ubuntu-vulkan-x64` and `win-vulkan-x64` in
-`boinc/apps/qwen/llama.lock`). It shares the batch-8 workunits of `nvidia_cuda_8b` and
-`apple_gpu_8b`, so its readings can join the same quorum
-([#786](https://github.com/tgoodyear/usnewsmap.com/issues/786)). The class ships closed
-(`min_wu_id=2`, `max_wu_id=1`). An operator opens one audited workunit at a time with
-`boinc/scripts/native-qwen-cohort.php --plan-class intel_vulkan_8b`, as for the NVIDIA classes
-([app releases](app-release.md)).
+`boinc/apps/qwen/llama.lock`). It shares the workunits of the other 8B classes, batch 8
+(half-resolution crops) and, since usnm_qwen 1.22, batch 9 (capped full-resolution crops), so its
+readings can join the same quorum
+([#786](https://github.com/tgoodyear/usnewsmap.com/issues/786)).
+
+The class ships closed (`min_wu_id=2`, `max_wu_id=1`), and an operator opens it with
+`boinc/scripts/native-qwen-cohort.php --plan-class intel_vulkan_8b` ([app releases](app-release.md)),
+in one of two ways:
+
+- **A bounded window** of up to ten audited workunits, by hand or through the refill controller
+  below. This is how the class ran until 8 November 2026.
+- **General admission** (`--general`, #1645): the class takes any `usnm_qwen` 8B work, with no
+  workunit bounds. It is allowed only once `nvidia_vulkan_8b` has general admission, the policy
+  records it with the marker `usnm-intel-general-admission-v1`, and a policy refresh or server
+  restart keeps it. Production moved Intel to general admission on 8 November 2026. While both markers
+  are present the refill controller owns no window: each tick reports `no-owned-window` and
+  changes nothing, so the next section describes what happens only after an operator bounds
+  either class again.
+
+Releases that changed what the class does:
+
+- **1.17:** the loop guard, for jobs of request version 3 or 4. A reply that ends in a repeated
+  run is cut at the repeat ([quality](quality.md)). Versions 1 and 2 are read without it on every
+  app version.
+- **1.22:** an 8,192-token context, so a capped full-resolution crop fits. The class takes batch 9
+  again (live 28 November 2026, [app releases](app-release.md)).
+- **1.23:** the vision projector runs on the CPU
+  ([below](#the-vision-projector-runs-on-the-cpu-usnm_qwen-123)), at about 35–50% more time per
+  crop.
+
+What #786 asked for and is not done is listed under [Not done](#not-done).
 
 ### Persistent finite NVIDIA/Intel refill
 
@@ -252,7 +277,8 @@ refused by the app.
 - **Linux:** Mesa's Vulkan driver (`mesa-vulkan-drivers` on Debian and Ubuntu) and Intel's
   OpenCL runtime (`intel-opencl-icd`), so that BOINC detects the GPU. `vulkaninfo --summary`
   should list the Intel device.
-- **Windows:** The current Intel graphics driver, which includes both Vulkan and OpenCL.
+- **Windows:** The current Intel graphics driver, which includes both Vulkan and OpenCL. No
+  Windows version of this class has been released yet (#1672).
 - **Memory:** An integrated GPU's memory is system RAM. One 8B unit used up to 8,609 MiB of GPU
   buffers and process memory on Computer 9. The BOINC scheduler reserves no host memory for GPU
   classes, so on an integrated GPU, run one unit at a time and leave headroom for other work, in
@@ -276,6 +302,34 @@ refused by the app.
 | NVIDIA GeForce RTX 2060 SUPER, 8 GiB   | Linux container                   | CUDA and Vulkan-on-NVIDIA measured (below)                                                    |
 | Arc A-series (A750 8 GB, A770 16 GB)   |                                   | Not measured; no Arc hardware was available for #829                                          |
 | AMD GPUs through the same Vulkan build |                                   | [Separate automatic AMD admission](amd-gpu.md); RX 9070 XT hardware acceptance pending (#885) |
+
+### Not done
+
+- **Arc A-series.** Never measured: the project has no Arc hardware. Nothing in the app is
+  specific to Iris Xe, but no Arc result supports that.
+- **SYCL.** Not benchmarked against Vulkan, for the same reason. The class uses the pinned Vulkan
+  build only.
+- **Iris Xe with 8 GB of RAM.** Not measured. The app's free-memory check decides, and likely
+  refuses it.
+- **Host memory for integrated GPUs.** The scheduler still reserves none for a GPU class, so the
+  `max_concurrent` setting under [Volunteer setup](#volunteer-setup) is the only guard.
+- **Windows.** The class and the release tooling cover `windows_x86_64`, but no Windows
+  `intel_vulkan_8b` version has been released
+  ([#1672](https://github.com/tgoodyear/usnewsmap.com/issues/1672)).
+- **The German crop of 19 October 2026.** On one crop of one German page the NVIDIA host's
+  reading ran into a repeated run while the Intel host's did not, and the pair failed validation.
+  The loop guard in 1.17 cuts such runs on every class, for jobs of request version 3 or 4. This
+  repository has no record of that page's pair being run again, so nothing more is claimed for it.
+
+### The vision projector runs on the CPU (usnm_qwen 1.23)
+
+From usnm_qwen 1.23, `intel_vulkan_8b` starts `llama-server` with `--no-mmproj-offload`. The model's layers all stay on the GPU (`-ngl 99`), but the vision projector runs on the CPU.
+
+On 28 Nov 2026, 1.22 on an Iris Xe (Mesa 25.0.7 ANV, i915) returned empty readings for capped full-resolution crops.
+
+- **The failure:** once a crop reached about 880 prompt tokens, its image encoding on the GPU outlasted i915's 10 s fence timeout (`CONFIG_DRM_I915_FENCE_TIMEOUT`, fixed when the kernel is built). The kernel logged `Fence expiration time out … llama-server`. The model then ended its reply on the first token, without an error.
+- **Smaller crops,** such as half-resolution ones, finished in time.
+- **With `--no-mmproj-offload`,** the same crops gave non-empty readings with no fence timeouts, at about 35–50% more time per crop.
 
 ## Measured on Computer 9 (#787)
 

@@ -41,7 +41,10 @@ mod write;
 pub use columns::{split_columns, Repair};
 pub use markup::Markup;
 pub use model::{default_dir, text, Block, BlockKind, Dir, Granularity, Line, Page, Rect, Word};
-pub use parse::{parse, parse_with_languages, ParseError, ParseOptions};
+pub use parse::{
+    is_line_merge, parse, parse_in_file_units, parse_with_languages, ParseError, ParseOptions,
+    LINE_MERGE_SOFTWARE,
+};
 pub use slivers::{drop_slivers, Slivers};
 pub use write::{
     write, write_v4, BlockNote, Description, Processing, Software, Step, NAMESPACE, NAMESPACE_V4,
@@ -52,8 +55,12 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
 
-/// ALTO namespaces this reader accepts, oldest first.
-pub const NAMESPACES: [(&str, AltoVersion); 3] = [
+/// ALTO namespaces this reader accepts, oldest first. The first is ALTO
+/// 1.x's, from before the Library of Congress hosted the schema: early NDNP
+/// batches (about 2008) name it, with NDNP's `alto-1-4.xsd` (#2169). Every
+/// element and attribute this crate reads means the same in 1.x as in v2.
+pub const NAMESPACES: [(&str, AltoVersion); 4] = [
+    ("http://schema.ccs-gmbh.com/ALTO", AltoVersion::V1),
     ("http://www.loc.gov/standards/alto/ns-v2#", AltoVersion::V2),
     ("http://www.loc.gov/standards/alto/ns-v3#", AltoVersion::V3),
     ("http://www.loc.gov/standards/alto/ns-v4#", AltoVersion::V4),
@@ -61,6 +68,8 @@ pub const NAMESPACES: [(&str, AltoVersion); 3] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AltoVersion {
+    /// ALTO 1.x in the CCS namespace.
+    V1,
     V2,
     V3,
     V4,
@@ -320,13 +329,23 @@ mod tests {
     }
 
     #[test]
-    fn reads_alto_v2_v3_and_v4() {
+    fn reads_alto_v1_to_v4() {
         let p = ok(V3);
         assert_eq!(p.version, AltoVersion::V3);
         assert_eq!((p.width, p.height), (5000.0, 7000.0));
         assert!(p.elements > 10);
         assert_eq!(ok(&V3.replace("ns-v3#", "ns-v2#")).version, AltoVersion::V2);
         assert_eq!(ok(&V3.replace("ns-v3#", "ns-v4#")).version, AltoVersion::V4);
+        // ALTO 1.x, as early NDNP batches name it (#2169).
+        let v1 = V3.replace(
+            "http://www.loc.gov/standards/alto/ns-v3#",
+            "http://schema.ccs-gmbh.com/ALTO",
+        );
+        assert_eq!(ok(&v1).version, AltoVersion::V1);
+        assert_eq!(
+            err(&v1.replace("ccs-gmbh.com/ALTO", "ccs-gmbh.com/ALTO2")),
+            AltoError::NotAlto
+        );
         // A prefixed namespace is the same document.
         assert_eq!(
             err(&V3.replace("WIDTH=\"5000\"", "xmlns:x=\"urn:x\" x:WIDTH=\"5000\"")),

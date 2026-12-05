@@ -261,6 +261,10 @@ pub struct RefData {
     /// less the copies the version hides: their hits are marked as our OCR.
     /// Empty for snapshots without it.
     pub ocr_local: OcrLocalPages,
+    /// The version's batch list, in the manifest's order: an `ocr_local`
+    /// entry names its batch by its place here. Empty for snapshots that
+    /// don't record it.
+    pub batches: Vec<String>,
     /// Whether searches cover American Stories' text when the version has
     /// it (`USNM_AMERICAN_STORIES_SEARCH`, 05 §5.5.4). True when loaded; the
     /// API sets it from its configuration before the snapshot serves.
@@ -473,6 +477,7 @@ impl RefData {
         .await
         .map_err(|e| e.to_string())??;
         refdata.published_batches = published_batches;
+        refdata.batches = batch_order.clone();
         refdata.duplicate_pages = manifest.duplicate_pages;
         refdata.american_stories_built = american_stories_built;
         // A copy of ours that the version hides isn't what its hits show.
@@ -631,6 +636,7 @@ impl RefData {
             ja_latin: HashMap::new(),
             ocr_credits: None,
             ocr_local: OcrLocalPages::default(),
+            batches: Vec::new(),
             american_stories_search: true,
             congress_search: true,
         })

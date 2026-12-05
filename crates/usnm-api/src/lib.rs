@@ -29,6 +29,7 @@ pub(crate) mod edge;
 pub mod error;
 pub mod flights;
 pub mod layout_index;
+pub mod loc_alto;
 mod mcp;
 pub mod ocr_requests;
 pub mod openapi;
@@ -61,6 +62,13 @@ pub struct Snapshot {
     /// ([`reload_if_changed`]), so a one-off engine error doesn't turn
     /// Congress search off on this replica for the version's whole life.
     pub congress_dropped: bool,
+    /// The index of LoC's ALTO this version is served with (#1907): the
+    /// label named after the version, when `USNM_LOC_ALTO_DIR` has one.
+    /// Held here and not in [`AppState`] so that a request reads the index
+    /// of the version it captured. Shared by the snapshots of one version
+    /// (a same-version reload), so what was decided for the version, a
+    /// refusal included, holds for as long as the version is loaded.
+    pub loc_alto: Arc<loc_alto::Pinned>,
 }
 
 /// How a snapshot's search backend is obtained.
@@ -187,8 +195,25 @@ impl Loader {
             refdata,
             backend,
             congress_dropped,
+            loc_alto: Arc::default(),
         })
     }
+}
+
+/// Gives `snapshot` the index of LoC's ALTO that its version's label names
+/// ([`loc_alto::pin`]), off the async workers. Nothing to do without
+/// `USNM_LOC_ALTO_DIR`, or once the snapshot has its index.
+async fn pin_loc_alto(config: &Config, snapshot: &Arc<Snapshot>) -> Result<(), LoadError> {
+    let Some(dir) = config.loc_alto_dir.clone() else {
+        return Ok(());
+    };
+    let snapshot = snapshot.clone();
+    tokio::task::spawn_blocking(move || {
+        loc_alto::pin(Some(&dir), snapshot.refdata.version(), &snapshot.loc_alto);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Apply the settings that change how a version is searched to a snapshot
@@ -267,6 +292,7 @@ impl AppState {
                 refdata,
                 backend,
                 congress_dropped: false,
+                loc_alto: Arc::default(),
             },
             None,
         )
@@ -332,6 +358,15 @@ impl AppState {
         self
     }
 
+    /// Serve the version loaded now with LoC's ALTO
+    /// (`/v1/pages/{doc_id}/alto` and `/words`) from the packs `index`
+    /// covers. A deployment's index comes from the release's label
+    /// ([`loc_alto::pin`]); this is for a state built around one index.
+    pub fn with_loc_alto(self, index: Arc<usnm_store::pack::PackIndex>) -> Self {
+        self.snapshot.load().loc_alto.set(index);
+        self
+    }
+
     /// Serve page layouts (`/v1/pages/{doc_id}/layout`) from the ALTO in `store`.
     pub fn with_alto_store(mut self, store: Arc<dyn ObjectStore>) -> Self {
         self.alto = Some(store);
@@ -373,6 +408,8 @@ pub fn v1_routes() -> Vec<(&'static str, MethodRouter<Arc<AppState>>)> {
         ("/versions", get(routes::versions)),
         ("/openapi.json", get(openapi::openapi)),
         ("/pages/{doc_id}/layout", get(routes::layout)),
+        ("/pages/{doc_id}/alto", get(routes::page_alto)),
+        ("/pages/{doc_id}/words", get(routes::page_words)),
         ("/beacon", post(routes::beacon)),
         ("/search-report", post(routes::search_report)),
         ("/word-feedback", post(routes::word_feedback)),
@@ -388,7 +425,13 @@ pub fn app(state: Arc<AppState>) -> Router {
         .collect();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET]);
+        .allow_methods([Method::GET])
+        // A page's text says where it came from in these (#1907).
+        .expose_headers([
+            routes::page_text::RELEASE_HEADER,
+            routes::page_text::SOURCE_HEADER,
+            routes::page_text::ENGINE_HEADER,
+        ]);
 
     let v1 = v1_routes()
         .into_iter()
@@ -532,6 +575,8 @@ async fn reload(state: &Arc<AppState>, loader: &Loader) -> Result<bool, LoadErro
             // would take the changed mode under the same cache keys.
             return Ok(false);
         }
+        // A label written for the version since it went live (#1907).
+        pin_loc_alto(&state.config, &serving).await?;
         // The same version: worth another load only to bring back a Congress
         // set it dropped (#229). It goes live only if that set is searchable
         // now, and without a warm-up: the version's newspaper searches are
@@ -544,6 +589,9 @@ async fn reload(state: &Arc<AppState>, loader: &Loader) -> Result<bool, LoadErro
             return Ok(false);
         }
         configure(&state.config, &mut snapshot);
+        // The same version, so the same index of LoC's ALTO, or the same
+        // refusal of its label.
+        snapshot.loc_alto = serving.loc_alto.clone();
         tracing::info!(
             version = snapshot.refdata.version(),
             "the Congress index set is searchable now"
@@ -554,6 +602,9 @@ async fn reload(state: &Arc<AppState>, loader: &Loader) -> Result<bool, LoadErro
     let mut snapshot = loader.load(next).await?;
     configure(&state.config, &mut snapshot);
     let snapshot = Arc::new(snapshot);
+    // Before the swap: the version goes live with its own index of LoC's
+    // ALTO, or with none, and never with the last version's.
+    pin_loc_alto(&state.config, &snapshot).await?;
     // Held through the swap, so a searcher restart's warm-up waiting for
     // its turn warms the new version.
     let _turn = state.warm_ups.claim().turn().await;

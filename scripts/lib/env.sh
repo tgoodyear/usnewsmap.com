@@ -624,8 +624,12 @@ deploy_stack() (
   [ -z "$EXPERIMENT_STARTED_DRY_RUN" ] || export USNM_EXPERIMENT_STARTED=$EXPERIMENT_STARTED_DRY_RUN
   local location
   location=$(stack_location) || exit 1
+  # The deny covers every */delete under the stack except image deletes in the
+  # registry, so old images can be pruned; the registry itself stays protected.
+  local deny_args=(--deny-settings-mode denyDelete
+    --deny-settings-excluded-actions Microsoft.ContainerRegistry/registries/artifacts/delete)
   local stack_args=(--name "$STACK" --location "$location" --parameters infra/main.bicepparam
-    --action-on-unmanage deleteResources --deny-settings-mode denyDelete
+    --action-on-unmanage deleteResources "${deny_args[@]}"
     --description "usnewsmap $ENV_NAME (scripts/azure/bootstrap.sh, scripts/azure/provision.sh)")
   if [ "${1:-}" = --what-if ]; then
     # Validate the stack first (including policy); the GA stack What-If then
@@ -651,7 +655,7 @@ deploy_stack() (
     stack_id="/subscriptions/$subscription_id/providers/Microsoft.Resources/deploymentStacks/$STACK"
     local preview_args=(--subscription "$subscription_id" --name "$preview" --stack-id "$stack_id"
       --location "$location" --parameters infra/main.bicepparam
-      --action-on-unmanage deleteResources --deny-settings-mode denyDelete
+      --action-on-unmanage deleteResources "${deny_args[@]}"
       --description "usnewsmap $ENV_NAME (scripts/azure/bootstrap.sh, scripts/azure/provision.sh)"
       --retention-interval PT3H --no-color)
     echo "stack $STACK passes preflight; previewing its stack changes, including unmanage and deny settings:"

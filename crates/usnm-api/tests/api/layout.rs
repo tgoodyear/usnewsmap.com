@@ -14,6 +14,7 @@ use usnm_store::LocalStore;
 use crate::common::{
     config, curated_dir, fixture_backend, get, header_str, layout_state, refdata, LAYOUT_DOC,
 };
+use crate::page_text::{state_with_packs, BROKEN_DOC, LOC_ONLY_DOC, NO_WORDS_DOC, PACK};
 
 const STAMP: &str = "20261101T120000Z";
 /// The fixture reference data's index version, the last part of every ETag.
@@ -61,15 +62,17 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
     );
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.{STAMP}.{VERSION}\"")
+        format!("\"node1.{STAMP}.{VERSION}.l2\"")
     );
     assert_eq!(
         body,
         json!({
             "doc_id": format!("loc:{LAYOUT_DOC}"),
             "engine": null,
+            "source": "ours",
             "stamp": STAMP,
             "node": "node1",
+            "units": "image_px",
             "width": 1000,
             "height": 1400,
             "granularity": "word",
@@ -89,6 +92,50 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
             ],
         })
     );
+}
+
+/// The scan's address comes from the stored file's own `fileName`, which
+/// our OCR sets to the image it read (#2044). The fixture's names no LoC
+/// image, so its `image` is null above.
+#[tokio::test]
+async fn the_image_is_the_loc_scan_the_stored_file_names() {
+    const BASE: &str = "https://tile.loc.gov/image-services/iiif/service:ndnp:az:batch_az_agave_ver01:data:sn84024828:00211100618:1894062301:0285";
+    let named = |name: &str| {
+        String::from_utf8(fixture_xml())
+            .unwrap()
+            .replace("fixture.jp2", name)
+            .into_bytes()
+    };
+    let cases = [
+        ("sn11111111_1900-01-01_ed-1_seq-1", format!("{BASE}/full/full/0/default.jpg"), true),
+        (
+            "sn11111111_1900-01-01_ed-1_seq-2",
+            "https://tile.loc.gov/storage-services/service/ndnp/az/batch_az_agave_ver01/data/sn84024828/00211100618/1894062301/0285.jp2".to_owned(),
+            true,
+        ),
+        // A reduced rendition and another host give no address.
+        ("sn11111111_1900-01-01_ed-1_seq-3", format!("{BASE}/full/pct:50/0/default.jpg"), false),
+        (
+            "sn11111111_1900-01-01_ed-1_seq-4",
+            "https://example.org/image-services/iiif/service:x/full/full/0/default.jpg".to_owned(),
+            false,
+        ),
+    ];
+    let files: Vec<(String, Vec<u8>)> = cases
+        .iter()
+        .map(|(doc, name, _)| (format!("{doc}.node1.{STAMP}.xml"), named(name)))
+        .collect();
+    let s = state_over("layout-image", &files).await;
+    for (doc, _, has_image) in &cases {
+        let (status, _, body) = get(&s, &uri(doc)).await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        let want = if *has_image {
+            json!({"iiif_base": BASE, "full": format!("{BASE}/full/full/0/default.jpg")})
+        } else {
+            Value::Null
+        };
+        assert_eq!(body["image"], want, "{doc}");
+    }
 }
 
 #[tokio::test]
@@ -177,14 +224,14 @@ async fn the_newest_stamp_is_served_and_old_ones_are_left_alone() {
     assert_eq!(body["lines"][0]["words"][0]["t"], "Reread");
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.20270101T000000Z.{VERSION}\"")
+        format!("\"node1.20270101T000000Z.{VERSION}.l2\"")
     );
 }
 
 #[tokio::test]
 async fn the_etag_answers_a_conditional_request_with_a_304() {
     let s = layout_state().await;
-    let etag = format!("\"node1.{STAMP}.{VERSION}\"");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(bytes.is_empty());
@@ -193,6 +240,12 @@ async fn the_etag_answers_a_conditional_request_with_a_304() {
         header_str(&headers, header::CACHE_CONTROL),
         "public, max-age=86400"
     );
+    // The ETag from before the body had `source` and `units` gets the body.
+    let before = format!("\"node1.{STAMP}.{VERSION}\"");
+    let (status, _, body) = raw(&s, &uri(LAYOUT_DOC), Some(&before)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["source"], "ours");
+    assert_eq!(body["units"], "image_px");
     // Another file's ETag gets the body.
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some("\"node1.other\"")).await;
     assert_eq!(status, StatusCode::OK);
@@ -249,6 +302,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
         refdata: rd,
         backend: Arc::new(fixture_backend()),
         congress_dropped: false,
+        loc_alto: Default::default(),
     }));
     // The old ETag no longer matches, and the body has the engine.
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(old)).await;
@@ -257,7 +311,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
     assert_eq!(body["engine"], "usnm-tesseract");
     let new = header_str(&headers, header::ETAG);
     assert_ne!(new, old);
-    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2\""));
+    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2.l2\""));
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(new)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
 }
@@ -569,4 +623,198 @@ async fn a_refresh_picks_up_a_new_file_and_drops_a_removed_one() {
     std::fs::remove_file(&file).unwrap();
     s.layout_ids.refresh(store.as_ref()).await.unwrap();
     assert!(!s.layout_ids.has(LAYOUT_DOC));
+}
+
+/// With `fallback=loc`, a page we hold no stored ALTO of ours for gets its
+/// layout from LoC's ALTO in the packs, labelled as LoC's and in the unit of
+/// LoC's file (#1907).
+#[tokio::test]
+async fn the_fallback_gives_locs_layout_labelled_and_in_locs_units() {
+    let (s, _dir) = state_with_packs(None).await;
+    let (status, headers, body) = get(&s, &format!("{}?fallback=loc", uri(LOC_ONLY_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-usnm-source"], "loc");
+    assert_eq!(
+        header_str(&headers, header::CACHE_CONTROL),
+        "public, max-age=86400"
+    );
+    let etag = header_str(&headers, header::ETAG).to_owned();
+    assert!(
+        etag.starts_with("\"loc.") && etag.ends_with(&format!(".{VERSION}\"")),
+        "{etag}"
+    );
+    assert_eq!(
+        body,
+        json!({
+            "doc_id": format!("loc:{LOC_ONLY_DOC}"),
+            "engine": null,
+            "source": "loc",
+            "stamp": null,
+            "node": null,
+            "pack": PACK,
+            // Nothing is converted: the file's own numbers, and the unit's name.
+            "units": "alto_inch1200",
+            "width": 19200,
+            "height": 26400,
+            "granularity": "word",
+            "image": null,
+            "lines": [
+                {"b": 0, "l": 0, "rect": [1200, 2400, 4800, 240], "words": [
+                    {"i": 0, "t": "Liberty", "rect": [1200, 2400, 1800, 240], "c": 0.91},
+                    {"i": 1, "t": "Gazette", "rect": [3300, 2400, 2700, 240], "c": 0.5},
+                ]},
+            ],
+        })
+    );
+    // The ETag answers a conditional request, with the label.
+    let path = format!("{}?fallback=loc", uri(LOC_ONLY_DOC));
+    let (status, headers, bytes) = raw_bytes(&s, &path, Some(&etag)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers["x-usnm-source"], "loc");
+    assert!(bytes.is_empty());
+    // A page LoC gave no words is a layout with no lines.
+    let (status, _, body) = get(&s, &format!("{}?fallback=loc", uri(NO_WORDS_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "loc");
+    assert_eq!(body["lines"], json!([]));
+}
+
+/// The fallback is only for a page with no stored ALTO of ours, and only
+/// when asked for.
+#[tokio::test]
+async fn the_fallback_is_asked_for_and_never_replaces_our_alto() {
+    let (s, _dir) = state_with_packs(None).await;
+    // The packs hold the fixture page too, and its layout is still ours.
+    let (_, _, plain) = get(&s, &uri(LAYOUT_DOC)).await;
+    let (status, headers, body) = get(&s, &format!("{}?fallback=loc", uri(LAYOUT_DOC))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["x-usnm-source"], "ours");
+    assert_eq!(body["source"], "ours");
+    assert_eq!(body, plain);
+    // Without the parameter the packs aren't read.
+    let (status, _, body) = get(&s, &uri(LOC_ONLY_DOC)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["type"], "/errors/not-found");
+}
+
+/// A stored line merge is LoC's page with some lines of ours, so its layout
+/// isn't labelled `ours`, on a 200 or on a 304.
+#[tokio::test]
+async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
+    let page = usnm_alto::parse(&fixture_xml(), &usnm_alto::ParseOptions::default()).unwrap();
+    let step = |name: &str| usnm_alto::Step {
+        software: usnm_alto::Software {
+            creator: "usnewsmap.com".into(),
+            name: name.into(),
+            version: "0.1.0".into(),
+        },
+        ..Default::default()
+    };
+    let write = |post: Option<usnm_alto::Step>| {
+        usnm_alto::write(
+            &page,
+            &usnm_alto::Description {
+                file_name: "https://example.org/scan.jp2".into(),
+                ocr: step("tesseract"),
+                post,
+                ..Default::default()
+            },
+            "eng",
+        )
+    };
+    let file = format!("{LAYOUT_DOC}.node1.{STAMP}.xml");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
+    let cases = [
+        ("merged", Some(step(usnm_alto::LINE_MERGE_SOFTWARE))),
+        ("ours", None),
+    ];
+    let write_again = |label: &str| {
+        write((label == "merged").then(|| step(usnm_alto::LINE_MERGE_SOFTWARE))).into_bytes()
+    };
+    for (label, post) in cases {
+        let xml = write(post).into_bytes();
+        // A conditional request first, on a cold cache, then the body, then
+        // a conditional request the cached body answers.
+        let s = state_over(&format!("label-{label}"), &[(file.clone(), xml)]).await;
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        let (status, headers, body) = raw(&s, &uri(LAYOUT_DOC), None).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {body}");
+        assert_eq!(headers["x-usnm-source"], label);
+        assert_eq!(body["source"], label);
+        assert_eq!(body["units"], "image_px", "{label}");
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        // With the label cached, a 304 needs no body: the body's entry is
+        // dropped, the answer is the same, and nothing was built for it.
+        let path = format!("ocr-local/alto/{file}");
+        let body_key = format!("layout|{VERSION}|{path}");
+        s.cache.invalidate(&body_key).await;
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+        assert!(s.cache.get(&body_key).await.is_none(), "{label}");
+        // A label dropped from the cache is read again from the body.
+        let s = state_over(
+            &format!("label-{label}"),
+            &[(file.clone(), write_again(label))],
+        )
+        .await;
+        let (status, ..) = raw(&s, &uri(LAYOUT_DOC), None).await;
+        assert_eq!(status, StatusCode::OK, "{label}");
+        s.cache
+            .invalidate(&format!("layout-source|{VERSION}|{path}"))
+            .await;
+        let (status, headers, _) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED, "{label}");
+        assert_eq!(headers["x-usnm-source"], label);
+    }
+}
+
+#[tokio::test]
+async fn the_fallback_has_no_layout_for_pages_it_cant_give() {
+    let (s, _dir) = state_with_packs(None).await;
+    for (doc, why) in [
+        // No archive held it.
+        ("sn99000001_1896-05-04_ed-1_seq-9", "the packs hold no ALTO"),
+        // Not a LoC page: the packs are keyed by LoC's ids.
+        (
+            "ghn:sn99000001_1896-05-04_ed-1_seq-2",
+            "the packs hold no ALTO",
+        ),
+        // The file in the packs isn't ALTO.
+        (BROKEN_DOC, "can't be read as words"),
+    ] {
+        let (status, _, body) = get(&s, &format!("{}?fallback=loc", uri(doc))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{doc}: {body}");
+        assert_eq!(body["type"], "/errors/not-found");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(why), "{doc}: {detail}");
+    }
+    // A replica without the packs says so.
+    let s = layout_state().await;
+    let path = format!("{}?fallback=loc", uri(LOC_ONLY_DOC));
+    let (status, _, body) = get(&s, &path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let detail = body["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("holds no copy of LoC's ALTO"), "{detail}");
+}
+
+#[tokio::test]
+async fn the_query_is_checked() {
+    let s = layout_state().await;
+    for query in [
+        "fallback=ours",
+        "fallback=LOC",
+        "fallback=",
+        "fallback",
+        "fallback=loc&fallback=loc",
+        "source=loc",
+        "x=1",
+    ] {
+        let (status, _, body) = get(&s, &format!("{}?{query}", uri(LAYOUT_DOC))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
 }

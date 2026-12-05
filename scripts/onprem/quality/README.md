@@ -36,6 +36,7 @@ psql -v ON_ERROR_STOP=1 -d usnm_quality -f setup.sql
 | `excluded_qwen_readings` | excluded Qwen unit or crop     | a `usnm_qwen` unit, or one crop of it, kept out of the quality tables until re-read (`excluded_qwen_readings.sql`, #1919)                               |
 | `qe_loc_scores`          | qe-v1 of LoC text, a page      | the quality measure of each page's LoC text from the `qe-loc-v1` text-only run; append-only (`qe_loc_scores.sql`, `usnm-boinc quality qe-text-collect`) |
 | `vlm_page_cost`          | VLM cost, a page and result    | the GPU time a page-mode read cost, from `usnm-boinc qwen page-collect`; append-only (`vlm_page_cost.sql`, `load.py xiaomi`)                            |
+| `word_feedback`          | reader marks, a day and word   | how many page-view readers marked a word of our OCR right or wrong, with the engine of its stored file (`word_feedback.sql`, `word_feedback.py`, #2044) |
 
 `boinc_page_provenance` is filled from the BOINC database, not by `load.py`: run
 `boinc_provenance.py` on exports of the workunit, result, host and app version rows, then
@@ -200,6 +201,19 @@ Where each source comes in:
 
 - **OCR readers:** `load.py ocr` records each published `ocr-local` run; their scores against
   the other readers arrive with the next quality unit of the page.
+
+- **Word marks:** `word_feedback.py` counts the page view's marks (#2026) per day and word, from
+  local read-only copies of the feedback store's `days/` files and of the curated store's
+  `ocr-local/alto/`. A word's engine is the OCR software its stored ALTO file names; the file
+  is the one with the stamp in the word id. A day it is given replaces that day's rows, so a
+  rerun is safe. `quality.word_feedback_rates` gives marks and the share that said "wrong" per
+  engine and page language. Readers choose the words they mark, so that share is not an error
+  rate. One mark of 17 November 2026 was sent while checking a deploy; it stays in the store,
+  which is create-only, and the script leaves out that one "right" mark (`SKIP`).
+
+  ```sh
+  word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"
+  ```
 
 ## Ranking
 

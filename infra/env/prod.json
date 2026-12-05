@@ -23,7 +23,7 @@
   "USNM_DNS_ZONE": "usnewsmap.com",
   "USNM_DNS_ZONE_HOSTED": false,
   "USNM_GITHUB_REPO": "tgoodyear/usnewsmap.com",
-  "USNM_INDEX_ACCESS_TIER": "Hot",
+  "USNM_INDEX_ACCESS_TIER": "Cool",
   "USNM_INDEX_STORAGE": true,
   "USNM_INDEX_STORAGE_SERVE": true,
   "USNM_INGEST_JOBS": false,
@@ -36,8 +36,6 @@
   "USNM_LAKE_BLOB_SOFT_DELETE_DAYS": 14,
   "USNM_LOG_DAILY_CAP_GB": "0.5",
   "USNM_OCR": false,
-  "USNM_OCR_BULK_REFILL_BELOW": "20000",
-  "USNM_OCR_BULK_WINDOW": "18000",
   "USNM_OCR_DAMAGE_ONPREM": true,
   "USNM_OCR_LOCAL": true,
   "USNM_OCR_LOCAL_COPY": true,
@@ -66,6 +64,6 @@
   "USNM_SINGLE_TEXT_FIELD": true,
   "USNM_SPARE_ENVIRONMENT": true,
   "USNM_SPLIT_DOCS": 60000,
-  "USNM_STATE_MIGRATION": true,
+  "USNM_STATE_MIGRATION": false,
   "USNM_USE_ACR": true
 }

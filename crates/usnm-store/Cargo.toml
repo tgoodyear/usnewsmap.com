@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "tim
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 tracing.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

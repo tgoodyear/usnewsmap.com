@@ -268,6 +268,98 @@ fn an_engine_killed_by_sigxcpu_becomes_a_cpu_limit_and_other_failures_do_not() {
     assert_eq!(exit_code(&classify_unit_error(killed(24), None)), 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_cpu_limit_keeps_how_the_engine_ended_through_the_unit_and_the_task() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let killed = anyhow::Error::new(usnm_ocr_worker::engine::EngineError::Failed(
+        anyhow::Error::new(usnm_ocr_worker::engine::Exited {
+            status: std::process::ExitStatus::from_raw(24),
+            stderr: "reading page\nCPU time limit exceeded\n".into(),
+        })
+        .context("read failed"),
+    ))
+    .context("page failed");
+    // In the unit: the error becomes a `CpuLimit`, and its last line still names the signal.
+    let error = classify_unit_error(killed, Some(1800));
+    assert_eq!(exit_code(&error), CPU_LIMIT_EXIT);
+    let line = engine_failure_line(&error).unwrap();
+    assert_eq!(
+        line,
+        r#"usnm_engine_failure {"class":"timeout","signal":24,"stderr_tail":"reading page CPU time limit exceeded"}"#
+    );
+    // The unit leaves it in the slot, and the task that sees only status 117 reads it back,
+    // prints the same line after its own diagnostic, and still exits 117.
+    let dir = tempfile::tempdir().unwrap();
+    let control = BoincControl::noop();
+    let start = || {
+        leave_engine_failure(dir.path(), &error);
+        shell(&format!("exit {CPU_LIMIT_EXIT}"))
+    };
+    let task = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+    assert_eq!(task.to_string(), "too slow: SIGXCPU at timeout_secs 1800");
+    assert_eq!(exit_code(&task), CPU_LIMIT_EXIT);
+    assert_eq!(engine_failure_line(&task).unwrap(), line);
+    assert!(!dir.path().join(ENGINE_FAILURE_FILE).exists());
+    // A unit that left nothing is still a timeout: status 117 means nothing else.
+    let bare = supervise(
+        dir.path(),
+        &|| shell(&format!("exit {CPU_LIMIT_EXIT}")),
+        &control,
+        false,
+        1800,
+    )
+    .unwrap_err();
+    assert_eq!(
+        engine_failure_line(&bare).unwrap(),
+        r#"usnm_engine_failure {"class":"timeout"}"#
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_unit_s_engine_failure_is_the_task_s_last_line_and_a_stale_one_is_not() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let crashed = anyhow::Error::new(usnm_ocr_worker::engine::Exited {
+        status: std::process::ExitStatus::from_raw(11),
+        stderr: String::new(),
+    })
+    .context("read failed");
+    let dir = tempfile::tempdir().unwrap();
+    let control = BoincControl::noop();
+    let start = || {
+        leave_engine_failure(dir.path(), &crashed);
+        shell("exit 1")
+    };
+    let task = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+    assert!(task.to_string().starts_with("the unit failed: "), "{task}");
+    assert_eq!(exit_code(&task), 1);
+    assert_eq!(
+        engine_failure_line(&task).unwrap(),
+        r#"usnm_engine_failure {"class":"signal","signal":11}"#
+    );
+    // A record from an earlier unit is cleared before the next one starts, so a unit that
+    // fails without the engine (a bad job file) reports none.
+    leave_engine_failure(dir.path(), &crashed);
+    assert!(dir.path().join(ENGINE_FAILURE_FILE).exists());
+    let other = supervise(dir.path(), &|| shell("exit 1"), &control, false, 1800).unwrap_err();
+    assert_eq!(engine_failure_line(&other), None);
+    // Neither is a file that is not a worker's record: an unknown class, the server's own
+    // class, or one too large to be a record.
+    let path = dir.path().join(ENGINE_FAILURE_FILE);
+    let no_output = r#"{"class":"no_output"}"#.to_owned();
+    let oversized = format!(r#"{{"class":"exit","stderr_tail":"{}"}}"#, "x".repeat(9000));
+    for bad in [r#"{"class":"crashed"}"#.to_owned(), no_output, oversized] {
+        let start = || {
+            std::fs::write(&path, &bad).unwrap();
+            shell("exit 1")
+        };
+        let error = supervise(dir.path(), &start, &control, false, 1800).unwrap_err();
+        assert_eq!(engine_failure_line(&error), None, "{bad}");
+        assert!(!path.exists());
+    }
+}
+
 /// A slot with the client's channel, and a task control watching it.
 fn client_slot() -> (tempfile::TempDir, BoincControl) {
     let dir = tempfile::tempdir().unwrap();

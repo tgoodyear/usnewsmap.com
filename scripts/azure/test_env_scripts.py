@@ -2189,6 +2189,10 @@ class CommittedSettings(Stubbed):
         self.assertIn("--retention-interval PT3H", preview)
         self.assertIn("--action-on-unmanage deleteResources", preview)
         self.assertIn("--deny-settings-mode denyDelete", preview)
+        # Only image deletes in the registry are let through the deny.
+        excluded = "--deny-settings-excluded-actions Microsoft.ContainerRegistry/registries/artifacts/delete"
+        self.assertIn(excluded, validate)
+        self.assertIn(excluded, preview)
         self.assertFalse(any(c.startswith("stack sub create") for c in calls))
 
     def test_a_policy_denial_fails_the_what_if(self):

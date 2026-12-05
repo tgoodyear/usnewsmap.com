@@ -16,7 +16,7 @@ use usnm_state::{
 pub struct ExportArgs {
     #[arg(long)]
     manifest: PathBuf,
-    /// Text file: one canonical page key per line, at most 100 pages from one batch.
+    /// Text file: one canonical page key per line, at most 500 pages from one batch.
     #[arg(long)]
     pages: PathBuf,
     #[arg(long)]

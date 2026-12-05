@@ -1,4 +1,4 @@
-FROM mirror.gcr.io/library/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+FROM ghcr.io/tgoodyear/mirror/debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git g++ libbsd-dev default-libmysqlclient-dev mariadb-server \
@@ -17,6 +17,8 @@ RUN python3 /checks/patch-server-db-tls.py --source /opt/boinc \
 COPY boinc/scripts/db-tls/ /checks/
 COPY boinc/scripts/qwen-tiebreak-policy.py /checks/qwen-tiebreak-policy.py
 COPY boinc/scripts/native-stranded.py /checks/native-stranded.py
+COPY boinc/scripts/targeted-stranded.py /checks/targeted-stranded.py
+COPY boinc/images/server/batch-inventory.py /checks/batch-inventory.py
 RUN g++ -O1 -ffunction-sections -fdata-sections -include bsd/string.h \
       -I. -Ilib -Idb $(mariadb_config --include) \
       db/db_base.cpp /checks/consumer.cpp -Wl,--gc-sections \

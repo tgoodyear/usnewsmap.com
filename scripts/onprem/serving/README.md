@@ -48,48 +48,34 @@ from the default searcher account; do not rewrite the source index permissions.
 
 ## Files
 
-| File                                                  | Runs where                                                                      | What it does                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `gen-env.sh`                                          | The operator's machine, from a checkout, signed in to `az`                      | Writes `api.env`, `searcher.env` and `searcher.yaml` from the sources Bicep uses: `infra/env/<env>.json`, the stack's outputs, `infra/quickwit/searcher.yaml` and `containerapp.bicep`. `--check-app` compares `api.env` with the Azure app and fails on any difference the script doesn't list. |
-| `install.sh`                                          | The container, as root, from a checkout                                         | Installs the units, configs and update script, the journald and tmpfiles rules and the Quickwit binary, then enables and starts Caddy, the searcher and the timer. Safe to run again. It restarts the searcher only when its config, binary or unit changed.                                     |
-| `update-api.sh`                                       | The container, from the timer                                                   | Blue/green deploys (below).                                                                                                                                                                                                                                                                      |
-| `apply-tunnel-ingress.sh`                             | The operator's machine, from the address the Cloudflare API token is limited to | Sends `tunnel-ingress.json` to Cloudflare, with the token read from Key Vault. `--hostname` routes a test hostname only.                                                                                                                                                                         |
-| `apply-cache-rules.py`, `cache-rules.json`            | The operator's machine, from the address the Cloudflare API token is limited to | Stages apex static/versioned lookup caching and explicit dynamic/API bypasses. Edits individual rules, preserves existing basemap/OCR rules, and verifies read-back. Does not change DNS or certificates.                                                                                        |
-| `Caddyfile`, `*.service`, `*.timer`                   | Installed by `install.sh`                                                       |                                                                                                                                                                                                                                                                                                  |
-| `tunnel-ingress.json`                                 | Applied by `apply-tunnel-ingress.sh`                                            | The tunnel's ingress, kept in the repository (ADR-0005 decision 3).                                                                                                                                                                                                                              |
-| `run-cloudflared.sh`                                  | Installed by `install.sh`, run by the cloudflared unit                          | Runs cloudflared and cuts query strings from its log lines.                                                                                                                                                                                                                                      |
-| `journald-usnm-serving.conf`, `usnm-serving.tmpfiles` | Installed by `install.sh`                                                       | The journal is kept 30 days. The colors share one response cache directory, and entries are deleted 14 days after they're written.                                                                                                                                                               |
-| `test_serving.py`                                     | CI and locally                                                                  | Runs every script against stub tools. The deploy and install tests need Linux.                                                                                                                                                                                                                   |
+| File                                                                          | Runs where                                                 | What it does                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `gen-env.sh`                                                                  | The operator's machine, from a checkout, signed in to `az` | Writes `api.env`, `searcher.env` and `searcher.yaml` from the sources Bicep uses: `infra/env/<env>.json`, the stack's outputs, `infra/quickwit/searcher.yaml` and `containerapp.bicep`. `--check-app` compares `api.env` with the Azure app and fails on any difference the script doesn't list. |
+| `install.sh`                                                                  | The container, as root, from a checkout                    | Installs the units, configs and update script, the journald and tmpfiles rules and the Quickwit binary, then enables and starts Caddy, the searcher and the timer. Safe to run again. It restarts the searcher only when its config, binary or unit changed.                                     |
+| `update-api.sh`                                                               | The container, from the timer                              | Blue/green deploys (below).                                                                                                                                                                                                                                                                      |
+| `cache-rules.json`, `basemap-cache-rule.json`, `azure-proxy-config-rule.json` | Applied by `infra/cloudflare`                              | The zone's Cache Rules and the Azure proxy Configuration Rule. `test_cache_rules.py` checks that the dynamic bypass exempts every static prefix.                                                                                                                                                 |
+| `Caddyfile`, `*.service`, `*.timer`                                           | Installed by `install.sh`                                  |                                                                                                                                                                                                                                                                                                  |
+| `run-cloudflared.sh`                                                          | Installed by `install.sh`, run by the cloudflared unit     | Runs cloudflared and cuts query strings from its log lines.                                                                                                                                                                                                                                      |
+| `journald-usnm-serving.conf`, `usnm-serving.tmpfiles`                         | Installed by `install.sh`                                  | The journal is kept 30 days. The colors share one response cache directory, and entries are deleted 14 days after they're written.                                                                                                                                                               |
+| `test_serving.py`                                                             | CI and locally                                             | Runs every script against stub tools. The deploy and install tests need Linux.                                                                                                                                                                                                                   |
 
 Every script takes named flags and has a `--dry-run`.
 
 ## Cloudflare cache policy
 
-Staging Cache Rules does not enable proxying or prove a cache HIT.
+Terraform in [`infra/cloudflare`](../../../infra/cloudflare/README.md) applies `cache-rules.json`,
+`basemap-cache-rule.json` and `azure-proxy-config-rule.json` from main, after any rules other services own
+(`infra/cloudflare/rules/`), with the dynamic bypass last. Change the files and open a pull request; the
+`cloudflare` workflow's daily run puts back anything changed in the dashboard. The tunnel's ingress is in
+the private home-infra repository (`scripts/lab/tunnels/usnm-serving.json` and `apply-tunnel-ingress.sh`).
+
+Cache Rules alone don't enable proxying or prove a cache HIT.
 [ADR-0028](../../../docs/design/adr/0028-cloudflare-with-azure-origin.md) allows
 proxying the existing Azure origin independently of the on-prem migration.
 Replace DNS-dependent managed certificates with renewable DNS-01 certificates,
 deploy the privacy/proxy changes and verify strict TLS before enabling the
 proxy. ADR-0027's hardware, rehearsal and fallback gates still apply to the
 later on-prem cutover, not to the Azure-origin proxy.
-
-Preview the policy without credentials or network calls:
-
-```bash
-python3 scripts/onprem/serving/apply-cache-rules.py --zone-id <zone id> --dry-run
-```
-
-Stage it with a Key Vault token authorized for the zone's Cache Rules:
-
-```bash
-python3 scripts/onprem/serving/apply-cache-rules.py --zone-id <zone id> --vault <vault> --token-secret <secret>
-```
-
-Keep the printed before/after receipt. The script updates only its three
-stable rule refs, preserving existing rules (including `usnm_versioned_basemap`
-and the OCR dashboard). It places the dynamic bypass last. A failed operation
-is explicit and may leave a partially applied policy; inspect the receipt/zone
-and rerun before proceeding with any cutover.
 
 | Request                                                                                                                                          | Policy                                                                                                                                                                    |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -129,10 +115,10 @@ retain `Content-Length`/`Content-Range` without `Content-Encoding`.
    scripts/onprem/serving/install.sh --registry crusnmprodffapzy --config-dir /root/usnm-serving-config
    ```
 
-5. Create the tunnel `usnm-serving` in Cloudflare, put its token in Key Vault, and install it with `serving-ct.sh --tunnel`. Then, from the operator's machine, route the test hostname:
+5. Create the tunnel `usnm-serving` in Cloudflare, put its token in Key Vault, and install it with `serving-ct.sh --tunnel`. Then, from the operator's machine and a home-infra checkout, route the test hostname:
 
    ```bash
-   scripts/onprem/serving/apply-tunnel-ingress.sh --account-id <id> --tunnel-id <id> --vault <vault> --token-secret <secret> --hostname <test hostname>
+   scripts/lab/apply-tunnel-ingress.sh --tunnel usnm-serving --account-id <id> --tunnel-id <id> --vault <vault> --token-secret <secret> --hostname <test hostname>
    ```
 
 6. The timer's first run deploys the image prod runs to blue.

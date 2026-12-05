@@ -39,7 +39,7 @@ use usnm_ocr_contract::{
 use usnm_ocr_local::{boinc::Snapshot, ledger::Ledger};
 use usnm_ocr_worker::engine;
 use usnm_store::{
-    queue::{LeaseLost, Queue, Received, DEADLETTER, PRIORITY},
+    queue::{ExtendRefused, LeaseLost, Queue, Received, DEADLETTER, PRIORITY},
     ObjectStore,
 };
 
@@ -137,6 +137,26 @@ fn settled_held(src: &Sources<'_>, doc_id: Option<&String>, text: &str) -> bool 
     }
 }
 
+/// How long a priority message this claim can't use for want of a trusted host in its language
+/// stays hidden (29 Nov 2026). Sent back, ~1000 of them came back on every claim step and took
+/// most of its 30-40 s. An hour bounds how long such a request waits once its language is
+/// trusted or added to the claim languages: it is in line again within the hour, untouched.
+pub const PRIORITY_UNTRUSTED_HIDE: Duration = Duration::from_secs(3600);
+/// How long a priority message whose scan isn't in the fetcher's cache yet stays hidden: the
+/// fetcher caches a queued page's scan within minutes, so it is tried again soon after.
+pub const PRIORITY_NO_SCAN_HIDE: Duration = Duration::from_secs(300);
+
+/// The hide for a priority message [`judge`] skipped, when it is one that can only wait here:
+/// nothing else reads the queues (BOINC alone does the OCR), so sending it back only puts it in
+/// front of the next claim step again.
+pub fn priority_hide(why: &str) -> Option<Duration> {
+    match why {
+        "untrusted_language" => Some(PRIORITY_UNTRUSTED_HIDE),
+        "no_cached_scan" => Some(PRIORITY_NO_SCAN_HIDE),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The queues to take from, in order. `ocr-bulk` alone by default:
@@ -161,7 +181,7 @@ pub struct Report {
     /// Messages deleted because their page's held result is settled ([`HELD_PAGES_PREFIX`]).
     pub held: usize,
     /// Bulk messages not usable here, left hidden for the lease so they don't stand in
-    /// front of usable ones.
+    /// front of usable ones, and priority ones hidden for [`priority_hide`].
     pub hidden: usize,
     /// Why messages weren't usable: [`judge`]'s reason -> count.
     pub skipped: BTreeMap<&'static str, usize>,
@@ -246,7 +266,8 @@ fn judge(text: &str, src: &Sources<'_>) -> Verdict {
 /// usable here is therefore left hidden for the lease, and the read goes on past it
 /// (#1057's peek used to stop at an unusable front, which starved the claim once ~14,000
 /// held Serbian pages stood ahead of the local English and German ones). A priority
-/// message that isn't usable goes back for the next reader, as before. The message of a
+/// message waiting for a trusted host or a cached scan is hidden for [`priority_hide`]
+/// (an hour, or five minutes) and read past; any other unusable one goes back, as before. The message of a
 /// page whose held result is settled ([`Sources::held`]) is deleted.
 /// Claim files are written to `out`; the caller puts them in the container
 /// before anything else, because the pop receipts exist nowhere else.
@@ -261,8 +282,8 @@ pub async fn pull(
     report: &mut Report,
 ) -> anyhow::Result<()> {
     ensure!(
-        (1..=100).contains(&opts.max) && opts.max_receives >= opts.max,
-        "claim 1 to 100 pages, from at least that many receives"
+        (1..=500).contains(&opts.max) && opts.max_receives >= opts.max,
+        "claim 1 to 500 pages, from at least that many receives"
     );
     ensure!(
         opts.lease <= Duration::from_secs(7 * 24 * 3600),
@@ -347,6 +368,29 @@ pub async fn pull(
                     if hide_unusable {
                         // Hidden for the lease, then back in line: nobody else reads it.
                         report.tally(Event::Hidden);
+                    } else if let Some(hide) = priority_hide(why) {
+                        // Hidden for a while, not the lease, then back in line where it was.
+                        // Only a queue that said it can't move the lease (ExtendRefused) sends
+                        // it back, as before. Any other failure may have moved it with the
+                        // response lost: a send-back then would make a second copy, so it is
+                        // counted hidden and comes back when the lease it holds runs out.
+                        match src.queue.extend(&msg, hide).await {
+                            Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => {
+                                send_back(src.queue, &msg).await?;
+                                sent_back.insert(msg.text.clone());
+                                report.tally(Event::Released);
+                            }
+                            Ok(_) => report.tally(Event::Hidden),
+                            Err(e) => {
+                                if e.downcast_ref::<LeaseLost>().is_none() {
+                                    eprintln!(
+                                        "warning: hiding a priority message failed ({e:#}); \
+                                         it comes back when its lease runs out"
+                                    );
+                                }
+                                report.tally(Event::Hidden)
+                            }
+                        }
                     } else {
                         send_back(src.queue, &msg).await?;
                         sent_back.insert(msg.text.clone());

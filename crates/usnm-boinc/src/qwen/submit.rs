@@ -670,7 +670,7 @@ async fn run_selected_with_lock(
         };
         let page = read(&unit.join(PAGE_FILE), max_scan)?;
         ensure!(
-            job.input.matches(&page),
+            job.shipped().matches(&page),
             "staged page changed for {}",
             job.doc_id
         );

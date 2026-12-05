@@ -1,4 +1,4 @@
-//! Engine ALTO (v2, v3 or v4, in `pixel`, `inch1200` or `mm10`) read into a
+//! Engine ALTO (1.x, v2, v3 or v4, in `pixel`, `inch1200` or `mm10`) read into a
 //! [`Page`] in pixels (13 §13.4.7 step 2). The file first passes
 //! [`crate::check`]: no DOCTYPE, no entities, within depth, element and
 //! attribute limits. Only values are taken from it; nothing of its XML is
@@ -34,6 +34,51 @@ impl Default for ParseOptions {
             max_content: 1024,
             max_strings: 500_000,
             dpi: None,
+        }
+    }
+}
+
+/// The `softwareName` of the `postProcessingStep` a line merge writes (#1621): the stored
+/// file is LoC's page with some lines read again, not a reading of the whole page.
+pub const LINE_MERGE_SOFTWARE: &str = "usnm-boinc line merge";
+
+/// Whether stored ALTO says it is a line merge: its `Description` has a `postProcessingStep`
+/// whose software is [`LINE_MERGE_SOFTWARE`]. The file doesn't say which lines were read
+/// again. `xml` is taken as already checked; one that doesn't read is `false`.
+pub fn is_line_merge(xml: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(xml) else {
+        return false;
+    };
+    let mut reader = quick_xml::Reader::from_str(text);
+    let (mut in_post, mut in_name) = (false, false);
+    let mut name = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                // The steps are in the Description, which comes first.
+                "Layout" => return false,
+                "postProcessingStep" => in_post = true,
+                "softwareName" if in_post => {
+                    in_name = true;
+                    name.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_name => {
+                name.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "postProcessingStep" => in_post = false,
+                "softwareName" if in_name => {
+                    if name.trim() == LINE_MERGE_SOFTWARE {
+                        return true;
+                    }
+                    in_name = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(_) => {}
         }
     }
 }
@@ -125,17 +170,30 @@ struct OpenBlock {
 /// element had its own, or the `granularity` its `processingStepSettings`
 /// declare if that is coarser (stored ALTO writes a box on every String).
 pub fn parse(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, false)
+    parse_inner(xml, opts, false, false).map(|(page, _)| page)
 }
 
 /// [`parse`], keeping each TextBlock's `LANGUAGE` (or `LANG`) attribute, lowercased, as its
 /// block's `lang`: for reading LoC's own ALTO, whose blocks say which are Cherokee (#1621),
 /// never for an engine's.
 pub fn parse_with_languages(xml: &[u8], opts: &ParseOptions) -> Result<Page, ParseError> {
-    parse_inner(xml, opts, true)
+    parse_inner(xml, opts, true, false).map(|(page, _)| page)
 }
 
-fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page, ParseError> {
+/// [`parse`], leaving every box in the file's own unit, and that unit
+/// (`pixel`, `inch1200` or `mm10`): for a file whose image's dpi isn't known,
+/// LoC's. `opts.dpi` isn't used. The unit is the one [`parse`] would have
+/// converted from, so the two can't disagree about a file.
+pub fn parse_in_file_units(xml: &[u8], opts: &ParseOptions) -> Result<(Page, String), ParseError> {
+    parse_inner(xml, opts, false, true)
+}
+
+fn parse_inner(
+    xml: &[u8],
+    opts: &ParseOptions,
+    languages: bool,
+    file_units: bool,
+) -> Result<(Page, String), ParseError> {
     let version = check(xml, &opts.limits)?.version;
     // Only elements in the document's own ALTO namespace count: ALTO
     // allows foreign XML (under `Tags/XmlData`), whose `Page` or
@@ -282,6 +340,7 @@ fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page,
         return Err(ParseError::Value(format!("dpi {d}")));
     }
     let scale = match unit.as_str() {
+        "pixel" | "inch1200" | "mm10" if file_units => 1.0,
         "pixel" => 1.0,
         "inch1200" => opts.dpi.ok_or_else(|| ParseError::NeedsDpi(unit.clone()))? / 1200.0,
         "mm10" => opts.dpi.ok_or_else(|| ParseError::NeedsDpi(unit.clone()))? / 254.0,
@@ -377,12 +436,15 @@ fn parse_inner(xml: &[u8], opts: &ParseOptions, languages: bool) -> Result<Page,
             _ => None,
         });
     let granularity = declared.map_or(granularity, |d| d.max(granularity));
-    Ok(Page {
-        width: page_rect.x1,
-        height: page_rect.y1,
-        granularity,
-        blocks,
-    })
+    Ok((
+        Page {
+            width: page_rect.x1,
+            height: page_rect.y1,
+            granularity,
+            blocks,
+        },
+        unit,
+    ))
 }
 
 #[cfg(test)]
@@ -436,6 +498,34 @@ mod tests {
         let mm = KRAKEN.replace("inch1200", "mm10");
         let p = parse(mm.as_bytes(), &opts).unwrap();
         assert!((p.width - 2400.0 * 300.0 / 254.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_line_merge_is_told_by_its_post_processing_step() {
+        let doc = |ocr: &str, post: &str, word: &str| {
+            format!(
+                r#"<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit>
+<OCRProcessing ID="OCR_0"><ocrProcessingStep><processingSoftware><softwareName>{ocr}</softwareName></processingSoftware></ocrProcessingStep>{post}</OCRProcessing></Description>
+<Layout><Page ID="p" WIDTH="100" HEIGHT="100"><PrintSpace><TextBlock HPOS="0" VPOS="0" WIDTH="100" HEIGHT="50">
+<TextLine HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"><String CONTENT="{word}" HPOS="0" VPOS="0" WIDTH="100" HEIGHT="10"/></TextLine>
+</TextBlock></PrintSpace></Page></Layout></alto>"#
+            )
+        };
+        let post = |name: &str| {
+            format!("<postProcessingStep><processingSoftware><softwareCreator>c</softwareCreator><softwareName>{name}</softwareName></processingSoftware></postProcessingStep>")
+        };
+        let merged = doc("tesseract", &post(LINE_MERGE_SOFTWARE), "a");
+        parse(merged.as_bytes(), &ParseOptions::default()).unwrap();
+        assert!(is_line_merge(merged.as_bytes()));
+        // Another post step, no post step, and the name anywhere else are not a merge.
+        assert!(!is_line_merge(
+            doc("tesseract", &post("deskew"), "a").as_bytes()
+        ));
+        assert!(!is_line_merge(doc("tesseract", "", "a").as_bytes()));
+        assert!(!is_line_merge(
+            doc(LINE_MERGE_SOFTWARE, "", LINE_MERGE_SOFTWARE).as_bytes()
+        ));
+        assert!(!is_line_merge(b"not xml <"));
     }
 
     #[test]
@@ -549,6 +639,27 @@ mod tests {
             "<Tags><OtherTag ID=\"t\"><XmlData><x:Page xmlns:x=\"urn:x\" WIDTH=\"9\" HEIGHT=\"9\"/><x:MeasurementUnit xmlns:x=\"urn:x\">pixel</x:MeasurementUnit></XmlData></OtherTag></Tags><Layout>",
         );
         assert_eq!(parse(foreign.as_bytes(), &opts).unwrap().width, 600.0);
+        // In the file's unit nothing is scaled, with or without a dpi,
+        // and the unit is the page's, not the foreign one or a comment's.
+        let noted = foreign.replace(
+            "<Description>",
+            "<!-- <MeasurementUnit>mm10</MeasurementUnit> --><Description>",
+        );
+        for o in [&opts, &ParseOptions::default()] {
+            let (p, unit) = parse_in_file_units(noted.as_bytes(), o).unwrap();
+            assert_eq!(
+                (p.width, p.height, unit.as_str()),
+                (2400.0, 3600.0, "inch1200")
+            );
+        }
+        let spaced = KRAKEN.replace("<MeasurementUnit>", "<MeasurementUnit >");
+        let (_, unit) = parse_in_file_units(spaced.as_bytes(), &opts).unwrap();
+        assert_eq!(unit, "inch1200");
+        let odd = KRAKEN.replace("inch1200", "furlong");
+        assert!(matches!(
+            parse_in_file_units(odd.as_bytes(), &opts),
+            Err(ParseError::Unit(_))
+        ));
         // Boxes past the page are clamped to it.
         let wide = KRAKEN.replace(
             "HPOS=\"600\" VPOS=\"120\" WIDTH=\"400\"",

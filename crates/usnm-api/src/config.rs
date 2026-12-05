@@ -171,6 +171,14 @@ pub struct Config {
     /// reads our OCR's ALTO under `ocr-local/alto/`. Unset, the route answers
     /// 404 for every page.
     pub alto_url: Option<String>,
+    /// The LoC ALTO packs (`USNM_LOC_ALTO_DIR`, #1907): the directory
+    /// `usnm-ocr-worker loc-alto-pack` wrote (its `--out`), on a local or
+    /// mounted filesystem, holding `packs/` and `index/`. Each index version
+    /// is served with the label named after it, `index/<index_version>.idx`,
+    /// and with no LoC ALTO when there is no such label. Unset, `source=loc`
+    /// answers 422 and a page whose text in the release is LoC's is a 404,
+    /// as before the packs.
+    pub loc_alto_dir: Option<PathBuf>,
     /// How often the Quickwit searcher's cache, thread pool and runtime
     /// metrics are read and reported (`crate::searcher_metrics`); zero turns
     /// it off. Quickwit backend only.
@@ -347,6 +355,7 @@ impl Config {
             ocr_requests_url: var("USNM_OCR_REQUESTS_URL"),
             word_feedback_url: var("USNM_WORD_FEEDBACK_URL"),
             alto_url: var("USNM_ALTO_URL"),
+            loc_alto_dir: var("USNM_LOC_ALTO_DIR").map(PathBuf::from),
             searcher_metrics_interval: Duration::from_secs(num("USNM_SEARCHER_METRICS_SECS", 60)?),
             american_stories_search: flag("USNM_AMERICAN_STORIES_SEARCH", true)?,
             congress_search: flag("USNM_CONGRESS_SEARCH", true)?,
@@ -424,6 +433,7 @@ mod tests {
         assert!(c.ocr_requests_url.is_none());
         assert!(c.word_feedback_url.is_none());
         assert!(c.alto_url.is_none());
+        assert!(c.loc_alto_dir.is_none());
         assert_eq!(c.compute_cap, Duration::from_secs(120));
         assert_eq!(c.compute_concurrency, 2);
         assert_eq!(c.search_queue, 16);

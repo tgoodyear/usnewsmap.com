@@ -1610,7 +1610,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
     def test_handoff_claim_refuses_bad_settings(self):
         base = dict(QUEUE_URL="https://usnmst.queue.core.windows.net",
                     HANDOFF_MANIFEST="pages-v1/manifest.parquet", CLAIM_NONCE="abcdefgh12")
-        for bad in (dict(QUEUE_URL="http://x"), dict(CLAIM_MAX="101"), dict(CLAIM_MAX="0"),
+        for bad in (dict(QUEUE_URL="http://x"), dict(CLAIM_MAX="501"), dict(CLAIM_MAX="0"),
                     dict(CLAIM_QUEUES="ocr-deadletter"), dict(CLAIM_NONCE="short"),
                     dict(CLAIM_LEASE_HOURS="169"), dict(HANDOFF_MANIFEST="../manifest.parquet"),
                     dict(CLAIM_LANGUAGES="en"), dict(CLAIM_LANGUAGES="eng,ENG"),
@@ -1889,7 +1889,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for bad, message in ((dict(HANDOFF_CLAIMS=""), "goes with HANDOFF_CLAIMS=1"),
                              (dict(HANDOFF_DEADLINE_RETRIES="C" * 64), "comma-separated job ids"),
                              (dict(HANDOFF_DEADLINE_RETRIES=failed + ","), "comma-separated job ids"),
-                             (dict(HANDOFF_DEADLINE_RETRIES=",".join([failed] * 101)), "comma-separated job ids")):
+                             (dict(HANDOFF_DEADLINE_RETRIES=",".join([failed] * 501)), "comma-separated job ids")):
             with self.subTest(bad=bad):
                 r = self.handoff("export", **{**common, "HANDOFF_DEADLINE_RETRIES": failed, **bad})
                 self.assertNotEqual(r.returncode, 0)
@@ -2140,6 +2140,30 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertTrue(any("scans/keep/dlc_aaa/sn1/1890-05-03/1/2.jp2" in c for c in scans), calls)
         claims = [c for c in calls if "--path claims/" in c]
         self.assertEqual(len(claims), 3)
+
+    def test_handoff_export_batches_reads_each_batchs_own_journals(self):
+        # 29 Nov: with HANDOFF_JOB_PAGES, each base batch's run reads only its own pages' journals.
+        self.stub(self.COPY_STUB)
+        pages = ["sn1/1890-05-03/ed-1/seq-1", "sn2/1890-05-03/ed-1/seq-1"]
+        j1, j2 = "1" * 64, "2" * 64
+        common = dict(HANDOFF_MANIFEST="pages-v1/manifest.parquet", HANDOFF_PAGES=",".join(pages),
+                      HANDOFF_BATCHES="dlc_aaa,dlc_bbb",
+                      HANDOFF_SCANS="keep/dlc_aaa/sn1/1890-05-03/1/1.jp2,keep/dlc_bbb/sn2/1890-05-03/1/1.jp2",
+                      HANDOFF_PLAN="queue-feed", ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_CLAIMS="1",
+                      HANDOFF_JOBS=f"{j1},{j2}")
+        for job_pages, reads in ((",".join(pages), 2), (None, 4)):
+            with self.subTest(job_pages=bool(job_pages)):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                extra = {"HANDOFF_JOB_PAGES": job_pages} if job_pages else {}
+                r = self.handoff("export", **common, **extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = self.calls()
+                got = [c for c in calls if "--path dispatch/jobs/" in c and "record.json" in c]
+                self.assertEqual(len(got), reads, calls)
+        r = self.handoff("export", **common, HANDOFF_JOB_PAGES=pages[0])
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("HANDOFF_JOB_PAGES names one page", r.stderr)
 
     def test_handoff_export_batches_must_match_the_pages(self):
         self.stub(self.COPY_STUB)
@@ -2721,6 +2745,46 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("QWEN_DOC_IDS must be legacy or sample", r.stderr)
             self.assertEqual(len(self.calls()), before)
+
+        # #2309: optional reader settings pass through; unset adds nothing (checked above).
+        before = len(self.calls())
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", "QWEN_PROMPT_VERSION": "3",
+                 "QWEN_MODEL": "qwen3-vl-8b-q4km", "QWEN_BUNDLE_SIZE": "16", "QWEN_UNSCORED": "1"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (call,) = self.calls()[before:]
+        self.assertTrue(
+            call.endswith("--max-crops 20 --prompt-version 3 --model qwen3-vl-8b-q4km --bundle-size 16 --unscored"),
+            call,
+        )
+        r = subprocess.run(
+            [bridge_copy], cwd=ROOT,
+            env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", "QWEN_UNSCORED": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.calls()[-1].endswith("--max-crops 20"), self.calls()[-1])
+        for name, value, message in [
+            ("QWEN_PROMPT_VERSION", "0", "QWEN_PROMPT_VERSION must be a positive integer"),
+            ("QWEN_PROMPT_VERSION", "3 --unscored", "QWEN_PROMPT_VERSION must be a positive integer"),
+            ("QWEN_MODEL", "../weights", "QWEN_MODEL must be 1-32 of [a-z0-9-]"),
+            ("QWEN_MODEL", "Qwen3", "QWEN_MODEL must be 1-32 of [a-z0-9-]"),
+            ("QWEN_BUNDLE_SIZE", "33", "QWEN_BUNDLE_SIZE must be 1 to 32"),
+            ("QWEN_BUNDLE_SIZE", "08", "QWEN_BUNDLE_SIZE must be 1 to 32"),
+            ("QWEN_UNSCORED", "yes", "QWEN_UNSCORED must be 0 or 1"),
+        ]:
+            before = len(self.calls())
+            r = subprocess.run(
+                [bridge_copy], cwd=ROOT,
+                env={**base, "BRIDGE_STEP": "qwen-benchmark-stage", name: value},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r.returncode, 0, (name, value))
+            self.assertIn(message, r.stderr)
+            self.assertEqual(len(self.calls()), before, (name, value))
 
         python_stub = os.path.join(self.tmp, "bin", "python3")
         with open(python_stub, "w") as dst:

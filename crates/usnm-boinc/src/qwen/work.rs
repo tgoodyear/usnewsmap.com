@@ -70,7 +70,7 @@ pub fn prepare(work: &Path) -> anyhow::Result<(Job, Vec<u8>)> {
         MAX_BUNDLE_SCAN
     };
     let page = read(&work.join(PAGE_FILE), max_scan)?;
-    ensure!(job.input.matches(&page), "input page checksum mismatch");
+    ensure!(job.shipped().matches(&page), "input page checksum mismatch");
     for (var, want) in [
         (ENV_LLAMA_IMAGE, &job.engine.llama),
         (ENV_WEIGHTS, &job.engine.weights),
@@ -691,8 +691,8 @@ fn read_crops(
             break;
         }
         let png = match pages
-            .page_for(job, page, crop)
-            .and_then(|p| crop_png(p, crop))
+            .cut_for(job, page, crop)
+            .and_then(|(image, crop)| crop_png(image, &crop))
         {
             Ok(p) => p,
             Err(e) => {

@@ -292,6 +292,84 @@ class Bundle(unittest.TestCase):
             self.build(archive, lock, "missing")
 
 
+    def cuda_archives(self, skip=(), runtime_skip=(), runtime_extra=()):
+        """The pinned ubuntu-cuda-12.8-x64 archive (the Vulkan layout with libggml-cuda.so) and its runtime."""
+        path = self.dir / "llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        with tarfile.open(path, "w:gz") as packed:
+            for name in ["llama-server", "llama-cli", "LICENSE", "libggml-cuda.so",
+                         *(n for n in LIBS if n != "libggml-vulkan.so")]:
+                if name not in skip:
+                    add(packed, f"llama-b12084/{name}", name.encode() * 3)
+            for name, target in LINKS.items():
+                add(packed, f"llama-b12084/{name}", link=target)
+        runtime = self.dir / "cudart-llama-b12084-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        prefix = "cudart-llama-b12084-bin-ubuntu-cuda-12.8-x64/"
+        with tarfile.open(runtime, "w:gz") as packed:
+            add(packed, prefix, kind=tarfile.DIRTYPE)
+            for name in sorted(bundle.CUDA_RUNTIME - set(runtime_skip)):
+                add(packed, prefix + name, name.encode() * 3)
+            for name in runtime_extra:
+                add(packed, prefix + name, b"other")
+        lock = self.dir / "llama.lock"
+        digest = lambda f: hashlib.sha256(f.read_bytes()).hexdigest()
+        lock.write_text(json.dumps({"repository": "ggml-org/llama.cpp", "tag": "b12084", "assets": {
+            "ubuntu-cuda-12.8-x64": {"file": path.name, "sha256": digest(path)},
+            "ubuntu-cuda-12.8-runtime-x64": {"file": runtime.name, "sha256": digest(runtime)}}}))
+        return path, runtime, lock
+
+    def build_cuda(self, archive, runtime, lock, out="cuda", plan_class="nvidia_cuda_8b"):
+        return bundle.build_cuda(archive, runtime, self.binary, COMMIT, self.dir / out, plan_class, self.deb,
+                                 lock_path=lock, libgomp_lock=self.gomp_lock)
+
+    def test_cuda_swaps_the_backend_and_adds_the_cuda_runtime(self):
+        archive, runtime, lock = self.cuda_archives(runtime_extra=["libcufft.so.11"])
+        release = self.build_cuda(archive, runtime, lock)
+        self.build_cuda(archive, runtime, lock, "again")
+        out = self.dir / "cuda"
+        for path in out.rglob("*"):
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (self.dir / "again" / path.relative_to(out)).read_bytes())
+        extra = {p.name for p in (out / "extra").iterdir()}
+        self.assertTrue(bundle.CUDA_REQUIRED <= extra)
+        self.assertNotIn("libggml-vulkan.so", extra)
+        # Only the three libraries llama.cpp's CUDA backend links come from the runtime archive.
+        self.assertNotIn("libcufft.so.11", extra)
+        self.assertEqual((out / "extra/libcublasLt.so.12").read_bytes(), b"libcublasLt.so.12" * 3)
+        self.assertEqual(release["release"], {"app": "usnm_qwen", "kind": "native", "platform": bundle.PLATFORM,
+                                              "plan_class": "nvidia_cuda_8b"})
+        self.assertEqual(release["runtime"]["file"], archive.name)
+        self.assertEqual(release["cuda_runtime"]["file"], runtime.name)
+        self.assertEqual(release["cuda_runtime"]["sha256"], hashlib.sha256(runtime.read_bytes()).hexdigest())
+        self.assertEqual(bundle.layout(release), (bundle.BINARY, bundle.CUDA_REQUIRED))
+        bundle.verify(out, out / "release.json")
+        # The plan class decides the layout: CUDA metadata under a Vulkan class, or a CUDA
+        # class without it, is refused rather than checked against the other layout.
+        relabelled = json.loads(json.dumps(release))
+        relabelled["release"]["plan_class"] = sorted(bundle.PLAN_CLASSES)[0]
+        with self.assertRaisesRegex(ValueError, "plan class and CUDA runtime"):
+            bundle.layout(relabelled)
+        del relabelled["cuda_runtime"]
+        relabelled["release"]["plan_class"] = "nvidia_cuda_8b"
+        with self.assertRaisesRegex(ValueError, "plan class and CUDA runtime"):
+            bundle.layout(relabelled)
+        self.assertEqual(bundle.release_args(out).count("--extra-file"), len(extra))
+
+    def test_cuda_refuses_wrong_inputs(self):
+        archive, runtime, lock = self.cuda_archives()
+        with self.assertRaisesRegex(ValueError, "not a Linux CUDA"):
+            self.build_cuda(archive, runtime, lock, plan_class="nvidia_vulkan_8b")
+        with self.assertRaisesRegex(ValueError, "not a Linux Vulkan"):
+            bundle.build(archive, self.binary, COMMIT, self.dir / "vulkan-path", "nvidia_cuda_8b", self.deb,
+                         lock_path=lock, libgomp_lock=self.gomp_lock)
+        with self.assertRaisesRegex(ValueError, "not the llama.lock-pinned cudart"):
+            self.build_cuda(archive, archive, lock, "swapped")
+        archive, runtime, lock = self.cuda_archives(skip={"libggml-cuda.so"})
+        with self.assertRaisesRegex(ValueError, "lacks libggml-cuda.so"):
+            self.build_cuda(archive, runtime, lock, "no-backend")
+        archive, runtime, lock = self.cuda_archives(runtime_skip={"libcublasLt.so.12"})
+        with self.assertRaisesRegex(ValueError, "lacks libcublasLt.so.12"):
+            self.build_cuda(archive, runtime, lock, "no-cublaslt")
+
 
 class WindowsBundle(unittest.TestCase):
     """build-windows (#1672): the pinned win-vulkan-x64 zip plus the Windows native CI artifact."""

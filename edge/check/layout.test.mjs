@@ -603,7 +603,7 @@ test("the first session waits for Turnstile's script even when window.turnstile 
   assert.equal(await session(), "s1");
 });
 
-test("the letter key puts the letters in question first, with their equivalents, and leaves the answer alone", () => {
+test("the letter key marks the letters in question, with their equivalents, and leaves the answer alone", () => {
   const start = appJs.indexOf("const KEY_FONTS"), end = appJs.indexOf("function renderKey(");
   assert.ok(start > 0 && end > start, "app.js no longer has the markers this test slices between");
   const make = (cfg) => new Function(`const cfg = ${JSON.stringify(cfg)};\n${scriptTextSource()}\n${appJs.slice(start, end)}\nreturn { disputed };`)().disputed;
@@ -616,8 +616,12 @@ test("the letter key puts the letters in question first, with their equivalents,
   assert.match(appJs, /setAttribute\("aria-expanded"/);
   assert.match(appJs, /JSON\.stringify\(\{ task: task\.id, choice, display: DISPLAY, font: fontState\(task\), names_shown: namesState\(task\) \}\)/);
   assert.match(appJs, /const DISPLAY = 2;/);
-  // a key may only name a bundled typeface
-  assert.match(appJs, /if \(KEY_FONTS\.includes\(map\.font\)\)/);
+  // a key may only name a bundled typeface, its map's or else the language's glyph_font
+  assert.match(appJs, /maps\.map\(\(m\) => m\.font\)\.find\(\(f\) => KEY_FONTS\.includes\(f\)\)/);
+  assert.match(appJs, /KEY_FONTS\.includes\(fontCfg\.glyph_font\)/);
+  // the per-task key and the paper's guide draw through one renderer, so every language shows the same lists and toggle
+  assert.match(appJs, /letterLists\(panel, \[map\], /);
+  assert.match(appJs, /letterLists\(panel, maps, /);
 });
 
 test("Neither matches puts the cursor in the suggestion box, and key 3 doesn't type into it", () => {
@@ -631,7 +635,8 @@ test("Neither matches puts the cursor in the suggestion box, and key 3 doesn't t
 
 test("the suggestion box offers fraction buttons that insert at the cursor and keep the box focused", () => {
   assert.match(appJs, /const INSERT_CHARS = \["½", "¼", "¾", "⅓", "⅔", "⅛", "⅜", "⅝", "⅞"\];/);
-  assert.match(appJs, /const chars = Array\.isArray\(cfg\.insert_chars\) \? cfg\.insert_chars : INSERT_CHARS;/);
+  // a set served inside another language's page without a list of its own (en-read on /en) takes the page's
+  assert.match(appJs, /const chars = Array\.isArray\(cfg\.insert_chars\) \? cfg\.insert_chars\s*: pageCfg && Array\.isArray\(pageCfg\.insert_chars\) \? pageCfg\.insert_chars : INSERT_CHARS;/);
   assert.match(appJs, /b\.addEventListener\("pointerdown", \(e\) => e\.preventDefault\(\)\);/, "the box keeps focus (and a phone its keyboard)");
   assert.match(appJs, /input\.setRangeText\(ch, at, to, "end"\);\s*suggestDraft = input\.value;/, "inserted at the cursor and kept through a re-render");
   // a save in flight locks the box, even one drawn again during it (letter names toggled)
@@ -703,7 +708,8 @@ test("the letter guide shows the mixed-up pairs, every letter A to Z, or both, b
   assert.match(appJs, /lists\.push\(\["abc", "Every letter, A to Z", sec\]\)/);
   assert.match(appJs, /want = new Set\(saved === "both" \? \["pairs", "abc"\] : \[saved === "abc" \? "abc" : "pairs"\]\)/, "a check box per list; the pairs alone at first");
   assert.match(appJs, /if \(!boxes\.some\(\(c\) => c\.checked\)\) cb\.checked = true;/, "one list always shows");
-  assert.match(appJs, /store\(GUIDEVIEW, boxes\.every\(\(c\) => c\.checked\) \? "both" : boxes\[0\]\.checked \? "pairs" : "abc"\)/, "the choice is kept");
+  assert.match(appJs, /const view = boxes\.every\(\(c\) => c\.checked\) \? "both" : boxes\[0\]\.checked \? "pairs" : "abc";\s*store\(GUIDEVIEW, view\);\s*showLists\(view\);/, "the choice is kept, and every open key and guide follows it");
+  assert.match(appJs, /el\.setAttribute\("aria-label", el\.dataset\.label \+ \(on \? ", a letter in question" : ""\)\)/, "a screen reader hears which letters are in question");
   const c = new Intl.Collator("de", { caseFirst: "lower" });
   assert.deepEqual(["B", "a", "s", "ä", "A", "S", "b"].sort(c.compare), ["a", "A", "ä", "b", "B", "s", "S"]);
 });

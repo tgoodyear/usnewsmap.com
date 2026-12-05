@@ -571,6 +571,7 @@ pub async fn prepare(
             unbundled: None,
             held: None,
             origin: None,
+            engine_failure: None,
         };
         validate(&child)?;
         child
@@ -772,6 +773,7 @@ mod tests {
             unbundled: None,
             held: None,
             origin: None,
+            engine_failure: None,
         };
         save(&root, &parent).unwrap();
         let parent_path = dir(&root, &parent.job.id).unwrap();
@@ -865,6 +867,22 @@ mod tests {
         assert!(prepare(&opts, &state, curated.as_ref(), reference.as_ref())
             .await
             .is_err());
+        // How the engine ended (#1869) is read and kept, and an unknown class is refused.
+        let mut with_failure = parent.clone();
+        with_failure.engine_failure = Some(usnm_ocr_worker::engine::EngineFailure {
+            class: "signal".into(),
+            exit_status: None,
+            signal: Some(11),
+            stderr_tail: Some("Segmentation fault".into()),
+        });
+        save(&root, &with_failure).unwrap();
+        assert_eq!(
+            crate::load(&root, &parent.job.id).unwrap().engine_failure,
+            with_failure.engine_failure
+        );
+        with_failure.engine_failure.as_mut().unwrap().class = "crashed".into();
+        save(&root, &with_failure).unwrap();
+        assert!(crate::load(&root, &parent.job.id).is_err());
         save(&root, &parent).unwrap();
         let partial = spool.join(format!("{}__file_text.txt", parent.job.workunit()));
         atomic(&partial, b"partial output").unwrap();
@@ -1423,6 +1441,7 @@ mod tests {
             unbundled: None,
             held: None,
             origin: None,
+            engine_failure: None,
         }
     }
 }

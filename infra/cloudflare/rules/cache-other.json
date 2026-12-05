@@ -1,0 +1,27 @@
+[
+  {
+    "ref": "5bbdd43246f846398aa509fd7357893b",
+    "description": "ocr.usnewsmap.com: cache the public OCR dashboard as its Cache-Control says, query strings ignored",
+    "expression": "(http.host eq \"ocr.usnewsmap.com\")",
+    "action": "set_cache_settings",
+    "action_parameters": {
+      "browser_ttl": {
+        "mode": "respect_origin"
+      },
+      "cache": true,
+      "cache_key": {
+        "custom_key": {
+          "query_string": {
+            "exclude": {
+              "all": true
+            }
+          }
+        }
+      },
+      "edge_ttl": {
+        "mode": "respect_origin"
+      }
+    },
+    "enabled": true
+  }
+]

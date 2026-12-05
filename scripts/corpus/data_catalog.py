@@ -105,7 +105,13 @@ MAX_BOINC_WINDOW_HOURS = 8784  # A leap year.
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin"}
+                       "bundle", "unbundled", "held", "origin", "engine_failure"}
+# How the engine ended a page that failed for good (#1869, EngineFailure in
+# crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
+# the stderr tail may name local paths and is never kept.
+BOINC_ENGINE_FAILURE_FIELDS = {"class", "exit_status", "signal", "stderr_tail"}
+BOINC_ENGINE_FAILURE_CLASSES = ("exit", "signal", "timeout", "memory", "no_output")
+BOINC_ENGINE_FAILURE_TAIL = 400
 BOINC_JOB_FIELDS = {"v", "id", "attempt", "retry_of", "message", "batch_version", "scan", "engine",
                     "lines"}
 BOINC_MESSAGE_FIELDS = {"v", "page", "batch", "language", "reason", "score", "queued_at"}
@@ -978,7 +984,15 @@ def check_boinc_run(p, page_id):
     sha(p["scan_sha256"])
     boinc_uint(p["scan_bytes"], 1, 10**12)
     if p["failure"] is not None:
-        obj(p["failure"], ("error_mask", "no_output_files"))
+        require(isinstance(p["failure"], dict) and {"error_mask", "no_output_files"} <= set(p["failure"])
+                <= {"error_mask", "no_output_files", "engine"}, "unexpected object fields")
+        if "engine" in p["failure"]:
+            engine_failure = p["failure"]["engine"]
+            obj(engine_failure, ("class", "exit_status", "signal"))
+            require(engine_failure["class"] in BOINC_ENGINE_FAILURE_CLASSES, "invalid BOINC engine failure class")
+            for key in ("exit_status", "signal"):
+                if engine_failure[key] is not None:
+                    boinc_uint(engine_failure[key], -2147483648, 2147483647)
         if p["failure"]["error_mask"] is not None:
             boinc_uint(p["failure"]["error_mask"], 0, 4294967295)
         require(type(p["failure"]["no_output_files"]) is bool, "invalid BOINC journal flag")
@@ -1131,6 +1145,17 @@ def adapt_boinc_record(record, job_dir_id, result=None):
         "failure": None if terminal is None else {
             "error_mask": terminal["error_mask"], "no_output_files": terminal["no_output_files"]},
         "has_error": record["error"] is not None, "result": None}
+    engine_failure = record.get("engine_failure")
+    if engine_failure is not None:
+        require(isinstance(engine_failure, dict) and {"class"} <= set(engine_failure)
+                <= BOINC_ENGINE_FAILURE_FIELDS, "unexpected BOINC engine failure fields")
+        tail = engine_failure.get("stderr_tail")
+        require(tail is None or (isinstance(tail, str) and len(tail) <= BOINC_ENGINE_FAILURE_TAIL),
+                "invalid BOINC engine failure tail")
+        # Only with the terminal record it explains; a record without one keeps its projection.
+        require(terminal is not None, "BOINC engine failure without a terminal failure")
+        projection["failure"]["engine"] = {key: engine_failure.get(key)
+                                           for key in ("class", "exit_status", "signal")}
     if projection["bundle"] is not None:
         projection["workunit"] = "usnm_ocrb_" + str(projection["bundle"])
     if result is not None:
@@ -2309,7 +2334,8 @@ kind=boinc_run has the page's loc:<doc_id> page_id and payload exactly the allow
 projection ingest-boinc-journal builds from one job of the BOINC bridge's journal (job_id,
 workunit, status = the bridge's stage, plan, attempt, retry_of, bundle, line_job, batch, reason,
 language, queued_at, batch_version, engine, scan_sha256, scan_bytes, held, failure, has_error,
-result). One row per source, page and job; the time is when the journal was read. It is not in
+result). failure gains engine (class, exit_status, signal) only when the record says how the
+engine ended (#1869); the engine's stderr is never kept. One row per source, page and job; the time is when the journal was read. It is not in
 the snapshot or in an engine run's counts; list with query boinc_run [--status S] [--page-id P].
 These statuses remain independent, per source and optional run_id; ok/selected NEVER
 implies accepted/imported/indexed. Event time, then lexicographic event_id breaks ties.

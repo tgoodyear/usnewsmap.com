@@ -148,8 +148,19 @@ def git(repo: Path, *args: str) -> str:
                           capture_output=True, text=True).stdout.strip()
 
 
+def require_cargo(test: unittest.TestCase) -> None:
+    """changes.sh asks cargo which crates a change reaches; without cargo it fails open and turns
+    every job on, so these cases would fail on every flag. Skip them where cargo is missing
+    (usually ~/.cargo/bin not on PATH), but never in CI, where the skip would hide them."""
+    if CARGO is None:
+        if os.environ.get("CI"):
+            raise AssertionError("cargo is not on PATH: changes.sh would fail open")
+        test.skipTest("cargo is not on PATH (try ~/.cargo/bin): changes.sh would fail open")
+
+
 class Quickwit(unittest.TestCase):
     def setUp(self):
+        require_cargo(self)
         self.tmp = Path(tempfile.mkdtemp())
         self.repo = self.tmp / "repo"
         subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(self.repo)], check=True)
@@ -344,6 +355,10 @@ class BoincPages(unittest.TestCase):
         self.change = lambda: self.touch("scripts/ocr-survey/transcription.py")
         o = self.outputs()
         self.assertEqual((o["contrib"], o["ocr_gold"]), ("true", "true"))
+
+    def test_the_registry_retry_helper_runs_the_contrib_jobs(self):
+        self.change = lambda: self.touch("scripts/ci/registry-retry.sh")
+        self.assertEqual(self.outputs()["contrib"], "true")
 
     def test_embedded_gold_lock_runs_rust_and_bridge_checks(self):
         self.change = lambda: self.touch("fixtures/ocr-gold/bundle-v1.lock.json")
@@ -774,12 +789,24 @@ class BuildInputs(unittest.TestCase):
 
     def test_the_native_build_runs_for_its_apt_base_and_the_script_that_reads_it(self):
         # The native build's apt base (#1683): its lock is under boinc/apps/native/, and the script
-        # that reads both locks starts the native build too (boinc-iris.yml isn't selector-gated).
-        for path in ["boinc/apps/native/base.lock", "scripts/ci/apt-base.sh"]:
+        # that reads the locks starts the native build too (boinc-iris.yml isn't selector-gated).
+        on = self.select("boinc/apps/native/base.lock")
+        self.assertIn("boinc_ocr_native", on)
+        self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+        # The script reads the Qwen and Surya locks as well, so it starts those builds too.
+        on = self.select("scripts/ci/apt-base.sh")
+        self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen", "boinc_surya"}, on)
+
+    def test_the_qwen_and_surya_builds_run_for_their_apt_bases(self):
+        # #1683: each lock is under the app's directory; the script that installs both apps' apt
+        # packages from the Ubuntu snapshot starts both builds and nothing else.
+        for path, want in [("boinc/apps/qwen/base.lock", {"boinc_qwen"}),
+                           ("boinc/apps/surya/base.lock", {"boinc_surya"}),
+                           ("boinc/apps/apt-ubuntu-snapshot.sh", {"boinc_qwen", "boinc_surya"})]:
             with self.subTest(path=path):
                 on = self.select(path)
-                self.assertIn("boinc_ocr_native", on)
-                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+                self.assertLessEqual(want, on)
+                self.assertFalse(on & {"boinc_worker", "boinc_ndlocr", "boinc_ocr_native", "image"}, on)
 
     def test_the_native_build_runs_for_the_windows_scripts(self):
         # The Windows job (#1779) builds Tesseract with its own script and smoke-tests with a
@@ -841,7 +868,7 @@ class BuildInputs(unittest.TestCase):
             (["crates/usnm-api/src/main.rs"], api),
             (["docker/Dockerfile.api"], api),
             (["crates/usnm-ingest/src/lib.rs"], ingest),
-            (["crates/usnm-ocr-route/src/lib.rs"], ingest),
+            (["crates/usnm-ocr-route/src/lib.rs"], ["api", "ingest"]),
             (["infra/quickwit-image.json"], ingest),
             (["docker/Dockerfile.ingest"], ingest),
             (["ocr/ja-ocr/jaocr.py"], ja_ocr),
@@ -946,7 +973,8 @@ class BuildInputs(unittest.TestCase):
     def test_the_queue_job_runs_for_its_crates_and_schemas_only(self):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
-                     "crates/usnm-state/src/lib.rs", "rust-toolchain.toml"]:
+                     "crates/usnm-state/src/lib.rs", "rust-toolchain.toml",
+                     "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs"]:
             with self.subTest(path=path):
                 self.assertIn("queue", self.select(path, event="pull_request"))
         # The queue's scripts are no crate's input, so they don't run the Rust job.
@@ -1019,6 +1047,7 @@ class BuildInputs(unittest.TestCase):
                      "boinc/scripts/test_amd_device_map.py",
                      "boinc/scripts/patch_amd_vulkan_identity.py", "boinc/scripts/build_amd_vulkan_runtime.ps1",
                      "boinc/scripts/qwen_vulkan_bundle.py", "boinc/scripts/test_qwen_vulkan_bundle.py",
+                     "boinc/scripts/qwen_variants.toml",
                      "boinc/infra/boinc/releases/prod-onprem-usnm_qwen-nvidia_vulkan_6gb_8b.json"]:
             with self.subTest(path=path):
                 self.assertIn("boinc_native", self.select(path))
@@ -1265,13 +1294,14 @@ class Wiring(unittest.TestCase):
         return re.compile(value[1]) if value[1] else self.pattern(value[2])
 
     def test_every_non_crate_path_of_a_workflow_is_a_selector_input(self):
+        require_cargo(self)  # without it, files the crates embed look like missing inputs
         for name, flag in GATED_WORKFLOWS.items():
             pattern = self.pattern(flag)
             for glob in workflow_paths(ROOT / ".github/workflows" / name):
                 if glob.startswith(("!", ".github/")) or glob in CLOSURE_GOVERNED:
                     continue
                 sample = glob.replace("**", "x/y").replace("*", "x")
-                if CARGO and any(glob_regex(glob).match(f) for f in embedded_files(*EMBED_ROOTS[name])):
+                if any(glob_regex(glob).match(f) for f in embedded_files(*EMBED_ROOTS[name])):
                     continue  # an embedded file: the selector finds it from the crates
                 with self.subTest(workflow=name, path=glob):
                     self.assertRegex(sample, pattern)
