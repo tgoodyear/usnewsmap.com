@@ -5490,7 +5490,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # restored from the archive has no bridge journal left, but may still have its row.
         require(settled(record) or job_id not in existing_jobs or
                 server.get(job_id, {}).get("stage") == "submitted",
-                "SQL/journal mismatch; reconcile existing work before any automatic submission")
+                f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
     selected = state.setdefault("selected", {})
     for page in owned:
         selected.setdefault(page, now)
@@ -6077,7 +6077,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     (native or len(to_submit) < submit_limit):
                 if not native:
                     require(job_id not in existing_jobs,
-                            "SQL/journal mismatch; reconcile existing work before any automatic submission")
+                            f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
                 to_submit.append(job_id)
         if native:
             # Each unit to one of the plan's hosts with room: its CPUs, at most pages_per_host,
@@ -6126,7 +6126,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             units = assign_native_hosts(to_submit, native_slots, outstanding, admits, limit=submit_limit)
             for job_id, _ in units:
                 require(job_id not in existing_jobs,
-                        "SQL/journal mismatch; reconcile existing work before any automatic submission")
+                        f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
             for job_id, host in units:
                 targets[job_id] = host
             persist()

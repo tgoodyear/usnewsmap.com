@@ -773,6 +773,24 @@ class SchedulerTests(unittest.TestCase):
                 self.assertEqual(self.fake.actions, [])
                 self.assertNotIn("selected", self.state)
 
+    def test_a_page_requested_again_under_the_job_id_of_its_failed_first_attempt_is_not_submitted(self):
+        # #2339: a first attempt's id leaves out the plan and the queue time, so a page given back
+        # and requested again can be exported under the id of the attempt that failed. BOINC still
+        # has that workunit and the bridge its failed journal.
+        job_id = "0" * 63 + "1"
+        self.fake.rows = [record(self.config["pages"][0]["page"], 1)]
+        self.fake.jobs = {job_id: {"stage": "failed", "spool": None}}
+        self.fake.extra_existing = {job_id}
+        with self.assertRaisesRegex(ValueError, f"SQL/journal mismatch for job {job_id}"):
+            self.tick()
+        self.assertEqual(self.fake.actions, [])
+        # With the workunit row gone and the bridge journal kept, the tick runs and still does
+        # not submit the job: the bridge's journal is past reservation.
+        self.fake.extra_existing = set()
+        self.tick()
+        self.assertFalse(any(action[0] == "submit" and job_id in str(action) for action in self.fake.actions))
+        self.assertEqual(self.fake.rows[0]["stage"], "reserved")
+
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]
         foreign = [record("foreign/page-1", 10), record("foreign/page-2", 11)]

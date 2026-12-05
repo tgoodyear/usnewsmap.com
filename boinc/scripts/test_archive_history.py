@@ -2268,6 +2268,91 @@ class StrandedRetryTests(ReconcileFixture):
         self.assertEqual(code, 0, receipt)
         self.assertEqual(self.jobs_in_container(), {job_id(50)})
 
+    def leave_two(self):
+        """Two pages the run leaves alone, each refused by a plan before it (#2339): a retry whose
+        child reached BOINC, and a page of the live plan that a third plan's journal is for."""
+        self.put_pair(22, 23)
+        self.bridge.write_text(self.bridge.read_text() + job_id(23) + "\n")
+        self.write_state(self.LIVE, {page_key(50): claim(50), page_key(60): claim(60)})
+        record = journal(60, page_key(60), "published", plan="native-feed-8")
+        self.container.put(f"dispatch/jobs/{job_id(60)}/record.json", json.dumps(record).encode(), time.time())
+
+    def test_pages_the_run_leaves_alone_may_stay_refused_when_counted(self):
+        self.leave_two()
+        before = self.snapshot()
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["found"], {"stranded-retry": 2})
+        self.assertEqual({plan: result["ok"] for plan, result in summary["owned_records"]["after"].items()},
+                         {self.DRAINING: False, self.LIVE: False})
+        left = summary["left_refusing"]
+        self.assertEqual((left["count"], left["pages"]), (2, [page_key(22), page_key(60)]))
+        self.assertTrue(all(result["ok"] for result in left["owned_records"].values()))
+        # Without the count nothing is applied, as before; nor with a count that is not the dry run's.
+        for (code, _, errors), message in (
+                (self.retry_apply(), "accept them with --expect-left-refusing"),
+                (self.retry_apply("--expect-left-refusing", "1"), "found 2 pages left refusing, not the 1 given")):
+            self.assertEqual(code, 1)
+            self.assertIn(message, errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+        code, receipt, _ = self.retry_apply("--expect-left-refusing", "2")
+        self.assertEqual(code, 0, receipt)
+        self.assertTrue(receipt["complete"])
+        self.assertEqual(self.jobs_in_container(), {job_id(n) for n in (22, 23, 50, 60)})
+        # The receipt keeps the whole check, which still fails, beside the one the run is judged on.
+        self.assertEqual({plan: result["ok"] for plan, result in receipt["owned_records"].items()},
+                         {self.DRAINING: False, self.LIVE: False})
+        self.assertEqual((receipt["left_refusing"]["count"], receipt["left_refusing"]["pages"]),
+                         (2, [page_key(22), page_key(60)]))
+        self.assertTrue(all(result["ok"] for result in receipt["left_refusing"]["owned_records"].values()))
+
+    def test_a_refusal_that_is_not_of_a_page_left_alone_still_stops_the_run(self):
+        self.leave_two()
+        # The live plan has a journal of its own for a page it holds no claim of.
+        record = journal(61, page_key(61), "reserved", plan=self.LIVE)
+        self.container.put(f"dispatch/jobs/{job_id(61)}/record.json", json.dumps(record).encode(), time.time())
+        before = self.snapshot()
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(summary["left_refusing"]["count"], 2)
+        self.assertFalse(summary["left_refusing"]["owned_records"][self.LIVE]["ok"])
+        code, _, errors = self.retry_apply("--expect-left-refusing", "2")
+        self.assertEqual(code, 1)
+        self.assertIn("would still refuse its journals afterwards", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_the_count_of_pages_left_refusing_is_for_this_kind_only(self):
+        before = self.snapshot()
+        code, _, errors = run(self.argv("--expect-left-refusing", "0"))
+        self.assertEqual(code, 1)
+        self.assertIn("--expect-left-refusing is for --kind stranded-retry only", errors[-1]["error"])
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_stopped_run_that_left_pages_refusing_resumes_with_the_same_count(self):
+        self.leave_two()
+        self.container.fail_deletes_after = 1
+        code, _, errors = self.retry_apply("--expect-left-refusing", "2")
+        self.assertEqual(code, 1)
+        self.container.fail_deletes_after = None
+        code, _, errors = self.retry_apply()
+        self.assertEqual(code, 1)
+        self.assertIn("resume it with --expect-left-refusing 2", errors[-1]["error"])
+        code, receipt, _ = self.retry_apply("--expect-left-refusing", "2")
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.jobs_in_container(), {job_id(n) for n in (22, 23, 50, 60)})
+
+    def test_a_dry_run_reports_each_first_attempt_for_a_later_request_of_the_page(self):
+        # Page 30's first attempt is not in the hand-off; page 20's has a journal on the bridge.
+        for name in [name for name in self.container.blobs if f"dispatch/jobs/{job_id(30)}/" in name]:
+            del self.container.blobs[name]
+        self.bridge.write_text(self.bridge.read_text() + job_id(20) + "\n")
+        code, summary, _ = run(self.retry_argv())
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["first_attempts"], [
+            {"page": page_key(20), "root": job_id(20), "image": IMAGE, "timeout_secs": None,
+             "bridge_journal": True, "same_image": [self.LIVE]},
+            {"page": page_key(30), "root": None, "first_parent": job_id(30)},
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
