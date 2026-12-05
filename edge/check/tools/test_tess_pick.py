@@ -250,15 +250,20 @@ class OursReadings(unittest.TestCase):
         open(path, "w").write("k\n")
         return path
 
-    def readings(self, crops):
+    def readings(self, crops, texts=QWEN8, extra=()):
         path = os.path.join(self.d, "qwen.jsonl")
         with open(path, "w") as f:
             for c in crops:
                 k = int(c["id"].rsplit("~", 1)[1])
-                if k in QWEN8:
-                    f.write(json.dumps({"crop_key": c["crop_key"], "text": QWEN8[k], "reader": "qwen",
+                if k in texts:
+                    f.write(json.dumps({"crop_key": c["crop_key"], "text": texts[k], "reader": "qwen",
                                         "build": "qwen3-vl-8b-q4km/q8b-cap/v3", "unit": "u1"}) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in extra)
         return path
+
+    def listed(self):
+        self.build("list", "--list-ours-crops", os.path.join(self.d, "crops.jsonl"))
+        return [json.loads(l) for l in open(os.path.join(self.d, "crops.jsonl"))]
 
     def test_crop_list_then_ours_readings(self):
         plain, rep1, _ = self.build("plain", "--per-page", "100")
@@ -299,10 +304,27 @@ class OursReadings(unittest.TestCase):
         self.assertEqual({k: rep[k] for k in counts}, counts)
         self.assertEqual({k: pg[k] for k in counts}, counts)
         self.assertEqual(rep["ours_reader"], "qwen")
+        self.assertEqual(rep["ours_rows_unmatched"], 0)
+
+    def test_bidi_controls_are_cleaned_before_the_checks(self):
+        # word 3 (LoC "sat") read as "sat" plus a left-to-right mark agrees with LoC once cleaned, as the task
+        # text would be; word 4 read as the mark alone is empty, not a task with a blank choice
+        texts = {**QWEN8, 3: "sat\u200e", 4: "\u200e"}
+        tasks, rep, _ = self.build("ours", "--per-page", "100", "--ours-readings", self.readings(self.listed(), texts))
+        self.assertEqual(sorted(int(t["id"].rsplit("~", 1)[1]) for t in tasks), [1, 7])
+        self.assertTrue(all(t["a"] and t["b"] and t["a"] != t["b"] for t in tasks))
+        counts = {"no_ours_reading": 0, "ours_agrees_loc": 2, "ours_left_out_empty": 1, "ours_candidates": 2}
+        self.assertEqual({k: rep[k] for k in counts}, counts)
+
+    def test_rows_matching_no_disputed_word_are_counted(self):
+        stray = {"crop_key": "0" * 64 + ".png", "text": "cat", "reader": "qwen"}
+        tasks, rep, _ = self.build("ours", "--per-page", "100",
+                                   "--ours-readings", self.readings(self.listed(), extra=[stray]))
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(rep["ours_rows_unmatched"], 1)
 
     def test_sampling_is_among_the_words_still_disputed(self):
-        self.build("list", "--list-ours-crops", os.path.join(self.d, "crops.jsonl"))
-        crops = [json.loads(l) for l in open(os.path.join(self.d, "crops.jsonl"))]
+        crops = self.listed()
         tasks, rep, pg = self.build("ours", "--per-page", "1", "--ours-readings", self.readings(crops))
         kept = ["it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~1", "it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~7"]
         self.assertEqual([t["id"] for t in tasks], [min(kept, key=lambda i: tp.en_pick.rank("2122", i))])

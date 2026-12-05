@@ -411,22 +411,25 @@ def load_ours(path: str) -> tuple:
     return reader, rows
 
 
-def use_ours(rows: list, ours: dict, reader: str, args, size: tuple, c: Counter) -> list:
+def use_ours(rows: list, ours: dict, reader: str, args, size: tuple, c: Counter, seen: set = None) -> list:
     """The candidates that are still disputed once `reader`'s reading of each word crop replaces Tesseract's as ours.
     A candidate is looked up by its word clip key (the key write_task would give it), so the reading is of the
     picture the task shows. Counts on `c`, by what happened to each candidate: no_ours_reading (no row: never falls
     back to Tesseract), ours_agrees_loc (no dispute left), ours_left_out_empty, ours_left_out_punctuation_only,
-    ours_left_out_several_words, and ours_candidates (kept)."""
+    ours_left_out_several_words, and ours_candidates (kept). The reading is cleaned as the task text is (bt.clean)
+    before any check, so a reading of bidi controls alone is empty. Every key looked up is added to `seen`."""
     for k in OURS_COUNTS:
         c[k] += 0
     out = []
     for r in rows:
         key = clip_keys(r, args, size)[2]
+        if seen is not None:
+            seen.add(key)
         got = ours.get(key)
         if got is None:
             c["no_ours_reading"] += 1
             continue
-        raw, nl = got["text"], r["norm"]["loc"]
+        raw, nl = bt.clean(got["text"]), r["norm"]["loc"]
         nq = normalise(raw)
         if not raw.strip():
             c["ours_left_out_empty"] += 1
@@ -441,7 +444,7 @@ def use_ours(rows: list, ours: dict, reader: str, args, size: tuple, c: Counter)
             c["ours_left_out_several_words"] += 1
             continue
         r = dict(r, norm=dict(r["norm"], **{reader: nq}), ours_crop_key=key,
-                 readings={reader: bt.clean(raw), "loc": r["loc"]},
+                 readings={reader: raw, "loc": r["loc"]},
                  ours={k: v for k, v in got.items() if k not in ("crop_key", "text")},
                  similarity=round(SequenceMatcher(None, nl, nq, autojunk=False).ratio(), 4))
         if "truth" in r:
@@ -662,7 +665,7 @@ def main(argv=None) -> None:
     root = args.root or os.path.dirname(os.path.abspath(args.pages))
     os.makedirs(args.out_dir, exist_ok=True)
     args.side_key = load_side_key(args)
-    stats, per_page = Counter(), []
+    stats, per_page, seen = Counter(), [], set()
     tasks = None
     if not args.no_clips and not args.list_ours_crops:
         tasks = open(os.path.join(args.out_dir, "tasks.jsonl"), "w", encoding="utf-8")
@@ -679,11 +682,17 @@ def main(argv=None) -> None:
             tess = parse_tsv(open(os.path.join(root, page["tsv"]), encoding="utf-8").read())
         rows, c = page_candidates(page, loc, tess, args, stats)
         if ours is not None:
-            rows = use_ours(rows, ours, reader, args, size, c)
+            rows = use_ours(rows, ours, reader, args, size, c, seen)
             stats.update({k: c[k] for k in OURS_COUNTS})
         all_rows[page["page"]] = rows
         per_page.append({"page": page["page"], "page_id": page.get("page_id"), "date": page["date"],
                          "damage_rate": page.get("damage_rate"), **dict(sorted(c.items()))})
+    if ours is not None:
+        # rows whose crop key matched no candidate: a readings file from another run, crop rule or page set
+        stats["ours_rows_unmatched"] = len(set(ours) - seen)
+        if stats["ours_rows_unmatched"]:
+            print(f"warning: {stats['ours_rows_unmatched']} of {len(ours)} --ours-readings rows matched no "
+                  "disputed word; is the file from this page set and crop rule?", file=sys.stderr)
     if args.list_ours_crops:
         with open(args.list_ours_crops, "w", encoding="utf-8") as f:
             for page in pages:
