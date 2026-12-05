@@ -65,6 +65,40 @@ normalised truth word), `truth_word` and `region`.
 
   python3 tess_pick.py --pages pages.jsonl --lang en-read --set tess-loc-v1 --language-config languages/en-read.json \
     --out-dir OUT [--seed 2122] [--per-page 6] [--min-iou 0.5] [--max-other 0.2] [--min-page-aligned 0.5]
+
+Another reader as ours (--ours-readings, #2309). The production canary
+(https://github.com/tgoodyear/usnewsmap.com/issues/2309#issuecomment-7439820365) found Qwen (qwen3-vl-8b-q4km, the
+q8b-cap engine block, prompt v3) reads English and Italian disputed words better than Tesseract. What that allows is
+narrow: for disputed words only (words where our Tesseract reading and LoC's disagree), a new set may put Qwen's
+reading of the word up as ours. It is not a full-page reader change, and the open it/pl `tess-loc-v1` and en-read
+sets are not changed. Qwen gives no word boxes, so Tesseract's boxes still do the alignment and choose the crop.
+Two runs with the same --pages, --root, --lang, --set and alignment and crop flags (--clip-band and its options):
+  1. --list-ours-crops FILE writes the word clip of every candidate (all of them, not only those --per-page would
+     sample) under OUT_DIR/clips and lists them in FILE, one JSON line each: {"crop_key", "id", "page"}. It writes
+     no tasks. The reader's job is made from FILE.
+  2. --ours-readings FILE takes the readings back, one JSON line per crop: {"crop_key": "<word clip key from 1>",
+     "text": "...", "reader": "qwen", "build": "...", ...}; every row names the same reader. Each candidate is looked
+     up by its word clip key, which is the clip its task shows, so the reader read exactly the task's picture. The
+     reading, normalised as above, then stands in for Tesseract's:
+       * no row for the candidate: no task, counted `no_ours_reading` (never Tesseract's reading instead);
+       * empty: no task, `ours_left_out_empty`; punctuation only: `ours_left_out_punctuation_only`; more than one
+         word: `ours_left_out_several_words`;
+       * equal to LoC's normalised reading: no dispute is left, no task, `ours_agrees_loc`;
+       * otherwise a candidate, counted `ours_candidates`, with `a_is`/`b_is` drawn from (reader, `loc`) by the
+         same side rule.
+     Sampling is then done per page among the `ours_candidates`, by the same sha256(seed:task id:rank) order.
+Denominators with --ours-readings (report.json in total, pages.jsonl per page): `disagree` and `candidates` are
+still Tesseract against LoC (before the reader's readings), and
+  candidates = no_ours_reading + ours_left_out_empty + ours_left_out_punctuation_only + ours_left_out_several_words
+               + ours_agrees_loc + ours_candidates.
+A task's `page_candidates` is its page's `ours_candidates` and `page_sampled` its page's `sampled`, so weights
+reach the words the reader and LoC still dispute. A word counted `ours_agrees_loc` has no task: an estimate over all
+of a page's Tesseract-LoC disagreements adds them as words where ours and LoC agree. The task's `private` also holds
+`tess_word_text` (Tesseract's raw reading), `normalised` with all three readings, `similarity` of the reader's and
+LoC's, `ours` (the readings file's row without crop_key and text: reader, build and any other provenance), and on a
+gold page `truth` named for the reader (`qwen`, `loc` or `neither`). --gold cannot be used with it. Task ids are
+<lang>/<set>/<page>~<LoC word>, so a new --set (e.g. `qwen-loc-v1`) gives ids and clip keys that differ from the
+Tesseract set's on the same pages.
 """
 import argparse
 import hashlib
@@ -286,9 +320,10 @@ def _in_box(words: list, box: list) -> list:
             if x0 <= w["box"][0] + w["box"][2] / 2 < x1 and y0 <= w["box"][1] + w["box"][3] / 2 < y1]
 
 
-def side(key, task_id: str) -> str:
-    """Which reading is `a`, fixed by the secret side key and the task id (as en_pick.side)."""
-    return READINGS[hashlib.sha256(f"{key}:{task_id}:side".encode()).digest()[0] & 1]
+def side(key, task_id: str, names: tuple = READINGS) -> str:
+    """Which reading is `a`, fixed by the secret side key and the task id (as en_pick.side). `names` is the pair of
+    side labels, ours first: (reader, "loc") with --ours-readings."""
+    return names[hashlib.sha256(f"{key}:{task_id}:side".encode()).digest()[0] & 1]
 
 
 def page_candidates(page: dict, loc: list, tess: list, args, stats: Counter) -> tuple:
@@ -346,6 +381,78 @@ def page_candidates(page: dict, loc: list, tess: list, args, stats: Counter) -> 
     c["candidates"] = len(rows)
     stats.update(c)
     return rows, c
+
+
+OURS_COUNTS = ("no_ours_reading", "ours_agrees_loc", "ours_left_out_empty", "ours_left_out_punctuation_only",
+               "ours_left_out_several_words", "ours_candidates")
+OURS_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+
+
+def load_ours(path: str) -> tuple:
+    """(reader, {word clip key: row}) from an --ours-readings file. Every row needs `crop_key`, `text` and `reader`,
+    and all rows must name the same reader; a crop key may appear once."""
+    reader, rows = None, {}
+    for n, row in enumerate(en_pick.read_jsonl(path), 1):
+        if not isinstance(row.get("crop_key"), str) or not isinstance(row.get("text"), str) \
+                or not isinstance(row.get("reader"), str):
+            raise SystemExit(f"--ours-readings {path}: row {n} needs crop_key, text and reader as strings")
+        if reader is None:
+            reader = row["reader"]
+            if not OURS_NAME.fullmatch(reader) or reader in READINGS:
+                raise SystemExit(f"--ours-readings {path}: reader {reader!r} must be a lowercase name other than "
+                                 "tesseract or loc")
+        elif row["reader"] != reader:
+            raise SystemExit(f"--ours-readings {path}: row {n} names reader {row['reader']!r}, not {reader!r}")
+        if row["crop_key"] in rows:
+            raise SystemExit(f"--ours-readings {path}: crop key {row['crop_key']} appears twice")
+        rows[row["crop_key"]] = row
+    if reader is None:
+        raise SystemExit(f"--ours-readings {path}: no readings")
+    return reader, rows
+
+
+def use_ours(rows: list, ours: dict, reader: str, args, size: tuple, c: Counter, seen: set = None) -> list:
+    """The candidates that are still disputed once `reader`'s reading of each word crop replaces Tesseract's as ours.
+    A candidate is looked up by its word clip key (the key write_task would give it), so the reading is of the
+    picture the task shows. Counts on `c`, by what happened to each candidate: no_ours_reading (no row: never falls
+    back to Tesseract), ours_agrees_loc (no dispute left), ours_left_out_empty, ours_left_out_punctuation_only,
+    ours_left_out_several_words, and ours_candidates (kept). The reading is cleaned as the task text is (bt.clean)
+    before any check, so a reading of bidi controls alone is empty. Every key looked up is added to `seen`."""
+    for k in OURS_COUNTS:
+        c[k] += 0
+    out = []
+    for r in rows:
+        key = clip_keys(r, args, size)[2]
+        if seen is not None:
+            seen.add(key)
+        got = ours.get(key)
+        if got is None:
+            c["no_ours_reading"] += 1
+            continue
+        raw, nl = bt.clean(got["text"]), r["norm"]["loc"]
+        nq = normalise(raw)
+        if not raw.strip():
+            c["ours_left_out_empty"] += 1
+            continue
+        if nq == nl:
+            c["ours_agrees_loc"] += 1
+            continue
+        if not nq:
+            c["ours_left_out_punctuation_only"] += 1
+            continue
+        if " " in nq:
+            c["ours_left_out_several_words"] += 1
+            continue
+        r = dict(r, norm=dict(r["norm"], **{reader: nq}), ours_crop_key=key,
+                 readings={reader: raw, "loc": r["loc"]},
+                 ours={k: v for k, v in got.items() if k not in ("crop_key", "text")},
+                 similarity=round(SequenceMatcher(None, nl, nq, autojunk=False).ratio(), 4))
+        if "truth" in r:
+            who = who_is_right(nl, nq, r["truth_word"])
+            r["truth"] = reader if who == "tesseract" else who
+        out.append(r)
+    c["ours_candidates"] = len(out)
+    return out
 
 
 def sample(rows: list, per_page: int, seed) -> list:
@@ -432,17 +539,27 @@ def word_geometry(r: dict, size: tuple, clip_band: bool, shrink: float):
     return [x, y, w, h], False
 
 
+def clip_keys(r: dict, args, size: tuple) -> tuple:
+    """([x, y, w, h] of the word crop, cut to the line or not, word clip key, line clip key) for a candidate."""
+    box, cut = word_geometry(r, size, getattr(args, "clip_band", False), getattr(args, "clip_shrink", 0.25))
+    prefix = f"{args.lang}/{args.set}"
+    stem = r["id"].split("/", 2)[2].replace("~", "_w") + (args.clip_suffix if cut else "")
+    return box, cut, f"{prefix}/words/{stem}.jpg", f"{prefix}/lines/{stem}.jpg"
+
+
+def write_word_clip(img, box: list, key: str, args, out_dir: str) -> None:
+    x, y, w, h = box
+    os.makedirs(os.path.dirname(os.path.join(out_dir, "clips", key)), exist_ok=True)
+    wimg, _ = en_pick.clip(img, [x, y, w, h], max(4, h // 4), max(3, h // 6))
+    wimg.save(os.path.join(out_dir, "clips", key), quality=args.quality)
+
+
 def write_task(r: dict, args, img, out_dir: str, f) -> bool:
     """Write one task and its clips; True when its word box was cut to the line (new clip keys, --clip-band)."""
     page = r["page"]
-    (x, y, w, h), cut = word_geometry(r, img.size, getattr(args, "clip_band", False), getattr(args, "clip_shrink", 0.25))
-    prefix = f"{args.lang}/{args.set}"
-    stem = r["id"].split("/", 2)[2].replace("~", "_w") + (args.clip_suffix if cut else "")
-    word_key, line_key = f"{prefix}/words/{stem}.jpg", f"{prefix}/lines/{stem}.jpg"
-    for k in (word_key, line_key):
-        os.makedirs(os.path.dirname(os.path.join(out_dir, "clips", k)), exist_ok=True)
-    wimg, _ = en_pick.clip(img, [x, y, w, h], max(4, h // 4), max(3, h // 6))
-    wimg.save(os.path.join(out_dir, "clips", word_key), quality=args.quality)
+    (x, y, w, h), cut, word_key, line_key = clip_keys(r, args, img.size)
+    os.makedirs(os.path.dirname(os.path.join(out_dir, "clips", line_key)), exist_ok=True)
+    write_word_clip(img, [x, y, w, h], word_key, args, out_dir)
     lx0, ly0, lx1, ly1 = r["line_box"]
     lb = union([lx0, ly0, lx1 - lx0, ly1 - ly0], [x, y, w, h])
     limg, (cx0, cy0, cx1, cy1) = en_pick.clip(img, lb, max(6, int(h // 2)), max(4, int(h // 3)))
@@ -450,9 +567,12 @@ def write_task(r: dict, args, img, out_dir: str, f) -> bool:
         limg = limg.resize((MAX_LINE_WIDTH, max(1, round(limg.size[1] * MAX_LINE_WIDTH / limg.size[0]))))
     limg.save(os.path.join(out_dir, "clips", line_key), quality=args.quality)
     cw, ch = cx1 - cx0, cy1 - cy0
-    a_is = side(args.side_key, r["id"])
-    b_is = READINGS[1 - READINGS.index(a_is)]
-    a, b = r[a_is], r[b_is]
+    names, texts = READINGS, r
+    if "readings" in r:  # --ours-readings: another reader's reading of this crop is ours
+        names, texts = tuple(r["readings"]), r["readings"]
+    a_is = side(args.side_key, r["id"], names)
+    b_is = names[1 - names.index(a_is)]
+    a, b = texts[a_is], texts[b_is]
     ad, bd = bt.letter_diff(a, b, {})
     private = {"a_is": a_is, "b_is": b_is, "iou": r["iou"], "loc_word": r["i"], "other_cover": r["other"],
                "page_candidates": r["page_candidates"], "page_id": page.get("page_id"), "page_sampled": r["page_sampled"],
@@ -461,6 +581,8 @@ def write_task(r: dict, args, img, out_dir: str, f) -> bool:
                "tess_conf": r["conf"], "tess_word": r["j"]}
     if "truth" in r:
         private.update(region=r["region"], truth=r["truth"], truth_word=r["truth_word"])
+    if "readings" in r:
+        private.update(tess_word_text=r["tesseract"], ours=r["ours"])
     f.write(json.dumps({
         "id": r["id"], "lang": args.lang, "set": args.set, "page": page["page"], "source": page.get("source"),
         "label": page.get("label"), "line": line_key, "word": word_key,
@@ -524,16 +646,29 @@ def main(argv=None) -> None:
     ap.add_argument("--clip-shrink", type=float, default=0.25)
     ap.add_argument("--clip-suffix", default="_b")
     ap.add_argument("--no-clips", action="store_true", help="count only: write the reports and no tasks or images")
+    ap.add_argument("--list-ours-crops", metavar="FILE", help="write the word clip of every candidate (not only the "
+                    "sampled ones) and list them in FILE (JSON lines: crop_key, id, page), for another reader to read; "
+                    "writes no tasks")
+    ap.add_argument("--ours-readings", metavar="FILE", help="JSON lines {crop_key, text, reader, ...}: another "
+                    "reader's reading of each candidate's word clip replaces Tesseract's as ours (#2309); a candidate "
+                    "without one gets no task")
     ap.add_argument("--quality", type=int, default=85)
     args = ap.parse_args(argv)
+    if args.ours_readings and (args.gold or args.list_ours_crops):
+        ap.error("--ours-readings cannot be used with --gold or --list-ours-crops")
+    if args.list_ours_crops and args.no_clips:
+        ap.error("--list-ours-crops writes clips; it cannot be used with --no-clips")
+    reader, ours = load_ours(args.ours_readings) if args.ours_readings else (None, None)
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None  # newspaper scans are large
 
     root = args.root or os.path.dirname(os.path.abspath(args.pages))
     os.makedirs(args.out_dir, exist_ok=True)
     args.side_key = load_side_key(args)
-    stats, per_page = Counter(), []
-    tasks = open(os.path.join(args.out_dir, "tasks.jsonl"), "w", encoding="utf-8") if not args.no_clips else None
+    stats, per_page, seen = Counter(), [], set()
+    tasks = None
+    if not args.no_clips and not args.list_ours_crops:
+        tasks = open(os.path.join(args.out_dir, "tasks.jsonl"), "w", encoding="utf-8")
     pages, all_rows = en_pick.read_jsonl(args.pages), {}
     for page in pages:
         stats["pages"] += 1
@@ -546,9 +681,30 @@ def main(argv=None) -> None:
         else:
             tess = parse_tsv(open(os.path.join(root, page["tsv"]), encoding="utf-8").read())
         rows, c = page_candidates(page, loc, tess, args, stats)
+        if ours is not None:
+            rows = use_ours(rows, ours, reader, args, size, c, seen)
+            stats.update({k: c[k] for k in OURS_COUNTS})
         all_rows[page["page"]] = rows
         per_page.append({"page": page["page"], "page_id": page.get("page_id"), "date": page["date"],
                          "damage_rate": page.get("damage_rate"), **dict(sorted(c.items()))})
+    if ours is not None:
+        # rows whose crop key matched no candidate: a readings file from another run, crop rule or page set
+        stats["ours_rows_unmatched"] = len(set(ours) - seen)
+        if stats["ours_rows_unmatched"]:
+            print(f"warning: {stats['ours_rows_unmatched']} of {len(ours)} --ours-readings rows matched no "
+                  "disputed word; is the file from this page set and crop rule?", file=sys.stderr)
+    if args.list_ours_crops:
+        with open(args.list_ours_crops, "w", encoding="utf-8") as f:
+            for page in pages:
+                rows = sorted(all_rows.get(page["page"], []), key=lambda r: r["id"])
+                if not rows:
+                    continue
+                img = Image.open(os.path.join(root, page["image"])).convert("L")
+                for r in rows:
+                    box, _, key, _ = clip_keys(r, args, img.size)
+                    write_word_clip(img, box, key, args, args.out_dir)
+                    f.write(json.dumps({"crop_key": key, "id": r["id"], "page": page["page"]}) + "\n")
+                    stats["ours_crops_listed"] += 1
     if args.gold:
         picked_by_page = gold_sample(all_rows, parse_quota(args.gold), args.seed)
     else:
@@ -576,6 +732,8 @@ def main(argv=None) -> None:
         for p in per_page:
             f.write(json.dumps(p) + "\n")
     rep = summary(stats, per_page)
+    if reader:
+        rep["ours_reader"] = reader
     with open(os.path.join(args.out_dir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, indent=1)
     print(json.dumps(rep, indent=1))
