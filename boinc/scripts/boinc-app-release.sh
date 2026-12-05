@@ -62,7 +62,7 @@ usage() {
   echo "usage: boinc/scripts/boinc-app-release.sh --env <prod|dev> --app <usnm_ndlocr|usnm_ocr|usnm_assess|usnm_gold|usnm_quality|usnm_surya|usnm_qwen|usnm_qwen_train|usnm_iris|usnm_ocr_native|usnm_gold_native> --version <N.M> --signing-host HOST [--kind container|native] [--binary FILE [--binary-sha256 HEX] [--extra-file LOGICAL=PATH ...] | --build-dir DIR] [--plan-class CLASS] [--worker-image ghcr.io/tgoodyear/usnm-boinc-worker@sha256:...] [--platform PLATFORM [--wrapper FILE --wrapper-sha256 HEX --wrapper-source-pin FILE]] [--signing-key-dir DIR] [--signing-dataset DATASET | --signing-key-file FILE] [--onprem-host HOST --onprem-ct ID] [--prepare-only] [--acceptance-config FILE --acceptance-evidence FILE [--coordination-claim URL]] [--hold | --outrank-pinned] [--what-if]" >&2
   exit 2
 }
-ENV_NAME="" APP="" VERSION="" SIGNING_HOST="" KIND=container PLAN_CLASS="" PLAN_CLASS_SET=false WORKER_OVERRIDE="" KEY_DIR=/usbbak/signing/boinc KEY_DATASET=usbbak/signing KEY_FILE="" KEY_DIR_SET=false KEY_DATASET_SET=false WHAT_IF=false PREPARE_ONLY=false
+ENV_NAME="" APP="" VERSION="" SIGNING_HOST="" KIND=container PLAN_CLASS="" PLAN_CLASS_SET=false WORKER_OVERRIDE="" KEY_DIR=/cold/signing/boinc KEY_DATASET=cold/signing KEY_FILE="" KEY_DIR_SET=false KEY_DATASET_SET=false WHAT_IF=false PREPARE_ONLY=false
 PLATFORM=x86_64-pc-linux-gnu WRAPPER="" WRAPPER_SHA="" WRAPPER_PIN="" BINARY="" BINARY_SHA="" BUILD_DIR=""
 ACCEPTANCE_CONFIG="" ACCEPTANCE_EVIDENCE="" COORDINATION_CLAIM="" ONPREM_HOST="" ONPREM_CT=""
 ONPREM_MANIFEST="" ARTIFACT_RECEIPT="" HOLD=false OUTRANK_PINNED=false
@@ -174,7 +174,7 @@ esac
 [[ $KEY_DATASET =~ ^[A-Za-z0-9/._-]+$ ]] || die "--signing-dataset must be a ZFS dataset name"
 # --signing-key-file: the operator-authorized fallback (docs/boinc/apps/app-release.md, "Operator-
 # authorized Key Vault signing"): the private key in a root-only tmpfs file on the signing host
-# instead of the unlocked usbbak/signing dataset. It replaces the dataset, never adds to it.
+# instead of the unlocked cold/signing dataset. It replaces the dataset, never adds to it.
 if [ -n "$KEY_FILE" ]; then
   ! $KEY_DIR_SET && ! $KEY_DATASET_SET ||
     die "--signing-key-file replaces --signing-key-dir and --signing-dataset; give one or the other"

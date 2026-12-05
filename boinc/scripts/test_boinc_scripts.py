@@ -1268,7 +1268,7 @@ class AppReleaseArgs(unittest.TestCase):
 
 
 class AppReleaseSigningKeyFile(unittest.TestCase):
-    """--signing-key-file, the operator-authorized fallback to the usbbak/signing dataset."""
+    """--signing-key-file, the operator-authorized fallback to the cold/signing dataset."""
 
     def script(self):
         return Path(APP_RELEASE_SCRIPT).read_text()
@@ -1280,7 +1280,7 @@ class AppReleaseSigningKeyFile(unittest.TestCase):
             cwd=ROOT, capture_output=True, text=True)
 
     def test_the_key_file_replaces_the_dataset_and_key_dir(self):
-        for other in (["--signing-dataset", "usbbak/signing"], ["--signing-key-dir", "/usbbak/signing/boinc"]):
+        for other in (["--signing-dataset", "cold/signing"], ["--signing-key-dir", "/cold/signing/boinc"]):
             with self.subTest(other=other):
                 r = self.run_release("--signing-key-file", "/dev/shm/k/code_sign_private", *other)
                 self.assertEqual(r.returncode, 1)
@@ -1288,7 +1288,7 @@ class AppReleaseSigningKeyFile(unittest.TestCase):
 
     def test_the_key_file_must_be_under_dev_shm_or_run(self):
         for path in ("/tmp/code_sign_private", "relative/key", "/dev/shm/../etc/key", "/run/k/../../root/key",
-                     "/usbbak/signing/boinc/code_sign_private"):
+                     "/cold/signing/boinc/code_sign_private"):
             with self.subTest(path=path):
                 r = self.run_release("--signing-key-file", path)
                 self.assertEqual(r.returncode, 1)
