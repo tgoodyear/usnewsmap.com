@@ -34,6 +34,8 @@ Three steps, each on the host that holds its stores, in this order for every bat
             --kind stranded-retry, alone, gives back reviewed retries journaled under a plan
             that has no claim of their page (#1981): the reserved child that never reached BOINC
             and the failed parents written back beside it. No state entry is involved.
+            --expect-left-refusing N lets that kind apply while pages it leaves alone, which
+            a plan refused before as well, are still refused afterwards (#2339).
 
 Each step writes an intent file before it changes anything and a receipt when it is done, so
 a step stopped half way is resumed by running it again with the same arguments.
@@ -1409,6 +1411,39 @@ def stranded_retries(scheduler, plan, blobs, records, bridge):
     return {STRANDED_RETRY: found}, {reason: sorted(pages) for reason, pages in sorted(skipped.items())}
 
 
+def apart_from(records, pages):
+    """The journals of every page but `pages`."""
+    pages = set(pages)
+    return [record for record in records if record["job"]["message"]["page"] not in pages]
+
+
+def first_attempts(plans, target, chosen, records, bridge):
+    """Each given-back page's first attempt, for whoever requests the page again (#2339). A first
+    attempt's job id leaves out the plan and the queue time, so a plan with the same engine
+    (image and page deadline among it) builds that id again for the same page, batch version
+    and scan, and BOINC keeps the failed workunit of that name. `same_image` names the other
+    plans given whose image is the first attempt's: a different image is a different id.
+    `root` is None where the first attempt's journal is not in the hand-off (`first_parent` is
+    then the job the earliest journal here retried)."""
+    by_id = {record["job"]["id"]: record for record in records}
+    out = []
+    for item in chosen:
+        lineage_records = [by_id[job] for job in item["jobs"]]
+        roots = [record for record in lineage_records if not record.get("retry")]
+        if not roots:
+            parents = sorted({record["retry"].get("previous_job") for record in lineage_records}
+                             - set(item["jobs"]) - {None})
+            out.append({"page": item["page"], "root": None, "first_parent": parents[0] if parents else None})
+            continue
+        job = roots[0]["job"]
+        engine = job.get("engine", {})
+        out.append({"page": item["page"], "root": job["id"], "image": engine.get("image"),
+                    "timeout_secs": engine.get("timeout_secs"), "bridge_journal": job["id"] in bridge,
+                    "same_image": sorted(plan.name for plan in plans
+                                         if plan is not target and plan.config.get("image") == engine.get("image"))})
+    return out
+
+
 def plan_reconcile(scheduler, target, plans, container, bridge, args):
     """The manifest of what reconcile moves out of the draining plan, and a summary with every
     plan's owned_records before and after."""
@@ -1416,11 +1451,15 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
     records = read_records(container, blobs)
     if args.kinds == [STRANDED_RETRY]:
         found, skipped = stranded_retries(scheduler, target, blobs, records, bridge)
+        # Every page the plan has a journal of and no claim of, before --page narrows the lists.
+        unclaimed = {item["page"] for item in found[STRANDED_RETRY]} | {
+            page for pages in skipped.values() for page in pages}
         other = sorted(set(args.page or []) - {item["page"] for item in found[STRANDED_RETRY]})
         require(not other, f"not a reserved retry child outside {target.name}'s allocation that never reached "
                            f"BOINC: {other[:5]}; nothing was changed")
     else:
         found, skipped = stranded(scheduler, target, blobs, records, bridge, args.kinds)
+        unclaimed = None
     only = set(args.page or [])
     if only:
         found = {kind: [item for item in items if item["page"] in only] for kind, items in found.items()}
@@ -1481,6 +1520,17 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
         "owned_records": {"before": ownership(scheduler, plans, records),
                           "after": ownership(scheduler, plans, remaining, after_states)},
     }
+    if unclaimed is not None:
+        # The pages this kind leaves alone that a plan refuses afterwards (#2339): the plan's other
+        # unclaimed journals, and pages two plans collide on. The run changes nothing of them, so
+        # each was refused before as well. The run's own pages are never among them.
+        left = sorted((unclaimed | {item["page"] for item in after_collisions})
+                      - {item["page"] for item in chosen})
+        manifest["left_pages"] = left
+        summary["left_refusing"] = {
+            "count": len(left), "pages": left[:RECONCILE_LISTED],
+            "owned_records": ownership(scheduler, plans, apart_from(remaining, left), after_states)}
+        summary["first_attempts"] = first_attempts(plans, target, chosen, records, bridge)[:RECONCILE_LISTED]
     if args.confirm_collision_only:
         # All or nothing: a named page the kind filter or the finders left out is refused too,
         # not silently dropped while the others are applied.
@@ -1493,7 +1543,8 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
 def projected_ownership(scheduler, plans, target, manifest, container):
     """ownership() on the journals and states as a planned run leaves them, from wherever a
     stopped run got to: the run's state entries out of the draining plan's state (if still
-    there) and its jobs out of the hand-off."""
+    there) and its jobs out of the hand-off. The pages the run was planned to leave refusing
+    (`left_pages`, #2339) are left out."""
     entries = manifest["state"]
     state = target.state
     if any(name in state.get(key, {}) for key in STATE_KEYS for name in entries[key]):
@@ -1501,7 +1552,7 @@ def projected_ownership(scheduler, plans, target, manifest, container):
     gone = set(manifest["jobs"])
     records = [record for record in read_records(container, list_job_blobs(container))
                if record["job"]["id"] not in gone]
-    return ownership(scheduler, plans, records, {target.name: state})
+    return ownership(scheduler, plans, apart_from(records, manifest.get("left_pages", [])), {target.name: state})
 
 
 def reconcile_dirs(archive):
@@ -1551,6 +1602,8 @@ def reconcile(args):
             f"--kind {STRANDED_RETRY} is given alone: it gives back pages the plan has no claim of")
     require(not retries_only or not args.confirm_collision_only,
             f"--kind {STRANDED_RETRY} needs --confirm-plan-draining, not --confirm-collision-only")
+    require(retries_only or args.expect_left_refusing is None,
+            f"--expect-left-refusing is for --kind {STRANDED_RETRY} only")
 
     def require_claimed():
         claims = set(target.state.get("claims", {}))
@@ -1636,6 +1689,10 @@ def reconcile(args):
                                        f"bridge journal (first: {submitted[:1]}); stop and reconcile by hand")
             # The same plans, under their locks, and every one still accepts the journals and
             # its state as the run leaves them: checked again before anything more is changed.
+            left = manifest.get("left_pages", [])
+            require(not left or args.expect_left_refusing == len(left),
+                    f"reconcile run {batch.name} was planned leaving {len(left)} pages refusing; resume it "
+                    f"with --expect-left-refusing {len(left)}")
             given = {plan.name: scheduler.digest(plan.config) for plan in plans}
             require(manifest.get("checked_plan_digests") == given,
                     f"reconcile run {batch.name} was planned checking {sorted(manifest.get('checked_plan_digests') or {})}; "
@@ -1689,7 +1746,21 @@ def reconcile(args):
                         f"is for; not such: {summary['not_collisions'][:5]}")
             refused = {name: result["error"] for name, result in summary["owned_records"]["after"].items()
                        if not result["ok"]}
-            require(not refused, f"a plan would still refuse its journals afterwards: {refused}")
+            hint = ""
+            if retries_only:
+                # Asked for by count (#2339): the refusals that stay are then only those of pages
+                # the run leaves alone, and every plan must accept everything else.
+                left = summary["left_refusing"]
+                if args.expect_left_refusing is not None:
+                    require(left["count"] == args.expect_left_refusing,
+                            f"found {left['count']} pages left refusing, not the {args.expect_left_refusing} "
+                            "given; dry-run again and check")
+                    refused = {name: result["error"] for name, result in left["owned_records"].items()
+                               if not result["ok"]}
+                elif refused and left["count"]:
+                    hint = (f"; the dry run lists {left['count']} pages this run leaves alone under "
+                            "left_refusing: settle them first, or accept them with --expect-left-refusing")
+            require(not refused, f"a plan would still refuse its journals afterwards: {refused}{hint}")
             if not manifest["pages"]:
                 emit({"event": "boinc_archive_reconcile", "schema_version": SCHEMA_VERSION, "apply": True,
                       "run": None, "message": "nothing to reconcile", **summary})
@@ -1711,6 +1782,9 @@ def reconcile(args):
         blobs = list_job_blobs(container)
         records = read_records(container, blobs)
         after = ownership(scheduler, plans, records)
+        left = manifest.get("left_pages", [])
+        # With pages left refusing by plan (#2339), the run is judged on everything else.
+        judged = ownership(scheduler, plans, apart_from(records, left)) if left else after
         receipt = {
             "schema_version": SCHEMA_VERSION, "step": "reconcile", "run": batch.name, "complete": True,
             "finished_at": int(time.time()), "manifest_sha256": manifest_sha, "plan": target.name,
@@ -1722,11 +1796,13 @@ def reconcile(args):
                       "state_sha256": sha256_file(target.state_path),
                       **{f"state_{key}": value for key, value in state_counts(target.state).items()}},
             "owned_records": after, "collisions": len(collisions(plans, records)),
+            **({"left_refusing": {"count": len(left), "pages": left[:RECONCILE_LISTED],
+                                  "owned_records": judged}} if left else {}),
             "controller": controller_result, "handoff": handoff_result,
         }
         write_json(batch / "receipts/reconcile.json", receipt)
     emit({"event": "boinc_archive_reconcile", "apply": True, **receipt})
-    return 0 if all(result["ok"] for result in after.values()) else 1
+    return 0 if all(result["ok"] for result in judged.values()) else 1
 
 
 
@@ -2314,6 +2390,9 @@ def main(argv=None):
     for kind in RECONCILE_KINDS + (STRANDED_RETRY,):
         five.add_argument(f"--expect-{kind}", type=int, metavar="N",
                           help=f"the dry run's count of {kind} pages (required with --apply)")
+    five.add_argument("--expect-left-refusing", type=int, metavar="N",
+                      help=f"with --kind {STRANDED_RETRY}: the dry run's left_refusing.count, to apply while "
+                           "those pages, which the run leaves alone, are still refused afterwards")
     five.add_argument("--page", action="append",
                       help="restrict reconcile to this page (repeatable; every page must be claimed by the plan, "
                            f"or with --kind {STRANDED_RETRY} by no claim of it)")
