@@ -36,7 +36,7 @@
 //! inventory with no held scan, fails the publish rather than writing an
 //! empty or partial list. `--scans-root` still filters the result when set.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -306,47 +306,98 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
     Ok((pages, rows, skipped))
 }
 
-/// How many threads stat the scans.
+/// How many threads list the issue directories.
 const STAT_THREADS: usize = 16;
 
-/// Whether the page's scan is a file under `root`, in either set and
-/// either format, with its `.json` sidecar: what `push-boinc-scan.sh`
-/// needs to push it. The scan itself must not be a symlink; symlinked
-/// batch directories are followed. Only "not found" counts as absent; any other stat error is returned, so an
-/// unreadable directory never drops pages from the list.
-fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
-    let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
-        return Ok(false);
+/// An issue directory's name under a set: batch, LCCN, date, edition.
+type IssueDir = (String, String, String, u16);
+
+/// What an issue directory under one set holds: each entry's name and
+/// type, from one listing (no stat per scan). Not found is empty; any
+/// other error is returned, so an unreadable directory never drops pages.
+fn list_issue(dir: &Path) -> std::io::Result<HashMap<String, std::fs::FileType>> {
+    let mut names = HashMap::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("list {}: {e}", dir.display()),
+            ))
+        }
     };
-    let date = key.date.format("%Y-%m-%d").to_string();
-    for set in [Set::Keep, Set::Buffer] {
-        let dir = root
-            .join(set.dir())
-            .join(&p.batch)
-            .join(&key.lccn)
-            .join(&date)
-            .join(key.edition.to_string());
-        for f in [ScanFormat::Jp2, ScanFormat::Jpeg] {
-            let path = dir.join(format!("{}.{}", key.seq, f.ext()));
-            match std::fs::symlink_metadata(&path) {
-                Ok(m)
-                    if m.is_file()
-                        && is_file(&path.with_extension(format!("{}.json", f.ext())))? =>
-                {
-                    return Ok(true)
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(std::io::Error::new(
-                        e.kind(),
-                        format!("stat {}: {e}", path.display()),
-                    ))
-                }
-            }
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", dir.display())))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        // From the directory entry; only stats when the file system
+        // doesn't give the type.
+        let kind = entry
+            .file_type()
+            .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", dir.display())))?;
+        names.insert(name, kind);
+    }
+    Ok(names)
+}
+
+/// Whether the listing of `dir` holds `<seq>.<ext>` as a file (not a
+/// symlink) with its `<seq>.<ext>.json` sidecar as a file (a symlinked
+/// sidecar is followed): what `push-boinc-scan.sh` needs to push it.
+fn scan_in(
+    dir: &Path,
+    names: &HashMap<String, std::fs::FileType>,
+    seq: u16,
+) -> std::io::Result<bool> {
+    for f in [ScanFormat::Jp2, ScanFormat::Jpeg] {
+        let scan = format!("{seq}.{}", f.ext());
+        if !names.get(&scan).is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let sidecar = format!("{scan}.json");
+        match names.get(&sidecar) {
+            Some(t) if t.is_file() => return Ok(true),
+            Some(t) if t.is_symlink() && is_file(&dir.join(&sidecar))? => return Ok(true),
+            _ => {}
         }
     }
     Ok(false)
+}
+
+/// The pages of one issue whose scan is on disk, in either set and either
+/// format, with its sidecar. Symlinked batch directories are followed.
+fn issue_on_disk(
+    root: &Path,
+    issue: &IssueDir,
+    pages: &[(Fetched, u16)],
+) -> std::io::Result<Vec<Fetched>> {
+    let (batch, lccn, date, edition) = issue;
+    let mut kept = Vec::new();
+    let mut left: Vec<&(Fetched, u16)> = pages.iter().collect();
+    for set in [Set::Keep, Set::Buffer] {
+        if left.is_empty() {
+            break;
+        }
+        let dir = root
+            .join(set.dir())
+            .join(batch)
+            .join(lccn)
+            .join(date)
+            .join(edition.to_string());
+        let names = list_issue(&dir)?;
+        let mut still = Vec::new();
+        for page in left {
+            if scan_in(&dir, &names, page.1)? {
+                kept.push(page.0.clone());
+            } else {
+                still.push(page);
+            }
+        }
+        left = still;
+    }
+    Ok(kept)
 }
 
 /// Whether `path` is a file (following a symlink); "not found" is false and
@@ -375,19 +426,31 @@ fn keep_on_disk(root: &Path, pages: HashSet<Fetched>) -> anyhow::Result<(HashSet
             root.display()
         );
     }
-    let all: Vec<Fetched> = pages.into_iter().collect();
-    let total = all.len();
-    let chunk = total.div_ceil(STAT_THREADS).max(1);
+    let total = pages.len();
+    // One listing per issue directory and set, not a stat per scan.
+    let mut issues: HashMap<IssueDir, Vec<(Fetched, u16)>> = HashMap::new();
+    for p in pages {
+        let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
+            continue;
+        };
+        let dir = (
+            p.batch.clone(),
+            key.lccn.clone(),
+            key.date.format("%Y-%m-%d").to_string(),
+            key.edition,
+        );
+        issues.entry(dir).or_default().push((p, key.seq));
+    }
+    let issues: Vec<(IssueDir, Vec<(Fetched, u16)>)> = issues.into_iter().collect();
+    let chunk = issues.len().div_ceil(STAT_THREADS).max(1);
     let kept: HashSet<Fetched> = std::thread::scope(|s| {
-        let handles: Vec<_> = all
+        let handles: Vec<_> = issues
             .chunks(chunk)
             .map(|c| {
                 s.spawn(move || -> std::io::Result<Vec<Fetched>> {
                     let mut kept = Vec::new();
-                    for p in c {
-                        if on_disk(root, p)? {
-                            kept.push(p.clone());
-                        }
+                    for (issue, pages) in c {
+                        kept.extend(issue_on_disk(root, issue, pages)?);
                     }
                     Ok(kept)
                 })
@@ -395,7 +458,7 @@ fn keep_on_disk(root: &Path, pages: HashSet<Fetched>) -> anyhow::Result<(HashSet
             .collect();
         let mut kept = HashSet::new();
         for h in handles {
-            kept.extend(h.join().expect("a stat thread panicked")?);
+            kept.extend(h.join().expect("a listing thread panicked")?);
         }
         Ok::<_, std::io::Error>(kept)
     })
@@ -752,5 +815,53 @@ mod tests {
             ..opts
         };
         assert!(publish(out.as_ref(), &opts).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_scan_is_left_out_but_symlinked_dirs_and_sidecars_are_followed() {
+        use std::os::unix::fs::symlink;
+        let scans = tempfile::tempdir().unwrap();
+        let r = scans.path();
+        let cold = tempfile::tempdir().unwrap();
+        // keep/b_cold is a symlink to the batch moved to cold storage.
+        touch(cold.path(), "b_cold/sn1/1890-05-03/1/1.jp2");
+        touch(cold.path(), "b_cold/sn1/1890-05-03/1/1.jp2.json");
+        std::fs::create_dir_all(r.join("keep")).unwrap();
+        symlink(cold.path().join("b_cold"), r.join("keep/b_cold")).unwrap();
+        // A scan that is itself a symlink can't be pushed.
+        touch(r, "keep/b_link/sn1/1890-05-03/1/real.jp2");
+        touch(r, "keep/b_link/sn1/1890-05-03/1/2.jp2.json");
+        symlink("real.jp2", r.join("keep/b_link/sn1/1890-05-03/1/2.jp2")).unwrap();
+        // A symlinked sidecar is followed; a dangling one is no sidecar.
+        touch(r, "keep/b_link/sn1/1890-05-03/1/3.jp2");
+        touch(r, "keep/b_link/sn1/1890-05-03/1/side.json");
+        symlink(
+            "side.json",
+            r.join("keep/b_link/sn1/1890-05-03/1/3.jp2.json"),
+        )
+        .unwrap();
+        touch(r, "keep/b_link/sn1/1890-05-03/1/4.jp2");
+        symlink(
+            "gone.json",
+            r.join("keep/b_link/sn1/1890-05-03/1/4.jp2.json"),
+        )
+        .unwrap();
+        let page = |batch: &str, seq: u16| Fetched {
+            batch: batch.into(),
+            doc_id: format!("sn1_1890-05-03_ed-1_seq-{seq}"),
+        };
+        let pages: HashSet<Fetched> = [
+            page("b_cold", 1),
+            page("b_link", 2),
+            page("b_link", 3),
+            page("b_link", 4),
+        ]
+        .into_iter()
+        .collect();
+        let (kept, missing) = keep_on_disk(r, pages).unwrap();
+        assert_eq!(missing, 2);
+        assert!(kept.contains(&page("b_cold", 1)));
+        assert!(kept.contains(&page("b_link", 3)));
     }
 }
