@@ -161,6 +161,8 @@ pub struct LocClient {
     /// [`LocConfig::max_in_flight`]: a permit from the start of a request to
     /// LoC's servers to the end of its body.
     in_flight: tokio::sync::Semaphore,
+    /// Set by [`LocClient::refuse_while_slowed`].
+    refuse_while_slowed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for LocClient {
@@ -177,6 +179,36 @@ impl LocClient {
         match &self.global {
             Some(g) => g.slowed(),
             None => Ok(None),
+        }
+    }
+
+    /// From now on, send nothing to LoC's servers while the host budget is
+    /// slowed: such a request fails with [`FetchError::Slowed`] instead of
+    /// going at the slow rate. For a no-LoC run, which may start while the
+    /// budget is slowed only because it doesn't ask LoC then.
+    pub fn refuse_while_slowed(&self) {
+        self.refuse_while_slowed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`FetchError::Slowed`] if this client refuses LoC requests while the
+    /// host budget is slowed and it is (or the budget can't be read).
+    pub(crate) fn not_slowed(&self) -> Result<(), FetchError> {
+        if !self
+            .refuse_while_slowed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        match self.slowed() {
+            Ok(None) => Ok(()),
+            Ok(Some(s)) => Err(FetchError::Slowed(format!(
+                "not asked of LoC: {}",
+                s.not_starting().trim_end_matches("; not starting")
+            ))),
+            Err(e) => Err(FetchError::Slowed(format!(
+                "not asked of LoC: the global pacer can't be read: {e}"
+            ))),
         }
     }
 
@@ -247,6 +279,7 @@ impl LocClient {
             storage_health: Mutex::new(ApiHealth::default()),
             bucket: cfg.bucket.clone().map(bucket::Bucket::new).transpose()?,
             in_flight: tokio::sync::Semaphore::new(cfg.max_in_flight.max(1)),
+            refuse_while_slowed: std::sync::atomic::AtomicBool::new(false),
             cfg,
             http,
             http_here,

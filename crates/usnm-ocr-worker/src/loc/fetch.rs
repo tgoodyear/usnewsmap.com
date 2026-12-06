@@ -229,8 +229,14 @@ impl LocClient {
 
     /// One paced request for the known-good item, outside the caches.
     pub(super) async fn probe(&self, server: Server, url: &str) -> Result<(), ProbeFailure> {
+        if self.not_slowed().is_err() {
+            return Err(ProbeFailure::Failed(None));
+        }
         let _slot = self.in_flight().await;
         self.pacer(server).wait().await;
+        if self.not_slowed().is_err() {
+            return Err(ProbeFailure::Failed(None));
+        }
         match self.charged(self.http.get(url).send().await, url) {
             Ok(resp) if self.cfg.html_is_block && html_page(&resp).is_some() => {
                 self.block_hold(server, resp.status(), "html_challenge", retry_after(&resp));
@@ -357,8 +363,11 @@ impl LocClient {
             let prev_bare = std::mem::take(&mut bare_before);
             // Given back before an item error's probe (which takes its own)
             // and before a retry's wait.
+            self.not_slowed()?;
             let mut slot = Some(self.in_flight().await);
             pacer.wait().await;
+            // A push-back elsewhere may have slowed the budget meanwhile.
+            self.not_slowed()?;
             let wait = self.cfg.backoff * attempt;
             let sent = Instant::now();
             match self.charged(self.http.get(url).send().await, url) {

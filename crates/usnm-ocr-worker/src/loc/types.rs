@@ -29,6 +29,11 @@ pub enum FetchError {
     /// held; ask again later, not now.
     #[error("{0}")]
     Item(String),
+    /// The host budget is slowed and this client was told not to ask LoC
+    /// while it is ([`super::LocClient::refuse_while_slowed`]): nothing was
+    /// sent. Ask again once the slow-down ends.
+    #[error("{0}")]
+    Slowed(String),
 }
 
 impl FetchError {
@@ -37,6 +42,7 @@ impl FetchError {
             Self::Permanent(m) => Self::Permanent(m.clone()),
             Self::Transient(m) => Self::Transient(m.clone()),
             Self::Item(m) => Self::Item(m.clone()),
+            Self::Slowed(m) => Self::Slowed(m.clone()),
         }
     }
 }

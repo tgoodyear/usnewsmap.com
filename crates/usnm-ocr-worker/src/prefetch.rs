@@ -1241,6 +1241,13 @@ impl Run {
                 }
                 Ok(Outcome::Done)
             }
+            // A no-LoC run asks LoC for nothing while the budget is slowed:
+            // the page is left for a later run, as one only LoC has.
+            Fetched::Failed(FetchError::Slowed(msg), _) => {
+                c.deferred_needs_loc.fetch_add(1, Ordering::SeqCst);
+                tracing::info!(doc_id = row.doc_id, why = msg, "deferred: needs LoC");
+                Ok(Outcome::Done)
+            }
             Fetched::Failed(FetchError::Item(msg), route) => {
                 tracing::warn!(
                     doc_id = row.doc_id,
@@ -1258,7 +1265,7 @@ impl Run {
                 let (kind, msg) = match &e {
                     FetchError::Permanent(m) => ("permanent", m.clone()),
                     FetchError::Transient(m) => ("transient", m.clone()),
-                    FetchError::Item(_) => unreachable!("handled above"),
+                    FetchError::Item(_) | FetchError::Slowed(_) => unreachable!("handled above"),
                 };
                 tracing::warn!(doc_id = row.doc_id, kind, error = msg, "prefetch failed");
                 self.failures[&t].push(&Failure {
@@ -1437,9 +1444,9 @@ pub async fn run(
     // While a push-back has the host's budget slowed, the run doesn't start: it asks LoC
     // nothing and leaves the status and the manifest as they are, and a start after the
     // slow-down lifts runs as usual. A no-LoC manifest ([`Options::no_loc_prefixes`]) still
-    // runs, as `bulk-ocr` with a mirror does: its JP2s come only from the bucket or a
-    // mirror, and the few LoC requests it can make (a batch's manifest or METS the bucket
-    // doesn't serve) wait in the global pacer until the slow-down ends, like any other.
+    // runs: its JP2s come only from the bucket or a mirror, and it sends LoC nothing while
+    // the budget is slowed ([`LocClient::refuse_while_slowed`]). A page that needs LoC then
+    // (a batch's manifest or METS the bucket doesn't serve) is deferred to a later run.
     if let Some(s) = loc.slowed().context("reading the global LoC pacer")? {
         if !no_loc_for(&opts.manifest, &opts.no_loc_prefixes) {
             return Err(crate::loc::global::NotStarted(s).into());
@@ -1541,6 +1548,9 @@ pub async fn run(
         loc.seed_storage_known_good(&jp2.loc_url);
     }
     let no_loc = no_loc_for(&opts.manifest, &opts.no_loc_prefixes);
+    if no_loc {
+        loc.refuse_while_slowed();
+    }
     let truncated_path = opts.out.join("source-truncated.jsonl");
     let (truncated, unreadable) = read_truncated(&truncated_path)?;
     if let Some(first) = unreadable.first() {
