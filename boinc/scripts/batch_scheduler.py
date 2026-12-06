@@ -3753,6 +3753,13 @@ NATIVE_PAUSE_CLEARS = 5  # automatic clears of a native pause kept on record (#1
 NATIVE_COLLECT_PAUSE = ("collect left a native result unpublished", "a native result is kept by a held scope")
 
 
+def pause_journals(owned, conflicts):
+    """This plan's own journals the native pause counts (#2326): `owned`, plus the own journal of
+    each page passed over for another plan's journal (`conflicts`, #1685), which a tick never
+    collects, so a result held in one keeps the pause until it is settled."""
+    return {**{page: entry["own"] for page, entry in conflicts.items() if entry["own"] is not None}, **owned}
+
+
 def native_pause_from_collect(paused):
     """Whether a native pause is the collect step's (an unpublished or kept result), the only
     kind a tick clears by itself (#1961). A failed or refused submission's pause never is: it
@@ -5770,10 +5777,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # container plans are untouched (#1780). A result not yet tried (past batch_size) is only
         # collection backlog: the attempted ones are kept on record (native_unpublished).
         collected = {job_id for job_id, _ in to_collect}
-        unsettled = {record["job"]["id"] for record in owned.values() if not settled(record)}
+        # A page passed over for another plan's journal (#1685) is not in `owned`, but its own
+        # journal still holds a result: it counts here, or the pause could clear on it (#2326).
+        unsettled = {record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+                     if not settled(record)}
         unpublished = sorted(unsettled & (collected | set(state.get("native_unpublished", []))))
         state["native_unpublished"] = unpublished
-        kept = sorted(record["job"]["id"] for record in owned.values() if kept_by_policy(record))
+        kept = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
+                      if kept_by_policy(record))
         if collect_error is not None and not collected & set(unpublished):
             raise collect_error
         paused = state.get("native_paused")
@@ -5812,7 +5823,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             if not count:
                 records = read_records()
                 owned = own(records)
-            still = sorted(record["job"]["id"] for record in owned.values()
+            still = sorted(record["job"]["id"] for record in pause_journals(owned, conflicts).values()
                            if kept_by_policy(record)
                            or (not settled(record) and record["job"]["id"] in state["native_unpublished"]))
             if not still:

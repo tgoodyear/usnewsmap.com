@@ -2865,6 +2865,53 @@ class NativePlanTests(unittest.TestCase):
         (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
         self.assertEqual(cleared["collected"], 0)
 
+    def conflict_one_page(self):
+        """Another plan's journal appears for a page this plan holds a journal of (#1685, #2326):
+        the tick passes the page over. Returns this plan's journal of it."""
+        own = self.fake.rows[0]
+        other = record(own["job"]["message"]["page"], 900, "failed")
+        other["plan"] = "queue-feed-10"
+        self.fake.rows.append(other)
+        return own
+
+    def test_a_conflicted_journal_with_an_unpublished_result_keeps_the_pause(self):
+        # #2326: the page's own journal is passed over, so it is not among the plan's owned
+        # journals; its unpublished result must still hold the pause.
+        self.tick()
+        self.results_in()
+        self.fake.hold = True
+        self.tick()
+        own = self.conflict_one_page()
+        self.fake.hold = False
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick()
+        self.assertEqual(event["ownership_conflicts"], 1)
+        self.assertNotEqual(own["stage"], "published")
+        self.assertIn("native_paused", self.state)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.assertIn(own["job"]["id"], self.state["native_unpublished"])
+
+    def test_a_conflicted_journal_kept_by_a_held_scope_keeps_the_pause(self):
+        self.tick()
+        self.results_in()
+        self.fake.scope_held = True
+        self.tick()
+        own = self.conflict_one_page()
+        self.assertTrue(own.get("held"))
+        # The hold is released and the plan resumed: its other kept results are collected and
+        # published, the conflicted one is not collected, so the pause stays.
+        self.fake.scope_held = False
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick(resume_native=True)
+            event = self.tick()
+        self.assertEqual(event["ownership_conflicts"], 1)
+        self.assertEqual(sum(row["stage"] == "published" for row in self.fake.rows if row["plan"] == self.config["plan"]), 3)
+        self.assertIn("native_paused", self.state)
+        self.assertEqual(self.state["native_paused"]["count"], 1)
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+
     def test_a_pause_from_before_this_version_clears_by_its_reason_and_a_submit_pause_never_does(self):
         self.state["native_paused"] = {"at": NOW - 60, "jobs": [],
                                        "reason": "collect left a native result unpublished (boom)"}
