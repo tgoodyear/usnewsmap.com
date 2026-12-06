@@ -1033,7 +1033,10 @@ mod cli_tests {
                 "--manifest",
                 "pages-v20261010-2",
             ];
-            match Cli::try_parse_from(args.iter().chain(extra)).unwrap().command {
+            match Cli::try_parse_from(args.iter().chain(extra))
+                .unwrap()
+                .command
+            {
                 Command::PublishFetched {
                     scan_cache_url,
                     scans_db,

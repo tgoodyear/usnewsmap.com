@@ -234,7 +234,7 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
     config
         .application_name("usnm-publish-fetched")
         .connect_timeout(Duration::from_secs(10))
-        .options(&format!(
+        .options(format!(
             "-c statement_timeout={DB_STATEMENT_TIMEOUT_MS} -c default_transaction_read_only=on"
         ));
     let (mut client, connection) = config
