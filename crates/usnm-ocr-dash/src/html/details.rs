@@ -485,20 +485,10 @@ pub(super) fn downloads(v: &View, o: &mut String) {
                     int(s.already_there),
                     int(s.fetched),
                     int(s.failed_permanent + s.failed_transient),
-                    if s.no_loc || s.deferred_needs_loc > 0 {
-                        format!(", {} left for LoC", int(s.deferred_needs_loc))
-                    } else {
-                        String::new()
-                    }
+                    prefetch_left_note(s)
                 )
             ),
-            format_args!(
-                "{} JP2 ({} from mirrors, {} from LoC's bucket), {} through the item API",
-                int(s.fetched_jp2),
-                int(s.fetched_mirror),
-                int(s.fetched_bucket),
-                int(s.fetched_item_api)
-            ),
+            prefetch_routes_line(s),
             esc(&s.last_doc_id),
             time_str(&s.updated_at)
         );
@@ -686,6 +676,40 @@ pub(super) fn downloads(v: &View, o: &mut String) {
         o.push_str("</table></div>");
     }
     o.push_str("</section>");
+}
+
+/// The pages a prefetch run left for later, after the run's other counts.
+/// The fetch queue's count shows only when the hand-off left pages, so a
+/// status written with it off reads as before.
+fn prefetch_left_note(s: &crate::fetch::FetchStatus) -> String {
+    let mut note = String::new();
+    if s.no_loc || s.deferred_needs_loc > 0 {
+        note.push_str(&format!(", {} left for LoC", int(s.deferred_needs_loc)));
+    }
+    if s.queued_for_fetch > 0 {
+        note.push_str(&format!(
+            ", {} queued for the fetch service",
+            int(s.queued_for_fetch)
+        ));
+    }
+    note
+}
+
+/// Where a prefetch run's JP2s came from. `fetched_queue` is a part of
+/// `fetched_mirror`, so it is named inside the mirror count.
+fn prefetch_routes_line(s: &crate::fetch::FetchStatus) -> String {
+    let queue = if s.fetched_queue > 0 {
+        format!(", {} of them from the fetch queue", int(s.fetched_queue))
+    } else {
+        String::new()
+    };
+    format!(
+        "{} JP2 ({} from mirrors{queue}, {} from LoC's bucket), {} through the item API",
+        int(s.fetched_jp2),
+        int(s.fetched_mirror),
+        int(s.fetched_bucket),
+        int(s.fetched_item_api)
+    )
 }
 
 pub(super) fn fetch_queue(v: &View, o: &mut String) {
@@ -1145,6 +1169,32 @@ mod tests {
             check[name] = value.clone();
         }
         serde_json::from_value(check).unwrap()
+    }
+
+    #[test]
+    fn prefetch_lines_show_the_fetch_queue_counts_only_when_set() {
+        let mut s = crate::fetch::FetchStatus {
+            fetched_jp2: 5,
+            fetched_mirror: 3,
+            fetched_bucket: 2,
+            deferred_needs_loc: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            prefetch_routes_line(&s),
+            "5 JP2 (3 from mirrors, 2 from LoC's bucket), 0 through the item API"
+        );
+        assert_eq!(prefetch_left_note(&s), ", 4 left for LoC");
+        s.queued_for_fetch = 7;
+        s.fetched_queue = 2;
+        assert_eq!(
+            prefetch_routes_line(&s),
+            "5 JP2 (3 from mirrors, 2 of them from the fetch queue, 2 from LoC's bucket), 0 through the item API"
+        );
+        assert_eq!(
+            prefetch_left_note(&s),
+            ", 4 left for LoC, 7 queued for the fetch service"
+        );
     }
 
     #[test]
