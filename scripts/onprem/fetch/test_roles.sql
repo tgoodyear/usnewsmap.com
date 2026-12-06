@@ -38,7 +38,28 @@ BEGIN
       ('dash_reader', 'usnm_fetch.budgets', 'UPDATE', false),
       ('dash_reader', 'usnm_fetch.daily_bytes', 'SELECT', true),
       ('dash_reader', 'usnm_fetch.daily_bytes', 'UPDATE', false),
-      ('dash_reader', 'usnm_fetch.runs', 'SELECT', true)
+      ('dash_reader', 'usnm_fetch.runs', 'SELECT', true),
+      -- The scan inventory (#2351) is written only through its functions.
+      ('fetch_service', 'usnm_fetch.scans', 'SELECT', true),
+      ('fetch_service', 'usnm_fetch.scans', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.scans', 'UPDATE', false),
+      ('fetch_service', 'usnm_fetch.scans', 'DELETE', false),
+      ('fetch_service', 'usnm_fetch.scan_copies', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.scan_copies', 'UPDATE', false),
+      ('fetch_service', 'usnm_fetch.page_requests', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.page_requests', 'UPDATE', false),
+      ('fetch_service', 'usnm_fetch.page_requests', 'DELETE', false),
+      ('fetch_producer', 'usnm_fetch.page_requests', 'INSERT', false),
+      ('fetch_producer', 'usnm_fetch.scans', 'UPDATE', false),
+      ('dash_reader', 'usnm_fetch.scans', 'SELECT', true),
+      ('dash_reader', 'usnm_fetch.scan_copies', 'SELECT', true),
+      ('dash_reader', 'usnm_fetch.page_requests', 'SELECT', true),
+      ('fetch_service', 'usnm_fetch.scan_files', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.scan_files', 'DELETE', false),
+      ('fetch_service', 'usnm_fetch.refetch_grants', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.refetch_grants', 'UPDATE', false),
+      ('dash_reader', 'usnm_fetch.refetch_grants', 'SELECT', true),
+      ('dash_reader', 'usnm_fetch.page_requests', 'UPDATE', false)
     ) AS t(role, tbl, priv, expected)
   LOOP
     got := has_table_privilege(want.role, want.tbl, want.priv);
@@ -67,6 +88,24 @@ BEGIN
     got := has_column_privilege('fetch_producer', 'usnm_fetch.jobs', want.col, want.priv);
     IF got IS DISTINCT FROM want.expected THEN
       RAISE EXCEPTION 'fetch_producer % on jobs.%: % (expected %)', want.priv, want.col, got, want.expected;
+    END IF;
+  END LOOP;
+  -- Only the fetcher asks for pages and records scans; only an operator allows a refetch.
+  FOR want IN
+    SELECT * FROM (VALUES
+      ('fetch_service', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', true),
+      ('fetch_service', 'usnm_fetch.finish_request(text, uuid, boolean, text)', true),
+      ('fetch_service', 'usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)', true),
+      ('fetch_service', 'usnm_fetch.allow_refetch(text, text, text)', false),
+      ('fetch_producer', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', false),
+      ('fetch_producer', 'usnm_fetch.allow_refetch(text, text, text)', false),
+      ('dash_reader', 'usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)', false),
+      ('dash_reader', 'usnm_fetch.allow_refetch(text, text, text)', false)
+    ) AS t(role, fn, expected)
+  LOOP
+    got := has_function_privilege(want.role, want.fn, 'EXECUTE');
+    IF got IS DISTINCT FROM want.expected THEN
+      RAISE EXCEPTION '% EXECUTE on %: % (expected %)', want.role, want.fn, got, want.expected;
     END IF;
   END LOOP;
   -- Putting an exhausted job back is the producer's alone, and only through the function.
