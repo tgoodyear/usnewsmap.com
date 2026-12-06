@@ -21,8 +21,11 @@
 //! under `<root>/{keep,buffer}/<batch>/<lccn>/<date>/<ed>/<seq>.{jp2,jpg}`.
 //! The index is append-only, but the buffer's scans are deleted once read,
 //! leaving a `.done` marker; listing those pages made the controller claim
-//! them, find no scan, release them and claim them again every tick. Left
-//! out, they come back as `no_cached_scan` and are fetched again.
+//! them, find no scan, release them and claim them again every tick. This
+//! only stops advertising those stale claims. It does not fetch them again:
+//! `prefetch` treats a `.done` marker as consumed and skips the page, so a
+//! page OCR still wants whose buffer scan was read and deleted needs its
+//! marker dealt with by a separate recovery step.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
