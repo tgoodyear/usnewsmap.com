@@ -234,6 +234,44 @@ scripts/onprem/fetch/test_install.py` checks the units against the command's
 flags and runs the installer in a private directory with stand-in system
 tools.
 
+## Scan inventory and page requests
+
+The same schema records which page scans we hold and which pages we have asked
+an outside source for (#2351). A page is asked for once and stored once; a
+second copy exists only while a BOINC job uses it.
+
+| Table           | Holds                                                                          |
+| --------------- | ------------------------------------------------------------------------------ |
+| `scan_stores`   | The stores scans live in; a path is a store's name and a path under it         |
+| `scans`         | One row per page: its one scan (store, path, size, SHA-256, source), or `lost` |
+| `scan_copies`   | Every other copy: `boinc_job` (named for its job) or `duplicate` (to compare)  |
+| `page_requests` | One row per page asked of any source; a retry is the same row                  |
+
+No role writes these tables directly. `fetch_service` uses three functions:
+
+- `begin_request(doc, batch, source, asker[, lease, max_attempts])` before
+  sending anything. It returns `go` when the caller has taken the page's
+  request, or why not: `held`, `in_flight`, `fetched`, `lost` or `exhausted`.
+- `record_scan(...)` after a verified write. A page with a scan elsewhere is
+  refused: the second file is a copy, not a scan.
+- `finish_request(doc, asker, ok[, error])` to settle. Settling `ok` needs the
+  scan recorded first.
+
+`allow_refetch(doc, operator, reason)` is the owner's alone: it lets a page
+that was fetched before be asked for again once its scan is gone.
+
+The first rows come from an inventory of the stores. `scan_backfill.py` reads a
+list of `doc_id`, batch and path plus each file's sidecar, picks one scan per
+page (the scan pool's `keep/`, then its `buffer/`, then the other stores) and
+writes the rest as `duplicate` copies. It changes nothing on disk.
+
+```sh
+scan_backfill.py --list local-scans.tsv --out /tmp/backfill
+psql -v ON_ERROR_STOP=1 -v dir=/tmp/backfill -d <database> -f backfill-load.sql
+```
+
+The load is safe to run again and keeps any scan already recorded.
+
 ## Tests
 
 `cargo test -p usnm-ocr-worker pg_fetch` runs the live tests when
@@ -242,3 +280,9 @@ tools.
 (`postgres://host:port/db?user=<role>&sslcert=..&sslkey=..&sslrootcert=..`),
 and skips them otherwise. Downloads in them come from a stand-in server in the
 test process; nothing outside is fetched.
+
+`test_inventory.sql` checks the inventory's rules (asked once, a retry is the
+same request, one scan per page, a file is a scan or a copy) and rolls back
+what it writes; the queue fixture runs it after `test_roles.sql`.
+`python3 -m unittest -v scripts/onprem/fetch/test_scan_backfill.py` checks the
+backfill.

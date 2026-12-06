@@ -104,6 +104,7 @@ psql_admin -c 'CREATE DATABASE usnm_fetch'
 psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null
 psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_fetch < "$here/../fetch/test_roles.sql" >&2
+psql_admin -d usnm_fetch < "$here/../fetch/test_inventory.sql" >&2
 for r in fetch_service fetch_producer dash_reader; do
   printf 'postgres://localhost:%s/usnm_fetch?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
     "$PORT" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
