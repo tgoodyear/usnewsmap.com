@@ -96,6 +96,24 @@ class BackfillTest(unittest.TestCase):
                 scans, _, _ = self.run_backfill()
                 self.assertEqual(scans[0][4:7], ["10", SHA, "jp2"])
 
+    def test_a_bad_fetch_time_is_dropped_and_the_file_kept(self):
+        for bad in ("not-a-date", "2026-13-40T99:00:00Z", "2026-12-06T08:19:12", 7):
+            with self.subTest(fetched_at=bad):
+                self.lines = []
+                self.put("cold/ocr-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": SHA, "fetched_at": bad})
+                scans, _, _ = self.run_backfill()
+                self.assertEqual(scans[0][4:9], ["10", SHA, "jp2", r"\N", r"\N"])
+
+    def test_more_files_than_one_batch_are_all_read(self):
+        old = backfill.BATCH_SIZE
+        backfill.BATCH_SIZE = 2
+        self.addCleanup(setattr, backfill, "BATCH_SIZE", old)
+        for n in range(1, 6):
+            self.put("cold/ocr-scans/keep/b/%d.jp2" % n, doc=DOC.replace("seq-1", "seq-%d" % n))
+        scans, _, report = self.run_backfill()
+        self.assertEqual(len(scans), 5)
+        self.assertEqual(report["pages"], 5)
+
     def test_differing_sidecar_checksums_are_counted(self):
         self.put("cold/ocr-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": SHA})
         self.put("tank/handoff-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": "b" * 64})

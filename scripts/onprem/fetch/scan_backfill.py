@@ -20,6 +20,7 @@ stores in the order --store gives them. A file whose sidecar is missing or unrea
 recorded, with its size from stat and no checksum; the report counts them.
 """
 import argparse
+import datetime
 import json
 import os
 import re
@@ -30,6 +31,7 @@ DOC_ID = re.compile(r"^[a-z0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}_ed-[0-9]+_seq-[0-9]+
 BATCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_]*$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 FORMATS = {"jp2", "tif", "jpg", "pdf"}
+BATCH_SIZE = 4096  # files handed to the thread pool at a time
 # Store name -> the paths it is mounted at, in preference order for the page's scan.
 DEFAULT_STORES = [
     ("ocr-scans", ["/cold/ocr-scans", "/tank/ocr/scans"]),
@@ -79,10 +81,22 @@ def sidecar(path):
         out["sha256"] = meta["sha256"]
     if isinstance(meta.get("format"), str) and meta["format"] in FORMATS:
         out["format"] = meta["format"]
-    for key, src in (("source_url", "loc_url"), ("fetched_at", "fetched_at")):
-        if isinstance(meta.get(src), str) and meta[src] and "\t" not in meta[src] and "\n" not in meta[src]:
-            out[key] = meta[src]
+    url = meta.get("loc_url")
+    if isinstance(url, str) and url and not any(c in url for c in "\t\n\r\\"):
+        out["source_url"] = url
+    if timestamp(meta.get("fetched_at")):
+        out["fetched_at"] = meta["fetched_at"]
     return out
+
+
+def timestamp(value):
+    """Whether value is an ISO 8601 time with a zone, as the sidecars write it."""
+    if not isinstance(value, str) or not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:?[0-9]{2})$", value):
+        return False
+    try:
+        return datetime.datetime.fromisoformat(value).tzinfo is not None
+    except ValueError:
+        return False
 
 
 def describe(item):
@@ -185,8 +199,11 @@ def main(argv=None):
     report = {k: 0 for k in ("bad_line", "no_store", "missing_file", "no_sidecar", "sidecar_sha_differs")}
     with open(args.list, encoding="utf-8") as f:
         items = read_list(f, stores, report)
+    described = []
     with ThreadPoolExecutor(max_workers=args.threads) as pool:
-        described = list(pool.map(describe, items, chunksize=256))
+        # map queues every item it is given at once, so hand it a slice at a time.
+        for start in range(0, len(items), BATCH_SIZE):
+            described.extend(pool.map(describe, items[start:start + BATCH_SIZE]))
     scans, copies = plan(described, report)
     os.makedirs(args.out, exist_ok=True)
     write_tsv(os.path.join(args.out, "scans.tsv"), scans)

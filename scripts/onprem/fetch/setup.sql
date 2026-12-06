@@ -257,7 +257,10 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.refetch_grants (
     granted_at timestamptz NOT NULL DEFAULT now(),
     used_at timestamptz,
     used_by text,
-    CHECK ((used_at IS NULL) = (used_by IS NULL))
+    -- When a scan was recorded under the grant; a closed grant allows no more retries.
+    closed_at timestamptz,
+    CHECK ((used_at IS NULL) = (used_by IS NULL)),
+    CHECK (closed_at IS NULL OR used_at IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS refetch_grants_open ON usnm_fetch.refetch_grants (doc_id)
     WHERE used_at IS NULL;
@@ -326,12 +329,38 @@ BEGIN
   -- A page known to be lost was fetched before, whether or not that request was recorded.
   lost := EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost');
   attempt := gen_random_uuid();
-  IF NOT have_row AND NOT lost THEN
+  IF lost OR (have_row AND r.state = 'fetched') THEN
+    -- Fetched before: an operator's unspent grant starts a new run of attempts.
+    UPDATE usnm_fetch.refetch_grants SET used_at = now(), used_by = asker
+    WHERE doc_id = the_doc AND used_at IS NULL
+    RETURNING id INTO grant_id;
+    IF grant_id IS NOT NULL THEN
+      INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, attempt,
+          lease_until, refetch_grant)
+      VALUES (the_doc, the_batch, the_source, asker, 'requested', attempt, now() + lease, grant_id)
+      ON CONFLICT (doc_id) DO UPDATE
+      SET source = EXCLUDED.source, requested_by = EXCLUDED.requested_by, state = 'requested',
+          attempt = EXCLUDED.attempt, lease_until = EXCLUDED.lease_until, attempts = 1,
+          refetch_grant = EXCLUDED.refetch_grant, last_error = NULL, last_requested_at = now(),
+          settled_at = NULL;
+      status := 'go';
+      RETURN;
+    END IF;
+    -- No new grant: only a request still running under an open grant may try again.
+    IF NOT (have_row AND r.state <> 'fetched' AND EXISTS (
+        SELECT FROM usnm_fetch.refetch_grants
+        WHERE id = r.refetch_grant AND closed_at IS NULL)) THEN
+      attempt := NULL;
+      status := CASE WHEN lost THEN 'lost' ELSE 'fetched' END;
+      RETURN;
+    END IF;
+  END IF;
+  IF NOT have_row THEN
     INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, attempt,
         lease_until)
     VALUES (the_doc, the_batch, the_source, asker, 'requested', attempt, now() + lease);
-  ELSIF have_row AND r.state <> 'fetched' AND (NOT lost OR r.refetch_grant IS NOT NULL) THEN
-    -- A retry of a request not yet fetched, or of a refetch an operator allowed.
+  ELSE
+    -- A retry of a request not yet fetched, or of a refetch under an open grant.
     IF r.attempts >= max_attempts THEN
       attempt := NULL;
       status := 'exhausted';
@@ -342,24 +371,6 @@ BEGIN
         lease_until = now() + lease, attempts = attempts + 1, last_requested_at = now(),
         settled_at = NULL
     WHERE doc_id = the_doc;
-  ELSE
-    -- Fetched before: only an operator's unspent grant lets it be asked for again.
-    UPDATE usnm_fetch.refetch_grants SET used_at = now(), used_by = asker
-    WHERE doc_id = the_doc AND used_at IS NULL
-    RETURNING id INTO grant_id;
-    IF grant_id IS NULL THEN
-      attempt := NULL;
-      status := CASE WHEN lost THEN 'lost' ELSE 'fetched' END;
-      RETURN;
-    END IF;
-    INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, attempt,
-        lease_until, refetch_grant)
-    VALUES (the_doc, the_batch, the_source, asker, 'requested', attempt, now() + lease, grant_id)
-    ON CONFLICT (doc_id) DO UPDATE
-    SET source = EXCLUDED.source, requested_by = EXCLUDED.requested_by, state = 'requested',
-        attempt = EXCLUDED.attempt, lease_until = EXCLUDED.lease_until, attempts = 1,
-        refetch_grant = EXCLUDED.refetch_grant, last_error = NULL, last_requested_at = now(),
-        settled_at = NULL;
   END IF;
   status := 'go';
 END $$;
@@ -403,6 +414,10 @@ BEGIN
       fetched_at = EXCLUDED.fetched_at, recorded_by = EXCLUDED.recorded_by, updated_at = now()
   WHERE scans.state = 'lost';
   IF FOUND THEN
+    -- The refetch this scan came from is done, whether or not its request is settled.
+    UPDATE usnm_fetch.refetch_grants g SET closed_at = now()
+    FROM usnm_fetch.page_requests p
+    WHERE p.doc_id = the_doc AND g.id = p.refetch_grant AND g.closed_at IS NULL;
     RETURN;
   END IF;
   -- The page is held already (the conflict locked its row, so this reads the winner).
@@ -414,7 +429,8 @@ BEGIN
 END $$;
 
 -- Let a lost page be asked for again: its scan is gone. Only an operator does this; the
--- grant is kept with who gave it and why, and is spent by the next request for the page.
+-- grant is kept with who gave it and why, and is spent by the next request for the page,
+-- which starts a new run of attempts. A scan recorded under it closes it.
 -- Returns false when the page isn't recorded as lost.
 CREATE OR REPLACE FUNCTION usnm_fetch.allow_refetch(the_doc text, operator text, reason text)
     RETURNS boolean

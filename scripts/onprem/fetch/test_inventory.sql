@@ -140,6 +140,35 @@ BEGIN
     RAISE EXCEPTION 'a lost scan''s file stayed recorded';
   END IF;
 
+  -- A refetch that recorded its scan and died before settling: the scan closed the grant,
+  -- so when the page is lost again its expired request can't try again under it.
+  PERFORM usnm_fetch.allow_refetch(l, 'operator', 'lost again');
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a');
+  IF r.status <> 'go' THEN RAISE EXCEPTION 'ask under a second grant: %', r; END IF;
+  PERFORM usnm_fetch.record_scan(l, 'xx_test', 'ocr-scans', 'keep/xx_test/3b.jp2', 100, sha, 'jp2', NULL, NULL, 'a');
+  IF (SELECT closed_at FROM usnm_fetch.refetch_grants WHERE doc_id = l AND used_at IS NOT NULL
+      ORDER BY id DESC LIMIT 1) IS NULL THEN
+    RAISE EXCEPTION 'recording the scan did not close its grant';
+  END IF;
+  UPDATE usnm_fetch.page_requests SET lease_until = now() - interval '1 second' WHERE doc_id = l;
+  UPDATE usnm_fetch.scans SET state = 'lost', store = NULL, relpath = NULL, size = NULL WHERE doc_id = l;
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a');
+  IF r.status <> 'lost' THEN RAISE EXCEPTION 'a closed grant reopened a lost page: %', r; END IF;
+
+  -- A refetch that used up its attempts is reopened by a new grant, with its attempts reset.
+  PERFORM usnm_fetch.allow_refetch(l, 'operator', 'third try');
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a', max_attempts => 2);
+  PERFORM usnm_fetch.finish_request(l, r.attempt, false, '503');
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a', max_attempts => 2);
+  PERFORM usnm_fetch.finish_request(l, r.attempt, false, '503');
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a', max_attempts => 2);
+  IF r.status <> 'exhausted' THEN RAISE EXCEPTION 'a refetch past max_attempts: %', r; END IF;
+  PERFORM usnm_fetch.allow_refetch(l, 'operator', 'fourth try');
+  r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a', max_attempts => 2);
+  IF r.status <> 'go' OR (SELECT attempts FROM usnm_fetch.page_requests WHERE doc_id = l) <> 1 THEN
+    RAISE EXCEPTION 'a new grant did not reopen an exhausted refetch: %', r;
+  END IF;
+
   -- A worker that recorded the scan and died before settling: the page is later lost, and
   -- its unsettled request is no leave to fetch it again.
   r := usnm_fetch.begin_request(c, 'xx_test', 'loc-tile', 'w');
