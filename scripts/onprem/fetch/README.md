@@ -264,7 +264,7 @@ No role writes these tables directly. `fetch_service` uses three functions:
 `allow_refetch(doc, operator, reason)` is the owner's alone: it grants one more
 request for a page recorded as `lost`. The next `begin_request` spends the grant
 and starts a new run of attempts; that request's retries run under it until a
-scan is recorded, which closes the grant. The grant row keeps who gave it and
+scan is recorded, which closes the grant and retires any grant given meanwhile. The grant row keeps who gave it and
 why.
 
 The first rows come from an inventory of the stores. `scan_backfill.py` reads a

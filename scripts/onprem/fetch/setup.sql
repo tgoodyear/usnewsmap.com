@@ -414,10 +414,14 @@ BEGIN
       fetched_at = EXCLUDED.fetched_at, recorded_by = EXCLUDED.recorded_by, updated_at = now()
   WHERE scans.state = 'lost';
   IF FOUND THEN
-    -- The refetch this scan came from is done, whether or not its request is settled.
+    -- The refetch this scan came from is done, whether or not its request is settled, and a
+    -- grant given meanwhile is retired unspent: a later loss needs its own grant.
     UPDATE usnm_fetch.refetch_grants g SET closed_at = now()
     FROM usnm_fetch.page_requests p
     WHERE p.doc_id = the_doc AND g.id = p.refetch_grant AND g.closed_at IS NULL;
+    UPDATE usnm_fetch.refetch_grants SET used_at = now(), used_by = 'retired by record_scan: ' || who,
+        closed_at = now()
+    WHERE doc_id = the_doc AND used_at IS NULL;
     RETURN;
   END IF;
   -- The page is held already (the conflict locked its row, so this reads the winner).
@@ -436,14 +440,17 @@ CREATE OR REPLACE FUNCTION usnm_fetch.allow_refetch(the_doc text, operator text,
     RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE page_state text;
 BEGIN
   IF coalesce(operator, '') = '' OR coalesce(reason, '') = '' THEN
     RAISE EXCEPTION 'allow_refetch needs an operator and a reason';
   END IF;
-  IF EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'held') THEN
+  -- Lock the page's row so a record_scan can't land between this check and the grant.
+  SELECT state INTO page_state FROM usnm_fetch.scans WHERE doc_id = the_doc FOR UPDATE;
+  IF page_state = 'held' THEN
     RAISE EXCEPTION 'scan % is held; nothing to fetch again', the_doc;
   END IF;
-  IF NOT EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost') THEN
+  IF page_state IS DISTINCT FROM 'lost' THEN
     RETURN false;
   END IF;
   INSERT INTO usnm_fetch.refetch_grants (doc_id, granted_by, reason)

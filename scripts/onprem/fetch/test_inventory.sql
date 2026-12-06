@@ -145,6 +145,8 @@ BEGIN
   PERFORM usnm_fetch.allow_refetch(l, 'operator', 'lost again');
   r := usnm_fetch.begin_request(l, 'xx_test', 'loc-tile', 'a');
   IF r.status <> 'go' THEN RAISE EXCEPTION 'ask under a second grant: %', r; END IF;
+  -- A grant given while the refetch runs is retired by its scan, not left for a later loss.
+  PERFORM usnm_fetch.allow_refetch(l, 'operator', 'given twice');
   PERFORM usnm_fetch.record_scan(l, 'xx_test', 'ocr-scans', 'keep/xx_test/3b.jp2', 100, sha, 'jp2', NULL, NULL, 'a');
   IF (SELECT closed_at FROM usnm_fetch.refetch_grants WHERE doc_id = l AND used_at IS NOT NULL
       ORDER BY id DESC LIMIT 1) IS NULL THEN
