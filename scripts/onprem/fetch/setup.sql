@@ -404,6 +404,9 @@ CREATE OR REPLACE FUNCTION usnm_fetch.record_scan(the_doc text, the_batch text, 
 AS $$
 DECLARE r usnm_fetch.scans;
 BEGIN
+  -- begin_request's per-page lock, so a request can't swap its grant between the scan
+  -- landing and the grant being closed below.
+  PERFORM pg_advisory_xact_lock(hashtextextended('usnm_fetch.page_requests:' || the_doc, 0));
   INSERT INTO usnm_fetch.scans (doc_id, batch, state, store, relpath, size, sha256, format,
       source_url, fetched_at, recorded_by)
   VALUES (the_doc, the_batch, 'held', the_store, the_relpath, the_size, the_sha256, the_format,
