@@ -27,6 +27,14 @@
 //! `prefetch` treats a `.done` marker as consumed and skips the page, so a
 //! page OCR still wants whose scan was deleted needs its marker dealt with
 //! by a separate recovery step.
+//!
+//! With `--scans-db` (#2351), the pages come from the scan inventory in
+//! PostgreSQL instead: every `usnm_fetch.scans` row whose state is `held`,
+//! read as the read-only `fetch_publisher` role. The scan server is then not
+//! asked at all. The index still names pages whose files were deleted; the
+//! inventory names only scans that are there. A database error, or an
+//! inventory with no held scan, fails the publish rather than writing an
+//! empty or partial list. `--scans-root` still filters the result when set.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -50,11 +58,46 @@ const MAX_LINES: u64 = 40_000_000;
 /// The whole read of the index.
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The longest the inventory query may run.
+const DB_STATEMENT_TIMEOUT_MS: u64 = 600_000;
+/// Rows fetched from the inventory per round trip.
+const DB_ROWS_PER_FETCH: i32 = 50_000;
+
+/// Where the list of fetched pages comes from.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The scan server, `http://<host>:8380`: its `/index/full.jsonl`.
+    Index(String),
+    /// The scan inventory's database, a `postgres://` location as
+    /// `USNM_FETCH_DB` takes it: its held scans.
+    ScansDb(String),
+}
+
+impl Source {
+    /// The name the summary gives the source.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Source::Index(_) => "index",
+            Source::ScansDb(_) => "scans-db",
+        }
+    }
+}
+
+// The database location names key files only, but keep it out of logs anyway.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::Index(url) => f.debug_tuple("Index").field(url).finish(),
+            Source::ScansDb(_) => f.write_str("ScansDb(..)"),
+        }
+    }
+}
+
 /// What `publish-fetched` reads and writes.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The scan server, `http://<host>:8380`.
-    pub scan_server: String,
+    /// Where the pages come from.
+    pub source: Source,
     /// The prefetch manifest's index version the scans were fetched from.
     pub manifest: String,
     /// This node's name, in the list's path.
@@ -68,9 +111,13 @@ pub struct Options {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Published {
     pub path: String,
+    /// [`Source::name`] of the source read.
+    pub source: &'static str,
+    /// Index lines, or inventory rows, read.
     pub lines: u64,
     pub pages: usize,
-    /// Lines left out: scaled scans, unreadable lines, bad ids.
+    /// Lines left out: scaled scans, unreadable lines, bad ids (for the
+    /// inventory, rows whose batch or id the list can't take).
     pub skipped: u64,
     /// Indexed scans left out because their file is gone (for example,
     /// a buffer scan deleted after reading, before deletes were stopped).
@@ -179,12 +226,93 @@ pub async fn read_index(scan_server: &str) -> anyhow::Result<(HashSet<Fetched>, 
     Ok((fold.pages, fold.lines, fold.skipped))
 }
 
+/// The held scans the BOINC push can serve. `push-boinc-scan.sh` looks only
+/// in the scan pool's `keep/` and `buffer/` for a `.jp2` or `.jpg` with its
+/// `.json` sidecar, so a page whose one scan is a hand-off copy, another
+/// format, or has no sidecar is left out: listing it would let a claim
+/// through that the push then reports missing. The inventory records a
+/// sha256 only from a sidecar that matched the file's size, so a scan
+/// without one is taken as having no usable sidecar.
+const HELD_IN_POOL: &str = "SELECT batch, doc_id FROM usnm_fetch.scans \
+     WHERE state = 'held' AND store = 'ocr-scans' AND format IN ('jp2', 'jpg') \
+     AND sha256 IS NOT NULL \
+     AND (relpath LIKE 'keep/%' OR relpath LIKE 'buffer/%')";
+
+/// The held scans in the inventory at `location`, read in one read-only
+/// transaction. Fails on any database error and when no scan is held, so a
+/// wrong or empty database never publishes an empty list.
+pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, u64, u64)> {
+    let (mut config, tls, what) = usnm_store::pgmq::connection_options(location)?;
+    config
+        .application_name("usnm-publish-fetched")
+        .connect_timeout(Duration::from_secs(10))
+        .options(format!(
+            "-c statement_timeout={DB_STATEMENT_TIMEOUT_MS} -c default_transaction_read_only=on"
+        ));
+    let (mut client, connection) = config
+        .connect(tls)
+        .await
+        .with_context(|| format!("connecting to the scan inventory ({what})"))?;
+    let conn = tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::warn!(%error, "scan inventory connection closed");
+        }
+    });
+    let read = async {
+        let tx = client
+            .build_transaction()
+            .read_only(true)
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .start()
+            .await?;
+        let portal = tx.bind(HELD_IN_POOL, &[]).await?;
+        let mut pages = HashSet::new();
+        let (mut rows, mut skipped) = (0u64, 0u64);
+        loop {
+            let batch = tx.query_portal(&portal, DB_ROWS_PER_FETCH).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch {
+                rows += 1;
+                let p = Fetched {
+                    batch: row.try_get(0)?,
+                    doc_id: row.try_get(1)?,
+                };
+                if p.check().is_err() {
+                    skipped += 1;
+                    continue;
+                }
+                pages.insert(p);
+                if pages.len() > fetched::MAX_PAGES {
+                    bail!(
+                        "the scan inventory holds more than {} scans",
+                        fetched::MAX_PAGES
+                    );
+                }
+            }
+        }
+        tx.commit().await?;
+        anyhow::Ok((pages, rows, skipped))
+    }
+    .await
+    .with_context(|| format!("reading the held scans from the scan inventory ({what})"));
+    drop(client);
+    conn.abort();
+    let (pages, rows, skipped) = read?;
+    if pages.is_empty() {
+        bail!("the scan inventory ({what}) has no held scan it can list ({rows} rows read)");
+    }
+    Ok((pages, rows, skipped))
+}
+
 /// How many threads stat the scans.
 const STAT_THREADS: usize = 16;
 
 /// Whether the page's scan is a file under `root`, in either set and
-/// either format. Symlinked batch directories are followed. Only "not
-/// found" counts as absent; any other stat error is returned, so an
+/// either format, with its `.json` sidecar: what `push-boinc-scan.sh`
+/// needs to push it. The scan itself must not be a symlink; symlinked
+/// batch directories are followed. Only "not found" counts as absent; any other stat error is returned, so an
 /// unreadable directory never drops pages from the list.
 fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
     let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
@@ -200,8 +328,13 @@ fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
             .join(key.edition.to_string());
         for f in [ScanFormat::Jp2, ScanFormat::Jpeg] {
             let path = dir.join(format!("{}.{}", key.seq, f.ext()));
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => return Ok(true),
+            match std::fs::symlink_metadata(&path) {
+                Ok(m)
+                    if m.is_file()
+                        && is_file(&path.with_extension(format!("{}.json", f.ext())))? =>
+                {
+                    return Ok(true)
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -214,6 +347,19 @@ fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `path` is a file (following a symlink); "not found" is false and
+/// any other error is returned.
+fn is_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("stat {}: {e}", path.display()),
+        )),
+    }
 }
 
 /// Keeps the pages whose scan is on disk; returns them and how many were
@@ -263,12 +409,15 @@ fn stamp() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// Reads the index and writes the list once.
+/// Reads the source and writes the list once.
 pub async fn publish(out: &dyn ObjectStore, opts: &Options) -> anyhow::Result<Published> {
     if !usnm_store::is_safe_segment(&opts.manifest) {
         bail!("unsafe manifest version {:?}", opts.manifest);
     }
-    let (pages, lines, skipped) = read_index(&opts.scan_server).await?;
+    let (pages, lines, skipped) = match &opts.source {
+        Source::Index(scan_server) => read_index(scan_server).await?,
+        Source::ScansDb(location) => read_scans_db(location).await?,
+    };
     let (pages, missing) = match opts.scans_root.clone() {
         Some(root) => tokio::task::spawn_blocking(move || keep_on_disk(&root, pages)).await??,
         None => (pages, 0),
@@ -283,6 +432,7 @@ pub async fn publish(out: &dyn ObjectStore, opts: &Options) -> anyhow::Result<Pu
     }
     Ok(Published {
         path,
+        source: opts.source.name(),
         lines,
         pages: pages.len(),
         skipped,
@@ -302,6 +452,7 @@ pub async fn every(
         match publish(out.as_ref(), &opts).await {
             Ok(p) => tracing::info!(
                 path = p.path,
+                source = p.source,
                 lines = p.lines,
                 pages = p.pages,
                 skipped = p.skipped,
@@ -356,18 +507,164 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let opts = Options {
-            scan_server: url,
+            source: Source::Index(url),
             manifest: "pages-v20261010-2".into(),
             node_id: "node2".into(),
             scans_root: None,
         };
         let p = publish(out.as_ref(), &opts).await.unwrap();
         assert_eq!((p.lines, p.pages, p.skipped, p.missing), (6, 2, 3, 0));
+        assert_eq!(p.source, "index");
         assert!(p.path.starts_with("fetched/pages-v20261010-2/node2."));
         let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
         assert_eq!(list.manifest, "pages-v20261010-2");
         assert!(list.contains("lu_Cypher", "sn2_1901-01-01_ed-2_seq-9"));
         assert_eq!(list.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scans_db_that_cannot_be_read_publishes_nothing() {
+        // The scan server isn't asked: this one would fail the test if it were.
+        let dir = tempfile::tempdir().unwrap();
+        let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let missing = dir.path().join("no-such.pem");
+        let missing = missing.to_str().unwrap();
+        let opts = Options {
+            source: Source::ScansDb(format!(
+                "postgres://localhost:1/usnm_fetch?user=fetch_publisher&sslcert={missing}&sslkey={missing}&sslrootcert={missing}"
+            )),
+            manifest: "pages-v20261010-2".into(),
+            node_id: "node2".into(),
+            scans_root: None,
+        };
+        assert_eq!(opts.source.name(), "scans-db");
+        assert!(!format!("{opts:?}").contains("localhost:1"));
+        assert!(publish(out.as_ref(), &opts).await.is_err());
+        fn files(p: &Path) -> usize {
+            std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { files(&p) } else { 1 })
+                .sum()
+        }
+        assert_eq!(files(dir.path()), 0, "nothing is written");
+    }
+
+    /// The live inventory test (`USNM_TEST_FETCH_PUBLISHER`, a location for
+    /// `fetch_publisher`; `USNM_TEST_FETCH_DB`, one for `fetch_service`, which
+    /// records the scans). Skips without them unless
+    /// `USNM_TEST_FETCH_DB_REQUIRED` is set.
+    #[tokio::test]
+    async fn pg_fetch_publisher_lists_the_held_scans() {
+        let (Ok(publisher), Ok(service)) = (
+            std::env::var("USNM_TEST_FETCH_PUBLISHER"),
+            std::env::var("USNM_TEST_FETCH_DB"),
+        ) else {
+            assert!(
+                std::env::var_os("USNM_TEST_FETCH_DB_REQUIRED").is_none(),
+                "USNM_TEST_FETCH_PUBLISHER and USNM_TEST_FETCH_DB are required"
+            );
+            eprintln!("skipping: USNM_TEST_FETCH_PUBLISHER and USNM_TEST_FETCH_DB not set");
+            return;
+        };
+        let (config, tls, _) = usnm_store::pgmq::connection_options(&service).unwrap();
+        let (client, connection) = config.connect(tls).await.unwrap();
+        tokio::spawn(connection);
+        // Pages no other test or run has recorded.
+        let stamp = chrono::Utc::now().timestamp_millis();
+        // An LCCN is at most 16 characters.
+        let lccn = format!(
+            "pt{:014}",
+            (stamp as u64 * 1000 + u64::from(std::process::id() % 1000)) % 100_000_000_000_000
+        );
+        let batch = format!("pubt_{stamp}");
+        let docs: Vec<String> = (1..=3)
+            .map(|seq| format!("{lccn}_1890-05-03_ed-1_seq-{seq}"))
+            .collect();
+        for (i, doc) in docs.iter().enumerate() {
+            client
+                .execute(
+                    "SELECT usnm_fetch.record_scan($1, $2, 'ocr-scans', $3, 10, $4, 'jp2', NULL, NULL, 'publish test')",
+                    &[
+                        doc,
+                        &batch,
+                        &format!("keep/{batch}/{lccn}/1890-05-03/1/{}.jp2", i + 1),
+                        &format!("{:064x}", i + 1),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // Held, but where the BOINC push can't serve them: a hand-off copy and
+        // a TIFF in the pool.
+        let unserved = [
+            (
+                format!("{lccn}_1890-05-03_ed-1_seq-4"),
+                "handoff-scans",
+                format!("{batch}/{lccn}/1890-05-03/1/4.jp2"),
+                "jp2",
+            ),
+            (
+                format!("{lccn}_1890-05-03_ed-1_seq-5"),
+                "ocr-scans",
+                format!("keep/{batch}/{lccn}/1890-05-03/1/5.tif"),
+                "tif",
+            ),
+        ];
+        for (i, (doc, store, relpath, format)) in unserved.iter().enumerate() {
+            client
+                .execute(
+                    "SELECT usnm_fetch.record_scan($1, $2, $3, $4, 10, $5, $6, NULL, NULL, 'publish test')",
+                    &[
+                        doc,
+                        &batch,
+                        store,
+                        relpath,
+                        &format!("{:064x}", i + 4),
+                        format,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let (pages, rows, skipped) = read_scans_db(&publisher).await.unwrap();
+        assert!(rows >= 3 && rows == pages.len() as u64 + skipped);
+        for doc in &docs {
+            assert!(pages.contains(&Fetched {
+                batch: batch.clone(),
+                doc_id: doc.clone(),
+            }));
+        }
+        for (doc, ..) in &unserved {
+            assert!(!pages.contains(&Fetched {
+                batch: batch.clone(),
+                doc_id: doc.clone(),
+            }));
+        }
+        // Published, with the on-disk filter as an extra: only the first is a file.
+        let scans = tempfile::tempdir().unwrap();
+        touch(
+            scans.path(),
+            &format!("keep/{batch}/{lccn}/1890-05-03/1/1.jp2"),
+        );
+        touch(
+            scans.path(),
+            &format!("keep/{batch}/{lccn}/1890-05-03/1/1.jp2.json"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let opts = Options {
+            source: Source::ScansDb(publisher),
+            manifest: "pages-v20261010-2".into(),
+            node_id: "node2".into(),
+            scans_root: Some(scans.path().to_owned()),
+        };
+        let p = publish(out.as_ref(), &opts).await.unwrap();
+        assert_eq!(p.source, "scans-db");
+        let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
+        assert!(list.contains(&batch, &docs[0]));
+        assert!(!list.contains(&batch, &docs[1]));
+        assert!(p.pages + p.missing >= docs.len());
     }
 
     #[test]
@@ -401,34 +698,42 @@ mod tests {
             line("sn1_1890-05-03_ed-1_seq-3", "b_buf", "full"),
             line("sn1_1890-05-03_ed-2_seq-4", "b_jpg", "full"),
             line("sn1_1890-05-03_ed-1_seq-5", "b_other", "full"),
+            line("sn1_1890-05-03_ed-1_seq-6", "b_keep", "full"),
         ]
         .concat();
         let url = server(body).await;
         let scans = tempfile::tempdir().unwrap();
         let r = scans.path();
         touch(r, "keep/b_keep/sn1/1890-05-03/1/1.jp2");
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/1.jp2.json");
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/2.jp2");
+        touch(r, "buffer/b_buf/sn1/1890-05-03/1/2.jp2.json");
         // Read and deleted: only the marker and sidecar are left.
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.done");
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.json");
         touch(r, "buffer/b_jpg/sn1/1890-05-03/2/4.jpg");
+        touch(r, "buffer/b_jpg/sn1/1890-05-03/2/4.jpg.json");
         // Another batch's copy isn't this one's.
         touch(r, "keep/b_keep/sn1/1890-05-03/1/5.jp2");
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/5.jp2.json");
+        // A scan with no sidecar can't be pushed.
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/6.jp2");
         let dir = tempfile::tempdir().unwrap();
         let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let opts = Options {
-            scan_server: url,
+            source: Source::Index(url),
             manifest: "pages-v20261010-2".into(),
             node_id: "node2".into(),
             scans_root: Some(r.to_owned()),
         };
         let p = publish(out.as_ref(), &opts).await.unwrap();
-        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (5, 3, 0, 2));
+        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (6, 3, 0, 3));
         let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
         assert!(list.contains("b_keep", "sn1_1890-05-03_ed-1_seq-1"));
         assert!(list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-2"));
         assert!(list.contains("b_jpg", "sn1_1890-05-03_ed-2_seq-4"));
         assert!(!list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-3"));
+        assert!(!list.contains("b_keep", "sn1_1890-05-03_ed-1_seq-6"));
         // A root with neither set fails, rather than publishing nothing.
         let empty = tempfile::tempdir().unwrap();
         let opts = Options {
