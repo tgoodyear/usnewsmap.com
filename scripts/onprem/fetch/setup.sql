@@ -11,6 +11,9 @@
 --                   exhausted job back in the queue with usnm_fetch.requeue.
 --   dash_reader     dashboards and alert checks: reads everything, changes nothing.
 \set ON_ERROR_STOP on
+-- One transaction: no function is callable before its grants are set, and a run that stops
+-- partway leaves nothing behind.
+BEGIN;
 
 DO $$
 DECLARE r text;
@@ -506,3 +509,5 @@ GRANT EXECUTE ON FUNCTION usnm_fetch.begin_request(text, text, text, text, inter
     usnm_fetch.finish_request(text, uuid, boolean, text),
     usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)
     TO fetch_service;
+
+COMMIT;
