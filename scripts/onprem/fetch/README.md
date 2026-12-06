@@ -14,11 +14,11 @@ database owner in the database the fetch service uses. It's safe to run again.
 psql -v ON_ERROR_STOP=1 -d <database> -f setup.sql
 ```
 
-| Role             | May                                                                           |
-| ---------------- | ----------------------------------------------------------------------------- |
-| `fetch_service`  | Claim and settle jobs; keep budgets, byte counts, held-back files, run status |
-| `fetch_producer` | Add jobs, read their state, put an exhausted job back with `requeue`          |
-| `dash_reader`    | Read everything                                                               |
+| Role              | May                                                                             |
+| ----------------- | ------------------------------------------------------------------------------- |
+| `fetch_service`   | Claim and settle jobs; keep budgets, byte counts, held-back files, run status   |
+| `fetch_producer`  | Add jobs, read their state, put an exhausted job back with `requeue`            |
+| `dash_reader`     | Read everything                                                                 |
 | `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` |
 
 Each role logs in only with a client certificate whose CN is the role, as the
