@@ -59,7 +59,21 @@ BEGIN
       ('fetch_service', 'usnm_fetch.refetch_grants', 'INSERT', false),
       ('fetch_service', 'usnm_fetch.refetch_grants', 'UPDATE', false),
       ('dash_reader', 'usnm_fetch.refetch_grants', 'SELECT', true),
-      ('dash_reader', 'usnm_fetch.page_requests', 'UPDATE', false)
+      ('dash_reader', 'usnm_fetch.page_requests', 'UPDATE', false),
+      -- The publisher reads the scans table and nothing else.
+      ('fetch_publisher', 'usnm_fetch.scans', 'SELECT', true),
+      ('fetch_publisher', 'usnm_fetch.scans', 'INSERT', false),
+      ('fetch_publisher', 'usnm_fetch.scans', 'UPDATE', false),
+      ('fetch_publisher', 'usnm_fetch.scans', 'DELETE', false),
+      ('fetch_publisher', 'usnm_fetch.scan_copies', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.scan_files', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.page_requests', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.refetch_grants', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.scan_stores', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.jobs', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.budgets', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.daily_bytes', 'SELECT', false),
+      ('fetch_publisher', 'usnm_fetch.runs', 'SELECT', false)
     ) AS t(role, tbl, priv, expected)
   LOOP
     got := has_table_privilege(want.role, want.tbl, want.priv);
@@ -100,7 +114,11 @@ BEGIN
       ('fetch_producer', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', false),
       ('fetch_producer', 'usnm_fetch.allow_refetch(text, text, text)', false),
       ('dash_reader', 'usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)', false),
-      ('dash_reader', 'usnm_fetch.allow_refetch(text, text, text)', false)
+      ('dash_reader', 'usnm_fetch.allow_refetch(text, text, text)', false),
+      ('fetch_publisher', 'usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)', false),
+      ('fetch_publisher', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', false),
+      ('fetch_publisher', 'usnm_fetch.allow_refetch(text, text, text)', false),
+      ('fetch_publisher', 'usnm_fetch.requeue(text, text)', false)
     ) AS t(role, fn, expected)
   LOOP
     got := has_function_privilege(want.role, want.fn, 'EXECUTE');
@@ -116,8 +134,23 @@ BEGIN
      OR has_function_privilege('dash_reader', 'usnm_fetch.requeue(text, text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'a role other than fetch_producer may requeue a job';
   END IF;
+  -- Nor any table added later: every privilege on every other table is checked.
+  FOR want IN
+    SELECT c.oid::regclass::text AS tbl, p.priv
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES',
+        'TRIGGER']) AS p(priv)
+    WHERE n.nspname = 'usnm_fetch' AND c.relkind IN ('r', 'p', 'v', 'm')
+      AND (c.relname <> 'scans' OR p.priv <> 'SELECT')
+  LOOP
+    IF has_table_privilege('fetch_publisher', want.tbl, want.priv) THEN
+      RAISE EXCEPTION 'fetch_publisher % on %: true (expected false)', want.priv, want.tbl;
+    END IF;
+  END LOOP;
   IF has_database_privilege('fetch_service', current_database(), 'CREATE')
-     OR has_schema_privilege('fetch_producer', 'usnm_fetch', 'CREATE') THEN
+     OR has_schema_privilege('fetch_producer', 'usnm_fetch', 'CREATE')
+     OR has_schema_privilege('fetch_publisher', 'usnm_fetch', 'CREATE') THEN
     RAISE EXCEPTION 'a fetch role may create objects';
   END IF;
 END $$;

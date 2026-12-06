@@ -157,6 +157,7 @@ jobs:
           echo "USNM_TEST_DOCUMENTS=$location" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_DB=$(cat "$RUNNER_TEMP/queue/fetch-service.location")" >> "$GITHUB_ENV"
           echo "USNM_TEST_FETCH_PRODUCER=$(cat "$RUNNER_TEMP/queue/fetch-producer.location")" >> "$GITHUB_ENV"
+          echo "USNM_TEST_FETCH_PUBLISHER=$(cat "$RUNNER_TEMP/queue/fetch-publisher.location")" >> "$GITHUB_ENV"
       - name: usnm-store's live queue test
         env:
           USNM_TEST_PGMQ_REQUIRED: '1'

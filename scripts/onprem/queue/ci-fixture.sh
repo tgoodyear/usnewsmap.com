@@ -3,8 +3,9 @@
 # network clients by client certificate (CN = role), the usnm_queue database with setup.sql
 # applied and test_roles.sql checked. Prints the postgres:// location for --role, for
 # usnm-store's live test (USNM_TEST_PGMQ). Also the fetch queue's database (#1413), usnm_fetch,
-# with ../fetch/setup.sql applied and checked; the locations for its two writing roles are left
-# in <workdir>/fetch-service.location and <workdir>/fetch-producer.location.
+# with ../fetch/setup.sql applied and checked; the locations for its roles are left in
+# <workdir>/fetch-service.location, fetch-producer.location, dash-reader.location and
+# fetch-publisher.location.
 #
 #   ci-fixture.sh --workdir <dir> [--role ingest_producer] [--port 54329] [--name usnm-queue-ci]
 #
@@ -44,7 +45,7 @@ openssl x509 -req -in "$C/client.csr" -CA "$C/ca.pem" -CAkey "$C/ca.key" -CAcrea
   -sha256 -extfile "$C/client.ext" -out "$WORK/client/client.crt" 2> /dev/null
 cp "$C/ca.pem" "$WORK/client/ca.pem"
 chmod 600 "$WORK/client/client.key"
-for r in fetch_service fetch_producer dash_reader; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher; do
   d=$WORK/$r
   mkdir -p "$d"
   openssl genrsa -out "$d/client.key" 2048 2> /dev/null
@@ -105,7 +106,7 @@ psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null
 psql_admin -d usnm_fetch < "$here/../fetch/setup.sql" > /dev/null # safe to run again
 psql_admin -d usnm_fetch < "$here/../fetch/test_roles.sql" >&2
 psql_admin -d usnm_fetch < "$here/../fetch/test_inventory.sql" >&2
-for r in fetch_service fetch_producer dash_reader; do
+for r in fetch_service fetch_producer dash_reader fetch_publisher; do
   printf 'postgres://localhost:%s/usnm_fetch?user=%s&sslcert=%s&sslkey=%s&sslrootcert=%s\n' \
     "$PORT" "$r" "$WORK/$r/client.crt" "$WORK/$r/client.key" "$WORK/$r/ca.pem" \
     > "$WORK/${r//_/-}.location"

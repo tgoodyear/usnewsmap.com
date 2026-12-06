@@ -321,13 +321,21 @@ enum Command {
         #[command(flatten)]
         engine: Box<EngineArgs>,
     },
-    /// Publish the scan server's fetched list once (12 Step 11): read
-    /// `<scan server>/index/full.jsonl` and write the full-size scans'
-    /// pages to `ocr-out/fetched/<manifest>/<node>.<stamp>.parquet`.
+    /// Publish the fetched list once (12 Step 11): read
+    /// `<scan server>/index/full.jsonl`, or with --scans-db the scan
+    /// inventory's held scans, and write the pages to
+    /// `ocr-out/fetched/<manifest>/<node>.<stamp>.parquet`.
     PublishFetched {
-        /// The scan server, `http://<host>:8380`.
+        /// The scan server, `http://<host>:8380`. Needed unless --scans-db
+        /// is set; not asked when it is.
         #[arg(long, env = "USNM_OCR_SCAN_CACHE_URL")]
-        scan_cache_url: String,
+        scan_cache_url: Option<String>,
+        /// The scan inventory's database (#2351), a `postgres://` location
+        /// as `USNM_FETCH_DB` takes it, for the read-only `fetch_publisher`
+        /// role. When set, the list is the inventory's held scans instead of
+        /// the scan server's index.
+        #[arg(long, env = "USNM_OCR_SCANS_DB")]
+        scans_db: Option<String>,
         /// `https://<account>.blob.core.windows.net/ocr-out`, or a directory.
         #[arg(long, env = "USNM_OCR_OUT_URL")]
         out_url: String,
@@ -905,6 +913,22 @@ enum Command {
     },
 }
 
+/// Where `publish-fetched` reads the pages: the scan inventory when
+/// `--scans-db` is set, else the scan server's index. Empty values count
+/// as unset, as the environment file may leave them.
+fn fetched_source(
+    scan_cache_url: Option<String>,
+    scans_db: Option<String>,
+) -> anyhow::Result<publish::Source> {
+    if let Some(db) = scans_db.filter(|d| !d.is_empty()) {
+        return Ok(publish::Source::ScansDb(db));
+    }
+    scan_cache_url
+        .filter(|u| !u.is_empty())
+        .map(publish::Source::Index)
+        .context("publish-fetched needs --scan-cache-url or --scans-db")
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
@@ -977,6 +1001,81 @@ mod cli_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn publish_fetched_reads_the_scans_db_when_named() {
+        let _env = env_lock();
+        const NAMES: [&str; 2] = ["USNM_OCR_SCAN_CACHE_URL", "USNM_OCR_SCANS_DB"];
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(NAMES.map(|n| (n, std::env::var_os(n))).to_vec());
+        for n in NAMES {
+            std::env::remove_var(n);
+        }
+        let source = |extra: &[&str]| {
+            let args = [
+                "usnm-ocr-worker",
+                "publish-fetched",
+                "--out-url",
+                "o",
+                "--node-id",
+                "node",
+                "--manifest",
+                "pages-v20261010-2",
+            ];
+            match Cli::try_parse_from(args.iter().chain(extra)).unwrap().command {
+                Command::PublishFetched {
+                    scan_cache_url,
+                    scans_db,
+                    ..
+                } => fetched_source(scan_cache_url, scans_db),
+                _ => panic!("expected publish-fetched"),
+            }
+        };
+        let server = "http://scans.example:8380";
+        let db = "postgres://db.example:5432/usnm_fetch?user=fetch_publisher";
+        // Neither: an error, not a guess.
+        assert!(source(&[]).is_err());
+        assert!(source(&["--scan-cache-url", "", "--scans-db", ""]).is_err());
+        // The index, as before.
+        assert_eq!(
+            source(&["--scan-cache-url", server]).unwrap(),
+            publish::Source::Index(server.into())
+        );
+        // The inventory wins when named, and an empty one is unset.
+        assert_eq!(
+            source(&["--scan-cache-url", server, "--scans-db", db]).unwrap(),
+            publish::Source::ScansDb(db.into())
+        );
+        assert_eq!(
+            source(&["--scans-db", db]).unwrap(),
+            publish::Source::ScansDb(db.into())
+        );
+        assert_eq!(
+            source(&["--scan-cache-url", server, "--scans-db", ""]).unwrap(),
+            publish::Source::Index(server.into())
+        );
+        // From the environment, as a unit sets it.
+        std::env::set_var(NAMES[0], server);
+        assert_eq!(source(&[]).unwrap(), publish::Source::Index(server.into()));
+        std::env::set_var(NAMES[1], db);
+        let s = source(&[]).unwrap();
+        assert_eq!(s, publish::Source::ScansDb(db.into()));
+        assert_eq!(s.name(), "scans-db");
+        // The location stays out of debug output.
+        assert!(!format!("{s:?}").contains("db.example"));
+        std::env::set_var(NAMES[1], "");
+        assert_eq!(source(&[]).unwrap().name(), "index");
     }
 
     #[test]
@@ -1731,10 +1830,12 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             check_node_id(&node_id)?;
             let publish = match publish_fetched.filter(|m| !m.is_empty()) {
                 Some(manifest) => Some(publish::Options {
-                    scan_server: scan_cache_url
-                        .clone()
-                        .filter(|u| !u.is_empty())
-                        .context("--publish-fetched needs --scan-cache-url")?,
+                    source: publish::Source::Index(
+                        scan_cache_url
+                            .clone()
+                            .filter(|u| !u.is_empty())
+                            .context("--publish-fetched needs --scan-cache-url")?,
+                    ),
                     manifest,
                     node_id: node_id.clone(),
                     scans_root: scans_root.filter(|p| !p.as_os_str().is_empty()),
@@ -1865,17 +1966,19 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
         }
         Command::PublishFetched {
             scan_cache_url,
+            scans_db,
             out_url,
             node_id,
             manifest,
             scans_root,
         } => {
             check_node_id(&node_id)?;
+            let source = fetched_source(scan_cache_url, scans_db)?;
             let out = usnm_store::open(&out_url)?;
             let p = publish::publish(
                 out.as_ref(),
                 &publish::Options {
-                    scan_server: scan_cache_url,
+                    source,
                     manifest,
                     node_id,
                     scans_root: scans_root.filter(|p| !p.as_os_str().is_empty()),
@@ -1884,7 +1987,7 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             .await?;
             println!(
                 "{}",
-                serde_json::json!({"path": p.path, "lines": p.lines, "pages": p.pages, "skipped": p.skipped, "missing": p.missing})
+                serde_json::json!({"path": p.path, "source": p.source, "lines": p.lines, "pages": p.pages, "skipped": p.skipped, "missing": p.missing})
             );
             Ok(())
         }

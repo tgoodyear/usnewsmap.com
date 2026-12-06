@@ -7,7 +7,7 @@ one budget per host policy, wherever it runs, and a file is asked for once.
 
 ## Schema and roles
 
-`setup.sql` creates the `usnm_fetch` schema and three roles. Run it as the
+`setup.sql` creates the `usnm_fetch` schema and four roles. Run it as the
 database owner in the database the fetch service uses. It's safe to run again.
 
 ```sh
@@ -19,6 +19,7 @@ psql -v ON_ERROR_STOP=1 -d <database> -f setup.sql
 | `fetch_service`  | Claim and settle jobs; keep budgets, byte counts, held-back files, run status |
 | `fetch_producer` | Add jobs, read their state, put an exhausted job back with `requeue`          |
 | `dash_reader`    | Read everything                                                               |
+| `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` |
 
 Each role logs in only with a client certificate whose CN is the role, as the
 [queue database's](../queue/README.md) roles do, and none has a password.
@@ -285,7 +286,8 @@ The load is safe to run again and keeps any scan already recorded.
 `USNM_TEST_FETCH_DB` and `USNM_TEST_FETCH_PRODUCER` hold locations for
 `fetch_service` and `fetch_producer`
 (`postgres://host:port/db?user=<role>&sslcert=..&sslkey=..&sslrootcert=..`),
-and skips them otherwise. Downloads in them come from a stand-in server in the
+and skips them otherwise. The publisher's test also needs
+`USNM_TEST_FETCH_PUBLISHER`, a location for `fetch_publisher`. Downloads in them come from a stand-in server in the
 test process; nothing outside is fetched.
 
 `test_inventory.sql` checks the inventory's rules (asked once, a retry is the

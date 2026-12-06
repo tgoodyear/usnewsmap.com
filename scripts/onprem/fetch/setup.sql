@@ -10,6 +10,8 @@
 --   fetch_producer  whoever asks for files: adds jobs, reads their state, and puts an
 --                   exhausted job back in the queue with usnm_fetch.requeue.
 --   dash_reader     dashboards and alert checks: reads everything, changes nothing.
+--   fetch_publisher usnm-ocr-worker publish-fetched --scans-db: reads the scan inventory's
+--                   scans table and nothing else (#2351).
 \set ON_ERROR_STOP on
 -- One transaction: no function is callable before its grants are set, and a run that stops
 -- partway leaves nothing behind.
@@ -18,7 +20,7 @@ BEGIN;
 DO $$
 DECLARE r text;
 BEGIN
-  FOREACH r IN ARRAY ARRAY['fetch_service', 'fetch_producer', 'dash_reader'] LOOP
+  FOREACH r IN ARRAY ARRAY['fetch_service', 'fetch_producer', 'dash_reader', 'fetch_publisher'] LOOP
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r) THEN
       EXECUTE format('CREATE ROLE %I LOGIN', r);
     END IF;
@@ -485,8 +487,10 @@ $$;
 REVOKE ALL ON FUNCTION usnm_fetch.requeue(text, text) FROM PUBLIC;
 
 -- Grants start from nothing, so a role keeps no privilege an earlier version of this file gave it.
-REVOKE ALL ON ALL TABLES IN SCHEMA usnm_fetch FROM fetch_service, fetch_producer, dash_reader;
-REVOKE ALL ON ALL FUNCTIONS IN SCHEMA usnm_fetch FROM fetch_service, fetch_producer, dash_reader;
+REVOKE ALL ON ALL TABLES IN SCHEMA usnm_fetch
+    FROM fetch_service, fetch_producer, dash_reader, fetch_publisher;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA usnm_fetch
+    FROM fetch_service, fetch_producer, dash_reader, fetch_publisher;
 GRANT USAGE ON SCHEMA usnm_fetch TO fetch_service, fetch_producer, dash_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA usnm_fetch TO fetch_service, fetch_producer, dash_reader;
 -- fetch_service settles jobs but never adds or removes one.
@@ -499,6 +503,9 @@ GRANT INSERT, UPDATE, DELETE ON usnm_fetch.held_back TO fetch_service;
 GRANT INSERT (queue, name, size, sha256, dest, sources, priority, requested_by, batch, max_attempts)
     ON usnm_fetch.jobs TO fetch_producer;
 GRANT EXECUTE ON FUNCTION usnm_fetch.requeue(text, text) TO fetch_producer;
+-- fetch_publisher lists the held scans for the seeder; it reads that one table only.
+GRANT USAGE ON SCHEMA usnm_fetch TO fetch_publisher;
+GRANT SELECT ON usnm_fetch.scans TO fetch_publisher;
 -- The scan inventory (#2351) is written only through its functions; the tables themselves
 -- are read-only to every role.
 REVOKE ALL ON FUNCTION usnm_fetch.begin_request(text, text, text, text, interval, integer),
