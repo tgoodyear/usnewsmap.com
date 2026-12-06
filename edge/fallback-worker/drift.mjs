@@ -31,7 +31,10 @@ function differences(expected, actual, path) {
  * `boinc-dev.usnewsmap.com/upload*` or `https://boinc-dev.usnewsmap.com/upload*`.
  */
 function routeHost(pattern) {
-  return pattern.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].toLowerCase();
+  return pattern
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+    .split("/")[0]
+    .toLowerCase();
 }
 
 /**
@@ -51,26 +54,52 @@ function covers(app, host) {
  * of the most specific application only and inherits nothing from a broader one.
  */
 function specificity(app, host) {
-  if (app.type !== "self_hosted") return 0;
+  return Math.max(
+    0,
+    ...hostDomains(app, host)
+      .filter((d) => d.path === "")
+      .map((d) => d.name.replaceAll("*", "").length),
+  );
+}
+
+/**
+ * The domains of a self-hosted `app` whose hostname part matches `host`, each as
+ * `{name, path}`: `phoenix.usnewsmap.com/admin` is `{name: "phoenix.usnewsmap.com", path: "admin"}`.
+ * An app's domains are `domain`, `self_hosted_domains` and its public `destinations`.
+ */
+function hostDomains(app, host) {
+  if (app.type !== "self_hosted") return [];
   const domains = [
     app.domain,
     ...(app.self_hosted_domains ?? []),
     ...(app.destinations ?? []).filter((d) => d.type === "public").map((d) => d.uri),
   ];
-  return Math.max(0, ...domains.map((domain) => {
-    if (typeof domain !== "string") return 0;
-    const [name, ...path] = domain.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").toLowerCase().split("/");
-    if (path.join("/") !== "") return 0;
-    const pattern = name.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^.]*");
-    return new RegExp(`^${pattern}$`).test(host) ? name.replaceAll("*", "").length : 0;
-  }));
+  return domains.flatMap((domain) => {
+    if (typeof domain !== "string") return [];
+    const [name, ...path] = domain
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .toLowerCase()
+      .split("/");
+    const pattern = name
+      .split("*")
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[^.]*");
+    return new RegExp(`^${pattern}$`).test(host) ? [{ name, path: path.join("/") }] : [];
+  });
+}
+
+/** Whether `app` is on a path under `host`, such as `phoenix.usnewsmap.com/admin`. */
+function onPath(app, host) {
+  return hostDomains(app, host).some((d) => d.path !== "");
 }
 
 /**
  * The drift for the hostnames in `required`, given the account's Access apps as read:
  * `[{name, type, domain, self_hosted_domains, destinations, policies: [{decision}]}]`.
  * A hostname needs a self-hosted app that covers it, and the most specific such app
- * needs a policy that allows.
+ * needs a policy that allows. An app on a path under the hostname needs one too:
+ * Cloudflare applies that app's policies to its path and inherits none from the
+ * whole-host app, so a path app with only a bypass policy leaves the path public.
  * An empty app list is drift by itself: Cloudflare returns one, not an error, to a
  * token without Access: Apps and Policies Read.
  */
@@ -82,14 +111,20 @@ function accessProblems(required, apps) {
   return required.flatMap((hostname) => {
     const host = hostname.toLowerCase();
     const covering = apps.filter((app) => covers(app, host));
-    if (!covering.length) return [`access ${hostname}: no self-hosted Access app covers it`];
+    const unguarded = (app) => !(app.policies ?? []).some((p) => p.decision === "allow");
+    const paths = apps
+      .filter((app) => onPath(app, host) && unguarded(app))
+      .map((app) => `access ${hostname}: Access app ${app.name} on a path has no allow policy`);
+    if (!covering.length) return [`access ${hostname}: no self-hosted Access app covers it`, ...paths];
     // Only the most specific app decides: a wildcard app's allow policy does not reach a
     // hostname that has an app of its own.
     const best = Math.max(...covering.map((app) => specificity(app, host)));
-    return covering
-      .filter((app) => specificity(app, host) === best)
-      .filter((app) => !(app.policies ?? []).some((p) => p.decision === "allow"))
-      .map((app) => `access ${hostname}: Access app ${app.name} has no allow policy`);
+    return [
+      ...covering
+        .filter((app) => specificity(app, host) === best && unguarded(app))
+        .map((app) => `access ${hostname}: Access app ${app.name} has no allow policy`),
+      ...paths,
+    ];
   });
 }
 
@@ -171,15 +206,15 @@ async function list(token, path) {
 }
 
 /**
- * The account's Access apps. Each app that covers a hostname in `required` gets its
- * `policies` read; the others are returned without, since `compare` doesn't use them.
+ * The account's Access apps. Each app that covers a hostname in `required`, or sits on
+ * a path under one, gets its `policies` read; the others are returned without, since `compare` doesn't use them.
  */
 async function readAccessApps(token, account, required) {
   if (!required.length) return [];
   const apps = await list(token, `/accounts/${account}/access/apps`);
   return Promise.all(
     apps.map(async (app) =>
-      required.some((hostname) => covers(app, hostname.toLowerCase()))
+      required.some((hostname) => covers(app, hostname.toLowerCase()) || onPath(app, hostname.toLowerCase()))
         ? { ...app, policies: await list(token, `/accounts/${account}/access/apps/${app.id}/policies`) }
         : app,
     ),
