@@ -237,7 +237,12 @@ impl LocClient {
         if self.not_slowed().is_err() {
             return Err(ProbeFailure::Failed(None));
         }
-        match self.charged(self.http.get(url).send().await, url) {
+        let res = self.charged(self.http.get(url).send().await, url);
+        // A hop refused because the budget slowed meanwhile.
+        if matches!(&res, Ok(r) if r.status().is_redirection()) && self.not_slowed().is_err() {
+            return Err(ProbeFailure::Failed(None));
+        }
+        match res {
             Ok(resp) if self.cfg.html_is_block && html_page(&resp).is_some() => {
                 self.block_hold(server, resp.status(), "html_challenge", retry_after(&resp));
                 Err(ProbeFailure::Blocked(FetchError::Transient(format!(
@@ -370,7 +375,13 @@ impl LocClient {
             self.not_slowed()?;
             let wait = self.cfg.backoff * attempt;
             let sent = Instant::now();
-            match self.charged(self.http.get(url).send().await, url) {
+            let res = self.charged(self.http.get(url).send().await, url);
+            // A same-host hop the client didn't follow because the budget
+            // slowed meanwhile: nothing more was sent.
+            if matches!(&res, Ok(r) if r.status().is_redirection()) {
+                self.not_slowed()?;
+            }
+            match res {
                 Ok(resp) if resp.status().is_success() => {
                     if self.cfg.html_is_block {
                         if let Some(why) = html_page(&resp) {
