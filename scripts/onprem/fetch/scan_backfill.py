@@ -17,7 +17,8 @@ are mounted at the paths the list names, then load the output as the database ow
 
 The scan is the first of: a file in the scan pool's keep/, then its buffer/, then the other
 stores in the order --store gives them. A file whose sidecar is missing or unreadable is still
-recorded, with its size from stat and no checksum; the report counts them.
+recorded, with its size from stat and no checksum; the report counts them (no_sidecar for scans,
+copy_no_sidecar for copies).
 """
 import argparse
 import datetime
@@ -77,7 +78,7 @@ def sidecar(path):
     out = {}
     if isinstance(meta.get("bytes"), int) and meta["bytes"] > 0:
         out["size"] = meta["bytes"]
-    if isinstance(meta.get("sha256"), str) and SHA256.match(meta["sha256"]):
+    if isinstance(meta.get("sha256"), str) and SHA256.fullmatch(meta["sha256"]):
         out["sha256"] = meta["sha256"]
     if isinstance(meta.get("format"), str) and meta["format"] in FORMATS:
         out["format"] = meta["format"]
@@ -91,7 +92,7 @@ def sidecar(path):
 
 def timestamp(value):
     """Whether value is an ISO 8601 time with a zone, as the sidecars write it."""
-    if not isinstance(value, str) or not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:?[0-9]{2})$", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9]{2}:?[0-9]{2})", value):
         return False
     try:
         return datetime.datetime.fromisoformat(value).tzinfo is not None
@@ -165,6 +166,8 @@ def plan(described, report):
                       meta.get("source_url"), meta.get("fetched_at")))
         for _, _, _, (cstore, crel, _), cmeta in files[1:]:
             copies.append((doc_id, cstore, crel, cmeta["size"], cmeta.get("sha256")))
+            if "sha256" not in cmeta:
+                report["copy_no_sidecar"] += 1
             if cmeta.get("sha256") and meta.get("sha256") and cmeta["sha256"] != meta["sha256"]:
                 report["sidecar_sha_differs"] += 1
     report["pages"] = len(scans)
@@ -201,7 +204,7 @@ def main(argv=None):
     if args.threads < 1:
         ap.error("--threads must be at least 1")
     report = {k: 0 for k in ("bad_line", "no_store", "missing_file", "empty_file", "no_sidecar",
-                              "sidecar_sha_differs")}
+                              "copy_no_sidecar", "sidecar_sha_differs")}
     with open(args.list, encoding="utf-8") as f:
         items = read_list(f, stores, report)
     described = []

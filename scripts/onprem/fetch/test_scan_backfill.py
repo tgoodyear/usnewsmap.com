@@ -121,6 +121,21 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(len(copies), 1)
         self.assertEqual(report["sidecar_sha_differs"], 1)
 
+    def test_a_checksum_or_time_with_a_trailing_newline_is_dropped(self):
+        # Python's $ matches before a final newline; Postgres's CHECK would refuse the row.
+        self.put("cold/ocr-scans/keep/b/1.jp2",
+                 meta={"bytes": 10, "sha256": SHA + "\n", "fetched_at": "2026-12-06T08:19:12Z\n"})
+        scans, _, report = self.run_backfill()
+        self.assertEqual(scans[0][4:9], ["10", r"\N", "jp2", r"\N", r"\N"])
+        self.assertEqual(report["no_sidecar"], 1)
+
+    def test_a_copy_with_no_checksum_is_counted(self):
+        self.put("cold/ocr-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": SHA})
+        self.put("tank/handoff-scans/keep/b/1.jp2")
+        _, copies, report = self.run_backfill()
+        self.assertEqual(copies[0][4], r"\N")
+        self.assertEqual((report["no_sidecar"], report["copy_no_sidecar"]), (0, 1))
+
     def test_bad_lines_missing_files_and_unknown_stores_are_counted_not_loaded(self):
         self.put("cold/ocr-scans/keep/b/1.jp2")
         self.lines += [
