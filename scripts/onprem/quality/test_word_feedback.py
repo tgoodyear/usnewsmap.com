@@ -127,6 +127,15 @@ class Engines(unittest.TestCase):
             self.assertEqual(m.alto_engine(files, DOC, "20261201T000000Z"), "Surya & co 0.17")
             self.assertIsNone(m.alto_engine(files, DOC, "20260101T000000Z"))
 
+    def test_two_nodes_with_one_stamp_give_the_file_the_api_serves(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, body in [(f"{DOC}.node1.{STAMP}.xml", ALTO3), (f"{DOC}.node2.{STAMP}.xml", ALTO4)]:
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(body)
+            files = m.alto_files(d)
+            self.assertTrue(files[(DOC, STAMP)].endswith(f"{DOC}.node2.{STAMP}.xml"))
+            self.assertEqual(m.alto_engine(files, DOC, STAMP), "Surya & co 0.17")
+
     def test_a_run_lists_the_alto_directory_and_reads_a_file_once(self):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, "days"))

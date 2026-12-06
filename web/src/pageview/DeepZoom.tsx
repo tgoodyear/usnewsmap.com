@@ -1,7 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type OpenSeadragon from "openseadragon";
-import { iiifTileSource, PAGE_BASE, pageTransform, revealDelta } from "./deepzoom";
+import { iiifTileSource, PAGE_BASE, pageTransform, revealDelta, visibleView } from "./deepzoom";
 
 export type DeepZoomHandle = {
   /** Multiplies the zoom by `factor`, within the viewer's limits. */
@@ -206,7 +206,8 @@ export function DeepZoom({
           const size = v.viewport.getContainerSize();
           const { dx, dy } = revealDelta(
             { left: a.x, top: a.y, right: b.x, bottom: b.y },
-            { left: 0, top: 0, right: size.x, bottom: size.y },
+            // The viewer can extend past the browser's viewport: reveal into what is on screen.
+            visibleView(v.container.getBoundingClientRect(), size, window.innerWidth, window.innerHeight),
           );
           if (dx || dy) v.viewport.panBy(v.viewport.deltaPointsFromPixels(new OSD.Point(dx, dy), false), false);
         },

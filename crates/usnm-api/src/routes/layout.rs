@@ -387,19 +387,19 @@ pub async fn layout(
     // so its version is part of both identities.
     let snap = state.snapshot.load_full();
     let version = snap.refdata.version();
-    let etag = format!("\"{node}.{stamp}.{version}.{FORMAT}\"");
     let key = format!("layout|{version}|{}", found.path);
     // The file's label is cached beside its body, so a 304 needs neither
     // the file nor the body once the page has been built.
     let label_key = format!("layout-source|{version}|{}", found.path);
-    let known = state.cache.get(&label_key).await.map(|l| label(&l));
-    if let Some(source) = known {
+    let known = state.cache.get(&label_key).await.map(|l| facts(&l));
+    if let Some(known) = known {
+        let etag = layout_etag(&node, &stamp, version, known.image);
         if not_modified(&request_headers, &etag) {
             return Ok(with_cache(
                 StatusCode::NOT_MODIFIED.into_response(),
                 &etag,
                 version,
-                source,
+                known.source,
             ));
         }
     }
@@ -414,49 +414,58 @@ pub async fn layout(
     let seen = Arc::new(OnceLock::new());
     let render: Render = {
         let (doc, seen) = (doc.clone(), seen.clone());
+        let (stamp, node) = (stamp.clone(), node.clone());
         Box::new(move |xml: &[u8]| {
             let source = stored_label(xml);
-            let _ = seen.set(source);
+            let image = super::scan_image::iiif_base(xml).is_some();
+            let _ = seen.set(Facts { source, image });
             build(xml, doc, engine, source, stamp, node)
         })
     };
     let body = built(&state, key, found.into(), doc, render).await?;
-    let source = match known.or_else(|| seen.get().copied()) {
-        Some(source) => source,
+    let facts = match known.or_else(|| seen.get().copied()) {
+        Some(facts) => facts,
         // Built by another request, with the label not cached yet or
         // dropped from the cache since: read from the body, off the
         // async workers, and kept.
         None => {
             let body = body.clone();
-            tokio::task::spawn_blocking(move || body_label(&body))
+            tokio::task::spawn_blocking(move || body_facts(&body))
                 .await
                 .map_err(|e| ApiError::Backend(e.to_string()))?
         }
     };
+    let etag = layout_etag(&node, &stamp, version, facts.image);
     if known.is_none() {
-        state
-            .cache
-            .insert(label_key, Arc::new(source.as_bytes().to_vec()))
-            .await;
-        // Only the file says which it is, so without a cached label the
-        // 304 comes after the body.
+        state.cache.insert(label_key, Arc::new(facts.cached())).await;
+        // Only the file says which it is and whether it names an image, so
+        // without cached facts the 304 comes after the body.
         if not_modified(&request_headers, &etag) {
             return Ok(with_cache(
                 StatusCode::NOT_MODIFIED.into_response(),
                 &etag,
                 version,
-                source,
+                facts.source,
             ));
         }
     }
-    Ok(with_cache(json(&body), &etag, version, source))
+    Ok(with_cache(json(&body), &etag, version, facts.source))
 }
 
 /// The revision of the stored layout's body, the last part of its `ETag`:
 /// it changes when the body gains or loses a field, so a client holding an
 /// older body gets the new one instead of a 304. `l2` added `source` and
 /// `units` (#1907); bodies before it had no revision in the `ETag`.
-const FORMAT: &str = "l2";
+const FORMAT: &str = "l3";
+
+/// The `ETag` of a stored layout. It names the file (node and stamp), the
+/// snapshot's version and the body's revision, and whether the body carries
+/// the scan's address: a client holding a body with `image: null` is not
+/// told it is current once the same file's body has an address.
+fn layout_etag(node: &str, stamp: &str, version: &str, image: bool) -> String {
+    let image = if image { ".img" } else { "" };
+    format!("\"{node}.{stamp}.{version}.{FORMAT}{image}\"")
+}
 
 /// `X-Usnm-Source` and the body's `source`: a reading of ours, a line
 /// merge (LoC's page with some lines read again by us, #1621) and LoC's.
@@ -474,24 +483,60 @@ fn stored_label(xml: &[u8]) -> &'static str {
     }
 }
 
-/// A cached label as the constant it was written from.
-fn label(cached: &[u8]) -> &'static str {
-    if cached == MERGED.as_bytes() {
-        MERGED
-    } else {
-        OURS
+/// What the `ETag` and the response's label need to know about a stored
+/// file's body without building it: its `source` and whether `image` is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Facts {
+    source: &'static str,
+    image: bool,
+}
+
+/// The suffix a cached entry carries when the body names an image.
+const IMAGE_MARK: &[u8] = b"+image";
+
+impl Facts {
+    fn cached(self) -> Vec<u8> {
+        let mut v = self.source.as_bytes().to_vec();
+        if self.image {
+            v.extend_from_slice(IMAGE_MARK);
+        }
+        v
     }
 }
 
-/// The `source` that [`build`] wrote into a stored file's body.
-fn body_label(body: &[u8]) -> &'static str {
+/// Cached facts as the constants they were written from.
+fn facts(cached: &[u8]) -> Facts {
+    let (label, image) = match cached.strip_suffix(IMAGE_MARK) {
+        Some(label) => (label, true),
+        None => (cached, false),
+    };
+    Facts {
+        source: if label == MERGED.as_bytes() {
+            MERGED
+        } else {
+            OURS
+        },
+        image,
+    }
+}
+
+/// The `source` and whether `image` is set, as [`build`] wrote them into a
+/// stored file's body.
+fn body_facts(body: &[u8]) -> Facts {
     #[derive(serde::Deserialize)]
     struct Head<'a> {
         source: &'a str,
+        image: Option<serde::de::IgnoredAny>,
     }
     match serde_json::from_slice::<Head>(body) {
-        Ok(Head { source: MERGED }) => MERGED,
-        _ => OURS,
+        Ok(Head { source, image }) => Facts {
+            source: if source == MERGED { MERGED } else { OURS },
+            image: image.is_some(),
+        },
+        Err(_) => Facts {
+            source: OURS,
+            image: false,
+        },
     }
 }
 
@@ -878,6 +923,37 @@ mod tests {
         assert_eq!((node, stamp), ("node1", "20261102T000000Z"));
         assert!(path.ends_with("node1.20261102T000000Z.xml"));
         assert!(newest(&ps, "a_1896-01-02_ed-1_seq-4").is_none());
+    }
+
+    #[test]
+    fn the_etag_changes_when_the_image_goes_from_null_to_an_address() {
+        let without = layout_etag("node1", "20261101T000000Z", "v9", false);
+        let with = layout_etag("node1", "20261101T000000Z", "v9", true);
+        assert_ne!(without, with);
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_str(&without).unwrap(),
+        );
+        assert!(not_modified(&h, &without));
+        assert!(!not_modified(&h, &with));
+    }
+
+    #[test]
+    fn the_body_and_the_cache_agree_on_the_image() {
+        let null = br#"{"source":"ours","image":null,"lines":[]}"#;
+        let set = br#"{"source":"merged","image":{"iiif_base":"x","full":"y"},"lines":[]}"#;
+        assert!(!body_facts(null).image);
+        let merged = Facts {
+            source: MERGED,
+            image: true,
+        };
+        assert_eq!(body_facts(set), merged);
+        for f in [body_facts(null), body_facts(set)] {
+            assert_eq!(facts(&f.cached()), f);
+        }
+        // An entry cached before the image mark existed reads as no image.
+        assert!(!facts(b"merged").image);
     }
 
     #[test]

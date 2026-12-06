@@ -74,3 +74,22 @@ export function revealDelta(word: Box, view: Box, margin = 24): { dx: number; dy
     dy: axis(word.top, word.bottom, view.top, view.bottom),
   };
 }
+
+/**
+ * The part of the viewer's container that is on screen, in the container's own pixels. The
+ * container can extend past the browser viewport; `container` is its client rectangle and
+ * `size` its size, and the page's viewport is `winWidth` by `winHeight`.
+ */
+export function visibleView(
+  container: { left: number; top: number },
+  size: { x: number; y: number },
+  winWidth: number,
+  winHeight: number,
+): Box {
+  return {
+    left: Math.max(0, -container.left),
+    top: Math.max(0, -container.top),
+    right: Math.min(size.x, winWidth - container.left),
+    bottom: Math.min(size.y, winHeight - container.top),
+  };
+}
