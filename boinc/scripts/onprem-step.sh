@@ -290,18 +290,22 @@ READ_TOOL=$(dirname "$(readlink -f "$0")")/handoff_read.py
 if [ "$TARGET" = handoff ]; then
   case $STEP in
     read-object | read-journals)
-      read_args=()
+      read_args=() max_args=()
       for v in ${VARS[@]+"${VARS[@]}"}; do
         case $STEP:$v in
           read-object:OBJECT=*) read_args+=(--object "${v#*=}") ;;
           read-object:OBJECT_OPTIONAL=1) read_args+=(--optional) ;;
-          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object), nothing else" ;;
+          # The controller's --max-journals, sent only when it is not the default 10,000.
+          *:MAX_JOURNALS=*)
+            [[ ${v#*=} =~ ^[1-9][0-9]{0,5}$ ]] || die "MAX_JOURNALS is a count of journals"
+            max_args=(--max-journals "${v#*=}") ;;
+          *) die "--step $STEP takes only OBJECT=<path> and OBJECT_OPTIONAL=1 (read-object) and MAX_JOURNALS=<n>, nothing else" ;;
         esac
       done
       [ -f "$READ_TOOL" ] || die "no $READ_TOOL: install handoff_read.py beside this script"
       [ -d "$HANDOFF_LOCK_ROOT" ] && [ ! -L "$HANDOFF_LOCK_ROOT" ] || die "no local hand-off root $HANDOFF_LOCK_ROOT"
       $WHAT_IF && { echo "would run $READ_TOOL $STEP on $HANDOFF_LOCK_ROOT"; exit 0; }
-      exec python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" "$STEP" ${read_args[@]+"${read_args[@]}"} ;;
+      exec python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" ${max_args[@]+"${max_args[@]}"} "$STEP" ${read_args[@]+"${read_args[@]}"} ;;
   esac
 fi
 

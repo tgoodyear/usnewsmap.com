@@ -4,7 +4,9 @@ The ssh read steps over the hand-off root (#1367): the host helper, onprem-step.
 the controller's --ssh-reads mode.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import shutil
 import pathlib
@@ -216,6 +218,28 @@ class HelperTests(unittest.TestCase):
             read.read_journals(self.root, sleep=sleeps.append)
         self.assertEqual((len(rounds), sleeps), (2, []))
 
+    def test_max_journals_raises_the_cap_for_one_run(self):
+        for job in ("a" * 64, "b" * 64, "c" * 64):
+            journal(self.root, job)
+        self.root.chmod(0o700)
+        out = io.StringIO()
+        with patch.object(read, "MAX_JOBS", 2), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(read.main(["--root", str(self.root), "read-journals"]), 1)
+            self.assertEqual(read.main(["--root", str(self.root), "--max-journals", "3", "read-journals"]), 0)
+            # Only for that run: the module's cap is as it was.
+            self.assertEqual(read.MAX_JOBS, 2)
+        self.assertEqual(len(json.loads(out.getvalue())["journals"]), 3)
+        for bad in ("0", str(read.MAX_JOURNALS_CEILING + 1)):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(read.main(["--root", str(self.root), "--max-journals", bad, "read-journals"]), 1)
+
+    def test_object_limit_follows_the_journal_cap(self):
+        self.assertEqual(read.object_limit(), read.MAX_OBJECT)
+        for journals, parts in ((1, 1), (10000, 1), (10001, 2), (100000, 10), (150000, 15)):
+            with patch.object(read, "MAX_JOBS", journals):
+                self.assertEqual(read.object_limit(), read.MAX_OBJECT * parts)
+
     def test_read_journals_does_not_retry_other_failures(self):
         journal(self.root, "c" * 64, {"job": {"id": "d" * 64}})
         sleeps = []
@@ -284,6 +308,17 @@ class StepTests(unittest.TestCase):
         self.assertNotEqual(self.step("read-object", "OBJECT=../x").returncode, 0)
 
 
+    def test_read_steps_take_the_controllers_journal_cap(self):
+        for job in ("a" * 64, "b" * 64):
+            journal(self.state, job)
+        done = self.step("read-journals", "MAX_JOURNALS=2")
+        self.assertEqual((done.returncode, len(json.loads(done.stdout)["journals"])), (0, 2), done.stderr)
+        self.assertNotEqual(self.step("read-journals", "MAX_JOURNALS=1").returncode, 0)
+        for bad in ("0", "x", "1234567", "-1"):
+            done = self.step("read-journals", f"MAX_JOURNALS={bad}")
+            self.assertNotEqual(done.returncode, 0, bad)
+
+
 class ControllerTests(unittest.TestCase):
     def transport(self, **kwargs):
         tmp = tempfile.TemporaryDirectory()
@@ -300,6 +335,17 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "every hand-off step"):
             batch.Transport(config, Path("."), ssh_reads=True, local_lock=True,
                             onprem_handoff=("claim",))
+
+    def test_a_raised_journal_cap_goes_to_the_read_steps_only(self):
+        transport = self.transport()
+        argv, _, _ = transport._step_argv("handoff", "read-journals", {})
+        self.assertFalse(any(v.startswith("MAX_JOURNALS=") for v in argv))
+        with patch.object(batch, "MAX_JOBS", 110000):
+            for step, variables in (("read-journals", {}), ("read-object", {"OBJECT": "x.json"})):
+                argv, _, _ = transport._step_argv("handoff", step, variables)
+                self.assertIn("MAX_JOURNALS=110000", argv)
+            argv, _, _ = transport._step_argv("handoff", "collect", {})
+            self.assertFalse(any(v.startswith("MAX_JOURNALS=") for v in argv))
 
     def test_reads_go_over_the_runner_and_never_to_azure(self):
         transport = self.transport()

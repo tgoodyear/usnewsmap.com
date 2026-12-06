@@ -6701,6 +6701,50 @@ class QueueTransportTests(unittest.TestCase):
                                              "--journal-high-mark", "9500", "--journal-low-mark", "9000"]), 0)
             self.assertEqual((seen["journal_high"], seen["journal_low"]), (9500, 9000))
 
+    def test_max_journals_raises_every_journal_cap_for_one_run(self):
+        self.assertEqual(batch.MAX_JOBS, batch.DEFAULT_MAX_JOBS)
+        self.assertEqual(batch.max_journals({}), 10000)
+        self.assertEqual(batch.max_journals({"USNM_MAX_JOURNALS": " 110000 "}), 110000)
+        for bad in ("0", "1", "2", "x", "-1", str(batch.MAX_JOURNALS_CEILING + 1)):
+            with self.assertRaisesRegex(ValueError, "USNM_MAX_JOURNALS"):
+                batch.max_journals({"USNM_MAX_JOURNALS": bad})
+        self.assertEqual(batch.max_journals({"USNM_MAX_JOURNALS": "3"}), 3)
+        with patch.object(batch, "MAX_JOBS", batch.MIN_MAX_JOURNALS):
+            self.assertEqual(batch.journal_marks(), (2, 1))
+        self.assertEqual(batch.handoff_object_limit(), 16 * 1024 * 1024)
+        with patch.object(batch, "MAX_JOBS", 110000):
+            self.assertEqual(batch.handoff_object_limit(), 11 * 16 * 1024 * 1024)
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f, \
+                tempfile.TemporaryDirectory() as state:
+            cfg = config()
+            cfg["max_pending"] = 12000
+            json.dump(cfg, f); f.flush()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(batch.main(["--config", f.name, "--state-dir", state]), 1)
+            self.assertIn("invalid max_pending", err.getvalue())
+            for bad in ("0", "2", str(batch.MAX_JOURNALS_CEILING + 1)):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,
+                                                 "--max-journals", bad]), 1)
+                self.assertIn("--max-journals", err.getvalue())
+            seen = {}
+            fake = Fake()
+            fake.lock = contextlib.nullcontext
+
+            def tick(*args, **kwargs):
+                seen.update(max_jobs=batch.MAX_JOBS, marks=batch.journal_marks())
+                return {}
+
+            with patch.object(batch, "Transport", return_value=fake), patch.object(batch, "tick", side_effect=tick), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(batch.main(["--config", f.name, "--state-dir", state, "--apply",
+                                             "--max-journals", "110000"]), 0)
+            # The soft cap's default marks follow the raised cap, and the cap is back after the run.
+            self.assertEqual((seen["max_jobs"], seen["marks"]), (110000, (99000, 93500)))
+            self.assertEqual(batch.MAX_JOBS, batch.DEFAULT_MAX_JOBS)
+
     def test_step_command_must_be_literal(self):
         for bad in ([], "ssh host", ["ssh", "host; rm -rf /"], ["ssh", "$(id)"]):
             cfg = config()

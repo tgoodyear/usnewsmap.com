@@ -379,6 +379,27 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("LIMIT 75001", inventory.query(75000))
         self.assertNotIn("{limit}", inventory.query())
 
+    def test_the_journal_cap_is_read_from_the_environment(self):
+        # The controller's --max-journals: bridge.env's USNM_MAX_JOURNALS raises the journal and
+        # pending caps here too, and the lookup limit with it; unset keeps 10,000.
+        self.assertEqual(inventory.max_journals({}), inventory.DEFAULT_MAX_JOBS)
+        self.assertEqual(inventory.max_journals({"USNM_MAX_JOURNALS": " 110000 "}), 110000)
+        for value in ("0", "-1", "1e5", "abc", str(inventory.MAX_JOURNALS_CEILING + 1)):
+            with self.assertRaisesRegex(ValueError, "USNM_MAX_JOURNALS"):
+                inventory.max_journals({"USNM_MAX_JOURNALS": value})
+        with patch.object(inventory, "MAX_JOBS", inventory.MAX_JOBS):
+            with patch.dict(inventory.os.environ, {"USNM_MAX_JOURNALS": "many"}), \
+                    self.assertRaisesRegex(ValueError, "USNM_MAX_JOURNALS"):
+                self.run_main("2\n")
+            with patch.dict(inventory.os.environ, {"USNM_MAX_JOURNALS": "20000"}):
+                self.run_main("2\n")
+            self.assertEqual(inventory.MAX_JOBS, 20000)
+        with patch.object(inventory, "MAX_LOOKUPS", 5), patch.object(inventory, "MAX_JOBS", 20000):
+            self.payload()  # two directories, five names: 10 lookups fit 5 doubled
+        with patch.object(inventory, "MAX_LOOKUPS", 4), patch.object(inventory, "MAX_JOBS", 20000), \
+                self.assertRaisesRegex(ValueError, "lookups"):
+            self.payload()
+
     def test_the_spool_cap_is_read_from_the_environment(self):
         # #1864: the default is unchanged, bridge.env can raise or lower it within the ceiling,
         # and the inventory enforces and reports the value in force.
