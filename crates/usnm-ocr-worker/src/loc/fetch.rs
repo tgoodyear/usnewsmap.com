@@ -30,7 +30,8 @@ pub(super) struct ApiHealth {
 pub(super) enum ProbeFailure {
     /// It failed too: a hold, for at least this long if it said so.
     Failed(Option<Duration>),
-    /// A strict block already held and counted; stop the original fetch.
+    /// A strict block already held and counted, or the budget slowed for a client that
+    /// refuses to ask while slowed; stop the original fetch with this error.
     Blocked(FetchError),
 }
 
@@ -229,18 +230,20 @@ impl LocClient {
 
     /// One paced request for the known-good item, outside the caches.
     pub(super) async fn probe(&self, server: Server, url: &str) -> Result<(), ProbeFailure> {
-        if self.not_slowed().is_err() {
-            return Err(ProbeFailure::Failed(None));
+        if let Err(e) = self.not_slowed() {
+            return Err(ProbeFailure::Blocked(e));
         }
         let _slot = self.in_flight().await;
         self.pacer(server).wait().await;
-        if self.not_slowed().is_err() {
-            return Err(ProbeFailure::Failed(None));
+        if let Err(e) = self.not_slowed() {
+            return Err(ProbeFailure::Blocked(e));
         }
         let res = self.charged(self.http.get(url).send().await, url);
         // A hop refused because the budget slowed meanwhile.
-        if matches!(&res, Ok(r) if r.status().is_redirection()) && self.not_slowed().is_err() {
-            return Err(ProbeFailure::Failed(None));
+        if matches!(&res, Ok(r) if r.status().is_redirection()) {
+            if let Err(e) = self.not_slowed() {
+                return Err(ProbeFailure::Blocked(e));
+            }
         }
         match res {
             Ok(resp) if self.cfg.html_is_block && html_page(&resp).is_some() => {

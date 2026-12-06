@@ -15,6 +15,8 @@ enum Answer {
     Too429,
     /// 503 at once with a `Retry-After` that can't be read.
     BadRetryAfter,
+    /// 503 after 300 ms, no Retry-After: still fast enough to be an item error.
+    Bare503Late,
 }
 
 /// A stand-in loc.gov answering `/item/<lccn>/<date>/ed-1/` as
@@ -66,6 +68,10 @@ async fn items_loc(
                         Some(Answer::Too429) => S::TOO_MANY_REQUESTS.into_response(),
                         Some(Answer::BadRetryAfter) => {
                             (S::SERVICE_UNAVAILABLE, [("retry-after", "soon")]).into_response()
+                        }
+                        Some(Answer::Bare503Late) => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            S::SERVICE_UNAVAILABLE.into_response()
                         }
                     }
                 }
@@ -292,4 +298,34 @@ async fn a_429_from_the_known_good_check_slows_the_global_budget() {
     assert!(matches!(e, FetchError::Transient(_)), "{e:?}");
     let st = global::GlobalPacer::new(file).state().unwrap();
     assert!(st.slowed.is_some(), "{st:?}");
+}
+
+/// A client that refuses to ask LoC while the budget is slowed doesn't send the known-good
+/// check once the budget slows during the failed request, and the fetch ends `Slowed`, not as
+/// a hold, even on its last attempt (#2350).
+#[tokio::test]
+async fn a_refusing_client_sends_no_known_good_check_once_the_budget_slows() {
+    let (root, hits) = items_loc(vec![
+        ("sn9/1904-07-29", Answer::Ok),
+        ("sn9/1904-07-30", Answer::Bare503Late),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pacer.json");
+    let loc = LocClient::new(LocConfig {
+        global_pacer: Some(file.clone()),
+        ..items_client(&root, 1).cfg
+    })
+    .unwrap();
+    loc.refuse_while_slowed();
+    loc.set_known_good(loc.item_url(&page("sn9", "1904-07-29")));
+    let slow = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        global::GlobalPacer::new(file).slow_down("HTTP 429");
+    });
+    let e = item(&loc, &page("sn9", "1904-07-30")).await.unwrap_err();
+    slow.await.unwrap();
+    assert!(matches!(e, FetchError::Slowed(_)), "{e:?}");
+    assert_eq!(hits.lock().unwrap().get("sn9/1904-07-29"), None);
+    assert_eq!(loc.held_until(), None);
 }
