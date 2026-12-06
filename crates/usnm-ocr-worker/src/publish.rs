@@ -227,11 +227,15 @@ pub async fn read_index(scan_server: &str) -> anyhow::Result<(HashSet<Fetched>, 
 }
 
 /// The held scans the BOINC push can serve. `push-boinc-scan.sh` looks only
-/// in the scan pool's `keep/` and `buffer/` for a `.jp2` or `.jpg`, so a
-/// page whose one scan is a hand-off copy or another format is left out:
-/// listing it would let a claim through that the push then reports missing.
+/// in the scan pool's `keep/` and `buffer/` for a `.jp2` or `.jpg` with its
+/// `.json` sidecar, so a page whose one scan is a hand-off copy, another
+/// format, or has no sidecar is left out: listing it would let a claim
+/// through that the push then reports missing. The inventory records a
+/// sha256 only from a sidecar that matched the file's size, so a scan
+/// without one is taken as having no usable sidecar.
 const HELD_IN_POOL: &str = "SELECT batch, doc_id FROM usnm_fetch.scans \
      WHERE state = 'held' AND store = 'ocr-scans' AND format IN ('jp2', 'jpg') \
+     AND sha256 IS NOT NULL \
      AND (relpath LIKE 'keep/%' OR relpath LIKE 'buffer/%')";
 
 /// The held scans in the inventory at `location`, read in one read-only
@@ -306,8 +310,9 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
 const STAT_THREADS: usize = 16;
 
 /// Whether the page's scan is a file under `root`, in either set and
-/// either format. Symlinked batch directories are followed. Only "not
-/// found" counts as absent; any other stat error is returned, so an
+/// either format, with its `.json` sidecar: what `push-boinc-scan.sh`
+/// needs to push it. The scan itself must not be a symlink; symlinked
+/// batch directories are followed. Only "not found" counts as absent; any other stat error is returned, so an
 /// unreadable directory never drops pages from the list.
 fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
     let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
@@ -323,8 +328,13 @@ fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
             .join(key.edition.to_string());
         for f in [ScanFormat::Jp2, ScanFormat::Jpeg] {
             let path = dir.join(format!("{}.{}", key.seq, f.ext()));
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => return Ok(true),
+            match std::fs::symlink_metadata(&path) {
+                Ok(m)
+                    if m.is_file()
+                        && is_file(&path.with_extension(format!("{}.json", f.ext())))? =>
+                {
+                    return Ok(true)
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -337,6 +347,19 @@ fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `path` is a file (following a symlink); "not found" is false and
+/// any other error is returned.
+fn is_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("stat {}: {e}", path.display()),
+        )),
+    }
 }
 
 /// Keeps the pages whose scan is on disk; returns them and how many were
@@ -624,6 +647,10 @@ mod tests {
             scans.path(),
             &format!("keep/{batch}/{lccn}/1890-05-03/1/1.jp2"),
         );
+        touch(
+            scans.path(),
+            &format!("keep/{batch}/{lccn}/1890-05-03/1/1.jp2.json"),
+        );
         let dir = tempfile::tempdir().unwrap();
         let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let opts = Options {
@@ -671,19 +698,26 @@ mod tests {
             line("sn1_1890-05-03_ed-1_seq-3", "b_buf", "full"),
             line("sn1_1890-05-03_ed-2_seq-4", "b_jpg", "full"),
             line("sn1_1890-05-03_ed-1_seq-5", "b_other", "full"),
+            line("sn1_1890-05-03_ed-1_seq-6", "b_keep", "full"),
         ]
         .concat();
         let url = server(body).await;
         let scans = tempfile::tempdir().unwrap();
         let r = scans.path();
         touch(r, "keep/b_keep/sn1/1890-05-03/1/1.jp2");
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/1.jp2.json");
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/2.jp2");
+        touch(r, "buffer/b_buf/sn1/1890-05-03/1/2.jp2.json");
         // Read and deleted: only the marker and sidecar are left.
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.done");
         touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.json");
         touch(r, "buffer/b_jpg/sn1/1890-05-03/2/4.jpg");
+        touch(r, "buffer/b_jpg/sn1/1890-05-03/2/4.jpg.json");
         // Another batch's copy isn't this one's.
         touch(r, "keep/b_keep/sn1/1890-05-03/1/5.jp2");
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/5.jp2.json");
+        // A scan with no sidecar can't be pushed.
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/6.jp2");
         let dir = tempfile::tempdir().unwrap();
         let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
         let opts = Options {
@@ -693,12 +727,13 @@ mod tests {
             scans_root: Some(r.to_owned()),
         };
         let p = publish(out.as_ref(), &opts).await.unwrap();
-        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (5, 3, 0, 2));
+        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (6, 3, 0, 3));
         let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
         assert!(list.contains("b_keep", "sn1_1890-05-03_ed-1_seq-1"));
         assert!(list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-2"));
         assert!(list.contains("b_jpg", "sn1_1890-05-03_ed-2_seq-4"));
         assert!(!list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-3"));
+        assert!(!list.contains("b_keep", "sn1_1890-05-03_ed-1_seq-6"));
         // A root with neither set fails, rather than publishing nothing.
         let empty = tempfile::tempdir().unwrap();
         let opts = Options {
