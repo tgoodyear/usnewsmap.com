@@ -25,10 +25,8 @@ WITH added AS (
       b.source_url, b.fetched_at, 'backfill'
   FROM backfill_scans b
   WHERE NOT EXISTS (SELECT FROM usnm_fetch.scans s WHERE s.doc_id = b.doc_id)
-    AND NOT EXISTS (SELECT FROM usnm_fetch.scans s
-                    WHERE s.store = b.store AND s.relpath = b.relpath AND s.state = 'held')
-    AND NOT EXISTS (SELECT FROM usnm_fetch.scan_copies c
-                    WHERE c.store = b.store AND c.relpath = b.relpath AND c.removed_at IS NULL)
+    AND NOT EXISTS (SELECT FROM usnm_fetch.scan_files f
+                    WHERE f.store = b.store AND f.relpath = b.relpath)
   ON CONFLICT DO NOTHING
   RETURNING 1)
 SELECT count(*) AS scans_added, (SELECT count(*) FROM backfill_scans) AS scans_listed FROM added;
@@ -44,10 +42,8 @@ WITH wanted AS (
   SELECT w.doc_id, w.store, w.relpath, w.size, w.sha256, 'duplicate', 'backfill'
   FROM wanted w
   WHERE EXISTS (SELECT FROM usnm_fetch.scans s WHERE s.doc_id = w.doc_id AND s.state = 'held')
-    AND NOT EXISTS (SELECT FROM usnm_fetch.scans s
-                    WHERE s.store = w.store AND s.relpath = w.relpath AND s.state = 'held')
-    AND NOT EXISTS (SELECT FROM usnm_fetch.scan_copies c
-                    WHERE c.store = w.store AND c.relpath = w.relpath AND c.removed_at IS NULL)
+    AND NOT EXISTS (SELECT FROM usnm_fetch.scan_files f
+                    WHERE f.store = w.store AND f.relpath = w.relpath)
   ON CONFLICT DO NOTHING
   RETURNING 1)
 SELECT count(*) AS copies_added, (SELECT count(*) FROM backfill_copies) AS copies_listed FROM added;

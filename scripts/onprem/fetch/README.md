@@ -240,25 +240,31 @@ The same schema records which page scans we hold and which pages we have asked
 an outside source for (#2351). A page is asked for once and stored once; a
 second copy exists only while a BOINC job uses it.
 
-| Table           | Holds                                                                          |
-| --------------- | ------------------------------------------------------------------------------ |
-| `scan_stores`   | The stores scans live in; a path is a store's name and a path under it         |
-| `scans`         | One row per page: its one scan (store, path, size, SHA-256, source), or `lost` |
-| `scan_copies`   | Every other copy: `boinc_job` (named for its job) or `duplicate` (to compare)  |
-| `page_requests` | One row per page asked of any source; a retry is the same row                  |
+| Table            | Holds                                                                          |
+| ---------------- | ------------------------------------------------------------------------------ |
+| `scan_stores`    | The stores scans live in; a path is a store's name and a path under it         |
+| `scans`          | One row per page: its one scan (store, path, size, SHA-256, source), or `lost` |
+| `scan_copies`    | Every other copy: `boinc_job` (named for its job) or `duplicate` (to compare)  |
+| `page_requests`  | One row per page asked of any source; a retry is the same row                  |
+| `scan_files`     | Every live file once, scan or copy; kept by triggers, so no file is both       |
+| `refetch_grants` | An operator's leave to ask again for a lost page, kept after it is used        |
 
 No role writes these tables directly. `fetch_service` uses three functions:
 
 - `begin_request(doc, batch, source, asker[, lease, max_attempts])` before
-  sending anything. It returns `go` when the caller has taken the page's
-  request, or why not: `held`, `in_flight`, `fetched`, `lost` or `exhausted`.
+  sending anything. It returns `(status, attempt)`: `go` with an attempt id
+  when the caller has taken the page's request, or why not: `held`,
+  `in_flight`, `fetched`, `lost` or `exhausted`.
 - `record_scan(...)` after a verified write. A page with a scan elsewhere is
   refused: the second file is a copy, not a scan.
-- `finish_request(doc, asker, ok[, error])` to settle. Settling `ok` needs the
-  scan recorded first.
+- `finish_request(doc, attempt, ok[, error])` to settle. Only the latest
+  attempt can: one whose lease ran out and was taken over gets `false`.
+  Settling `ok` needs the scan recorded first.
 
-`allow_refetch(doc, operator, reason)` is the owner's alone: it lets a page
-that was fetched before be asked for again once its scan is gone.
+`allow_refetch(doc, operator, reason)` is the owner's alone: it grants one more
+request for a page recorded as `lost`. The next `begin_request` spends the grant
+and that request's retries run under it; the grant row keeps who gave it and
+why.
 
 The first rows come from an inventory of the stores. `scan_backfill.py` reads a
 list of `doc_id`, batch and path plus each file's sidecar, picks one scan per
@@ -282,7 +288,8 @@ and skips them otherwise. Downloads in them come from a stand-in server in the
 test process; nothing outside is fetched.
 
 `test_inventory.sql` checks the inventory's rules (asked once, a retry is the
-same request, one scan per page, a file is a scan or a copy) and rolls back
+same request, only the latest attempt settles, one scan per page, a lost page
+only under a grant, a file recorded once) and rolls back
 what it writes; the queue fixture runs it after `test_roles.sql`.
 `python3 -m unittest -v scripts/onprem/fetch/test_scan_backfill.py` checks the
 backfill.

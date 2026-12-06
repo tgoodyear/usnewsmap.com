@@ -170,7 +170,6 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.scans (
     CHECK ((state = 'held') = (store IS NOT NULL AND relpath IS NOT NULL AND size IS NOT NULL)),
     CHECK (state = 'held' OR (store IS NULL AND relpath IS NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS scans_path ON usnm_fetch.scans (store, relpath) WHERE state = 'held';
 CREATE INDEX IF NOT EXISTS scans_batch ON usnm_fetch.scans (batch);
 
 -- Every other copy of a page. `boinc_job` copies are made for a job and named for it;
@@ -195,37 +194,77 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.scan_copies (
     CHECK ((purpose = 'boinc_job') = (job IS NOT NULL)),
     CHECK ((compared IS NULL) = (compared_at IS NULL))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS scan_copies_path ON usnm_fetch.scan_copies (store, relpath)
-    WHERE removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS scan_copies_doc ON usnm_fetch.scan_copies (doc_id) WHERE removed_at IS NULL;
 CREATE INDEX IF NOT EXISTS scan_copies_job ON usnm_fetch.scan_copies (job) WHERE removed_at IS NULL;
 
--- A file is a page's scan or one of its copies, never both.
+-- Every live file, scan or copy, once. The triggers below keep it, after each row is written
+-- (so a row an ON CONFLICT skips claims nothing); its key is what stops one file being
+-- recorded twice, as two scans, two copies or a scan and a copy, even by transactions
+-- running at the same time.
+CREATE TABLE IF NOT EXISTS usnm_fetch.scan_files (
+    store text NOT NULL REFERENCES usnm_fetch.scan_stores (name),
+    relpath text NOT NULL,
+    doc_id text NOT NULL,
+    role text NOT NULL CHECK (role IN ('scan', 'copy')),
+    PRIMARY KEY (store, relpath)
+);
+
 CREATE OR REPLACE FUNCTION usnm_fetch.one_role_per_file() RETURNS trigger
     LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $$
+DECLARE
+  role text := CASE TG_TABLE_NAME WHEN 'scans' THEN 'scan' ELSE 'copy' END;
+  old_live boolean := false;
+  new_live boolean;
 BEGIN
   IF TG_TABLE_NAME = 'scans' THEN
-    IF NEW.state = 'held' AND EXISTS (SELECT FROM usnm_fetch.scan_copies
-        WHERE store = NEW.store AND relpath = NEW.relpath AND removed_at IS NULL) THEN
-      RAISE EXCEPTION 'scan %: %/% is already recorded as a copy', NEW.doc_id, NEW.store, NEW.relpath;
-    END IF;
-  ELSIF NEW.removed_at IS NULL AND EXISTS (SELECT FROM usnm_fetch.scans
-      WHERE store = NEW.store AND relpath = NEW.relpath AND state = 'held') THEN
-    RAISE EXCEPTION 'copy of %: %/% is already recorded as a scan', NEW.doc_id, NEW.store, NEW.relpath;
+    new_live := NEW.state = 'held';
+    IF TG_OP = 'UPDATE' THEN old_live := OLD.state = 'held'; END IF;
+  ELSE
+    new_live := NEW.removed_at IS NULL;
+    IF TG_OP = 'UPDATE' THEN old_live := OLD.removed_at IS NULL; END IF;
   END IF;
-  RETURN NEW;
+  IF old_live AND NOT (new_live AND NEW.store = OLD.store AND NEW.relpath = OLD.relpath) THEN
+    DELETE FROM usnm_fetch.scan_files WHERE store = OLD.store AND relpath = OLD.relpath;
+  END IF;
+  IF new_live AND NOT (old_live AND NEW.store = OLD.store AND NEW.relpath = OLD.relpath) THEN
+    BEGIN
+      INSERT INTO usnm_fetch.scan_files (store, relpath, doc_id, role)
+      VALUES (NEW.store, NEW.relpath, NEW.doc_id, role);
+    EXCEPTION WHEN unique_violation THEN
+      RAISE EXCEPTION '% of %: %/% is already recorded as a %', role, NEW.doc_id, NEW.store,
+        NEW.relpath, (SELECT f.role || ' of ' || f.doc_id FROM usnm_fetch.scan_files f
+                      WHERE f.store = NEW.store AND f.relpath = NEW.relpath)
+        USING ERRCODE = 'unique_violation';
+    END;
+  END IF;
+  RETURN NULL;
 END $$;
 DROP TRIGGER IF EXISTS scans_one_role ON usnm_fetch.scans;
-CREATE TRIGGER scans_one_role BEFORE INSERT OR UPDATE OF state, store, relpath ON usnm_fetch.scans
+CREATE TRIGGER scans_one_role AFTER INSERT OR UPDATE OF state, store, relpath ON usnm_fetch.scans
     FOR EACH ROW EXECUTE FUNCTION usnm_fetch.one_role_per_file();
 DROP TRIGGER IF EXISTS scan_copies_one_role ON usnm_fetch.scan_copies;
-CREATE TRIGGER scan_copies_one_role BEFORE INSERT OR UPDATE OF store, relpath, removed_at
+CREATE TRIGGER scan_copies_one_role AFTER INSERT OR UPDATE OF store, relpath, removed_at
     ON usnm_fetch.scan_copies FOR EACH ROW EXECUTE FUNCTION usnm_fetch.one_role_per_file();
 
+-- An operator's leave to ask again for a page fetched before whose scan is gone. Each is
+-- spent by one request and kept, so who allowed a refetch, and why, stays on record.
+CREATE TABLE IF NOT EXISTS usnm_fetch.refetch_grants (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    doc_id text NOT NULL REFERENCES usnm_fetch.scans (doc_id),
+    granted_by text NOT NULL CHECK (granted_by <> ''),
+    reason text NOT NULL CHECK (reason <> ''),
+    granted_at timestamptz NOT NULL DEFAULT now(),
+    used_at timestamptz,
+    used_by text,
+    CHECK ((used_at IS NULL) = (used_by IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS refetch_grants_open ON usnm_fetch.refetch_grants (doc_id)
+    WHERE used_at IS NULL;
+
 -- One row per page asked of any outside source, whatever the source. A retry of a failed
--- request is this row again. Nobody writes the table directly: usnm_fetch.begin_request,
--- finish_request and allow_refetch do, so the once-only rule holds for every fetch path.
+-- request is this row again. Nobody writes the table directly: usnm_fetch.begin_request and
+-- finish_request do, so the once-only rule holds for every fetch path.
 CREATE TABLE IF NOT EXISTS usnm_fetch.page_requests (
     doc_id text PRIMARY KEY CHECK (doc_id ~ '^[a-z0-9]+_[0-9]{4}-[0-9]{2}-[0-9]{2}_ed-[0-9]+_seq-[0-9]+$'),
     batch text NOT NULL CHECK (batch ~ '^[A-Za-z0-9][A-Za-z0-9_]*$'),
@@ -234,71 +273,103 @@ CREATE TABLE IF NOT EXISTS usnm_fetch.page_requests (
     requested_by text NOT NULL CHECK (requested_by <> ''),
     state text NOT NULL CHECK (state IN ('requested', 'fetched', 'failed')),
     attempts integer NOT NULL DEFAULT 1 CHECK (attempts > 0),
-    -- A `requested` row is its asker's until then; after it, another asker may take it.
+    -- The latest attempt: only it may settle the request.
+    attempt uuid NOT NULL,
+    -- A `requested` row is its attempt's until then; after it, another asker may take it.
     lease_until timestamptz,
     last_error text,
-    -- An operator's leave to ask again for a page already fetched (its scan was lost).
-    refetch_allowed_by text,
-    refetch_reason text,
+    -- The grant this request runs under when it asks again for a page fetched before; its
+    -- retries need no new grant.
+    refetch_grant bigint REFERENCES usnm_fetch.refetch_grants (id),
     first_requested_at timestamptz NOT NULL DEFAULT now(),
     last_requested_at timestamptz NOT NULL DEFAULT now(),
     settled_at timestamptz,
-    CHECK ((state = 'requested') = (lease_until IS NOT NULL)),
-    CHECK ((refetch_allowed_by IS NULL) = (refetch_reason IS NULL))
+    CHECK ((state = 'requested') = (lease_until IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS page_requests_open ON usnm_fetch.page_requests (lease_until)
     WHERE state = 'requested';
 
--- Ask before sending anything for a page. Returns 'go' when the caller may send now, having
--- taken the page's request; otherwise why not: 'held' (we have the scan), 'in_flight'
--- (another asker's lease is live), 'fetched' or 'lost' (fetched before; only allow_refetch
--- reopens it) or 'exhausted' (it failed max_attempts times).
-CREATE OR REPLACE FUNCTION usnm_fetch.begin_request(the_doc text, the_batch text, the_source text,
-    asker text, lease interval DEFAULT '30 minutes', max_attempts integer DEFAULT 5) RETURNS text
+-- Ask before sending anything for a page. `status` is 'go' when the caller may send now,
+-- having taken the page's request as `attempt` (pass it to finish_request); otherwise why
+-- not: 'held' (we have the scan), 'in_flight' (another attempt's lease is live), 'fetched' or
+-- 'lost' (fetched before; only an operator's allow_refetch reopens it) or 'exhausted' (it
+-- failed max_attempts times). Calls for one page take turns.
+DROP FUNCTION IF EXISTS usnm_fetch.begin_request(text, text, text, text, interval, integer);
+CREATE FUNCTION usnm_fetch.begin_request(the_doc text, the_batch text, the_source text,
+    asker text, lease interval DEFAULT '30 minutes', max_attempts integer DEFAULT 5,
+    OUT status text, OUT attempt uuid)
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
-DECLARE r usnm_fetch.page_requests;
+DECLARE
+  r usnm_fetch.page_requests;
+  have_row boolean;
+  lost boolean;
+  grant_id bigint;
 BEGIN
   IF lease IS NULL OR lease <= interval '0' THEN
     RAISE EXCEPTION 'lease must be positive';
   END IF;
+  IF coalesce(asker, '') = '' THEN
+    RAISE EXCEPTION 'begin_request needs an asker';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('usnm_fetch.page_requests:' || the_doc, 0));
   IF EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'held') THEN
-    RETURN 'held';
-  END IF;
-  -- A page known to be lost was fetched before, whether or not that request was recorded.
-  IF EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost')
-     AND NOT EXISTS (SELECT FROM usnm_fetch.page_requests
-                     WHERE doc_id = the_doc
-                       AND (refetch_allowed_by IS NOT NULL OR state <> 'fetched')) THEN
-    RETURN 'lost';
-  END IF;
-  INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, lease_until)
-  VALUES (the_doc, the_batch, the_source, asker, 'requested', now() + lease)
-  ON CONFLICT (doc_id) DO NOTHING;
-  IF FOUND THEN
-    RETURN 'go';
+    status := 'held';
+    RETURN;
   END IF;
   SELECT * INTO r FROM usnm_fetch.page_requests WHERE doc_id = the_doc FOR UPDATE;
-  IF r.state = 'requested' AND r.lease_until > now() THEN
-    RETURN 'in_flight';
-  ELSIF r.state = 'fetched' AND r.refetch_allowed_by IS NULL THEN
-    RETURN 'fetched';
-  ELSIF r.state <> 'fetched' AND r.attempts >= max_attempts THEN
-    RETURN 'exhausted';
+  have_row := FOUND;
+  IF have_row AND r.state = 'requested' AND r.lease_until > now() THEN
+    status := 'in_flight';
+    RETURN;
   END IF;
-  UPDATE usnm_fetch.page_requests
-  SET source = the_source, requested_by = asker, state = 'requested', lease_until = now() + lease,
-      attempts = CASE WHEN r.state = 'fetched' THEN 1 ELSE attempts + 1 END,
-      refetch_allowed_by = NULL, refetch_reason = NULL,
-      last_requested_at = now(), settled_at = NULL
-  WHERE doc_id = the_doc;
-  RETURN 'go';
+  -- A page known to be lost was fetched before, whether or not that request was recorded.
+  lost := EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost');
+  attempt := gen_random_uuid();
+  IF NOT have_row AND NOT lost THEN
+    INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, attempt,
+        lease_until)
+    VALUES (the_doc, the_batch, the_source, asker, 'requested', attempt, now() + lease);
+  ELSIF have_row AND r.state <> 'fetched' AND (NOT lost OR r.refetch_grant IS NOT NULL) THEN
+    -- A retry of a request not yet fetched, or of a refetch an operator allowed.
+    IF r.attempts >= max_attempts THEN
+      attempt := NULL;
+      status := 'exhausted';
+      RETURN;
+    END IF;
+    UPDATE usnm_fetch.page_requests
+    SET source = the_source, requested_by = asker, state = 'requested', attempt = begin_request.attempt,
+        lease_until = now() + lease, attempts = attempts + 1, last_requested_at = now(),
+        settled_at = NULL
+    WHERE doc_id = the_doc;
+  ELSE
+    -- Fetched before: only an operator's unspent grant lets it be asked for again.
+    UPDATE usnm_fetch.refetch_grants SET used_at = now(), used_by = asker
+    WHERE doc_id = the_doc AND used_at IS NULL
+    RETURNING id INTO grant_id;
+    IF grant_id IS NULL THEN
+      attempt := NULL;
+      status := CASE WHEN lost THEN 'lost' ELSE 'fetched' END;
+      RETURN;
+    END IF;
+    INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state, attempt,
+        lease_until, refetch_grant)
+    VALUES (the_doc, the_batch, the_source, asker, 'requested', attempt, now() + lease, grant_id)
+    ON CONFLICT (doc_id) DO UPDATE
+    SET source = EXCLUDED.source, requested_by = EXCLUDED.requested_by, state = 'requested',
+        attempt = EXCLUDED.attempt, lease_until = EXCLUDED.lease_until, attempts = 1,
+        refetch_grant = EXCLUDED.refetch_grant, last_error = NULL, last_requested_at = now(),
+        settled_at = NULL;
+  END IF;
+  status := 'go';
 END $$;
 
--- Settle the caller's request. A fetched page is recorded with record_scan first; settling
--- it `fetched` without a held scan is refused, so no request is lost track of. Returns false
--- when the request isn't the caller's to settle (another asker took it after its lease).
-CREATE OR REPLACE FUNCTION usnm_fetch.finish_request(the_doc text, asker text, ok boolean,
+-- Settle a request as the attempt begin_request gave. A fetched page is recorded with
+-- record_scan first; settling it `fetched` without a held scan is refused, so no request is
+-- lost track of. Returns false when the attempt no longer holds the request (its lease ran
+-- out and another attempt took it), so a late answer can't settle a newer attempt.
+DROP FUNCTION IF EXISTS usnm_fetch.finish_request(text, text, boolean, text);
+CREATE OR REPLACE FUNCTION usnm_fetch.finish_request(the_doc text, the_attempt uuid, ok boolean,
     error text DEFAULT NULL) RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
 AS $$
@@ -309,12 +380,12 @@ BEGIN
   UPDATE usnm_fetch.page_requests
   SET state = CASE WHEN ok THEN 'fetched' ELSE 'failed' END, lease_until = NULL,
       last_error = CASE WHEN ok THEN NULL ELSE error END, settled_at = now()
-  WHERE doc_id = the_doc AND requested_by = asker AND state = 'requested';
+  WHERE doc_id = the_doc AND attempt = the_attempt AND state = 'requested';
   RETURN FOUND;
 END $$;
 
 -- Record a page's scan where it was written. A page has one scan: recording a second path
--- for a held page is refused; record the other file with record_copy, or move the scan.
+-- for a held page is refused, also when two calls race to record the page first.
 CREATE OR REPLACE FUNCTION usnm_fetch.record_scan(the_doc text, the_batch text, the_store text,
     the_relpath text, the_size bigint, the_sha256 text, the_format text, the_source_url text,
     the_fetched_at timestamptz, who text) RETURNS void
@@ -322,13 +393,6 @@ CREATE OR REPLACE FUNCTION usnm_fetch.record_scan(the_doc text, the_batch text, 
 AS $$
 DECLARE r usnm_fetch.scans;
 BEGIN
-  SELECT * INTO r FROM usnm_fetch.scans WHERE doc_id = the_doc FOR UPDATE;
-  IF FOUND AND r.state = 'held' THEN
-    IF r.store = the_store AND r.relpath = the_relpath THEN
-      RETURN;
-    END IF;
-    RAISE EXCEPTION 'scan %: already held at %/%', the_doc, r.store, r.relpath;
-  END IF;
   INSERT INTO usnm_fetch.scans (doc_id, batch, state, store, relpath, size, sha256, format,
       source_url, fetched_at, recorded_by)
   VALUES (the_doc, the_batch, 'held', the_store, the_relpath, the_size, the_sha256, the_format,
@@ -336,11 +400,22 @@ BEGIN
   ON CONFLICT (doc_id) DO UPDATE
   SET state = 'held', store = EXCLUDED.store, relpath = EXCLUDED.relpath, size = EXCLUDED.size,
       sha256 = EXCLUDED.sha256, format = EXCLUDED.format, source_url = EXCLUDED.source_url,
-      fetched_at = EXCLUDED.fetched_at, recorded_by = EXCLUDED.recorded_by, updated_at = now();
+      fetched_at = EXCLUDED.fetched_at, recorded_by = EXCLUDED.recorded_by, updated_at = now()
+  WHERE scans.state = 'lost';
+  IF FOUND THEN
+    RETURN;
+  END IF;
+  -- The page is held already (the conflict locked its row, so this reads the winner).
+  SELECT * INTO r FROM usnm_fetch.scans WHERE doc_id = the_doc;
+  IF r.store = the_store AND r.relpath = the_relpath THEN
+    RETURN;
+  END IF;
+  RAISE EXCEPTION 'scan %: already held at %/%', the_doc, r.store, r.relpath;
 END $$;
 
--- Let a page that was fetched before be asked for again, because its scan is gone. Only an
--- operator does this; the reason is kept on the request.
+-- Let a lost page be asked for again: its scan is gone. Only an operator does this; the
+-- grant is kept with who gave it and why, and is spent by the next request for the page.
+-- Returns false when the page isn't recorded as lost.
 CREATE OR REPLACE FUNCTION usnm_fetch.allow_refetch(the_doc text, operator text, reason text)
     RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -352,18 +427,13 @@ BEGIN
   IF EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'held') THEN
     RAISE EXCEPTION 'scan % is held; nothing to fetch again', the_doc;
   END IF;
-  UPDATE usnm_fetch.page_requests SET refetch_allowed_by = operator, refetch_reason = reason
-  WHERE doc_id = the_doc AND state = 'fetched';
-  IF FOUND THEN
-    RETURN true;
+  IF NOT EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost') THEN
+    RETURN false;
   END IF;
-  -- A lost page whose first request predates these records gets its request row now.
-  INSERT INTO usnm_fetch.page_requests (doc_id, batch, source, requested_by, state,
-      refetch_allowed_by, refetch_reason, settled_at)
-  SELECT doc_id, batch, 'unrecorded', operator, 'fetched', operator, reason, fetched_at
-  FROM usnm_fetch.scans WHERE doc_id = the_doc AND state = 'lost'
-  ON CONFLICT (doc_id) DO NOTHING;
-  RETURN FOUND;
+  INSERT INTO usnm_fetch.refetch_grants (doc_id, granted_by, reason)
+  VALUES (the_doc, operator, reason)
+  ON CONFLICT (doc_id) WHERE used_at IS NULL DO NOTHING;
+  RETURN true;
 END $$;
 
 INSERT INTO usnm_fetch.scan_stores (name, note) VALUES
@@ -403,10 +473,10 @@ GRANT EXECUTE ON FUNCTION usnm_fetch.requeue(text, text) TO fetch_producer;
 -- The scan inventory (#2351) is written only through its functions; the tables themselves
 -- are read-only to every role.
 REVOKE ALL ON FUNCTION usnm_fetch.begin_request(text, text, text, text, interval, integer),
-    usnm_fetch.finish_request(text, text, boolean, text),
+    usnm_fetch.finish_request(text, uuid, boolean, text),
     usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text),
     usnm_fetch.allow_refetch(text, text, text), usnm_fetch.one_role_per_file() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION usnm_fetch.begin_request(text, text, text, text, interval, integer),
-    usnm_fetch.finish_request(text, text, boolean, text),
+    usnm_fetch.finish_request(text, uuid, boolean, text),
     usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)
     TO fetch_service;

@@ -77,7 +77,7 @@ def sidecar(path):
         out["size"] = meta["bytes"]
     if isinstance(meta.get("sha256"), str) and SHA256.match(meta["sha256"]):
         out["sha256"] = meta["sha256"]
-    if meta.get("format") in FORMATS:
+    if isinstance(meta.get("format"), str) and meta["format"] in FORMATS:
         out["format"] = meta["format"]
     for key, src in (("source_url", "loc_url"), ("fetched_at", "fetched_at")):
         if isinstance(meta.get(src), str) and meta[src] and "\t" not in meta[src] and "\n" not in meta[src]:

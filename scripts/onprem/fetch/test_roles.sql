@@ -54,6 +54,11 @@ BEGIN
       ('dash_reader', 'usnm_fetch.scans', 'SELECT', true),
       ('dash_reader', 'usnm_fetch.scan_copies', 'SELECT', true),
       ('dash_reader', 'usnm_fetch.page_requests', 'SELECT', true),
+      ('fetch_service', 'usnm_fetch.scan_files', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.scan_files', 'DELETE', false),
+      ('fetch_service', 'usnm_fetch.refetch_grants', 'INSERT', false),
+      ('fetch_service', 'usnm_fetch.refetch_grants', 'UPDATE', false),
+      ('dash_reader', 'usnm_fetch.refetch_grants', 'SELECT', true),
       ('dash_reader', 'usnm_fetch.page_requests', 'UPDATE', false)
     ) AS t(role, tbl, priv, expected)
   LOOP
@@ -89,7 +94,7 @@ BEGIN
   FOR want IN
     SELECT * FROM (VALUES
       ('fetch_service', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', true),
-      ('fetch_service', 'usnm_fetch.finish_request(text, text, boolean, text)', true),
+      ('fetch_service', 'usnm_fetch.finish_request(text, uuid, boolean, text)', true),
       ('fetch_service', 'usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)', true),
       ('fetch_service', 'usnm_fetch.allow_refetch(text, text, text)', false),
       ('fetch_producer', 'usnm_fetch.begin_request(text, text, text, text, interval, integer)', false),

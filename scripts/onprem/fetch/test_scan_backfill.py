@@ -88,6 +88,14 @@ class BackfillTest(unittest.TestCase):
         scans, _, _ = self.run_backfill()
         self.assertEqual(scans[0][4:6], ["7", r"\N"])
 
+    def test_a_sidecar_with_a_malformed_format_keeps_the_file(self):
+        for bad in ([], {}, 7):
+            with self.subTest(format=bad):
+                self.lines = []
+                self.put("cold/ocr-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": SHA, "format": bad})
+                scans, _, _ = self.run_backfill()
+                self.assertEqual(scans[0][4:7], ["10", SHA, "jp2"])
+
     def test_differing_sidecar_checksums_are_counted(self):
         self.put("cold/ocr-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": SHA})
         self.put("tank/handoff-scans/keep/b/1.jp2", meta={"bytes": 10, "sha256": "b" * 64})
