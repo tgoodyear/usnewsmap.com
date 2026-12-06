@@ -179,23 +179,37 @@ pub async fn read_index(scan_server: &str) -> anyhow::Result<(HashSet<Fetched>, 
 const STAT_THREADS: usize = 16;
 
 /// Whether the page's scan is a file under `root`, in either set and
-/// either format. Symlinked batch directories are followed.
-fn on_disk(root: &Path, p: &Fetched) -> bool {
+/// either format. Symlinked batch directories are followed. Only "not
+/// found" counts as absent; any other stat error is returned, so an
+/// unreadable directory never drops pages from the list.
+fn on_disk(root: &Path, p: &Fetched) -> std::io::Result<bool> {
     let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
-        return false;
+        return Ok(false);
     };
     let date = key.date.format("%Y-%m-%d").to_string();
-    [Set::Keep, Set::Buffer].into_iter().any(|set| {
+    for set in [Set::Keep, Set::Buffer] {
         let dir = root
             .join(set.dir())
             .join(&p.batch)
             .join(&key.lccn)
             .join(&date)
             .join(key.edition.to_string());
-        [ScanFormat::Jp2, ScanFormat::Jpeg]
-            .into_iter()
-            .any(|f| dir.join(format!("{}.{}", key.seq, f.ext())).is_file())
-    })
+        for f in [ScanFormat::Jp2, ScanFormat::Jpeg] {
+            let path = dir.join(format!("{}.{}", key.seq, f.ext()));
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("stat {}: {e}", path.display()),
+                    ))
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Keeps the pages whose scan is on disk; returns them and how many were
@@ -218,19 +232,24 @@ fn keep_on_disk(root: &Path, pages: HashSet<Fetched>) -> anyhow::Result<(HashSet
         let handles: Vec<_> = all
             .chunks(chunk)
             .map(|c| {
-                s.spawn(move || {
-                    c.iter()
-                        .filter(|p| on_disk(root, p))
-                        .cloned()
-                        .collect::<Vec<_>>()
+                s.spawn(move || -> std::io::Result<Vec<Fetched>> {
+                    let mut kept = Vec::new();
+                    for p in c {
+                        if on_disk(root, p)? {
+                            kept.push(p.clone());
+                        }
+                    }
+                    Ok(kept)
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().expect("a stat thread panicked"))
-            .collect()
-    });
+        let mut kept = HashSet::new();
+        for h in handles {
+            kept.extend(h.join().expect("a stat thread panicked")?);
+        }
+        Ok::<_, std::io::Error>(kept)
+    })
+    .context("checking which fetched scans are still on disk")?;
     let missing = total - kept.len();
     Ok((kept, missing))
 }
@@ -410,6 +429,17 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let opts = Options {
             scans_root: Some(empty.path().to_owned()),
+            ..opts
+        };
+        assert!(publish(out.as_ref(), &opts).await.is_err());
+        // A stat error other than "not found" fails too, rather than
+        // dropping the pages it couldn't check. Here a batch path is a
+        // file, so looking under it is "not a directory".
+        let odd = tempfile::tempdir().unwrap();
+        touch(odd.path(), "keep/b_keep/sn1/1890-05-03/1/1.jp2");
+        touch(odd.path(), "keep/b_buf");
+        let opts = Options {
+            scans_root: Some(odd.path().to_owned()),
             ..opts
         };
         assert!(publish(out.as_ref(), &opts).await.is_err());
