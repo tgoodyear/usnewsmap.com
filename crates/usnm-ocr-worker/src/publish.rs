@@ -514,7 +514,14 @@ mod tests {
         assert_eq!(opts.source.name(), "scans-db");
         assert!(!format!("{opts:?}").contains("localhost:1"));
         assert!(publish(out.as_ref(), &opts).await.is_err());
-        assert!(out.list("fetched/").await.unwrap().is_empty());
+        fn files(p: &Path) -> usize {
+            std::fs::read_dir(p)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { files(&p) } else { 1 })
+                .sum()
+        }
+        assert_eq!(files(dir.path()), 0, "nothing is written");
     }
 
     /// The live inventory test (`USNM_TEST_FETCH_PUBLISHER`, a location for
@@ -539,7 +546,11 @@ mod tests {
         tokio::spawn(connection);
         // Pages no other test or run has recorded.
         let stamp = chrono::Utc::now().timestamp_millis();
-        let lccn = format!("pubt{}x{stamp}", std::process::id());
+        // An LCCN is at most 16 characters.
+        let lccn = format!(
+            "pt{:014}",
+            (stamp as u64 * 1000 + u64::from(std::process::id() % 1000)) % 100_000_000_000_000
+        );
         let batch = format!("pubt_{stamp}");
         let docs: Vec<String> = (1..=3)
             .map(|seq| format!("{lccn}_1890-05-03_ed-1_seq-{seq}"))
