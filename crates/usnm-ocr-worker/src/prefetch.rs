@@ -1436,9 +1436,19 @@ pub async fn run(
 ) -> anyhow::Result<Status> {
     // While a push-back has the host's budget slowed, the run doesn't start: it asks LoC
     // nothing and leaves the status and the manifest as they are, and a start after the
-    // slow-down lifts runs as usual.
+    // slow-down lifts runs as usual. A no-LoC manifest ([`Options::no_loc_prefixes`]) still
+    // runs, as `bulk-ocr` with a mirror does: its JP2s come only from the bucket or a
+    // mirror, and the few LoC requests it can make (a batch's manifest or METS the bucket
+    // doesn't serve) wait in the global pacer until the slow-down ends, like any other.
     if let Some(s) = loc.slowed().context("reading the global LoC pacer")? {
-        return Err(crate::loc::global::NotStarted(s).into());
+        if !no_loc_for(&opts.manifest, &opts.no_loc_prefixes) {
+            return Err(crate::loc::global::NotStarted(s).into());
+        }
+        tracing::info!(
+            manifest = %opts.manifest.display(),
+            pacer = %s,
+            "a no-LoC manifest runs while the LoC pacer is slowed; any LoC request it makes waits"
+        );
     }
     let mut stop_main = stop.clone();
     std::fs::create_dir_all(&opts.out)

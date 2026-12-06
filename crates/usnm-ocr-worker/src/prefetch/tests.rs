@@ -671,6 +671,47 @@ async fn a_slowed_global_pacer_means_not_starting() {
     assert!(loc.slowed().unwrap().is_none());
 }
 
+/// A no-LoC manifest still starts while the pacer is slowed (its JP2s come only from the
+/// bucket or a mirror), and anything it would ask LoC waits in the pacer: nothing reaches
+/// LoC while the slow-down lasts.
+#[tokio::test]
+async fn a_no_loc_manifest_starts_while_slowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let root = fake_loc(times, hits.clone()).await;
+    let pacer = dir.path().join("pacer.json");
+    crate::loc::global::GlobalPacer::new(pacer.clone()).slow_down("HTTP 503 (challenge page)");
+    let loc = Arc::new(
+        LocClient::new(LocConfig {
+            global_pacer: Some(pacer.clone()),
+            api_root: root.clone(),
+            iiif_root: format!("{root}/iiif/"),
+            storage_root: format!("{root}/storage-services/service/ndnp/"),
+            batches_root: format!("{root}/data/batches/"),
+            ..LocConfig::default()
+        })
+        .unwrap(),
+    );
+    let qdir = dir.path().join("queue-ocr-bucket-20261206");
+    std::fs::create_dir_all(&qdir).unwrap();
+    let opts = Options {
+        manifest: manifest(&qdir).await,
+        out: dir.path().join("scans"),
+        size: ImageSize::Pct(50),
+        no_loc_prefixes: vec!["queue-ocr-bucket-".into()],
+        ..Options::default()
+    };
+    let (_tx, rx) = watch::channel(false);
+    let st = tokio::time::timeout(Duration::from_secs(5), run(opts, Arc::clone(&loc), rx))
+        .await
+        .expect("no request waited on the slowed pacer")
+        .expect("a no-LoC manifest starts");
+    assert!(st.no_loc);
+    assert_eq!((st.finished, st.fetched, st.deferred_needs_loc), (3, 0, 3));
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached LoC");
+}
+
 #[tokio::test]
 async fn fetches_paced_honours_retry_after_and_resumes() {
     let dir = tempfile::tempdir().unwrap();
