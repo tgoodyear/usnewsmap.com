@@ -2,10 +2,12 @@
 # Runs the check site on this machine with Cloudflare's Turnstile test keys, loads a small Serbian fixture,
 # and (with --smoke) answers one word in headless Chromium. README.md, "Running the site locally".
 #
-#   edge/check/dev/local.sh [--port N] [--state DIR] [--smoke] [--keep]
+#   edge/check/dev/local.sh [--port N] [--state DIR] [--font FILE] [--smoke] [--keep]
 #
 # --state: where the local D1 and R2 live (default: a new temporary folder, removed on exit unless --keep).
 #          A folder used again keeps its answers, and each run adds two new words to it.
+# --font: a TrueType font with Cyrillic, passed to dev/fixture.py. Without it the fixture looks for DejaVu Sans
+#         in two usual places and stops if neither exists.
 # --smoke: run dev/smoke.mjs against the local site, then stop. Without it the site stays up until Ctrl-C.
 #
 # Everything is local: `wrangler dev --local` simulates D1, R2 and the rate limiter, and nothing here reads
@@ -14,11 +16,12 @@
 # gets a session. They are never set on the deployed Worker: wrangler.jsonc holds the real site key and
 # TURNSTILE_SECRET is a Worker secret (README.md, "Secrets").
 set -euo pipefail
-PORT=8787 STATE="" SMOKE=false KEEP=false
+PORT=8787 STATE="" FONT="" SMOKE=false KEEP=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --port) PORT=$2; shift 2 ;;
     --state) STATE=$2; shift 2 ;;
+    --font) FONT=$2; shift 2 ;;
     --smoke) SMOKE=true; shift ;;
     --keep) KEEP=true; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -57,7 +60,8 @@ for _ in $(seq 60); do curl -fsS -o /dev/null "$BASE/api/languages" 2>/dev/null 
 curl -fsS -o /dev/null "$BASE/api/languages" || { echo "the local Worker didn't start; see $STATE/wrangler.log" >&2; tail -20 "$STATE/wrangler.log" >&2; exit 1; }
 
 # The fixture: one printed line drawn here, run through the real task builder.
-"$PY" dev/fixture.py --out "$STATE/fixture" >/dev/null
+FONTARGS=(); if [ -n "$FONT" ]; then FONTARGS=(--font "$FONT"); fi
+"$PY" dev/fixture.py --out "$STATE/fixture" ${FONTARGS[@]+"${FONTARGS[@]}"} >/dev/null
 # A set of its own for each run: with --state DIR the earlier runs' words stay, and each settles after three
 # answers, so one fixed set would leave --smoke nothing to answer from its seventh run on.
 SET="local-$(date -u +%Y%m%dt%H%M%S)-$$"
