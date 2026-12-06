@@ -147,6 +147,10 @@ def plan(described, report):
         if d is None:
             report["missing_file"] += 1
             continue
+        if d[4]["size"] == 0:
+            # An empty file isn't a scan (the tables need size > 0): counted, not loaded.
+            report["empty_file"] += 1
+            continue
         pages.setdefault(d[0], []).append(d)
     scans, copies = [], []
     for doc_id in sorted(pages):
@@ -196,7 +200,8 @@ def main(argv=None):
     stores = args.store or DEFAULT_STORES
     if args.threads < 1:
         ap.error("--threads must be at least 1")
-    report = {k: 0 for k in ("bad_line", "no_store", "missing_file", "no_sidecar", "sidecar_sha_differs")}
+    report = {k: 0 for k in ("bad_line", "no_store", "missing_file", "empty_file", "no_sidecar",
+                              "sidecar_sha_differs")}
     with open(args.list, encoding="utf-8") as f:
         items = read_list(f, stores, report)
     described = []

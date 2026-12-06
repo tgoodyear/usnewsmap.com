@@ -133,6 +133,15 @@ class BackfillTest(unittest.TestCase):
         self.assertEqual(len(scans), 1)
         self.assertEqual((report["bad_line"], report["no_store"], report["missing_file"]), (1, 2, 1))
 
+    def test_an_empty_file_is_counted_and_a_nonempty_copy_becomes_the_scan(self):
+        self.put("cold/ocr-scans/keep/b/1.jp2", data=b"")
+        self.put("tank/handoff-scans/keep/b/1.jp2")
+        self.put("cold/ocr-scans/keep/b/2.jp2", data=b"", doc=DOC.replace("seq-1", "seq-2"))
+        scans, copies, report = self.run_backfill()
+        self.assertEqual([(r[0], r[2], r[4]) for r in scans], [(DOC, "handoff-scans", "10")])
+        self.assertEqual(copies, [])
+        self.assertEqual(report["empty_file"], 2)
+
     def test_the_same_file_listed_twice_is_not_its_own_copy(self):
         self.put("cold/ocr-scans/keep/b/1.jp2")
         self.lines.append(self.lines[0])
