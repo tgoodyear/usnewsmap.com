@@ -30,7 +30,8 @@ pub(super) struct ApiHealth {
 pub(super) enum ProbeFailure {
     /// It failed too: a hold, for at least this long if it said so.
     Failed(Option<Duration>),
-    /// A strict block already held and counted; stop the original fetch.
+    /// A strict block already held and counted, or the budget slowed for a client that
+    /// refuses to ask while slowed; stop the original fetch with this error.
     Blocked(FetchError),
 }
 
@@ -229,9 +230,22 @@ impl LocClient {
 
     /// One paced request for the known-good item, outside the caches.
     pub(super) async fn probe(&self, server: Server, url: &str) -> Result<(), ProbeFailure> {
+        if let Err(e) = self.not_slowed() {
+            return Err(ProbeFailure::Blocked(e));
+        }
         let _slot = self.in_flight().await;
         self.pacer(server).wait().await;
-        match self.charged(self.http.get(url).send().await, url) {
+        if let Err(e) = self.not_slowed() {
+            return Err(ProbeFailure::Blocked(e));
+        }
+        let res = self.charged(self.http.get(url).send().await, url);
+        // A hop refused because the budget slowed meanwhile.
+        if matches!(&res, Ok(r) if r.status().is_redirection()) {
+            if let Err(e) = self.not_slowed() {
+                return Err(ProbeFailure::Blocked(e));
+            }
+        }
+        match res {
             Ok(resp) if self.cfg.html_is_block && html_page(&resp).is_some() => {
                 self.block_hold(server, resp.status(), "html_challenge", retry_after(&resp));
                 Err(ProbeFailure::Blocked(FetchError::Transient(format!(
@@ -357,11 +371,20 @@ impl LocClient {
             let prev_bare = std::mem::take(&mut bare_before);
             // Given back before an item error's probe (which takes its own)
             // and before a retry's wait.
+            self.not_slowed()?;
             let mut slot = Some(self.in_flight().await);
             pacer.wait().await;
+            // A push-back elsewhere may have slowed the budget meanwhile.
+            self.not_slowed()?;
             let wait = self.cfg.backoff * attempt;
             let sent = Instant::now();
-            match self.charged(self.http.get(url).send().await, url) {
+            let res = self.charged(self.http.get(url).send().await, url);
+            // A same-host hop the client didn't follow because the budget
+            // slowed meanwhile: nothing more was sent.
+            if matches!(&res, Ok(r) if r.status().is_redirection()) {
+                self.not_slowed()?;
+            }
+            match res {
                 Ok(resp) if resp.status().is_success() => {
                     if self.cfg.html_is_block {
                         if let Some(why) = html_page(&resp) {

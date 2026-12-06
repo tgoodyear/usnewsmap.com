@@ -161,6 +161,8 @@ pub struct LocClient {
     /// [`LocConfig::max_in_flight`]: a permit from the start of a request to
     /// LoC's servers to the end of its body.
     in_flight: tokio::sync::Semaphore,
+    /// Set by [`LocClient::refuse_while_slowed`].
+    refuse_while_slowed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for LocClient {
@@ -180,6 +182,36 @@ impl LocClient {
         }
     }
 
+    /// From now on, send nothing to LoC's servers while the host budget is
+    /// slowed: such a request fails with [`FetchError::Slowed`] instead of
+    /// going at the slow rate. For a no-LoC run, which may start while the
+    /// budget is slowed only because it doesn't ask LoC then.
+    pub fn refuse_while_slowed(&self) {
+        self.refuse_while_slowed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// [`FetchError::Slowed`] if this client refuses LoC requests while the
+    /// host budget is slowed and it is (or the budget can't be read).
+    pub(crate) fn not_slowed(&self) -> Result<(), FetchError> {
+        if !self
+            .refuse_while_slowed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        match self.slowed() {
+            Ok(None) => Ok(()),
+            Ok(Some(s)) => Err(FetchError::Slowed(format!(
+                "not asked of LoC: {}",
+                s.not_starting().trim_end_matches("; not starting")
+            ))),
+            Err(e) => Err(FetchError::Slowed(format!(
+                "not asked of LoC: the global pacer can't be read: {e}"
+            ))),
+        }
+    }
+
     pub fn new(cfg: LocConfig) -> anyhow::Result<Self> {
         let http_here = reqwest::Client::builder()
             .user_agent(USER_AGENT)
@@ -187,28 +219,37 @@ impl LocClient {
             .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let global = cfg
+            .global_pacer
+            .clone()
+            .map(|p| Arc::new(global::GlobalPacer::new(p)));
+        let refuse_while_slowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (refusing, budget) = (Arc::clone(&refuse_while_slowed), global.clone());
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(180))
             // Redirects within a host only. Chronicling America's batch
             // redirect to the storage service is followed by hand
-            // ([`LocClient::locate`]), once checked and paced.
-            .redirect(reqwest::redirect::Policy::custom(|a| {
+            // ([`LocClient::locate`]), once checked and paced. A client
+            // told to refuse while slowed follows no hop while the budget
+            // is slowed (or can't be read): the redirect comes back
+            // unfollowed and the caller turns it into `FetchError::Slowed`.
+            .redirect(reqwest::redirect::Policy::custom(move |a| {
                 let same = a.previous().last().is_some_and(|p| {
                     p.host_str() == a.url().host_str() && p.scheme() == a.url().scheme()
                 });
-                if a.previous().len() >= 5 || !same {
+                let refused = refusing.load(std::sync::atomic::Ordering::SeqCst)
+                    && budget
+                        .as_ref()
+                        .is_some_and(|g| !matches!(g.slowed(), Ok(None)));
+                if a.previous().len() >= 5 || !same || refused {
                     a.stop()
                 } else {
                     a.follow()
                 }
             }))
             .build()?;
-        let global = cfg
-            .global_pacer
-            .clone()
-            .map(|p| Arc::new(global::GlobalPacer::new(p)));
         let (tile, storage) = if cfg.storage_own_budget {
             (
                 Arc::new(Pacer::with_global(cfg.tile_gap, global.clone())),
@@ -247,6 +288,7 @@ impl LocClient {
             storage_health: Mutex::new(ApiHealth::default()),
             bucket: cfg.bucket.clone().map(bucket::Bucket::new).transpose()?,
             in_flight: tokio::sync::Semaphore::new(cfg.max_in_flight.max(1)),
+            refuse_while_slowed,
             cfg,
             http,
             http_here,

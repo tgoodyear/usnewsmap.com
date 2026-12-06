@@ -108,7 +108,9 @@ impl From<FetchError> for Failure {
             FetchError::Permanent(m) => Failure::Permanent(m),
             // An item loc.gov can't serve just now: the message comes
             // back later.
-            FetchError::Transient(m) | FetchError::Item(m) => Failure::Transient("fetch", m),
+            FetchError::Transient(m) | FetchError::Item(m) | FetchError::Slowed(m) => {
+                Failure::Transient("fetch", m)
+            }
         }
     }
 }

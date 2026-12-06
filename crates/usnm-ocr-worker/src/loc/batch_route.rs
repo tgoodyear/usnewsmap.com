@@ -112,8 +112,10 @@ impl LocClient {
     async fn locate(&self, url: &str) -> Result<Option<String>, FetchError> {
         let mut last = "held".to_owned();
         for attempt in 1..=self.cfg.attempts.max(1) {
+            self.not_slowed()?;
             let slot = self.in_flight().await;
             self.storage.wait().await;
+            self.not_slowed()?;
             let sent = self.http_here.get(url).send().await;
             // Only a redirect's head is read: the slot goes back now, before
             // any retry's wait.

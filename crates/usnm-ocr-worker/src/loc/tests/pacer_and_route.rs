@@ -300,3 +300,37 @@ async fn requests_to_loc_are_capped_in_flight() {
     assert!(took >= Duration::from_millis(880), "{took:?}");
     assert_eq!(LocConfig::default().max_in_flight, 4);
 }
+
+/// A client told to refuse while slowed doesn't follow a same-host redirect
+/// once the budget slowed while the first request was out: the hop is never
+/// sent and the fetch ends as `Slowed`.
+#[tokio::test]
+async fn a_refusing_client_follows_no_redirect_once_the_budget_slows() {
+    let s = crate::standin::StandIn::start().await;
+    s.put("/after/item.json", "{}".to_owned());
+    s.redirect("/before/item.json", "/after/item.json");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pacer.json");
+    let mut loc = super::batch_client(&s, Duration::from_millis(10), None, false);
+    loc = LocClient::new(LocConfig {
+        global_pacer: Some(path.clone()),
+        ..loc.cfg.clone()
+    })
+    .unwrap();
+    loc.refuse_while_slowed();
+    // Every answer waits, so the budget slows while the first is out.
+    s.delay(Duration::from_millis(300));
+    let url = format!("{}/before/item.json", s.root);
+    let slow = {
+        let path = path.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            global::GlobalPacer::new(path).slow_down("HTTP 429");
+        })
+    };
+    let got = loc.fetch(&url, Server::Api, 1 << 20, None, false).await;
+    slow.await.unwrap();
+    assert!(matches!(got, Err(FetchError::Slowed(_))), "{got:?}");
+    assert_eq!(s.hits("/before/item.json"), 1);
+    assert_eq!(s.hits("/after/item.json"), 0);
+}
