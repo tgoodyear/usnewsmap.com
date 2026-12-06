@@ -37,7 +37,35 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
-MAX_JOBS = 10000
+# The most dispatch journals (one a page), claims, pending pages and the bridge's journals a tick
+# accepts, and the most a plan's max_pending or watermarks may be. 10,000 unless USNM_MAX_JOURNALS
+# (read on import, so archive_history.py follows it) or --max-journals raises it, to at most
+# MAX_JOURNALS_CEILING. A larger value is sent to read-object and read-journals on the host
+# (handoff_read.py --max-journals); the bridge's batch-inventory takes USNM_MAX_JOURNALS from
+# bridge.env, which should match.
+DEFAULT_MAX_JOBS = 10000
+MAX_JOURNALS_CEILING = 150000
+
+
+def max_journals(environ=None):
+    environ = os.environ if environ is None else environ
+    value = environ.get("USNM_MAX_JOURNALS", "").strip()
+    if not value:
+        return DEFAULT_MAX_JOBS
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_JOURNALS_CEILING:
+        raise ValueError(f"USNM_MAX_JOURNALS is 1 to {MAX_JOURNALS_CEILING}")
+    return int(value)
+
+
+MAX_JOBS = max_journals()
+
+
+def handoff_object_limit():
+    """The largest hand-off JSON object read: 16 MiB for each 10,000 journals MAX_JOBS allows or
+    part of them (as handoff_read.py's read-object), since the inventory names each journal."""
+    return 16 * 1024 * 1024 * max(1, -(-MAX_JOBS // DEFAULT_MAX_JOBS))
+
+
 # The journal soft cap (#2131): at JOURNAL_HIGH dispatch journals every plan stops claiming and
 # exporting new pages, and resumes below JOURNAL_LOW, so the count never reaches MAX_JOBS, where
 # read-journals fails and no plan can even collect. Collect, publish, renew, gold and submit go on.
@@ -515,7 +543,7 @@ def load_config(path):
                 and ".." not in config[key], f"invalid {key}")
     require(not config["manifest"].startswith("/") and
             config["manifest"].endswith("/manifest.parquet"), "invalid manifest snapshot path")
-    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", 10000)):
+    for key, maximum in (("batch_size", MAX_TICK_PAGES), ("max_pending", MAX_JOBS)):
         require(type(config[key]) is int and 1 <= config[key] <= maximum, f"invalid {key}")
     if "pages_per_host_max" in config:
         ceiling = config["pages_per_host_max"]
@@ -592,7 +620,7 @@ def load_config(path):
     require(len(config["batch"]) <= 128 and not re.search(r"_ver[0-9]+$", config["batch"]),
             "batch must be an unversioned base batch of at most 128 bytes")
     require(isinstance(config["pages"], list) and 1 <= len(config["pages"]) <= MAX_JOBS,
-            "allocate 1-10000 explicit pages")
+            f"allocate 1-{MAX_JOBS} explicit pages")
     seen = set()
     for page in config["pages"]:
         require(set(page) == {"page", "scan"}, "invalid page fields")
@@ -1291,11 +1319,11 @@ class Transport:
             return value
         if self.handoff_root is not None:
             path = self._local_object(name)
-            require(path.stat().st_size <= 16 * 1024 * 1024, "hand-off JSON exceeds limit")
+            require(path.stat().st_size <= handoff_object_limit(), "hand-off JSON exceeds limit")
             return json.loads(path.read_text())
         path = self.directory / "read.json"
         self.az("download", "--name", name, "--file", str(path), "--overwrite", "true", "-o", "none")
-        require(path.stat().st_size <= 16 * 1024 * 1024, "hand-off JSON exceeds limit")
+        require(path.stat().st_size <= handoff_object_limit(), "hand-off JSON exceeds limit")
         return json.loads(path.read_text())
 
     def deadline_retry(self, job_id, message_sha256):
@@ -1339,6 +1367,10 @@ class Transport:
             variables["PLAN_SCOPE"] = self.config["plan"]
         if target == "handoff" and onprem and (not lock_step or step == "write-held-pages"):
             variables["EXPECTED_HANDOFF_URL"] = self.handoff_url
+        if target == "handoff" and step in ("read-object", "read-journals") and MAX_JOBS != DEFAULT_MAX_JOBS:
+            # Only when raised (or lowered), so a host whose onprem-step.sh predates it still
+            # serves a controller on the default.
+            variables["MAX_JOURNALS"] = MAX_JOBS
         if self.plan_scope and self.local_lock and onprem and self.config.get("step_command") and (
                 lock_step and step.startswith("lock-")
                 or (target == "handoff" and step in FENCED_HANDOFF_STEPS)
@@ -6504,6 +6536,8 @@ def acknowledge_native_pause_clear(state, event, persist):
 def main(argv=None):
     """Run one tick. SIGTERM stops it the way Ctrl-C does, with the controller lock released, a
     failure line on stderr and the exit status a killed process has (128 + 15)."""
+    global MAX_JOBS
+    journals = MAX_JOBS  # --max-journals sets it for this run only
     try:
         with terminated_on_sigterm():
             return run_main(argv)
@@ -6512,6 +6546,8 @@ def main(argv=None):
         # was being written): there is no state to report from here.
         print(json.dumps(failure_event(TERMINATED_MESSAGE, None, None)), file=sys.stderr)
         return 128 + signal.SIGTERM
+    finally:
+        MAX_JOBS = journals
 
 
 TERMINATED_MESSAGE = "terminated by SIGTERM"
@@ -6541,6 +6577,7 @@ def failure_event(message, state, timings):
 
 
 def run_main(argv=None):
+    global MAX_JOBS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)
@@ -6571,6 +6608,11 @@ def run_main(argv=None):
                              "publish, renew, gold and submit go on (#2131)")
     parser.add_argument("--journal-low-mark", type=int, default=None, metavar="N",
                         help=f"after the high mark, resume below N dispatch journals (default {JOURNAL_LOW_PERCENT}%% of {MAX_JOBS})")
+    parser.add_argument("--max-journals", type=int, default=None, metavar="N",
+                        help=f"the most dispatch journals (one a page), claims and pending pages a tick "
+                             f"accepts, and the most max_pending and the watermarks may be (default "
+                             f"USNM_MAX_JOURNALS, else {DEFAULT_MAX_JOBS}; at most {MAX_JOURNALS_CEILING}). The "
+                             f"journal soft cap's default marks follow it; set the bridge's USNM_MAX_JOURNALS to match")
     parser.add_argument("--other-app-budget", type=int, default=None,
                         help="count at most this many of other apps' unassimilated workunits toward "
                              "--max-global-pending (needed, and above it), and hold all apps' work to the "
@@ -6663,6 +6705,10 @@ def run_main(argv=None):
     timings = None
     state = None
     try:
+        if args.max_journals is not None:
+            require(1 <= args.max_journals <= MAX_JOURNALS_CEILING,
+                    f"--max-journals is 1 to {MAX_JOURNALS_CEILING}")
+            MAX_JOBS = args.max_journals
         config = load_config(args.config)
         if args.low_watermark is not None or args.high_watermark is not None:
             _validate_cohort_spec({

@@ -3,9 +3,12 @@
 host. onprem-step.sh runs these for `--target handoff --step read-object|read-journals`.
 
     handoff_read.py --root DIR read-object --object scheduler/inventory.json [--optional]
-    handoff_read.py --root DIR read-journals
+    handoff_read.py --root DIR [--max-journals N] read-journals
 
 read-object prints the JSON document (at most 16 MiB), or `null` when --optional and it is absent.
+--max-journals (10,000 by default, at most 150,000) is the most journals read-journals reads; a
+larger one also raises read-object's limit by 16 MiB for each 10,000 or part of them, since the
+inventory names every journal.
 read-journals prints {"journals": {name: {"sha256": ..., "record": ...}}} for every
 dispatch/jobs/<64 hex>/record.json, listed and checked again after reading. A round that finds one
 changed reads again only the journals that are new or no longer the file read before (6 rounds in
@@ -25,6 +28,8 @@ from pathlib import Path
 MAX_OBJECT = 16 * 1024 * 1024
 MAX_JOURNAL = 131072
 MAX_JOBS = 10000
+# The most --max-journals may raise MAX_JOBS to, as batch_scheduler.py's --max-journals.
+MAX_JOURNALS_CEILING = 150000
 # A collect or export on the host rewrites a journal now and then while a snapshot is read; the
 # read checks again a few times before it gives up (#1367). A round after the first reads only
 # what changed, so it costs a listing and a stat of each journal, not a read of all of them.
@@ -95,6 +100,12 @@ def check_root(root):
         raise ReadError("hand-off root must be canonical, owned by the runner user and mode 0700")
 
 
+def object_limit():
+    """read-object's limit: MAX_OBJECT for each 10,000 journals or part of them, so the
+    inventory, which names every journal and workunit, still fits a larger --max-journals."""
+    return MAX_OBJECT * max(1, -(-MAX_JOBS // 10000))
+
+
 def read_object(root, name, optional=False):
     path = safe(root, name)
     if not path.exists() and not path.is_symlink():
@@ -103,7 +114,7 @@ def read_object(root, name, optional=False):
         raise ReadError("missing or unsafe object")
     if path.resolve() != path:
         raise ReadError("missing or unsafe object")
-    text = read_bounded(path, MAX_OBJECT).decode()
+    text = read_bounded(path, object_limit()).decode()
     json.loads(text)
     return text.strip()
 
@@ -186,14 +197,23 @@ def read_journals(root, attempts=SNAPSHOT_ATTEMPTS, pause=SNAPSHOT_PAUSE, sleep=
 
 
 def main(argv=None):
+    global MAX_JOBS
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--max-journals", type=int, default=None, metavar="N",
+                        help=f"read at most N journals (default {MAX_JOBS}, at most {MAX_JOURNALS_CEILING})")
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("read-object")
     one.add_argument("--object", required=True)
     one.add_argument("--optional", action="store_true")
     sub.add_parser("read-journals")
     args = parser.parse_args(argv)
+    if args.max_journals is not None and not 1 <= args.max_journals <= MAX_JOURNALS_CEILING:
+        print(f"error: --max-journals is 1 to {MAX_JOURNALS_CEILING}", file=sys.stderr)
+        return 1
+    default = MAX_JOBS
+    if args.max_journals is not None:
+        MAX_JOBS = args.max_journals
     try:
         if not args.root.is_dir() or args.root.is_symlink():
             raise ReadError("hand-off root is not a directory")
@@ -205,8 +225,9 @@ def main(argv=None):
     except (ReadError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    finally:
+        MAX_JOBS = default
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

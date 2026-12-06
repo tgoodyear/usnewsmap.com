@@ -13,7 +13,12 @@ from pathlib import Path
 
 ID = re.compile(r"[0-9a-f]{64}")
 STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "failed"}
-MAX_JOBS = 10000
+# Dispatch journals (one a page) and pending single-page or bundle workunits the inventory reads.
+# USNM_MAX_JOURNALS in bridge.env overrides it, within 1..MAX_JOURNALS_CEILING; the controller's
+# --max-journals should match.
+DEFAULT_MAX_JOBS = 10000
+MAX_JOBS = DEFAULT_MAX_JOBS
+MAX_JOURNALS_CEILING = 150000
 # Entries the spool lookup may visit before the inventory fails closed (#1483). USNM_MAX_SPOOL_ENTRIES
 # in bridge.env overrides it, within 1..MAX_SPOOL_ENTRIES_CEILING (#1864).
 DEFAULT_MAX_SPOOL_ENTRIES = 100000
@@ -21,7 +26,7 @@ MAX_SPOOL_ENTRIES_CEILING = 1000000
 # Directories the spool lookup searches: `results` and its batch directories (#2008).
 MAX_SPOOL_DIRS = 1000
 # Output-name lookups a run may make (directories times names): at 5 names for each of 10,000
-# journals, 100 directories.
+# journals, 100 directories. A larger USNM_MAX_JOURNALS raises it in step (100 directories still).
 MAX_LOOKUPS = 5000000
 # Workunits stay in the database for BOINC's delete_delay_hours (168) after they finish, so the
 # existing-workunit count runs well ahead of the journals and needs its own, larger cap (#1483).
@@ -37,6 +42,16 @@ def max_existing_workunits(environ=None):
         return DEFAULT_MAX_EXISTING_WORKUNITS
     if not value.isdecimal() or not 1 <= int(value) <= MAX_EXISTING_WORKUNITS_CEILING:
         raise ValueError("invalid USNM_MAX_EXISTING_WORKUNITS")
+    return int(value)
+
+
+def max_journals(environ=None):
+    environ = os.environ if environ is None else environ
+    value = environ.get("USNM_MAX_JOURNALS", "").strip()
+    if not value:
+        return DEFAULT_MAX_JOBS
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_JOURNALS_CEILING:
+        raise ValueError("invalid USNM_MAX_JOURNALS")
     return int(value)
 
 
@@ -263,7 +278,8 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     nested deeper than results/<batch>/ isn't looked for. Symlinks are neither followed nor
     returned. Returns the matches and the number of entries visited: the entries of `results`
     and the output files found. More than `limit` of them (DEFAULT_MAX_SPOOL_ENTRIES when
-    None), more than MAX_SPOOL_DIRS directories or more than MAX_LOOKUPS lookups fail closed.
+    None), more than MAX_SPOOL_DIRS directories or more than MAX_LOOKUPS lookups (more with a larger
+    USNM_MAX_JOURNALS) fail closed.
     The inventory reports the count (#1483)."""
     limit = DEFAULT_MAX_SPOOL_ENTRIES if limit is None else limit
     count = 0
@@ -280,7 +296,7 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     names = [("usnm_" + job + suffix, SPOOL_FILE) for job in sorted(jobs) for suffix in SPOOL_SUFFIXES]
     names += [("usnm_" + BUNDLE_PREFIX + bundle + suffix, BUNDLE_SPOOL_FILE)
               for bundle in sorted(bundles) for suffix in BUNDLE_SPOOL_SUFFIXES]
-    if len(directories) * len(names) > MAX_LOOKUPS:
+    if len(directories) * len(names) > MAX_LOOKUPS * max(1, MAX_JOBS // DEFAULT_MAX_JOBS):
         raise ValueError("inventory spool limit reached; too many lookups")
     found = []
     for directory in directories:
@@ -299,7 +315,8 @@ def spool_candidates(results, jobs, bundles=(), limit=None):
     return found, count
 
 
-def _ids(values, message, limit=MAX_JOBS):
+def _ids(values, message, limit=None):
+    limit = MAX_JOBS if limit is None else limit
     if len(values) > limit or len(set(values)) != len(values) or \
             any(not ID.fullmatch(value) for value in values):
         raise ValueError(message)
@@ -451,6 +468,8 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.database):
         parser.error("invalid database name")
+    global MAX_JOBS
+    MAX_JOBS = max_journals()
     existing_limit = max_existing_workunits()
     spool_limit = max_spool_entries()
     output = subprocess.run(
