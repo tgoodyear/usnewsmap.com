@@ -16,18 +16,28 @@
 //! length, the line count and the time, so a large index never sits in
 //! memory as text. Lines that aren't a full-size scan with a valid page id
 //! and batch are counted and left out.
+//!
+//! With `--scans-root`, a page is listed only while its scan is still a file
+//! under `<root>/{keep,buffer}/<batch>/<lccn>/<date>/<ed>/<seq>.{jp2,jpg}`.
+//! The index is append-only, but the buffer's scans are deleted once read,
+//! leaving a `.done` marker; listing those pages made the controller claim
+//! them, find no scan, release them and claim them again every tick. Left
+//! out, they come back as `no_cached_scan` and are fetched again.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
 use serde::Deserialize;
 use tokio::sync::watch;
+use usnm_core::ids::PageKey;
 use usnm_ocr_contract::fetched::{self, Fetched};
+use usnm_ocr_contract::prefetch::Set;
 use usnm_store::ObjectStore;
 
-use crate::loc::USER_AGENT;
+use crate::loc::{ScanFormat, USER_AGENT};
 
 /// The longest index line read (a sidecar is under 1 KiB).
 const MAX_LINE: usize = 64 * 1024;
@@ -45,6 +55,9 @@ pub struct Options {
     pub manifest: String,
     /// This node's name, in the list's path.
     pub node_id: String,
+    /// The scan server's directory (holding `keep/` and `buffer/`). When
+    /// set, pages whose scan is no longer on disk are left out.
+    pub scans_root: Option<PathBuf>,
 }
 
 /// What one publish did.
@@ -55,6 +68,9 @@ pub struct Published {
     pub pages: usize,
     /// Lines left out: scaled scans, unreadable lines, bad ids.
     pub skipped: u64,
+    /// Indexed scans left out because their file is gone (read and
+    /// deleted from the buffer).
+    pub missing: usize,
 }
 
 #[derive(Deserialize)]
@@ -159,6 +175,66 @@ pub async fn read_index(scan_server: &str) -> anyhow::Result<(HashSet<Fetched>, 
     Ok((fold.pages, fold.lines, fold.skipped))
 }
 
+/// How many threads stat the scans.
+const STAT_THREADS: usize = 16;
+
+/// Whether the page's scan is a file under `root`, in either set and
+/// either format. Symlinked batch directories are followed.
+fn on_disk(root: &Path, p: &Fetched) -> bool {
+    let Ok(key) = PageKey::from_doc_id(&p.doc_id) else {
+        return false;
+    };
+    let date = key.date.format("%Y-%m-%d").to_string();
+    [Set::Keep, Set::Buffer].into_iter().any(|set| {
+        let dir = root
+            .join(set.dir())
+            .join(&p.batch)
+            .join(&key.lccn)
+            .join(&date)
+            .join(key.edition.to_string());
+        [ScanFormat::Jp2, ScanFormat::Jpeg]
+            .into_iter()
+            .any(|f| dir.join(format!("{}.{}", key.seq, f.ext())).is_file())
+    })
+}
+
+/// Keeps the pages whose scan is on disk; returns them and how many were
+/// left out. Fails if `root` has neither set, so a missing mount never
+/// empties the list.
+fn keep_on_disk(root: &Path, pages: HashSet<Fetched>) -> anyhow::Result<(HashSet<Fetched>, usize)> {
+    if ![Set::Keep, Set::Buffer]
+        .into_iter()
+        .any(|s| root.join(s.dir()).is_dir())
+    {
+        bail!(
+            "--scans-root {} has neither keep/ nor buffer/",
+            root.display()
+        );
+    }
+    let all: Vec<Fetched> = pages.into_iter().collect();
+    let total = all.len();
+    let chunk = total.div_ceil(STAT_THREADS).max(1);
+    let kept: HashSet<Fetched> = std::thread::scope(|s| {
+        let handles: Vec<_> = all
+            .chunks(chunk)
+            .map(|c| {
+                s.spawn(move || {
+                    c.iter()
+                        .filter(|p| on_disk(root, p))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a stat thread panicked"))
+            .collect()
+    });
+    let missing = total - kept.len();
+    Ok((kept, missing))
+}
+
 /// `YYYYMMDDTHHMMSSZ`, now.
 fn stamp() -> String {
     chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
@@ -170,6 +246,10 @@ pub async fn publish(out: &dyn ObjectStore, opts: &Options) -> anyhow::Result<Pu
         bail!("unsafe manifest version {:?}", opts.manifest);
     }
     let (pages, lines, skipped) = read_index(&opts.scan_server).await?;
+    let (pages, missing) = match opts.scans_root.clone() {
+        Some(root) => tokio::task::spawn_blocking(move || keep_on_disk(&root, pages)).await??,
+        None => (pages, 0),
+    };
     let body = fetched::encode(&opts.manifest, &pages)?;
     let path = fetched::path(&opts.manifest, &opts.node_id, &stamp());
     if !out
@@ -183,6 +263,7 @@ pub async fn publish(out: &dyn ObjectStore, opts: &Options) -> anyhow::Result<Pu
         lines,
         pages: pages.len(),
         skipped,
+        missing,
     })
 }
 
@@ -201,6 +282,7 @@ pub async fn every(
                 lines = p.lines,
                 pages = p.pages,
                 skipped = p.skipped,
+                missing = p.missing,
                 "fetched list published"
             ),
             Err(e) => tracing::warn!(
@@ -254,9 +336,10 @@ mod tests {
             scan_server: url,
             manifest: "pages-v20261010-2".into(),
             node_id: "node2".into(),
+            scans_root: None,
         };
         let p = publish(out.as_ref(), &opts).await.unwrap();
-        assert_eq!((p.lines, p.pages, p.skipped), (6, 2, 3));
+        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (6, 2, 3, 0));
         assert!(p.path.starts_with("fetched/pages-v20261010-2/node2."));
         let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
         assert_eq!(list.manifest, "pages-v20261010-2");
@@ -279,5 +362,56 @@ mod tests {
         long.push(b'\n');
         let mut f = Fold::default();
         assert!(f.chunk(&long).is_err());
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    #[tokio::test]
+    async fn leaves_out_scans_no_longer_on_disk() {
+        let body = [
+            line("sn1_1890-05-03_ed-1_seq-1", "b_keep", "full"),
+            line("sn1_1890-05-03_ed-1_seq-2", "b_buf", "full"),
+            line("sn1_1890-05-03_ed-1_seq-3", "b_buf", "full"),
+            line("sn1_1890-05-03_ed-2_seq-4", "b_jpg", "full"),
+            line("sn1_1890-05-03_ed-1_seq-5", "b_other", "full"),
+        ]
+        .concat();
+        let url = server(body).await;
+        let scans = tempfile::tempdir().unwrap();
+        let r = scans.path();
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/1.jp2");
+        touch(r, "buffer/b_buf/sn1/1890-05-03/1/2.jp2");
+        // Read and deleted: only the marker and sidecar are left.
+        touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.done");
+        touch(r, "buffer/b_buf/sn1/1890-05-03/1/3.jp2.json");
+        touch(r, "buffer/b_jpg/sn1/1890-05-03/2/4.jpg");
+        // Another batch's copy isn't this one's.
+        touch(r, "keep/b_keep/sn1/1890-05-03/1/5.jp2");
+        let dir = tempfile::tempdir().unwrap();
+        let out = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        let opts = Options {
+            scan_server: url,
+            manifest: "pages-v20261010-2".into(),
+            node_id: "node2".into(),
+            scans_root: Some(r.to_owned()),
+        };
+        let p = publish(out.as_ref(), &opts).await.unwrap();
+        assert_eq!((p.lines, p.pages, p.skipped, p.missing), (5, 3, 0, 2));
+        let list = fetched::decode(out.get(&p.path).await.unwrap().unwrap().into()).unwrap();
+        assert!(list.contains("b_keep", "sn1_1890-05-03_ed-1_seq-1"));
+        assert!(list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-2"));
+        assert!(list.contains("b_jpg", "sn1_1890-05-03_ed-2_seq-4"));
+        assert!(!list.contains("b_buf", "sn1_1890-05-03_ed-1_seq-3"));
+        // A root with neither set fails, rather than publishing nothing.
+        let empty = tempfile::tempdir().unwrap();
+        let opts = Options {
+            scans_root: Some(empty.path().to_owned()),
+            ..opts
+        };
+        assert!(publish(out.as_ref(), &opts).await.is_err());
     }
 }
