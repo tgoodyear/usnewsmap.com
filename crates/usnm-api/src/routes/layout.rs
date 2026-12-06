@@ -437,7 +437,10 @@ pub async fn layout(
     };
     let etag = layout_etag(&node, &stamp, version, facts.image);
     if known.is_none() {
-        state.cache.insert(label_key, Arc::new(facts.cached())).await;
+        state
+            .cache
+            .insert(label_key, Arc::new(facts.cached()))
+            .await;
         // Only the file says which it is and whether it names an image, so
         // without cached facts the 304 comes after the body.
         if not_modified(&request_headers, &etag) {
