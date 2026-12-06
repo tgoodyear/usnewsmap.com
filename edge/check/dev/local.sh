@@ -29,6 +29,9 @@ while [ $# -gt 0 ]; do
 done
 [[ "$PORT" =~ ^[0-9]+$ ]] || { echo "--port takes a number" >&2; exit 2; }
 
+# A relative --font is relative to where the script was run, and the script changes directory below.
+if [ -n "$FONT" ] && [ "${FONT#/}" = "$FONT" ]; then FONT=$PWD/$FONT; fi
+
 here=$(cd "$(dirname "$0")/.." && pwd)
 PY=${PYTHON:-python3}
 WRANGLER=(npx --yes wrangler@4.154.0)
