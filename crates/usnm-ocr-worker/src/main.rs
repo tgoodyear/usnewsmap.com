@@ -296,6 +296,10 @@ enum Command {
         /// --scan-cache-url. Set on one node.
         #[arg(long, env = "USNM_OCR_PUBLISH_FETCHED")]
         publish_fetched: Option<String>,
+        /// The scan server's directory (holding keep/ and buffer/). When
+        /// set, pages whose scan file is gone are left out of the list.
+        #[arg(long, env = "USNM_OCR_SCANS_ROOT")]
+        scans_root: Option<std::path::PathBuf>,
         #[arg(long, env = "USNM_OCR_PUBLISH_EVERY_SECS", default_value_t = 1800, value_parser = clap::value_parser!(u64).range(60..))]
         publish_every_secs: u64,
         /// Serve this worker's status to the LAN dashboard here
@@ -333,6 +337,10 @@ enum Command {
         /// The prefetch manifest's index version (`pages-v20261010-2`).
         #[arg(long, env = "USNM_OCR_PUBLISH_FETCHED")]
         manifest: String,
+        /// The scan server's directory (holding keep/ and buffer/). When
+        /// set, pages whose scan file is gone are left out of the list.
+        #[arg(long, env = "USNM_OCR_SCANS_ROOT")]
+        scans_root: Option<std::path::PathBuf>,
     },
     /// Fetch the scans a prefetch manifest lists onto local disk (#368),
     /// with the worker's LoC client and pacing: each page's original JP2
@@ -1712,6 +1720,7 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             shutdown_grace_secs,
             drain_on_stop,
             publish_fetched,
+            scans_root,
             publish_every_secs,
             status_listen,
             status_allow,
@@ -1728,6 +1737,7 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
                         .context("--publish-fetched needs --scan-cache-url")?,
                     manifest,
                     node_id: node_id.clone(),
+                    scans_root: scans_root.filter(|p| !p.as_os_str().is_empty()),
                 }),
                 None => None,
             };
@@ -1858,6 +1868,7 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             out_url,
             node_id,
             manifest,
+            scans_root,
         } => {
             check_node_id(&node_id)?;
             let out = usnm_store::open(&out_url)?;
@@ -1867,12 +1878,13 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
                     scan_server: scan_cache_url,
                     manifest,
                     node_id,
+                    scans_root: scans_root.filter(|p| !p.as_os_str().is_empty()),
                 },
             )
             .await?;
             println!(
                 "{}",
-                serde_json::json!({"path": p.path, "lines": p.lines, "pages": p.pages, "skipped": p.skipped})
+                serde_json::json!({"path": p.path, "lines": p.lines, "pages": p.pages, "skipped": p.skipped, "missing": p.missing})
             );
             Ok(())
         }
