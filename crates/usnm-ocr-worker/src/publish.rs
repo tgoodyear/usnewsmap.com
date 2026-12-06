@@ -19,13 +19,14 @@
 //!
 //! With `--scans-root`, a page is listed only while its scan is still a file
 //! under `<root>/{keep,buffer}/<batch>/<lccn>/<date>/<ed>/<seq>.{jp2,jpg}`.
-//! The index is append-only, but the buffer's scans are deleted once read,
-//! leaving a `.done` marker; listing those pages made the controller claim
-//! them, find no scan, release them and claim them again every tick. This
-//! only stops advertising those stale claims. It does not fetch them again:
+//! The index is append-only. Buffer scans used to be deleted once read,
+//! leaving a `.done` marker (a DELETE now leaves the scan in place), so the
+//! index still names pages with no file; listing them made the controller
+//! claim them, find no scan, release them and claim them again every tick.
+//! This only filters out those stale claims. It does not fetch them again:
 //! `prefetch` treats a `.done` marker as consumed and skips the page, so a
-//! page OCR still wants whose buffer scan was read and deleted needs its
-//! marker dealt with by a separate recovery step.
+//! page OCR still wants whose scan was deleted needs its marker dealt with
+//! by a separate recovery step.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -71,8 +72,8 @@ pub struct Published {
     pub pages: usize,
     /// Lines left out: scaled scans, unreadable lines, bad ids.
     pub skipped: u64,
-    /// Indexed scans left out because their file is gone (read and
-    /// deleted from the buffer).
+    /// Indexed scans left out because their file is gone (for example,
+    /// a buffer scan deleted after reading, before deletes were stopped).
     pub missing: usize,
 }
 
