@@ -226,6 +226,14 @@ pub async fn read_index(scan_server: &str) -> anyhow::Result<(HashSet<Fetched>, 
     Ok((fold.pages, fold.lines, fold.skipped))
 }
 
+/// The held scans the BOINC push can serve. `push-boinc-scan.sh` looks only
+/// in the scan pool's `keep/` and `buffer/` for a `.jp2` or `.jpg`, so a
+/// page whose one scan is a hand-off copy or another format is left out:
+/// listing it would let a claim through that the push then reports missing.
+const HELD_IN_POOL: &str = "SELECT batch, doc_id FROM usnm_fetch.scans \
+     WHERE state = 'held' AND store = 'ocr-scans' AND format IN ('jp2', 'jpg') \
+     AND (relpath LIKE 'keep/%' OR relpath LIKE 'buffer/%')";
+
 /// The held scans in the inventory at `location`, read in one read-only
 /// transaction. Fails on any database error and when no scan is held, so a
 /// wrong or empty database never publishes an empty list.
@@ -253,12 +261,7 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
             .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
             .start()
             .await?;
-        let portal = tx
-            .bind(
-                "SELECT batch, doc_id FROM usnm_fetch.scans WHERE state = 'held'",
-                &[],
-            )
-            .await?;
+        let portal = tx.bind(HELD_IN_POOL, &[]).await?;
         let mut pages = HashSet::new();
         let (mut rows, mut skipped) = (0u64, 0u64);
         loop {
@@ -569,10 +572,48 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // Held, but where the BOINC push can't serve them: a hand-off copy and
+        // a TIFF in the pool.
+        let unserved = [
+            (
+                format!("{lccn}_1890-05-03_ed-1_seq-4"),
+                "handoff-scans",
+                format!("{batch}/{lccn}/1890-05-03/1/4.jp2"),
+                "jp2",
+            ),
+            (
+                format!("{lccn}_1890-05-03_ed-1_seq-5"),
+                "ocr-scans",
+                format!("keep/{batch}/{lccn}/1890-05-03/1/5.tif"),
+                "tif",
+            ),
+        ];
+        for (i, (doc, store, relpath, format)) in unserved.iter().enumerate() {
+            client
+                .execute(
+                    "SELECT usnm_fetch.record_scan($1, $2, $3, $4, 10, $5, $6, NULL, NULL, 'publish test')",
+                    &[
+                        doc,
+                        &batch,
+                        store,
+                        relpath,
+                        &format!("{:064x}", i + 4),
+                        format,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
         let (pages, rows, skipped) = read_scans_db(&publisher).await.unwrap();
         assert!(rows >= 3 && rows == pages.len() as u64 + skipped);
         for doc in &docs {
             assert!(pages.contains(&Fetched {
+                batch: batch.clone(),
+                doc_id: doc.clone(),
+            }));
+        }
+        for (doc, ..) in &unserved {
+            assert!(!pages.contains(&Fetched {
                 batch: batch.clone(),
                 doc_id: doc.clone(),
             }));
