@@ -45,6 +45,9 @@ STAGES = {"prepared", "reserved", "submitting", "submitted", "published", "faile
 # bridge.env, which should match.
 DEFAULT_MAX_JOBS = 10000
 MAX_JOURNALS_CEILING = 150000
+# The smallest cap whose default soft-cap marks are valid (90% and 85% of it, low below high,
+# both at least 1): 3 gives 2 and 1.
+MIN_MAX_JOURNALS = 3
 
 
 def max_journals(environ=None):
@@ -52,8 +55,8 @@ def max_journals(environ=None):
     value = environ.get("USNM_MAX_JOURNALS", "").strip()
     if not value:
         return DEFAULT_MAX_JOBS
-    if not value.isdecimal() or not 1 <= int(value) <= MAX_JOURNALS_CEILING:
-        raise ValueError(f"USNM_MAX_JOURNALS is 1 to {MAX_JOURNALS_CEILING}")
+    if not value.isdecimal() or not MIN_MAX_JOURNALS <= int(value) <= MAX_JOURNALS_CEILING:
+        raise ValueError(f"USNM_MAX_JOURNALS is {MIN_MAX_JOURNALS} to {MAX_JOURNALS_CEILING}")
     return int(value)
 
 
@@ -6706,8 +6709,8 @@ def run_main(argv=None):
     state = None
     try:
         if args.max_journals is not None:
-            require(1 <= args.max_journals <= MAX_JOURNALS_CEILING,
-                    f"--max-journals is 1 to {MAX_JOURNALS_CEILING}")
+            require(MIN_MAX_JOURNALS <= args.max_journals <= MAX_JOURNALS_CEILING,
+                    f"--max-journals is {MIN_MAX_JOURNALS} to {MAX_JOURNALS_CEILING}")
             MAX_JOBS = args.max_journals
         config = load_config(args.config)
         if args.low_watermark is not None or args.high_watermark is not None:

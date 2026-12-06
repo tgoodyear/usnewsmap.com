@@ -6705,9 +6705,12 @@ class QueueTransportTests(unittest.TestCase):
         self.assertEqual(batch.MAX_JOBS, batch.DEFAULT_MAX_JOBS)
         self.assertEqual(batch.max_journals({}), 10000)
         self.assertEqual(batch.max_journals({"USNM_MAX_JOURNALS": " 110000 "}), 110000)
-        for bad in ("0", "x", "-1", str(batch.MAX_JOURNALS_CEILING + 1)):
+        for bad in ("0", "1", "2", "x", "-1", str(batch.MAX_JOURNALS_CEILING + 1)):
             with self.assertRaisesRegex(ValueError, "USNM_MAX_JOURNALS"):
                 batch.max_journals({"USNM_MAX_JOURNALS": bad})
+        self.assertEqual(batch.max_journals({"USNM_MAX_JOURNALS": "3"}), 3)
+        with patch.object(batch, "MAX_JOBS", batch.MIN_MAX_JOURNALS):
+            self.assertEqual(batch.journal_marks(), (2, 1))
         self.assertEqual(batch.handoff_object_limit(), 16 * 1024 * 1024)
         with patch.object(batch, "MAX_JOBS", 110000):
             self.assertEqual(batch.handoff_object_limit(), 11 * 16 * 1024 * 1024)
@@ -6720,7 +6723,7 @@ class QueueTransportTests(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 self.assertEqual(batch.main(["--config", f.name, "--state-dir", state]), 1)
             self.assertIn("invalid max_pending", err.getvalue())
-            for bad in ("0", str(batch.MAX_JOURNALS_CEILING + 1)):
+            for bad in ("0", "2", str(batch.MAX_JOURNALS_CEILING + 1)):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", f.name, "--state-dir", state,
