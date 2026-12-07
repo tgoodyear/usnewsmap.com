@@ -528,6 +528,68 @@ async fn retries_after_14_days_dequeue_count_and_unroutable() {
     assert_eq!(l.unroutable_cycles(&doc(GER, 4, 2)), 1);
 }
 
+#[tokio::test]
+async fn frozen_timeout_and_dead_letter_candidates_are_never_retried() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let old = now - chrono::Duration::days(15);
+    let rows = vec![
+        // Timed out, frozen.
+        mine(&doc(GER, 3, 1), 1, old),
+        // Dead-lettered after 5 receives, frozen.
+        mine(&doc(GER, 3, 3), 1, now - chrono::Duration::hours(3)),
+        // Timed out, not frozen: the control.
+        mine(&doc(GER, 4, 3), 1, old),
+    ];
+    ledger::write_queued(fx.curated.as_ref(), &rows, old, "r1")
+        .await
+        .unwrap();
+    fx.outcome(
+        &doc(GER, 3, 3),
+        DEAD_LETTERED,
+        Some("dequeue_count"),
+        now - chrono::Duration::hours(2),
+    )
+    .await;
+    let mut list = String::from("page\tsets\n");
+    for d in [doc(GER, 3, 1), doc(GER, 3, 3)] {
+        let key = PageKey::from_doc_id(&d).unwrap().to_string();
+        list.push_str(&format!("{key}\tdeu:keep\n"));
+    }
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let r = fx
+        .seed(&Options {
+            frozen: Some(sha),
+            ..plan(100)
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.requeued.get("timed_out"), Some(&1), "{r:?}");
+    assert_eq!(r.requeued.get("dequeue_count"), None, "{r:?}");
+    assert!(r.skipped.get("frozen").is_some_and(|&n| n >= 2), "{r:?}");
+    assert!(!r.requeue_pages.contains(&doc(GER, 3, 1)), "{r:?}");
+    assert!(!r.requeue_pages.contains(&doc(GER, 3, 3)), "{r:?}");
+
+    let sent: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(sent.contains(&doc(GER, 4, 3)), "{sent:?}");
+    assert!(!sent.contains(&doc(GER, 3, 1)), "{sent:?}");
+    assert!(!sent.contains(&doc(GER, 3, 3)), "{sent:?}");
+
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.queued[&doc(GER, 3, 1)].attempt, 1);
+    assert_eq!(l.queued[&doc(GER, 3, 3)].attempt, 1);
+    assert_eq!(l.queued[&doc(GER, 4, 3)].attempt, 2);
+}
+
 #[test]
 fn unroutable_waits_double_up_to_48_hours() {
     let w: Vec<i64> = (1..=6).map(seed::unroutable_wait_hours).collect();
