@@ -796,7 +796,7 @@ fn record_page(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use usnm_ocr_contract::{
         boinc::sha256,
         qwen::{Outcome, Reading, PROMPT_VERSION, VERSION},

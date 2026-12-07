@@ -104,3 +104,37 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(job: &str, a: &str, b: &str, agree: bool) -> String {
+        serde_json::json!({
+            "a": {"result": a}, "b": {"result": b}, "agree": agree, "job_id": job,
+            "modes": [{"mode": "page", "dice": 0.9}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_report_counts_pairs_not_rows_and_is_the_same_for_old_and_new_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pairs = tmp.path().join("pairs.jsonl");
+        let old = [
+            line("j1", "r0", "r1", false),
+            line("j1", "r1", "r0", false),
+            line("j1", "r2", "r0", true),
+            line("j1", "r0", "r1", false),
+        ];
+        let new = [line("j1", "r0", "r1", false), line("j1", "r2", "r0", true)];
+        let report = |rows: &[String]| {
+            std::fs::write(&pairs, rows.join("\n")).unwrap();
+            run(tmp.path(), &tmp.path().join("seen"), &pairs).unwrap()
+        };
+        let from_new = report(&new);
+        assert_eq!(report(&old), from_new);
+        assert_eq!(from_new.matches("| j1… |").count(), 2, "{from_new}");
+        assert!(from_new.contains("|  | 3 | 1 | 2 | 0 | 1 |"), "{from_new}");
+    }
+}
