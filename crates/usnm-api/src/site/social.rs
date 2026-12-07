@@ -814,7 +814,7 @@ async fn cached(
     let identity = identity(state).await.map_err(Arc::new)?;
     let normalized = overview_key(&card.image);
     let key = preview_path(&render_key(&identity, &normalized), &card);
-    let (body, timing) = state
+    let (result, timing) = state
         .previews
         .get_timed(
             key.clone(),
@@ -831,10 +831,11 @@ async fn cached(
                 Ok(body)
             },
         )
-        .await?;
+        .await;
     if let Some(timing) = timing {
         record_render(state, background, timing);
     }
+    let body = result?;
     let preview = state
         .previews
         .is_published(&key, stored_at(state, &key))
@@ -855,9 +856,11 @@ fn record_render(state: &AppState, background: bool, timing: cache::RenderTiming
         timing.slot_wait,
         timing.render,
         timing.behind_warmup,
+        timing.ok,
     );
     if !background {
         tracing::info!(
+            outcome = if timing.ok { "ok" } else { "failed" },
             slot_wait_seconds = seconds(timing.slot_wait),
             render_seconds = seconds(timing.render),
             behind_warmup = timing.behind_warmup,
@@ -1069,6 +1072,7 @@ mod tests {
             slot_wait: std::time::Duration::from_millis(wait_ms),
             render: std::time::Duration::from_millis(render_ms),
             behind_warmup,
+            ok: true,
         }
     }
 
@@ -1140,8 +1144,19 @@ mod tests {
         record_render(&state, false, timing(0, 2_250, false));
         // A warm-up render is logged by its own step, not here.
         record_render(&state, true, timing(0, 2_100, false));
+        record_render(
+            &state,
+            false,
+            cache::RenderTiming {
+                ok: false,
+                ..timing(0, 40_000, false)
+            },
+        );
         let lines = console.fields("search screenshot rendered for a visitor");
-        assert_eq!(lines.len(), 2, "{:?}", console.lines());
+        assert_eq!(lines.len(), 3, "{:?}", console.lines());
+        assert_eq!(lines[2]["outcome"], "failed");
+        assert_eq!(lines[2]["render_seconds"], 40.0);
+        assert_eq!(lines[0]["outcome"], "ok");
         assert_eq!(lines[0]["slot_wait_seconds"], 1.5);
         assert_eq!(lines[0]["render_seconds"], 2.0);
         assert_eq!(lines[0]["behind_warmup"], true);

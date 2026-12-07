@@ -71,7 +71,8 @@ pub struct Metrics {
     /// Time a preview screenshot waited for a render slot, by `background`
     /// (warm-up or visitor) and `behind_warmup`.
     preview_slot_wait: Histogram<f64>,
-    /// Time a preview screenshot took to render with a slot held, by `background`.
+    /// Time a preview screenshot took to render with a slot held, by `background`
+    /// and `outcome` (ok, failed).
     preview_render: Histogram<f64>,
     /// Warm-up steps by `outcome` (rendered, already_warm, deferred).
     preview_warm_steps: Counter<u64>,
@@ -150,7 +151,8 @@ impl Metrics {
                 .f64_histogram("api.preview_render_seconds")
                 .with_unit("s")
                 .with_description(
-                    "Time a preview screenshot took to render once it held a slot, by background",
+                    "Time a preview screenshot took to render once it held a slot, by background and \
+                     outcome (ok, failed)",
                 )
                 .build(),
             preview_warm_steps: meter
@@ -225,6 +227,7 @@ impl Metrics {
         slot_wait: Duration,
         render: Duration,
         behind_warmup: bool,
+        ok: bool,
     ) {
         self.preview_slot_wait.record(
             slot_wait.as_secs_f64(),
@@ -235,7 +238,10 @@ impl Metrics {
         );
         self.preview_render.record(
             render.as_secs_f64(),
-            &[KeyValue::new("background", background)],
+            &[
+                KeyValue::new("background", background),
+                KeyValue::new("outcome", if ok { "ok" } else { "failed" }),
+            ],
         );
     }
 
