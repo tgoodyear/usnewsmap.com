@@ -882,11 +882,13 @@ jobs:
     # required check already blocks the merge, and this one would only repeat it (#1585).
     # Also skipped when none of the checks it classifies was selected: every child's `if:` reads
     # one of these four outputs, so they are all skipped too and the gate would only confirm
-    # that, in a runner slot of its own. A skipped job satisfies the required check.
+    # that, in a runner slot of its own. A skipped job satisfies the required check. It is
+    # skipped only when all four read exactly 'false': a missing or malformed output still runs
+    # the gate, which rejects it below.
     if: >-
       always() && needs.changes.result == 'success'
-      && (needs.changes.outputs.contrib == 'true' || needs.changes.outputs.boinc_pages == 'true'
-      || needs.changes.outputs.ocr_worker == 'true' || needs.changes.outputs.ocr_dash == 'true')
+      && !(needs.changes.outputs.contrib == 'false' && needs.changes.outputs.boinc_pages == 'false'
+      && needs.changes.outputs.ocr_worker == 'false' && needs.changes.outputs.ocr_dash == 'false')
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Every applicable worker and BOINC check must pass
