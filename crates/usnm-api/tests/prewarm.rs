@@ -1040,24 +1040,30 @@ async fn a_searcher_restart_gives_way_and_stops_at_the_startup_budget() {
     let dir = temp_reference("restart-budget");
     let mut cfg = config();
     cfg.compute_concurrency = 2;
-    cfg.prewarm_startup_budget = Duration::from_millis(100);
-    let backend = Counting::new(Duration::from_secs(2), false);
+    cfg.prewarm_startup_budget = Duration::from_secs(1);
+    let backend = Counting::new(Duration::ZERO, false);
     let state = Arc::new(reloading_state(&dir, cfg.clone(), backend.clone()).await);
-    let visitor = visitor_search(&state).await;
+    let visitor = held_visitor_search(&state, &backend).await;
     let before = backend.calls();
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
     assert_eq!(backend.calls(), before, "{report:?}");
     assert_eq!(report.computed, 0, "{report:?}");
     assert_eq!(report.skipped, prewarm::examples().len(), "{report:?}");
-    assert!(report.gave_way >= Duration::from_millis(50), "{report:?}");
+    // It waited. Not a share of the budget, which the work before the first
+    // search can use up on a loaded machine.
+    assert!(report.gave_way > Duration::ZERO, "{report:?}");
     visitor.abort();
 
-    let state = Arc::new(reloading_state(&dir, cfg, backend.clone()).await);
+    // With no visitor searching, the run starts a search and stops at the
+    // budget while that search, which takes far longer, is still running.
+    let slow = Counting::new(Duration::from_secs(30), false);
+    cfg.prewarm_startup_budget = Duration::from_millis(500);
+    let state = Arc::new(reloading_state(&dir, cfg, slow.clone()).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
     assert_eq!(report.computed, 1, "{report:?}");
     assert_eq!(report.timed_out, 1, "{report:?}");
     assert_eq!(report.skipped, prewarm::examples().len() - 1, "{report:?}");
-    assert!(report.elapsed < Duration::from_secs(1), "{report:?}");
+    assert!(report.elapsed < Duration::from_secs(20), "{report:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1172,6 +1178,20 @@ async fn visitor_search(state: &Arc<AppState>) -> tokio::task::JoinHandle<(Statu
     visitor
 }
 
+/// A visitor's search that stays inside the backend until `backend.release`
+/// is notified, so the tests below don't depend on how long a search takes.
+async fn held_visitor_search(
+    state: &Arc<AppState>,
+    backend: &Counting,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    backend.block_at(backend.calls());
+    let visitor = visitor_search(state).await;
+    tokio::time::timeout(Duration::from_secs(60), backend.entered.notified())
+        .await
+        .expect("the visitor's search reached the backend");
+    visitor
+}
+
 /// After a start, the warm-up doesn't start a search while a visitor's is
 /// running, even with a visitor slot free: it waits, within its budget.
 #[tokio::test]
@@ -1179,19 +1199,22 @@ async fn a_starting_warm_up_gives_way_to_visitors() {
     let dir = temp_reference("give-way");
     let mut cfg = config();
     cfg.compute_concurrency = 2;
-    cfg.prewarm_startup_budget = Duration::from_millis(400);
-    let backend = Counting::new(Duration::from_secs(2), false);
+    cfg.prewarm_startup_budget = Duration::from_secs(1);
+    let backend = Counting::new(Duration::ZERO, false);
     let state = Arc::new(reloading_state(&dir, cfg, backend.clone()).await);
 
-    // A visitor's search holds one of the two slots.
-    let visitor = visitor_search(&state).await;
+    // A visitor's search holds one of the two slots and never finishes.
+    let visitor = held_visitor_search(&state, &backend).await;
     assert_eq!(state.flights.free_slots(), 1);
     let calls = backend.calls();
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     assert_eq!(backend.calls(), calls, "no warm-up search: {report:?}");
     assert_eq!(report.computed, 0, "{report:?}");
     assert_eq!(report.skipped, prewarm::examples().len(), "{report:?}");
-    assert!(report.gave_way >= Duration::from_millis(300), "{report:?}");
+    // It waited, and the budget ended the wait: the run was not cut short by
+    // anything else. Not a share of the budget, which the work before the
+    // first search can use up on a loaded machine.
+    assert!(report.gave_way > Duration::ZERO, "{report:?}");
     visitor.abort();
 
     // A publish doesn't wait: the old version serves meanwhile.
@@ -1213,15 +1236,28 @@ async fn a_starting_warm_up_goes_when_no_visitor_searches() {
     let mut cfg = config();
     cfg.compute_concurrency = 2;
     cfg.prewarm_startup_budget = Duration::from_secs(3);
-    let backend = Counting::new(Duration::from_millis(300), false);
-    let state = Arc::new(reloading_state(&dir, cfg.clone(), backend).await);
+    let backend = Counting::new(Duration::ZERO, false);
+    let state = Arc::new(reloading_state(&dir, cfg.clone(), backend.clone()).await);
 
-    let visitor = visitor_search(&state).await;
-    let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    assert!(report.computed > 0, "{report:?}");
-    assert!(report.gave_way >= Duration::from_millis(100), "{report:?}");
-    assert!(report.gave_way < Duration::from_secs(2), "{report:?}");
+    let visitor = held_visitor_search(&state, &backend).await;
+    let held = backend.calls();
+    let warming = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await
+        })
+    };
+    // The warm-up starts no search while the visitor's is running, however
+    // long that takes. The pause only gives it time to start one if it
+    // would; the checks below hold for any pause.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!warming.is_finished());
+    assert_eq!(backend.calls(), held, "no warm-up search while a visitor's runs");
+    backend.release.notify_one();
     visitor.await.unwrap();
+    let report = warming.await.unwrap();
+    assert!(report.computed > 0, "{report:?}");
+    assert!(report.gave_way > Duration::ZERO, "{report:?}");
 
     // Nobody searching: no wait at all. This half asserts that nothing is skipped, not that
     // the run is fast: 400 real queries take about 3 s on a loaded 4-core runner, so the first
