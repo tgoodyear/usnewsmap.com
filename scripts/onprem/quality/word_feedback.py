@@ -70,15 +70,21 @@ def alto_files(alto_dir):
     """{(doc_id, stamp): path} of the stored files in a directory, from one listing of it.
 
     A doc id, a node and a stamp hold no dot, so `<doc_id>.<node>.<stamp>.xml` splits one way.
-    Where two nodes stored a file with one stamp, the first by name is taken.
+    Where two nodes stored a file with one stamp, the greatest node by name is taken,
+    the file `layout.rs::newest` serves.
     """
-    files = {}
+    files, nodes = {}, {}
     with os.scandir(alto_dir) as entries:
         for name in sorted(e.name for e in entries):
             parts = name.split(".")
             if len(parts) != 4 or parts[3] != "xml" or not NODE_RE.match(parts[1]):
                 continue
-            files.setdefault((parts[0], parts[2]), os.path.join(alto_dir, name))
+            # Compare the node itself, as `layout.rs::newest` does: whole names can order
+            # differently (`node1.` sorts after `node1-a.` by name, but `node1` is the shorter node).
+            key = (parts[0], parts[2])
+            if key not in nodes or parts[1] > nodes[key]:
+                nodes[key] = parts[1]
+                files[key] = os.path.join(alto_dir, name)
     return files
 
 
