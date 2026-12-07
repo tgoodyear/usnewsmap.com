@@ -62,6 +62,33 @@ class PendingTest(unittest.TestCase):
         self.assertEqual((r["lang"], r["decision"], r["damage_rate"]), ("eng", "detected", 0.0))
 
 
+class LocalLakeTest(unittest.TestCase):
+    def test_the_on_prem_ledger_is_read_from_its_directory(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as lake_dir, tempfile.TemporaryDirectory() as state:
+            today = dt.datetime.now(UTC).date().isoformat()
+            day = Path(lake_dir, "ocr-local", "queued", today)
+            day.mkdir(parents=True)
+            pq.write_table(pa.table({"doc_id": ["sn1_1900-01-01_ed-1_seq-1"], "reason": ["user"]}),
+                           day / "run-a.parquet")
+            (day / ".run-b.parquet.tmp").write_bytes(b"partial")
+            lake = m.open_lake(lake_dir)
+            self.assertIsInstance(lake, m.LocalLake)
+            self.assertIsInstance(m.open_lake("https://example.blob.core.windows.net/curated"), m.Lake)
+            rows = m.cached_rows(lake, state, "queued", 14, ["doc_id", "reason"])
+            self.assertEqual(rows, [{"doc_id": "sn1_1900-01-01_ed-1_seq-1", "reason": "user"}])
+            self.assertEqual(m.cached_rows(lake, state, "outcomes", 14, ["doc_id"]), [])
+
+    def test_a_ledger_root_without_ocr_local_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(SystemExit):
+                m.open_lake(empty)
+            with self.assertRaises(SystemExit):
+                m.open_lake(empty + "/missing")
+
+
 class OcrClaimTest(unittest.TestCase):
     def test_queued_pages_already_on_the_scan_server_are_claimed_even_while_a_manifest_is_fetched(self):
         on, off, ended = "sn1_1900-01-01_ed-1_seq-1", "sn1_1900-01-01_ed-1_seq-2", "sn1_1900-01-01_ed-1_seq-3"

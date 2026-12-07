@@ -8,15 +8,16 @@ which the fetcher (usnm-loc-fetch, OCR's manifests before the quality pass's) fe
 the host's global LoC budget. It runs in the batch container CT215 (usnm-ocr-manifest.timer).
 
   ocr_manifest.py build --state DIR [--days 14] [--max-pages 1000] [--reasons user,bulk]
-      [--curated-url https://stusnmdffapzy.blob.core.windows.net/curated]
+      [--curated-url /srv/usnm-lake/curated]
       [--curated-copy /srv/curated] [--scan-server http://usnm-scanfetch.tjg.fyi:8380]
       [--what-if]
 
 What OCR queued, and what it finished, are the lake's own records: curated
 `ocr-local/queued/<day>/*.parquet` (doc_id, batch, reason, language, queued_at) and
-`ocr-local/outcomes/<day>/*.parquet` (doc_id, outcome). They are read live, with this
-container's Arc identity (the on-prem group's curated read; a few hundred KB a day), and kept
-in --state so each file is read once. The damage score and language come from the on-prem
+`ocr-local/outcomes/<day>/*.parquet` (doc_id, outcome). Since the Azure exit the ledger is
+the on-prem lake, read from its directory (/srv/usnm-lake/curated, over NFS); an https
+--curated-url still reads a blob container with this container's Arc identity. Each file is
+kept in --state so it is read once. The damage score and language come from the on-prem
 curated copy. A new manifest is made only when the last one's pages are mostly on the scan
 server (90%) or it is a day old, so the fetcher's queue never piles up.
 """
@@ -126,6 +127,33 @@ class Lake:
     def get(self, name):
         with self._open(f"{self.base}/{urllib.parse.quote(name)}", 120) as r:
             return r.read()
+
+
+class LocalLake:
+    """The curated lake as a directory (the on-prem ledger since the Azure exit, read over
+    NFS), with Lake's list and get."""
+
+    def __init__(self, base):
+        self.base = base.rstrip("/")
+        # A missing or mistyped root (or an unmounted share) must fail the run, not read as
+        # a ledger with nothing queued.
+        if not os.path.isdir(os.path.join(self.base, "ocr-local", "queued")):
+            raise SystemExit(f"--curated-url {base}: no ocr-local/queued there; is the lake mounted?")
+
+    def list(self, prefix):
+        d = os.path.join(self.base, prefix)
+        if not os.path.isdir(d):
+            return []
+        return sorted(prefix + n for n in os.listdir(d) if not n.startswith("."))
+
+    def get(self, name):
+        with open(os.path.join(self.base, name), "rb") as f:
+            return f.read()
+
+
+def open_lake(url):
+    """A Lake for an https URL, a LocalLake for a directory."""
+    return Lake(url) if url.startswith(("http://", "https://")) else LocalLake(url)
 
 
 def cached_rows(lake, state, kind, days, columns):
@@ -391,11 +419,16 @@ def cmd_build(a):
     # Refreshed even while the last manifest is still being fetched: a claim below is for
     # good, so it must see every page queued since and every outcome (a page OCR is done
     # with mustn't be claimed). Each lake file is fetched once, so a run is mostly listings.
-    lake = Lake(a.curated_url)
+    lake = open_lake(a.curated_url)
     queued = cached_rows(lake, a.state, "queued", a.days,
                          ["doc_id", "batch", "batch_version", "reason", "language", "queued_at"])
     outcomes = cached_rows(lake, a.state, "outcomes", a.days, ["doc_id", "outcome", "cause", "at"])
     outstanding = list(pending(queued, outcomes, reasons))
+    newest = max((q["queued_at"] for q in queued if q.get("queued_at")), default=None)
+    if newest is not None and dt.datetime.now(dt.timezone.utc) - newest > dt.timedelta(days=2):
+        # The ledger is written every hour; rows this old mean the tool reads the wrong lake.
+        log("the newest queued row is over two days old: is --curated-url the live ledger?",
+            newest=newest.isoformat(), curated=a.curated_url)
     # A queued page whose scan the fetcher already wrote (the quality pass's, say) gets no
     # manifest row, but it's OCR's all the same: the quality feeder must not evict it.
     claimed = [index[(q["batch"], q["doc_id"])] for q in outstanding if (q["batch"], q["doc_id"]) in index]
@@ -949,7 +982,7 @@ def main(argv=None):
     b.add_argument("--days", type=int, default=14)
     b.add_argument("--max-pages", type=int, default=1000)
     b.add_argument("--reasons", default="user,bulk")
-    b.add_argument("--curated-url", default="https://stusnmdffapzy.blob.core.windows.net/curated")
+    b.add_argument("--curated-url", default="/srv/usnm-lake/curated")
     b.add_argument("--curated-copy", default="/srv/curated")
     b.add_argument("--scan-server", default="http://usnm-scanfetch.tjg.fyi:8380")
     b.add_argument("--what-if", action="store_true")
