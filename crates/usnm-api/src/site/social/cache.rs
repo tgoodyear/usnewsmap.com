@@ -41,6 +41,9 @@ pub(crate) struct Service {
     /// How many renders have started, so a caller can tell a request that rendered
     /// from one served from memory or storage.
     renders_started: AtomicU64,
+    /// Background (warm-up) renders that currently hold a slot, so a visitor that
+    /// has to queue can say whether it queued behind one.
+    warm_renders: std::sync::atomic::AtomicUsize,
     quota: Arc<Quota>,
     pub(super) frontend: tokio::sync::OnceCell<String>,
 }
@@ -118,10 +121,43 @@ impl Default for Service {
                 .build(),
             renders: Arc::new(tokio::sync::Semaphore::new(2)),
             renders_started: AtomicU64::new(0),
+            warm_renders: std::sync::atomic::AtomicUsize::new(0),
             quota: Arc::default(),
             frontend: tokio::sync::OnceCell::new(),
         }
     }
+}
+
+/// Counts a warm-up render in `Service::warm_renders` while it holds a slot.
+struct WarmRender<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> WarmRender<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for WarmRender<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How long one render took and how long it waited for a slot.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RenderTiming {
+    /// Time this call spent waiting on the render semaphore, across its attempts.
+    /// Reading the persistent store, and queuing behind another caller's attempt
+    /// for the same image, are not counted.
+    pub slot_wait: Duration,
+    /// Time spent rendering with a slot held. Excludes the slot wait.
+    pub render: Duration,
+    /// The request had to queue (no slot was free when it began) while a
+    /// warm-up render held one. Always false for a warm-up render.
+    pub behind_warmup: bool,
+    /// The render produced an image (a failed or timed-out one is timed too).
+    pub ok: bool,
 }
 
 impl Service {
@@ -195,12 +231,47 @@ impl Service {
         patience: Duration,
         render: impl Future<Output = Result<Vec<u8>, RenderError>>,
     ) -> Result<Vec<u8>, Arc<RenderError>> {
+        self.get_timed(key, persistent, background, patience, render)
+            .await
+            .0
+    }
+
+    /// [`get_within`](Self::get_within), also reporting the timing of the render
+    /// this call ran, whether or not it succeeded. The timing is `None` when the
+    /// image came from memory, from storage or from another caller's render, and
+    /// when no slot was won.
+    pub(super) async fn get_timed(
+        &self,
+        key: String,
+        persistent: Persistent,
+        background: bool,
+        patience: Duration,
+        render: impl Future<Output = Result<Vec<u8>, RenderError>>,
+    ) -> (Result<Vec<u8>, Arc<RenderError>>, Option<RenderTiming>) {
+        let timing = std::sync::Mutex::new(None);
+        let result = self
+            .get_recording(key, persistent, background, patience, render, &timing)
+            .await;
+        let timing = timing.into_inner().unwrap_or_else(|e| e.into_inner());
+        (result, timing)
+    }
+
+    async fn get_recording(
+        &self,
+        key: String,
+        persistent: Persistent,
+        background: bool,
+        patience: Duration,
+        render: impl Future<Output = Result<Vec<u8>, RenderError>>,
+        timing: &std::sync::Mutex<Option<RenderTiming>>,
+    ) -> Result<Vec<u8>, Arc<RenderError>> {
         if !background {
             if let Some(image) = self.images.get(&key).await {
                 self.refresh(&image, &persistent);
                 return Ok(image.body.clone());
             }
         }
+        let waiting = std::sync::Mutex::new(Duration::ZERO);
         // A refusal can come from another caller's initializer for this key (one with
         // less patience, which `try_get_with` hands to everyone waiting on it). It says
         // nothing about this caller's wait, so go round again until its own patience is
@@ -219,22 +290,39 @@ impl Service {
                     // One background worker starts only with both slots free,
                     // leaving the second slot for Share/crawler requests.
                     let permits = self.renders.clone();
-                    let mut permit = if background || patience.is_zero() {
+                    let queued = permits.available_permits() == 0;
+                    let behind_warmup = queued && self.warm_renders.load(Ordering::Relaxed) > 0;
+                    let acquiring = tokio::time::Instant::now();
+                    let acquired = if background || patience.is_zero() {
                         permits.try_acquire_many_owned(if background { 2 } else { 1 })
                     } else {
                         match tokio::time::timeout(patience, permits.acquire_owned()).await {
                             Ok(Ok(permit)) => Ok(permit),
-                            _ => return Err(RenderError::Busy),
+                            _ => Err(tokio::sync::TryAcquireError::NoPermits),
                         }
-                    }
-                    .map_err(|_| RenderError::Busy)?;
+                    };
+                    let slot_wait = {
+                        let mut total = waiting.lock().unwrap_or_else(|e| e.into_inner());
+                        *total += acquiring.elapsed();
+                        *total
+                    };
+                    let mut permit = acquired.map_err(|_| RenderError::Busy)?;
+                    let _warm = background.then(|| WarmRender::new(&self.warm_renders));
                     if background {
                         drop(permit.split(1));
                     }
                     self.renders_started.fetch_add(1, Ordering::Relaxed);
-                    let body = render.as_mut().await?;
+                    let rendering = tokio::time::Instant::now();
+                    let result = render.as_mut().await;
+                    let render = rendering.elapsed();
                     drop(permit);
-                    Ok(Image::new(body, false))
+                    *timing.lock().unwrap_or_else(|e| e.into_inner()) = Some(RenderTiming {
+                        slot_wait,
+                        render,
+                        behind_warmup,
+                        ok: result.is_ok(),
+                    });
+                    Ok(Image::new(result?, false))
                 })
                 .await;
             match attempt {
@@ -1923,6 +2011,109 @@ mod tests {
             .await
             .is_err());
         assert_eq!(service.renders_started(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn render_time_excludes_the_wait_for_a_slot() {
+        let service = Service::default();
+        let held = service.renders.clone().acquire_many_owned(2).await.unwrap();
+        let waiting = service.get_timed(
+            "queued".to_owned(),
+            None,
+            false,
+            Duration::from_secs(20),
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(vec![1])
+            },
+        );
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(held);
+        };
+        let (waited, ()) = tokio::join!(waiting, release);
+        let (body, timing) = waited;
+        let body = body.unwrap();
+        let timing = timing.unwrap();
+        assert_eq!(body, vec![1]);
+        assert_eq!(timing.render, Duration::from_secs(3));
+        assert!(timing.slot_wait >= Duration::from_secs(2));
+        assert!(timing.slot_wait < Duration::from_secs(3), "{timing:?}");
+        // Nothing was rendering in the background.
+        assert!(!timing.behind_warmup);
+        // Served from memory: this call ran no render.
+        let (served, timing) = service
+            .get_timed("queued".to_owned(), None, false, Duration::ZERO, async {
+                panic!("must not render")
+            })
+            .await;
+        assert!(served.is_ok());
+        assert!(timing.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_render_is_timed_and_still_an_error() {
+        let service = Service::default();
+        let (result, timing) = service
+            .get_timed("failing".to_owned(), None, false, Duration::ZERO, async {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                Err(RenderError::Failed("timed out".to_owned()))
+            })
+            .await;
+        assert!(result.is_err());
+        let timing = timing.unwrap();
+        assert_eq!(timing.render, Duration::from_secs(40));
+        assert!(!timing.ok);
+        // Nothing is cached, and a refused request has no timing.
+        let _held = service.renders.clone().acquire_many_owned(2).await.unwrap();
+        let (result, timing) = service
+            .get_timed("refused".to_owned(), None, false, Duration::ZERO, async {
+                Ok(vec![1])
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(timing.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_visitor_that_queues_behind_a_warm_up_render_says_so() {
+        let service = Service::default();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        let warm = service.get_timed("warm".to_owned(), None, true, Duration::ZERO, async move {
+            let _ = hold.await;
+            Ok(vec![1])
+        });
+        let visitor = async {
+            // The warm-up holds one slot; another visitor holds the other.
+            tokio::task::yield_now().await;
+            assert_eq!(service.renders.available_permits(), 1);
+            let other = service.renders.clone().acquire_owned().await.unwrap();
+            let queued = service.get_timed(
+                "visitor".to_owned(),
+                None,
+                false,
+                Duration::from_secs(20),
+                async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(vec![2])
+                },
+            );
+            let free = async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                drop(other);
+            };
+            let (queued, ()) = tokio::join!(queued, free);
+            release.send(()).unwrap();
+            queued
+        };
+        let (warm, visitor) = tokio::join!(warm, visitor);
+        let (warm, visitor) = (warm.1.unwrap(), visitor.1.unwrap());
+        assert!(!warm.behind_warmup);
+        assert!(visitor.behind_warmup, "{visitor:?}");
+        assert!(visitor.slot_wait >= Duration::from_secs(4));
+        assert_eq!(visitor.render, Duration::from_secs(1));
+        // The warm-up counter is back to zero once its render ended.
+        assert_eq!(service.warm_renders.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

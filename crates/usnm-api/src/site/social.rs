@@ -59,6 +59,13 @@ struct Card {
 struct Rendered {
     body: Vec<u8>,
     preview: Option<String>,
+    /// Set when this call ran the render.
+    timing: Option<cache::RenderTiming>,
+}
+
+/// Seconds to the millisecond, for a log field.
+fn seconds(duration: std::time::Duration) -> f64 {
+    (duration.as_secs_f64() * 1000.0).round() / 1000.0
 }
 
 fn clean(value: &str, limit: usize) -> String {
@@ -638,11 +645,12 @@ pub(super) async fn search_preview(
     if requested != revision(&before) {
         return (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response();
     }
+    let requested_at = tokio::time::Instant::now();
     let render = {
         let (state, card) = (state.clone(), card.clone());
         tokio::spawn(async move { cached(&state, card, false, STATIC_MAP_WAIT).await })
     };
-    let Some(body) = map_body(render).await else {
+    let Some(body) = map_body(render, requested_at).await else {
         return map_unavailable();
     };
     let after = preview_key(&state, &card).await.ok();
@@ -656,9 +664,18 @@ pub(super) async fn search_preview(
 /// [`map_unavailable`], never another image.
 async fn map_body(
     render: tokio::task::JoinHandle<Result<Rendered, Arc<RenderError>>>,
+    requested_at: tokio::time::Instant,
 ) -> Option<Vec<u8>> {
     match tokio::time::timeout(STATIC_MAP_BUDGET, render).await {
         Ok(Ok(Ok(image))) => Some(image.body),
+        Ok(Ok(Err(error))) if matches!(*error, RenderError::Busy) => {
+            tracing::warn!(
+                waited_seconds = seconds(requested_at.elapsed()),
+                limit_seconds = STATIC_MAP_WAIT.as_secs(),
+                "static search map busy"
+            );
+            None
+        }
         _ => {
             tracing::warn!("static search map unavailable");
             None
@@ -791,14 +808,15 @@ async fn cached(
         return Ok(Rendered {
             body,
             preview: None,
+            timing: None,
         });
     }
     let identity = identity(state).await.map_err(Arc::new)?;
     let normalized = overview_key(&card.image);
     let key = preview_path(&render_key(&identity, &normalized), &card);
-    let body = state
+    let (result, timing) = state
         .previews
-        .get_within(
+        .get_timed(
             key.clone(),
             stored_at(state, &key),
             background,
@@ -813,13 +831,65 @@ async fn cached(
                 Ok(body)
             },
         )
-        .await?;
+        .await;
+    if let Some(timing) = timing {
+        record_render(state, background, timing);
+    }
+    let body = result?;
     let preview = state
         .previews
         .is_published(&key, stored_at(state, &key))
         .await
         .then_some(key);
-    Ok(Rendered { body, preview })
+    Ok(Rendered {
+        body,
+        preview,
+        timing,
+    })
+}
+
+/// Logs and counts one render this process ran. Warm-up renders are logged by
+/// [`record_warm_step`], which knows the step's outcome.
+fn record_render(state: &AppState, background: bool, timing: cache::RenderTiming) {
+    state.metrics.preview_render(
+        background,
+        timing.slot_wait,
+        timing.render,
+        timing.behind_warmup,
+        timing.ok,
+    );
+    if !background {
+        tracing::info!(
+            outcome = if timing.ok { "ok" } else { "failed" },
+            slot_wait_seconds = seconds(timing.slot_wait),
+            render_seconds = seconds(timing.render),
+            behind_warmup = timing.behind_warmup,
+            "search screenshot rendered for a visitor"
+        );
+    }
+}
+
+/// Logs and counts one warm-up step.
+fn record_warm_step(state: &AppState, result: &Result<Rendered, Arc<RenderError>>) {
+    // This call's own render, not the process-wide counter, which a visitor's
+    // render can also move.
+    match result {
+        Ok(done) if done.timing.is_some() => {
+            tracing::info!(
+                render_seconds = done.timing.map(|timing| seconds(timing.render)),
+                "search screenshot warmed"
+            );
+            state.metrics.preview_warm_step("rendered");
+        }
+        Ok(_) => {
+            tracing::debug!("search screenshot already warm");
+            state.metrics.preview_warm_step("already_warm");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "search screenshot warm-up deferred");
+            state.metrics.preview_warm_step("deferred");
+        }
+    }
 }
 
 fn can_warm(state: &AppState) -> bool {
@@ -892,11 +962,7 @@ pub(crate) fn spawn(state: Arc<AppState>) {
             let before = state.previews.renders_started();
             let result = cached(&state, card, true, std::time::Duration::ZERO).await;
             let rendered = state.previews.renders_started() != before;
-            match &result {
-                Ok(_) if rendered => tracing::info!("search screenshot warmed"),
-                Ok(_) => tracing::debug!("search screenshot already warm"),
-                Err(error) => tracing::warn!(%error, "search screenshot warm-up deferred"),
-            }
+            record_warm_step(&state, &result);
             pause = warm_pause(interval, rendered, result.is_ok());
             cursor += 1;
         }
@@ -923,6 +989,7 @@ async fn render_response(
         Ok(Ok(Ok(Rendered {
             body,
             preview: None,
+            ..
         }))) => (
             [
                 (header::CONTENT_TYPE, "image/png"),
@@ -957,6 +1024,147 @@ enum RenderError {
 mod tests {
     use super::*;
 
+    /// Log lines from the JSON layer, parsed.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn lines(&self) -> Vec<serde_json::Value> {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+        fn fields(&self, message: &str) -> Vec<serde_json::Value> {
+            self.lines()
+                .into_iter()
+                .map(|line| line["fields"].clone())
+                .filter(|fields| fields["message"] == message)
+                .collect()
+        }
+    }
+
+    fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let console = Captured::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info"))
+            .with(tracing_subscriber::fmt::layer().json().with_writer({
+                let console = console.clone();
+                move || console.clone()
+            }));
+        (console, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn timing(wait_ms: u64, render_ms: u64, behind_warmup: bool) -> cache::RenderTiming {
+        cache::RenderTiming {
+            slot_wait: std::time::Duration::from_millis(wait_ms),
+            render: std::time::Duration::from_millis(render_ms),
+            behind_warmup,
+            ok: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_static_map_is_logged_with_how_long_it_waited() {
+        let (console, _guard) = capture();
+        let requested_at = tokio::time::Instant::now() - std::time::Duration::from_millis(20_250);
+        let body = map_body(
+            tokio::spawn(async { Err(Arc::new(RenderError::Busy)) }),
+            requested_at,
+        )
+        .await;
+        assert!(body.is_none());
+        let lines = console.fields("static search map busy");
+        assert_eq!(lines.len(), 1, "{:?}", console.lines());
+        assert!(lines[0]["waited_seconds"].as_f64().unwrap() >= 20.25);
+        assert_eq!(lines[0]["limit_seconds"], 20);
+        assert!(console.fields("static search map unavailable").is_empty());
+        // Only the busy refusal and its wait: nothing that names a visitor or a query.
+        let mut names: Vec<_> = lines[0].as_object().unwrap().keys().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["limit_seconds", "message", "waited_seconds"]);
+
+        // A failed capture keeps its own line.
+        let body = map_body(
+            tokio::spawn(async { Err(Arc::new(RenderError::Failed("x".to_owned()))) }),
+            requested_at,
+        )
+        .await;
+        assert!(body.is_none());
+        assert_eq!(console.fields("static search map unavailable").len(), 1);
+        assert_eq!(console.fields("static search map busy").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_warmed_step_logs_the_render_time_without_the_slot_wait() {
+        let (console, _guard) = capture();
+        let state = state().await;
+        let done = Ok(Rendered {
+            body: vec![1],
+            preview: None,
+            timing: Some(timing(0, 2_345, false)),
+        });
+        record_warm_step(&state, &done);
+        // Already warm stays at debug, so it is not in an info log.
+        let present = Ok(Rendered {
+            body: vec![1],
+            preview: None,
+            timing: None,
+        });
+        record_warm_step(&state, &present);
+        let lines = console.fields("search screenshot warmed");
+        assert_eq!(lines.len(), 1, "{:?}", console.lines());
+        assert_eq!(lines[0]["render_seconds"], 2.345);
+        assert!(console.fields("search screenshot already warm").is_empty());
+        let deferred = Err(Arc::new(RenderError::Busy));
+        record_warm_step(&state, &deferred);
+        assert_eq!(
+            console.fields("search screenshot warm-up deferred").len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_visitor_render_logs_render_time_wait_and_whether_it_was_behind_a_warm_up() {
+        let (console, _guard) = capture();
+        let state = state().await;
+        record_render(&state, false, timing(1_500, 2_000, true));
+        record_render(&state, false, timing(0, 2_250, false));
+        // A warm-up render is logged by its own step, not here.
+        record_render(&state, true, timing(0, 2_100, false));
+        record_render(
+            &state,
+            false,
+            cache::RenderTiming {
+                ok: false,
+                ..timing(0, 40_000, false)
+            },
+        );
+        let lines = console.fields("search screenshot rendered for a visitor");
+        assert_eq!(lines.len(), 3, "{:?}", console.lines());
+        assert_eq!(lines[2]["outcome"], "failed");
+        assert_eq!(lines[2]["render_seconds"], 40.0);
+        assert_eq!(lines[0]["outcome"], "ok");
+        assert_eq!(lines[0]["slot_wait_seconds"], 1.5);
+        assert_eq!(lines[0]["render_seconds"], 2.0);
+        assert_eq!(lines[0]["behind_warmup"], true);
+        assert_eq!(lines[1]["slot_wait_seconds"], 0.0);
+        assert_eq!(lines[1]["render_seconds"], 2.25);
+        assert_eq!(lines[1]["behind_warmup"], false);
+    }
+
     static IMAGES: LazyLock<moka::future::Cache<String, Vec<u8>>> =
         LazyLock::new(|| moka::future::Cache::new(1024));
 
@@ -982,7 +1190,11 @@ mod tests {
             RenderError::Busy,
             RenderError::Failed("capture failed".to_owned()),
         ] {
-            let body = map_body(tokio::spawn(async move { Err(Arc::new(error)) })).await;
+            let body = map_body(
+                tokio::spawn(async move { Err(Arc::new(error)) }),
+                tokio::time::Instant::now(),
+            )
+            .await;
             assert!(body.is_none(), "never show another query's map");
         }
         let response = map_unavailable();
@@ -1467,6 +1679,7 @@ mod tests {
             Ok(Rendered {
                 body,
                 preview: None,
+                timing: None,
             })
         });
         let response = render_response(render).await;
@@ -1485,6 +1698,7 @@ mod tests {
             Ok(Rendered {
                 body: IMAGES.get(&key).await.unwrap(),
                 preview: None,
+                timing: None,
             })
         }))
         .await;

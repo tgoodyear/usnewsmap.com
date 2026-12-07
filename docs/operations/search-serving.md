@@ -377,6 +377,31 @@ Read `Warm` against `Examples` first: equal means every example's search was in 
 
 Each computed search also logs `slow warm-up query` with its `ms` when it takes 1 s or more, and `api.prewarm_query_seconds` (by `endpoint` and `source`, `cache` or `computed`) has the time of every warm-up query.
 
+## Preview renders and the static map wait
+
+Search screenshots render in Chromium, two at a time. A warm-up step (the `preview_warm_interval` setting, 10 s, in `crates/usnm-api/src/site/social.rs`) takes both slots to start and gives one back at once, so a warm render holds one slot. A visitor render takes one slot. A script-free page's map request (`/search-preview/...png`) waits up to `STATIC_MAP_WAIT` (20 s) for a slot and is then answered 503.
+
+The API writes these lines to the journal as JSON, with the fields under `fields` (for example `"render_seconds":2.345`). Read them on the serving host with `journalctl -t usnm-api-blue`. None carries an IP address, user agent, session or query text.
+
+| Line                                       | Level | Fields                                                            | Meaning                                                                                                                                                                            |
+| ------------------------------------------ | ----- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `search screenshot warmed`                 | info  | `render_seconds`                                                  | A warm-up step rendered one preview. `render_seconds` is the time from holding a slot to the finished screenshot, with no identity lookup or slot wait.                            |
+| `search screenshot rendered for a visitor` | info  | `outcome`, `slot_wait_seconds`, `render_seconds`, `behind_warmup` | A visitor's request ran a render, which may have failed (`outcome` is `ok` or `failed`). `behind_warmup` is true when no slot was free at the start and a warm-up render held one. |
+| `static search map busy`                   | warn  | `waited_seconds`, `limit_seconds`                                 | A static map request reached the wait limit and was answered 503 `Retry-After: 10`. `waited_seconds` is how long the request had been waiting.                                     |
+| `search screenshot already warm`           | debug | none                                                              | A warm-up step found its preview stored. Not in the journal at the default level; `api.preview_warm_steps` counts it.                                                              |
+
+The same numbers are in Application Insights as `api.preview_render_seconds` (by `background` and `outcome`, `ok` or `failed`, which includes a screenshot that timed out), `api.preview_slot_wait_seconds` (by `background` and `behind_warmup`) and `api.preview_warm_steps` (by `outcome`: `rendered`, `already_warm` or `deferred`). The counter is how many warm-up steps found their preview stored, which sizes the 250 ms pause after one (`WARM_PRESENT_PAUSE`).
+
+Read the numbers from the journal (1 for the warm render time, 2 for the visitor render time and wait, 3 for refusals):
+
+```sh
+journalctl -t usnm-api-blue --since -7d -g 'search screenshot warmed' -o cat | grep -o '"render_seconds":[0-9.]*'
+journalctl -t usnm-api-blue --since -7d -g 'rendered for a visitor' -o cat
+journalctl -t usnm-api-blue --since -7d -g 'static search map busy' -o cat | wc -l
+```
+
+A visitor's slot wait is only recorded for a request that ran its own render. A request answered from memory or storage, or one that shared another request's render, logs nothing here.
+
 ## Search log
 
 The API keeps every search from the site, with only its filters, page count and UTC day, in the `searches` container ([ADR-0012](../design/adr/0012-anonymous-search-log.md), 06 §6.8). Nothing expires `searches/days/` and `searches/import/`; staged batches are deleted after 7 days and stay in soft delete for 14 more. To read it:
