@@ -51,7 +51,8 @@ impl FailedResult {
     /// `stderr_out` in hex. `no_output` says the unit's marker is `_no_output_files`: its
     /// class is the server's, whatever the result's stderr holds. A part that can't be read
     /// (no row, `NULL`, a status outside `i32`, bad hex, no valid failure line) is left out;
-    /// none when nothing is left.
+    /// none when nothing is left. The client's escapes in `stderr_out` are undone first
+    /// ([`client_unescaped`]).
     pub fn from_row(row: &[u8], no_output: bool) -> Option<Self> {
         let text = String::from_utf8_lossy(row);
         let line = text.lines().next().unwrap_or_default();
@@ -59,8 +60,9 @@ impl FailedResult {
         let engine_failure = if no_output {
             Some(EngineFailure::no_output())
         } else {
-            unhex(hex.trim())
-                .and_then(|bytes| EngineFailure::last_in(&String::from_utf8_lossy(&bytes)))
+            unhex(hex.trim()).and_then(|bytes| {
+                EngineFailure::last_in(&String::from_utf8_lossy(&client_unescaped(&bytes)))
+            })
         };
         Self {
             exit_status: status.trim().parse().ok(),
@@ -97,6 +99,59 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
         .chunks(2)
         .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect()
+}
+
+/// The length of one of the client's escapes, `&#` and three digits and `;`.
+const ESCAPE: usize = 6;
+
+/// The byte a client escape at the start of `text` stands for.
+fn escaped_byte(text: &[u8]) -> Option<u8> {
+    let digits = text
+        .get(..ESCAPE)?
+        .strip_prefix(b"&#")?
+        .strip_suffix(b";")?;
+    let byte: u8 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    (digits.iter().all(u8::is_ascii_digit) && byte > 127).then_some(byte)
+}
+
+/// `stderr_out` with the BOINC client's escapes undone. The client writes each byte over 127
+/// of a task's stderr as `&#<decimal>;` before it reports the result (`non_ascii_escape` in
+/// BOINC's `lib/parse.cpp`), so `é` is `&#195;&#169;` in the database, twelve characters for
+/// one. A run of escapes goes back to its bytes where they are UTF-8. An escape whose byte is
+/// not part of a character there stays as text, because the task may have printed those six
+/// characters itself. The client doesn't mark its own escapes, so a task's own text that
+/// spells a whole character this way is read as that character.
+fn client_unescaped(stderr: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stderr.len());
+    let mut at = 0;
+    while at < stderr.len() {
+        let mut run = Vec::new();
+        while let Some(byte) = escaped_byte(&stderr[at + run.len() * ESCAPE..]) {
+            run.push(byte);
+        }
+        if run.is_empty() {
+            out.push(stderr[at]);
+            at += 1;
+            continue;
+        }
+        let text = &stderr[at..at + run.len() * ESCAPE];
+        let mut done = 0;
+        while done < run.len() {
+            let (valid, bad) = match std::str::from_utf8(&run[done..]) {
+                Ok(_) => (run.len() - done, 0),
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    (valid, e.error_len().unwrap_or(run.len() - done - valid))
+                }
+            };
+            out.extend_from_slice(&run[done..done + valid]);
+            done += valid;
+            out.extend_from_slice(&text[done * ESCAPE..(done + bad) * ESCAPE]);
+            done += bad;
+        }
+        at += text.len();
+    }
+    out
 }
 
 /// Server side: writes `spool/<id>/failed_result.json` from the database `row` file, for a job
@@ -243,6 +298,74 @@ mod tests {
                 exit_status: Some(-1073741819),
                 engine_failure: Some(failure())
             })
+        );
+    }
+
+    /// What the BOINC client does to a task's stderr before it reports it.
+    fn client_escaped(text: &str) -> String {
+        text.bytes()
+            .map(|b| match b {
+                128.. => format!("&#{b};"),
+                _ => char::from(b).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_clients_escapes_are_undone_before_the_line_is_checked() {
+        use usnm_ocr_worker::engine::FAILURE_TAIL_CHARS;
+        // A tail at its bound, all of it outside ASCII: 400 characters, 4,800 in the database.
+        let longest = EngineFailure {
+            stderr_tail: Some("é".repeat(FAILURE_TAIL_CHARS)),
+            ..failure()
+        };
+        // Text the engine printed itself that looks like an escape, beside real ones.
+        let literal = EngineFailure {
+            stderr_tail: Some("Zeitungsköpfe &#233; &amp; &#38; é&#233; &#19 ß 語".into()),
+            ..failure()
+        };
+        for failure in [longest, literal, failure()] {
+            let stderr = client_escaped(&format!(
+                "<stderr_txt>\nTür nicht gefunden\n{}\naufgeräumt\n</stderr_txt>\n",
+                failure.line()
+            ));
+            assert!(stderr.is_ascii());
+            assert_eq!(
+                FailedResult::from_row(format!("1\t{}\n", hex(&stderr)).as_bytes(), false),
+                Some(FailedResult {
+                    exit_status: Some(1),
+                    engine_failure: Some(failure)
+                })
+            );
+        }
+        for (escaped, text) in [
+            ("&#195;&#169;", "é"),
+            ("a&#195;&#169;b&#232;&#170;&#158;", "aéb語"),
+            // Not a character: each stays as it is.
+            ("&#233;", "&#233;"),
+            ("&#195;", "&#195;"),
+            ("&#195;&#169;&#233;", "é&#233;"),
+            ("&#233;&#195;&#169;", "&#233;é"),
+            ("&#255;&#195;&#169;&#128;x", "&#255;é&#128;x"),
+            ("&#226;&#130;", "&#226;&#130;"),
+            // Not the client's: under 128, over 255, another width, cut.
+            ("&#38; &#127; &#256; &#999;", "&#38; &#127; &#256; &#999;"),
+            ("&#0233; &#xE9; &#19", "&#0233; &#xE9; &#19"),
+            ("&#195;&#16", "&#195;&#16"),
+            ("&#195", "&#195"),
+            ("&#+33;&# 33;", "&#+33;&# 33;"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                String::from_utf8_lossy(&client_unescaped(escaped.as_bytes())),
+                text,
+                "{escaped}"
+            );
+        }
+        // Bytes the client would have escaped are passed on as they are.
+        assert_eq!(
+            client_unescaped(b"\xff&#195;&#169;\xc3"),
+            b"\xff\xc3\xa9\xc3"
         );
     }
 
