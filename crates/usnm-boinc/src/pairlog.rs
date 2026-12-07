@@ -1,94 +1,17 @@
-//! The validators' pair logs (`<project>/{qwen,quality,surya}/pairs.jsonl`): how the
-//! writer keeps one row per unordered pair of a unit, and how every reader counts them (#1857).
+//! The validators' pair logs (`<project>/{qwen,quality,surya}/pairs.jsonl`) and how every reader
+//! counts them (#1857).
 //!
 //! The stock validator may compare a unit's results again whenever one more arrives, in either
-//! order, so a log that takes one row per `compare` call holds a pair several times and a unit
-//! with four results holds far more rows than pairs. Two rules keep the log honest.
+//! order, and each `compare` call appends a row. So a log holds a pair several times, and a unit
+//! with four results holds far more rows than pairs. Counting rows weights a unit by how often
+//! the validator came back to it.
 //!
-//! * Writer (`qwen compare`): before a row is appended, [`is_logged`] looks the unordered pair
-//!   up, under the rule it was judged by, in a small index next to the log. A pair found there
-//!   adds no row. Otherwise the row is appended and synced, and only then [`mark_logged`]
-//!   writes the index entry, so a failure at any point can repeat a row but never lose one. A
-//!   row that is written carries `pair_key` ([`pair_key`]: the two result names, sorted, joined by `+`).
-//! * Reader ([`PairLog::read`], used by every `summary`): a pair is the unordered pair of result
-//!   names within a job. The first row of a pair in file order is the pair's row and later rows
-//!   of it are dropped. This does not use `pair_key`, so a file of old rows (repeats, both
-//!   orders, no `pair_key`), of new rows, or of both gives the same pairs and the same per-unit
-//!   counts, whether or not the writer change is deployed.
-use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-    path::{Path, PathBuf},
-};
-
-/// The marker field of a row: the unit's pair in a form that does not depend on the order the
-/// validator compared it in.
-pub fn pair_key(a: &str, b: &str) -> String {
-    let (low, high) = if a <= b { (a, b) } else { (b, a) };
-    format!("{low}+{high}")
-}
-
-/// The directory that indexes the pairs a log already holds: `<log>.index`.
-fn index_dir(log: &Path) -> PathBuf {
-    let mut name = log.file_name().unwrap_or_default().to_os_string();
-    name.push(".index");
-    log.with_file_name(name)
-}
-
-fn index_file(log: &Path, job: &str, rule: &str, a: &str, b: &str) -> PathBuf {
-    let (low, high) = if a <= b { (a, b) } else { (b, a) };
-    let digest = Sha256::new()
-        .chain_update(job)
-        .chain_update([0])
-        .chain_update(rule)
-        .chain_update([0])
-        .chain_update(low)
-        .chain_update([0])
-        .chain_update(high)
-        .finalize();
-    let hex = digest.iter().fold(String::new(), |mut s, byte| {
-        let _ = write!(s, "{byte:02x}");
-        s
-    });
-    index_dir(log).join(&hex[..2]).join(hex)
-}
-
-/// Whether the index says the log already holds the pair as judged under `rule`. One `stat`,
-/// so the cost does not depend on the size of the log. The rule is part of the entry: a pair
-/// judged again under another rule is logged once more, so the rows of a pair are bounded by
-/// the rules it was judged under, not by how often the validator came back to it, and no
-/// verdict is lost when the rule changes. When the index cannot be read the answer is `false`:
-/// a repeated row is harmless to readers, a lost row is not.
-pub fn is_logged(log: &Path, job: &str, rule: &str, a: &str, b: &str) -> bool {
-    index_file(log, job, rule, a, b).exists()
-}
-
-/// Record that the pair's row under `rule` is in the log. Call this only after the row has been
-/// appended and synced: the entry then never exists without its row, so a process that stops
-/// between the two leaves a row with no entry, and the next call appends the row again, which
-/// readers drop. Two validators racing on a new pair can both append for the same reason. An
-/// entry that cannot be written is reported and otherwise ignored, with the same result.
-pub fn mark_logged(log: &Path, job: &str, rule: &str, a: &str, b: &str) {
-    let file = index_file(log, job, rule, a, b);
-    let made = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&file)
-                .map(|_| ())
-        });
-    if let Err(e) = made {
-        eprintln!(
-            "pair index {}: {e}; the pair may be logged again",
-            file.display()
-        );
-    }
-}
+//! [`PairLog::read_bytes`], used by every `summary`, counts pairs and units instead. A pair is
+//! the unordered pair of result names within a job. The first row of a pair in file order is the
+//! pair's row and later rows of it are dropped. Each line is parsed on its own, so a row whose
+//! write stopped part-way hides nothing but itself. Fields a row may carry beyond those read
+//! here are ignored.
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What one unit's rows of a pair log say, with each unordered pair counted once.
 #[derive(Default)]
@@ -111,8 +34,8 @@ pub struct PairLog {
 
 impl PairLog {
     /// Reads JSON Lines text; a line that is not JSON is skipped. Rows are identified by
-    /// `job_id` and the two `result` names alone, so the answer is the same for old rows (no
-    /// `pair_key`, a pair logged again or in the other order) and for new ones.
+    /// `job_id` and the two `result` names alone, so a pair logged again, or in the other
+    /// order, is one pair.
     pub fn read(text: &str) -> Self {
         Self::read_bytes(text.as_bytes())
     }
@@ -178,6 +101,13 @@ impl PairLog {
 mod tests {
     use super::*;
 
+    /// A field later writers may add: the two result names sorted and joined. The reader does
+    /// not use it; rows with and without it must give one answer.
+    fn pair_key(a: &str, b: &str) -> String {
+        let (low, high) = if a <= b { (a, b) } else { (b, a) };
+        format!("{low}+{high}")
+    }
+
     fn row(job: &str, a: &str, b: &str, agree: bool, marked: bool) -> String {
         let mut v = serde_json::json!({
             "a": {"result": a, "device": "gpu"}, "b": {"result": b, "device": "cpu"},
@@ -187,41 +117,6 @@ mod tests {
             v["pair_key"] = pair_key(a, b).into();
         }
         v.to_string()
-    }
-
-    #[test]
-    fn the_key_does_not_depend_on_the_order() {
-        assert_eq!(pair_key("r1", "r0"), "r0+r1");
-        assert_eq!(pair_key("r0", "r1"), pair_key("r1", "r0"));
-    }
-
-    #[test]
-    fn a_pair_is_marked_once_in_either_order_and_per_job_and_rule() {
-        let tmp = tempfile::tempdir().unwrap();
-        let log = tmp.path().join("pairs.jsonl");
-        assert!(!is_logged(&log, "j1", "strict-v1", "r0", "r1"));
-        mark_logged(&log, "j1", "strict-v1", "r0", "r1");
-        assert!(is_logged(&log, "j1", "strict-v1", "r0", "r1"));
-        assert!(is_logged(&log, "j1", "strict-v1", "r1", "r0"));
-        // Marking again changes nothing.
-        mark_logged(&log, "j1", "strict-v1", "r1", "r0");
-        assert!(is_logged(&log, "j1", "strict-v1", "r0", "r1"));
-        // Another pair, another job and another rule are each their own entry.
-        assert!(!is_logged(&log, "j1", "strict-v1", "r0", "r2"));
-        assert!(!is_logged(&log, "j2", "strict-v1", "r0", "r1"));
-        assert!(!is_logged(&log, "j1", "crop-consensus-v2", "r1", "r0"));
-        // The log itself is never read or created by the index.
-        assert!(!log.exists());
-    }
-
-    #[test]
-    fn an_index_that_cannot_be_written_never_hides_a_pair() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A file where the index directory should be.
-        std::fs::write(tmp.path().join("pairs.jsonl.index"), "").unwrap();
-        let log = tmp.path().join("pairs.jsonl");
-        mark_logged(&log, "j1", "strict-v1", "r0", "r1");
-        assert!(!is_logged(&log, "j1", "strict-v1", "r0", "r1"));
     }
 
     /// Unit j1 gets a third and a fourth result: the validator logs the old pairs again,

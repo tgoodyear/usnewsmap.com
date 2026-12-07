@@ -7,10 +7,7 @@
 //! looks at two results of one unit (per-crop word-bag Dice of at least
 //! the threshold, both read or neither) and, with `--log`, appends what it
 //! found to a JSON Lines file, so the threshold can be measured from every
-//! compared pair. A pair is logged once per unit: the validator compares a
-//! unit's earlier pairs again when a later result arrives, and `compare` skips
-//! a pair the log already holds, in either order (`crate::pairlog`, #1857).
-//! A logged line carries `pair_key`. The log line's `wordless` lists the crops that pass only
+//! compared pair. The log line's `wordless` lists the crops that pass only
 //! because neither reading has a letter or digit ([`wordless`], #1463); no
 //! verdict reads it. A bundle unit's pair is also judged page by page
 //! (`qwen::agree_pages`); with `--pages`, each page's verdict and both
@@ -504,17 +501,10 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
         }
     }
     if let Some(log) = log {
-        let (name_a, name_b) = (
-            crate::quality::validate::result_name(&a[1])?,
-            crate::quality::validate::result_name(&b[1])?,
-        );
-        let pair = crate::pairlog::pair_key(&name_a, &name_b);
-        let job_id = la.result.job_id.clone();
         let mut line = serde_json::json!({
-            "a": {"result": name_a, "device": la.result.device, "model": la.result.model, "gpu": la.result.host.gpu, "plan_class": la.result.host.plan_class},
-            "b": {"result": name_b, "device": lb.result.device, "model": lb.result.model, "gpu": lb.result.host.gpu, "plan_class": lb.result.host.plan_class},
+            "a": {"result": crate::quality::validate::result_name(&a[1])?, "device": la.result.device, "model": la.result.model, "gpu": la.result.host.gpu, "plan_class": la.result.host.plan_class},
+            "b": {"result": crate::quality::validate::result_name(&b[1])?, "device": lb.result.device, "model": lb.result.model, "gpu": lb.result.host.gpu, "plan_class": lb.result.host.plan_class},
             "agree": verdict.is_ok(),
-            "pair_key": pair,
             "at": chrono::Utc::now().to_rfc3339(),
             "crops": crops,
             "job_id": la.result.job_id,
@@ -540,55 +530,17 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             line["strict_reason"] = serde_json::json!(strict.as_ref().err());
             line["crop_states"] = serde_json::to_value(&judged.crops)?;
         }
-        // The validator compares a unit's earlier pairs again, in either order, when a later
-        // result arrives (#1857). A pair the log already holds under this rule adds no row.
-        // A row without `rule` was judged by the first strict rule.
-        let logged_rule = line
-            .get("rule")
-            .and_then(|v| v.as_str())
-            .unwrap_or("strict-v1")
-            .to_owned();
-        if crate::pairlog::is_logged(log, &job_id, &logged_rule, &name_a, &name_b) {
-            return verdict.map_err(|e| anyhow::anyhow!(e));
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        // One write, so two validators appending at once cannot interleave a line. The index
-        // entry is written only after the row is appended and synced: a failure or a stopped
-        // process in between leaves the pair unmarked, so a later call logs it (again).
-        (|| -> std::io::Result<()> {
-            if let Some(parent) = log.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .read(true)
-                .open(log)?;
-            // One writer at a time looks at the end of the log and appends: a second writer
-            // could otherwise leave a fragment between this one's look and its write. The lock
-            // is advisory and is released when the file is closed.
-            file.lock()?;
-            // An earlier write that stopped part-way leaves a fragment with no line end. Start
-            // on a fresh line then, so this row is not joined to the fragment and lost with it.
-            let lead = if ends_mid_line(&mut file)? { "\n" } else { "" };
-            file.write_all(format!("{lead}{line}\n").as_bytes())?;
-            file.sync_data()
-        })()?;
-        crate::pairlog::mark_logged(log, &job_id, &logged_rule, &name_a, &name_b);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)?;
+        // One write, so two validators appending at once cannot interleave a line.
+        f.write_all(format!("{line}\n").as_bytes())?;
     }
     verdict.map_err(|e| anyhow::anyhow!(e))
-}
-
-/// Whether a log file that is not empty ends without a line end: a row whose write stopped
-/// part-way.
-fn ends_mid_line(file: &mut std::fs::File) -> std::io::Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    if file.metadata()?.len() == 0 {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::End(-1))?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
 }
 
 /// The ids of the crops both results read where at least one reading has a
@@ -822,7 +774,7 @@ fn record_page(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use usnm_ocr_contract::{
         boinc::sha256,
         qwen::{Outcome, Reading, PROMPT_VERSION, VERSION},
@@ -1273,204 +1225,19 @@ pub(crate) mod tests {
         assert!(keep.join("usnm_qwen_x_a_r/readings.json").exists());
         let log = tmp.path().join("pairs.jsonl");
         compare(&a, &b, 0.7, Some(&log), None).unwrap();
-        // The same pair again, in the other order and under a stricter threshold: judged,
-        // not logged a second time.
-        assert!(compare(&b, &a, 0.9, Some(&log), None).is_err());
+        assert!(compare(&a, &b, 0.9, Some(&log), None).is_err());
         let lines: Vec<serde_json::Value> = std::fs::read_to_string(&log)
             .unwrap()
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 1);
+        assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["crops"][0]["dice"], 0.75);
-        assert_eq!(lines[0]["agree"], true);
-        assert_eq!(
-            lines[0]["pair_key"],
-            crate::pairlog::pair_key(
-                lines[0]["a"]["result"].as_str().unwrap(),
-                lines[0]["b"]["result"].as_str().unwrap()
-            )
-        );
+        assert_eq!(lines[1]["agree"], false);
         // The strict rule's log line keeps the shape every reader of it knows.
         assert!(lines[0].get("rule").is_none() && lines[0].get("crop_states").is_none());
         std::fs::write(&a[0], "tampered").unwrap();
         assert!(check(&a, None).is_err());
-    }
-
-    #[test]
-    fn a_unit_revisited_with_a_third_and_fourth_result_logs_each_pair_once_1857() {
-        let tmp = tempfile::tempdir().unwrap();
-        let texts = [
-            &[
-                ("c01", "one two three four"),
-                ("c02", "five six seven eight"),
-            ][..],
-            &[
-                ("c01", "one two three five"),
-                ("c02", "five six seven eight"),
-            ],
-            &[
-                ("c01", "nine ten eleven twelve"),
-                ("c02", "alpha beta gamma delta"),
-            ],
-            &[
-                ("c01", "one two three four"),
-                ("c02", "five six seven eight"),
-            ],
-        ];
-        let r: Vec<Vec<PathBuf>> = ["a", "b", "c", "d"]
-            .iter()
-            .zip(texts)
-            .map(|(tag, t)| write(tmp.path(), tag, t))
-            .collect();
-        let log = tmp.path().join("pairs.jsonl");
-        let judge = |i: usize, j: usize| compare(&r[i], &r[j], 0.7, Some(&log), None).is_ok();
-        // The stock validator's history: a pair, then each later result against the earlier
-        // ones, with the earlier pairs compared again in either order.
-        judge(0, 1);
-        judge(2, 0);
-        judge(2, 1);
-        judge(1, 0);
-        judge(0, 1);
-        judge(3, 0);
-        judge(3, 1);
-        judge(3, 2);
-        judge(2, 3);
-        judge(1, 2);
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(text.lines().count(), 6, "{text}");
-        let keys: BTreeSet<String> = text
-            .lines()
-            .map(|l| {
-                serde_json::from_str::<serde_json::Value>(l).unwrap()["pair_key"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(keys.len(), 6);
-        // The reader counts the same pairs from these rows and from the repeats the old
-        // writer would have added.
-        let log_read = crate::pairlog::PairLog::read(&text);
-        assert_eq!((log_read.pairs.len(), log_read.units.len()), (6, 1));
-        let unit = log_read.units.values().next().unwrap();
-        assert_eq!((unit.results.len(), unit.pairs), (4, 6));
-        assert!(unit.first_agrees && unit.any_agrees);
-    }
-
-    #[test]
-    fn a_log_row_that_cannot_be_written_leaves_the_pair_to_the_next_call() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (
-            write(
-                tmp.path(),
-                "a",
-                &[("c01", "one two three"), ("c02", "four five six")],
-            ),
-            write(
-                tmp.path(),
-                "b",
-                &[("c01", "one two three"), ("c02", "four five six")],
-            ),
-        );
-        // A directory where the log file should be.
-        let log = tmp.path().join("pairs.jsonl");
-        std::fs::create_dir(&log).unwrap();
-        assert!(compare(&a, &b, 0.5, Some(&log), None).is_err());
-        std::fs::remove_dir(&log).unwrap();
-        compare(&a, &b, 0.5, Some(&log), None).unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
-    }
-
-    #[test]
-    fn a_row_appended_without_its_index_entry_is_logged_again_and_counted_once() {
-        // What a process stopped between the append and the index entry leaves behind: the row
-        // is in the log and the index does not know the pair. The next call appends it again;
-        // readers keep one row for the pair.
-        let tmp = tempfile::tempdir().unwrap();
-        let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (
-            write(tmp.path(), "a", &texts),
-            write(tmp.path(), "b", &texts),
-        );
-        let log = tmp.path().join("pairs.jsonl");
-        compare(&a, &b, 0.5, Some(&log), None).unwrap();
-        std::fs::remove_dir_all(tmp.path().join("pairs.jsonl.index")).unwrap();
-        compare(&b, &a, 0.5, Some(&log), None).unwrap();
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(text.lines().count(), 2);
-        let read = crate::pairlog::PairLog::read(&text);
-        assert_eq!(read.pairs.len(), 1);
-        // With the entry back, a third call adds nothing.
-        compare(&a, &b, 0.5, Some(&log), None).unwrap();
-        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
-    }
-
-    #[test]
-    fn a_row_after_a_partly_written_one_starts_a_new_line_and_is_read() {
-        // A write that stopped part-way left a fragment with no line end. The next row must not
-        // be joined to it: the index would then say the pair is logged while no reader finds it.
-        let tmp = tempfile::tempdir().unwrap();
-        let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (
-            write(tmp.path(), "a", &texts),
-            write(tmp.path(), "b", &texts),
-        );
-        let log = tmp.path().join("pairs.jsonl");
-        std::fs::write(&log, "{\"job_id\":\"other\",\"a\":{\"resu").unwrap();
-        compare(&a, &b, 0.5, Some(&log), None).unwrap();
-        let text = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(text.ends_with('\n'));
-        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
-        assert_eq!(last["agree"], true);
-        assert_eq!(crate::pairlog::PairLog::read(&text).pairs.len(), 1);
-        // A log that ends on a line end gets no extra line.
-        compare(&a, &b, 0.5, Some(&tmp.path().join("clean.jsonl")), None).unwrap();
-        let clean = std::fs::read_to_string(tmp.path().join("clean.jsonl")).unwrap();
-        assert_eq!(clean.lines().count(), 1);
-        assert!(!clean.starts_with('\n'));
-    }
-
-    #[test]
-    fn a_row_waits_for_another_writer_to_finish_with_the_log() {
-        // While another writer holds the log (between its look at the end and its write), this
-        // one must not append: it waits, then finds what the other left and starts a new line.
-        let tmp = tempfile::tempdir().unwrap();
-        let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (
-            write(tmp.path(), "a", &texts),
-            write(tmp.path(), "b", &texts),
-        );
-        let log = tmp.path().join("pairs.jsonl");
-        let mut other = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .unwrap();
-        other.lock().unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let (log2, a2, b2) = (log.clone(), a.clone(), b.clone());
-        let writer = std::thread::spawn(move || {
-            compare(&a2, &b2, 0.5, Some(&log2), None).unwrap();
-            done_tx.send(()).unwrap();
-        });
-        assert!(
-            done_rx
-                .recv_timeout(std::time::Duration::from_millis(300))
-                .is_err(),
-            "the row was written while another writer held the log"
-        );
-        // The other writer leaves a fragment and stops.
-        other
-            .write_all(b"{\"job_id\":\"other\",\"a\":{\"resu")
-            .unwrap();
-        drop(other);
-        writer.join().unwrap();
-        done_rx.recv().unwrap();
-        let bytes = std::fs::read(&log).unwrap();
-        assert_eq!(crate::pairlog::PairLog::read_bytes(&bytes).pairs.len(), 1);
-        assert!(bytes.ends_with(b"\n"));
     }
 
     const LONG_A: &str = "the evening paper printed the news of the harbour and the market today";
@@ -1699,8 +1466,6 @@ pub(crate) mod tests {
             format!("{err}").contains("read by different models"),
             "{err}"
         );
-        // The same pair judged under another rule, kept in its own log here so each holds one row.
-        let log2 = tmp.path().join("pairs-consensus.jsonl");
         let states = tmp.path().join("states");
         let err = compare_with(
             &a,
@@ -1709,7 +1474,7 @@ pub(crate) mod tests {
                 min_dice: 0.5,
                 rule: Rule::CropConsensusV2,
                 bundle_verdict: BundleVerdict::Unit,
-                log: Some(&log2),
+                log: Some(&log),
                 pages: None,
                 crop_states: Some(&states),
                 guard_job: None,
@@ -1721,7 +1486,7 @@ pub(crate) mod tests {
             "{err}"
         );
         let last: serde_json::Value = serde_json::from_str(
-            std::fs::read_to_string(&log2)
+            std::fs::read_to_string(&log)
                 .unwrap()
                 .lines()
                 .last()
