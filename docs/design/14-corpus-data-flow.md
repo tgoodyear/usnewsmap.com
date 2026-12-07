@@ -473,7 +473,9 @@ Each row has the page's `loc:<doc_id>` page id and these fields:
   segmentation mode, resolution and deadline.
 - `scan_sha256` and `scan_bytes`.
 - `held` (a result kept but not published because its trust scope is held),
-  `failure` (the BOINC error mask and whether no output files came back) and
+  `failure` (the BOINC error mask, whether no output files came back and, when
+  the record says how the engine ended, `engine` with its class, exit status and
+  signal) and
   `has_error` (whether the record carries an error message).
 - `result`: the returned manifest's text and layout checksums, elapsed time and
   completion time.
@@ -489,6 +491,23 @@ The row says what the bridge recorded about a job. It is not an engine run
 `published` means the bridge's collection checks passed, not that the page was
 imported, selected for a release or is in search. Those stay with `ingest-import`,
 `ingest-release` and `ingest-search`.
+
+`query boinc_failures` counts the jobs whose status is `failed`, from each job's
+latest row (#1869):
+
+```bash
+python3 scripts/corpus/data_catalog.py --db catalog.sqlite query boinc_failures --source bridge-journal
+```
+
+It returns one item per source, class of engine failure and engine profile, with
+`jobs` and `pages`, and the total of `jobs`. The classes are `exit`, `signal`,
+`timeout`, `memory` and `no_output`. `class` is null for a job whose record does
+not say how the engine ended, which is every job that failed before the bridge
+recorded it. `jobs` counts jobs, so a page that failed again on a retry counts
+once per failed job, and `pages` counts the pages those jobs are for. A failed
+job stays counted after a retry of its page is published. Sources are not
+summed. The counts cover the jobs that have been ingested, so they are as fresh
+as the last `ingest-boinc-journal`. They are not in the snapshot.
 
 What is checked offline, against fixtures built from the contract crate's real job
 fixture and the bridge's field lists (a test compares them to the Rust structs):

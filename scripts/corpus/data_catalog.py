@@ -101,6 +101,8 @@ BOINC_STATUSES = ("valid", "inconclusive", "invalid", "waiting", "error")
 BOINC_APP = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MAX_BOINC_RESULTS = 64
 MAX_BOINC_WINDOW_HOURS = 8784  # A leap year.
+# Rows `query boinc_failures` may return: one per source, failure class and engine profile.
+MAX_BOINC_FAILURE_GROUPS = 1000
 # The bridge's per-job journal (Record, Job and ResultManifest in crates/usnm-boinc/src/lib.rs and
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
@@ -1536,6 +1538,30 @@ def query(db, kind, filters, limit=50, after=""):
     return bounded_query(db, lambda conn: rows(conn, kind, filters, limit, after))
 
 
+def boinc_failures(db, filters):
+    """Counts of the BOINC page jobs that failed for good (#1869), from the latest boinc_run row
+    of each job: one item per source, class of engine failure and engine profile. `class` is null
+    for a job whose record does not say how the engine ended. `jobs` counts jobs, so a page that
+    failed again on a retry is counted once per failed job; `pages` counts the pages they are
+    for. Sources are never summed."""
+    require(set(filters) <= {"source"}, "boinc_failures takes only --source")
+
+    def counts(conn):
+        where, args = "kind='boinc_run' AND status='failed'", []
+        if "source" in filters:
+            token(filters["source"])
+            where, args = where + " AND source=?", [filters["source"]]
+        found = conn.execute("""SELECT source,json_extract(data,'$.failure.engine.class') AS class,
+                             json_extract(data,'$.engine.profile') AS profile,count(*) AS jobs,
+                             count(DISTINCT page_id) AS pages FROM latest WHERE """ + where +
+                             " GROUP BY 1,2,3 ORDER BY 1,2,3 LIMIT ?",
+                             (*args, MAX_BOINC_FAILURE_GROUPS + 1)).fetchall()
+        require(len(found) <= MAX_BOINC_FAILURE_GROUPS, "too many failure groups; pass --source")
+        return {"items": [{key: row[key] for key in ("source", "class", "profile", "jobs", "pages")}
+                          for row in found], "jobs": sum(row["jobs"] for row in found)}
+    return bounded_query(db, counts)
+
+
 def page(db, page_id, limit=50, after=""):
     token(page_id)
     # Page detail paginates ALL independent evidence, rather than hiding omitted rows.
@@ -2337,6 +2363,10 @@ language, queued_at, batch_version, engine, scan_sha256, scan_bytes, held, failu
 result). failure gains engine (class, exit_status, signal) only when the record says how the
 engine ended (#1869); the engine's stderr is never kept. One row per source, page and job; the time is when the journal was read. It is not in
 the snapshot or in an engine run's counts; list with query boinc_run [--status S] [--page-id P].
+query boinc_failures [--source S] counts the jobs whose status is failed, from each job's latest
+row: {"items":[{"source","class","profile","jobs","pages"}],"jobs":N}, one item per source,
+failure.engine.class (null when the record has none) and engine.profile. jobs counts jobs, so
+a page that failed again on a retry counts once per failed job; pages counts their pages.
 These statuses remain independent, per source and optional run_id; ok/selected NEVER
 implies accepted/imported/indexed. Event time, then lexicographic event_id breaks ties.
 Artifact hash/reference and run config/input are immutable within their identities.
@@ -2454,7 +2484,7 @@ def main(argv=None):
     subs.add_parser("init", help="create an empty local catalog; snapshot coverage remains unknown")
     p = subs.add_parser("query", help="bounded page detail or filtered metadata (keyset pagination)")
     p.add_argument("kind", choices=("page", "trace", "run", "execution", "artifact", "page_state", "stage",
-                                    "boinc_results", "boinc_run", "missing"))
+                                    "boinc_results", "boinc_run", "boinc_failures", "missing"))
     for name in ("page-id", "source", "engine", "status", "run-id"):
         p.add_argument("--" + name)
     p.add_argument("--limit", type=int, default=50)
@@ -2514,6 +2544,8 @@ def main(argv=None):
                 require(set(filters) == {"page_id"}, "page/missing requires only --page-id")
                 result = (page if args.kind == "page" else plan_missing)(
                     args.db, args.page_id, args.limit, args.after)
+            elif args.kind == "boinc_failures":
+                result = boinc_failures(args.db, filters)
             else:
                 result = query(args.db, args.kind, filters, args.limit, args.after)
         elif args.command == "snapshot":
