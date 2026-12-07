@@ -26,9 +26,13 @@ test("matching settings have no drift", () => {
 });
 
 test("zone tracing turned on is drift", () => {
-  assert.deepEqual(compare(expected, live((s) => ({ ...s, tracing: { enabled: true } }))), [
-    "tracing.enabled: expected false, found true",
-  ]);
+  assert.deepEqual(
+    compare(
+      expected,
+      live((s) => ({ ...s, tracing: { enabled: true } })),
+    ),
+    ["tracing.enabled: expected false, found true"],
+  );
 });
 
 test("query strings no longer redacted is drift", () => {
@@ -38,7 +42,10 @@ test("query strings no longer redacted is drift", () => {
 });
 
 test("null observability is drift, not a match", () => {
-  const problems = compare(expected, live((s) => ({ ...s, observability: null })));
+  const problems = compare(
+    expected,
+    live((s) => ({ ...s, observability: null })),
+  );
   assert.equal(problems.length, 1);
   assert.match(problems[0], /^worker\.observability: expected .* found null$/);
 });
@@ -76,7 +83,11 @@ test("routes on a foreign route host are not drift", () => {
 test("scheme-qualified routes on a foreign route host are not drift", () => {
   const s = live();
   s.routes.push(
-    { pattern: "https://boinc-dev.usnewsmap.com/sched*", script: "cloud-boinc-scheduler", request_limit_fail_open: false },
+    {
+      pattern: "https://boinc-dev.usnewsmap.com/sched*",
+      script: "cloud-boinc-scheduler",
+      request_limit_fail_open: false,
+    },
     { pattern: "http://BOINC-DEV.usnewsmap.com/*", script: "cloud-boinc-web", request_limit_fail_open: false },
   );
   assert.deepEqual(compare(expected, s), []);
@@ -189,17 +200,65 @@ test("an Access app without an allow policy is drift", () => {
   ]);
 });
 
+test("a path app with only a bypass policy is drift", () => {
+  const s = live((x) => ({
+    ...x,
+    access_apps: [...x.access_apps, accessApp("phoenix.usnewsmap.com/public", [{ decision: "bypass" }])],
+  }));
+  assert.deepEqual(compare(expected, s), [
+    "access phoenix.usnewsmap.com: Access app phoenix.usnewsmap.com/public on a path has no allow policy",
+  ]);
+  const none = live((x) => ({
+    ...x,
+    access_apps: [...x.access_apps, { ...accessApp("phoenix.usnewsmap.com/x"), policies: undefined }],
+  }));
+  assert.equal(compare(expected, none).length, 1);
+});
+
+test("a path app with an allow policy is not drift", () => {
+  const s = live((x) => ({
+    ...x,
+    access_apps: [
+      ...x.access_apps,
+      accessApp("phoenix.usnewsmap.com/admin", [{ decision: "bypass" }, { decision: "allow" }]),
+    ],
+  }));
+  assert.deepEqual(compare(expected, s), []);
+});
+
+test("path apps on other hostnames or of another type are ignored", () => {
+  const s = live((x) => ({
+    ...x,
+    access_apps: [
+      ...x.access_apps,
+      accessApp("southernblackout.usnewsmap.com/open", [{ decision: "bypass" }]),
+      { ...accessApp("phoenix.usnewsmap.com/open", [{ decision: "bypass" }]), type: "bookmark" },
+    ],
+  }));
+  assert.deepEqual(compare(expected, s), []);
+});
+
 test("an empty Access app list is drift, not nothing to check", () => {
   for (const access_apps of [[], undefined]) {
-    assert.deepEqual(compare(expected, live((s) => ({ ...s, access_apps }))), [
-      "access apps: found none (the token needs Access: Apps and Policies Read)",
-    ]);
+    assert.deepEqual(
+      compare(
+        expected,
+        live((s) => ({ ...s, access_apps })),
+      ),
+      ["access apps: found none (the token needs Access: Apps and Policies Read)"],
+    );
   }
 });
 
 test("no access_required means Access is not checked", () => {
   const { access_required, ...rest } = expected;
-  assert.deepEqual(compare(rest, live((s) => ({ ...s, access_apps: [] }))), []);
+  assert.deepEqual(
+    compare(
+      rest,
+      live((s) => ({ ...s, access_apps: [] })),
+    ),
+    [],
+  );
 });
 
 /**
@@ -256,28 +315,56 @@ test("read fetches every page of Access apps and the policies of the covering ap
   );
 });
 
+test("read fetches the policies of a path app", async (t) => {
+  const apps = [
+    { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" },
+    { id: "p4", name: "phoenix-open", type: "self_hosted", domain: "phoenix.usnewsmap.com/open" },
+  ];
+  const paths = mockCloudflare(t, apps, { p3: [{ decision: "allow" }], p4: [{ decision: "bypass" }] });
+  const s = await read("t0ken", "a1", expected);
+  assert.deepEqual(compare(expected, s), [
+    "access phoenix.usnewsmap.com: Access app phoenix-open on a path has no allow policy",
+  ]);
+  assert.ok(paths.includes("/accounts/a1/access/apps/p4/policies?page=1&per_page=50"));
+});
+
 test("read fetches later pages of Access apps when the response has no total_pages", async (t) => {
   const phoenix = { id: "p3", name: "phoenix", type: "self_hosted", domain: "phoenix.usnewsmap.com" };
   const other = (i) => ({ id: `o${i}`, name: `other ${i}`, type: "warp" });
   const appPages = (paths) => paths.filter((p) => p.startsWith("/accounts/a1/access/apps?")).length;
 
   // total_count only: the app is on the second page.
-  let paths = mockCloudflare(t, [other(1), other(2), phoenix], { p3: [{ decision: "allow" }] }, {
-    info: (_pages, count) => ({ page: 1, per_page: 2, total_count: count }),
-  });
+  let paths = mockCloudflare(
+    t,
+    [other(1), other(2), phoenix],
+    { p3: [{ decision: "allow" }] },
+    {
+      info: (_pages, count) => ({ page: 1, per_page: 2, total_count: count }),
+    },
+  );
   assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
   assert.equal(appPages(paths), 2);
   t.mock.restoreAll();
 
   // No result_info: a full page means there may be another, a short one is the last.
   const full = Array.from({ length: 50 }, (_, i) => other(i));
-  paths = mockCloudflare(t, [...full, phoenix], { p3: [{ decision: "allow" }] }, { perPage: 50, info: () => undefined });
+  paths = mockCloudflare(
+    t,
+    [...full, phoenix],
+    { p3: [{ decision: "allow" }] },
+    { perPage: 50, info: () => undefined },
+  );
   assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
   assert.equal(appPages(paths), 2);
   t.mock.restoreAll();
 
   // A list that fills exactly one page ends on the empty page after it.
-  paths = mockCloudflare(t, [...full.slice(1), phoenix], { p3: [{ decision: "allow" }] }, { perPage: 50, info: () => undefined });
+  paths = mockCloudflare(
+    t,
+    [...full.slice(1), phoenix],
+    { p3: [{ decision: "allow" }] },
+    { perPage: 50, info: () => undefined },
+  );
   assert.deepEqual(compare(expected, await read("t0ken", "a1", expected)), []);
   assert.equal(appPages(paths), 2);
 });
@@ -320,7 +407,9 @@ test("read fails when the policies request is refused", async (t) => {
 });
 
 test("zone-expected.json keys are sorted", () => {
-  const sorted = (v) => v === null || typeof v !== "object" ? true
-    : Object.keys(v).every((k, i, a) => i === 0 || a[i - 1] < k) && Object.values(v).every(sorted);
+  const sorted = (v) =>
+    v === null || typeof v !== "object"
+      ? true
+      : Object.keys(v).every((k, i, a) => i === 0 || a[i - 1] < k) && Object.values(v).every(sorted);
   assert.ok(sorted(expected));
 });
