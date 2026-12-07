@@ -528,6 +528,68 @@ async fn retries_after_14_days_dequeue_count_and_unroutable() {
     assert_eq!(l.unroutable_cycles(&doc(GER, 4, 2)), 1);
 }
 
+#[tokio::test]
+async fn frozen_timeout_and_dead_letter_candidates_are_never_retried() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let old = now - chrono::Duration::days(15);
+    let rows = vec![
+        // Timed out, frozen.
+        mine(&doc(GER, 3, 1), 1, old),
+        // Dead-lettered after 5 receives, frozen.
+        mine(&doc(GER, 3, 3), 1, now - chrono::Duration::hours(3)),
+        // Timed out, not frozen: the control.
+        mine(&doc(GER, 4, 3), 1, old),
+    ];
+    ledger::write_queued(fx.curated.as_ref(), &rows, old, "r1")
+        .await
+        .unwrap();
+    fx.outcome(
+        &doc(GER, 3, 3),
+        DEAD_LETTERED,
+        Some("dequeue_count"),
+        now - chrono::Duration::hours(2),
+    )
+    .await;
+    let mut list = String::from("page\tsets\n");
+    for d in [doc(GER, 3, 1), doc(GER, 3, 3)] {
+        let key = PageKey::from_doc_id(&d).unwrap().to_string();
+        list.push_str(&format!("{key}\tdeu:keep\n"));
+    }
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let r = fx
+        .seed(&Options {
+            frozen: Some(sha),
+            ..plan(100)
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.requeued.get("timed_out"), Some(&1), "{r:?}");
+    assert_eq!(r.requeued.get("dequeue_count"), None, "{r:?}");
+    assert!(r.skipped.get("frozen").is_some_and(|&n| n >= 2), "{r:?}");
+    assert!(!r.requeue_pages.contains(&doc(GER, 3, 1)), "{r:?}");
+    assert!(!r.requeue_pages.contains(&doc(GER, 3, 3)), "{r:?}");
+
+    let sent: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(sent.contains(&doc(GER, 4, 3)), "{sent:?}");
+    assert!(!sent.contains(&doc(GER, 3, 1)), "{sent:?}");
+    assert!(!sent.contains(&doc(GER, 3, 3)), "{sent:?}");
+
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.queued[&doc(GER, 3, 1)].attempt, 1);
+    assert_eq!(l.queued[&doc(GER, 3, 3)].attempt, 1);
+    assert_eq!(l.queued[&doc(GER, 4, 3)].attempt, 2);
+}
+
 #[test]
 fn unroutable_waits_double_up_to_48_hours() {
     let w: Vec<i64> = (1..=6).map(seed::unroutable_wait_hours).collect();
@@ -923,6 +985,100 @@ async fn the_fetched_source_queues_keep_pages_on_the_newest_list_in_fetch_order(
     let r = fx.seed(&fetched_plan()).await.unwrap();
     assert_eq!(r.queued, 0);
     assert_eq!(r.budget_left, Some(0));
+}
+
+#[tokio::test]
+async fn the_buffer_set_is_opt_in_and_a_frozen_page_is_never_queued() {
+    let fx = fixture().await;
+    manifest(&fx).await;
+    let eng: Vec<(&str, String)> = (1..=4).map(|s| ("bb_eng", doc(ENG, 7, s))).collect();
+    fetched_list(&fx, "20261012T000000Z", &eng).await;
+    let english = |buffer: bool| Options {
+        plan: "eng-buffer".into(),
+        languages: vec!["eng".into()],
+        window: 100,
+        source: seed::Source::Fetched,
+        fetched_buffer: buffer,
+        dry_run: true,
+        ..Options::default()
+    };
+    // Keep only: bb_eng isn't one of the worst English batches, so nothing.
+    let r = fx.seed(&english(false)).await.unwrap();
+    assert_eq!(r.queued, 0, "{r:?}");
+    assert_eq!(r.fetched.as_ref().unwrap().buffer_pages, 0);
+
+    // The buffer set needs the fetched source.
+    let mut damage = english(true);
+    damage.source = seed::Source::Damage;
+    assert!(damage.check().is_err());
+
+    // A pinned list that isn't stored fails the run.
+    let frozen_key = PageKey::from_doc_id(&doc(ENG, 7, 2)).unwrap().to_string();
+    let list = format!("page\tsets\n/{frozen_key}\teng:buffer\n");
+    let sha = crate::alternate::digest(list.as_bytes());
+    let mut pinned = english(true);
+    pinned.frozen = Some(sha.clone());
+    let err = fx.seed(&pinned).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no frozen page list"),
+        "{err:#}"
+    );
+
+    // Stored: the buffer pages are queued except the frozen one.
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let r = fx.seed(&pinned).await.unwrap();
+    let f = r.fetched.as_ref().unwrap();
+    assert_eq!(
+        (f.keep_pages, f.buffer_pages, f.on_list),
+        (0, 4, 4),
+        "{r:?}"
+    );
+    assert_eq!(r.queued, 3, "{r:?}");
+    assert_eq!(r.skipped.get("frozen"), Some(&1));
+    let fr = r.frozen.as_ref().unwrap();
+    assert_eq!((fr.entries, fr.reached), (1, 1));
+    assert_eq!(fr.pages, [doc(ENG, 7, 2)]);
+}
+
+#[tokio::test]
+async fn a_unit_with_a_frozen_page_is_never_marked_finished() {
+    let fx = fixture().await;
+    let key = PageKey::from_doc_id(&doc(GER, 4, 2)).unwrap().to_string();
+    let list = format!("page\tsets\n{key}\tdeu:keep\n");
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let frozen = Options {
+        frozen: Some(sha),
+        ..plan(100)
+    };
+    let r = fx.seed(&frozen).await.unwrap();
+    assert_eq!(r.skipped.get("frozen"), Some(&1), "{r:?}");
+    let done = fx
+        .curated
+        .list(&format!("{}/seed/plans/bulk-1/done", super::ROOT))
+        .await
+        .unwrap();
+    let mut finished = Vec::new();
+    for path in &done {
+        let body = fx.curated.get(path).await.unwrap().unwrap();
+        let units: Vec<seed::DoneUnit> = serde_json::from_slice(&body).unwrap();
+        finished.extend(units.into_iter().map(|u| u.batch));
+    }
+    assert!(!finished.iter().any(|b| b == "aa_ger"), "{finished:?}");
+
+    // Unpinned, the same plan and filters queue the page.
+    let r = fx.seed(&plan(100)).await.unwrap();
+    assert_eq!(r.queued, 1, "{r:?}");
+    let msgs = fx.drain().await;
+    assert!(msgs
+        .iter()
+        .any(|m| m.key().unwrap().doc_id() == doc(GER, 4, 2)));
 }
 
 #[test]

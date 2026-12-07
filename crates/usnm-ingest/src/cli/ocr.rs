@@ -84,6 +84,16 @@ struct SeedArgs {
     /// while their selected third-party reading verifies (#811). Empty: off.
     #[arg(long, env = "USNM_OCR_SEED_SUPERSESSION")]
     seed_supersession: Option<String>,
+    /// With `--seed-source fetched`: the manifest sets to seed from, `keep`
+    /// or `keep,buffer` (the buffer set, ADR-0015's held English pages,
+    /// after the keep set, worst damage first). Default: `keep`.
+    #[arg(long, env = "USNM_OCR_SEED_FETCHED_SETS", default_value = "keep")]
+    seed_fetched_sets: String,
+    /// The SHA-256 of a frozen page list stored at
+    /// `ocr-local/frozen-pages/<sha256>.tsv` in the curated store: pages
+    /// never queued, new or again (held-out test pages). Empty: off.
+    #[arg(long, env = "USNM_OCR_SEED_FROZEN")]
+    seed_frozen: Option<String>,
 }
 
 impl SeedArgs {
@@ -122,6 +132,13 @@ impl SeedArgs {
                 .to_owned(),
             supersession: self
                 .seed_supersession
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            fetched_buffer: usnm_ocr_local::seed::parse_fetched_sets(&self.seed_fetched_sets)?,
+            frozen: self
+                .seed_frozen
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

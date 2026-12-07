@@ -173,6 +173,13 @@ pub struct Options {
     pub manifest: String,
     /// The SHA-256 of a pinned supersession list; none: off.
     pub supersession: Option<String>,
+    /// With [`Source::Fetched`]: also the manifest's buffer set (ADR-0015's
+    /// held English pages), after the keep set, worst damage first. Off:
+    /// the keep set only.
+    pub fetched_buffer: bool,
+    /// The SHA-256 of a pinned frozen page list ([`crate::frozen`]): pages
+    /// never queued, new or again; none: off.
+    pub frozen: Option<String>,
 }
 
 /// Where a plan's new pages come from (`USNM_OCR_SEED_SOURCE`).
@@ -199,6 +206,21 @@ impl std::str::FromStr for Source {
     }
 }
 
+/// `USNM_OCR_SEED_FETCHED_SETS`: `keep` (or empty) or `keep,buffer`;
+/// whether the buffer set is on.
+pub fn parse_fetched_sets(s: &str) -> anyhow::Result<bool> {
+    let sets: BTreeSet<&str> = s
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .collect();
+    match sets.iter().copied().collect::<Vec<_>>().as_slice() {
+        [] | ["keep"] => Ok(false),
+        ["buffer", "keep"] => Ok(true),
+        _ => bail!("seed fetched sets `{s}`: keep or keep,buffer"),
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -217,6 +239,8 @@ impl Default for Options {
             source: Source::Damage,
             manifest: String::new(),
             supersession: None,
+            fetched_buffer: false,
+            frozen: None,
         }
     }
 }
@@ -277,6 +301,14 @@ impl Options {
             if !crate::alternate_decisions::hash_ok(sha) {
                 bail!("the seed supersession list must be a lowercase SHA-256");
             }
+        }
+        if let Some(sha) = &self.frozen {
+            if !crate::alternate_decisions::hash_ok(sha) {
+                bail!("the seed frozen page list must be a lowercase SHA-256");
+            }
+        }
+        if self.fetched_buffer && self.source != Source::Fetched {
+            bail!("the buffer set is only for the fetched seed source");
         }
         if !(self.min_damage > 0.0 && self.min_damage <= 1.0) {
             bail!("the minimum damage must be above 0 and at most 1");
@@ -829,6 +861,23 @@ pub struct SeedReport {
     /// With a pinned supersession list: what it did to new pages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersession: Option<SupersessionReport>,
+    /// With a pinned frozen page list: its SHA-256 and size. Pages it left
+    /// out are counted under `skipped["frozen"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<FrozenReport>,
+}
+
+/// A pinned frozen page list.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenReport {
+    pub list: String,
+    pub entries: u64,
+    /// Listed pages among the new candidates this run reached, before any
+    /// skip: more than zero shows the list's keys match the seeder's.
+    pub reached: u64,
+    /// In a dry run, the pages left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<String>,
 }
 
 /// A pinned supersession list's counts, over the new pages this run reached.
@@ -893,8 +942,17 @@ pub struct FetchedReport {
     pub listed: u64,
     /// Keep-set pages in the languages, years and damage asked for.
     pub keep_pages: u64,
+    /// With the buffer set on: its pages in the languages, years and
+    /// damage asked for, after the keep set's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub buffer_pages: u64,
     /// Of those, the pages whose scans are on the list.
     pub on_list: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 fn skip(r: &mut SeedReport, why: &str, n: u64) {
@@ -995,21 +1053,34 @@ async fn fetched_pages(
     // Each issue's priority comes from all its keep pages, as the
     // fetcher's does, before the filters drop any.
     let mut best = HashMap::new();
-    let mut rows = prefetch::decode_where(Bytes::from(bytes), |r| {
+    let rows = prefetch::decode_where(Bytes::from(bytes), |r| {
         prefetch::note_priority(&mut best, r);
-        prefetch::set_of(r) == prefetch::Set::Keep
+        (opts.fetched_buffer || prefetch::set_of(r) == prefetch::Set::Keep)
             && (batches.is_empty() || batches.contains(&r.batch))
             && language(r).is_some()
     })
     .with_context(|| format!("reading {path}"))?;
+    let (mut rows, mut buffer): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|r| prefetch::set_of(r) == prefetch::Set::Keep);
     prefetch::sort_keep(&mut rows, &best);
+    // The buffer set after the keep set, worst damage first (ADR-0015's
+    // worst-first order), then by page.
+    buffer.sort_by(|a, b| {
+        b.damage_rate.total_cmp(&a.damage_rate).then_with(|| {
+            (&a.lccn, a.date, a.edition, a.seq).cmp(&(&b.lccn, b.date, b.edition, b.seq))
+        })
+    });
+    let buffer_pages = buffer.len() as u64;
+    rows.append(&mut buffer);
 
     let (newest, list) = newest_fetched(out, mv).await?;
     let mut report = FetchedReport {
         manifest: path,
         list: newest,
         listed: list.len() as u64,
-        keep_pages: rows.len() as u64,
+        keep_pages: rows.len() as u64 - buffer_pages,
+        buffer_pages,
         on_list: 0,
     };
     let pages: Vec<(ManifestRow, String)> = rows
@@ -1023,6 +1094,7 @@ async fn fetched_pages(
         list = report.list,
         listed = report.listed,
         keep_pages = report.keep_pages,
+        buffer_pages = report.buffer_pages,
         on_list = report.on_list,
         "seeding from fetched scans"
     );
@@ -1227,6 +1299,44 @@ pub(super) async fn seed(
         None => None,
     };
 
+    // Like the supersession list, a frozen list that is missing or doesn't
+    // verify fails the run.
+    let frozen = match &opts.frozen {
+        Some(sha) => {
+            let f = crate::frozen::Frozen::load(curated, sha)
+                .await
+                .context("the pinned seed frozen page list (USNM_OCR_SEED_FROZEN)")?;
+            report.frozen = Some(FrozenReport {
+                list: f.sha256.clone(),
+                entries: f.len() as u64,
+                reached: 0,
+                pages: Vec::new(),
+            });
+            Some(f)
+        }
+        None => None,
+    };
+    let reached = |report: &mut SeedReport, doc_id: &str| {
+        if frozen.as_ref().is_some_and(|f| f.has_doc_id(doc_id)) {
+            if let Some(fr) = report.frozen.as_mut() {
+                fr.reached += 1;
+            }
+        }
+    };
+    let is_frozen = |report: &mut SeedReport, doc_id: &str| -> bool {
+        let Some(f) = &frozen else { return false };
+        if !f.has_doc_id(doc_id) {
+            return false;
+        }
+        skip(report, "frozen", 1);
+        if opts.dry_run {
+            if let Some(fr) = report.frozen.as_mut() {
+                fr.pages.push(doc_id.to_owned());
+            }
+        }
+        true
+    };
+
     // The window.
     report.window = if opts.window > 0 {
         opts.window
@@ -1312,6 +1422,9 @@ pub(super) async fn seed(
         let Some((why, limited)) = retry_kind(q, &ledger, now) else {
             continue;
         };
+        if is_frozen(&mut report, &q.doc_id) {
+            continue;
+        }
         // A settled page's work is done and owned by the controller: a new message for it
         // would be claimed as new work and stop the tick (#1754).
         if settled.has(&q.doc_id) {
@@ -1411,6 +1524,7 @@ pub(super) async fn seed(
             }
             let langs = titles.get(&row.lccn).unwrap_or(&none);
             let doc_id = &row.doc_id;
+            reached(&mut report, doc_id);
             let why = if japanese(langs) || skips.ja_titles.contains(&row.lccn) {
                 Some("japanese_title")
             } else if ledger.queued.contains_key(doc_id) {
@@ -1436,6 +1550,9 @@ pub(super) async fn seed(
             };
             if let Some(why) = why {
                 skip(&mut report, why, 1);
+                continue;
+            }
+            if is_frozen(&mut report, doc_id) {
                 continue;
             }
             if superseded(
@@ -1604,6 +1721,7 @@ pub(super) async fn seed(
                     break;
                 }
                 let doc_id = &row.doc_id;
+                reached(&mut report, doc_id);
                 let why = if ledger.queued.contains_key(doc_id) {
                     Some(if ledger.imported(doc_id) {
                         "imported"
@@ -1631,6 +1749,12 @@ pub(super) async fn seed(
                 };
                 if let Some(why) = why {
                     skip(&mut report, why, 1);
+                    continue;
+                }
+                if is_frozen(&mut report, doc_id) {
+                    // The unit stays unfinished, so a later list without the
+                    // page can queue it.
+                    finished = false;
                     continue;
                 }
                 if superseded(

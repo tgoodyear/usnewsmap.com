@@ -422,6 +422,14 @@
       "x-usnm-visibility": "public",
       "type": "string"
     },
+    "USNM_OCR_SEED_FETCHED_SETS": {
+      "x-usnm-visibility": "public",
+      "type": "string"
+    },
+    "USNM_OCR_SEED_FROZEN": {
+      "x-usnm-visibility": "public",
+      "type": "string"
+    },
     "USNM_OCR_SEED_LANGUAGES": {
       "x-usnm-visibility": "public",
       "type": "string"
