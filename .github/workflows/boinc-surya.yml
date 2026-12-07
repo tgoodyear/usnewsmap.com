@@ -1,15 +1,19 @@
 name: boinc-surya
 # The usnm_surya worker image (#516, docs/boinc/apps/surya.md): Surya 2 on llama.cpp's CUDA server image,
-# with usnm-boinc. A manual run on main publishes it to the public package
-# ghcr.io/tgoodyear/usnm-boinc-worker under the tag surya-<commit>, and its summary gives the
-# registry digest and the two values a campaign is staged with. A pull request that changes what
-# it is built from builds it without pushing: both variants when the change reaches what sets them
-# apart (boinc/apps/surya/, this workflow or its action), and only cuda when it reaches just the
-# usnm-boinc build stage the two share (crates, the files they embed elsewhere; #1585).
+# with usnm-boinc. A manual run on main builds and checks both variants and publishes them to the
+# public package ghcr.io/tgoodyear/usnm-boinc-worker under the tags surya-<commit> and
+# surya-vulkan-<commit>, and its summary gives the registry digest and the two values a campaign is
+# staged with.
+#
+# It runs only on a manual dispatch. The app was retired on 2 November 2026, and since 7 December
+# 2026 no pull request or push builds this image: ci.yml no longer calls this workflow, because each
+# variant's automatic build took about ten minutes of runner time for an app that sends no work. A
+# change to the shared crates that breaks this build is therefore not caught until someone
+# dispatches it (docs/boinc/apps/surya.md, "Retirement").
 #
 # It shares the worker's package, which is already public, so volunteers' Docker or Podman can
 # pull it anonymously; only the digest is used.
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('boinc-surya ({0})', inputs.correlation) || github.event.pull_request.title || format('boinc-surya (main {0})', github.sha) }}
+run-name: boinc-surya (${{ inputs.correlation }})
 on:
   workflow_dispatch:
     inputs:
@@ -17,48 +21,19 @@ on:
         description: "Identifies this run, for finding it after the dispatch"
         required: false
         default: "manual"
-  # Called by ci.yml, whose `changes` job selects the change (#1585).
-  workflow_call:
-    inputs:
-      variants:
-        description: The variants to build as a JSON list (boinc_surya_variants).
-        required: true
-        type: string
 permissions:
   contents: read
 
 concurrency:
-  # Every merge gets its own run, and none queues behind or cancels a publish.
-  group: boinc-surya-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # One run per ref at a time. A second dispatch waits and never cancels a publish.
+  group: boinc-surya-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/tgoodyear/usnm-boinc-worker
 
 jobs:
-  # Pull requests and main after a merge: build and check only, with a read-only token, the
-  # variants changes.sh selects.
-  check:
-    name: surya worker image (${{ matrix.variant }}, build)
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: ${{ fromJSON(inputs.variants) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/boinc-surya-build
-        with:
-          image: ${{ env.IMAGE }}
-          # publish's tag_prefix. An `include` here would add vulkan back when only cuda is selected.
-          tag: ${{ matrix.variant == 'vulkan' && 'surya-vulkan' || 'surya' }}-${{ github.sha }}
-          variant: ${{ matrix.variant }}
-
-  # A manual run on main: the same build, then the push. Only this job can write packages.
+  # A manual run on main: the build and its checks, then the push. Only this job can write packages.
   publish:
     name: surya worker image (${{ matrix.variant }}, build, push)
     # Only main, so what is published went through review and branch protection.
