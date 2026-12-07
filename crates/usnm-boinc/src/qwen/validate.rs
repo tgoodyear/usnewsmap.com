@@ -1368,7 +1368,10 @@ pub(crate) mod tests {
         // readers keep one row for the pair.
         let tmp = tempfile::tempdir().unwrap();
         let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let (a, b) = (
+            write(tmp.path(), "a", &texts),
+            write(tmp.path(), "b", &texts),
+        );
         let log = tmp.path().join("pairs.jsonl");
         compare(&a, &b, 0.5, Some(&log), None).unwrap();
         std::fs::remove_dir_all(tmp.path().join("pairs.jsonl.index")).unwrap();
