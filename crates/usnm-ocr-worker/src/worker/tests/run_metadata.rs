@@ -273,3 +273,33 @@ async fn run_metadata_queue_path_preserves_upload_failure_and_redelivery() {
     let again = queue.receive(BULK, Duration::ZERO).await.unwrap().unwrap();
     assert_eq!(again.dequeue_count, 2);
 }
+
+#[tokio::test]
+async fn run_metadata_keeps_the_png_and_jpeg_reads_after_a_crashed_jp2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w, _, _) = worker(dir.path());
+    let root = dir.path().join("metadata");
+    {
+        let w = Arc::get_mut(&mut w).unwrap();
+        w.cfg.run_metadata_dir = Some(root.clone());
+        w.engine = Arc::new(super::JpegOnlyEngine);
+    }
+    let (m, key) = message::decode(&msg("sn83045462/1890-05-03/ed-1/seq-93", "deu")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    w.process(&m, &key, "three", deadline).await.unwrap();
+    let rows = metadata_files(&root);
+    assert_eq!(rows.len(), 1);
+    let observations = rows[0]["observations"].as_array().unwrap();
+    let formats: Vec<_> = observations
+        .iter()
+        .map(|o| o["image_format"].as_str().unwrap())
+        .collect();
+    assert_eq!(formats, ["jp2", "png", "jpeg"]);
+    let statuses: Vec<_> = observations
+        .iter()
+        .map(|o| o["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(statuses, ["failed", "failed", "ok"]);
+    assert_ne!(observations[0]["image_sha256"], observations[1]["image_sha256"]);
+    assert_eq!(observations[2]["image_sha256"], crate::prefetch::sha256(b"jpeg"));
+}

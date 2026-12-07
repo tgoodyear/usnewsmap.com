@@ -15,8 +15,8 @@ use usnm_ocr_contract::runs::RunRecord;
 use crate::engine::{EngineError, EngineOutput, ReadInfo};
 
 const MAX_BYTES: usize = 4 << 20;
-// The worker tries the original scan, then at most one JPEG fallback.
-const MAX_READS: usize = 2;
+// The worker tries the original scan, then at most the JP2 decoded to a PNG, then the IIIF JPEG.
+const MAX_READS: usize = 3;
 const MAX_PENDING: usize = 16;
 const MAX_WAIT: Duration = Duration::from_millis(250);
 
