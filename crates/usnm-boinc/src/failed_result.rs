@@ -1,6 +1,6 @@
 //! What the BOINC database says about the result of a unit that failed for good (#1869).
 //!
-//! The server's `spool-out` step reads the result's `exit_status` and the end of its
+//! The server's `spool-out` step reads the result's `exit_status` and its
 //! `stderr_out`, and gives the row to `handoff put-spool --failed-result`. [`put`] makes one
 //! small object from it, `spool/<job>/failed_result.json` in the hand-off container, next to
 //! the job's spool files. `handoff get-spool` copies it down ([`get`]) and `collect` saves it
@@ -20,7 +20,8 @@ use usnm_store::ObjectStore;
 pub const OBJECT: &str = "failed_result.json";
 /// The largest object written or read. A failure at its bounds is under 4 KiB as JSON.
 pub const MAX_OBJECT: usize = 16 * 1024;
-/// The largest database row read: the exit status and the hex of the end of `stderr_out`.
+/// The largest database row read: the exit status and `stderr_out` in hex. The column is a
+/// BLOB, so at most 64 KiB before the hex.
 pub const MAX_ROW: usize = 256 * 1024;
 
 /// The object's name in a spool directory `collect` reads.
@@ -46,8 +47,8 @@ impl FailedResult {
         (self.exit_status.is_some() || self.engine_failure.is_some()).then_some(self)
     }
 
-    /// From one row of `mysql --batch --skip-column-names`: `exit_status`, a tab, and the end
-    /// of `stderr_out` in hex. `no_output` says the unit's marker is `_no_output_files`: its
+    /// From one row of `mysql --batch --skip-column-names`: `exit_status`, a tab, and
+    /// `stderr_out` in hex. `no_output` says the unit's marker is `_no_output_files`: its
     /// class is the server's, whatever the result's stderr holds. A part that can't be read
     /// (no row, `NULL`, a status outside `i32`, bad hex, no valid failure line) is left out;
     /// none when nothing is left.
@@ -80,6 +81,7 @@ impl FailedResult {
                 .and_then(|status| i32::try_from(status).ok()),
             engine_failure: object
                 .get("engine_failure")
+                .filter(|failure| failure.is_object())
                 .and_then(|failure| serde_json::from_value::<EngineFailure>(failure.clone()).ok())
                 .filter(EngineFailure::is_valid),
         }
@@ -338,6 +340,7 @@ mod tests {
             r#"{"exit_status":1,"later_field":true}"#,
             r#"{"exit_status":1,"engine_failure":null}"#,
             r#"{"exit_status":1,"engine_failure":"exit"}"#,
+            r#"{"exit_status":1,"engine_failure":["exit"]}"#,
             r#"{"exit_status":1,"engine_failure":{"class":"crashed"}}"#,
             r#"{"exit_status":1,"engine_failure":{"class":"exit","host":"x"}}"#,
             r#"{"exit_status":1,"engine_failure":{"class":"exit","stderr_tail":"a\nb"}}"#,

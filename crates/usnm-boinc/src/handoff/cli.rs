@@ -74,7 +74,7 @@ pub enum HandoffCommands {
         #[arg(long)]
         trust: Option<PathBuf>,
         /// For a unit that failed for good (#1869): a file with one row from the database,
-        /// the result's `exit_status`, a tab, and the end of its `stderr_out` in hex. What
+        /// the result's `exit_status`, a tab, and its `stderr_out` in hex. What
         /// can be read from it goes to `spool/<job>/failed_result.json`. A row that can't be
         /// read, or a write that fails, is logged and never fails the command.
         #[arg(long)]

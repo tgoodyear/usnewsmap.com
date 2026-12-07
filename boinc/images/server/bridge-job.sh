@@ -710,8 +710,7 @@ if [ "$step" = spool-out ]; then
       # The canonical result returned no files; its class is the server's, so no stderr.
       failed_query="SELECT r.exit_status, '' FROM workunit w JOIN result r ON r.id = w.canonical_resultid WHERE w.name = '$wu'"
     fi
-    if [ -n "$failed_query" ]; then
-      failed_row=$(mktemp "$SECRETS/failed-result.XXXXXX")
+    if [ -n "$failed_query" ] && failed_row=$(mktemp "$SECRETS/failed-result.XXXXXX"); then
       trap 'rm -f "$mycnf" "$failed_row"' EXIT
       # UNVERIFIED against a live database.
       mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
@@ -719,6 +718,8 @@ if [ "$step" = spool-out ]; then
           -e "$failed_query" > "$failed_row" ||
         { log "could not read the failed result of $wu; going on without it"; : > "$failed_row"; }
       failed_args=(--failed-result "$failed_row")
+    elif [ -n "$failed_query" ]; then
+      log "could not make a file for the failed result of $wu; going on without it"
     fi
   fi
   usnm-boinc handoff put-spool --to-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --spool "$spool" --job "$JOB_ID" \

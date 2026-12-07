@@ -299,18 +299,21 @@ impl EngineFailure {
     /// and a wrapper may write after it or put a prefix before it on the same line. The last
     /// line that holds [`FAILURE_LINE_PREFIX`] counts, and the first JSON value after the
     /// prefix is the failure; what follows it on the line is ignored. None when there is no
-    /// such line, when its JSON is cut or has an unknown field, or when the failure isn't
-    /// valid ([`EngineFailure::is_valid`]). It never fails: an unreadable line is no line.
+    /// such line, when its JSON is cut, isn't an object or has an unknown field, or when the
+    /// failure isn't valid ([`EngineFailure::is_valid`]). It never fails: an unreadable line
+    /// is no line.
     pub fn last_in(stderr: &str) -> Option<Self> {
         let json = stderr
             .lines()
             .rev()
             .find_map(|line| line.split_once(FAILURE_LINE_PREFIX))?
             .1;
-        let failure = serde_json::Deserializer::from_str(json)
-            .into_iter::<Self>()
+        let value = serde_json::Deserializer::from_str(json)
+            .into_iter::<serde_json::Value>()
             .next()?
             .ok()?;
+        // Only an object: serde would also read a struct from an array of its fields in order.
+        let failure: Self = serde_json::from_value(value.is_object().then_some(value)?).ok()?;
         failure.is_valid().then_some(failure)
     }
 }
