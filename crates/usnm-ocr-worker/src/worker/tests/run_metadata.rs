@@ -295,6 +295,13 @@ async fn run_metadata_keeps_the_png_and_jpeg_reads_after_a_crashed_jp2() {
         .map(|o| o["image_format"].as_str().unwrap())
         .collect();
     assert_eq!(formats, ["jp2", "png", "jpeg"]);
+    // The decoded read names the JP2 it was made from; the others don't.
+    assert_eq!(
+        observations[1]["source_image_sha256"],
+        observations[0]["image_sha256"]
+    );
+    assert!(observations[0].get("source_image_sha256").is_none());
+    assert!(observations[2].get("source_image_sha256").is_none());
     let statuses: Vec<_> = observations
         .iter()
         .map(|o| o["status"].as_str().unwrap())
@@ -308,4 +315,25 @@ async fn run_metadata_keeps_the_png_and_jpeg_reads_after_a_crashed_jp2() {
         observations[2]["image_sha256"],
         crate::prefetch::sha256(b"jpeg")
     );
+}
+
+#[tokio::test]
+async fn run_metadata_ties_a_successful_decoded_read_to_the_runs_jp2_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w, _, _) = worker(dir.path());
+    let root = dir.path().join("metadata");
+    Arc::get_mut(&mut w).unwrap().cfg.run_metadata_dir = Some(root.clone());
+    let (m, key) = message::decode(&msg("sn83045462/1890-05-03/ed-1/seq-93", "deu")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    w.process(&m, &key, "decoded", deadline).await.unwrap();
+    let rows = metadata_files(&root);
+    let record = &rows[0]["run_record"];
+    let observations = rows[0]["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 2);
+    let last = observations.last().unwrap();
+    assert_eq!(last["status"], "ok");
+    assert_eq!(last["image_format"], "png");
+    // The run's image is the JP2; the successful read points back to it.
+    assert_eq!(record["image_sha256"], observations[0]["image_sha256"]);
+    assert_eq!(last["source_image_sha256"], record["image_sha256"]);
 }

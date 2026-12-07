@@ -644,11 +644,28 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(stages), len({stage["id"] for stage in stages}))
         self.assertTrue(all(len(stage["id"]) <= 256 for stage in stages))
 
+    def test_worker_adapter_accepts_a_decoded_read_that_names_its_source_scan(self):
+        fixture = json.loads((ROOT / "scripts/corpus/fixtures/data_catalog/worker-timeout.json").read_text())
+        page_id = "loc:" + fixture["doc_id"]
+        decoded = copy.deepcopy(fixture["observations"][0])
+        decoded["image_format"] = "png"
+        decoded["source_image_sha256"] = fixture["observations"][0]["image_sha256"]
+        decoded["image_sha256"] = "1" * 64
+        metadata = copy.deepcopy(fixture)
+        metadata["observations"] = [fixture["observations"][0], decoded, copy.deepcopy(decoded)]
+        out = c.adapt_worker(metadata, page_id)["observations"]
+        self.assertEqual(len(out), 3)
+        self.assertEqual(out[1]["source_image_sha256"], fixture["observations"][0]["image_sha256"])
+        self.assertNotIn("source_image_sha256", out[0])
+        decoded["source_image_sha256"] = "not a sha"
+        with self.assertRaises(c.CatalogError):
+            c.adapt_worker(metadata, page_id)
+
     def test_worker_adapter_rejects_malformed_unknown_and_oversized(self):
         fixture = json.loads((ROOT / "scripts/corpus/fixtures/data_catalog/worker-timeout.json").read_text())
         page_id = "loc:" + fixture["doc_id"]
         for key, value in (("metadata_schema", 2), ("status", "running"),
-                           ("finished_at", None), ("observations", [fixture["observations"][0]] * 3),
+                           ("finished_at", None), ("observations", [fixture["observations"][0]] * 4),
                            ("seconds_wall", -1), ("dpi", True)):
             malformed = copy.deepcopy(fixture)
             malformed[key] = value

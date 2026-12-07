@@ -378,6 +378,9 @@ batch reason damage_before queued_at dpi dpi_source execution_config worker_conf
 started_at finished_at seconds_wall status error_kind observations run_record""".split())
 OBS_FIELDS = set("""image_sha256 image_format engine_started_at engine_finished_at
 seconds_wall status error_kind ocr_engine info_source info""".split())
+# Sent only for a read of an image the worker made from the page's scan (a JP2 decoded to a PNG,
+# #2134): the sha256 of that scan, which is the run's image_sha256.
+OBS_OPTIONAL_FIELDS = {"source_image_sha256"}
 INFO_FIELDS = set("""engine_id adapter image_ref image_digest models_digest models_json
 options_json models_loaded cold_start model_load_seconds markup engine_stats_json""".split())
 
@@ -413,12 +416,15 @@ def adapt_worker(metadata, page_id):
     require(metadata["execution_config"] is None or isinstance(metadata["execution_config"], dict),
             "invalid execution config")
     require(isinstance(metadata["worker_config"], dict), "invalid worker config")
-    require(isinstance(metadata["observations"], list) and len(metadata["observations"]) <= 2,
-            "worker observations must contain at most two reads")
+    require(isinstance(metadata["observations"], list) and len(metadata["observations"]) <= 3,
+            "worker observations must contain at most three reads")
     observations = []
     for entry in metadata["observations"]:
-        obj(entry, OBS_FIELDS)
+        require(isinstance(entry, dict) and set(entry) - OBS_OPTIONAL_FIELDS == OBS_FIELDS,
+                "unexpected object fields")
         sha(entry["image_sha256"])
+        if "source_image_sha256" in entry:
+            sha(entry["source_image_sha256"])
         token(entry["image_format"])
         token(entry["status"])
         if entry["error_kind"] is not None:
@@ -433,6 +439,8 @@ def adapt_worker(metadata, page_id):
             require(isinstance(entry["ocr_engine"], str) and len(entry["ocr_engine"]) <= 8192,
                     "invalid discarded engine tag")
         projection = {key: entry[key] for key in OBS_FIELDS - {"info", "ocr_engine"}}
+        if "source_image_sha256" in entry:
+            projection["source_image_sha256"] = entry["source_image_sha256"]
         projection["engine_id"] = None
         if entry["info"] is not None:
             info = entry["info"]
@@ -1783,7 +1791,8 @@ def trace(db, page_id, run_id=None, *, as_of=None):
             if not any(
                 e["data"].get("run_id") == resolved_run_id and
                 e["data"].get("status") == "ok" and
-                any(obs.get("status") == "ok" and obs.get("image_sha256") == img_sha
+                any(obs.get("status") == "ok" and
+                    img_sha in (obs.get("image_sha256"), obs.get("source_image_sha256"))
                     for obs in e["data"].get("observations", []))
                 for e in executions
             ):

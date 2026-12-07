@@ -23,6 +23,10 @@ const MAX_WAIT: Duration = Duration::from_millis(250);
 #[derive(Serialize)]
 struct Observation {
     image_sha256: String,
+    /// For a read of an image the worker made from the page's scan (the JP2 decoded to a PNG,
+    /// #2134): the sha256 of that scan, which is the run's image. Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_image_sha256: Option<String>,
     image_format: &'static str,
     engine_started_at: Option<DateTime<Utc>>,
     engine_finished_at: Option<DateTime<Utc>>,
@@ -134,7 +138,7 @@ impl Capture {
         })
     }
 
-    pub(crate) fn input(&self, bytes: &[u8], format: &'static str) {
+    pub(crate) fn input(&self, bytes: &[u8], format: &'static str, source: Option<&[u8]>) {
         let mut state = self.state();
         let Some(s) = state.as_mut() else { return };
         if s.observations.len() == MAX_READS {
@@ -143,6 +147,7 @@ impl Capture {
         }
         s.observations.push(Observation {
             image_sha256: crate::prefetch::sha256(bytes),
+            source_image_sha256: source.map(crate::prefetch::sha256),
             image_format: format,
             engine_started_at: None,
             engine_finished_at: None,

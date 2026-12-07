@@ -1064,7 +1064,7 @@ impl Worker {
         trace: &ReadTrace,
     ) -> Result<EngineOutput, EngineError> {
         if let Some(c) = &trace.metadata {
-            c.input(&scan.bytes, scan.format.name());
+            c.input(&scan.bytes, scan.format.name(), None);
         }
         // The extension names the format: Tesseract (Leptonica) reads
         // JPEG and, through OpenJPEG, JP2.
@@ -1096,7 +1096,7 @@ impl Worker {
             return (Err(format!("scratch dir: {e}")), Duration::ZERO);
         }
         if let Some(c) = &trace.metadata {
-            c.input(&png, "png");
+            c.input(&png, "png", Some(&scan.bytes));
         }
         let started = Instant::now();
         let out = self.read_image(&png, "png", m, &dir, run_id, trace).await;
