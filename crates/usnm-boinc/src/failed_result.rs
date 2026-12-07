@@ -130,7 +130,10 @@ pub async fn put(
         return Ok(false);
     };
     let bytes = serde_json::to_vec(&found)?;
-    anyhow::ensure!(bytes.len() <= MAX_OBJECT, "failed result is over its size limit");
+    anyhow::ensure!(
+        bytes.len() <= MAX_OBJECT,
+        "failed result is over its size limit"
+    );
     store
         .put(&format!("spool/{id}/{OBJECT}"), bytes, "application/json")
         .await
@@ -256,7 +259,10 @@ mod tests {
             "\tnot hex".into(),
             "\tABC".into(),
             format!("\t{}", hex("Error: engine failed\n")),
-            format!("\t{}", hex("usnm_engine_failure {\"class\":\"exit\",\"exit_st")),
+            format!(
+                "\t{}",
+                hex("usnm_engine_failure {\"class\":\"exit\",\"exit_st")
+            ),
             format!("\t{}", hex("usnm_engine_failure {\"class\":\"crashed\"}\n")),
             format!(
                 "\t{}",
@@ -430,10 +436,7 @@ mod tests {
 
         // An object that can't be used is left out, and nothing fails.
         for bytes in [b"not json".to_vec(), vec![b' '; MAX_OBJECT + 1]] {
-            store
-                .put(&object, bytes, "application/json")
-                .await
-                .unwrap();
+            store.put(&object, bytes, "application/json").await.unwrap();
             get(store, ID, &down).await;
             assert_eq!(read(&down, &workunit), None);
         }
@@ -465,6 +468,11 @@ mod tests {
         let long = "x".repeat(MAX_ERROR_CHARS - 10);
         assert_eq!(dead_letter_error(&long, Some(&failure())), long);
         let every_bit = crate::terminal_reason(Some(b"0x3f\n"), 3600);
-        assert!(dead_letter_error(&every_bit, Some(&failure())).chars().count() <= MAX_ERROR_CHARS);
+        assert!(
+            dead_letter_error(&every_bit, Some(&failure()))
+                .chars()
+                .count()
+                <= MAX_ERROR_CHARS
+        );
     }
 }

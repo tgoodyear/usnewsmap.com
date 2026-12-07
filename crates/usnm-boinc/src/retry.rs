@@ -1256,11 +1256,20 @@ mod tests {
         let failed = load(&root, &id).unwrap();
         assert_eq!(failed.result_exit_status, Some(1));
         let failure = failed.engine_failure.clone().unwrap();
-        assert_eq!((failure.class.as_str(), failure.signal), ("signal", Some(11)));
-        assert_eq!(failed.terminal, Some(TerminalFailure::from_marker(Some(b"0x4\n"))));
+        assert_eq!(
+            (failure.class.as_str(), failure.signal),
+            ("signal", Some(11))
+        );
+        assert_eq!(
+            failed.terminal,
+            Some(TerminalFailure::from_marker(Some(b"0x4\n")))
+        );
         assert_eq!(
             failed.error,
-            Some(crate::terminal_reason(Some(b"0x4\n"), child.job.engine.timeout_secs))
+            Some(crate::terminal_reason(
+                Some(b"0x4\n"),
+                child.job.engine.timeout_secs
+            ))
         );
         // A second collection keeps the first: another failed result changes nothing.
         atomic(
