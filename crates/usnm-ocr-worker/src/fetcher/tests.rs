@@ -186,7 +186,7 @@ async fn wait_for_hits(s: &StandIn, suffix: &str, n: usize) {
 /// share one thread, and the run goes on to wait for the next request's turn without waiting
 /// on anything else first, so a signal sent now lands in that wait. (Whether the slot comes
 /// from the global budget or from the policy's own gap, the wait is stop-aware either way.)
-async fn wait_for_fetched(r: &Rig, n: u64) {
+async fn wait_for_fetched(r: &Rig, n: usize) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let status = std::fs::read(r.out().join("bulk-status.json"))
