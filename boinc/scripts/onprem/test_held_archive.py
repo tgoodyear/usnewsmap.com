@@ -858,7 +858,9 @@ class HeldArchive(unittest.TestCase):
         # so the test stops it then and does not time a short wait out.
         run = self.start_archive("--skip-if-busy", "--lock-wait-mins", "5")
         head = self.wait_for_output(run, "boinc_held_archive_lock_wait")
-        run.send_signal(signal.SIGTERM)
+        # The wait event is printed just before the flock waiter starts, so the whole group is
+        # stopped: a SIGTERM to the script alone could miss a waiter that is not recorded yet.
+        os.killpg(run.pid, signal.SIGTERM)
         second = self.finish(run, head)
         self.assertEqual(second.returncode, 143)
         self.assertNotIn("busy, next slot", second.stdout)
