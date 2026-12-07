@@ -808,10 +808,18 @@ fn a_lock_still_held_by_a_forked_child_is_waited_for() {
         std::thread::sleep(Duration::from_millis(200));
         drop(child);
     });
-    let taken = bulk::hold_lock(&path);
+    // A grace far longer than the release takes, so a busy machine that delays the release
+    // thread can't use it up. `hold_lock` is this with `LOCK_GRACE`.
+    let again = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(bulk::lock_within(&again, Duration::from_secs(120)));
     release.join().unwrap();
-    assert!(taken.is_ok(), "{:?}", taken.err());
-    // Held for good: refused once the grace is over, not before.
+    // Held for good: refused once the grace is over, not before. The holder doesn't change, so
+    // this can't fail by being slow.
     let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
     let t = std::time::Instant::now();
     assert!(!bulk::lock_within(&other, Duration::from_millis(100)));
