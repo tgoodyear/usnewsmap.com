@@ -970,7 +970,8 @@ def handoff_r2_timer(timer):
         return None
     if shown.get("LoadState") == "not-found":
         return "not_installed"
-    if shown.get("LoadState") != "loaded":
+    # A masked timer is installed and deliberately off; systemd reports it as LoadState=masked.
+    if shown.get("LoadState") not in ("loaded", "masked"):
         return None
     if shown.get("ActiveState") == "active" or shown.get("UnitFileState", "").startswith("enabled"):
         return "on"

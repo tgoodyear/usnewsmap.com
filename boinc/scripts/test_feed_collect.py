@@ -1546,6 +1546,7 @@ class CollectionTests(unittest.TestCase):
         shown = {
             "installed and enabled": b"LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n",
             "installed, not enabled": b"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n",
+            "masked": b"LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n",
             "not installed": b"LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
         }
         with tempfile.TemporaryDirectory() as folder:
@@ -1564,6 +1565,7 @@ class CollectionTests(unittest.TestCase):
                     status.write_text(text)
                 self.assertEqual(copy("not installed"), off | {"reason": "timer_not_installed"})
                 self.assertEqual(copy("installed, not enabled"), off | {"reason": "timer_off"})
+                self.assertEqual(copy("masked"), off | {"reason": "timer_off"})
             status.unlink()
             # On: no file is a missing status, and a file is read as before.
             self.assertEqual(copy("installed and enabled")["reason"], "status_missing")
