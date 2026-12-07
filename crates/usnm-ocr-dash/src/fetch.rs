@@ -82,6 +82,11 @@ pub struct FetchStatus {
     /// Pages left for a run that may ask LoC: neither LoC's bucket nor a
     /// mirror had them, and the manifest takes JP2s from nowhere else.
     pub deferred_needs_loc: u64,
+    /// Pages left for a later run because their JP2 was asked of the fetch
+    /// queue (#1413). Absent from a status written with the hand-off off.
+    pub queued_for_fetch: u64,
+    /// Of `fetched_mirror`: scans taken from a file the fetch queue staged.
+    pub fetched_queue: u64,
     pub no_loc: bool,
     pub mirrors: BTreeMap<String, RouteCounts>,
     pub bucket: Option<RouteCounts>,
@@ -1761,6 +1766,8 @@ mod tests {
         let s = f.status.as_ref().unwrap();
         assert_eq!(s.mirrors["wayback"].taken(), 1);
         assert_eq!(s.fetched_mirror, 1);
+        // A status from a run with the hand-off off has neither queue count.
+        assert_eq!((s.queued_for_fetch, s.fetched_queue), (0, 0));
         let q = f.queue(now);
         let names: Vec<(&str, &str, u64, u64)> = q
             .iter()
