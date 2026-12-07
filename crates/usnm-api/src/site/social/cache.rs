@@ -1564,6 +1564,10 @@ mod tests {
         let persistent = || Some((store.clone(), path.to_owned()));
         let service = Service::default();
         let body = image();
+        // Skip the access marker write. It ends in a background existence check
+        // that can finish after the simulated eviction below and stamp the image
+        // as verified again, which would end the wait loop before the republish.
+        service.quota.accessed.insert(path.to_owned(), ()).await;
         service
             .get(path.to_owned(), persistent(), false, async {
                 Ok(body.clone())
@@ -1590,6 +1594,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(store.get(path).await.unwrap().unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn an_image_is_not_advertised_until_its_write_has_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SlowStore {
+            inner: usnm_store::LocalStore::new(dir.path()),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let path = "search-preview/0123456789abcdef/ordered.png";
+        let persistent = || Some((store.clone() as Arc<dyn ObjectStore>, path.to_owned()));
+        let service = Service::default();
+        let body = image();
+        // Keep the access marker's background check out of the way.
+        service.quota.accessed.insert(path.to_owned(), ()).await;
+
+        // First publication: the PNG is neither advertised nor readable while
+        // the write is held, and both hold once it is released.
+        let (got, ()) = tokio::join!(
+            service.get(path.to_owned(), persistent(), false, async {
+                Ok(body.clone())
+            }),
+            async {
+                tokio::time::timeout(STORE_TIMEOUT, store.started.notified())
+                    .await
+                    .unwrap();
+                assert!(!service.is_published(path, persistent()).await);
+                assert!(store.inner.get(path).await.unwrap().is_none());
+                store.release.notify_one();
+            }
+        );
+        got.unwrap();
+        assert!(service.is_published(path, persistent()).await);
+        assert_eq!(store.inner.get(path).await.unwrap().unwrap(), body);
+
+        // Republication after an eviction elsewhere follows the same order.
+        tokio::fs::remove_file(dir.path().join(path)).await.unwrap();
+        service
+            .images
+            .get(path)
+            .await
+            .unwrap()
+            .verified
+            .store(1, Ordering::Release);
+        assert!(!service.is_published(path, persistent()).await);
+        tokio::time::timeout(STORE_TIMEOUT, store.started.notified())
+            .await
+            .unwrap();
+        assert!(!service.is_published(path, persistent()).await);
+        assert!(store.inner.get(path).await.unwrap().is_none());
+        store.release.notify_one();
+        tokio::time::timeout(STORE_TIMEOUT, async {
+            while !service.is_published(path, persistent()).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.inner.get(path).await.unwrap().unwrap(), body);
     }
 
     #[tokio::test]
