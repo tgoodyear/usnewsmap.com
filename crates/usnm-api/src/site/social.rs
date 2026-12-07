@@ -1351,9 +1351,7 @@ mod tests {
                 .await
         );
 
-        store
-            .down
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store.down.store(false, std::sync::atomic::Ordering::SeqCst);
         // A later sharing request retries publication while still serving the PNG.
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !state
