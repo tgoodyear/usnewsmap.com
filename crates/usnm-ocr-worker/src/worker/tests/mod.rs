@@ -180,7 +180,12 @@ impl Engine for JpegOnlyEngine {
     fn can_read(&self, language: &str) -> bool {
         language != "haw"
     }
-    async fn ocr(&self, image: &Path, language: &str, work: &Path) -> Result<EngineOutput, EngineError> {
+    async fn ocr(
+        &self,
+        image: &Path,
+        language: &str,
+        work: &Path,
+    ) -> Result<EngineOutput, EngineError> {
         if std::fs::read(image).unwrap() != b"jpeg" {
             return Err(exited(136));
         }

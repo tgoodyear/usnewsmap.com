@@ -963,8 +963,8 @@ impl Worker {
             (jpeg_fallback, jp2_local_decode),
             seconds_wall,
         ) = tokio::time::timeout_at(deadline.into(), read)
-                .await
-                .map_err(|_| Failure::Abandoned)??;
+            .await
+            .map_err(|_| Failure::Abandoned)??;
         // The stored ALTO is written from the engine's parsed ALTO, and the
         // text is derived from it in reading order (13 §13.4.7), so the two
         // hold the same words. The ALTO names the file read (the IIIF JPEG

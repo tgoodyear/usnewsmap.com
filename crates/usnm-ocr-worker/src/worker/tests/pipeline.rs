@@ -377,7 +377,10 @@ async fn a_jp2_that_crashes_the_engine_is_read_decoded_before_any_loc_fetch() {
     let altos = out.list("alto").await.unwrap();
     let alto = String::from_utf8(out.get(&altos[0]).await.unwrap().unwrap()).unwrap();
     assert!(alto.contains("/93.jp2</fileName>"), "{alto}");
-    assert!(alto.contains(&crate::prefetch::sha256(super::CRASHING_JP2)), "{alto}");
+    assert!(
+        alto.contains(&crate::prefetch::sha256(super::CRASHING_JP2)),
+        "{alto}"
+    );
     assert!(alto.contains("0123"), "{alto}");
     assert_eq!(out.list("pages").await.unwrap().len(), 1);
 }
