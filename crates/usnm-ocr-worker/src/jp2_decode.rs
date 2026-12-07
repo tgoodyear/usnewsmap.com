@@ -12,9 +12,31 @@ use anyhow::{ensure, Context};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder};
 
-/// The most pixels decoded. LoC's scans are under 100 million; the cap keeps a
+/// The most pixels decoded. LoC's scans are under 100 million (the largest in #2134 is
+/// 62 million); at three 8-bit channels this keeps the decoded buffer near 450 MB and stops a
 /// corrupt header from asking for gigabytes.
-const MAX_PIXELS: u64 = 400_000_000;
+const MAX_PIXELS: u64 = 150_000_000;
+
+/// One decode at a time in the process: the buffers are the worker's own memory, outside
+/// the engine container's limit. The permit moves into the blocking task, so a read the page's
+/// deadline cancels still holds it until the decode ends.
+fn gate() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
+
+/// [`to_png`] on a blocking thread, one decode at a time in the process.
+pub async fn to_png_bounded(jp2: bytes::Bytes) -> anyhow::Result<Vec<u8>> {
+    let permit = gate().acquire_owned().await.context("decode gate closed")?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        to_png(&jp2)
+    })
+    .await
+    .context("decoding the JP2: task ended")?
+}
 
 /// `jp2` decoded and written as a PNG: 8-bit grey for a one-channel image,
 /// else 8-bit RGB. An alpha channel is dropped.
@@ -36,23 +58,23 @@ pub fn to_png(jp2: &[u8]) -> anyhow::Result<Vec<u8>> {
     let decoded = image
         .decode(&mut ctx)
         .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
-    let data = decoded.data_u8();
+    let mut data = decoded.data_u8();
     let pixels = w as usize * h as usize;
     ensure!(
         data.len() == pixels * stride,
         "decoded JP2 has {} bytes for {w}x{h} with {stride} channels",
         data.len()
     );
-    let packed: Vec<u8>;
-    let samples: &[u8] = if stride == colors {
-        &data
-    } else {
-        packed = data
-            .chunks_exact(stride)
-            .flat_map(|p| p[..colors].iter().copied())
-            .collect();
-        &packed
-    };
+    if stride != colors {
+        // Drop the alpha channel in place, so no second buffer is held.
+        for i in 0..pixels {
+            for c in 0..colors {
+                data[i * colors + c] = data[i * stride + c];
+            }
+        }
+        data.truncate(pixels * colors);
+    }
+    let samples: &[u8] = &data;
     let kind = if colors == 1 {
         ExtendedColorType::L8
     } else {

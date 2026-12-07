@@ -1097,10 +1097,8 @@ impl Worker {
         run_id: &str,
         trace: &ReadTrace,
     ) -> Result<EngineOutput, String> {
-        let jp2 = scan.bytes.clone();
-        let png = tokio::task::spawn_blocking(move || crate::jp2_decode::to_png(&jp2))
+        let png = crate::jp2_decode::to_png_bounded(scan.bytes.clone())
             .await
-            .map_err(|e| format!("decoding the JP2: {e}"))?
             .map_err(|e| format!("{e:#}"))?;
         let dir = work.join("png");
         tokio::fs::create_dir(&dir)
