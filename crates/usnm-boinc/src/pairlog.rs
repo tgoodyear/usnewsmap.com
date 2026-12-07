@@ -6,7 +6,8 @@
 //! with four results holds far more rows than pairs. Two rules keep the log honest.
 //!
 //! * Writer (`qwen compare`): before a row is appended, [`first_time`] claims the unordered pair
-//!   in a small index next to the log. A pair that is already claimed adds no row. A row that is
+//!   under the rule it was judged by, in a small index next to the log. A pair already claimed
+//!   under that rule adds no row. A row that is
 //!   written carries `pair_key` ([`pair_key`]: the two result names, sorted, joined by `+`).
 //! * Reader ([`PairLog::read`], used by every `summary`): a pair is the unordered pair of result
 //!   names within a job. The first row of a pair in file order is the pair's row and later rows
@@ -34,10 +35,12 @@ fn index_dir(log: &Path) -> PathBuf {
     log.with_file_name(name)
 }
 
-fn index_file(log: &Path, job: &str, a: &str, b: &str) -> PathBuf {
+fn index_file(log: &Path, job: &str, rule: &str, a: &str, b: &str) -> PathBuf {
     let (low, high) = if a <= b { (a, b) } else { (b, a) };
     let digest = Sha256::new()
         .chain_update(job)
+        .chain_update([0])
+        .chain_update(rule)
         .chain_update([0])
         .chain_update(low)
         .chain_update([0])
@@ -50,13 +53,16 @@ fn index_file(log: &Path, job: &str, a: &str, b: &str) -> PathBuf {
     index_dir(log).join(&hex[..2]).join(hex)
 }
 
-/// Whether this is the first time the log is to hold the pair, and if so the pair is claimed.
+/// Whether this is the first time the log is to hold the pair as judged under `rule`, and if so
+/// that is claimed. The rule is part of the claim, so a pair judged again under another rule is
+/// logged once more: the rows of a pair are bounded by the rules it was judged under, not by how
+/// often the validator came back to it, and no verdict is lost when the rule changes.
 /// One `create_new` of an empty file under `<log>.index/<2 hex>/`, so the cost does not depend
 /// on the size of the log, and two validators racing on one pair cannot both win. When the
 /// index cannot be used (a read-only directory, say) the answer is `true`: a repeated row is
 /// harmless to readers, a lost row is not.
-pub fn first_time(log: &Path, job: &str, a: &str, b: &str) -> bool {
-    let file = index_file(log, job, a, b);
+pub fn first_time(log: &Path, job: &str, rule: &str, a: &str, b: &str) -> bool {
+    let file = index_file(log, job, rule, a, b);
     if let Some(dir) = file.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
             eprintln!("pair index {}: {e}; logging the pair", dir.display());
@@ -78,8 +84,8 @@ pub fn first_time(log: &Path, job: &str, a: &str, b: &str) -> bool {
 }
 
 /// Undo a claim of [`first_time`] when the row could not be written, so the next call tries again.
-pub fn release(log: &Path, job: &str, a: &str, b: &str) {
-    let _ = std::fs::remove_file(index_file(log, job, a, b));
+pub fn release(log: &Path, job: &str, rule: &str, a: &str, b: &str) {
+    let _ = std::fs::remove_file(index_file(log, job, rule, a, b));
 }
 
 /// What one unit's rows of a pair log say, with each unordered pair counted once.
@@ -184,13 +190,16 @@ mod tests {
     fn a_pair_is_claimed_once_in_either_order_and_per_job() {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("pairs.jsonl");
-        assert!(first_time(&log, "j1", "r0", "r1"));
-        assert!(!first_time(&log, "j1", "r0", "r1"));
-        assert!(!first_time(&log, "j1", "r1", "r0"));
-        assert!(first_time(&log, "j1", "r0", "r2"));
-        assert!(first_time(&log, "j2", "r0", "r1"));
-        release(&log, "j1", "r0", "r1");
-        assert!(first_time(&log, "j1", "r1", "r0"));
+        assert!(first_time(&log, "j1", "strict-v1", "r0", "r1"));
+        assert!(!first_time(&log, "j1", "strict-v1", "r0", "r1"));
+        assert!(!first_time(&log, "j1", "strict-v1", "r1", "r0"));
+        assert!(first_time(&log, "j1", "strict-v1", "r0", "r2"));
+        assert!(first_time(&log, "j2", "strict-v1", "r0", "r1"));
+        // Another rule is another judgement of the pair, logged once too.
+        assert!(first_time(&log, "j1", "crop-consensus-v2", "r1", "r0"));
+        assert!(!first_time(&log, "j1", "crop-consensus-v2", "r0", "r1"));
+        release(&log, "j1", "strict-v1", "r0", "r1");
+        assert!(first_time(&log, "j1", "strict-v1", "r1", "r0"));
         // The log itself is never read or created by the claim.
         assert!(!log.exists());
     }
@@ -201,8 +210,8 @@ mod tests {
         // A file where the index directory should be.
         std::fs::write(tmp.path().join("pairs.jsonl.index"), "").unwrap();
         let log = tmp.path().join("pairs.jsonl");
-        assert!(first_time(&log, "j1", "r0", "r1"));
-        assert!(first_time(&log, "j1", "r0", "r1"));
+        assert!(first_time(&log, "j1", "strict-v1", "r0", "r1"));
+        assert!(first_time(&log, "j1", "strict-v1", "r0", "r1"));
     }
 
     /// Unit j1 gets a third and a fourth result: the validator logs the old pairs again,
@@ -281,8 +290,8 @@ mod tests {
 
     #[test]
     fn a_later_row_of_a_pair_never_changes_the_count_of_agreeing_units() {
-        // The pair's first row decides; a repeat that agrees (the rule changed between the
-        // calls) is dropped in an old file just as the writer would have skipped it.
+        // The pair's first row decides for the per-unit counts; a later row of the pair (a repeat
+        // in an old file, or the pair judged again under another rule) does not change them.
         let rows = [
             row("j1", "r0", "r1", false, false),
             row("j1", "r1", "r0", true, false),

@@ -541,8 +541,14 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             line["crop_states"] = serde_json::to_value(&judged.crops)?;
         }
         // The validator compares a unit's earlier pairs again, in either order, when a later
-        // result arrives (#1857). A pair the log already holds adds no row.
-        if !crate::pairlog::first_time(log, &job_id, &name_a, &name_b) {
+        // result arrives (#1857). A pair the log already holds under this rule adds no row.
+        // A row without `rule` was judged by the first strict rule.
+        let logged_rule = line
+            .get("rule")
+            .and_then(|v| v.as_str())
+            .unwrap_or("strict-v1")
+            .to_owned();
+        if !crate::pairlog::first_time(log, &job_id, &logged_rule, &name_a, &name_b) {
             return verdict.map_err(|e| anyhow::anyhow!(e));
         }
         // One write, so two validators appending at once cannot interleave a line. A row that
@@ -558,7 +564,7 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
                 .write_all(format!("{line}\n").as_bytes())
         })();
         if let Err(e) = written {
-            crate::pairlog::release(log, &job_id, &name_a, &name_b);
+            crate::pairlog::release(log, &job_id, &logged_rule, &name_a, &name_b);
             return Err(e.into());
         }
     }
@@ -1582,7 +1588,7 @@ pub(crate) mod tests {
             format!("{err}").contains("read by different models"),
             "{err}"
         );
-        // The same pair judged under another rule goes to its own log: one log holds a pair once.
+        // The same pair judged under another rule, kept in its own log here so each holds one row.
         let log2 = tmp.path().join("pairs-consensus.jsonl");
         let states = tmp.path().join("states");
         let err = compare_with(
