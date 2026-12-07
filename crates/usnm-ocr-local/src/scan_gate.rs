@@ -397,7 +397,12 @@ pub(crate) async fn release(
         if let Some(l) = lease {
             l.check()?;
         }
-        enqueue::record_not_sent(curated, &format!("{run}-dropped"), &not_sent_rows).await;
+        // Until these outcomes are stored the pages stay outstanding, and
+        // their awaiting records are the only way a later run settles them:
+        // a failed write stops here, before any file is deleted.
+        enqueue::try_record_not_sent(curated, &format!("{run}-dropped"), &not_sent_rows)
+            .await
+            .context("recording the awaiting pages that won't be sent")?;
     }
     let user = Reason::User.as_str();
     live.sort_by(|a, b| {

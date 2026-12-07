@@ -423,6 +423,23 @@ pub(super) async fn record_not_sent(
     run: &str,
     rest: &[(Queued, OcrMessage)],
 ) -> usize {
+    if let Err(w) = try_record_not_sent(curated, run, rest).await {
+        tracing::error!(
+            error = %format!("{w:#}"),
+            pages = rest.len(),
+            "could not record the pages not sent; they stay outstanding until they time out"
+        );
+    }
+    rest.len()
+}
+
+/// Records pages `not_sent`, and fails if the outcomes aren't written: for a
+/// caller that must keep its own record of the pages until they are.
+pub(super) async fn try_record_not_sent(
+    curated: &dyn ObjectStore,
+    run: &str,
+    rest: &[(Queued, OcrMessage)],
+) -> anyhow::Result<()> {
     let at = Utc::now();
     let rows: Vec<Outcome> = rest
         .iter()
@@ -438,14 +455,8 @@ pub(super) async fn record_not_sent(
             message_sha256: None,
         })
         .collect();
-    if let Err(w) = ledger::write_outcomes(curated, &rows, at, run).await {
-        tracing::error!(
-            error = %format!("{w:#}"),
-            pages = rows.len(),
-            "could not record the pages not sent; they stay outstanding until they time out"
-        );
-    }
-    rows.len()
+    ledger::write_outcomes(curated, &rows, at, run).await?;
+    Ok(())
 }
 
 /// Pages whose ledger rows are written but whose messages were confirmed

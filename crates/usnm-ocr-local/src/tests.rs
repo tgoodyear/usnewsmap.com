@@ -3759,6 +3759,132 @@ async fn scan_gate_counts_pages_released_before_a_failed_put() {
     assert_eq!(take_all(&fx, PRIORITY).await, [key(7)]);
 }
 
+/// A store whose writes of the scan gate's `-dropped` outcomes fail while
+/// `fail` is set. It can delete, so a kept awaiting file was kept on purpose.
+#[derive(Debug)]
+struct FailDroppedOutcomes {
+    inner: Arc<dyn ObjectStore>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl FailDroppedOutcomes {
+    fn check(&self, path: &str) -> Result<(), usnm_store::StoreError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst)
+            && path.starts_with(&format!("{ROOT}/outcomes/"))
+            && path.contains("-dropped")
+        {
+            return Err(usnm_store::StoreError::Io(
+                "injected outcome failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FailDroppedOutcomes {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.check(path)?;
+        self.inner.put_new(path, body, kind).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.check(path)?;
+        self.inner.put(path, body, kind).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_info(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<usnm_store::ObjectInfo>, usnm_store::StoreError> {
+        self.inner.list_info(prefix).await
+    }
+
+    async fn get_if_match(
+        &self,
+        path: &str,
+        etag: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get_if_match(path, etag, max_bytes).await
+    }
+
+    async fn delete_if_match(
+        &self,
+        path: &str,
+        etag: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.delete_if_match(path, etag).await
+    }
+}
+
+#[tokio::test]
+async fn scan_gate_keeps_the_records_of_pages_whose_not_sent_outcome_was_not_stored() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&2)));
+
+    // The controller settled page 5 while it waited, and the write of its
+    // `not_sent` outcome fails.
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    let failing = Arc::new(FailDroppedOutcomes {
+        inner: fx.stores.curated.clone(),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let stores = Stores {
+        curated: failing.clone(),
+        handoff: Some(Arc::clone(&handoff)),
+        ..fx.stores.clone()
+    };
+    let before = awaiting_files(&fx).await;
+    let error = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected outcome failure"),
+        "{error:#}"
+    );
+    // Page 5 still holds its reservation, and its record is kept to settle it.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_some());
+    assert_eq!(awaiting_files(&fx).await, before);
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+
+    // Once the store takes the write, the next run settles 5 and sends 6.
+    failing
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.settled), (1, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
 /// A store that loses the caller's lease as an awaiting record is written.
 #[derive(Debug)]
 struct LoseLeaseOnAwaiting {
