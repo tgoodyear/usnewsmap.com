@@ -1275,10 +1275,22 @@ pub(crate) mod tests {
     fn a_unit_revisited_with_a_third_and_fourth_result_logs_each_pair_once_1857() {
         let tmp = tempfile::tempdir().unwrap();
         let texts = [
-            &[("c01", "one two three four"), ("c02", "five six seven eight")][..],
-            &[("c01", "one two three five"), ("c02", "five six seven eight")],
-            &[("c01", "nine ten eleven twelve"), ("c02", "alpha beta gamma delta")],
-            &[("c01", "one two three four"), ("c02", "five six seven eight")],
+            &[
+                ("c01", "one two three four"),
+                ("c02", "five six seven eight"),
+            ][..],
+            &[
+                ("c01", "one two three five"),
+                ("c02", "five six seven eight"),
+            ],
+            &[
+                ("c01", "nine ten eleven twelve"),
+                ("c02", "alpha beta gamma delta"),
+            ],
+            &[
+                ("c01", "one two three four"),
+                ("c02", "five six seven eight"),
+            ],
         ];
         let r: Vec<Vec<PathBuf>> = ["a", "b", "c", "d"]
             .iter()
@@ -1303,7 +1315,12 @@ pub(crate) mod tests {
         assert_eq!(text.lines().count(), 6, "{text}");
         let keys: BTreeSet<String> = text
             .lines()
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["pair_key"].as_str().unwrap().to_owned())
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["pair_key"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
         assert_eq!(keys.len(), 6);
         // The reader counts the same pairs from these rows and from the repeats the old
@@ -1318,7 +1335,18 @@ pub(crate) mod tests {
     #[test]
     fn a_log_row_that_cannot_be_written_leaves_the_pair_to_the_next_call() {
         let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (write(tmp.path(), "a", &[("c01", "one two three"), ("c02", "four five six")]), write(tmp.path(), "b", &[("c01", "one two three"), ("c02", "four five six")]));
+        let (a, b) = (
+            write(
+                tmp.path(),
+                "a",
+                &[("c01", "one two three"), ("c02", "four five six")],
+            ),
+            write(
+                tmp.path(),
+                "b",
+                &[("c01", "one two three"), ("c02", "four five six")],
+            ),
+        );
         // A directory where the log file should be.
         let log = tmp.path().join("pairs.jsonl");
         std::fs::create_dir(&log).unwrap();

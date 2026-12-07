@@ -259,11 +259,7 @@ mod tests {
             want.0,
             ["r0+r1", "s0+s1", "r0+r2", "r1+r2", "r0+r3", "r1+r3", "r2+r3"]
         );
-        assert!(
-            want.1.contains("| de | 4 | 1 | 6 | 0 | 1 |"),
-            "{}",
-            want.1
-        );
+        assert!(want.1.contains("| de | 4 | 1 | 6 | 0 | 1 |"), "{}", want.1);
         assert!(want.1.contains("|  | 2 | 1 | 1 | 1 | 1 |"), "{}", want.1);
         assert_eq!(answer(&old), want, "old rows only");
         // The writer was deployed part way: old rows, then marked ones, and a pair the old
@@ -275,7 +271,11 @@ mod tests {
             .chain(new[4..].iter().cloned())
             .collect();
         assert_eq!(answer(&mixed), want, "old then new rows");
-        let reversed: Vec<String> = new[..4].iter().cloned().chain(old[5..].iter().cloned()).collect();
+        let reversed: Vec<String> = new[..4]
+            .iter()
+            .cloned()
+            .chain(old[5..].iter().cloned())
+            .collect();
         assert_eq!(answer(&reversed), want, "new then old rows");
     }
 

@@ -8,8 +8,8 @@
 //! pair of a unit once and counts agreement per unit, however the log was
 //! written (`crate::pairlog`).
 use super::{units, JOB_FILE, RESULT_FILE};
-use crate::read;
 use crate::pairlog::PairLog;
+use crate::read;
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 use usnm_ocr_contract::qwen::{Job, ResultManifest, MAX_JOB_JSON, MAX_RESULT_JSON};
 

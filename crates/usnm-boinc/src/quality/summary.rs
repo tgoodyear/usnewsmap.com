@@ -109,7 +109,10 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
                 v["reason"].as_str().unwrap_or(""),
             );
         }
-        let groups = pages.iter().map(|(j, p)| (j.clone(), p.1.clone())).collect();
+        let groups = pages
+            .iter()
+            .map(|(j, p)| (j.clone(), p.1.clone()))
+            .collect();
         out.push_str(&log.units_table("Group", &groups));
     }
     Ok(out)
