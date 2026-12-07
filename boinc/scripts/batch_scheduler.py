@@ -96,7 +96,9 @@ DEFAULT_MAX_GLOBAL_PENDING = 1000
 # counter above this is garbage, not a backlog.
 MAX_STATUS_COUNT = 10_000_000
 # The feeder's shared-memory work slots (shmem_work_items in boinc/project/config.xml.template).
-# With --other-app-budget, every app's unassimilated work, counted in full, stays under it (#1474).
+# With --other-app-budget, every app's unassimilated work, counted in full, stays under it (#1474),
+# or under --global-hard-cap when the operator raises that bound: the feeder holds a window of the
+# unsent results, not all of them, so more work than slots waits in the database.
 FEEDER_SHMEM_SLOTS = 4096
 MAX_STATUS_BYTES = 1024 * 1024
 MAX_FAILURE_OUTPUT_CHARS = 16384
@@ -3231,7 +3233,7 @@ def _select_cohort_entry(mapping, keys, *, allow_single_default=False):
 
 def resolve_watermarks(config, snapshot, status=None, *,
                        low_watermark=None, high_watermark=None, max_global_pending=None,
-                       other_app_budget=None, native_slots=None):
+                       other_app_budget=None, native_slots=None, global_hard_cap=None):
     cohorts = config.get("cohorts") or {}
     app = normalize_cohort_apps(config.get("app", OCR_APP_NAME))
     platform = normalize_cohort_platform(config.get("platform", "all"))
@@ -3315,11 +3317,15 @@ def resolve_watermarks(config, snapshot, status=None, *,
         global_cap = max(DEFAULT_MAX_GLOBAL_PENDING, high_target, config["max_pending"])
     else:
         global_cap = high_target
+    # The hard cap exists only under a budget, which takes other apps' work out of the cap above.
+    require(global_hard_cap is None or other_app_budget is not None,
+            "--global-hard-cap needs --other-app-budget")
+    hard_cap = validate_global_hard_cap(global_hard_cap)
     if other_app_budget is not None:
         # Against a cap set explicitly, as main checks it in a dry run. A budget as large as
         # the cap would leave the cohort no share of it.
         require(explicit_global is not None and type(other_app_budget) is int and
-                0 <= other_app_budget < min(global_cap, FEEDER_SHMEM_SLOTS),
+                0 <= other_app_budget < min(global_cap, hard_cap),
                 "invalid other_app_budget")
 
     return {
@@ -3332,9 +3338,20 @@ def resolve_watermarks(config, snapshot, status=None, *,
         "high_watermark": high_target,
         "max_global_pending": global_cap,
         "other_app_budget": other_app_budget,
-        "global_hard_cap": None if other_app_budget is None else FEEDER_SHMEM_SLOTS,
+        "global_hard_cap": None if other_app_budget is None else hard_cap,
         "cohort_mode": cohort_mode,
     }
+
+
+def validate_global_hard_cap(value):
+    """The bound on every app's unassimilated work under a budget: the feeder's slots unless
+    --global-hard-cap raises it, to at most MAX_GLOBAL_PENDING. It is never lowered below the
+    slots: max_global_pending is the cap to lower."""
+    if value is None:
+        return FEEDER_SHMEM_SLOTS
+    require(type(value) is int and FEEDER_SHMEM_SLOTS <= value <= MAX_GLOBAL_PENDING,
+            f"--global-hard-cap is {FEEDER_SHMEM_SLOTS} to {MAX_GLOBAL_PENDING}")
+    return value
 
 
 def other_app_workunits(snapshot, app):
@@ -3374,7 +3391,8 @@ def counted_pending(info, pending, other):
 
 def global_room(info, pending, other):
     """Room under the global caps, negative past one: max_global_pending for the counted part
-    and, with a budget, the feeder's slots for all of it, every app's work counted in full."""
+    and, with a budget, the hard cap (the feeder's slots unless --global-hard-cap raises it) for
+    all of it, every app's work counted in full."""
     room = info["max_global_pending"] - counted_pending(info, pending, other)
     if info["global_hard_cap"] is not None:
         room = min(room, info["global_hard_cap"] - pending)
@@ -5293,7 +5311,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          resume_native=False, release_spot_hold=None, release_container_hold=None, pair_log=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
          gold_refill_when_empty=False, backlog_refill_when_empty=False, sibling_live=None, sibling_claimed=None,
-         journal_high=None, journal_low=None):
+         journal_high=None, journal_low=None, global_hard_cap=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
     while it is held, after reading every plan's journals, claims (`refresh_sibling_claims`) and
@@ -5302,6 +5320,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
         require(other_app_budget is None, "--other-app-budget is for OCR plans")
+        require(global_hard_cap is None, "--global-hard-cap is for OCR plans")
         return surya_tick(config, state, transport, persist, now, drain=drain,
                           low_watermark=low_watermark, high_watermark=high_watermark,
                           server_status=server_status)
@@ -5613,7 +5632,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             caps = resolve_watermarks(config, snapshot, gold_status, low_watermark=low_watermark,
                                       high_watermark=high_watermark,
                                       max_global_pending=max_global_pending,
-                                      other_app_budget=other_app_budget, native_slots=native_slots)
+                                      other_app_budget=other_app_budget, native_slots=native_slots,
+                                      global_hard_cap=global_hard_cap)
             uncollected, missing = retained_backlog(config, records, owned, selected, pending_jobs, conflicts)
             in_flight = max(snapshot["pending_workunits"], ocr_workunit_counts(snapshot, pending_jobs)[0])
             if gold_demand is None:
@@ -5857,7 +5877,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         config, snapshot, status,
         low_watermark=low_watermark, high_watermark=high_watermark,
         max_global_pending=max_global_pending, other_app_budget=other_app_budget,
-        native_slots=native_slots,
+        native_slots=native_slots, global_hard_cap=global_hard_cap,
     )
     ocr_app = cohort_info["app"]
     active_hosts = cohort_info["active_hosts"]
@@ -6632,6 +6652,11 @@ def run_main(argv=None):
                              "--max-global-pending (needed, and above it), and hold all apps' work to the "
                              f"feeder's {FEEDER_SHMEM_SLOTS} slots (#1474); needs the server's per-app "
                              "inventory counts to take effect")
+    parser.add_argument("--global-hard-cap", type=int, default=None,
+                        help="with --other-app-budget: hold all apps' unassimilated workunits, counted in "
+                             f"full, to this many and not to the feeder's {FEEDER_SHMEM_SLOTS} slots "
+                             f"({FEEDER_SHMEM_SLOTS} to {MAX_GLOBAL_PENDING}); work past the slots waits in the "
+                             "database until the feeder reaches it")
     parser.add_argument("--server-status-url", default=None,
                         help="optional https server_status.php?xml=1 URL for per-app queue counts")
     parser.add_argument("--server-status-file", type=Path, default=None,
@@ -6741,8 +6766,13 @@ def run_main(argv=None):
             # As the tick checks it, so a dry run catches it: below a cap set explicitly.
             cap = (args.max_global_pending if args.max_global_pending is not None
                    else config.get("max_global_pending"))
-            require(cap is not None and 0 <= args.other_app_budget < min(cap, FEEDER_SHMEM_SLOTS),
+            require(cap is not None and 0 <= args.other_app_budget
+                    < min(cap, validate_global_hard_cap(args.global_hard_cap)),
                     "invalid other_app_budget")
+        if args.global_hard_cap is not None:
+            require(config.get("app") != SURYA_APP_NAME, "--global-hard-cap is for OCR plans")
+            require(args.other_app_budget is not None, "--global-hard-cap needs --other-app-budget")
+            validate_global_hard_cap(args.global_hard_cap)
         if args.server_status_url is not None:
             _validate_status_url(args.server_status_url)
         if args.claim_language:
@@ -6819,6 +6849,8 @@ def run_main(argv=None):
                 )
             if args.other_app_budget is not None:
                 plan_event["other_app_budget"] = args.other_app_budget
+            if args.global_hard_cap is not None:
+                plan_event["global_hard_cap"] = args.global_hard_cap
             if config.get("claim_languages"):
                 plan_event["claim_languages"] = [language for language in config["claim_languages"] + args.claim_language
                                                  if language not in args.skip_claim_language]
@@ -6891,6 +6923,8 @@ def run_main(argv=None):
                 tick_kwargs["journal_low"] = args.journal_low_mark
             if args.other_app_budget is not None:
                 tick_kwargs["other_app_budget"] = args.other_app_budget
+            if args.global_hard_cap is not None:
+                tick_kwargs["global_hard_cap"] = args.global_hard_cap
             admission = None
             if args.plan_scope:
                 priority = (config.get("plan") in args.admission_priority_plan if args.admission_priority_plan

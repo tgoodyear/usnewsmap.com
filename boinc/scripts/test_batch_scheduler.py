@@ -7168,6 +7168,38 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                 ]), 0)
             self.assertEqual(mock_tick.call_args.kwargs["max_global_pending"], 800)
             self.assertEqual(mock_tick.call_args.kwargs["other_app_budget"], 500)
+            self.assertNotIn("global_hard_cap", mock_tick.call_args.kwargs)
+
+            # --global-hard-cap (the bound under a budget) shows in a dry run, reaches the tick, and
+            # is refused without a budget or outside its range.
+            out = io.StringIO()
+            hard = ["--low-watermark", "1", "--high-watermark", "4", "--max-global-pending", "9000",
+                    "--other-app-budget", "4500", "--global-hard-cap", "12000"]
+            with patch.object(batch.subprocess, "run", side_effect=AssertionError("offline")), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(batch.main(["--config", str(cfg_path), "--state-dir", str(directory), *hard]), 0)
+            self.assertEqual(json.loads(out.getvalue())["global_hard_cap"], 12000)
+            with patch.object(batch.Transport, "lock", return_value=contextlib.nullcontext()), \
+                    patch.object(batch, "tick", return_value={"event": "boinc_batch_tick"}) as mock_tick, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(batch.main([
+                    "--config", str(cfg_path), "--state-dir", str(directory), "--apply", *hard,
+                    "--server-status-file", str(status_path)]), 0)
+            self.assertEqual(mock_tick.call_args.kwargs["global_hard_cap"], 12000)
+            for flags, error in (
+                    (["--max-global-pending", "9000", "--global-hard-cap", "12000"],
+                     "--global-hard-cap needs --other-app-budget"),
+                    (["--max-global-pending", "800", "--other-app-budget", "500", "--global-hard-cap", "4095"],
+                     f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
+                    (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap", "100001"],
+                     f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
+                    (["--max-global-pending", "9000", "--other-app-budget", "4500"],
+                     "invalid other_app_budget")):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(batch.main([
+                        "--config", str(cfg_path), "--state-dir", str(directory), *flags]), 1)
+                self.assertEqual(json.loads(err.getvalue())["error"], error)
             transport_arg = mock_tick.call_args.args[2]
             with contextlib.redirect_stderr(io.StringIO()):  # its timings report the status phase
                 self.assertEqual(transport_arg.server_status()["apps"]["usnm_qwen"]["unsent"], 456)
@@ -7301,6 +7333,36 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
             self.assertEqual(at_bound["backpressure_reason"], "global_hard_cap")
             self.assertEqual(at_bound["alerts"][0]["blocked_by"], "global_hard_cap")
             self.assertEqual(len(self.fake.jobs), 1)
+
+    def test_global_hard_cap_raises_the_feeder_bound_under_a_budget(self):
+        # --global-hard-cap: all apps' work may pass the feeder's slots, up to the operator's bound.
+        self.fake.other = batch.FEEDER_SHMEM_SLOTS + 500
+        xml = status_xml(ocr_unsent=0, ocr_in_progress=0, qwen_unsent=self.fake.other,
+                         quality_unsent=0, quality_in_progress=0, train_unsent=0)
+        caps = {"low_watermark": 1, "high_watermark": 4, "other_app_budget": 1000,
+                "max_global_pending": 3000, "server_status": xml}
+        held = self.tick(**caps)
+        self.assertEqual((held["global_hard_cap"], held["backpressure_reason"]),
+                         (batch.FEEDER_SHMEM_SLOTS, "global_hard_cap"))
+        self.assertEqual(len(self.fake.jobs), 0)
+        raised = self.tick(**caps, global_hard_cap=batch.FEEDER_SHMEM_SLOTS + 501)
+        self.assertEqual(raised["global_hard_cap"], batch.FEEDER_SHMEM_SLOTS + 501)
+        self.assertEqual(len(self.fake.jobs), 1)  # one unit of room under the raised bound
+        at_bound = self.tick(**caps, global_hard_cap=batch.FEEDER_SHMEM_SLOTS + 501)
+        self.assertEqual(at_bound["backpressure_reason"], "global_hard_cap")
+        self.assertEqual(len(self.fake.jobs), 1)
+        # Only with a budget, never below the slots, never above the largest cap.
+        for bad in (batch.FEEDER_SHMEM_SLOTS - 1, batch.MAX_GLOBAL_PENDING + 1, True, "5000"):
+            with self.assertRaisesRegex(ValueError, "--global-hard-cap is"):
+                self.tick(**caps, global_hard_cap=bad)
+        with self.assertRaisesRegex(ValueError, "needs --other-app-budget"):
+            self.tick(low_watermark=1, high_watermark=4, max_global_pending=3000, server_status=xml,
+                      global_hard_cap=5000)
+        # A budget is checked against the raised bound and the cap, whichever is lower.
+        with self.assertRaisesRegex(ValueError, "other_app_budget"):
+            self.tick(**{**caps, "other_app_budget": 5000, "max_global_pending": 9000},
+                      global_hard_cap=5000)
+        self.tick(**{**caps, "other_app_budget": 4999, "max_global_pending": 9000}, global_hard_cap=5000)
 
     def test_under_a_budget_the_budgeted_share_and_ocr_work_still_fill_the_cap(self):
         self.fake.other = 1800
@@ -7605,6 +7667,8 @@ class SuryaPlanTests(unittest.TestCase):
         # Surya's tick doesn't use the global cap, so a budget there would be silently ignored.
         with self.assertRaisesRegex(ValueError, "OCR plans"):
             self.tick(0, max_global_pending=2000, other_app_budget=500)
+        with self.assertRaisesRegex(ValueError, "--global-hard-cap is for OCR plans"):
+            self.tick(0, max_global_pending=2000, global_hard_cap=5000)
         directory = Path(__file__).parent.resolve() / (".surya-config-" + uuid.uuid4().hex)
         directory.mkdir()
         try:
