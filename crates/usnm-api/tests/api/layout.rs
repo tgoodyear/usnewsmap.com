@@ -246,6 +246,10 @@ async fn the_etag_answers_a_conditional_request_with_a_304() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["source"], "ours");
     assert_eq!(body["units"], "image_px");
+    // The previous body revision's ETag gets the body too.
+    let old = format!("\"node1.{STAMP}.{VERSION}.l2\"");
+    let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&old)).await;
+    assert_eq!(status, StatusCode::OK);
     // Another file's ETag gets the body.
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some("\"node1.other\"")).await;
     assert_eq!(status, StatusCode::OK);
