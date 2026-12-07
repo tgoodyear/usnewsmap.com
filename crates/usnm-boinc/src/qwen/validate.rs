@@ -1298,7 +1298,7 @@ pub(crate) mod tests {
             .map(|(tag, t)| write(tmp.path(), tag, t))
             .collect();
         let log = tmp.path().join("pairs.jsonl");
-        let mut judge = |i: usize, j: usize| compare(&r[i], &r[j], 0.7, Some(&log), None).is_ok();
+        let judge = |i: usize, j: usize| compare(&r[i], &r[j], 0.7, Some(&log), None).is_ok();
         // The stock validator's history: a pair, then each later result against the earlier
         // ones, with the earlier pairs compared again in either order.
         judge(0, 1);
