@@ -30,6 +30,7 @@ use usnm_store::queue::{Queue, BULK, PRIORITY};
 use usnm_store::ObjectStore;
 
 use super::ledger::{self, Ledger, Queued, DEAD_LETTERED};
+use super::scan_gate::{self, ScanGate};
 use super::{run_id, ROOT};
 use crate::ocr_damage::{self, StoredScore};
 
@@ -89,6 +90,7 @@ mod cache_tests {
                 deadline: Some(Instant::now() + std::time::Duration::from_millis(10)),
                 ..QueuePolicy::default()
             },
+            &ScanGate::Unavailable(String::new()),
         )
         .await
         .unwrap();
@@ -244,9 +246,17 @@ mod cache_tests {
         store
             .stall_b
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let paused = enqueue_with_policy(&state, &store, &store, &queue, &options, None, policy)
-            .await
-            .unwrap();
+        let gate = ScanGate::for_pages(rows[..10].iter().flat_map(|row| {
+            [
+                ("nbu_a", row.doc_id.as_str()),
+                ("nbu_b", row.doc_id.as_str()),
+            ]
+        }));
+        let paused = enqueue_with_policy(
+            &state, &store, &store, &queue, &options, None, policy, &gate,
+        )
+        .await
+        .unwrap();
         assert!(paused.paused);
         assert_eq!(paused.queued, 0);
         let checkpoint = format!("{ROOT}/requests/{day}/lookup.json");
@@ -272,6 +282,7 @@ mod cache_tests {
                 deadline: None,
                 ..policy
             },
+            &gate,
         )
         .await
         .unwrap();
@@ -341,6 +352,37 @@ pub(super) struct SendContext<'a> {
     pub(super) now: DateTime<Utc>,
     pub(super) private_pages: bool,
     pub(super) deadline: Option<Instant>,
+    /// Only pages whose scans are held are sent ([`scan_gate`]).
+    pub(super) gate: &'a ScanGate,
+    /// Pages confirmed unsent (after the deadline, a lost lock or a failed
+    /// put) keep their new ledger rows and get awaiting records, instead of
+    /// being recorded `not_sent`: the scan gate's release sets this, so a
+    /// page it couldn't send waits for the next run rather than being lost.
+    pub(super) unsent_wait: bool,
+    /// Which pages the seeder queued, by doc_id: their awaiting records say
+    /// so ([`scan_gate::Awaiting::seeded`]).
+    pub(super) seeded: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+/// [`SendContext::seeded`] for callers other than the seeder.
+pub(super) fn not_seeded(_: &str) -> bool {
+    false
+}
+
+/// Count the pages a dry run would leave waiting for their scans, and
+/// return how many it would send.
+fn dry_run_gate(gate: &ScanGate, out: &[(Queued, OcrMessage)], report: &mut QueueReport) -> usize {
+    let held = out
+        .iter()
+        .filter(|(q, _)| gate.held(&q.batch, &q.doc_id))
+        .count();
+    if out.len() > held {
+        *report
+            .skipped
+            .entry(scan_gate::AWAITING_SCAN.to_owned())
+            .or_default() += out.len() - held;
+    }
+    held
 }
 
 pub(super) struct HitRequestBatch {
@@ -376,11 +418,28 @@ pub fn message_language(detected: Option<&str>, title_languages: &[String]) -> O
 
 /// Record pages whose ledger rows are written but whose messages were
 /// never put, so they aren't outstanding; returns how many.
-async fn record_not_sent(
+pub(super) async fn record_not_sent(
     curated: &dyn ObjectStore,
     run: &str,
     rest: &[(Queued, OcrMessage)],
 ) -> usize {
+    if let Err(w) = try_record_not_sent(curated, run, rest).await {
+        tracing::error!(
+            error = %format!("{w:#}"),
+            pages = rest.len(),
+            "could not record the pages not sent; they stay outstanding until they time out"
+        );
+    }
+    rest.len()
+}
+
+/// Records pages `not_sent`, and fails if the outcomes aren't written: for a
+/// caller that must keep its own record of the pages until they are.
+pub(super) async fn try_record_not_sent(
+    curated: &dyn ObjectStore,
+    run: &str,
+    rest: &[(Queued, OcrMessage)],
+) -> anyhow::Result<()> {
     let at = Utc::now();
     let rows: Vec<Outcome> = rest
         .iter()
@@ -396,18 +455,46 @@ async fn record_not_sent(
             message_sha256: None,
         })
         .collect();
-    if let Err(w) = ledger::write_outcomes(curated, &rows, at, run).await {
-        tracing::error!(
-            error = %format!("{w:#}"),
-            pages = rows.len(),
-            "could not record the pages not sent; they stay outstanding until they time out"
-        );
+    ledger::write_outcomes(curated, &rows, at, run).await?;
+    Ok(())
+}
+
+/// Pages whose ledger rows are written but whose messages were confirmed
+/// never put: recorded `not_sent`, or with [`SendContext::unsent_wait`]
+/// left outstanding with an awaiting record, so the scan gate's release
+/// sends them later. If that record can't be written they are recorded
+/// `not_sent` after all. Returns how many.
+async fn unsent(
+    curated: &dyn ObjectStore,
+    context: &SendContext<'_>,
+    rest: &[(Queued, OcrMessage)],
+) -> usize {
+    if rest.is_empty() {
+        return 0;
     }
-    rows.len()
+    if context.unsent_wait {
+        let records: Vec<scan_gate::Awaiting> = rest
+            .iter()
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m, (context.seeded)(&q.doc_id)))
+            .collect();
+        let run = format!("{}-unsent", context.run);
+        match scan_gate::write_awaiting(curated, &records, context.now, &run).await {
+            Ok(_) => return rest.len(),
+            Err(e) => tracing::error!(
+                error = %format!("{e:#}"),
+                pages = rest.len(),
+                "scan gate: could not keep unsent pages waiting; recording them as not sent"
+            ),
+        }
+    }
+    record_not_sent(curated, context.run, rest).await
 }
 
 /// Send messages after writing their ledger rows, checking the lock (when
-/// held) before the write and before each put.
+/// held) before the write and before each put. This is the one place pages
+/// go on the work queues, so the scan gate is here: a page whose scan isn't
+/// held gets its ledger row and an awaiting record, and no message
+/// (`skipped.awaiting_scan`); `ocr-sync` sends it once it is held.
 pub(super) async fn send_all(
     curated: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
@@ -423,15 +510,42 @@ pub(super) async fn send_all(
         l.check()?;
     }
     let rows: Vec<Queued> = batch.iter().map(|(q, _)| q.clone()).collect();
+    let (batch, awaiting): (Vec<_>, Vec<_>) = batch
+        .into_iter()
+        .partition(|(q, _)| context.gate.held(&q.batch, &q.doc_id));
+    if !awaiting.is_empty() {
+        // The awaiting records go first: if the ledger write then fails they
+        // match no row, and the release drops them.
+        let records: Vec<scan_gate::Awaiting> = awaiting
+            .iter()
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m, (context.seeded)(&q.doc_id)))
+            .collect();
+        scan_gate::write_awaiting(curated, &records, context.now, context.run).await?;
+        // That upload can outlast the lease, and a batch that is all awaiting
+        // reaches no later check. A replacement sync may already have dropped
+        // these records, so no ledger row is written without the lock.
+        if let Some(l) = context.lease {
+            l.check()?;
+        }
+        *report
+            .skipped
+            .entry(scan_gate::AWAITING_SCAN.to_owned())
+            .or_default() += awaiting.len();
+        tracing::info!(
+            awaiting = awaiting.len(),
+            held = batch.len(),
+            "scan gate: pages without a held scan wait under ocr-local/awaiting/"
+        );
+    }
     report.ledger = ledger::write_queued(curated, &rows, context.now, context.run).await?;
     for (i, (q, m)) in batch.iter().enumerate() {
         if context.deadline.is_some_and(|d| Instant::now() >= d) {
-            record_not_sent(curated, context.run, &batch[i..]).await;
+            unsent(curated, &context, &batch[i..]).await;
             report.paused = true;
             return Ok(());
         }
         if let Some(Err(e)) = context.lease.map(Lease::check) {
-            let n = record_not_sent(curated, context.run, &batch[i..]).await;
+            let n = unsent(curated, &context, &batch[i..]).await;
             return Err(e.context(format!("{n} pages recorded as not sent")));
         }
         let encoded = m.encode();
@@ -442,7 +556,7 @@ pub(super) async fn send_all(
                 Err(_) => {
                     // A timed-out send is ambiguous; only later messages are
                     // confirmed unsent and may safely release their cap charge.
-                    record_not_sent(curated, context.run, &batch[i + 1..]).await;
+                    unsent(curated, &context, &batch[i + 1..]).await;
                     report.paused = true;
                     return Ok(());
                 }
@@ -452,7 +566,7 @@ pub(super) async fn send_all(
         };
         if let Err(e) = send {
             // The pages after this one never went out: not outstanding.
-            let n = record_not_sent(curated, context.run, &batch[i + 1..]).await;
+            let n = unsent(curated, &context, &batch[i + 1..]).await;
             let page = if context.private_pages {
                 "a user-requested page"
             } else {
@@ -592,10 +706,11 @@ pub async fn enqueue(
     reference: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref()).await;
+    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
     release(state, &owner, lease, result).await
 }
 
@@ -606,6 +721,7 @@ async fn enqueue_locked(
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     enqueue_with_policy(
         state,
@@ -615,6 +731,7 @@ async fn enqueue_locked(
         opts,
         lease,
         QueuePolicy::default(),
+        gate,
     )
     .await
 }
@@ -638,6 +755,7 @@ pub(super) async fn enqueue_hit_requests(
     queue: &Arc<dyn Queue>,
     lease: &Lease,
     requests: HitRequestBatch,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let opts = EnqueueOptions {
         pages: requests.pages,
@@ -662,10 +780,12 @@ pub(super) async fn enqueue_hit_requests(
             private_pages: true,
             deadline: requests.deadline,
         },
+        gate,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_with_policy(
     state: &State,
     curated: &dyn ObjectStore,
@@ -674,6 +794,7 @@ async fn enqueue_with_policy(
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
     policy: QueuePolicy,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     if opts.pages.len() > MAX_PAGES {
         bail!(
@@ -853,8 +974,8 @@ async fn enqueue_with_policy(
         }
     }
     if opts.dry_run {
-        report.queued = out.len();
-        tracing::info!(would_queue = out.len(), skipped = ?report.skipped, "ocr-enqueue dry run");
+        report.queued = dry_run_gate(gate, &out, &mut report);
+        tracing::info!(would_queue = report.queued, skipped = ?report.skipped, "ocr-enqueue dry run");
         return Ok(report);
     }
     if !out.is_empty() {
@@ -867,6 +988,9 @@ async fn enqueue_with_policy(
                 now,
                 private_pages: policy.private_pages,
                 deadline: policy.deadline,
+                gate,
+                unsent_wait: false,
+                seeded: &not_seeded,
             },
             out,
             &mut report,
@@ -935,10 +1059,11 @@ pub async fn requeue(
     reference: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     opts: &RequeueOptions,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = requeue_locked(state, curated, reference, queue, opts, lease.as_ref()).await;
+    let result = requeue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
     release(state, &owner, lease, result).await
 }
 
@@ -949,6 +1074,7 @@ async fn requeue_locked(
     queue: &Arc<dyn Queue>,
     opts: &RequeueOptions,
     lease: Option<&Lease>,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     const CAUSES: [&str; 4] = ["dequeue_count", "invalid", "permanent", "unroutable"];
     if !CAUSES.contains(&opts.cause.as_str()) {
@@ -1065,8 +1191,8 @@ async fn requeue_locked(
         ));
     }
     if opts.dry_run {
-        report.queued = out.len();
-        tracing::info!(would_queue = out.len(), skipped = ?report.skipped, "ocr-requeue dry run");
+        report.queued = dry_run_gate(gate, &out, &mut report);
+        tracing::info!(would_queue = report.queued, skipped = ?report.skipped, "ocr-requeue dry run");
         return Ok(report);
     }
     if !out.is_empty() {
@@ -1079,6 +1205,9 @@ async fn requeue_locked(
                 now,
                 private_pages: false,
                 deadline: None,
+                gate,
+                unsent_wait: false,
+                seeded: &not_seeded,
             },
             out,
             &mut report,

@@ -38,6 +38,7 @@ use super::checks::{self, Context as CheckContext, PartName, Reject};
 use super::ledger::{self, Outcome, DEAD_LETTERED, IMPORTED};
 use super::pages::{self, Imported, Scores};
 use super::quarantine::{self, Item};
+use super::scan_gate::ScanGate;
 use super::{
     alto_path, deadletter_path, import_path, pages_path, run_id, runs_path, ROOT, STATUS_PATH,
 };
@@ -129,6 +130,9 @@ pub struct Counts {
     /// Pages queued from user hit results.
     #[serde(default)]
     pub user_requests_queued: u64,
+    /// Awaiting pages sent once their scans were held ([`super::scan_gate`]).
+    #[serde(default)]
+    pub awaiting_released: u64,
 }
 
 impl Counts {
@@ -149,6 +153,7 @@ impl Counts {
         self.cleaned += other.cleaned;
         self.changed += other.changed;
         self.user_requests_queued += other.user_requests_queued;
+        self.awaiting_released += other.awaiting_released;
     }
 }
 
@@ -171,6 +176,9 @@ pub struct Status {
     /// The run's seeding, when a plan is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<super::seed::SeedReport>,
+    /// The run's check of pages waiting for their scans, when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_gate: Option<super::scan_gate::ReleaseReport>,
 }
 
 /// One source the run consumed (imported, or moved to quarantine).
@@ -291,6 +299,12 @@ impl Lease {
     pub(super) fn check(&self) -> anyhow::Result<()> {
         drop(Self::valid_until(&self.lost, &self.until)?);
         Ok(())
+    }
+
+    /// The flag a failed renewal sets, for tests that lose the lease on cue.
+    #[cfg(test)]
+    pub(super) fn lost_flag(&self) -> Arc<AtomicBool> {
+        self.lost.clone()
     }
 
     fn valid_until<'a>(
@@ -831,6 +845,19 @@ async fn run_locked(
         .await?;
     }
 
+    // The scan gate: only pages whose scans are held go on the queues.
+    // Read once for hit requests, the awaiting pages and the seeder.
+    let awaiting_files = !stores
+        .curated
+        .list(&format!("{}/awaiting", super::ROOT))
+        .await?
+        .is_empty();
+    let gate = if stores.requests.is_some() || opts.seed.on() || awaiting_files {
+        ScanGate::load(state, Some(stores.out.as_ref()), &opts.seed.manifest).await
+    } else {
+        ScanGate::Unavailable("not read: nothing to queue".into())
+    };
+
     // Hit requests, after imports so the ledger skips pages just imported.
     let mut request_error = None;
     if let Some(requests) = &stores.requests {
@@ -843,6 +870,7 @@ async fn run_locked(
                     curated: stores.curated.as_ref(),
                     reference: stores.reference.as_ref(),
                     queue: &stores.queue,
+                    gate: &gate,
                 },
                 lease,
                 super::requests::Options {
@@ -865,6 +893,62 @@ async fn run_locked(
         }
     }
 
+    // Pages waiting for their scans, after hit requests (a page asked for
+    // now waits at least a run) and before seeding, which fills what is
+    // left of the window.
+    let mut release_error = None;
+    let mut released = None;
+    // Whether a release ran: one that failed may still have written rows
+    // and outcomes, so the ledger is read again for the status either way.
+    let mut release_ran = false;
+    if awaiting_files {
+        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            tracing::info!(
+                "max runtime reached; pages waiting for their scans wait for the next run"
+            );
+        } else if !gate.is_known() {
+            tracing::error!(
+                "scan gate: no fetched list; pages waiting for their scans stay waiting"
+            );
+        } else {
+            release_ran = true;
+            let published: HashMap<String, u16> = batches
+                .iter()
+                .map(|(name, b)| (name.clone(), b.curated.version))
+                .collect();
+            let mut r = super::scan_gate::ReleaseReport::default();
+            let result = super::scan_gate::release(
+                stores.curated.as_ref(),
+                &stores.queue,
+                &gate,
+                super::scan_gate::ReleaseOptions {
+                    handoff: stores.handoff.as_deref(),
+                    published: &published,
+                    frozen: opts.seed.frozen.as_deref(),
+                    max: super::scan_gate::MAX_RELEASE,
+                },
+                Some(lease),
+                opts.deadline,
+                &mut r,
+            )
+            .await;
+            // Pages sent before a failure count too: their old records
+            // are superseded and won't be released (or counted) again.
+            counts.awaiting_released += r.released;
+            released = Some(r);
+            match result {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::error!(
+                        error = %format!("{e:#}"),
+                        "releasing pages waiting for their scans failed"
+                    );
+                    release_error = Some(e);
+                }
+            }
+        }
+    }
+
     // Seeding follows hit requests so the priority queue sees user demand first.
     let seeded = if !opts.seed.on() {
         None
@@ -884,6 +968,7 @@ async fn run_locked(
             out: Some(stores.out.as_ref()),
             american_stories: opts.american_stories.as_deref(),
             handoff: stores.handoff.as_deref(),
+            gate: Some(&gate),
         };
         Some(super::seed::seed(state, &seed_stores, &seed_opts, Some(lease)).await)
     };
@@ -918,9 +1003,10 @@ async fn run_locked(
         totals,
         queues,
         outstanding: {
-            // Requests and seeding may have written queued rows: reread even
-            // when seeding is disabled or only some messages were sent.
-            let reread = if seeded.is_some() || stores.requests.is_some() {
+            // Requests, seeding and releases may have written queued rows and
+            // outcomes: reread even when seeding is disabled, only some
+            // messages were sent, or a release failed partway.
+            let reread = if seeded.is_some() || stores.requests.is_some() || release_ran {
                 match ledger::load(stores.curated.as_ref()).await {
                     Ok(l) => Some(l),
                     Err(e) => {
@@ -943,6 +1029,7 @@ async fn run_locked(
         parts_left: left.len() as u64,
         oldest_age_s,
         seed: seeded.as_ref().and_then(|r| r.as_ref().ok()).cloned(),
+        scan_gate: released,
     };
     stores
         .reference
@@ -962,6 +1049,7 @@ async fn run_locked(
         cleaned = c.cleaned,
         changed = c.changed,
         user_requests_queued = c.user_requests_queued,
+        awaiting_released = c.awaiting_released,
         parts_seen = total_parts,
         parts_left = status.parts_left,
         oldest_age_s,
@@ -973,6 +1061,12 @@ async fn run_locked(
             tracing::error!(error = %format!("{seed_error:#}"), "bulk seeding also failed");
         }
         return Err(e.context("processing OCR hit requests"));
+    }
+    if let Some(e) = release_error {
+        if let Some(Err(seed_error)) = &seeded {
+            tracing::error!(error = %format!("{seed_error:#}"), "bulk seeding also failed");
+        }
+        return Err(e);
     }
     if let Some(Err(e)) = seeded {
         return Err(e.context("seeding ocr-bulk"));

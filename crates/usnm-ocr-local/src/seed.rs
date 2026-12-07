@@ -97,6 +97,7 @@ use usnm_store::ObjectStore;
 use super::enqueue::{self, message_language, QueueReport, MAX_PAGES};
 use super::held_pages::{self, HeldPages};
 use super::ledger::{self, Ledger, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, UNROUTABLE};
+use super::scan_gate::{self, ScanGate};
 use super::supersession;
 use super::sync::Lease;
 use super::{run_id, ROOT};
@@ -749,7 +750,7 @@ pub fn unroutable_wait_hours(cycles: u32) -> i64 {
 
 /// Whether a page counts against the window now: outstanding, bulk, not
 /// waiting out an `unroutable` dead letter, and not timed out.
-fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
+pub(crate) fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
     if q.reason != Reason::Bulk.as_str() || ledger.outstanding(&q.doc_id).is_none() {
         return false;
     }
@@ -762,7 +763,7 @@ fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
 }
 
 /// The pages the controller has settled (#1754), as this run could read them.
-enum Settled {
+pub(crate) enum Settled {
     /// No hand-off store was given.
     Off,
     Known(HeldPages),
@@ -771,7 +772,7 @@ enum Settled {
 }
 
 impl Settled {
-    async fn load(handoff: Option<&dyn ObjectStore>) -> Self {
+    pub(crate) async fn load(handoff: Option<&dyn ObjectStore>) -> Self {
         let Some(handoff) = handoff else {
             return Self::Off;
         };
@@ -787,7 +788,7 @@ impl Settled {
         }
     }
 
-    fn has(&self, doc_id: &str) -> bool {
+    pub(crate) fn has(&self, doc_id: &str) -> bool {
         matches!(self, Self::Known(pages) if pages.contains_key(doc_id))
     }
 }
@@ -1192,6 +1193,9 @@ pub struct Stores<'a> {
     /// The exchange account's `boinc-handoff`, for the controller's held-pages lists
     /// (#1754). Only `scheduler/held-pages/` is read. `None`: no page is treated as settled.
     pub handoff: Option<&'a dyn ObjectStore>,
+    /// Which pages' scans are held; `None`: read the newest fetched list
+    /// from `out` (none there, or no `out`: no page is sent, all wait).
+    pub gate: Option<&'a ScanGate>,
 }
 
 /// `usnm-ingest ocr-seed`: one seeding run, under the `ocr-sync` lock
@@ -1824,7 +1828,20 @@ pub(super) async fn seed(
         }
     }
 
+    // The scan gate (`scan_gate`): pages whose scans aren't held get their
+    // ledger rows but wait for their scans (`skipped.awaiting_scan`).
+    let loaded = match stores.gate {
+        Some(_) => None,
+        None if out.is_empty() => Some(ScanGate::Unavailable(String::new())),
+        None => Some(ScanGate::load(state, stores.out, &opts.manifest).await),
+    };
+    let gate = stores.gate.or(loaded.as_ref()).context("scan gate")?;
     if opts.dry_run {
+        let awaiting = out
+            .iter()
+            .filter(|(q, _)| !gate.held(&q.batch, &q.doc_id))
+            .count() as u64;
+        skip(&mut report, scan_gate::AWAITING_SCAN, awaiting);
         tracing::info!(
             plan = opts.plan,
             would_queue = report.queued,
@@ -1847,12 +1864,22 @@ pub(super) async fn seed(
                 now,
                 private_pages: false,
                 deadline: None,
+                gate,
+                unsent_wait: false,
+                seeded: &|_| true,
             },
             out,
             &mut qr,
         )
         .await?;
         report.ledger = qr.ledger;
+        skip(
+            &mut report,
+            scan_gate::AWAITING_SCAN,
+            qr.skipped
+                .get(scan_gate::AWAITING_SCAN)
+                .map_or(0, |&n| n as u64),
+        );
     }
     if !done_now.is_empty() {
         if let Some(l) = lease {

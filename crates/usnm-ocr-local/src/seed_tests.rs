@@ -110,6 +110,24 @@ async fn fixture() -> Fx {
         ("dd_jpn", JPN, vec![page("dd_jpn", JPN, 9, 1, "eng", 0.9)]),
     ];
     tables.sort_by(|a, b| a.0.cmp(b.0));
+    // Every page's scan is held (the scan gate), unless a test publishes a
+    // newer list.
+    let held = tables
+        .iter()
+        .flat_map(|(batch, _, rows)| {
+            rows.iter().map(|r| usnm_ocr_contract::fetched::Fetched {
+                batch: (*batch).into(),
+                doc_id: r.doc_id.clone(),
+            })
+        })
+        .collect();
+    out.put_new(
+        &usnm_ocr_contract::fetched::path("v1", "node0", "20261001T000000Z"),
+        usnm_ocr_contract::fetched::encode("v1", &held).unwrap(),
+        "x",
+    )
+    .await
+    .unwrap();
     let mut batches = Vec::new();
     let mut listed = Vec::new();
     for (batch, lccn, rows) in &tables {
@@ -204,6 +222,7 @@ impl Fx {
             out: Some(self.out.as_ref()),
             american_stories: None,
             handoff: None,
+            gate: None,
         };
         seed::run(&self.state, "test", &stores, opts).await
     }
@@ -221,6 +240,7 @@ impl Fx {
             out: Some(self.out.as_ref()),
             american_stories: None,
             handoff: Some(handoff),
+            gate: None,
         };
         seed::run(&self.state, "test", &stores, opts).await
     }
@@ -529,6 +549,66 @@ async fn retries_after_14_days_dequeue_count_and_unroutable() {
 }
 
 #[tokio::test]
+async fn the_scan_gate_holds_back_new_and_timed_out_pages_without_a_scan() {
+    let fx = fixture().await;
+    let old = Utc::now() - chrono::Duration::days(15);
+    ledger::write_queued(
+        fx.curated.as_ref(),
+        &[mine(&doc(GER, 3, 1), 1, old)],
+        old,
+        "r1",
+    )
+    .await
+    .unwrap();
+    // Only one other page's scan is held.
+    fetched_list(&fx, "20261002T000000Z", &[("aa_ger", doc(GER, 3, 2))]).await;
+
+    // A dry run counts the pages that would wait and writes nothing.
+    let r = fx
+        .seed(&Options {
+            dry_run: true,
+            ..plan(3)
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.requeued.get("timed_out"), Some(&1));
+    assert_eq!(r.skipped.get("awaiting_scan"), Some(&2), "{r:?}");
+    assert!(fx
+        .curated
+        .list("ocr-local/awaiting")
+        .await
+        .unwrap()
+        .is_empty());
+
+    let r = fx.seed(&plan(3)).await.unwrap();
+    assert_eq!(r.requeued.get("timed_out"), Some(&1));
+    assert_eq!(r.skipped.get("awaiting_scan"), Some(&2), "{r:?}");
+    // Only the held page is sent; the timed-out one is queued again in the
+    // ledger but waits for its scan.
+    let sent: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert_eq!(sent, [doc(GER, 3, 2)]);
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding(&doc(GER, 3, 1)).unwrap().attempt, 2);
+    assert_eq!(l.outstanding_count(), 3);
+    assert_eq!(
+        fx.curated.list("ocr-local/awaiting").await.unwrap().len(),
+        1
+    );
+    // The seeder's records say so: a timed-out one is left to its retries.
+    let files = fx.curated.list("ocr-local/awaiting").await.unwrap();
+    let body = fx.curated.get(&files[0]).await.unwrap().unwrap();
+    for line in body.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let r: crate::scan_gate::Awaiting = serde_json::from_slice(line).unwrap();
+        assert!(r.seeded, "{r:?}");
+    }
+}
+
+#[tokio::test]
 async fn frozen_timeout_and_dead_letter_candidates_are_never_retried() {
     let fx = fixture().await;
     let now = Utc::now();
@@ -752,9 +832,10 @@ async fn a_failed_put_leaves_the_rest_not_sent_and_they_go_out_next_run() {
         curated: fx.curated.as_ref(),
         reference: fx.reference.as_ref(),
         queue: &flaky,
-        out: None,
+        out: Some(fx.out.as_ref()),
         american_stories: None,
         handoff: None,
+        gate: None,
     };
     let err = seed::run(&fx.state, "test", &stores, &plan(5))
         .await
@@ -912,6 +993,14 @@ async fn manifest(fx: &Fx) {
         .unwrap();
 }
 
+/// Remove the fixture's list that holds every page.
+async fn no_fetched_list(fx: &Fx) {
+    let path = usnm_ocr_contract::fetched::path("v1", "node0", "20261001T000000Z");
+    let info = fx.out.list_info("fetched/v1").await.unwrap();
+    let info = info.iter().find(|i| i.path == path).unwrap();
+    assert!(fx.out.delete_if_match(&path, &info.etag).await.unwrap());
+}
+
 async fn fetched_list(fx: &Fx, stamp: &str, pages: &[(&str, String)]) {
     use usnm_ocr_contract::fetched::{encode, path, Fetched};
     let set = pages
@@ -946,6 +1035,7 @@ fn fetched_plan() -> Options {
 async fn the_fetched_source_queues_keep_pages_on_the_newest_list_in_fetch_order() {
     let fx = fixture().await;
     manifest(&fx).await;
+    no_fetched_list(&fx).await;
     // No list yet: nothing is queued, and the error says what to run.
     let err = fx.seed(&fetched_plan()).await.unwrap_err();
     assert!(format!("{err:#}").contains("publish-fetched"), "{err:#}");
@@ -1153,6 +1243,7 @@ async fn a_page_whose_american_stories_text_is_undamaged_is_skipped() {
         out: Some(fx.out.as_ref()),
         american_stories: Some(&texts),
         handoff: None,
+        gate: None,
     };
     let opts = Options {
         skip_american_stories: true,

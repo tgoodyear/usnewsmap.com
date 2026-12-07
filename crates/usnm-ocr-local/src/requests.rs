@@ -49,6 +49,8 @@ pub(super) struct Stores<'a> {
     pub curated: &'a dyn ObjectStore,
     pub reference: &'a dyn ObjectStore,
     pub queue: &'a Arc<dyn Queue>,
+    /// Pages whose scans aren't held wait (`scan_gate`).
+    pub gate: &'a super::scan_gate::ScanGate,
 }
 
 fn request_day(info: &ObjectInfo) -> Option<NaiveDate> {
@@ -101,6 +103,7 @@ pub(super) async fn process(
         curated,
         reference,
         queue,
+        gate,
     } = stores;
     let completed: HashSet<String> = requests.list("completed").await?.into_iter().collect();
     let listed = requests.list_info("days").await?;
@@ -178,6 +181,7 @@ pub(super) async fn process(
                 max_queued: remaining,
                 deadline: options.deadline,
             },
+            gate,
         )
         .await;
         let queued = match queued {

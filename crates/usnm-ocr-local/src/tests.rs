@@ -248,6 +248,24 @@ async fn fixture_with_batch(with_tables: bool, batch: &str) -> Fx {
     let requests = open(dir.path(), "requests");
     let queue: Arc<dyn Queue> = Arc::new(LocalQueue::new(dir.path().join("queue")));
     let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    // Every page's scan is held (the scan gate), unless a test publishes a
+    // newer list.
+    let held = [(batch, LCCN), ("dlc_japan", JA_LCCN)]
+        .into_iter()
+        .flat_map(|(batch, lccn)| {
+            (1..=9).map(move |seq| usnm_ocr_contract::fetched::Fetched {
+                batch: batch.into(),
+                doc_id: PageKey::new(lccn, day(), 1, seq).unwrap().doc_id(),
+            })
+        })
+        .collect();
+    out.put_new(
+        &usnm_ocr_contract::fetched::path("v1", "node0", "20261001T000000Z"),
+        usnm_ocr_contract::fetched::encode("v1", &held).unwrap(),
+        "x",
+    )
+    .await
+    .unwrap();
     let mut batches = Vec::new();
     for (batch, lccn) in [(batch, LCCN), ("dlc_japan", JA_LCCN)] {
         let mut w = PartWriter::new();
@@ -352,6 +370,11 @@ fn queued(doc_id: &str, batch: &str, reason: &str) -> Queued {
 }
 
 impl Fx {
+    /// The scan gate as `ocr-sync` reads it: the newest fetched list in `out`.
+    async fn gate(&self) -> super::scan_gate::ScanGate {
+        super::scan_gate::ScanGate::load(&self.state, Some(self.stores.out.as_ref()), "").await
+    }
+
     async fn ask(&self, rows: &[Queued]) {
         ledger::write_queued(
             self.stores.curated.as_ref(),
@@ -1207,6 +1230,7 @@ async fn stale_dead_letter_is_archived_without_settling_a_new_attempt() {
             max_pages: 1,
             dry_run: false,
         },
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1460,6 +1484,7 @@ async fn future_reservation_settlements_advance_across_deadletter_batches_and_im
             max_pages: 1,
             dry_run: false,
         },
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1565,6 +1590,7 @@ async fn drains_dead_letters_and_quarantines_bad_ones() {
         fx.stores.reference.as_ref(),
         &fx.queue,
         &opts,
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1584,6 +1610,7 @@ async fn drains_dead_letters_and_quarantines_bad_ones() {
         fx.stores.reference.as_ref(),
         &fx.queue,
         &opts,
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1613,6 +1640,7 @@ async fn drains_dead_letters_and_quarantines_bad_ones() {
         fx.stores.reference.as_ref(),
         &fx.queue,
         &opts,
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1695,6 +1723,7 @@ async fn real_loc_batches_seed_enqueue_and_sync_with_original_case() {
                 include_outstanding: false,
                 dry_run: false,
             },
+            &fx.gate().await,
         )
         .await
         .unwrap();
@@ -1840,6 +1869,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         fx.stores.reference.as_ref(),
         &fx.queue,
         &opts,
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1869,6 +1899,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         fx.stores.reference.as_ref(),
         &fx.queue,
         &opts,
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -1883,6 +1914,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
             include_outstanding: true,
             ..opts.clone()
         },
+        &fx.gate().await,
     )
     .await
     .unwrap();
@@ -3126,4 +3158,820 @@ async fn a_cached_load_fetches_only_new_files_and_matches_a_full_load() {
     assert!(third.outcomes.contains_key("c"));
     let full = ledger::load_cached(&curated, None).await.unwrap();
     assert_eq!(third.outcomes, full.outcomes);
+}
+
+// The scan gate: nothing goes on the OCR queues unless its scan is held.
+
+/// Publish a fetched list newer than the fixture's, holding these
+/// `nbu_gage` pages.
+async fn hold_scans(fx: &Fx, stamp: &str, seqs: &[u16]) {
+    use usnm_ocr_contract::fetched::{encode, path, Fetched};
+    let set = seqs
+        .iter()
+        .map(|&s| Fetched {
+            batch: BATCH.into(),
+            doc_id: key(s).doc_id(),
+        })
+        .collect();
+    assert!(fx
+        .out
+        .put_new(
+            &path("v1", "node2", stamp),
+            encode("v1", &set).unwrap(),
+            "x"
+        )
+        .await
+        .unwrap());
+}
+
+/// Remove the fixture's list that holds every page: no list at all.
+async fn no_fetched_list(fx: &Fx) {
+    let path = usnm_ocr_contract::fetched::path("v1", "node0", "20261001T000000Z");
+    let info = fx.out.list_info("fetched/v1").await.unwrap();
+    let info = info.iter().find(|i| i.path == path).unwrap();
+    assert!(fx.out.delete_if_match(&path, &info.etag).await.unwrap());
+}
+
+async fn ask_for(fx: &Fx, seqs: &[u16], dry_run: bool) -> enqueue::QueueReport {
+    enqueue::enqueue(
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+        &fx.queue,
+        &EnqueueOptions {
+            pages: seqs.iter().map(|&s| key(s).doc_id()).collect(),
+            reason: Reason::User,
+            plan: "scan-gate".into(),
+            batch: None,
+            include_outstanding: false,
+            dry_run,
+        },
+        &fx.gate().await,
+    )
+    .await
+    .unwrap()
+}
+
+/// Every message on a queue, taken off it.
+async fn take_all(fx: &Fx, queue: &str) -> Vec<PageKey> {
+    let mut out = Vec::new();
+    while let Some(m) = fx
+        .queue
+        .receive(queue, Duration::from_secs(1800))
+        .await
+        .unwrap()
+    {
+        out.push(usnm_ocr_contract::message::decode(&m.text).unwrap().1);
+        fx.queue.delete(&m).await.unwrap();
+    }
+    out
+}
+
+async fn awaiting_files(fx: &Fx) -> Vec<String> {
+    fx.stores
+        .curated
+        .list(&format!("{ROOT}/awaiting"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn scan_gate_sends_held_pages_and_the_rest_once_their_scans_are_held() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+
+    let r = ask_for(&fx, &[4, 5], false).await;
+    assert_eq!(r.queued, 1, "{r:?}");
+    assert_eq!(r.skipped.get(super::scan_gate::AWAITING_SCAN), Some(&1));
+    // The held page is sent; the other has its ledger row and waits.
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(4)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(4).doc_id()).is_some());
+    let waiting = l.outstanding(&key(5).doc_id()).unwrap().clone();
+    let files = awaiting_files(&fx).await;
+    assert_eq!(files.len(), 1);
+    let body = fx.stores.curated.get(&files[0]).await.unwrap().unwrap();
+    let record: super::scan_gate::Awaiting = serde_json::from_slice(body.trim_ascii()).unwrap();
+    assert_eq!(
+        (record.doc_id.as_str(), record.queued_at),
+        (waiting.doc_id.as_str(), waiting.queued_at)
+    );
+
+    // Still not held: the next sync sends nothing.
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.awaiting), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+
+    // Held now: the next sync sends it, once.
+    hold_scans(&fx, "20261003T000000Z", &[4, 5]).await;
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.awaiting), (1, 0), "{gate:?}");
+    assert_eq!(status.last_run.awaiting_released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(5)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    let sent = l.outstanding(&key(5).doc_id()).unwrap();
+    assert!(sent.queued_at > waiting.queued_at);
+    assert_eq!(
+        (sent.plan.as_str(), sent.reason.as_str()),
+        ("scan-gate", "user")
+    );
+
+    // Its record is spent: deleted, and never sent again.
+    assert!(awaiting_files(&fx).await.is_empty());
+    let status = fx.sync().await;
+    assert!(status.scan_gate.is_none());
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert!(take_all(&fx, BULK).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_never_sends_an_imported_page() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[3], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&1)));
+
+    // Its text arrives another way (a result from an earlier request).
+    let text = GERMAN.repeat(4);
+    let result = OverlayRow {
+        loc_text: "user".into(),
+        ..row(3, &text)
+    };
+    fx.node_writes(&result, ALTO, &stamp(1)).await;
+    // And its scan is held by the same run: the import comes first, so the
+    // waiting page is dropped, not sent.
+    hold_scans(&fx, "20261003T000000Z", &[3, 4]).await;
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 1, "{:?}", status.last_run);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.imported(&key(3).doc_id()));
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.dropped), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert!(awaiting_files(&fx).await.is_empty());
+    let status = fx.sync().await;
+    assert!(status.scan_gate.is_none());
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_fails_closed_without_a_fetched_list() {
+    let fx = fixture(true).await;
+    no_fetched_list(&fx).await;
+    assert!(!fx.gate().await.is_known());
+
+    // A dry run counts the page as waiting and writes nothing.
+    let r = ask_for(&fx, &[4], true).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&1)));
+    assert!(awaiting_files(&fx).await.is_empty());
+    assert!(ledger::load(fx.stores.curated.as_ref())
+        .await
+        .unwrap()
+        .outstanding(&key(4).doc_id())
+        .is_none());
+
+    let r = ask_for(&fx, &[4], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&1)));
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    // Still no list: sync sends nothing and keeps the page waiting.
+    let status = fx.sync().await;
+    assert!(status.scan_gate.is_none());
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let status = fx.sync().await;
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(4)]);
+}
+
+/// A hand-off container whose held-pages list (the controller's settled
+/// pages, #1754) has these pages.
+async fn settled_handoff(fx: &Fx, seqs: &[u16]) -> Arc<dyn ObjectStore> {
+    let handoff = open(fx._dir.path(), "handoff");
+    let digest = usnm_ocr_contract::boinc::sha256(b"a message");
+    let pages: std::collections::BTreeMap<String, Vec<String>> = seqs
+        .iter()
+        .map(|&s| (key(s).doc_id(), vec![digest.clone()]))
+        .collect();
+    let body = serde_json::json!({"schema_version": 1, "pages": pages});
+    handoff
+        .put_new(
+            &format!(
+                "{}queue-feed-13.0000.json",
+                crate::held_pages::HELD_PAGES_PREFIX
+            ),
+            serde_json::to_vec(&body).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    handoff
+}
+
+async fn stored_status(fx: &Fx) -> Status {
+    serde_json::from_slice(&fx.stores.reference.get(STATUS_PATH).await.unwrap().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn scan_gate_never_releases_a_page_the_controller_has_settled() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&2)));
+
+    // While the page waited, the controller settled it.
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    let stores = Stores {
+        handoff: Some(Arc::clone(&handoff)),
+        ..fx.stores.clone()
+    };
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.settled, gate.awaiting),
+        (1, 1, 0),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6)]);
+    // Its row is recorded not sent, so it holds no slot, and its record is spent.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_nothing_while_settled_pages_are_unknown() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5], false).await;
+    let handoff = open(fx._dir.path(), "handoff");
+    handoff
+        .put_new(
+            &format!(
+                "{}queue-feed-13.0000.json",
+                crate::held_pages::HELD_PAGES_PREFIX
+            ),
+            b"not json".to_vec(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    hold_scans(&fx, "20261003T000000Z", &[4, 5]).await;
+    let stores = Stores {
+        handoff: Some(handoff),
+        ..fx.stores.clone()
+    };
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.settled_unknown, gate.awaiting),
+        (0, 1, 1),
+        "{gate:?}"
+    );
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    // Readable again (here: none configured): it goes.
+    let status = fx.sync().await;
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(5)]);
+}
+
+#[tokio::test]
+async fn scan_gate_keeps_pages_a_failed_release_never_sent_and_never_resends_the_ambiguous_one() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6, 7], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&3)));
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6, 7]).await;
+
+    // The first put fails: page 5 may have gone out, 6 and 7 surely didn't.
+    let stores = Stores {
+        queue: Arc::new(FailFirstQueue {
+            inner: Arc::clone(&fx.queue),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        ..fx.stores.clone()
+    };
+    let error = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected first-send failure"));
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    // All three stay outstanding: 5 on its ambiguous row, 6 and 7 waiting.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    for s in [5, 6, 7] {
+        assert!(l.outstanding(&key(s).doc_id()).is_some(), "page {s}");
+    }
+    assert_eq!(stored_status(&fx).await.outstanding, 3);
+
+    // The next run sends 6 and 7, and never 5 again.
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(gate.released, 2, "{gate:?}");
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6), key(7)]);
+    // 5's old record no longer matches its row, so every record is spent.
+    assert!(awaiting_files(&fx).await.is_empty());
+    let status = fx.sync().await;
+    assert!(status.scan_gate.is_none());
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_status_rereads_the_ledger_after_a_failed_release() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5, 6], false).await;
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    // No requests store and no seeding: only the release writes the ledger.
+    let stores = Stores {
+        requests: None,
+        handoff: Some(handoff),
+        queue: Arc::new(FailFirstQueue {
+            inner: Arc::clone(&fx.queue),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        ..fx.stores.clone()
+    };
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    // 5 was recorded not sent (settled); 6's ambiguous row is outstanding.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 1);
+    assert_eq!(stored_status(&fx).await.outstanding, 1);
+}
+
+/// A page parked under the scan gate `age_days` ago: its ledger row (bulk,
+/// plan `seed-plan`) and its awaiting record.
+fn parked(
+    seq: u16,
+    batch: &str,
+    batch_version: u16,
+    age_days: i64,
+    seeded: bool,
+) -> super::scan_gate::Awaiting {
+    let q = Queued {
+        batch_version,
+        plan: "seed-plan".into(),
+        // Whole microseconds, as the ledger keeps them.
+        queued_at: DateTime::from_timestamp_micros(
+            (Utc::now() - chrono::Duration::days(age_days)).timestamp_micros(),
+        )
+        .unwrap(),
+        ..queued(&key(seq).doc_id(), batch, "bulk")
+    };
+    let message = OcrMessage {
+        v: 1,
+        page: key(seq).to_string(),
+        batch: batch.into(),
+        language: "deu".into(),
+        reason: Reason::Bulk,
+        score: None,
+        queued_at: q
+            .queued_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    };
+    super::scan_gate::Awaiting::new(&q, &message, seeded)
+}
+
+async fn park(fx: &Fx, records: &[super::scan_gate::Awaiting]) {
+    let rows: Vec<Queued> = records
+        .iter()
+        .map(|r| Queued {
+            doc_id: r.doc_id.clone(),
+            batch: r.batch.clone(),
+            batch_version: r.batch_version,
+            reason: r.reason.clone(),
+            language: r.language.clone(),
+            plan: r.plan.clone(),
+            attempt: r.attempt,
+            request_day: r.request_day,
+            queued_at: r.queued_at,
+            retry_message_at: None,
+            retry_run: None,
+        })
+        .collect();
+    fx.ask(&rows).await;
+    super::scan_gate::write_awaiting(fx.stores.curated.as_ref(), records, Utc::now(), "parked")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scan_gate_leaves_a_seeded_page_that_timed_out_waiting_to_the_seeder() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            // Seeded, timed out while waiting: out of the window, not sent.
+            parked(5, BATCH, 1, 15, true),
+            // Seeded and still in flight: sent.
+            parked(6, BATCH, 1, 2, true),
+            // Queued by hand (not bound by the window), as old: sent.
+            parked(7, BATCH, 1, 15, false),
+        ],
+    )
+    .await;
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.expired), (2, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, BULK).await, [key(7), key(6)]);
+    // Its row is left as it was: the seeder sees it timed out and retries it.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    let q = l.outstanding(&key(5).doc_id()).unwrap();
+    assert!(Utc::now() - q.queued_at > chrono::Duration::days(14));
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_under_the_published_batch_version_only() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            // Published again (version 1) since it was parked under 0.
+            parked(5, BATCH, 0, 1, false),
+            // Its batch is no longer published.
+            parked(6, "nbu_gone", 1, 1, false),
+        ],
+    )
+    .await;
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.unpublished), (1, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, BULK).await, [key(5)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding(&key(5).doc_id()).unwrap().batch_version, 1);
+    // The unpublished page's row is recorded not sent.
+    assert!(l.outstanding(&key(6).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
+/// Sync options with the frozen page list `sha` pinned and seeding off.
+fn frozen_pin(sha: &str) -> Options {
+    Options {
+        seed: super::seed::Options {
+            frozen: Some(sha.to_owned()),
+            ..Default::default()
+        },
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn scan_gate_never_releases_a_seeded_frozen_page() {
+    let fx = fixture(true).await;
+    // All parked before the list was pinned; their scans are held now.
+    park(
+        &fx,
+        &[
+            // Seeded and frozen: stays waiting.
+            parked(5, BATCH, 1, 2, true),
+            // Seeded, not frozen: sent.
+            parked(6, BATCH, 1, 2, true),
+            // Frozen but queued by hand: not bound by the list, sent.
+            parked(7, BATCH, 1, 2, false),
+        ],
+    )
+    .await;
+    let list = format!("page\tsets\n{}\tdeu:keep\n/{}\tdeu:keep\n", key(5), key(7));
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.stores
+        .curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let opts = frozen_pin(&sha);
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (
+            gate.released,
+            gate.frozen,
+            gate.frozen_unknown,
+            gate.awaiting
+        ),
+        (2, 1, 0, 1),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, BULK).await, [key(6), key(7)]);
+    // The frozen page's row and record are left as they were, run after run.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_some());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.frozen), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, BULK).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_no_seeded_page_while_the_frozen_list_is_unverified() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            parked(5, BATCH, 1, 2, true),
+            // Queued by hand: exempt, sent.
+            parked(6, BATCH, 1, 2, false),
+        ],
+    )
+    .await;
+    let list = format!("page\tsets\n{}\tdeu:keep\n", key(9));
+    let sha = crate::alternate::digest(list.as_bytes());
+    let opts = frozen_pin(&sha);
+    // No list is stored under the pin.
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.frozen_unknown, gate.awaiting),
+        (1, 1, 1),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, BULK).await, [key(6)]);
+    // Stored bytes that don't hash to the pin: still unverified.
+    fx.stores
+        .curated
+        .put_new(&crate::frozen::path(&sha), b"page\tsets\n".to_vec(), "x")
+        .await
+        .unwrap();
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.frozen_unknown), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, BULK).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    // No pin (or a verified list without the page): it goes.
+    let status = fx.sync().await;
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, BULK).await, [key(5)]);
+}
+
+#[tokio::test]
+async fn scan_gate_counts_pages_released_before_a_failed_put() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5, 6, 7], false).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6, 7]).await;
+    // The second put fails: 5 went out, 6 may have, 7 didn't.
+    let stores = Stores {
+        queue: Arc::new(FailSecondQueue {
+            inner: Arc::clone(&fx.queue),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        ..fx.stores.clone()
+    };
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    let status = stored_status(&fx).await;
+    assert_eq!(status.last_run.awaiting_released, 1);
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(5)]);
+
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.awaiting_released, 1);
+    assert_eq!(status.totals.awaiting_released, 2);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(7)]);
+}
+
+/// A store whose writes of the scan gate's `-dropped` outcomes fail while
+/// `fail` is set. It can delete, so a kept awaiting file was kept on purpose.
+#[derive(Debug)]
+struct FailDroppedOutcomes {
+    inner: Arc<dyn ObjectStore>,
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl FailDroppedOutcomes {
+    fn check(&self, path: &str) -> Result<(), usnm_store::StoreError> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst)
+            && path.starts_with(&format!("{ROOT}/outcomes/"))
+            && path.contains("-dropped")
+        {
+            return Err(usnm_store::StoreError::Io(
+                "injected outcome failure".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ObjectStore for FailDroppedOutcomes {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.check(path)?;
+        self.inner.put_new(path, body, kind).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.check(path)?;
+        self.inner.put(path, body, kind).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+
+    async fn list_info(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<usnm_store::ObjectInfo>, usnm_store::StoreError> {
+        self.inner.list_info(prefix).await
+    }
+
+    async fn get_if_match(
+        &self,
+        path: &str,
+        etag: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get_if_match(path, etag, max_bytes).await
+    }
+
+    async fn delete_if_match(
+        &self,
+        path: &str,
+        etag: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.delete_if_match(path, etag).await
+    }
+}
+
+#[tokio::test]
+async fn scan_gate_keeps_the_records_of_pages_whose_not_sent_outcome_was_not_stored() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&2)));
+
+    // The controller settled page 5 while it waited, and the write of its
+    // `not_sent` outcome fails.
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    let failing = Arc::new(FailDroppedOutcomes {
+        inner: fx.stores.curated.clone(),
+        fail: std::sync::atomic::AtomicBool::new(true),
+    });
+    let stores = Stores {
+        curated: failing.clone(),
+        handoff: Some(Arc::clone(&handoff)),
+        ..fx.stores.clone()
+    };
+    let before = awaiting_files(&fx).await;
+    let error = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("injected outcome failure"),
+        "{error:#}"
+    );
+    // Page 5 still holds its reservation, and its record is kept to settle it.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_some());
+    assert_eq!(awaiting_files(&fx).await, before);
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+
+    // Once the store takes the write, the next run settles 5 and sends 6.
+    failing
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.settled), (1, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
+/// A store that loses the caller's lease as an awaiting record is written.
+#[derive(Debug)]
+struct LoseLeaseOnAwaiting {
+    inner: Arc<dyn ObjectStore>,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoseLeaseOnAwaiting {
+    fn note(&self, path: &str) {
+        if path.starts_with(&format!("{ROOT}/awaiting/")) {
+            self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LoseLeaseOnAwaiting {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.note(path);
+        self.inner.put_new(path, body, kind).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.note(path);
+        self.inner.put(path, body, kind).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn a_lease_lost_while_awaiting_records_upload_writes_no_ledger_rows() {
+    let fx = fixture(false).await;
+    let lease = sync::Lease::take(&fx.state, "lease-test").await.unwrap();
+    let curated = LoseLeaseOnAwaiting {
+        inner: fx.stores.curated.clone(),
+        lost: lease.lost_flag(),
+    };
+    let q = queued(&key(3).doc_id(), BATCH, "user");
+    let message = OcrMessage {
+        v: 1,
+        page: key(3).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::User,
+        score: None,
+        queued_at: q.queued_at.to_rfc3339(),
+    };
+    let mut report = enqueue::QueueReport::default();
+    // No scan is held, so the whole batch waits: no per-message check follows.
+    let gate = super::scan_gate::ScanGate::Unavailable(String::new());
+    let sent = enqueue::send_all(
+        &curated,
+        &fx.queue,
+        enqueue::SendContext {
+            lease: Some(&lease),
+            run: "run-lease",
+            now: Utc::now(),
+            private_pages: false,
+            deadline: None,
+            gate: &gate,
+            unsent_wait: false,
+            seeded: &enqueue::not_seeded,
+        },
+        vec![(q, message)],
+        &mut report,
+    )
+    .await;
+    assert!(sent.is_err(), "the lost lease must stop the ledger write");
+    assert!(report.ledger.is_none(), "{report:?}");
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 0);
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
 }
