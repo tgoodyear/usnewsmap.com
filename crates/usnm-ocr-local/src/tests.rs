@@ -3758,3 +3758,94 @@ async fn scan_gate_counts_pages_released_before_a_failed_put() {
     assert_eq!(status.totals.awaiting_released, 2);
     assert_eq!(take_all(&fx, PRIORITY).await, [key(7)]);
 }
+
+/// A store that loses the caller's lease as an awaiting record is written.
+#[derive(Debug)]
+struct LoseLeaseOnAwaiting {
+    inner: Arc<dyn ObjectStore>,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LoseLeaseOnAwaiting {
+    fn note(&self, path: &str) {
+        if path.starts_with(&format!("{ROOT}/awaiting/")) {
+            self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LoseLeaseOnAwaiting {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.note(path);
+        self.inner.put_new(path, body, kind).await
+    }
+
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        kind: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.note(path);
+        self.inner.put(path, body, kind).await
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test]
+async fn a_lease_lost_while_awaiting_records_upload_writes_no_ledger_rows() {
+    let fx = fixture(false).await;
+    let lease = sync::Lease::take(&fx.state, "lease-test").await.unwrap();
+    let curated = LoseLeaseOnAwaiting {
+        inner: fx.stores.curated.clone(),
+        lost: lease.lost_flag(),
+    };
+    let q = queued(&key(3).doc_id(), BATCH, "user");
+    let message = OcrMessage {
+        v: 1,
+        page: key(3).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::User,
+        score: None,
+        queued_at: q.queued_at.to_rfc3339(),
+    };
+    let mut report = enqueue::QueueReport::default();
+    // No scan is held, so the whole batch waits: no per-message check follows.
+    let gate = super::scan_gate::ScanGate::Unavailable(String::new());
+    let sent = enqueue::send_all(
+        &curated,
+        &fx.queue,
+        enqueue::SendContext {
+            lease: Some(&lease),
+            run: "run-lease",
+            now: Utc::now(),
+            private_pages: false,
+            deadline: None,
+            gate: &gate,
+            unsent_wait: false,
+            seeded: &enqueue::not_seeded,
+        },
+        vec![(q, message)],
+        &mut report,
+    )
+    .await;
+    assert!(sent.is_err(), "the lost lease must stop the ledger write");
+    assert!(report.ledger.is_none(), "{report:?}");
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 0);
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}

@@ -510,6 +510,12 @@ pub(super) async fn send_all(
             .map(|(q, m)| scan_gate::Awaiting::new(q, m, (context.seeded)(&q.doc_id)))
             .collect();
         scan_gate::write_awaiting(curated, &records, context.now, context.run).await?;
+        // That upload can outlast the lease, and a batch that is all awaiting
+        // reaches no later check. A replacement sync may already have dropped
+        // these records, so no ledger row is written without the lock.
+        if let Some(l) = context.lease {
+            l.check()?;
+        }
         *report
             .skipped
             .entry(scan_gate::AWAITING_SCAN.to_owned())

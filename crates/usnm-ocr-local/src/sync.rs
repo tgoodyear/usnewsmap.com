@@ -301,6 +301,12 @@ impl Lease {
         Ok(())
     }
 
+    /// The flag a failed renewal sets, for tests that lose the lease on cue.
+    #[cfg(test)]
+    pub(super) fn lost_flag(&self) -> Arc<AtomicBool> {
+        self.lost.clone()
+    }
+
     fn valid_until<'a>(
         lost: &AtomicBool,
         until: &'a Mutex<Instant>,
