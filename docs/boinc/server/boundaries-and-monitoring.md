@@ -169,14 +169,31 @@ Deploy the dashboard first so the exclusion shows from the start, then update th
 2. On CT 237: the feed monitor (`install.sh` as below), `python3-pymysql`, the pinned rclone at `/usr/local/lib/usnm-db-backup/rclone`, the bucket's reader key in `/etc/usnm-boinc/secrets/r2-reader.env`, and `/etc/usnm-boinc/secrets/monitor.cnf` for `usnmmonitor` (`replica-source.sh --monitor-user` on CT 230; `[client]` with `user`, `password`, `host=127.0.0.1`, `port=3306`, `ssl-ca=/srv/usnm-boinc/mysql-tls/ca.pem`; the password is `usnm-boinc-mysql-monitor-password` in the home Key Vault). Then `feed-source-dbbackup.env` with `SOURCE_ARGS="dbbackup --replica-cnf /etc/usnm-boinc/secrets/monitor.cnf --r2-env /etc/usnm-boinc/secrets/r2-reader.env"` and `PUSH_URL` ending in `/dbbackup`, and the source timer.
 3. Check `dbbackup.json` on the dashboard has no part with an error, then set `"dbbackup": "/var/lib/usnm-ocrdash/feed-sources/dbbackup.json"` in the evaluator config. That resets the durations once.
 
-**Hand-off R2 copy (#1898).** The optional offsite copy of the hand-off root ([`handoff-r2-copy.sh`](../../../boinc/scripts/onprem/handoff-r2/handoff-r2-copy.sh), off until its token is installed and its timer enabled) leaves one JSON line per finished run in `/var/lib/usnm-handoff-r2/status.json`. With `--handoff-r2-status FILE`, the server source reads that file and reports `handoff_r2_copy`: the last result and when it finished. A file that is missing (`status_missing`), unreadable (`status_unreadable`) or not the script's line (`status_invalid`, which includes a completion time before 1970 or after the server's clock) is reported as such and leaves the rest of the server source intact. With `"handoff_r2_copy": true` in the evaluator config it becomes a check:
+**Hand-off R2 copy (#1898).** The optional offsite copy of the hand-off root ([`handoff-r2-copy.sh`](../../../boinc/scripts/onprem/handoff-r2/handoff-r2-copy.sh), off until its token is installed and its timer enabled) leaves one JSON line per finished run in `/var/lib/usnm-handoff-r2/status.json`. With `--handoff-r2-status FILE`, the server source reports `handoff_r2_copy`. It asks systemd about the timer first (`--handoff-r2-timer`, default `usnm-handoff-r2-copy.timer`; `handoff_r2_timer` in `feed_collect.py`, which runs `systemctl show` and changes nothing):
 
-- `copy_failed` fires once the last finished copy has been a failed one for 45 minutes of observations without a break (`HANDOFF_R2_FAILED_HOLD_S`). The hold is time, not a count of runs. The timer starts the next run within 30 minutes, and a failed copy that a later run replaces with a good one inside the 45 minutes never fires. A retry that takes longer than that does not hold the alert off: the check fires while it is still running and clears when it finishes well.
-- `copy_stale` fires at once when no copy has finished for two hours (`HANDOFF_R2_MAX_AGE_S`), whatever the last result was: the timer is off, the token file is gone, or runs are stuck.
-- `status_missing` fires at once: the check is on and no copy has ever finished.
-- It is unknown with `status_unreadable`, `status_invalid`, or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
+- Timer not installed, or installed but neither enabled nor active: status `off`, reason `timer_not_installed` or `timer_off`. The status file is not read. This is the production state until the maintainer turns the copy on.
+- systemd can't answer: `unknown`, reason `timer_unreadable`.
+- Timer on: the status file is read, and the record carries the last result and when it finished. A file that is missing (`status_missing`), unreadable (`status_unreadable`) or not the script's line (`status_invalid`, which includes a completion time before 1970 or after the server's clock) is reported as such and leaves the rest of the server source intact.
 
-`seconds` is the age of the last finished copy. The check reads the copy's own record only: it does not list the bucket, and the copy is still a live-root copy, not a recovery snapshot. Roll out in this order: deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`), install the bucket's scoped token, add the flag to the server source and check `server.json` has a `handoff_r2_copy` object, set the key, and enable `usnm-handoff-r2-copy.timer` last. The check is then on before the first copy runs, so a first copy that fails or never finishes is reported. It fires `status_missing` from the moment the key is set until the first copy finishes, and that alert clearing is the sign the rollout worked.
+With `"handoff_r2_copy": true` in the evaluator config it becomes a check:
+
+- `off` is healthy with reason `not_configured`, and never alerts, however old the status file is.
+- `copy_failed` fires once the last finished copy has been a failed one for 45 minutes of observations without a break. The hold is time, not a count of runs. The timer starts the next run within 30 minutes, and a failed copy that a later run replaces with a good one inside the hold never fires. A retry that takes longer than that does not hold the alert off: the check fires while it is still running and clears when it finishes well.
+- `copy_stale` fires at once when no copy has finished for two hours, whatever the last result was: the token file is gone or runs are stuck.
+- `status_missing` fires at once: the timer is on, the check is on and no copy has ever finished.
+- It is unknown with `status_unreadable`, `status_invalid`, `timer_unreadable`, or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
+
+The thresholds are multiples of the timer's interval, which the evaluator config names with `handoff_r2_interval_s` (default 1800, the 30 minutes of `usnm-handoff-r2-copy.timer`; from 60 to 86400). Two hours is four intervals and the 45-minute hold is one and a half. Change the setting if the timer's schedule changes. `collect()` passes the result to the evaluator as `handoff_r2_limits`, and `HANDOFF_R2_MAX_AGE_S` and `HANDOFF_R2_FAILED_HOLD_S` in `feed_status.py` are the defaults.
+
+`seconds` is the age of the last finished copy. The check reads the timer's state and the copy's own record only: it does not list the bucket. The copy is a live-root copy, not a recovery snapshot.
+
+What is still needed before the timer may be enabled, in this order:
+
+1. The maintainer creates the R2 bucket `usnm-boinc-handoff-copy` and an API token scoped to that bucket, and puts the token in `/etc/usnm-boinc/secrets/r2-handoff-copy.env` on the BOINC host (`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`; root-only).
+2. Deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`; already in main).
+3. Install the copy's service and timer units (`boinc/scripts/onprem/handoff-r2/`) without enabling the timer. Check `server.json` after adding `--handoff-r2-status /var/lib/usnm-handoff-r2/status.json` to the server source's `SOURCE_ARGS`: `handoff_r2_copy` should read `off` with `timer_off`.
+4. Set `"handoff_r2_copy": true` in the evaluator config. It stays healthy as `not_configured`.
+5. Enable `usnm-handoff-r2-copy.timer`. The check fires `status_missing` until the first copy finishes, and that alert clearing is the sign the rollout worked.
 
 ### Outputs
 

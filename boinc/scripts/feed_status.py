@@ -114,7 +114,9 @@ DRILL_MAX_AGE_S = 35 * 86400      # a monthly drill, with a few days of slack
 # Its timer runs every 30 minutes and a run may take an hour, so two hours without a finished
 # copy means runs are being missed. One failed copy is retried by the next run: it fires once
 # the last finished copy has stayed a failed one for the hold, which is time and not a count of
-# runs, so it can fire while a retry longer than the hold is still running.
+# runs, so it can fire while a retry longer than the hold is still running. These are the
+# defaults, four and one and a half timer intervals; the config's "handoff_r2_interval_s"
+# changes them (feed_collect.collect puts the result in facts["handoff_r2_limits"]).
 HANDOFF_R2_MAX_AGE_S = 2 * 3600
 HANDOFF_R2_FAILED_HOLD_S = 45 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
@@ -462,7 +464,7 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
               reason=guard["reason"], app_ids=guard["app_ids"])
     copy = facts.get("handoff_r2_copy")
     if copy is not None:
-        handoff_r2_check(check, copy, now)
+        handoff_r2_check(check, copy, now, facts.get("handoff_r2_limits"))
     admission = facts.get("general_admission")
     if admission is not None:
         # Opt-in (#1715): a class the newest cohort journal left generally admitted that the policy
@@ -527,19 +529,26 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     return document, state
 
 
-def handoff_r2_check(check, copy, now):
+def handoff_r2_check(check, copy, now, limits=None):
     """handoff_r2_copy (#1898) from the server source's record of the copy's status file. No
     status file is as bad as an old one, since the check is turned on only with the timer; a
-    file that can't be read, or a server source that doesn't report one, proves nothing."""
+    file that can't be read, or a server source that doesn't report one, proves nothing. A copy
+    whose timer is not installed or not on ("off") is not configured: healthy, no alert."""
+    limits = limits or {}
+    max_age = limits.get("max_age_s", HANDOFF_R2_MAX_AGE_S)
+    failed_hold = limits.get("failed_hold_s", HANDOFF_R2_FAILED_HOLD_S)
+    if copy["status"] == "off":
+        check("handoff_r2_copy", False, reason="not_configured")
+        return
     if copy["status"] == "unknown":
         missing = copy["reason"] == "status_missing"
         check("handoff_r2_copy", True if missing else None, generation=copy["reason"], reason=copy["reason"])
         return
     age = max(0, now - copy["finished_at"])
-    if age > HANDOFF_R2_MAX_AGE_S:
+    if age > max_age:
         check("handoff_r2_copy", True, generation="copy_stale", reason="copy_stale", seconds=age)
     elif copy["status"] == "failed":
-        check("handoff_r2_copy", True, HANDOFF_R2_FAILED_HOLD_S, generation="copy_failed", reason="copy_failed",
+        check("handoff_r2_copy", True, failed_hold, generation="copy_failed", reason="copy_failed",
               seconds=age)
     else:
         check("handoff_r2_copy", False, seconds=age)

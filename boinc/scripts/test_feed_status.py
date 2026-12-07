@@ -365,6 +365,26 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertNotEqual(checks["collection"]["state"], "healthy")
 
+    def test_a_handoff_r2_copy_that_is_not_configured_is_healthy_and_quiet(self):
+        self.facts["handoff_r2_copy"] = {"status": "off", "reason": "timer_not_installed", "finished_at": None}
+        for at in (0, F.HANDOFF_R2_MAX_AGE_S * 2, F.HANDOFF_R2_MAX_AGE_S * 4):
+            checks = self.tick(at)
+            self.assertEqual((checks["handoff_r2_copy"]["state"], checks["handoff_r2_copy"]["reason"]),
+                             ("healthy", "not_configured"))
+
+    def test_handoff_r2_limits_come_from_the_facts(self):
+        self.facts["handoff_r2_limits"] = {"max_age_s": 1000, "failed_hold_s": 300}
+        copy = self.facts["handoff_r2_copy"] = {"status": "ok", "reason": "copy_ok", "finished_at": NOW - 900}
+        self.assertEqual(self.tick(0)["handoff_r2_copy"]["state"], "healthy")
+        copy["finished_at"] = NOW - 1001
+        self.assertEqual(self.tick(60)["handoff_r2_copy"]["reason"], "copy_stale")
+        self.state = {}
+        copy.update(status="failed", reason="copy_failed", finished_at=NOW)
+        self.assertEqual(self.tick(0)["handoff_r2_copy"]["state"], "pending")
+        for at in range(60, 300, 60):
+            self.assertEqual(self.tick(at)["handoff_r2_copy"]["state"], "pending")
+        self.assertEqual(self.tick(360)["handoff_r2_copy"]["state"], "firing")
+
     def test_general_admission_is_opt_in_and_a_closure_with_no_journal_fires_after_the_hold(self):
         # #1715: the newest cohort journal left a class generally admitted and the policy bounds it.
         self.assertNotIn("general_admission", self.tick(0))
