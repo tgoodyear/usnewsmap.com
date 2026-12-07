@@ -12,6 +12,23 @@ fn row(lccn: &str, y: i32, seq: u16, lang: &str) -> ManifestRow {
     ManifestRow::new(&key, "batch_x", 1, Some(lang.into()), "detected", 0.5)
 }
 
+/// The run's status file once `ready` holds for it. The file is rewritten as the run advances,
+/// so a read can catch it half-written; that read is tried again. Waiting on the status
+/// instead of sleeping keeps the test from depending on how busy the machine is.
+async fn wait_status(out: &Path, what: &str, ready: impl Fn(&Status) -> bool) -> Status {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = std::fs::read(out.join("status-full.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Status>(&b).ok());
+        if let Some(st) = found.filter(|st| ready(st)) {
+            return st;
+        }
+        assert!(std::time::Instant::now() < deadline, "never saw: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[test]
 fn samples_every_stratum_and_the_rest_in_proportion() {
     let mut rows = Vec::new();
@@ -482,10 +499,7 @@ async fn waits_at_the_buffer_cap_until_stopped() {
         client("http://127.0.0.1:9", Duration::from_millis(1)),
         rx,
     ));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let status: Status =
-        serde_json::from_slice(&std::fs::read(out.join("status-full.json")).unwrap()).unwrap();
-    assert_eq!(status.state, "waiting");
+    let status = wait_status(&out, "waiting on a full buffer", |s| s.state == "waiting").await;
     assert_eq!(status.buffer_bytes, 4);
     tx.send_replace(true);
     let s = run.await.unwrap().unwrap();
@@ -580,8 +594,14 @@ async fn fake_loc(times: Arc<Mutex<Vec<std::time::Instant>>>, hits: Arc<AtomicUs
                             .to_str()
                             .unwrap()
                             .starts_with("usnewsmap-ocr-worker/"));
-                        times.lock().unwrap().push(std::time::Instant::now());
-                        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // The stamp and the count are taken together, so the first stamp is
+                        // always the request that got the 429, however the handlers interleave.
+                        let first = {
+                            let mut times = times.lock().unwrap();
+                            times.push(std::time::Instant::now());
+                            hits.fetch_add(1, Ordering::SeqCst) == 0
+                        };
+                        if first {
                             return (S::TOO_MANY_REQUESTS, [("retry-after", "2")]).into_response();
                         }
                         if service.ends_with("0003") {
@@ -702,7 +722,7 @@ async fn a_no_loc_manifest_starts_while_slowed() {
         ..Options::default()
     };
     let (_tx, rx) = watch::channel(false);
-    let st = tokio::time::timeout(Duration::from_secs(5), run(opts, Arc::clone(&loc), rx))
+    let st = tokio::time::timeout(Duration::from_secs(60), run(opts, Arc::clone(&loc), rx))
         .await
         .expect("no request waited on the slowed pacer")
         .expect("a no-LoC manifest starts");
@@ -741,18 +761,15 @@ async fn fetches_paced_honours_retry_after_and_resumes() {
     );
     assert_eq!(s.state, "done");
     assert_eq!((s.fetched, s.failed_permanent, s.already_there), (2, 1, 0));
-    // Every image request after the first waited for the hold, and they
-    // were at least the gap apart.
+    // The request that got the 429 was asked again no sooner than Retry-After. (Another request
+    // can already be on its way when the 429 comes back, so only the last stamp is held to it.)
+    // The gap between later requests is not checked here: the server stamps a request when its
+    // handler runs, and a handler delayed by a busy machine moves one stamp and not the next.
+    // The pacer's spacing is checked on a paused clock in `the_pacer_spaces_concurrent_callers`
+    // (`loc/tests/pacer_and_route.rs`).
     let t = times.lock().unwrap().clone();
     assert_eq!(t.len(), 4);
-    assert!(t[1] - t[0] >= Duration::from_secs(2));
-    for w in t[1..].windows(2) {
-        assert!(
-            w[1] - w[0] >= Duration::from_millis(290),
-            "{:?}",
-            w[1] - w[0]
-        );
-    }
+    assert!(t[3] - t[0] >= Duration::from_secs(2));
     let r = row("sn1", 1890, 1, "deu");
     let scan = scan_path(&out, &r, ImageSize::Pct(50), ScanFormat::Jpeg);
     let body = std::fs::read(&scan).unwrap();
@@ -923,12 +940,14 @@ async fn one_titles_broken_items_are_skipped_cooled_off_and_dont_stop_the_run() 
         concurrency: 1,
         // Without the titles rule, sn2 alone would stop the run.
         max_failures_in_a_row: 2,
-        item_cooloff: Duration::from_millis(300),
+        // Longer than one pass over the six pages takes on a busy machine: a cool-off that ended
+        // during the pass would let a page be asked again instead of skipped, and change the
+        // counts below. The run waits it out once, at the end.
+        item_cooloff: Duration::from_secs(5),
         item_max_cooloffs: 1,
         ..Options::default()
     };
     let (_tx, rx) = watch::channel(false);
-    let t0 = std::time::Instant::now();
     let s = run(
         opts.clone(),
         client(&root, Duration::from_millis(1)),
@@ -953,7 +972,7 @@ async fn one_titles_broken_items_are_skipped_cooled_off_and_dont_stop_the_run() 
         }
         assert_eq!(h["sn3/1904-08-02"], 1);
     }
-    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert_eq!(s.loc_hold_secs, None, "nothing was held");
     let f = failures_of(&out);
     let kinds = |k: &str| f.iter().filter(|x| x.kind == k).count();
     assert_eq!((kinds("loc_item_error"), kinds("permanent")), (6, 6));
@@ -996,10 +1015,10 @@ async fn waits_for_cooling_issues_and_keeps_them_across_a_restart() {
         client(&root, Duration::from_millis(1)),
         rx,
     ));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let status: Status =
-        serde_json::from_slice(&std::fs::read(out.join("status-full.json")).unwrap()).unwrap();
-    assert_eq!(status.state, "cooling");
+    let status = wait_status(&out, "one issue cooling", |s| {
+        s.state == "cooling" && s.issues_cooling == 1 && s.fetched == 1
+    })
+    .await;
     assert_eq!(status.issues_cooling, 1);
     tx.send_replace(true);
     let s = r.await.unwrap().unwrap();
@@ -1010,7 +1029,11 @@ async fn waits_for_cooling_issues_and_keeps_them_across_a_restart() {
     let asked = hits.lock().unwrap()["sn2/1904-07-30"];
     let (tx, rx) = watch::channel(false);
     let r = tokio::spawn(run(opts, client(&root, Duration::from_millis(1)), rx));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The first process left "stopped" in the file, so "cooling" is this one.
+    wait_status(&out, "the cooling issue skipped again", |s| {
+        s.state == "cooling" && (s.already_there, s.failed_item_error) == (1, 2)
+    })
+    .await;
     tx.send_replace(true);
     let s = r.await.unwrap().unwrap();
     assert_eq!((s.already_there, s.failed_item_error), (1, 2));
@@ -1636,7 +1659,10 @@ async fn a_storage_item_error_cools_off_that_route_only() {
     };
     let (tx, rx) = watch::channel(false);
     let r = tokio::spawn(run(opts, batch_loc(&s, &dir.path().join("b")), rx));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_status(&out, "one page fetched and one issue cooling", |s| {
+        (s.fetched, s.failed_item_error, s.issues_cooling) == (1, 1, 1)
+    })
+    .await;
     tx.send_replace(true);
     let st = r.await.unwrap().unwrap();
     assert_eq!(
@@ -2486,7 +2512,7 @@ async fn a_no_loc_run_while_slowed_takes_the_bucket_and_asks_loc_nothing() {
             ..Options::default()
         };
         let (_tx, rx) = watch::channel(false);
-        let st = tokio::time::timeout(Duration::from_secs(10), run(opts, loc, rx))
+        let st = tokio::time::timeout(Duration::from_secs(60), run(opts, loc, rx))
             .await
             .expect("nothing waited on the slowed pacer")
             .expect("a no-LoC manifest starts while slowed");

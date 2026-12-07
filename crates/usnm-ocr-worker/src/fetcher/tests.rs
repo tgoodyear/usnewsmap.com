@@ -169,6 +169,40 @@ fn status_of(r: &Rig) -> Status {
     serde_json::from_slice(&std::fs::read(r.out().join("bulk-status.json")).unwrap()).unwrap()
 }
 
+/// Waits until the stand-in has seen `n` requests ending in `suffix`. A fixed sleep would
+/// depend on how busy the machine is; this waits for the request itself.
+async fn wait_for_hits(s: &StandIn, suffix: &str, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while s.hits(suffix) < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never saw {n} request(s) for {suffix}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until the run's status file says `n` archives have been fetched. The run and the test
+/// share one thread, and the run goes on to wait for the next request's turn without waiting
+/// on anything else first, so a signal sent now lands in that wait. (Whether the slot comes
+/// from the global budget or from the policy's own gap, the wait is stop-aware either way.)
+async fn wait_for_fetched(r: &Rig, n: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = std::fs::read(r.out().join("bulk-status.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Status>(&b).ok());
+        if status.is_some_and(|s| s.fetched_this_run >= n) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never fetched {n} archive(s)"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn only_parts(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir).map_or(Vec::new(), |d| {
         d.filter_map(|e| {
@@ -624,9 +658,12 @@ async fn a_slow_down_during_the_wait_stops_the_waiting_request() {
     r.archive("b", b"body");
     r.write_list();
     let mut o = r.opts();
-    o.gap = Duration::from_secs(2);
+    // The push-back has to land inside this gap, so it is wide: the test sets it as soon as the
+    // first request has been seen, and the second request would go if that took longer.
+    o.gap = Duration::from_secs(5);
     let run = tokio::spawn(go(o));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_for_hits(&r.s, "/loc/a.tar.bz2", 1).await;
+    wait_for_fetched(&r, 1).await;
     assert_eq!(r.s.hits("/loc/a.tar.bz2"), 1);
     GlobalPacer::new(r.pacer()).slow_down("HTTP 429 to the scan fetcher");
     let e = run.await.unwrap().unwrap_err().to_string();
@@ -663,7 +700,10 @@ async fn redirects_are_paced_and_held_to_the_policy() {
     let s = go(o).await.unwrap();
     assert_eq!(s.fetched_this_run, 1);
     let (a, b) = (r.s.times("/start/a")[0], r.s.times("/moved/a")[0]);
-    assert!(b - a >= Duration::from_millis(950), "{:?}", b - a);
+    // The stand-in stamps a request when its handler runs, so a busy machine can delay one stamp
+    // and not the next. Half the gap still shows a hop that wasn't paced (milliseconds apart);
+    // the exact spacing is checked on a paused clock in `loc/tests/pacer_and_route.rs`.
+    assert!(b - a >= Duration::from_millis(500), "{:?}", b - a);
     assert_eq!(r.pacer_state().sent, 2, "each hop is a slot in the budget");
 }
 
@@ -706,19 +746,22 @@ async fn a_gap_outlives_a_restart() {
         r.s.times("/loc/a.tar.bz2")[0],
         r.s.times("/loc/b.tar.bz2")[0],
     );
-    assert!(b - a >= Duration::from_millis(950), "{:?}", b - a);
+    // Half the gap, for the reason given in `redirects_are_paced_and_held_to_the_policy`.
+    assert!(b - a >= Duration::from_millis(500), "{:?}", b - a);
 }
 
 #[test]
 fn a_stamp_from_the_future_is_now() {
     let now = crate::loc::global::epoch_ms_in(Duration::ZERO);
+    // `elapsed()` runs after `instant_of`, so a busy machine adds to the 30 s; the margin is
+    // wide because only "about 30 s ago" and "about now" matter here.
     let ago = instant_of(now - 30_000).unwrap().elapsed();
     assert!(
-        ago >= Duration::from_secs(29) && ago <= Duration::from_secs(31),
+        ago >= Duration::from_secs(29) && ago <= Duration::from_secs(60),
         "{ago:?}"
     );
     let ahead = instant_of(now + 600_000).unwrap().elapsed();
-    assert!(ahead < Duration::from_secs(1));
+    assert!(ahead < Duration::from_secs(30), "{ahead:?}");
 }
 
 #[test]
@@ -748,6 +791,39 @@ async fn a_second_run_is_refused_while_one_holds_the_lock() {
     let e = go(r.opts()).await.unwrap_err().to_string();
     assert!(e.contains("holds"), "{e}");
     assert_eq!(r.s.hits(".tar.bz2"), 0);
+}
+
+/// A child forked while a lock is open shares the open file description, so dropping the
+/// parent's file doesn't free the lock until the child execs. `try_clone` is the same dup.
+/// The lock is taken once the other holder lets go within the grace, and still refused when
+/// the holder stays.
+#[test]
+fn a_lock_still_held_by_a_forked_child_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".x.lock");
+    let first = bulk::hold_lock(&path).unwrap();
+    let child = first.try_clone().unwrap();
+    drop(first);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(child);
+    });
+    // A grace far longer than the release takes, so a busy machine that delays the release
+    // thread can't use it up. `hold_lock` is this with `LOCK_GRACE`.
+    let again = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    assert!(bulk::lock_within(&again, Duration::from_secs(120)));
+    release.join().unwrap();
+    // Held for good: refused once the grace is over, not before. The holder doesn't change, so
+    // this can't fail by being slow.
+    let other = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let t = std::time::Instant::now();
+    assert!(!bulk::lock_within(&other, Duration::from_millis(100)));
+    assert!(t.elapsed() >= Duration::from_millis(100));
 }
 
 #[tokio::test]
@@ -795,9 +871,11 @@ async fn a_stop_during_a_wait_ends_it_too() {
     o.gap = Duration::from_secs(30);
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_hits(&r.s, ".tar.bz2", 1).await;
+    wait_for_fetched(&r, 1).await;
     tx.send_replace(true);
-    let s = tokio::time::timeout(Duration::from_secs(5), run)
+    // The wait it is in lasts 30 s; the limit only guards against a hang.
+    let s = tokio::time::timeout(Duration::from_secs(25), run)
         .await
         .unwrap()
         .unwrap()
@@ -1084,7 +1162,12 @@ async fn concurrency_is_the_policys_whatever_the_workers() {
         r.s.put(&format!("/hf/{n}.tar.bz2"), b"body".to_vec());
     }
     r.write_list();
-    r.s.delay(Duration::from_millis(100));
+    // Each pair of requests waits for the other, so two at once is seen on any machine, and
+    // is then held open for a moment so that a third admitted past the policy's limit of two
+    // would show in `most_at_once` too. That last part is a short wait, not a guarantee: on a
+    // machine slow enough to hold a worker back for longer, a broken limit could go unseen,
+    // and a working one is never reported as broken.
+    r.s.meet(2);
     let m = manifest(&names.map(|n| (n, sha(b"body"))));
     let mut o = r.mirrored(m, mirror_policy("concurrency = 2\n"), true);
     o.workers = 4;
@@ -1467,15 +1550,31 @@ async fn a_stop_ends_a_throttled_wait_and_keeps_the_part() {
     let m = manifest(&[("a", sha(&body))]);
     let mut o = r.mirrored(
         m,
-        mirror_policy("max_bytes_per_sec = 1000\nresume = true\n"),
+        mirror_policy("max_bytes_per_sec = 10\nresume = true\n"),
         true,
     );
     o.workers = 1;
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The part is created empty when the transfer starts. The first chunk is written to it
+    // just before the byte cap makes the transfer wait for that chunk's cost, so bytes in the
+    // part mean the stop will arrive during that wait. At 10 bytes a second even a 1 KiB chunk
+    // costs 100 s, longer than the limit below, so a wait that ignored the stop could not
+    // end in time by running out.
+    let part_dir = r.state().join("part");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let started = only_parts(&part_dir)
+            .iter()
+            .any(|n| std::fs::metadata(part_dir.join(n)).is_ok_and(|m| m.len() > 0));
+        if started {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no part was started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     tx.send_replace(true);
-    let s = tokio::time::timeout(Duration::from_secs(3), run)
+    let s = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .expect("a stop doesn't wait for the throttle")
         .unwrap()
@@ -1583,7 +1682,8 @@ async fn closed_while_waiting(extra: &str) {
     let m = manifest(&[("a", sha(b"body a")), ("b", sha(b"body b"))]);
     let mut o = r.mirrored(m, mirror_policy(extra), false);
     o.workers = 2;
-    let e = tokio::time::timeout(Duration::from_secs(10), go(o))
+    // The hold is an hour; the limit only has to be far below that.
+    let e = tokio::time::timeout(Duration::from_secs(120), go(o))
         .await
         .expect("a closed host's hold isn't waited out")
         .unwrap_err();
