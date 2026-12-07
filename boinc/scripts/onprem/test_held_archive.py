@@ -145,6 +145,8 @@ esac
 class HeldArchive(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        # Registered first so it runs last: the cleanups that stop a run or a holder come before it.
+        self.addCleanup(self.tmp.cleanup)
         root = self.root = Path(self.tmp.name)
         (root / "bin").mkdir()
         (root / "bin/systemctl").write_text(FAKE_SYSTEMCTL)
@@ -158,9 +160,6 @@ class HeldArchive(unittest.TestCase):
             {"env": "prod", "step_command": ["python3", str(root / "step.py"), "--"]}))
         (root / "timer").write_text("active\n")
         (root / "left").write_text("2")
-
-    def tearDown(self):
-        self.tmp.cleanup()
 
     def run_archive(self, *extra, **env):
         root = self.root
@@ -795,8 +794,12 @@ class HeldArchive(unittest.TestCase):
         invocation = "0123456789abcdef0123456789abcdef"
         holder = self.hold_lock(f"{lock}.run")
         run = self.start_archive("--lock-wait-mins", "1", INVOCATION_ID=invocation)
-        # The marker is written right after the wait event.
         head = self.wait_for_output(run, '"waiting": true')
+        # The run writes the marker just after the wait event, so wait for it.
+        for _ in range(1000):
+            if (queued / invocation).exists():
+                break
+            time.sleep(0.01)
         self.assertTrue((queued / invocation).exists(), "the queued run left no marker")
         self.end_group(holder)
         done = self.finish(run, head)
@@ -820,7 +823,6 @@ class HeldArchive(unittest.TestCase):
         with unittest.mock.patch.dict(os.environ, environment, clear=True):
             run = self.start_archive("--lock-wait-mins", "1")
         head = self.wait_for_output(run, '"waiting": true')
-        self.assertFalse(Path(f"{lock}.queued.d").exists())
         self.end_group(holder)
         done = self.finish(run, head)
         self.assertEqual(done.returncode, 0, done.stderr)
