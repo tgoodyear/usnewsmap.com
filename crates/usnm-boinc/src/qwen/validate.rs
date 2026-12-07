@@ -1275,10 +1275,10 @@ pub(crate) mod tests {
     fn a_unit_revisited_with_a_third_and_fourth_result_logs_each_pair_once_1857() {
         let tmp = tempfile::tempdir().unwrap();
         let texts = [
-            &[("c01", "one two three four")][..],
-            &[("c01", "one two three five")],
-            &[("c01", "nine ten eleven twelve")],
-            &[("c01", "one two three four")],
+            &[("c01", "one two three four"), ("c02", "five six seven eight")][..],
+            &[("c01", "one two three five"), ("c02", "five six seven eight")],
+            &[("c01", "nine ten eleven twelve"), ("c02", "alpha beta gamma delta")],
+            &[("c01", "one two three four"), ("c02", "five six seven eight")],
         ];
         let r: Vec<Vec<PathBuf>> = ["a", "b", "c", "d"]
             .iter()
@@ -1318,7 +1318,7 @@ pub(crate) mod tests {
     #[test]
     fn a_log_row_that_cannot_be_written_leaves_the_pair_to_the_next_call() {
         let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = (write(tmp.path(), "a", &[("c01", "one two three")]), write(tmp.path(), "b", &[("c01", "one two three")]));
+        let (a, b) = (write(tmp.path(), "a", &[("c01", "one two three"), ("c02", "four five six")]), write(tmp.path(), "b", &[("c01", "one two three"), ("c02", "four five six")]));
         // A directory where the log file should be.
         let log = tmp.path().join("pairs.jsonl");
         std::fs::create_dir(&log).unwrap();
@@ -1554,6 +1554,8 @@ pub(crate) mod tests {
             format!("{err}").contains("read by different models"),
             "{err}"
         );
+        // The same pair judged under another rule goes to its own log: one log holds a pair once.
+        let log2 = tmp.path().join("pairs-consensus.jsonl");
         let states = tmp.path().join("states");
         let err = compare_with(
             &a,
@@ -1562,7 +1564,7 @@ pub(crate) mod tests {
                 min_dice: 0.5,
                 rule: Rule::CropConsensusV2,
                 bundle_verdict: BundleVerdict::Unit,
-                log: Some(&log),
+                log: Some(&log2),
                 pages: None,
                 crop_states: Some(&states),
                 guard_job: None,
@@ -1574,7 +1576,7 @@ pub(crate) mod tests {
             "{err}"
         );
         let last: serde_json::Value = serde_json::from_str(
-            std::fs::read_to_string(&log)
+            std::fs::read_to_string(&log2)
                 .unwrap()
                 .lines()
                 .last()
