@@ -561,13 +561,31 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .read(true)
                 .open(log)?;
-            file.write_all(format!("{line}\n").as_bytes())?;
+            // An earlier write that stopped part-way leaves a fragment with no line end. Start
+            // on a fresh line then, so this row is not joined to the fragment and lost with it.
+            // Two writers doing this at once leave an empty line, which readers pass over.
+            let lead = if ends_mid_line(&mut file)? { "\n" } else { "" };
+            file.write_all(format!("{lead}{line}\n").as_bytes())?;
             file.sync_data()
         })()?;
         crate::pairlog::mark_logged(log, &job_id, &logged_rule, &name_a, &name_b);
     }
     verdict.map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Whether a log file that is not empty ends without a line end: a row whose write stopped
+/// part-way.
+fn ends_mid_line(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 /// The ids of the crops both results read where at least one reading has a
@@ -1383,6 +1401,29 @@ pub(crate) mod tests {
         // With the entry back, a third call adds nothing.
         compare(&a, &b, 0.5, Some(&log), None).unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_row_after_a_partly_written_one_starts_a_new_line_and_is_read() {
+        // A write that stopped part-way left a fragment with no line end. The next row must not
+        // be joined to it: the index would then say the pair is logged while no reader finds it.
+        let tmp = tempfile::tempdir().unwrap();
+        let texts = [("c01", "one two three"), ("c02", "four five six")];
+        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let log = tmp.path().join("pairs.jsonl");
+        std::fs::write(&log, "{\"job_id\":\"other\",\"a\":{\"resu").unwrap();
+        compare(&a, &b, 0.5, Some(&log), None).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.ends_with('\n'));
+        let last: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["agree"], true);
+        assert_eq!(crate::pairlog::PairLog::read(&text).pairs.len(), 1);
+        // A log that ends on a line end gets no extra line.
+        compare(&a, &b, 0.5, Some(&tmp.path().join("clean.jsonl")), None).unwrap();
+        let clean = std::fs::read_to_string(tmp.path().join("clean.jsonl")).unwrap();
+        assert_eq!(clean.lines().count(), 1);
+        assert!(!clean.starts_with('\n'));
     }
 
     const LONG_A: &str = "the evening paper printed the news of the harbour and the market today";
