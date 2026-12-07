@@ -403,9 +403,14 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                     println!("{doc_id} {done:?}");
                     continue;
                 }
-                let error = record
-                    .error
-                    .unwrap_or_else(|| "BOINC workunit failed for good".into());
+                // The reason and, when the journal has one, the engine failure's class (#1869).
+                let error = crate::failed_result::dead_letter_error(
+                    record
+                        .error
+                        .as_deref()
+                        .unwrap_or("BOINC workunit failed for good"),
+                    record.engine_failure.as_ref(),
+                );
                 let done = x::dead_letter(
                     handoff.as_ref(),
                     queue.as_ref(),

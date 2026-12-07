@@ -105,7 +105,7 @@ MAX_BOINC_WINDOW_HOURS = 8784  # A leap year.
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin", "engine_failure"}
+                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.
@@ -1156,6 +1156,12 @@ def adapt_boinc_record(record, job_dir_id, result=None):
         require(terminal is not None, "BOINC engine failure without a terminal failure")
         projection["failure"]["engine"] = {key: engine_failure.get(key)
                                            for key in ("class", "exit_status", "signal")}
+    # BOINC's exit status for the failed result (#1869) is checked as the bridge reads it and not
+    # kept: the projection's failure says how the engine ended, and this is the task's status.
+    result_exit_status = record.get("result_exit_status")
+    require(result_exit_status is None or (type(result_exit_status) is int and
+                                           -2147483648 <= result_exit_status <= 2147483647),
+            "invalid BOINC result exit status")
     if projection["bundle"] is not None:
         projection["workunit"] = "usnm_ocrb_" + str(projection["bundle"])
     if result is not None:

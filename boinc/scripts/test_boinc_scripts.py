@@ -2548,6 +2548,108 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1)
 
+    def test_bridge_spool_out_reads_a_failed_result_only_when_the_host_setting_is_on(self):
+        # #1869: with USNM_RECORD_ENGINE_FAILURE=1, a failed unit's result row goes to put-spool in
+        # a private file. Without the setting the step runs the commands it ran before.
+        with open(BRIDGE_JOB_SCRIPT) as f:
+            text = f.read()
+        block = text.split('if [ "$step" = spool-out ]; then\n  # Reads the spool', 1)[1].split("\n  exit 0\nfi\n", 1)[0]
+        for write in ("INSERT", "UPDATE", "DELETE"):
+            self.assertNotIn(write, block)
+        bindir = os.path.join(self.tmp, "spool-bin")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/bash\nif [ "$2" = workunit ]; then echo "$STUB_WU"; exit 0; fi\n'
+                    'printf "%s\\n" "$*" >> "$STUB_LOG"\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    '  if [ "$1" = --failed-result ]; then cp "$2" "$STUB_LOG.row"; fi\n  shift\ndone\n')
+        with open(os.path.join(bindir, "mysql"), "w") as f:
+            f.write('#!/bin/bash\nprintf "%s\\n" "$*" >> "$STUB_LOG.sql"\n'
+                    'case "$*" in *r.hostid*) echo 41; exit 0 ;; esac\n'
+                    '[ -z "${STUB_SQL_FAILS:-}" ] || { echo partial; exit 1; }\n'
+                    'printf "%s\\n" "$STUB_ROW"\n')
+        for name in ("usnm-boinc", "mysql"):
+            os.chmod(os.path.join(bindir, name), 0o755)
+        job = "a" * 64
+        wu = "usnm_" + job
+        proj = os.path.join(self.tmp, "proj")
+        spool = os.path.join(proj, "results", "batch")
+        secrets = os.path.join(self.tmp, "spool-secrets")
+        os.makedirs(spool)
+        os.makedirs(secrets)
+        with open(os.path.join(secrets, "db-runtime"), "w") as f:
+            f.write("pw")
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "$*" >&2; }\nruntime_password() { :; }\n'
+                  'step=spool-out\n  # Reads the spool' + block + "\n")
+        env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
+               "STUB_WU": wu, "STUB_ROW": "1\tABCD", "PROJ": proj, "SECRETS": secrets, "DB_HOST": "db",
+               "DB_RUNTIME_USER": "u", "DB_NAME": "usnmocr", "HANDOFF_DIR": "/handoff", "HANDOFF_URL": "/handoff-state",
+               "SHARE_DIR": os.path.join(self.tmp, "no-share"), "JOB_ID": job, "HANDOFF_SPOOL": spool}
+        base = f"handoff put-spool --to-url /handoff-state --root /handoff --spool {spool} --job {job} --host-id 41"
+
+        def run(markers, **extra):
+            for name in os.listdir(spool):
+                os.remove(os.path.join(spool, name))
+            for marker in markers:
+                with open(os.path.join(spool, wu + marker), "w") as f:
+                    f.write("0x2\n")
+            for path in (self.log, self.log + ".sql", self.log + ".row"):
+                if os.path.exists(path):
+                    os.remove(path)
+            r = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env={**env, **extra},
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            # The password file and the row file are gone when the step ends.
+            self.assertEqual(os.listdir(secrets), ["db-runtime"])
+            with open(self.log) as f:
+                put = f.read().splitlines()
+            with open(self.log + ".sql") as f:
+                sql = f.read().splitlines()
+            row = None
+            if os.path.exists(self.log + ".row"):
+                with open(self.log + ".row") as f:
+                    row = f.read()
+            return r, put, sql, row
+
+        # Off (unset, or any value but 1): one query, for the host id, and the same put-spool.
+        for off in ({}, {"USNM_RECORD_ENGINE_FAILURE": "0"}, {"USNM_RECORD_ENGINE_FAILURE": "true"}):
+            for markers in (["_error"], ["_no_output_files"], ["__file_result.json"]):
+                with self.subTest(off=off, markers=markers):
+                    _, put, sql, row = run(markers, **off)
+                    self.assertEqual(put, [base])
+                    self.assertEqual(len(sql), 1)
+                    self.assertIsNone(row)
+        on = {"USNM_RECORD_ENGINE_FAILURE": "1"}
+        # On, a unit with an error mask: the last result a client reported as failed.
+        _, put, sql, row = run(["_error"], **on)
+        self.assertEqual(len(put), 1)
+        self.assertRegex(put[0], "^" + re.escape(base) + " --failed-result " + re.escape(secrets) + r"/failed-result\.\w{6}$")
+        self.assertEqual(len(sql), 2)
+        self.assertIn(f"SELECT r.exit_status, HEX(r.stderr_out) FROM workunit w JOIN result r ON r.workunitid = w.id "
+                      f"WHERE w.name = '{wu}' AND r.outcome = 3 ORDER BY r.received_time DESC, r.id DESC LIMIT 1", sql[1])
+        self.assertEqual(row, "1\tABCD\n")
+        # On, a unit that returned no files: the canonical result's status, and no stderr.
+        _, put, sql, row = run(["_no_output_files"], **on)
+        self.assertIn(" --failed-result ", put[0])
+        self.assertIn(f"SELECT r.exit_status, '' FROM workunit w JOIN result r ON r.id = w.canonical_resultid "
+                      f"WHERE w.name = '{wu}'", sql[1])
+        self.assertNotIn("stderr_out", sql[1])
+        # On, the error marker wins when a spool has both, as it does in collect.
+        _, put, sql, row = run(["_error", "_no_output_files"], **on)
+        self.assertIn("r.outcome = 3", sql[1])
+        # On, a query that fails: the step goes on with an empty file.
+        r, put, sql, row = run(["_error"], **on, STUB_SQL_FAILS="1")
+        self.assertIn(" --failed-result ", put[0])
+        self.assertEqual(row, "")
+        self.assertIn(f"could not read the failed result of {wu}", r.stderr)
+        # On, a unit that succeeded, and a page in a bundle: nothing more is read or passed.
+        for markers, extra in ((["__file_result.json"], {}), (["_error"], {"STUB_WU": "usnm_ocrb_" + "b" * 64})):
+            with self.subTest(markers=markers, extra=extra):
+                _, put, sql, row = run(markers, **on, **extra)
+                self.assertEqual(put, [base])
+                self.assertEqual(len(sql), 1)
+                self.assertIsNone(row)
+
     def test_bridge_spool_out_batch_goes_on_past_a_failed_job(self):
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
         spools = {j: f"/project/usnmocr/results/{i}" for i, j in enumerate((j1, j2, j3))}

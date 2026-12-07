@@ -288,6 +288,31 @@ impl EngineFailure {
         let value = serde_json::to_value(self).unwrap_or_default();
         format!("{FAILURE_LINE_PREFIX}{value}")
     }
+
+    /// The server's class for a unit that returned no files.
+    pub fn no_output() -> Self {
+        Self::of_class("no_output")
+    }
+
+    /// The failure a worker printed in `stderr` ([`EngineFailure::line`]), as the server reads
+    /// it from BOINC's `result.stderr_out`. The line may be anywhere: the client wraps the text
+    /// and a wrapper may write after it or put a prefix before it on the same line. The last
+    /// line that holds [`FAILURE_LINE_PREFIX`] counts, and the first JSON value after the
+    /// prefix is the failure; what follows it on the line is ignored. None when there is no
+    /// such line, when its JSON is cut or has an unknown field, or when the failure isn't
+    /// valid ([`EngineFailure::is_valid`]). It never fails: an unreadable line is no line.
+    pub fn last_in(stderr: &str) -> Option<Self> {
+        let json = stderr
+            .lines()
+            .rev()
+            .find_map(|line| line.split_once(FAILURE_LINE_PREFIX))?
+            .1;
+        let failure = serde_json::Deserializer::from_str(json)
+            .into_iter::<Self>()
+            .next()?
+            .ok()?;
+        failure.is_valid().then_some(failure)
+    }
 }
 
 /// `s` with each run of control characters (newlines among them) as one space, trimmed.
@@ -781,6 +806,82 @@ mod tests {
         assert_eq!(
             EngineFailure::of_class("no_output").line(),
             r#"usnm_engine_failure {"class":"no_output"}"#
+        );
+    }
+
+    #[test]
+    fn the_server_finds_the_last_failure_line_anywhere_in_stderr() {
+        let failure = EngineFailure {
+            exit_status: Some(3),
+            stderr_tail: Some("Error in pixRead: \"not\" an image".into()),
+            ..EngineFailure::of_class("exit")
+        };
+        let line = failure.line();
+        // As the client stores it: wrapped, with the unit's own diagnostic before the line.
+        let wrapped = format!(
+            "<core_client_version>8.0.2</core_client_version>\n<![CDATA[\n<stderr_txt>\n\
+             Error: engine failed\n{line}\n</stderr_txt>\n]]>\n"
+        );
+        assert_eq!(EngineFailure::last_in(&wrapped), Some(failure.clone()));
+        // A wrapper's lines after it, a prefix before it on its line, text after the JSON and
+        // a carriage return change nothing.
+        for text in [
+            format!("{line}\ncleanup: removed the slot files\nexit 1\n"),
+            format!("2026-12-07 10:00:00 (1234): {line}\r\n"),
+            format!("{line} </stderr_txt>"),
+            line.clone(),
+        ] {
+            assert_eq!(
+                EngineFailure::last_in(&text),
+                Some(failure.clone()),
+                "{text}"
+            );
+        }
+        // The last line counts: the native task prints the unit's line again after its own.
+        let timeout = EngineFailure::of_class("timeout");
+        assert_eq!(
+            EngineFailure::last_in(&format!("{line}\ntoo slow\n{}\n", timeout.line())),
+            Some(timeout.clone())
+        );
+        // The last line is not replaced by an earlier one when it can't be read.
+        assert_eq!(
+            EngineFailure::last_in(&format!("{line}\nusnm_engine_failure {{\"class\":\n")),
+            None
+        );
+        // The tail may quote the prefix: the first one on the line starts the JSON.
+        let quoting = EngineFailure {
+            stderr_tail: Some("saw usnm_engine_failure {\"class\":\"exit\"} before".into()),
+            ..EngineFailure::of_class("signal")
+        };
+        assert_eq!(EngineFailure::last_in(&quoting.line()), Some(quoting));
+    }
+
+    #[test]
+    fn a_missing_cut_or_invalid_failure_line_is_no_line() {
+        let long = "x".repeat(FAILURE_TAIL_CHARS + 1);
+        for text in [
+            String::new(),
+            "Error: engine failed\n".into(),
+            // Cut at the start, as BOINC cuts a long stderr_out: the prefix is gone.
+            "ngine_failure {\"class\":\"exit\"}\n".into(),
+            "usnm_engine_failure".into(),
+            "usnm_engine_failure \n".into(),
+            "usnm_engine_failure {\"class\":\"exit\",\"exit_st".into(),
+            "usnm_engine_failure not json\n".into(),
+            "usnm_engine_failure [\"exit\"]\n".into(),
+            "usnm_engine_failure {\"exit_status\":1}\n".into(),
+            "usnm_engine_failure {\"class\":\"crashed\"}\n".into(),
+            "usnm_engine_failure {\"class\":\"exit\",\"host\":\"x\"}\n".into(),
+            "usnm_engine_failure {\"class\":\"exit\",\"exit_status\":\"1\"}\n".into(),
+            "usnm_engine_failure {\"class\":\"exit\",\"exit_status\":4294967296}\n".into(),
+            "usnm_engine_failure {\"class\":\"exit\",\"stderr_tail\":\"a\\u0007b\"}\n".into(),
+            format!("usnm_engine_failure {{\"class\":\"exit\",\"stderr_tail\":\"{long}\"}}\n"),
+        ] {
+            assert_eq!(EngineFailure::last_in(&text), None, "{text}");
+        }
+        assert_eq!(
+            EngineFailure::no_output(),
+            EngineFailure::of_class("no_output")
         );
     }
 
