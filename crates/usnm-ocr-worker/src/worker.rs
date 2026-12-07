@@ -887,7 +887,6 @@ impl Worker {
                         doc_id = %key.doc_id(), error = format!("{e:#}"),
                         "the engine crashed on the JP2 (status 136); reading the JP2 decoded here"
                     );
-                    read_secs = Instant::now();
                     let (decoded, took) = self
                         .read_decoded_jp2(&scan, m, work.path(), &run_id, trace)
                         .await;
@@ -895,6 +894,8 @@ impl Worker {
                     ocr_read_time += took;
                     match decoded {
                         Ok(out) => {
+                            // The engine's read alone, as for the other reads.
+                            read_secs = Instant::now() - took;
                             jp2_local_decode = true;
                             (scan, out)
                         }
@@ -1084,32 +1085,22 @@ impl Worker {
         run_id: &str,
         trace: &ReadTrace,
     ) -> (Result<EngineOutput, String>, Duration) {
-        let started = Instant::now();
-        let result = self.decode_and_read(scan, m, work, run_id, trace).await;
-        (result, started.elapsed())
-    }
-
-    async fn decode_and_read(
-        &self,
-        scan: &Scan,
-        m: &OcrMessage,
-        work: &Path,
-        run_id: &str,
-        trace: &ReadTrace,
-    ) -> Result<EngineOutput, String> {
-        let png = crate::jp2_decode::to_png_bounded(scan.bytes.clone())
-            .await
-            .map_err(|e| format!("{e:#}"))?;
+        // The duration is the engine's read only: neither the wait for the
+        // decode gate nor the conversion is in it, and a failed read is.
+        let png = match crate::jp2_decode::to_png_bounded(scan.bytes.clone()).await {
+            Ok(png) => png,
+            Err(e) => return (Err(format!("{e:#}")), Duration::ZERO),
+        };
         let dir = work.join("png");
-        tokio::fs::create_dir(&dir)
-            .await
-            .map_err(|e| format!("scratch dir: {e}"))?;
+        if let Err(e) = tokio::fs::create_dir(&dir).await {
+            return (Err(format!("scratch dir: {e}")), Duration::ZERO);
+        }
         if let Some(c) = &trace.metadata {
             c.input(&png, "png");
         }
-        self.read_image(&png, "png", m, &dir, run_id, trace)
-            .await
-            .map_err(|e| format!("{e:#}"))
+        let started = Instant::now();
+        let out = self.read_image(&png, "png", m, &dir, run_id, trace).await;
+        (out.map_err(|e| format!("{e:#}")), started.elapsed())
     }
 
     /// Write `bytes` to the scratch dir as `page.<ext>` and read it.
