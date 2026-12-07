@@ -67,8 +67,8 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
         );
     }
     out.push_str("\n| Job | Page | A | B | Agree | Crop | Dice |\n|---|---|---|---|---|---|---|\n");
-    if let Ok(text) = std::fs::read_to_string(pairs) {
-        let log = PairLog::read(&text);
+    if let Ok(bytes) = std::fs::read(pairs) {
+        let log = PairLog::read_bytes(&bytes);
         for v in &log.pairs {
             let job = v["job_id"].as_str().unwrap_or("");
             let doc = pages.get(job).map(|p| p.0.as_str()).unwrap_or("");

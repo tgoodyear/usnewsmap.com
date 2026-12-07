@@ -65,9 +65,9 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
         }
     }
     out.push_str("\n| Job | Page | A | B | Agree | Mode | Dice |\n|---|---|---|---|---|---|---|\n");
-    if let Ok(text) = std::fs::read_to_string(pairs) {
+    if let Ok(bytes) = std::fs::read(pairs) {
         // Each unordered pair of a unit once, as first logged (#1857).
-        let log = PairLog::read(&text);
+        let log = PairLog::read_bytes(&bytes);
         for v in &log.pairs {
             let job = v["job_id"].as_str().unwrap_or("");
             let doc = pages.get(job).map(|p| p.0.as_str()).unwrap_or("");

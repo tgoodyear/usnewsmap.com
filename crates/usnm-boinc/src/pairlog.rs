@@ -114,10 +114,17 @@ impl PairLog {
     /// `job_id` and the two `result` names alone, so the answer is the same for old rows (no
     /// `pair_key`, a pair logged again or in the other order) and for new ones.
     pub fn read(text: &str) -> Self {
+        Self::read_bytes(text.as_bytes())
+    }
+
+    /// [`PairLog::read`] from the file's bytes. Each line is parsed on its own, so a line that
+    /// is not JSON, or not UTF-8 (a write that stopped inside a character), is passed over and
+    /// the rows around it are still read.
+    pub fn read_bytes(bytes: &[u8]) -> Self {
         let mut log = Self::default();
         let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        for line in bytes.split(|b| *b == b'\n') {
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
                 continue;
             };
             let name = |side: &str| v[side]["result"].as_str().unwrap_or("").to_owned();
@@ -289,6 +296,21 @@ mod tests {
             .chain(old[5..].iter().cloned())
             .collect();
         assert_eq!(answer(&reversed), want, "new then old rows");
+    }
+
+    #[test]
+    fn a_fragment_that_stops_inside_a_character_hides_no_other_row() {
+        // "é" is two bytes; the write stopped after the first.
+        let mut bytes = row("j1", "r0", "r1", true, true).into_bytes();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"job_id\":\"caf\xc3");
+        bytes.push(b'\n');
+        bytes.extend_from_slice(row("j2", "s0", "s1", true, true).as_bytes());
+        bytes.push(b'\n');
+        assert!(std::str::from_utf8(&bytes).is_err());
+        let log = PairLog::read_bytes(&bytes);
+        assert_eq!(log.pairs.len(), 2);
+        assert_eq!(log.units.len(), 2);
     }
 
     #[test]

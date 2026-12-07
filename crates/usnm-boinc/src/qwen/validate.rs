@@ -563,9 +563,12 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
                 .append(true)
                 .read(true)
                 .open(log)?;
+            // One writer at a time looks at the end of the log and appends: a second writer
+            // could otherwise leave a fragment between this one's look and its write. The lock
+            // is advisory and is released when the file is closed.
+            file.lock()?;
             // An earlier write that stopped part-way leaves a fragment with no line end. Start
             // on a fresh line then, so this row is not joined to the fragment and lost with it.
-            // Two writers doing this at once leave an empty line, which readers pass over.
             let lead = if ends_mid_line(&mut file)? { "\n" } else { "" };
             file.write_all(format!("{lead}{line}\n").as_bytes())?;
             file.sync_data()
@@ -1427,6 +1430,42 @@ pub(crate) mod tests {
         let clean = std::fs::read_to_string(tmp.path().join("clean.jsonl")).unwrap();
         assert_eq!(clean.lines().count(), 1);
         assert!(!clean.starts_with('\n'));
+    }
+
+    #[test]
+    fn a_row_waits_for_another_writer_to_finish_with_the_log() {
+        // While another writer holds the log (between its look at the end and its write), this
+        // one must not append: it waits, then finds what the other left and starts a new line.
+        let tmp = tempfile::tempdir().unwrap();
+        let texts = [("c01", "one two three"), ("c02", "four five six")];
+        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let log = tmp.path().join("pairs.jsonl");
+        let mut other = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        other.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (log2, a2, b2) = (log.clone(), a.clone(), b.clone());
+        let writer = std::thread::spawn(move || {
+            compare(&a2, &b2, 0.5, Some(&log2), None).unwrap();
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the row was written while another writer held the log"
+        );
+        // The other writer leaves a fragment and stops.
+        other.write_all(b"{\"job_id\":\"other\",\"a\":{\"resu").unwrap();
+        drop(other);
+        writer.join().unwrap();
+        done_rx.recv().unwrap();
+        let bytes = std::fs::read(&log).unwrap();
+        assert_eq!(crate::pairlog::PairLog::read_bytes(&bytes).pairs.len(), 1);
+        assert!(bytes.ends_with(b"\n"));
     }
 
     const LONG_A: &str = "the evening paper printed the news of the harbour and the market today";
