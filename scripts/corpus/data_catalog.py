@@ -1543,7 +1543,8 @@ def boinc_failures(db, filters):
     of each job: one item per source, class of engine failure and engine profile. `class` is null
     for a job whose record does not say how the engine ended. `jobs` counts jobs, so a page that
     failed again on a retry is counted once per failed job; `pages` counts the pages they are
-    for. Sources are never summed."""
+    for. Sources are never summed: two sources may hold the same job, so `sources` has each
+    source's own total of jobs and there is none across them."""
     require(set(filters) <= {"source"}, "boinc_failures takes only --source")
 
     def counts(conn):
@@ -1557,8 +1558,12 @@ def boinc_failures(db, filters):
                              " GROUP BY 1,2,3 ORDER BY 1,2,3 LIMIT ?",
                              (*args, MAX_BOINC_FAILURE_GROUPS + 1)).fetchall()
         require(len(found) <= MAX_BOINC_FAILURE_GROUPS, "too many failure groups; pass --source")
+        totals = {}
+        for row in found:
+            totals[row["source"]] = totals.get(row["source"], 0) + row["jobs"]
         return {"items": [{key: row[key] for key in ("source", "class", "profile", "jobs", "pages")}
-                          for row in found], "jobs": sum(row["jobs"] for row in found)}
+                          for row in found],
+                "sources": [{"source": source, "jobs": jobs} for source, jobs in sorted(totals.items())]}
     return bounded_query(db, counts)
 
 
@@ -2364,9 +2369,11 @@ result). failure gains engine (class, exit_status, signal) only when the record 
 engine ended (#1869); the engine's stderr is never kept. One row per source, page and job; the time is when the journal was read. It is not in
 the snapshot or in an engine run's counts; list with query boinc_run [--status S] [--page-id P].
 query boinc_failures [--source S] counts the jobs whose status is failed, from each job's latest
-row: {"items":[{"source","class","profile","jobs","pages"}],"jobs":N}, one item per source,
-failure.engine.class (null when the record has none) and engine.profile. jobs counts jobs, so
-a page that failed again on a retry counts once per failed job; pages counts their pages.
+row: {"items":[{"source","class","profile","jobs","pages"}],"sources":[{"source","jobs"}]}, one
+item per source, failure.engine.class (null when the record has none) and engine.profile. jobs
+counts jobs, so a page that failed again on a retry counts once per failed job; pages counts
+their pages. sources has each source's total of jobs; there is no total across sources, which
+may hold the same job.
 These statuses remain independent, per source and optional run_id; ok/selected NEVER
 implies accepted/imported/indexed. Event time, then lexicographic event_id breaks ties.
 Artifact hash/reference and run config/input are immutable within their identities.

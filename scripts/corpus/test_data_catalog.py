@@ -2277,29 +2277,39 @@ class BoincJournalTests(unittest.TestCase):
         self.write(self.record(job=self.other_job("sn00000001/1900-01-01/ed-1/seq-5")))  # Not failed.
         self.assertEqual(self.ingest()["inserted"], 6)
         source = "bridge-test-fixture"
-        expected = {"jobs": 5, "items": [
+        expected = {"sources": [{"source": source, "jobs": 5}], "items": [
             {"source": source, "class": None, "profile": profile, "jobs": 1, "pages": 1},
             {"source": source, "class": "signal", "profile": profile, "jobs": 1, "pages": 1},
             {"source": source, "class": "timeout", "profile": profile, "jobs": 2, "pages": 1},
             {"source": source, "class": "timeout", "profile": profile + "x", "jobs": 1, "pages": 1}]}
         self.assertEqual(c.boinc_failures(self.db, {}), expected)
         self.assertEqual(c.boinc_failures(self.db, {"source": source}), expected)
-        self.assertEqual(c.boinc_failures(self.db, {"source": "another"}), {"jobs": 0, "items": []})
+        self.assertEqual(c.boinc_failures(self.db, {"source": "another"}), {"sources": [], "items": []})
         self.assertNotIn("Segmentation", json.dumps(c.boinc_failures(self.db, {})))
+        # The same journal read under a second source: each source keeps its own counts and total.
+        c.ingest_boinc_journal(self.db, self.journal, self.work / "again.jsonl", "again", "bridge-test-other",
+                               "2026-10-11T00:00:00Z")
+        both = c.boinc_failures(self.db, {})
+        self.assertEqual(both["sources"], [{"source": source, "jobs": 5},
+                                           {"source": "bridge-test-other", "jobs": 5}])
+        self.assertEqual([item for item in both["items"] if item["source"] == source], expected["items"])
+        self.assertEqual(len(both["items"]), 8)
+        self.assertNotIn("jobs", both)
+        self.assertEqual(c.boinc_failures(self.db, {"source": source}), expected)
         # A later read in which a job is no longer failed moves it out of the counts.
         shutil.rmtree(self.journal)
         self.write(self.record(job=self.job, stage="published"), self.result())
         self.ingest("boinc-2", "2026-10-12T00:00:00Z")
-        self.assertEqual(c.boinc_failures(self.db, {})["jobs"], 4)
+        self.assertEqual(c.boinc_failures(self.db, {"source": source})["sources"], [{"source": source, "jobs": 4}])
         for filters in ({"status": "failed"}, {"page_id": BOINC_JOB_PAGE}, {"source": "not a token"}):
             with self.assertRaises(c.CatalogError):
                 c.boinc_failures(self.db, filters)
         with mock.patch.object(c, "MAX_BOINC_FAILURE_GROUPS", 2), self.assertRaises(c.CatalogError):
             c.boinc_failures(self.db, {})
         listed = json.loads(subprocess.run(
-            [sys.executable, str(SCRIPT), "--db", str(self.db), "query", "boinc_failures"], cwd=ROOT,
-            capture_output=True, text=True, timeout=10, check=True).stdout)
-        self.assertEqual(listed["jobs"], 4)
+            [sys.executable, str(SCRIPT), "--db", str(self.db), "query", "boinc_failures", "--source", source],
+            cwd=ROOT, capture_output=True, text=True, timeout=10, check=True).stdout)
+        self.assertEqual(listed["sources"], [{"source": source, "jobs": 4}])
 
     def test_no_free_text_scan_url_or_ledger_is_kept(self):
         self.write(self.record(error="a volunteer wrote this", ledger={"batch_version": 1}))

@@ -500,13 +500,14 @@ python3 scripts/corpus/data_catalog.py --db catalog.sqlite query boinc_failures 
 ```
 
 It returns one item per source, class of engine failure and engine profile, with
-`jobs` and `pages`, and the total of `jobs`. The classes are `exit`, `signal`,
+`jobs` and `pages`, and each source's total of `jobs`. The classes are `exit`, `signal`,
 `timeout`, `memory` and `no_output`. `class` is null for a job whose record does
 not say how the engine ended, which is every job that failed before the bridge
 recorded it. `jobs` counts jobs, so a page that failed again on a retry counts
 once per failed job, and `pages` counts the pages those jobs are for. A failed
 job stays counted after a retry of its page is published. Sources are not
-summed. The counts cover the jobs that have been ingested, so they are as fresh
+summed, because two sources may hold the same job, so there is no total across
+them. The counts cover the jobs that have been ingested, so they are as fresh
 as the last `ingest-boinc-journal`. They are not in the snapshot.
 
 What is checked offline, against fixtures built from the contract crate's real job
