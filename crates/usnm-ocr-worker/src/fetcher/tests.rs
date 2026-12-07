@@ -182,15 +182,22 @@ async fn wait_for_hits(s: &StandIn, suffix: &str, n: usize) {
     }
 }
 
-/// Waits until the budget has handed out `n` slots: one for the list, then one for each
-/// archive. The request holding the last slot is asleep until the slot's time when this
-/// returns, so a signal sent now arrives during its wait.
-async fn wait_for_slots(r: &Rig, n: u64) {
+/// Waits until the run's status file says `n` archives have been fetched. The run and the test
+/// share one thread, and the run goes on to wait for the next request's turn without waiting
+/// on anything else first, so a signal sent now lands in that wait. (Whether the slot comes
+/// from the global budget or from the policy's own gap, the wait is stop-aware either way.)
+async fn wait_for_fetched(r: &Rig, n: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while r.pacer_state().sent < n {
+    loop {
+        let status = std::fs::read(r.out().join("bulk-status.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Status>(&b).ok());
+        if status.is_some_and(|s| s.fetched_this_run >= n) {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "the budget never gave out {n} slots"
+            "the run never fetched {n} archive(s)"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -656,7 +663,7 @@ async fn a_slow_down_during_the_wait_stops_the_waiting_request() {
     o.gap = Duration::from_secs(5);
     let run = tokio::spawn(go(o));
     wait_for_hits(&r.s, "/loc/a.tar.bz2", 1).await;
-    wait_for_slots(&r, 3).await;
+    wait_for_fetched(&r, 1).await;
     assert_eq!(r.s.hits("/loc/a.tar.bz2"), 1);
     GlobalPacer::new(r.pacer()).slow_down("HTTP 429 to the scan fetcher");
     let e = run.await.unwrap().unwrap_err().to_string();
@@ -857,7 +864,7 @@ async fn a_stop_during_a_wait_ends_it_too() {
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
     wait_for_hits(&r.s, ".tar.bz2", 1).await;
-    wait_for_slots(&r, 3).await;
+    wait_for_fetched(&r, 1).await;
     tx.send_replace(true);
     // The wait it is in lasts 30 s; the limit only guards against a hang.
     let s = tokio::time::timeout(Duration::from_secs(25), run)
