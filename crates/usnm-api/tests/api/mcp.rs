@@ -326,7 +326,7 @@ async fn transport_rejects_oversize_malformed_and_unsupported_protocol_requests(
             "2025-11-25",
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
-        ("{".into(), "2025-11-25", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("{".into(), "2025-11-25", StatusCode::BAD_REQUEST),
         (initialize().to_string(), "unknown", StatusCode::BAD_REQUEST),
     ] {
         let response = app(state.clone())
