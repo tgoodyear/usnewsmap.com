@@ -69,7 +69,7 @@ Read by:
 
 - `boinc/scripts/install.py` installs templates and job files into a project; `boinc/scripts/boinc-app-release.sh` builds the worker image and stages the files; `boinc/images/bridge/Containerfile` copies templates and the Iris and training helpers into the bridge image.
 - `usnm-boinc` and `usnm-qwen-app` embed the Qwen locks, the disk policy and the benchmark template.
-- One workflow builds each image: `boinc-worker.yml`, `boinc-ndlocr-lite.yml`, `boinc-qwen.yml`, `boinc-surya.yml`, `boinc-iris.yml` and `boinc-train.yml`. Each builds without publishing on a pull request that touches what it is built from, and publishes only from a manual run on `main`.
+- One workflow builds each image: `boinc-worker.yml`, `boinc-ndlocr-lite.yml`, `boinc-qwen.yml`, `boinc-surya.yml`, `boinc-iris.yml` and `boinc-train.yml`. Each builds without publishing on a pull request that touches what it is built from, and publishes only from a manual run on `main`. The exception is `boinc-surya.yml`: its app is retired, so it runs only by hand (see [docs/boinc/apps/surya.md](../docs/boinc/apps/surya.md#retirement-2-november-2026)).
 
 ## `bench/`
 

@@ -83,8 +83,6 @@ jobs:
       boinc_worker_arches: ${{ steps.f.outputs.boinc_worker_arches }}
       boinc_qwen: ${{ steps.f.outputs.boinc_qwen }}
       boinc_qwen_models: ${{ steps.f.outputs.boinc_qwen_models }}
-      boinc_surya: ${{ steps.f.outputs.boinc_surya }}
-      boinc_surya_variants: ${{ steps.f.outputs.boinc_surya_variants }}
       boinc_ndlocr: ${{ steps.f.outputs.boinc_ndlocr }}
       boinc_native: ${{ steps.f.outputs.boinc_native }}
       boinc_ocr_native: ${{ steps.f.outputs.boinc_ocr_native }}
@@ -1012,13 +1010,15 @@ jobs:
         run: scripts/ci/base-images.sh --check
 
   # The BOINC image and native-app builds (#1585). Each is its own workflow file, which also takes a
-  # manual dispatch to publish (boinc-worker, -qwen, -surya, -ndlocr-lite); here `changes` has already
+  # manual dispatch to publish (boinc-worker, -qwen, -ndlocr-lite); here `changes` has already
   # worked out whether the change reaches what it builds, so a change that doesn't skips the call and
   # takes no runner. These used to start from their own `paths:` filter and spend a runner slot each
   # on a selector job that ran the same scripts/ci/changes.sh. A manual dispatch of ci builds none of
   # them, as before. Their check jobs run with the read-only token of the called workflow's top-level
   # `permissions`; the `packages: write` below is only the ceiling GitHub requires for the called
   # file's dispatch-only publish jobs, which never run from here.
+  # boinc-surya.yml is not called: the app is retired, and since 7 December 2026 its image builds
+  # only on a manual dispatch of that workflow (docs/boinc/apps/surya.md, "Retirement").
   boinc-worker:
     name: boinc-worker
     needs: changes
@@ -1040,17 +1040,6 @@ jobs:
     uses: ./.github/workflows/boinc-qwen.yml
     with:
       models: ${{ needs.changes.outputs.boinc_qwen_models }}
-
-  boinc-surya:
-    name: boinc-surya
-    needs: changes
-    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.boinc_surya == 'true'
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/boinc-surya.yml
-    with:
-      variants: ${{ needs.changes.outputs.boinc_surya_variants }}
 
   boinc-ndlocr-lite:
     name: boinc-ndlocr-lite

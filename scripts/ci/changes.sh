@@ -61,7 +61,7 @@
 # ocr_worker, ocr_dash: the OCR worker's and the LAN dashboard's EL9 build.
 # ocr_worker also runs the RHEL 10 and Tesseract image check. On main, either
 # one runs the release job, whose release holds both binaries.
-# boinc_worker, boinc_qwen, boinc_surya, boinc_ndlocr, boinc_native, boinc_ocr_native,
+# boinc_worker, boinc_qwen, boinc_ndlocr, boinc_native, boinc_ocr_native,
 # ocr_dashboard: the BOINC worker image workflows, the native BOINC apps'
 # builds on five targets and the dashboard's static build, which ci.yml calls
 # as reusable workflows when these outputs are true (#1585). They run for what each builds, not for
@@ -73,25 +73,26 @@
 # Cargo resolves for the roots change or the manifest's other settings do.
 # Files the image's own recipe reads are listed below. ci.yml's `changes` job is the only
 # filter: those workflows have no `paths:` of their own.
-# A pull request builds the four BOINC worker images (boinc_worker, boinc_qwen,
-# boinc_surya, boinc_ndlocr) only for their own recipe: the files listed below,
+# A pull request builds the three BOINC worker images (boinc_worker, boinc_qwen,
+# boinc_ndlocr) only for their own recipe: the files listed below,
 # their workflow and build action. A change that reaches them only through the
 # crates (a crate in the closure, a file the crates embed elsewhere, what Cargo
 # resolves) builds them once on main, after the merge, which a manual publish
 # from main rebuilds anyway (#1585). The native apps and the dashboard keep
 # the crate closure on pull requests too.
+# The retired usnm_surya image has no output: boinc-surya.yml runs only on a
+# manual dispatch (since 7 December 2026), so nothing here selects it.
 # boinc_worker_arches: the worker's architectures, as a JSON list. A pull
 # request builds amd64 alone unless the worker's recipe changed (its
 # Containerfile, the engine's Containerfile, the apt bases' lock or the script
 # that reads it, .dockerignore, its workflow or build action); main builds both (#1585).
-# boinc_qwen_models, boinc_surya_variants: the Qwen models and the Surya
-# variants the image workflows' check job builds, as JSON lists (#1585).
-# The two of each pair share the usnm-boinc build stage and differ only in
-# their weights or their llama.cpp base, so a change that reaches only that
-# stage (crates, the files they embed elsewhere, the toolchain, .dockerignore)
-# builds the first, on main and on a pull request. A change to
-# the image's own directory or scripts, to its workflow or build action, and a
-# run of everything build every one, as publishing does.
+# boinc_qwen_models: the Qwen models the image workflow's check job builds, as
+# a JSON list (#1585). The two share the usnm-boinc build stage and differ only
+# in their weights, so a change that reaches only that stage (crates, the files
+# they embed elsewhere, the toolchain, .dockerignore) builds the first, on main
+# and on a pull request. A change to the image's own directory or scripts, to
+# its workflow or build action, and a run of everything build both, as
+# publishing does.
 set -euo pipefail
 out=${GITHUB_OUTPUT:-/dev/stdout}
 # Known only once the changed files are; "run everything" keeps them.
@@ -99,7 +100,7 @@ provision=false
 ops=false
 forced=
 all() {
-  printf 'rust=true\nquickwit=true\nquickwit_parity=true\nquickwit_pipeline=true\nquickwit_suites=["parity","pipeline"]\nweb=true\nimage=true\ne2e=true\nfixtures=true\nops=%s\ncode=true\nmarkdown=true\nprovision=%s\nocr_worker=true\nocr_dash=true\nocr_dashboard=true\nboinc_worker=true\nboinc_qwen=true\nboinc_surya=true\nboinc_ndlocr=true\nboinc_native=true\nboinc_ocr_native=true\ninfra=true\npage_language=true\ncontrib=true\nocr_gold=true\nboinc_pages=true\nedge=true\ncheck=true\nqueue=true\nimages=["api","ingest","ja-ocr"]\nboinc_qwen_models=["2b","8b"]\nboinc_surya_variants=["cuda","vulkan"]\nboinc_worker_arches=["amd64","arm64"]\n' "$ops" "$provision" >> "$out"
+  printf 'rust=true\nquickwit=true\nquickwit_parity=true\nquickwit_pipeline=true\nquickwit_suites=["parity","pipeline"]\nweb=true\nimage=true\ne2e=true\nfixtures=true\nops=%s\ncode=true\nmarkdown=true\nprovision=%s\nocr_worker=true\nocr_dash=true\nocr_dashboard=true\nboinc_worker=true\nboinc_qwen=true\nboinc_ndlocr=true\nboinc_native=true\nboinc_ocr_native=true\ninfra=true\npage_language=true\ncontrib=true\nocr_gold=true\nboinc_pages=true\nedge=true\ncheck=true\nqueue=true\nimages=["api","ingest","ja-ocr"]\nboinc_qwen_models=["2b","8b"]\nboinc_worker_arches=["amd64","arm64"]\n' "$ops" "$provision" >> "$out"
   echo "running everything: $1"
   exit 0
 }
@@ -111,11 +112,11 @@ if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ]; then
         echo "ocr-worker publication scope requires refs/heads/main" >&2
         exit 1
       }
-      for part in rust quickwit quickwit_parity quickwit_pipeline web image e2e fixtures ops code markdown provision ocr_worker ocr_dash ocr_dashboard boinc_worker boinc_qwen boinc_surya boinc_ndlocr boinc_native boinc_ocr_native infra page_language contrib ocr_gold boinc_pages edge check queue; do
+      for part in rust quickwit quickwit_parity quickwit_pipeline web image e2e fixtures ops code markdown provision ocr_worker ocr_dash ocr_dashboard boinc_worker boinc_qwen boinc_ndlocr boinc_native boinc_ocr_native infra page_language contrib ocr_gold boinc_pages edge check queue; do
         case "$part" in rust|queue|ocr_worker) value=true ;; *) value=false ;; esac
         printf '%s=%s\n' "$part" "$value" >> "$out"
       done
-      printf '%s\n' 'quickwit_suites=[]' 'images=[]' 'boinc_qwen_models=[]' 'boinc_surya_variants=[]' 'boinc_worker_arches=[]' >> "$out"
+      printf '%s\n' 'quickwit_suites=[]' 'images=[]' 'boinc_qwen_models=[]' 'boinc_worker_arches=[]' >> "$out"
       echo "OCR worker checks and attested release only; no application rollout"
       exit 0
       ;;
@@ -184,8 +185,7 @@ matches '^\.github/workflows/ci\.yml$' && {
 }
 # A workflow, or the composite action it builds with, is an input of its own
 # job: editing it runs that job and no other. The first argument may name more
-# than one output: an edit to the Qwen or Surya workflow builds every model or
-# variant.
+# than one output: an edit to the Qwen workflow builds every model.
 workflow_input() {
   local re="^\.github/(workflows/$2\.yml$"
   [ -z "${3:-}" ] || re="$re|actions/$3/"
@@ -193,7 +193,6 @@ workflow_input() {
 }
 workflow_input "boinc_worker boinc_worker_arm64" boinc-worker boinc-worker-build
 workflow_input "boinc_qwen boinc_qwen_8b" boinc-qwen boinc-qwen-build
-workflow_input "boinc_surya boinc_surya_vulkan" boinc-surya boinc-surya-build
 workflow_input boinc_ndlocr boinc-ndlocr-lite
 workflow_input boinc_native boinc-quality-native
 workflow_input boinc_ocr_native boinc-ocr-native
@@ -276,18 +275,14 @@ ocr_dashboard=$ocr_dash
 # Containerfile, its smoke tests and what they download or pin. The worker and
 # NDLOCR images also build usnm-boinc's examples (narrow_examples).
 boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/Containerfile$|boinc/scripts/smoke-worker\.py$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
-# The two also read their pinned apt bases with scripts/ci/apt-base.sh and install them with
+# The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
 # boinc/apps/apt-ubuntu-snapshot.sh (#1683).
 boinc_qwen='^(boinc/apps/qwen/|boinc/apps/apt-ubuntu-snapshot\.sh$|scripts/ci/apt-base\.sh$|boinc/scripts/qwen_(disk|cold_cache)\.py$|rust-toolchain\.toml$|\.dockerignore$)'
-boinc_surya='^(boinc/apps/surya/|boinc/apps/apt-ubuntu-snapshot\.sh$|scripts/ci/apt-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
-# What sets the second Qwen model (8b) and Surya variant (vulkan) apart from the first, so a pull
-# request builds them too (#1585): the image's own directory, whose pins usnm-boinc also embeds
-# (the Qwen weights and disk policy, the Surya engine lock with the Vulkan base), and the scripts
-# that check each Qwen payload. Crates, the files they embed elsewhere, the toolchain and
-# .dockerignore reach only the build stage and context the two share. The Vulkan variant has its
-# own apt base, so the script that installs it and the one that reads its pin count for it (#1683).
+# What sets the second Qwen model (8b) apart from the first, so a pull request builds it too
+# (#1585): the image's own directory, whose pins usnm-boinc also embeds (the Qwen weights and disk
+# policy), and the scripts that check each Qwen payload. Crates, the files they embed elsewhere,
+# the toolchain and .dockerignore reach only the build stage and context the two share.
 boinc_qwen_8b='^(boinc/apps/qwen/|boinc/scripts/qwen_(disk|cold_cache)\.py$)'
-boinc_surya_vulkan='^(boinc/apps/surya/|boinc/apps/apt-ubuntu-snapshot\.sh$|scripts/ci/apt-base\.sh$)'
 # What the worker's arm64 build reads that amd64's doesn't already check: the two Containerfiles,
 # whose bases and Rust image differ by architecture, the pinned apt bases, one per architecture,
 # and the script that reads them (#1681), and the build context's filter (#1585).
@@ -509,7 +504,6 @@ narrow_release ocr_dashboard usnm-ocr-dash
 if [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then
   narrow_examples boinc_worker usnm-boinc
   narrow_release boinc_qwen usnm-boinc
-  narrow_release boinc_surya usnm-boinc
   narrow_examples boinc_ndlocr usnm-boinc usnm-ocr-adapter
 fi
 narrow_examples boinc_native usnm-quality-app usnm-qwen-app usnm-ocr-quality usnm-ocr-contract
@@ -531,9 +525,8 @@ for part in image_api image_ingest image_ja_ocr; do
 done
 selected_image=false
 selected_qwen=false
-selected_surya=false
 selected_worker=false
-for part in rust queue quickwit_parity quickwit_pipeline web image e2e fixtures ocr_worker ocr_dash ocr_dashboard boinc_worker boinc_qwen boinc_surya boinc_ndlocr boinc_native boinc_ocr_native; do
+for part in rust queue quickwit_parity quickwit_pipeline web image e2e fixtures ocr_worker ocr_dash ocr_dashboard boinc_worker boinc_qwen boinc_ndlocr boinc_native boinc_ocr_native; do
   if matches_built "${!part}" ||
     { [ "$part" = rust ] && matches '^fixtures/ocr-gold/bundle-v1\.lock\.json$'; } ||
     { [ "$part" = image ] && [ "${#images[@]}" -gt 0 ]; } ||
@@ -544,7 +537,6 @@ for part in rust queue quickwit_parity quickwit_pipeline web image e2e fixtures 
       quickwit_pipeline) selected_pipeline=true ;;
       image) selected_image=true ;;
       boinc_qwen) selected_qwen=true ;;
-      boinc_surya) selected_surya=true ;;
       boinc_worker) selected_worker=true ;;
     esac
   else echo "$part=false" >> "$out"; fi
@@ -581,7 +573,6 @@ variants() {
   fi
 }
 variants boinc_qwen_models "$selected_qwen" boinc_qwen_8b 2b 8b >> "$out"
-variants boinc_surya_variants "$selected_surya" boinc_surya_vulkan cuda vulkan >> "$out"
 variants boinc_worker_arches "$selected_worker" boinc_worker_arm64 amd64 arm64 both >> "$out"
 for part in page_language contrib ocr_gold edge check; do
   if matches "${!part}" || [[ " $forced " == *" $part "* ]]; then echo "$part=true" >> "$out"; else echo "$part=false" >> "$out"; fi
