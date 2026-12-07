@@ -208,6 +208,171 @@ class Build(unittest.TestCase):
             self.assertNotIn("examples", json.load(open(cfg)))
 
 
+ALTO8 = ('<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Layout><Page WIDTH="500" HEIGHT="200"><PrintSpace>'
+         '<TextBlock><TextLine>' + "<SP/>".join(
+             f'<String CONTENT="{t}" HPOS="{10 + 60 * k}" VPOS="10" WIDTH="50" HEIGHT="20"/>'
+             for k, t in enumerate(["The", "tbe", "cat", "sat", "on", "mat", "dog", "run"]))
+         + '</TextLine></TextBlock></PrintSpace></Page></Layout></alto>')
+TESS8 = ["The", "the", "cot", "sot", "an", "rnat", "dop", "rum"]
+# Qwen's reading of each LoC word's crop, by word number; 3 has none.
+QWEN8 = {1: "the", 2: "Cat.", 4: " ", 5: "—", 6: "big dog", 7: "ran"}
+
+
+@unittest.skipUnless(HAVE_PIL, "needs Pillow")
+class OursReadings(unittest.TestCase):
+    """--list-ours-crops and --ours-readings (#2309): Qwen's reading of a disputed word's crop as ours."""
+
+    def setUp(self):
+        from PIL import Image
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.d = self.tmp.name
+        Image.new("L", (500, 200), 255).save(os.path.join(d, "p.png"))
+        open(os.path.join(d, "p.xml"), "w").write(ALTO8)
+        tsv = TSV_HEAD + "".join(f"5\t1\t1\t1\t1\t{k}\t{12 + 60 * (k - 1)}\t11\t48\t19\t91.5\t{t}\n"
+                                 for k, t in enumerate(TESS8, 1))
+        open(os.path.join(d, "p.tsv"), "w").write(tsv)
+        with open(os.path.join(d, "pages.jsonl"), "w") as f:
+            f.write(json.dumps(page(alto="p.xml", image="p.png", tsv="p.tsv", damage_rate=0.1)) + "\n")
+        self.cfg = os.path.join(HERE, "..", "languages", "it.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, out, *extra):
+        out = os.path.join(self.d, out)
+        tp.main(["--pages", os.path.join(self.d, "pages.jsonl"), "--lang", "it", "--set", "qwen-loc-v1",
+                 "--language-config", self.cfg, "--out-dir", out, "--side-key", self.key(), *extra])
+        read = lambda n: [json.loads(l) for l in open(os.path.join(out, n))] if os.path.exists(os.path.join(out, n)) else None
+        return read("tasks.jsonl"), json.load(open(os.path.join(out, "report.json"))), read("pages.jsonl")[0]
+
+    def key(self):
+        path = os.path.join(self.d, "side.private")
+        open(path, "w").write("k\n")
+        return path
+
+    def readings(self, crops, texts=QWEN8, extra=()):
+        path = os.path.join(self.d, "qwen.jsonl")
+        with open(path, "w") as f:
+            for c in crops:
+                k = int(c["id"].rsplit("~", 1)[1])
+                if k in texts:
+                    f.write(json.dumps({"crop_key": c["crop_key"], "text": texts[k], "reader": "qwen",
+                                        "build": "qwen3-vl-8b-q4km/q8b-cap/v3", "unit": "u1"}) + "\n")
+            f.writelines(json.dumps(r) + "\n" for r in extra)
+        return path
+
+    def listed(self):
+        self.build("list", "--list-ours-crops", os.path.join(self.d, "crops.jsonl"))
+        return [json.loads(l) for l in open(os.path.join(self.d, "crops.jsonl"))]
+
+    def test_crop_list_then_ours_readings(self):
+        plain, rep1, _ = self.build("plain", "--per-page", "100")
+        self.assertEqual(len(plain), 7)
+        self.assertTrue(all({t["private"]["a_is"], t["private"]["b_is"]} == {"tesseract", "loc"} for t in plain))
+        self.assertTrue(all("tess_word_text" not in t["private"] and "ours" not in t["private"] for t in plain))
+        self.assertNotIn("ours_candidates", rep1)
+
+        lst = os.path.join(self.d, "crops.jsonl")
+        tasks, rep, _ = self.build("list", "--list-ours-crops", lst)
+        self.assertIsNone(tasks)  # the listing run writes no tasks
+        crops = [json.loads(l) for l in open(lst)]
+        self.assertEqual(len(crops), 7)
+        self.assertEqual(rep["ours_crops_listed"], 7)
+        # the listed keys are the word clip keys the tasks use, and the clips are the same pictures
+        self.assertEqual({c["crop_key"] for c in crops}, {t["word"] for t in plain})
+        for c in crops:
+            with open(os.path.join(self.d, "list", "clips", c["crop_key"]), "rb") as a, \
+                    open(os.path.join(self.d, "plain", "clips", c["crop_key"]), "rb") as b:
+                self.assertEqual(a.read(), b.read())
+
+        tasks, rep, pg = self.build("ours", "--per-page", "100", "--ours-readings", self.readings(crops))
+        self.assertEqual(sorted(t["id"] for t in tasks), ["it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~1",
+                                                          "it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~7"])
+        by_word = {int(t["id"].rsplit("~", 1)[1]): t for t in tasks}
+        for k, loc, qwen, tess in ((1, "tbe", "the", "the"), (7, "run", "ran", "rum")):
+            t, p = by_word[k], by_word[k]["private"]
+            self.assertEqual({p["a_is"], p["b_is"]}, {"qwen", "loc"})
+            self.assertEqual({p["a_is"]: t["a"], p["b_is"]: t["b"]}, {"loc": loc, "qwen": qwen})
+            self.assertEqual(p["tess_word_text"], tess)
+            self.assertEqual(p["normalised"], {"loc": loc, "tesseract": tess, "qwen": qwen})
+            self.assertEqual(p["ours"], {"reader": "qwen", "build": "qwen3-vl-8b-q4km/q8b-cap/v3", "unit": "u1"})
+            self.assertEqual((p["page_candidates"], p["page_sampled"]), (2, 2))
+            self.assertIn(t["word"], {c["crop_key"] for c in crops})
+        counts = {"candidates": 7, "no_ours_reading": 1, "ours_agrees_loc": 1, "ours_left_out_empty": 1,
+                  "ours_left_out_punctuation_only": 1, "ours_left_out_several_words": 1, "ours_candidates": 2,
+                  "sampled": 2}
+        self.assertEqual({k: rep[k] for k in counts}, counts)
+        self.assertEqual({k: pg[k] for k in counts}, counts)
+        self.assertEqual(rep["ours_reader"], "qwen")
+        self.assertEqual(rep["ours_rows_unmatched"], 0)
+
+    def test_bidi_controls_are_cleaned_before_the_checks(self):
+        # word 3 (LoC "sat") read as "sat" plus a left-to-right mark agrees with LoC once cleaned, as the task
+        # text would be; word 4 read as the mark alone is empty, not a task with a blank choice
+        texts = {**QWEN8, 3: "sat\u200e", 4: "\u200e"}
+        tasks, rep, _ = self.build("ours", "--per-page", "100", "--ours-readings", self.readings(self.listed(), texts))
+        self.assertEqual(sorted(int(t["id"].rsplit("~", 1)[1]) for t in tasks), [1, 7])
+        self.assertTrue(all(t["a"] and t["b"] and t["a"] != t["b"] for t in tasks))
+        counts = {"no_ours_reading": 0, "ours_agrees_loc": 2, "ours_left_out_empty": 1, "ours_candidates": 2}
+        self.assertEqual({k: rep[k] for k in counts}, counts)
+
+    def test_rows_matching_no_disputed_word_are_counted(self):
+        stray = {"crop_key": "0" * 64 + ".png", "text": "cat", "reader": "qwen"}
+        tasks, rep, _ = self.build("ours", "--per-page", "100",
+                                   "--ours-readings", self.readings(self.listed(), extra=[stray]))
+        self.assertEqual(len(tasks), 2)
+        self.assertEqual(rep["ours_rows_unmatched"], 1)
+
+    def test_sampling_is_among_the_words_still_disputed(self):
+        crops = self.listed()
+        tasks, rep, pg = self.build("ours", "--per-page", "1", "--ours-readings", self.readings(crops))
+        kept = ["it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~1", "it/qwen-loc-v1/sn1_1900-01-01_ed-1_seq-1~7"]
+        self.assertEqual([t["id"] for t in tasks], [min(kept, key=lambda i: tp.en_pick.rank("2122", i))])
+        self.assertEqual((tasks[0]["private"]["page_candidates"], tasks[0]["private"]["page_sampled"]), (2, 1))
+        self.assertEqual((pg["ours_candidates"], pg["sampled"]), (2, 1))
+
+    def test_watch_flags_wins_far_from_both_readings(self):
+        import ours_watch as ow
+        texts = {**QWEN8, 7: "Relevance"}
+        tasks, _, _ = self.build("ours", "--per-page", "100", "--ours-readings", self.readings(self.listed(), texts))
+        by_word = {int(t["id"].rsplit("~", 1)[1]): t for t in tasks}
+
+        def settled(t, winner):
+            p = t["private"]
+            return {"id": t["id"], "set": "qwen-loc-v1", "page": t["page"], "a": t["a"], "b": t["b"],
+                    "a_is": p["a_is"], "b_is": p["b_is"], "settled": 1, "outcome": "a" if p["a_is"] == winner else "b"}
+        export = [settled(by_word[1], "qwen"), settled(by_word[7], "qwen"),
+                  {"id": "it/tess-loc-v1/x~1", "set": "tess-loc-v1", "settled": 1, "outcome": "a", "a_is": "loc"}]
+        rep = ow.watch(export, {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual((rep["reader"], rep["tasks"], rep["settled"], rep["ours_wins"]), ("qwen", 2, 2, 2))
+        self.assertEqual(rep["ours_wins_far_from_both"], 1)
+        self.assertEqual(rep["to_check"][0]["id"], by_word[7]["id"])
+        self.assertEqual((rep["to_check"][0]["ours"], rep["to_check"][0]["loc"]), ("relevance", "run"))
+        # "the" for LoC's "tbe" is one edit from LoC and none from Tesseract: not flagged; a LoC win is never flagged
+        export[1] = settled(by_word[7], "loc")
+        rep = ow.watch(export, {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual((rep["ours_wins"], rep["ours_wins_far_from_both"], rep["outcomes"]), (1, 0, {"loc": 1, "qwen": 1}))
+        # a bad crop whose LoC reading has a stray @ is a defect, not a Qwen win; a win missing from the build is
+        # counted in ours_wins but not in the share's denominator
+        bad = dict(settled(by_word[7], "qwen"), outcome="bad_crop", a="@ourse", b="relevance")
+        gone = dict(settled(by_word[1], "qwen"), id="it/qwen-loc-v1/elsewhere~1")
+        rep = ow.watch([settled(by_word[1], "qwen"), bad, gone], {t["id"]: t for t in tasks}, "qwen-loc-v1")
+        self.assertEqual(rep["outcomes"], {"bad_crop": 1, "qwen": 2})
+        self.assertEqual((rep["ours_wins"], rep["ours_wins_in_build"], rep["tasks_missing_from_build"]), (2, 1, 1))
+        self.assertEqual((rep["ours_wins_far_from_both"], rep["ours_wins_far_from_both_share"], rep["to_check"]), (0, 0.0, []))
+
+    def test_bad_readings_files_are_refused(self):
+        for rows in ([{"crop_key": "a", "text": "x", "reader": "loc"}],
+                     [{"crop_key": "a", "text": "x", "reader": "qwen"}, {"crop_key": "b", "text": "y", "reader": "xiaomi"}],
+                     [{"crop_key": "a", "text": "x", "reader": "qwen"}, {"crop_key": "a", "text": "y", "reader": "qwen"}],
+                     [{"crop_key": "a", "reader": "qwen"}], []):
+            path = os.path.join(self.d, "bad.jsonl")
+            with open(path, "w") as f:
+                f.writelines(json.dumps(r) + "\n" for r in rows)
+            with self.assertRaises(SystemExit):
+                tp.load_ours(path)
+
+
 class Prepare(unittest.TestCase):
     def test_member_doc_and_canonical(self):
         self.assertEqual(ep.member_doc("batch/data/sn1/00123/1900010101/0001/../x"), None)
