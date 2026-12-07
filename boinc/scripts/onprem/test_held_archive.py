@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -304,13 +305,20 @@ class HeldArchive(unittest.TestCase):
     def wait_for_output(self, run, text):
         """Reads the run's stdout until a line has `text`, returns what was read so far."""
         seen = []
-        while True:
-            line = run.stdout.readline()
-            if not line:
-                self.fail(f"the run ended without printing {text!r}: {''.join(seen)!r}")
-            seen.append(line)
-            if text in line:
-                return "".join(seen)
+        # A read of the pipe blocks, so a timer ends the run if it never prints `text`: the read
+        # then returns end of file and the test fails instead of hanging.
+        timer = threading.Timer(60, self.end_group, [run])
+        timer.start()
+        try:
+            while True:
+                line = run.stdout.readline()
+                if not line:
+                    self.fail(f"the run ended or timed out without printing {text!r}: {''.join(seen)!r}")
+                seen.append(line)
+                if text in line:
+                    return "".join(seen)
+        finally:
+            timer.cancel()
 
     def finish(self, run, head=""):
         """Waits for the run to end after wait_for_output, returns it as run_archive does."""
