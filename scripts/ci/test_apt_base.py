@@ -330,17 +330,23 @@ class Workflows(unittest.TestCase):
         for workflow, app in [("boinc-ocr-native.yml", "native"), ("boinc-iris.yml", "iris")]:
             text = (ROOT / ".github/workflows" / workflow).read_text()
             with self.subTest(workflow=workflow):
+                if workflow == "boinc-ocr-native.yml":
+                    selector = re.search(r"(?m)^boinc_ocr_native='(.*)'$", (ROOT / "scripts/ci/changes.sh").read_text())[1]
+                    self.assertIn(r"scripts/ci/apt-base\.sh", selector)
                 self.assertIn(f"scripts/ci/apt-base.sh --app {app} --check-label docker", text)
                 self.assertIn('"${bases[@]}" -f boinc/apps/', text)
-                self.assertRegex(text, r"(?m)^\s+- \"?scripts/ci/apt-base\.sh\"?$")
+                if workflow == "boinc-iris.yml":
+                    self.assertRegex(text, r"(?m)^\s+- \"?scripts/ci/apt-base\.sh\"?$")
         for app, only in [("qwen", ""), ("surya", ' --only "$key"')]:
             action = (ROOT / f".github/actions/boinc-{app}-build/action.yml").read_text()
-            workflow = (ROOT / f".github/workflows/boinc-{app}.yml").read_text()
+            selector = re.search(rf"(?m)^boinc_{app}='(.*)'$", (ROOT / "scripts/ci/changes.sh").read_text())[1]
             with self.subTest(app=app):
                 self.assertIn(f"scripts/ci/apt-base.sh --app {app}{only} --check-label docker", action)
                 self.assertIn("--build-arg \"$line\"", action)
-                for path in ("scripts/ci/apt-base.sh", "boinc/apps/apt-ubuntu-snapshot.sh"):
-                    self.assertIn(f'      - "{path}"\n', workflow)
+                # ci.yml calls these workflows when changes.sh says so (#1585), so a change to
+                # an apt input must be in the pattern that sets the output.
+                for path in (r"scripts/ci/apt-base\.sh", r"boinc/apps/apt-ubuntu-snapshot\.sh"):
+                    self.assertIn(path, selector)
 
 
 if __name__ == "__main__":
