@@ -11,7 +11,10 @@
 //! pair's row and later rows of it are dropped. Each line is parsed on its own, so a row whose
 //! write stopped part-way hides nothing but itself. Fields a row may carry beyond those read
 //! here are ignored.
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 /// What one unit's rows of a pair log say, with each unordered pair counted once.
 #[derive(Default)]
