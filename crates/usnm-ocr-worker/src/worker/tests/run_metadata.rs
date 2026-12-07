@@ -300,6 +300,12 @@ async fn run_metadata_keeps_the_png_and_jpeg_reads_after_a_crashed_jp2() {
         .map(|o| o["status"].as_str().unwrap())
         .collect();
     assert_eq!(statuses, ["failed", "failed", "ok"]);
-    assert_ne!(observations[0]["image_sha256"], observations[1]["image_sha256"]);
-    assert_eq!(observations[2]["image_sha256"], crate::prefetch::sha256(b"jpeg"));
+    assert_ne!(
+        observations[0]["image_sha256"],
+        observations[1]["image_sha256"]
+    );
+    assert_eq!(
+        observations[2]["image_sha256"],
+        crate::prefetch::sha256(b"jpeg")
+    );
 }
