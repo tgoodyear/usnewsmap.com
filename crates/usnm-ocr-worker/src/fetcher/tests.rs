@@ -182,8 +182,9 @@ async fn wait_for_hits(s: &StandIn, suffix: &str, n: usize) {
     }
 }
 
-/// Waits until the budget has handed out `n` slots. The next request has its slot when this
-/// returns and is asleep until the slot's time, so a signal sent now arrives during its wait.
+/// Waits until the budget has handed out `n` slots: one for the list, then one for each
+/// archive. The request holding the last slot is asleep until the slot's time when this
+/// returns, so a signal sent now arrives during its wait.
 async fn wait_for_slots(r: &Rig, n: u64) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while r.pacer_state().sent < n {
@@ -655,7 +656,7 @@ async fn a_slow_down_during_the_wait_stops_the_waiting_request() {
     o.gap = Duration::from_secs(5);
     let run = tokio::spawn(go(o));
     wait_for_hits(&r.s, "/loc/a.tar.bz2", 1).await;
-    wait_for_slots(&r, 2).await;
+    wait_for_slots(&r, 3).await;
     assert_eq!(r.s.hits("/loc/a.tar.bz2"), 1);
     GlobalPacer::new(r.pacer()).slow_down("HTTP 429 to the scan fetcher");
     let e = run.await.unwrap().unwrap_err().to_string();
@@ -856,7 +857,7 @@ async fn a_stop_during_a_wait_ends_it_too() {
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
     wait_for_hits(&r.s, ".tar.bz2", 1).await;
-    wait_for_slots(&r, 2).await;
+    wait_for_slots(&r, 3).await;
     tx.send_replace(true);
     // The wait it is in lasts 30 s; the limit only guards against a hang.
     let s = tokio::time::timeout(Duration::from_secs(25), run)
