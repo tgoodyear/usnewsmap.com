@@ -1252,7 +1252,11 @@ async fn a_starting_warm_up_goes_when_no_visitor_searches() {
     // would; the checks below hold for any pause.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!warming.is_finished());
-    assert_eq!(backend.calls(), held, "no warm-up search while a visitor's runs");
+    assert_eq!(
+        backend.calls(),
+        held,
+        "no warm-up search while a visitor's runs"
+    );
     backend.release.notify_one();
     visitor.await.unwrap();
     let report = warming.await.unwrap();
