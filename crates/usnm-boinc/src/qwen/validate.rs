@@ -548,25 +548,24 @@ pub fn compare_with(a: &[PathBuf], b: &[PathBuf], opts: Compare<'_>) -> anyhow::
             .and_then(|v| v.as_str())
             .unwrap_or("strict-v1")
             .to_owned();
-        if !crate::pairlog::first_time(log, &job_id, &logged_rule, &name_a, &name_b) {
+        if crate::pairlog::is_logged(log, &job_id, &logged_rule, &name_a, &name_b) {
             return verdict.map_err(|e| anyhow::anyhow!(e));
         }
-        // One write, so two validators appending at once cannot interleave a line. A row that
-        // cannot be written gives its claim back, so a later call logs the pair.
-        let written = (|| -> std::io::Result<()> {
+        // One write, so two validators appending at once cannot interleave a line. The index
+        // entry is written only after the row is appended and synced: a failure or a stopped
+        // process in between leaves the pair unmarked, so a later call logs it (again).
+        (|| -> std::io::Result<()> {
             if let Some(parent) = log.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::OpenOptions::new()
+            let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(log)?
-                .write_all(format!("{line}\n").as_bytes())
-        })();
-        if let Err(e) = written {
-            crate::pairlog::release(log, &job_id, &logged_rule, &name_a, &name_b);
-            return Err(e.into());
-        }
+                .open(log)?;
+            file.write_all(format!("{line}\n").as_bytes())?;
+            file.sync_data()
+        })()?;
+        crate::pairlog::mark_logged(log, &job_id, &logged_rule, &name_a, &name_b);
     }
     verdict.map_err(|e| anyhow::anyhow!(e))
 }
@@ -1360,6 +1359,27 @@ pub(crate) mod tests {
         std::fs::remove_dir(&log).unwrap();
         compare(&a, &b, 0.5, Some(&log), None).unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn a_row_appended_without_its_index_entry_is_logged_again_and_counted_once() {
+        // What a process stopped between the append and the index entry leaves behind: the row
+        // is in the log and the index does not know the pair. The next call appends it again;
+        // readers keep one row for the pair.
+        let tmp = tempfile::tempdir().unwrap();
+        let texts = [("c01", "one two three"), ("c02", "four five six")];
+        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let log = tmp.path().join("pairs.jsonl");
+        compare(&a, &b, 0.5, Some(&log), None).unwrap();
+        std::fs::remove_dir_all(tmp.path().join("pairs.jsonl.index")).unwrap();
+        compare(&b, &a, 0.5, Some(&log), None).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        let read = crate::pairlog::PairLog::read(&text);
+        assert_eq!(read.pairs.len(), 1);
+        // With the entry back, a third call adds nothing.
+        compare(&a, &b, 0.5, Some(&log), None).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
     }
 
     const LONG_A: &str = "the evening paper printed the news of the harbour and the market today";
