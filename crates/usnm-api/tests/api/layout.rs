@@ -62,7 +62,7 @@ async fn a_page_with_stored_alto_has_its_words_and_boxes() {
     );
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.{STAMP}.{VERSION}.l2\"")
+        format!("\"node1.{STAMP}.{VERSION}.l3\"")
     );
     assert_eq!(
         body,
@@ -224,14 +224,14 @@ async fn the_newest_stamp_is_served_and_old_ones_are_left_alone() {
     assert_eq!(body["lines"][0]["words"][0]["t"], "Reread");
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.20270101T000000Z.{VERSION}.l2\"")
+        format!("\"node1.20270101T000000Z.{VERSION}.l3\"")
     );
 }
 
 #[tokio::test]
 async fn the_etag_answers_a_conditional_request_with_a_304() {
     let s = layout_state().await;
-    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l3\"");
     let (status, headers, bytes) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(&etag)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(bytes.is_empty());
@@ -311,7 +311,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
     assert_eq!(body["engine"], "usnm-tesseract");
     let new = header_str(&headers, header::ETAG);
     assert_ne!(new, old);
-    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2.l2\""));
+    assert_eq!(new, format!("\"node1.{STAMP}.fixture-v2.l3\""));
     let (status, ..) = raw_bytes(&s, &uri(LAYOUT_DOC), Some(new)).await;
     assert_eq!(status, StatusCode::NOT_MODIFIED);
 }
@@ -723,7 +723,7 @@ async fn a_stored_line_merge_is_labelled_merged_and_not_ours() {
         )
     };
     let file = format!("{LAYOUT_DOC}.node1.{STAMP}.xml");
-    let etag = format!("\"node1.{STAMP}.{VERSION}.l2\"");
+    let etag = format!("\"node1.{STAMP}.{VERSION}.l3\"");
     let cases = [
         ("merged", Some(step(usnm_alto::LINE_MERGE_SOFTWARE))),
         ("ours", None),
