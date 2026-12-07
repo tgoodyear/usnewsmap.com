@@ -925,6 +925,62 @@ async fn the_fetched_source_queues_keep_pages_on_the_newest_list_in_fetch_order(
     assert_eq!(r.budget_left, Some(0));
 }
 
+#[tokio::test]
+async fn the_buffer_set_is_opt_in_and_a_frozen_page_is_never_queued() {
+    let fx = fixture().await;
+    manifest(&fx).await;
+    let eng: Vec<(&str, String)> = (1..=4).map(|s| ("bb_eng", doc(ENG, 7, s))).collect();
+    fetched_list(&fx, "20261012T000000Z", &eng).await;
+    let english = |buffer: bool| Options {
+        plan: "eng-buffer".into(),
+        languages: vec!["eng".into()],
+        window: 100,
+        source: seed::Source::Fetched,
+        fetched_buffer: buffer,
+        dry_run: true,
+        ..Options::default()
+    };
+    // Keep only: bb_eng isn't one of the worst English batches, so nothing.
+    let r = fx.seed(&english(false)).await.unwrap();
+    assert_eq!(r.queued, 0, "{r:?}");
+    assert_eq!(r.fetched.as_ref().unwrap().buffer_pages, 0);
+
+    // The buffer set needs the fetched source.
+    let mut damage = english(true);
+    damage.source = seed::Source::Damage;
+    assert!(damage.check().is_err());
+
+    // A pinned list that isn't stored fails the run.
+    let frozen_key = PageKey::from_doc_id(&doc(ENG, 7, 2)).unwrap().to_string();
+    let list = format!("page\tsets\n/{frozen_key}\teng:buffer\n");
+    let sha = crate::alternate::digest(list.as_bytes());
+    let mut pinned = english(true);
+    pinned.frozen = Some(sha.clone());
+    let err = fx.seed(&pinned).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no frozen page list"),
+        "{err:#}"
+    );
+
+    // Stored: the buffer pages are queued except the frozen one.
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let r = fx.seed(&pinned).await.unwrap();
+    let f = r.fetched.as_ref().unwrap();
+    assert_eq!(
+        (f.keep_pages, f.buffer_pages, f.on_list),
+        (0, 4, 4),
+        "{r:?}"
+    );
+    assert_eq!(r.queued, 3, "{r:?}");
+    assert_eq!(r.skipped.get("frozen"), Some(&1));
+    let fr = r.frozen.as_ref().unwrap();
+    assert_eq!((fr.entries, fr.reached), (1, 1));
+    assert_eq!(fr.pages, [doc(ENG, 7, 2)]);
+}
+
 #[test]
 fn marc_codes_are_taken_as_iso() {
     let o = Options {
