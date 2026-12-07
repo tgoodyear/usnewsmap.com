@@ -182,6 +182,19 @@ async fn wait_for_hits(s: &StandIn, suffix: &str, n: usize) {
     }
 }
 
+/// Waits until the budget has handed out `n` slots. The next request has its slot when this
+/// returns and is asleep until the slot's time, so a signal sent now arrives during its wait.
+async fn wait_for_slots(r: &Rig, n: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while r.pacer_state().sent < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the budget never gave out {n} slots"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn only_parts(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir).map_or(Vec::new(), |d| {
         d.filter_map(|e| {
@@ -642,6 +655,7 @@ async fn a_slow_down_during_the_wait_stops_the_waiting_request() {
     o.gap = Duration::from_secs(5);
     let run = tokio::spawn(go(o));
     wait_for_hits(&r.s, "/loc/a.tar.bz2", 1).await;
+    wait_for_slots(&r, 2).await;
     assert_eq!(r.s.hits("/loc/a.tar.bz2"), 1);
     GlobalPacer::new(r.pacer()).slow_down("HTTP 429 to the scan fetcher");
     let e = run.await.unwrap().unwrap_err().to_string();
@@ -842,6 +856,7 @@ async fn a_stop_during_a_wait_ends_it_too() {
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
     wait_for_hits(&r.s, ".tar.bz2", 1).await;
+    wait_for_slots(&r, 2).await;
     tx.send_replace(true);
     // The wait it is in lasts 30 s; the limit only guards against a hang.
     let s = tokio::time::timeout(Duration::from_secs(25), run)
@@ -1131,7 +1146,11 @@ async fn concurrency_is_the_policys_whatever_the_workers() {
         r.s.put(&format!("/hf/{n}.tar.bz2"), b"body".to_vec());
     }
     r.write_list();
-    // Each pair of requests waits for the other, so two at once is seen on any machine.
+    // Each pair of requests waits for the other, so two at once is seen on any machine, and
+    // is then held open for a moment so that a third admitted past the policy's limit of two
+    // would show in `most_at_once` too. That last part is a short wait, not a guarantee: on a
+    // machine slow enough to hold a worker back for longer, a broken limit could go unseen,
+    // and a working one is never reported as broken.
     r.s.meet(2);
     let m = manifest(&names.map(|n| (n, sha(b"body"))));
     let mut o = r.mirrored(m, mirror_policy("concurrency = 2\n"), true);
@@ -1521,10 +1540,18 @@ async fn a_stop_ends_a_throttled_wait_and_keeps_the_part() {
     o.workers = 1;
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
-    // The part appears when the transfer starts, then the throttle holds it for ~50 minutes.
+    // The part is created empty when the transfer starts. The first chunk is written to it
+    // just before the byte cap makes the transfer wait for ~50 minutes, so bytes in the part
+    // mean the stop will arrive during that wait.
     let part_dir = r.state().join("part");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while only_parts(&part_dir).is_empty() {
+    loop {
+        let started = only_parts(&part_dir)
+            .iter()
+            .any(|n| std::fs::metadata(part_dir.join(n)).is_ok_and(|m| m.len() > 0));
+        if started {
+            break;
+        }
         assert!(std::time::Instant::now() < deadline, "no part was started");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

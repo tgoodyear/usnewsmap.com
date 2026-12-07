@@ -32,6 +32,10 @@ pub enum Scripted {
 /// The longest a request waits for the others under [`StandIn::meet`].
 const MEET_LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a group stays open once it has all come, so that a request over the group's size
+/// has a moment to arrive and show in [`StandIn::most_at_once`].
+const MEET_HOLD: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 struct Inner {
     files: HashMap<String, Vec<u8>>,
@@ -44,8 +48,10 @@ struct Inner {
     headers: HashMap<String, Vec<(header::HeaderName, header::HeaderValue)>>,
     /// Every answer waits this long.
     delay: Option<Duration>,
-    /// Every answer waits until this many requests are being answered, or `MEET_LIMIT`.
+    /// Requests that came while this is set: they are met in groups of this size.
     meet: Option<usize>,
+    /// How many requests have come under `meet`, for its groups.
+    met: usize,
     /// Requests being answered now, and the most at once.
     open: usize,
     most_open: usize,
@@ -71,6 +77,11 @@ async fn answer(State(s): State<StandIn>, uri: Uri) -> Response {
         i.hits.push((std::time::Instant::now(), path.clone()));
         i.open += 1;
         i.most_open = i.most_open.max(i.open);
+        // The request's place in its group: it goes once its whole group has come.
+        let meet = i.meet.map(|n| {
+            i.met += 1;
+            i.met.div_ceil(n) * n
+        });
         let scripted = i.scripted.get_mut(&path).and_then(|q| q.pop_front());
         (
             scripted,
@@ -78,17 +89,21 @@ async fn answer(State(s): State<StandIn>, uri: Uri) -> Response {
             i.files.get(&path).cloned(),
             i.headers.get(&path).cloned().unwrap_or_default(),
             i.delay,
-            i.meet,
+            meet,
         )
     };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
-    if let Some(n) = meet {
+    if let Some(group_complete_at) = meet {
+        // Counted from arrivals, not from who is still open: a partner that has already been
+        // answered still counts as having come.
         let give_up = std::time::Instant::now() + MEET_LIMIT;
-        while s.inner.lock().unwrap().open < n && std::time::Instant::now() < give_up {
+        while s.inner.lock().unwrap().met < group_complete_at && std::time::Instant::now() < give_up
+        {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        tokio::time::sleep(MEET_HOLD).await;
     }
     let r = respond(&s, scripted, redirect, file, headers).await;
     s.inner.lock().unwrap().open -= 1;
@@ -219,9 +234,10 @@ impl StandIn {
         self.inner.lock().unwrap().delay = Some(d);
     }
 
-    /// Every answer waits until `n` requests are being answered at once, so a test of
-    /// concurrency sees the overlap however the machine schedules the requests. After
-    /// `MEET_LIMIT` it answers anyway, and the overlap that didn't come shows in `most_at_once`.
+    /// Requests are answered in groups of `n` in order of arrival: each waits until the rest of
+    /// its group has come, then a moment longer ([`MEET_HOLD`]). A test of concurrency then
+    /// sees the overlap however the machine schedules the requests. After `MEET_LIMIT` a
+    /// request is answered anyway, and the overlap that didn't come shows in `most_at_once`.
     pub fn meet(&self, n: usize) {
         self.inner.lock().unwrap().meet = Some(n);
     }
