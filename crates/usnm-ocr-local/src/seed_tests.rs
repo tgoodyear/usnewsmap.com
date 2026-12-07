@@ -981,6 +981,44 @@ async fn the_buffer_set_is_opt_in_and_a_frozen_page_is_never_queued() {
     assert_eq!(fr.pages, [doc(ENG, 7, 2)]);
 }
 
+#[tokio::test]
+async fn a_unit_with_a_frozen_page_is_never_marked_finished() {
+    let fx = fixture().await;
+    let key = PageKey::from_doc_id(&doc(GER, 4, 2)).unwrap().to_string();
+    let list = format!("page\tsets\n{key}\tdeu:keep\n");
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let frozen = Options {
+        frozen: Some(sha),
+        ..plan(100)
+    };
+    let r = fx.seed(&frozen).await.unwrap();
+    assert_eq!(r.skipped.get("frozen"), Some(&1), "{r:?}");
+    let done = fx
+        .curated
+        .list(&format!("{}/seed/plans/bulk-1/done", super::ROOT))
+        .await
+        .unwrap();
+    let mut finished = Vec::new();
+    for path in &done {
+        let body = fx.curated.get(path).await.unwrap().unwrap();
+        let units: Vec<seed::DoneUnit> = serde_json::from_slice(&body).unwrap();
+        finished.extend(units.into_iter().map(|u| u.batch));
+    }
+    assert!(!finished.iter().any(|b| b == "aa_ger"), "{finished:?}");
+
+    // Unpinned, the same plan and filters queue the page.
+    let r = fx.seed(&plan(100)).await.unwrap();
+    assert_eq!(r.queued, 1, "{r:?}");
+    let msgs = fx.drain().await;
+    assert!(msgs
+        .iter()
+        .any(|m| m.key().unwrap().doc_id() == doc(GER, 4, 2)));
+}
+
 #[test]
 fn marc_codes_are_taken_as_iso() {
     let o = Options {

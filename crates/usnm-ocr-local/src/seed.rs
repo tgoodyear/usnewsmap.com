@@ -1752,6 +1752,9 @@ pub(super) async fn seed(
                     continue;
                 }
                 if is_frozen(&mut report, doc_id) {
+                    // The unit stays unfinished, so a later list without the
+                    // page can queue it.
+                    finished = false;
                     continue;
                 }
                 if superseded(
