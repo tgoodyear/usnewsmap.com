@@ -288,6 +288,11 @@ jobs:
         run: python3 -m unittest -v boinc/scripts/test_merge_users.py
         env:
           USNM_MERGE_MYSQL_PORT: '3307'
+      - name: Spool-out reads a failed result's row with its own queries (#1869)
+        working-directory: .
+        run: python3 -m unittest -v boinc/scripts/test_boinc_scripts.py -k test_bridge_spool_out_failed_result_queries_run_on_mysql
+        env:
+          USNM_SPOOL_OUT_MYSQL_PORT: '3307'
       # The app version's signature checks and the installer (no server needed).
       - name: Install scheduler gate test headers
         run: |

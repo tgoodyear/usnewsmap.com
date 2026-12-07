@@ -567,7 +567,7 @@ Every reader of the journal record refuses a field it doesn't know, so the setti
 1. Deploy `scripts/corpus/data_catalog.py`, the server image (it runs the bridge steps) and the hand-off image from a commit that has `result_exit_status`, in any order, along with any other installed `usnm-boinc` that reads journals. None of them writes anything new while the setting is absent.
 2. Add `USNM_RECORD_ENGINE_FAILURE=1` to `bridge.env`. The next `spool-out` step reads it.
 
-To turn it off, remove the line. Records written in the meantime keep the two fields, so after that none of those readers may go back to a commit without the field. The two queries and the shape of a real `result.stderr_out` have not been checked against a live database: when this was written (7 December 2026), no unit from a build that prints the line had failed in production.
+To turn it off, remove the line. Records written in the meantime keep the two fields, so after that none of those readers may go back to a commit without the field. CI runs the two queries with the step's own client call on MySQL 8.4, against tables that have the columns the step reads with their types from BOINC's `db/schema.sql` (`boinc/scripts/test_boinc_scripts.py`). They have not been run against the production database, and no real `result.stderr_out` with the line has been read: when this was written (7 December 2026), no unit from a build that prints the line had failed in production.
 
 ### Stranded native workunits (#1919)
 

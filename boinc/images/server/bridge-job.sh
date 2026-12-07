@@ -712,7 +712,8 @@ if [ "$step" = spool-out ]; then
     fi
     if [ -n "$failed_query" ] && failed_row=$(mktemp "$SECRETS/failed-result.XXXXXX"); then
       trap 'rm -f "$mycnf" "$failed_row"' EXIT
-      # UNVERIFIED against a live database.
+      # CI runs both queries on MySQL 8.4 with BOINC's column types (test_boinc_scripts.py).
+      # UNVERIFIED against the production database.
       mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
           --ssl-ca=/usr/local/share/usnm/mysql-ca.pem --batch --skip-column-names "$DB_NAME" \
           -e "$failed_query" > "$failed_row" ||
