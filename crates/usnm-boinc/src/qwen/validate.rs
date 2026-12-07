@@ -1409,7 +1409,10 @@ pub(crate) mod tests {
         // be joined to it: the index would then say the pair is logged while no reader finds it.
         let tmp = tempfile::tempdir().unwrap();
         let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let (a, b) = (
+            write(tmp.path(), "a", &texts),
+            write(tmp.path(), "b", &texts),
+        );
         let log = tmp.path().join("pairs.jsonl");
         std::fs::write(&log, "{\"job_id\":\"other\",\"a\":{\"resu").unwrap();
         compare(&a, &b, 0.5, Some(&log), None).unwrap();
