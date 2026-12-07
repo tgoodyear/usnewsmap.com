@@ -337,16 +337,19 @@ class Workflows(unittest.TestCase):
                 self.assertIn('"${bases[@]}" -f boinc/apps/', text)
                 if workflow == "boinc-iris.yml":
                     self.assertRegex(text, r"(?m)^\s+- \"?scripts/ci/apt-base\.sh\"?$")
+        changes = (ROOT / "scripts/ci/changes.sh").read_text()
         for app, only in [("qwen", ""), ("surya", ' --only "$key"')]:
             action = (ROOT / f".github/actions/boinc-{app}-build/action.yml").read_text()
-            selector = re.search(rf"(?m)^boinc_{app}='(.*)'$", (ROOT / "scripts/ci/changes.sh").read_text())[1]
             with self.subTest(app=app):
                 self.assertIn(f"scripts/ci/apt-base.sh --app {app}{only} --check-label docker", action)
                 self.assertIn("--build-arg \"$line\"", action)
-                # ci.yml calls these workflows when changes.sh says so (#1585), so a change to
-                # an apt input must be in the pattern that sets the output.
-                for path in (r"scripts/ci/apt-base\.sh", r"boinc/apps/apt-ubuntu-snapshot\.sh"):
-                    self.assertIn(path, selector)
+        # ci.yml calls the Qwen workflow when changes.sh says so (#1585), so a change to an apt
+        # input must be in the pattern that sets the output. The retired Surya image has no
+        # pattern: boinc-surya.yml runs only on a manual dispatch.
+        selector = re.search(r"(?m)^boinc_qwen='(.*)'$", changes)[1]
+        for path in (r"scripts/ci/apt-base\.sh", r"boinc/apps/apt-ubuntu-snapshot\.sh"):
+            self.assertIn(path, selector)
+        self.assertNotRegex(changes, r"(?m)^boinc_surya")
 
 
 if __name__ == "__main__":

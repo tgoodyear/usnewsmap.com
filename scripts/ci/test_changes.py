@@ -19,9 +19,11 @@ CARGO = shutil.which("cargo")
 WINDOWS_ONLY = ("windows-core", "windows-result", "windows-strings")
 # The image job's matrix on main: what `publish` pushes.
 ALL_IMAGES = ["api", "ingest", "ja-ocr"]
-# What the Qwen and Surya workflows' `publish` jobs build; a pull request or a push builds the
-# first alone when its change reaches only the usnm-boinc build stage they share (#1585).
+# What the Qwen workflow's `publish` job builds; a pull request or a push builds the first alone
+# when its change reaches only the usnm-boinc build stage the two share (#1585).
 QWEN_MODELS = ["2b", "8b"]
+# What the Surya workflow's `publish` job builds. Nothing selects them: the app is retired and its
+# workflow runs only on a manual dispatch.
 SURYA_VARIANTS = ["cuda", "vulkan"]
 # The worker's architectures: a pull request builds amd64 alone unless the recipe changed.
 WORKER_ARCHES = ["amd64", "arm64"]
@@ -74,11 +76,11 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({key for key, value in flags.items() if value == "true"},
                          {"rust", "queue", "ocr_worker"})
-        self.assertEqual(len(flags), 29)
+        self.assertEqual(len(flags), 28)
         self.assertIn("quickwit_suites=[]", result.stdout)
         self.assertIn("images=[]", result.stdout)
         self.assertIn("boinc_qwen_models=[]", result.stdout)
-        self.assertIn("boinc_surya_variants=[]", result.stdout)
+        self.assertNotIn("boinc_surya", result.stdout)
         self.assertIn("boinc_worker_arches=[]", result.stdout)
         self.assertEqual(flags["image"], "false")
         self.assertEqual(flags["contrib"], "false")
@@ -103,7 +105,8 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(flags["queue"], "true")
                 self.assertIn('images=["api","ingest","ja-ocr"]', result.stdout)
                 self.assertIn('boinc_qwen_models=["2b","8b"]', result.stdout)
-                self.assertIn('boinc_surya_variants=["cuda","vulkan"]', result.stdout)
+                # The retired Surya image builds on no run of ci, a full dispatch included.
+                self.assertNotIn("boinc_surya", result.stdout)
                 self.assertIn('boinc_worker_arches=["amd64","arm64"]', result.stdout)
 
     def test_unknown_dispatch_scope_fails_closed(self):
@@ -398,16 +401,15 @@ class OcrCatalog(unittest.TestCase):
         self.assertTrue(self.outputs()["boinc_worker"])
 
 
-BOINC_IMAGES = {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "boinc_ocr_native"}
+BOINC_IMAGES = {"boinc_worker", "boinc_qwen", "boinc_ndlocr", "boinc_ocr_native"}
 DASHBOARD = {"ocr_dash", "ocr_dashboard"}
 NATIVE = {"boinc_native"}
 # The image workflows that publish on a dispatch and are also built after a merge to main.
-IMAGE_WORKFLOWS = ("boinc-worker.yml", "boinc-qwen.yml", "boinc-surya.yml", "boinc-ndlocr-lite.yml")
+IMAGE_WORKFLOWS = ("boinc-worker.yml", "boinc-qwen.yml", "boinc-ndlocr-lite.yml")
 # Workflow file -> the changes.sh output that gates ci.yml's call of it.
 GATED_WORKFLOWS = {
     "boinc-worker.yml": "boinc_worker",
     "boinc-qwen.yml": "boinc_qwen",
-    "boinc-surya.yml": "boinc_surya",
     "boinc-ndlocr-lite.yml": "boinc_ndlocr",
     "boinc-quality-native.yml": "boinc_native",
     "boinc-ocr-native.yml": "boinc_ocr_native",
@@ -432,8 +434,8 @@ class BuildInputs(unittest.TestCase):
     def select(self, *changes, env=None, event="push") -> set:
         """The outputs that are true after committing each change (a path to append to, or a
         (path, text) pair to write), as changes.sh sees a push, or a pull request into the
-        commit before them. self.images is the image job's matrix, self.qwen_models and
-        self.surya_variants the Qwen and Surya workflows'."""
+        commit before them. self.images is the image job's matrix, self.qwen_models the Qwen
+        workflow's and self.worker_arches the worker's."""
         before = git(self.repo, "rev-parse", "HEAD")
         for change in changes:
             path, text = change if isinstance(change, tuple) else (change, None)
@@ -473,10 +475,10 @@ class BuildInputs(unittest.TestCase):
             # What main builds is what `publish` pushes: every image.
             self.assertEqual(self.images, ALL_IMAGES)
         self.qwen_models = output_list("boinc_qwen_models")
-        self.surya_variants = output_list("boinc_surya_variants")
         self.worker_arches = output_list("boinc_worker_arches")
+        # The retired Surya image has no output on any event.
+        self.assertNotIn("boinc_surya", output)
         for flag, built, every in [("boinc_qwen", self.qwen_models, QWEN_MODELS),
-                                   ("boinc_surya", self.surya_variants, SURYA_VARIANTS),
                                    ("boinc_worker", self.worker_arches, WORKER_ARCHES)]:
             self.assertEqual(flag in on, bool(built))
             self.assertIn(built, ([], every[:1], every))
@@ -706,10 +708,21 @@ class BuildInputs(unittest.TestCase):
         self.assertGreaterEqual(on, BOINC_IMAGES)
         self.assertFalse(on & (DASHBOARD | {"ocr_worker"}), on)
         # usnm-boinc embeds the Surya image's pins (the default of `surya stage --engine-surya`),
-        # so it rebuilds every image that links it; the rest of boinc/apps/surya/ is the Surya image's alone.
+        # so it rebuilds every image that links it; the rest of boinc/apps/surya/ is the Surya
+        # image's alone, which no run of ci builds.
         on = self.select("boinc/apps/surya/engine.lock")
         self.assertGreaterEqual(on, BOINC_IMAGES)
         self.assertFalse(on & (DASHBOARD | {"ocr_worker"}), on)
+
+    def test_the_retired_surya_images_own_files_build_no_image(self):
+        # The app is retired and boinc-surya.yml runs only on a manual dispatch, so its recipe,
+        # workflow and build action start no build, on a pull request or on main.
+        for path in ["boinc/apps/surya/run.py", "boinc/apps/surya/Containerfile", "boinc/apps/surya/base.lock",
+                     ".github/workflows/boinc-surya.yml", ".github/actions/boinc-surya-build/action.yml"]:
+            for event in ["pull_request", "push"]:
+                with self.subTest(path=path, event=event):
+                    on = self.select(path, event=event)
+                    self.assertFalse(on & (BOINC_IMAGES | DASHBOARD | NATIVE | {"ocr_worker", "image"}), on)
 
     def test_an_images_own_recipe_runs_that_image_only(self):
         for path, image in [
@@ -717,7 +730,6 @@ class BuildInputs(unittest.TestCase):
             ("boinc/scripts/smoke-worker.py", "boinc_worker"),
             ("boinc/apps/qwen/Containerfile", "boinc_qwen"),
             ("boinc/scripts/qwen_disk.py", "boinc_qwen"),
-            ("boinc/apps/surya/run.py", "boinc_surya"),
             ("ocr/engines/ndlocr-lite/Containerfile", "boinc_ndlocr"),
             ("ocr/ja-ocr/jaocr.py", "boinc_ndlocr"),
         ]:
@@ -745,21 +757,19 @@ class BuildInputs(unittest.TestCase):
         # that reads the locks starts the native build too (boinc-iris.yml isn't selector-gated).
         on = self.select("boinc/apps/native/base.lock")
         self.assertIn("boinc_ocr_native", on)
-        self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
-        # The script reads the Qwen and Surya locks as well, so it starts those builds too.
+        self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_ndlocr", "image"}, on)
+        # The script reads the Qwen lock as well, so it starts that build too. It also reads the
+        # retired Surya image's lock, which starts no build.
         on = self.select("scripts/ci/apt-base.sh")
-        self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen", "boinc_surya"}, on)
+        self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen"}, on)
 
-    def test_the_qwen_and_surya_builds_run_for_their_apt_bases(self):
-        # #1683: each lock is under the app's directory; the script that installs both apps' apt
-        # packages from the Ubuntu snapshot starts both builds and nothing else.
-        for path, want in [("boinc/apps/qwen/base.lock", {"boinc_qwen"}),
-                           ("boinc/apps/surya/base.lock", {"boinc_surya"}),
-                           ("boinc/apps/apt-ubuntu-snapshot.sh", {"boinc_qwen", "boinc_surya"})]:
+    def test_the_qwen_build_runs_for_its_apt_base(self):
+        # #1683: the lock is under the app's directory; the script that installs the Qwen and
+        # Surya apt packages from the Ubuntu snapshot starts the Qwen build and nothing else.
+        for path in ["boinc/apps/qwen/base.lock", "boinc/apps/apt-ubuntu-snapshot.sh"]:
             with self.subTest(path=path):
                 on = self.select(path)
-                self.assertLessEqual(want, on)
-                self.assertFalse(on & {"boinc_worker", "boinc_ndlocr", "boinc_ocr_native", "image"}, on)
+                self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_qwen"}, on)
 
     def test_the_native_build_runs_for_the_windows_scripts(self):
         # The Windows job (#1779) builds Tesseract with its own script and smoke-tests with a
@@ -770,7 +780,7 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertIn("boinc_ocr_native", on)
-                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_ndlocr", "image"}, on)
 
     def test_the_tesseract_image_runs_the_worker_image_and_release_only(self):
         # The native OCR build also runs: it's checked against this image's Tesseract version.
@@ -782,7 +792,7 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 on = self.select(path)
                 self.assertGreaterEqual(on, {"boinc_worker", "ocr_worker"}, on)
-                self.assertFalse(on & {"boinc_qwen", "boinc_surya", "boinc_ndlocr", "image"}, on)
+                self.assertFalse(on & {"boinc_qwen", "boinc_ndlocr", "image"}, on)
         on = self.select("scripts/ci/ocr-engine-cgroup-smoke.py")
         self.assertIn("ocr_worker", on)
         self.assertNotIn("image", on)
@@ -844,14 +854,13 @@ class BuildInputs(unittest.TestCase):
                 self.assertNotIn("image", self.select(path, event="pull_request"))
                 self.assertEqual(self.images, [])
 
-    def test_a_pull_request_builds_one_qwen_model_and_surya_variant_for_their_shared_build(self):
-        # #1585: 2b and 8b, cuda and vulkan, compile the same usnm-boinc. The toolchain and the
-        # build context's filter reach only that build stage, so a pull request builds the first
-        # of each.
+    def test_a_pull_request_builds_one_qwen_model_for_the_shared_build(self):
+        # #1585: 2b and 8b compile the same usnm-boinc. The toolchain and the build context's
+        # filter reach only that build stage, so a pull request builds the first.
         for path in ["rust-toolchain.toml", ".dockerignore"]:
             with self.subTest(path=path):
-                self.assertGreaterEqual(self.select(path, event="pull_request"), {"boinc_qwen", "boinc_surya"})
-                self.assertEqual((self.qwen_models, self.surya_variants), (["2b"], ["cuda"]))
+                self.assertIn("boinc_qwen", self.select(path, event="pull_request"))
+                self.assertEqual(self.qwen_models, ["2b"])
 
     def test_a_crate_change_builds_the_boinc_images_on_main_not_on_the_pull_request(self):
         # #1585: a change that reaches the images only through the crates (a crate, a file the
@@ -861,11 +870,11 @@ class BuildInputs(unittest.TestCase):
                      "ocr/routing/routes.toml"]:
             with self.subTest(path=path):
                 on = self.select(path, event="pull_request")
-                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr"}, on)
+                self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_ndlocr"}, on)
                 on = self.select(path)
-                self.assertGreaterEqual(on, {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr"})
-                # Main builds the first model and variant, which the change reaches as the second.
-                self.assertEqual((self.qwen_models, self.surya_variants), (["2b"], ["cuda"]))
+                self.assertGreaterEqual(on, {"boinc_worker", "boinc_qwen", "boinc_ndlocr"})
+                # Main builds the first model, which the change reaches as the second.
+                self.assertEqual(self.qwen_models, ["2b"])
         # The native apps keep the crate closure on a pull request.
         self.assertIn("boinc_ocr_native", self.select("crates/usnm-ocr-app/src/main.rs", event="pull_request"))
 
@@ -889,33 +898,29 @@ class BuildInputs(unittest.TestCase):
         # select() checks main builds both whenever the worker builds.
         self.assertIn("boinc_worker", self.select("ocr/engines/tesseract/models.lock"))
 
-    def test_a_pull_request_builds_every_model_or_variant_for_what_sets_them_apart(self):
-        for paths, models, variants in [
-            (["boinc/apps/qwen/Containerfile"], QWEN_MODELS, []),
-            (["boinc/scripts/qwen_disk.py"], QWEN_MODELS, []),
-            (["boinc/scripts/qwen_cold_cache.py"], QWEN_MODELS, []),
+    def test_a_pull_request_builds_every_model_for_what_sets_them_apart(self):
+        for paths, models in [
+            (["boinc/apps/qwen/Containerfile"], QWEN_MODELS),
+            (["boinc/scripts/qwen_disk.py"], QWEN_MODELS),
+            (["boinc/scripts/qwen_cold_cache.py"], QWEN_MODELS),
             # usnm-boinc embeds these pins too, which reaches the other image on main only.
-            (["boinc/apps/qwen/weights.lock"], QWEN_MODELS, []),
-            (["boinc/apps/qwen/disk-policy.json"], QWEN_MODELS, []),
-            (["boinc/apps/surya/engine.lock"], [], SURYA_VARIANTS),
-            (["boinc/apps/surya/Containerfile"], [], SURYA_VARIANTS),
-            (["boinc/apps/surya/run.py"], [], SURYA_VARIANTS),
-            (["crates/usnm-boinc/src/lib.rs", "boinc/apps/qwen/Containerfile"], QWEN_MODELS, []),
-            ([".github/workflows/boinc-qwen.yml"], QWEN_MODELS, []),
-            ([".github/actions/boinc-qwen-build/action.yml"], QWEN_MODELS, []),
-            ([".github/workflows/boinc-surya.yml"], [], SURYA_VARIANTS),
-            ([".github/actions/boinc-surya-build/action.yml"], [], SURYA_VARIANTS),
-            (["docs/boinc/apps/quality.md", "docs/boinc/apps/surya.md", "boinc/apps/qwen/README.md"], [], []),
+            (["boinc/apps/qwen/weights.lock"], QWEN_MODELS),
+            (["boinc/apps/qwen/disk-policy.json"], QWEN_MODELS),
+            (["boinc/apps/surya/engine.lock"], []),
+            (["crates/usnm-boinc/src/lib.rs", "boinc/apps/qwen/Containerfile"], QWEN_MODELS),
+            ([".github/workflows/boinc-qwen.yml"], QWEN_MODELS),
+            ([".github/actions/boinc-qwen-build/action.yml"], QWEN_MODELS),
+            (["docs/boinc/apps/quality.md", "docs/boinc/apps/surya.md", "boinc/apps/qwen/README.md"], []),
         ]:
             with self.subTest(paths=paths):
                 self.select(*paths, event="pull_request")
-                self.assertEqual((self.qwen_models, self.surya_variants), (models, variants))
+                self.assertEqual(self.qwen_models, models)
 
-    def test_a_pull_request_that_runs_everything_builds_every_model_and_variant(self):
+    def test_a_pull_request_that_runs_everything_builds_every_model(self):
         path = ".github/workflows/ci.yml"
         self.select((path, "# touched\n" + (ROOT / path).read_text()), event="pull_request")
         self.assertIn("running everything: workflow changed", self.log)
-        self.assertEqual((self.qwen_models, self.surya_variants), (QWEN_MODELS, SURYA_VARIANTS))
+        self.assertEqual(self.qwen_models, QWEN_MODELS)
 
     def test_main_builds_every_image_for_any_image_change(self):
         # select() checks a push's matrix is every image whenever the image job runs.
@@ -943,8 +948,6 @@ class BuildInputs(unittest.TestCase):
             (".github/actions/boinc-worker-build/action.yml", "boinc_worker"),
             (".github/workflows/boinc-qwen.yml", "boinc_qwen"),
             (".github/actions/boinc-qwen-build/action.yml", "boinc_qwen"),
-            (".github/workflows/boinc-surya.yml", "boinc_surya"),
-            (".github/actions/boinc-surya-build/action.yml", "boinc_surya"),
             (".github/workflows/boinc-ndlocr-lite.yml", "boinc_ndlocr"),
             (".github/workflows/boinc-quality-native.yml", "boinc_native"),
             (".github/workflows/boinc-ocr-native.yml", "boinc_ocr_native"),
@@ -1271,8 +1274,7 @@ class Wiring(unittest.TestCase):
     def test_the_selected_lists_reach_the_called_workflows(self):
         ci_changes = job_text(self.workflow("ci.yml"), "changes")
         for name, output, key in [("boinc-worker.yml", "boinc_worker_arches", "arches"),
-                                  ("boinc-qwen.yml", "boinc_qwen_models", "models"),
-                                  ("boinc-surya.yml", "boinc_surya_variants", "variants")]:
+                                  ("boinc-qwen.yml", "boinc_qwen_models", "models")]:
             with self.subTest(workflow=name):
                 self.assertIn(f"{output}: ${{{{ steps.f.outputs.{output} }}}}", ci_changes)
                 self.assertIn(f"      {key}: ${{{{ needs.changes.outputs.{output} }}}}\n", self.caller(name))
@@ -1323,27 +1325,39 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("include:", check)
         self.assertIn("        arch: [amd64, arm64]\n", job_text(text, "publish"))
 
-    def test_the_qwen_and_surya_pull_request_matrices_follow_the_selector_and_publish_builds_all(self):
-        for name, key, every in [("boinc-qwen.yml", "model", QWEN_MODELS),
-                                 ("boinc-surya.yml", "variant", SURYA_VARIANTS)]:
-            text = self.workflow(name)
-            with self.subTest(workflow=name):
-                check = job_text(text, "check")
-                self.assertIn(f"        {key}: ${{{{ fromJSON(inputs.{key}s) }}}}\n", check)
-                # An `include` adds a combination the selected list leaves out.
-                self.assertNotIn("include:", check.split("    steps:", 1)[0])
-                publish = job_text(text, "publish").split("    steps:", 1)[0]
-                # `model: [2b, 8b]`, or one `- variant: cuda` line per include entry.
-                lines = re.findall(rf"(?m)^ +(?:- )?{key}: (.+)$", publish)
-                built = [item.strip() for line in lines for item in line.strip("[]").split(",")]
-                self.assertEqual(built, every)
-        # The Surya check tags each variant as publish does.
+    def test_the_qwen_pull_request_matrix_follows_the_selector_and_publish_builds_all(self):
+        text = self.workflow("boinc-qwen.yml")
+        check = job_text(text, "check")
+        self.assertIn("        model: ${{ fromJSON(inputs.models) }}\n", check)
+        # An `include` adds a combination the selected list leaves out.
+        self.assertNotIn("include:", check.split("    steps:", 1)[0])
+        publish = job_text(text, "publish").split("    steps:", 1)[0]
+        lines = re.findall(r"(?m)^ +model: (.+)$", publish)
+        built = [item.strip() for line in lines for item in line.strip("[]").split(",")]
+        self.assertEqual(built, QWEN_MODELS)
+
+    def test_the_retired_surya_workflow_runs_only_on_a_manual_dispatch(self):
+        # The app was retired on 2 November 2026. Since 7 December 2026 no pull request or push
+        # builds its image: the workflow has one trigger, ci.yml doesn't call it and the selector
+        # has no output for it. A dispatch on main still builds, checks and pushes both variants.
         text = self.workflow("boinc-surya.yml")
-        prefixes = dict(re.findall(r"- variant: (\w+)\n +tag_prefix: ([\w-]+)", job_text(text, "publish")))
-        tag = re.search(r"tag: \$\{\{ matrix\.variant == '(\w+)' && '([\w-]+)' \|\| '([\w-]+)' \}\}"
-                        r"-\$\{\{ github\.sha \}\}", job_text(text, "check"))
-        self.assertIsNotNone(tag)
-        self.assertEqual({v: tag[2] if v == tag[1] else tag[3] for v in SURYA_VARIANTS}, prefixes)
+        triggers = text.split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  (\w+):$", triggers.split("\non:\n", 1)[1]), ["workflow_dispatch"])
+        self.assertNotIn("paths:", triggers)
+        self.assertIn("permissions:\n  contents: read\n", text.split("\njobs:\n", 1)[0])
+        self.assertEqual(re.findall(r"(?m)^  ([a-z0-9_-]+):$", text.split("\njobs:\n", 1)[1]), ["publish"])
+        publish = job_text(text, "publish")
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", publish)
+        self.assertIn("      packages: write\n", publish)
+        self.assertEqual(re.findall(r"(?m)^ +- variant: (\w+)$", publish.split("    steps:", 1)[0]),
+                         SURYA_VARIANTS)
+        # The build action, with its checks, runs before the push.
+        self.assertLess(publish.index("uses: ./.github/actions/boinc-surya-build"), publish.index("docker push"))
+        for name in ["ci.yml", "boinc-worker.yml", "boinc-qwen.yml", "boinc-ndlocr-lite.yml"]:
+            with self.subTest(workflow=name):
+                self.assertNotIn("boinc-surya", re.sub(r"(?m)^\s*#.*$", "", self.workflow(name)))
+                self.assertNotIn("boinc_surya", self.workflow(name))
+        self.assertNotIn("boinc_surya", (ROOT / "scripts/ci/changes.sh").read_text())
 
     def test_ci_reports_every_required_check_on_every_pull_request(self):
         # The names the "Protect main" ruleset requires. A job skipped by its `if:` reports as
