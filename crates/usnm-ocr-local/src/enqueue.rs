@@ -30,6 +30,7 @@ use usnm_store::queue::{Queue, BULK, PRIORITY};
 use usnm_store::ObjectStore;
 
 use super::ledger::{self, Ledger, Queued, DEAD_LETTERED};
+use super::scan_gate::{self, ScanGate};
 use super::{run_id, ROOT};
 use crate::ocr_damage::{self, StoredScore};
 
@@ -89,6 +90,7 @@ mod cache_tests {
                 deadline: Some(Instant::now() + std::time::Duration::from_millis(10)),
                 ..QueuePolicy::default()
             },
+            &ScanGate::Unavailable(String::new()),
         )
         .await
         .unwrap();
@@ -244,9 +246,17 @@ mod cache_tests {
         store
             .stall_b
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let paused = enqueue_with_policy(&state, &store, &store, &queue, &options, None, policy)
-            .await
-            .unwrap();
+        let gate = ScanGate::for_pages(rows[..10].iter().flat_map(|row| {
+            [
+                ("nbu_a", row.doc_id.as_str()),
+                ("nbu_b", row.doc_id.as_str()),
+            ]
+        }));
+        let paused = enqueue_with_policy(
+            &state, &store, &store, &queue, &options, None, policy, &gate,
+        )
+        .await
+        .unwrap();
         assert!(paused.paused);
         assert_eq!(paused.queued, 0);
         let checkpoint = format!("{ROOT}/requests/{day}/lookup.json");
@@ -272,6 +282,7 @@ mod cache_tests {
                 deadline: None,
                 ..policy
             },
+            &gate,
         )
         .await
         .unwrap();
@@ -341,6 +352,24 @@ pub(super) struct SendContext<'a> {
     pub(super) now: DateTime<Utc>,
     pub(super) private_pages: bool,
     pub(super) deadline: Option<Instant>,
+    /// Only pages whose scans are held are sent ([`scan_gate`]).
+    pub(super) gate: &'a ScanGate,
+}
+
+/// Count the pages a dry run would leave waiting for their scans, and
+/// return how many it would send.
+fn dry_run_gate(gate: &ScanGate, out: &[(Queued, OcrMessage)], report: &mut QueueReport) -> usize {
+    let held = out
+        .iter()
+        .filter(|(q, _)| gate.held(&q.batch, &q.doc_id))
+        .count();
+    if out.len() > held {
+        *report
+            .skipped
+            .entry(scan_gate::AWAITING_SCAN.to_owned())
+            .or_default() += out.len() - held;
+    }
+    held
 }
 
 pub(super) struct HitRequestBatch {
@@ -407,7 +436,10 @@ async fn record_not_sent(
 }
 
 /// Send messages after writing their ledger rows, checking the lock (when
-/// held) before the write and before each put.
+/// held) before the write and before each put. This is the one place pages
+/// go on the work queues, so the scan gate is here: a page whose scan isn't
+/// held gets its ledger row and an awaiting record, and no message
+/// (`skipped.awaiting_scan`); `ocr-sync` sends it once it is held.
 pub(super) async fn send_all(
     curated: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
@@ -423,6 +455,27 @@ pub(super) async fn send_all(
         l.check()?;
     }
     let rows: Vec<Queued> = batch.iter().map(|(q, _)| q.clone()).collect();
+    let (batch, awaiting): (Vec<_>, Vec<_>) = batch
+        .into_iter()
+        .partition(|(q, _)| context.gate.held(&q.batch, &q.doc_id));
+    if !awaiting.is_empty() {
+        // The awaiting records go first: if the ledger write then fails they
+        // match no row, and the release drops them.
+        let records: Vec<scan_gate::Awaiting> = awaiting
+            .iter()
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m))
+            .collect();
+        scan_gate::write_awaiting(curated, &records, context.now, context.run).await?;
+        *report
+            .skipped
+            .entry(scan_gate::AWAITING_SCAN.to_owned())
+            .or_default() += awaiting.len();
+        tracing::info!(
+            awaiting = awaiting.len(),
+            held = batch.len(),
+            "scan gate: pages without a held scan wait under ocr-local/awaiting/"
+        );
+    }
     report.ledger = ledger::write_queued(curated, &rows, context.now, context.run).await?;
     for (i, (q, m)) in batch.iter().enumerate() {
         if context.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -592,10 +645,11 @@ pub async fn enqueue(
     reference: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref()).await;
+    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
     release(state, &owner, lease, result).await
 }
 
@@ -606,6 +660,7 @@ async fn enqueue_locked(
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     enqueue_with_policy(
         state,
@@ -615,6 +670,7 @@ async fn enqueue_locked(
         opts,
         lease,
         QueuePolicy::default(),
+        gate,
     )
     .await
 }
@@ -638,6 +694,7 @@ pub(super) async fn enqueue_hit_requests(
     queue: &Arc<dyn Queue>,
     lease: &Lease,
     requests: HitRequestBatch,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let opts = EnqueueOptions {
         pages: requests.pages,
@@ -662,10 +719,12 @@ pub(super) async fn enqueue_hit_requests(
             private_pages: true,
             deadline: requests.deadline,
         },
+        gate,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_with_policy(
     state: &State,
     curated: &dyn ObjectStore,
@@ -674,6 +733,7 @@ async fn enqueue_with_policy(
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
     policy: QueuePolicy,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     if opts.pages.len() > MAX_PAGES {
         bail!(
@@ -853,8 +913,8 @@ async fn enqueue_with_policy(
         }
     }
     if opts.dry_run {
-        report.queued = out.len();
-        tracing::info!(would_queue = out.len(), skipped = ?report.skipped, "ocr-enqueue dry run");
+        report.queued = dry_run_gate(gate, &out, &mut report);
+        tracing::info!(would_queue = report.queued, skipped = ?report.skipped, "ocr-enqueue dry run");
         return Ok(report);
     }
     if !out.is_empty() {
@@ -867,6 +927,7 @@ async fn enqueue_with_policy(
                 now,
                 private_pages: policy.private_pages,
                 deadline: policy.deadline,
+                gate,
             },
             out,
             &mut report,
@@ -935,10 +996,11 @@ pub async fn requeue(
     reference: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     opts: &RequeueOptions,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = requeue_locked(state, curated, reference, queue, opts, lease.as_ref()).await;
+    let result = requeue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
     release(state, &owner, lease, result).await
 }
 
@@ -949,6 +1011,7 @@ async fn requeue_locked(
     queue: &Arc<dyn Queue>,
     opts: &RequeueOptions,
     lease: Option<&Lease>,
+    gate: &ScanGate,
 ) -> anyhow::Result<QueueReport> {
     const CAUSES: [&str; 4] = ["dequeue_count", "invalid", "permanent", "unroutable"];
     if !CAUSES.contains(&opts.cause.as_str()) {
@@ -1065,8 +1128,8 @@ async fn requeue_locked(
         ));
     }
     if opts.dry_run {
-        report.queued = out.len();
-        tracing::info!(would_queue = out.len(), skipped = ?report.skipped, "ocr-requeue dry run");
+        report.queued = dry_run_gate(gate, &out, &mut report);
+        tracing::info!(would_queue = report.queued, skipped = ?report.skipped, "ocr-requeue dry run");
         return Ok(report);
     }
     if !out.is_empty() {
@@ -1079,6 +1142,7 @@ async fn requeue_locked(
                 now,
                 private_pages: false,
                 deadline: None,
+                gate,
             },
             out,
             &mut report,

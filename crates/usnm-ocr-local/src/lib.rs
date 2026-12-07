@@ -32,6 +32,8 @@
 //!   them without importing them again.
 //! - `ocr-local/queued/<day>/<run>.parquet` and
 //!   `ocr-local/outcomes/<day>/<run>.parquet`: the ledger ([`ledger`]).
+//! - `ocr-local/awaiting/<day>/<run>.jsonl`: pages with a ledger row whose
+//!   message waits for their scan to be held ([`scan_gate`]).
 //! - `ocr-local/seed/rank/<key>/<batch>_verNN.json` and
 //!   `ocr-local/seed/plans/<plan>/done/<run>.json`: the seeder's ranked
 //!   units and each plan's finished ones ([`seed`]).
@@ -67,6 +69,7 @@ pub mod replace;
 pub mod report;
 pub mod requests;
 pub mod rule;
+pub mod scan_gate;
 pub mod seed;
 pub mod supersession;
 pub mod sync;

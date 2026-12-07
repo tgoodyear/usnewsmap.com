@@ -311,7 +311,9 @@ pub(crate) struct OcrSyncArgs {
 pub(crate) struct OcrSeedArgs {
     #[arg(long, env = "USNM_OCR_QUEUE_URL")]
     queue_url: String,
-    /// The exchange account's `ocr-out`, for `--seed-source fetched`.
+    /// The exchange account's `ocr-out`, for `--seed-source fetched` and the
+    /// scan gate: only pages on its newest fetched list are sent, the rest
+    /// wait under `ocr-local/awaiting/`. Unset: every page waits.
     #[arg(long, env = "USNM_OCR_OUT_URL")]
     out_url: Option<String>,
     /// The exchange account's `boinc-handoff`, for the controller's held-pages lists: the
@@ -352,6 +354,17 @@ pub(crate) struct OcrEnqueueArgs {
     /// wrote its ledger rows but failed to put some messages.
     #[arg(long)]
     include_outstanding: bool,
+    /// The exchange account's `ocr-out`, for the scan gate: only pages on
+    /// the newest fetched list there (`fetched/<manifest>/`) are sent; the
+    /// rest get their ledger rows and wait under `ocr-local/awaiting/` for
+    /// `ocr-sync` to send them once their scans are held. Unset: every page
+    /// waits.
+    #[arg(long, env = "USNM_OCR_OUT_URL")]
+    out_url: Option<String>,
+    /// The index version whose fetched list the scan gate reads. Default:
+    /// the published version.
+    #[arg(long, env = "USNM_OCR_SEED_MANIFEST")]
+    manifest: Option<String>,
     /// Count what would be queued; write and send nothing.
     #[arg(long)]
     dry_run: bool,
@@ -377,6 +390,17 @@ pub(crate) struct OcrRequeueArgs {
     plan: String,
     #[arg(long, default_value_t = 1000)]
     max_pages: usize,
+    /// The exchange account's `ocr-out`, for the scan gate: only pages on
+    /// the newest fetched list there (`fetched/<manifest>/`) are sent; the
+    /// rest get their ledger rows and wait under `ocr-local/awaiting/` for
+    /// `ocr-sync` to send them once their scans are held. Unset: every page
+    /// waits.
+    #[arg(long, env = "USNM_OCR_OUT_URL")]
+    out_url: Option<String>,
+    /// The index version whose fetched list the scan gate reads. Default:
+    /// the published version.
+    #[arg(long, env = "USNM_OCR_SEED_MANIFEST")]
+    manifest: Option<String>,
     #[arg(long)]
     dry_run: bool,
 }
@@ -717,6 +741,7 @@ pub(crate) async fn ocr_seed_command(
         out: out.as_deref(),
         american_stories: Some(&american_stories),
         handoff: handoff.as_deref(),
+        gate: None,
     };
     let report = usnm_ocr_local::seed::run(&state, &owner_id(), &stores, &opts).await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -735,6 +760,8 @@ pub(crate) async fn ocr_enqueue_command(
         plan,
         batch,
         include_outstanding,
+        out_url,
+        manifest,
         dry_run,
     } = args;
     let opts = usnm_ocr_local::enqueue::EnqueueOptions {
@@ -745,12 +772,14 @@ pub(crate) async fn ocr_enqueue_command(
         include_outstanding: *include_outstanding,
         dry_run: *dry_run,
     };
+    let gate = scan_gate(&state, out_url, manifest).await?;
     usnm_ocr_local::enqueue::enqueue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
         usnm_store::open(&cli.stores.reference)?.as_ref(),
         &usnm_store::queue::open(queue_url)?,
         &opts,
+        &gate,
     )
     .await
     .map(|_| None)
@@ -768,6 +797,8 @@ pub(crate) async fn ocr_requeue_command(
         since,
         plan,
         max_pages,
+        out_url,
+        manifest,
         dry_run,
     } = args;
     let opts = usnm_ocr_local::enqueue::RequeueOptions {
@@ -778,15 +809,33 @@ pub(crate) async fn ocr_requeue_command(
         max_pages: *max_pages,
         dry_run: *dry_run,
     };
+    let gate = scan_gate(&state, out_url, manifest).await?;
     usnm_ocr_local::enqueue::requeue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
         usnm_store::open(&cli.stores.reference)?.as_ref(),
         &usnm_store::queue::open(queue_url)?,
         &opts,
+        &gate,
     )
     .await
     .map(|_| None)
+}
+
+/// The scan gate for `ocr-enqueue` and `ocr-requeue`: the newest fetched
+/// list in `ocr-out`, or none (every page waits for its scan).
+async fn scan_gate(
+    state: &State,
+    out_url: &Option<String>,
+    manifest: &Option<String>,
+) -> anyhow::Result<usnm_ocr_local::scan_gate::ScanGate> {
+    let out = out_url.as_deref().map(usnm_store::open).transpose()?;
+    Ok(usnm_ocr_local::scan_gate::ScanGate::load(
+        state,
+        out.as_deref(),
+        manifest.as_deref().unwrap_or_default().trim(),
+    )
+    .await)
 }
 
 #[cfg(test)]
