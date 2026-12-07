@@ -381,7 +381,7 @@ Each computed search also logs `slow warm-up query` with its `ms` when it takes 
 
 Search screenshots render in Chromium, two at a time. A warm-up step (the `preview_warm_interval` setting, 10 s, in `crates/usnm-api/src/site/social.rs`) takes both slots to start and gives one back at once, so a warm render holds one slot. A visitor render takes one slot. A script-free page's map request (`/search-preview/...png`) waits up to `STATIC_MAP_WAIT` (20 s) for a slot and is then answered 503.
 
-The API logs these lines to the journal (read-only, in the API's unit, for example `journalctl -t usnm-api-blue` on the serving host). None carries an IP address, user agent, session or query text.
+The API writes these lines to the journal as JSON, with the fields under `fields` (for example `"render_seconds":2.345`). Read them on the serving host with `journalctl -t usnm-api-blue`. None carries an IP address, user agent, session or query text.
 
 | Line                                       | Level | Fields                                                 | Meaning                                                                                                                                                 |
 | ------------------------------------------ | ----- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -395,7 +395,7 @@ The same numbers are in Application Insights as `api.preview_render_seconds` (by
 Read the numbers from the journal (1 for the warm render time, 2 for the visitor render time and wait, 3 for refusals):
 
 ```sh
-journalctl -t usnm-api-blue --since -7d -g 'search screenshot warmed' -o cat | grep -o 'render_seconds=[0-9.]*'
+journalctl -t usnm-api-blue --since -7d -g 'search screenshot warmed' -o cat | grep -o '"render_seconds":[0-9.]*'
 journalctl -t usnm-api-blue --since -7d -g 'rendered for a visitor' -o cat
 journalctl -t usnm-api-blue --since -7d -g 'static search map busy' -o cat | wc -l
 ```

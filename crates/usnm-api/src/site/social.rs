@@ -867,9 +867,11 @@ fn record_render(state: &AppState, background: bool, timing: cache::RenderTiming
 }
 
 /// Logs and counts one warm-up step.
-fn record_warm_step(state: &AppState, result: &Result<Rendered, Arc<RenderError>>, rendered: bool) {
+fn record_warm_step(state: &AppState, result: &Result<Rendered, Arc<RenderError>>) {
+    // This call's own render, not the process-wide counter, which a visitor's
+    // render can also move.
     match result {
-        Ok(done) if rendered => {
+        Ok(done) if done.timing.is_some() => {
             tracing::info!(
                 render_seconds = done.timing.map(|timing| seconds(timing.render)),
                 "search screenshot warmed"
@@ -957,7 +959,7 @@ pub(crate) fn spawn(state: Arc<AppState>) {
             let before = state.previews.renders_started();
             let result = cached(&state, card, true, std::time::Duration::ZERO).await;
             let rendered = state.previews.renders_started() != before;
-            record_warm_step(&state, &result, rendered);
+            record_warm_step(&state, &result);
             pause = warm_pause(interval, rendered, result.is_ok());
             cursor += 1;
         }
@@ -1110,15 +1112,20 @@ mod tests {
             preview: None,
             timing: Some(timing(0, 2_345, false)),
         });
-        record_warm_step(&state, &done, true);
+        record_warm_step(&state, &done);
         // Already warm stays at debug, so it is not in an info log.
-        record_warm_step(&state, &done, false);
+        let present = Ok(Rendered {
+            body: vec![1],
+            preview: None,
+            timing: None,
+        });
+        record_warm_step(&state, &present);
         let lines = console.fields("search screenshot warmed");
         assert_eq!(lines.len(), 1, "{:?}", console.lines());
         assert_eq!(lines[0]["render_seconds"], 2.345);
         assert!(console.fields("search screenshot already warm").is_empty());
         let deferred = Err(Arc::new(RenderError::Busy));
-        record_warm_step(&state, &deferred, false);
+        record_warm_step(&state, &deferred);
         assert_eq!(
             console.fields("search screenshot warm-up deferred").len(),
             1

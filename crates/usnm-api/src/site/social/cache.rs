@@ -147,7 +147,8 @@ impl Drop for WarmRender<'_> {
 /// How long one render took and how long it waited for a slot.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RenderTiming {
-    /// From the request's start until it held a slot and began rendering.
+    /// From the request's start until it held a slot and began rendering, less
+    /// the time its last attempt spent reading the persistent store.
     pub slot_wait: Duration,
     /// Time spent rendering with a slot held. Excludes the slot wait.
     pub render: Duration,
@@ -261,11 +262,14 @@ impl Service {
             let attempt = self
                 .images
                 .try_get_with(key.clone(), async {
+                    let reading = tokio::time::Instant::now();
                     if let Some((store, path)) = &persistent {
                         if let Some(body) = read(store.as_ref(), path).await {
                             return Ok(Image::new(body, true));
                         }
                     }
+                    // Storage latency is not contention for a slot.
+                    let reading = reading.elapsed();
                     // One background worker starts only with both slots free,
                     // leaving the second slot for Share/crawler requests.
                     let permits = self.renders.clone();
@@ -285,7 +289,7 @@ impl Service {
                         drop(permit.split(1));
                     }
                     self.renders_started.fetch_add(1, Ordering::Relaxed);
-                    let slot_wait = started.elapsed();
+                    let slot_wait = started.elapsed().saturating_sub(reading);
                     let rendering = tokio::time::Instant::now();
                     let body = render.as_mut().await?;
                     let render = rendering.elapsed();
