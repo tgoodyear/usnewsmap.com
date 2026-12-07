@@ -379,12 +379,14 @@ pub(super) fn lock(path: &Path) -> anyhow::Result<std::fs::File> {
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    f.try_lock().map_err(|_| {
-        anyhow::anyhow!(
+    // Tried again for a moment, as `bulk::hold_lock` does: a lock just dropped can still be
+    // held by a child that was forked before it and has not exec'd yet.
+    if !crate::bulk::lock_within(&f, crate::bulk::LOCK_GRACE) {
+        anyhow::bail!(
             "another prefetch holds {}: one fetching process at a time",
             path.display()
-        )
-    })?;
+        );
+    }
     Ok(f)
 }
 

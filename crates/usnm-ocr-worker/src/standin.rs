@@ -29,6 +29,9 @@ pub enum Scripted {
     ChallengeRetryAfter(u16, u32),
 }
 
+/// The longest a request waits for the others under [`StandIn::meet`].
+const MEET_LIMIT: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 struct Inner {
     files: HashMap<String, Vec<u8>>,
@@ -41,6 +44,8 @@ struct Inner {
     headers: HashMap<String, Vec<(header::HeaderName, header::HeaderValue)>>,
     /// Every answer waits this long.
     delay: Option<Duration>,
+    /// Every answer waits until this many requests are being answered, or `MEET_LIMIT`.
+    meet: Option<usize>,
     /// Requests being answered now, and the most at once.
     open: usize,
     most_open: usize,
@@ -61,7 +66,7 @@ pub struct Page<'a> {
 
 async fn answer(State(s): State<StandIn>, uri: Uri) -> Response {
     let path = uri.path().to_owned();
-    let (scripted, redirect, file, headers, delay) = {
+    let (scripted, redirect, file, headers, delay, meet) = {
         let mut i = s.inner.lock().unwrap();
         i.hits.push((std::time::Instant::now(), path.clone()));
         i.open += 1;
@@ -73,10 +78,17 @@ async fn answer(State(s): State<StandIn>, uri: Uri) -> Response {
             i.files.get(&path).cloned(),
             i.headers.get(&path).cloned().unwrap_or_default(),
             i.delay,
+            i.meet,
         )
     };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
+    }
+    if let Some(n) = meet {
+        let give_up = std::time::Instant::now() + MEET_LIMIT;
+        while s.inner.lock().unwrap().open < n && std::time::Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
     }
     let r = respond(&s, scripted, redirect, file, headers).await;
     s.inner.lock().unwrap().open -= 1;
@@ -205,6 +217,13 @@ impl StandIn {
     /// Make every answer wait `d`.
     pub fn delay(&self, d: Duration) {
         self.inner.lock().unwrap().delay = Some(d);
+    }
+
+    /// Every answer waits until `n` requests are being answered at once, so a test of
+    /// concurrency sees the overlap however the machine schedules the requests. After
+    /// `MEET_LIMIT` it answers anyway, and the overlap that didn't come shows in `most_at_once`.
+    pub fn meet(&self, n: usize) {
+        self.inner.lock().unwrap().meet = Some(n);
     }
 
     /// The most requests that were being answered at once.
