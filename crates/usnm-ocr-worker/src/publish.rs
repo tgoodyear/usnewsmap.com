@@ -315,6 +315,9 @@ type IssueDir = (String, String, String, u16);
 /// What an issue directory under one set holds: each entry's name and
 /// type, from one listing (no stat per scan). Not found is empty; any
 /// other error is returned, so an unreadable directory never drops pages.
+/// A directory that lists but can't be searched (read without execute on
+/// Unix) is an error too: its entry types would pass, but opening a scan
+/// in it fails, so its pages couldn't be pushed.
 fn list_issue(dir: &Path) -> std::io::Result<HashMap<String, std::fs::FileType>> {
     let mut names = HashMap::new();
     let entries = match std::fs::read_dir(dir) {
@@ -327,6 +330,8 @@ fn list_issue(dir: &Path) -> std::io::Result<HashMap<String, std::fs::FileType>>
             ))
         }
     };
+    std::fs::metadata(dir.join("."))
+        .map_err(|e| std::io::Error::new(e.kind(), format!("search {}: {e}", dir.display())))?;
     for entry in entries {
         let entry = entry
             .map_err(|e| std::io::Error::new(e.kind(), format!("list {}: {e}", dir.display())))?;
@@ -863,5 +868,34 @@ mod tests {
         assert_eq!(missing, 2);
         assert!(kept.contains(&page("b_cold", 1)));
         assert!(kept.contains(&page("b_link", 3)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_issue_directory_that_lists_but_cant_be_searched_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let scans = tempfile::tempdir().unwrap();
+        let r = scans.path();
+        touch(r, "keep/b1/sn1/1890-05-03/1/1.jp2");
+        touch(r, "keep/b1/sn1/1890-05-03/1/1.jp2.json");
+        let dir = r.join("keep/b1/sn1/1890-05-03/1");
+        let pages = || -> HashSet<Fetched> {
+            [Fetched {
+                batch: "b1".into(),
+                doc_id: "sn1_1890-05-03_ed-1_seq-1".into(),
+            }]
+            .into_iter()
+            .collect()
+        };
+        assert_eq!(keep_on_disk(r, pages()).unwrap().0.len(), 1);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o444)).unwrap();
+        // Root searches any directory; the check only means something
+        // when the mode is enforced.
+        let enforced = std::fs::metadata(dir.join("1.jp2")).is_err();
+        let failed = keep_on_disk(r, pages()).is_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if enforced {
+            assert!(failed);
+        }
     }
 }
