@@ -175,7 +175,11 @@
 #                               A page submitted in an OCR bundle gets its share of the bundle's
 #                               result under the single-page names, or, if it failed there, goes
 #                               back to reserved (to be submitted alone) with a spool/<id>/requeued
-#                               marker (#1059).
+#                               marker (#1059). With USNM_RECORD_ENGINE_FAILURE=1 (a host setting in
+#                               bridge.env, #1869) it also reads a failed unit's result row and
+#                               writes spool/<id>/failed_result.json; set it only after every
+#                               reader of the journal record is deployed (see "How the engine
+#                               ended on a failed page" in docs/boinc/server/batch-scheduler.md).
 #
 # Registering the apps after init (docs/boinc/server/bridge-steps.md#register-the-apps):
 #   BRIDGE_STEP=register-apps   copies this image's project.xml into the project and runs
@@ -690,8 +694,37 @@ if [ "$step" = spool-out ]; then
   fi
   trust_args=()
   [ -f "$SHARE_DIR/gold/trust.json" ] && trust_args=(--trust "$SHARE_DIR/gold/trust.json")
+  # How a unit that failed for good ended (#1869): its result's exit status and stderr, read
+  # from the database into a private file that put-spool reads and this step removes. Only
+  # with USNM_RECORD_ENGINE_FAILURE=1 in bridge.env, which is set once the hand-off job, the
+  # bridge and the data catalog all read the record fields this adds
+  # (docs/boinc/server/batch-scheduler.md). Only for a page's own unit: a page that failed in a
+  # bundle is requeued. Nothing here fails the step: a query that fails leaves the file empty.
+  failed_args=()
+  if [ "${USNM_RECORD_ENGINE_FAILURE:-}" = 1 ] && [ "$wu" = "usnm_$JOB_ID" ]; then
+    failed_query=
+    if [ -e "$spool/${wu}_error" ]; then
+      # No canonical result: the result a client reported as failed last (outcome 3).
+      failed_query="SELECT r.exit_status, HEX(r.stderr_out) FROM workunit w JOIN result r ON r.workunitid = w.id WHERE w.name = '$wu' AND r.outcome = 3 ORDER BY r.received_time DESC, r.id DESC LIMIT 1"
+    elif [ -e "$spool/${wu}_no_output_files" ]; then
+      # The canonical result returned no files; its class is the server's, so no stderr.
+      failed_query="SELECT r.exit_status, '' FROM workunit w JOIN result r ON r.id = w.canonical_resultid WHERE w.name = '$wu'"
+    fi
+    if [ -n "$failed_query" ] && failed_row=$(mktemp "$SECRETS/failed-result.XXXXXX"); then
+      trap 'rm -f "$mycnf" "$failed_row"' EXIT
+      # CI runs both queries on MySQL 8.4 with BOINC's column types (test_boinc_scripts.py).
+      # UNVERIFIED against the production database.
+      mysql --defaults-extra-file="$mycnf" --ssl --ssl-verify-server-cert \
+          --ssl-ca=/usr/local/share/usnm/mysql-ca.pem --batch --skip-column-names "$DB_NAME" \
+          -e "$failed_query" > "$failed_row" ||
+        { log "could not read the failed result of $wu; going on without it"; : > "$failed_row"; }
+      failed_args=(--failed-result "$failed_row")
+    elif [ -n "$failed_query" ]; then
+      log "could not make a file for the failed result of $wu; going on without it"
+    fi
+  fi
   usnm-boinc handoff put-spool --to-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --spool "$spool" --job "$JOB_ID" \
-    ${host_args[@]+"${host_args[@]}"} ${trust_args[@]+"${trust_args[@]}"}
+    ${host_args[@]+"${host_args[@]}"} ${trust_args[@]+"${trust_args[@]}"} ${failed_args[@]+"${failed_args[@]}"}
   exit 0
 fi
 # share_readable <stamp> <dir>...: makes files a step created since <stamp> readable by the

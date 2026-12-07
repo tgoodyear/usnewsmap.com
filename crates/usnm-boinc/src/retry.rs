@@ -572,6 +572,7 @@ pub async fn prepare(
             held: None,
             origin: None,
             engine_failure: None,
+            result_exit_status: None,
         };
         validate(&child)?;
         child
@@ -641,7 +642,12 @@ pub async fn dead_letter(
             && record.terminal.is_some(),
         "claimless single-page job has no collected terminal failure"
     );
-    let error = record.error.as_deref().context("missing terminal error")?;
+    // The reason and, when the journal has one, the engine failure's class (#1869). `collect`
+    // sets both with the first terminal proof and never again, so the letter stays the same.
+    let error = crate::failed_result::dead_letter_error(
+        record.error.as_deref().context("missing terminal error")?,
+        record.engine_failure.as_ref(),
+    );
     let from = match record.job.message.reason {
         usnm_ocr_contract::message::Reason::User => PRIORITY,
         usnm_ocr_contract::message::Reason::Bulk => BULK,
@@ -653,7 +659,7 @@ pub async fn dead_letter(
         Cause::Permanent,
         None,
         None,
-        error,
+        &error,
         1,
         "usnm-boinc",
     );
@@ -774,6 +780,7 @@ mod tests {
             held: None,
             origin: None,
             engine_failure: None,
+            result_exit_status: None,
         };
         save(&root, &parent).unwrap();
         let parent_path = dir(&root, &parent.job.id).unwrap();
@@ -1234,12 +1241,51 @@ mod tests {
             b"0x4\n",
         )
         .unwrap();
+        // What the server read about the failed result (#1869) is saved with the first proof.
+        let failed_result = spool.join(crate::failed_result::spool_name(&child.job.workunit()));
+        atomic(
+            &failed_result,
+            br#"{"exit_status":1,"engine_failure":{"class":"signal","signal":11,"stderr_tail":"Segmentation fault"}}"#,
+        )
+        .unwrap();
         assert!(
             crate::collect(&root, &spool, &id, curated.as_ref(), reference.as_ref())
                 .await
                 .is_err()
         );
         let failed = load(&root, &id).unwrap();
+        assert_eq!(failed.result_exit_status, Some(1));
+        let failure = failed.engine_failure.clone().unwrap();
+        assert_eq!(
+            (failure.class.as_str(), failure.signal),
+            ("signal", Some(11))
+        );
+        assert_eq!(
+            failed.terminal,
+            Some(TerminalFailure::from_marker(Some(b"0x4\n")))
+        );
+        assert_eq!(
+            failed.error,
+            Some(crate::terminal_reason(
+                Some(b"0x4\n"),
+                child.job.engine.timeout_secs
+            ))
+        );
+        // A second collection keeps the first: another failed result changes nothing.
+        atomic(
+            &failed_result,
+            br#"{"exit_status":9,"engine_failure":{"class":"memory"}}"#,
+        )
+        .unwrap();
+        assert!(
+            crate::collect(&root, &spool, &id, curated.as_ref(), reference.as_ref())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(load(&root, &id).unwrap()).unwrap(),
+            serde_json::to_value(&failed).unwrap()
+        );
         let handoff = usnm_store::open(temp.path().join("handoff").to_str().unwrap()).unwrap();
         let queue = usnm_store::queue::LocalQueue::new(temp.path().join("queue"));
         assert_eq!(
@@ -1262,6 +1308,13 @@ mod tests {
             .unwrap();
         let event = usnm_ocr_contract::message::decode_dead_letter(&event.text).unwrap();
         assert!(event.error.contains("error mask 0x4 "));
+        // The dead letter names the class and none of the private details.
+        assert!(
+            event.error.ends_with("; engine failure class signal")
+                && !event.error.contains("Segmentation"),
+            "{}",
+            event.error
+        );
         assert_eq!(event.message, Some(child.job.message.clone()));
         assert!(handoff
             .get(&crate::claim::path(&previous.doc_id))
@@ -1442,6 +1495,7 @@ mod tests {
             held: None,
             origin: None,
             engine_failure: None,
+            result_exit_status: None,
         }
     }
 }

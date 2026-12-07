@@ -73,6 +73,12 @@ pub enum HandoffCommands {
         host_id: Option<u64>,
         #[arg(long)]
         trust: Option<PathBuf>,
+        /// For a unit that failed for good (#1869): a file with one row from the database,
+        /// the result's `exit_status`, a tab, and its `stderr_out` in hex. What
+        /// can be read from it goes to `spool/<job>/failed_result.json`. A row that can't be
+        /// read, or a write that fails, is logged and never fails the command.
+        #[arg(long)]
+        failed_result: Option<PathBuf>,
     },
     /// Server side: print the BOINC workunit a job runs in (its own, or its OCR bundle's).
     Workunit {
@@ -81,8 +87,9 @@ pub enum HandoffCommands {
         #[arg(long)]
         job: String,
     },
-    /// Hand-off job side: copy a job's spool and trust.json (when there) down; prints the
-    /// host id, `unknown`, or `requeued` (the page went back to BOINC alone).
+    /// Hand-off job side: copy a job's spool, its failed result (#1869) and trust.json (when
+    /// there) down; prints the host id, `unknown`, or `requeued` (the page went back to BOINC
+    /// alone).
     GetSpool {
         #[arg(long)]
         from_url: String,
@@ -150,6 +157,7 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
             job,
             host_id,
             trust,
+            failed_result,
         } => {
             let store = usnm_store::open(&to_url)?;
             match x::put_spool(
@@ -162,7 +170,18 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
             )
             .await?
             {
-                x::Spooled::Files(n) => eprintln!("{n} spool files written for {job}"),
+                x::Spooled::Files(n) => {
+                    eprintln!("{n} spool files written for {job}");
+                    if let Some(row) = failed_result {
+                        match crate::failed_result::put(store.as_ref(), &spool, &job, &row).await {
+                            Ok(true) => eprintln!("failed result written for {job}"),
+                            Ok(false) => {}
+                            Err(e) => eprintln!(
+                                "failed result for {job} not written ({e:#}); going on without it"
+                            ),
+                        }
+                    }
+                }
                 x::Spooled::Requeued(why) => {
                     eprintln!("{job} failed in its bundle ({why}); requeued to go alone");
                     println!("requeued");
@@ -186,6 +205,7 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
                 }
                 x::Spool::Files(host) => host,
             };
+            crate::failed_result::get(store.as_ref(), &job, &spool).await;
             if !x::get_trust(store.as_ref(), &trust_out).await? {
                 eprintln!("no gold/trust.json in the hand-off container");
             }

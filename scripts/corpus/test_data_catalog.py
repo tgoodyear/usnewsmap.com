@@ -2251,6 +2251,27 @@ class BoincJournalTests(unittest.TestCase):
             with self.assertRaises(c.CatalogError):
                 self.ingest("bad")
 
+    def test_the_failed_results_exit_status_is_read_and_not_kept(self):
+        terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
+        self.write(self.record(stage="failed", error="BOINC workunit failed for good", terminal=terminal,
+                               engine_failure={"class": "exit", "exit_status": 3}, result_exit_status=117))
+        self.assertEqual(self.ingest()["inserted"], 1)
+        (item,) = self.runs()
+        self.assertEqual(item["data"]["failure"], {"error_mask": 2, "no_output_files": False, "engine": {
+            "class": "exit", "exit_status": 3, "signal": None}})
+        self.assertNotIn("result_exit_status", json.dumps(item["data"]))
+        self.assertNotIn("result_exit_status", (self.work / "boinc-1.jsonl").read_text())
+        # The exit status alone (no readable failure line) changes nothing in the projection.
+        shutil.rmtree(self.journal, ignore_errors=True)
+        self.write(self.record(stage="failed", error="failed", terminal=terminal, result_exit_status=-1))
+        self.ingest("alone")
+        self.assertEqual(self.runs()[0]["data"]["failure"], {"error_mask": 2, "no_output_files": False})
+        for bad in ("1", 1.0, True, 2147483648, -2147483649, [1]):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            self.write(self.record(stage="failed", error="failed", terminal=terminal, result_exit_status=bad))
+            with self.assertRaises(c.CatalogError):
+                self.ingest("bad")
+
     def test_failed_jobs_are_counted_by_class_and_profile(self):
         terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
         failed = lambda job, retry=None, **failure: self.record(

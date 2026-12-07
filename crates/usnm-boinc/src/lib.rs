@@ -36,6 +36,7 @@ pub mod claim;
 pub mod cli;
 pub mod cloud;
 pub mod controller_retry;
+pub mod failed_result;
 pub mod gold;
 pub mod handoff;
 pub mod host_trust;
@@ -367,10 +368,17 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
     /// How the engine ended a page that failed for good (#1869): its class, exit status or
-    /// signal and the end of its stderr. Read and kept as it is; nothing in the bridge writes
-    /// it yet. Private, like the rest of the record.
+    /// signal and the end of its stderr, or the class `no_output` for a unit that returned no
+    /// files. `collect` sets it once, when it first marks the job failed, from what the server
+    /// read in the database ([`failed_result`]); it is absent when the server sent nothing.
+    /// Private, like the rest of the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_failure: Option<usnm_ocr_worker::engine::EngineFailure>,
+    /// BOINC's `result.exit_status` for the result that ended the unit (#1869): the task's
+    /// status as the client reported it, which is not the engine's. Set with `engine_failure`,
+    /// and absent when the server sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_exit_status: Option<i32>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -1136,6 +1144,7 @@ pub async fn export(
                 held: None,
                 origin: None,
                 engine_failure: None,
+                result_exit_status: None,
             };
             save(&opts.root, &record)?;
             record
@@ -1664,6 +1673,14 @@ pub async fn collect(
         record.stage = Stage::Failed;
         record.error = Some(error);
         record.terminal = Some(terminal);
+        // What the server read about the failed result (#1869) is saved with the first proof
+        // and never after it: a dead letter's text comes from this record and must not change.
+        if first {
+            if let Some(found) = failed_result::read(spool, &workunit) {
+                record.result_exit_status = found.exit_status;
+                record.engine_failure = found.engine_failure;
+            }
+        }
         save(root, &record)?;
         if first {
             for line in terminal_log(&record.job, record.error.as_deref().unwrap_or_default()) {

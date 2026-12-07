@@ -784,6 +784,105 @@ async fn terminal_marker_corruption_is_preserved_and_read_errors_are_reported() 
     assert!(record.error.unwrap().contains("error mask unknown"));
 }
 
+/// The failed result the server read (#1869) goes into the record with the first terminal
+/// proof. With none, the record has neither field, as before; one that can't be read is left
+/// out and the page is marked failed all the same.
+#[tokio::test]
+async fn a_failed_result_is_saved_with_the_terminal_proof_and_a_bad_one_never_blocks() {
+    use usnm_boinc::failed_result::spool_name;
+    let spool_of = |fx: &Fixture| {
+        let spool = fx.tmp.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        spool
+    };
+    let fail = |fx: &Fixture, id: &str, spool: &std::path::Path| {
+        let (root, id, spool) = (fx.options.root.clone(), id.to_owned(), spool.to_owned());
+        let (curated, out) = (fx.stores.curated.clone(), fx.stores.out.clone());
+        async move {
+            let error = usnm_boinc::collect(&root, &spool, &id, curated.as_ref(), out.as_ref())
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "BOINC terminal failure");
+            let record = usnm_boinc::load(&root, &id).unwrap();
+            assert_eq!(record.stage, Stage::Failed);
+            record
+        }
+    };
+
+    // A unit that returned no files: the server's class, and no exit status when none was read.
+    let fx = Fixture::new("eng").await;
+    let id = fx.export().await;
+    let spool = spool_of(&fx);
+    let workunit = usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .workunit();
+    std::fs::write(spool.join(format!("{workunit}_no_output_files")), "").unwrap();
+    std::fs::write(
+        spool.join(spool_name(&workunit)),
+        r#"{"engine_failure":{"class":"no_output"}}"#,
+    )
+    .unwrap();
+    let record = fail(&fx, &id, &spool).await;
+    assert_eq!(record.result_exit_status, None);
+    assert_eq!(record.engine_failure.unwrap().class, "no_output");
+    assert!(record.terminal.unwrap().no_output_files);
+
+    // No failed result (the server's setting is off): the record is what it was before.
+    let fx = Fixture::new("eng").await;
+    let id = fx.export().await;
+    let spool = spool_of(&fx);
+    let workunit = usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .workunit();
+    std::fs::write(spool.join(format!("{workunit}_error")), "0x2\n").unwrap();
+    let record = fail(&fx, &id, &spool).await;
+    let json = serde_json::to_value(&record).unwrap();
+    assert!(json.get("engine_failure").is_none() && json.get("result_exit_status").is_none());
+
+    // One that can't be read: left out, and the reason and proof are the marker's.
+    for bad in [
+        &b"not json"[..],
+        br#"{"exit_status":"1","engine_failure":{"class":"crashed"}}"#,
+        &[b' '; usnm_boinc::failed_result::MAX_OBJECT + 1],
+    ] {
+        let fx = Fixture::new("eng").await;
+        let id = fx.export().await;
+        let spool = spool_of(&fx);
+        let job = usnm_boinc::load(&fx.options.root, &id).unwrap().job;
+        let workunit = job.workunit();
+        std::fs::write(spool.join(format!("{workunit}_error")), "0x2\n").unwrap();
+        std::fs::write(spool.join(spool_name(&workunit)), bad).unwrap();
+        let record = fail(&fx, &id, &spool).await;
+        assert!(record.engine_failure.is_none() && record.result_exit_status.is_none());
+        assert_eq!(
+            record.error,
+            Some(usnm_boinc::terminal_reason(
+                Some(b"0x2\n"),
+                job.engine.timeout_secs
+            ))
+        );
+    }
+    // The exit status alone is kept when the failure with it is not valid.
+    let fx = Fixture::new("eng").await;
+    let id = fx.export().await;
+    let spool = spool_of(&fx);
+    let workunit = usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .workunit();
+    std::fs::write(spool.join(format!("{workunit}_error")), "0x2\n").unwrap();
+    std::fs::write(
+        spool.join(spool_name(&workunit)),
+        r#"{"exit_status":117,"engine_failure":{"class":"crashed"}}"#,
+    )
+    .unwrap();
+    let record = fail(&fx, &id, &spool).await;
+    assert_eq!(record.result_exit_status, Some(117));
+    assert!(record.engine_failure.is_none());
+}
+
 #[tokio::test]
 async fn unpublished_batch_and_japanese_titles_are_not_reserved() {
     let fx = Fixture::new("eng").await;
