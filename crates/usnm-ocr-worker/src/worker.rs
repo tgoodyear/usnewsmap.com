@@ -133,6 +133,9 @@ pub struct Done {
     pub engine: String,
     /// The engine crashed on the JP2, and the IIIF JPEG was read (#454).
     pub jpeg_fallback: bool,
+    /// The engine crashed on the JP2 (status 136), and the JP2 decoded here
+    /// to a PNG was read (#2134). The page's source is still the JP2.
+    pub jp2_local_decode: bool,
 }
 
 /// A scratch-file failure inside [`Worker::read_scan`], told apart from
@@ -341,6 +344,7 @@ struct Ended {
     uploaded: bool,
     error_kind: Option<&'static str>,
     jpeg_fallback: bool,
+    jp2_local_decode: bool,
 }
 
 impl Ended {
@@ -361,6 +365,7 @@ impl Ended {
             uploaded: false,
             error_kind: Some(error_kind),
             jpeg_fallback: false,
+            jp2_local_decode: false,
         }
     }
 }
@@ -603,6 +608,7 @@ impl Worker {
             c.uploaded = ended.uploaded;
             c.error_kind = ended.error_kind.map(Into::into);
             c.jpeg_fallback = ended.jpeg_fallback;
+            c.jp2_local_decode = ended.jp2_local_decode;
             self.tracker.end(&g, c);
         }
     }
@@ -660,13 +666,14 @@ impl Worker {
                     uploaded: true,
                     error_kind: None,
                     jpeg_fallback: done.jpeg_fallback,
+                    jp2_local_decode: done.jp2_local_decode,
                 };
                 self.metrics.pages_done.add(1, &attrs);
                 outcome("done");
                 tracing::info!(
                     page, queue = %msg.queue, reason = m.reason.as_str(), language = %m.language,
                     engine = %done.engine, status = done.status, chars = done.chars,
-                    jpeg_fallback = done.jpeg_fallback,
+                    jpeg_fallback = done.jpeg_fallback, jp2_local_decode = done.jp2_local_decode,
                     run_id = %done.run_id, alto = %done.alto, runs = %done.runs, part = %done.part,
                     secs = received.elapsed().as_secs_f64(), "page done"
                 );
@@ -864,37 +871,58 @@ impl Worker {
             let first_read = Instant::now();
             let mut ocr_read_time = Duration::ZERO;
             let mut jpeg_fallback = false;
+            let mut jp2_local_decode = false;
             let first = self.read_scan(&scan, m, work.path(), &run_id, trace).await;
             ocr_read_time += first_read.elapsed();
             let (scan, out) = match first {
                 Ok(out) => (scan, out),
-                // Some intact JP2s crash the engine with status 136 (#454);
-                // their IIIF JPEG reads. One more run on it; no second
-                // fallback, and its failure is the page's, retried as any.
+                // Some intact JP2s crash the engine with status 136 (#454).
+                // First, one more run on the JP2 decoded here to a PNG
+                // (#2134): it asks LoC for nothing, and reads the lossless
+                // pixels. If that can't be made or the engine fails on it
+                // too, the IIIF JPEG is read, as before. No further fallback,
+                // and the last failure is the page's, retried as any.
                 Err(EngineError::Failed(e)) if scan.format == ScanFormat::Jp2 && exited_136(&e) => {
                     tracing::warn!(
                         doc_id = %key.doc_id(), error = format!("{e:#}"),
-                        "the engine crashed on the JP2 (status 136); reading the IIIF JPEG instead"
+                        "the engine crashed on the JP2 (status 136); reading the JP2 decoded here"
                     );
-                    let fetch_started = Instant::now();
-                    let fetched = self.scans.jpeg(key, &m.batch, &scan.iiif_base).await;
-                    record_image_fetch(&self.metrics, fetch_started, &fetched, true);
-                    let jpeg = fetched?;
-                    // The scan read is the JPEG now, wherever it came from.
-                    self.tracker.scanned(token, jpeg.from_cache);
-                    // A directory of its own, so nothing the crashed run
-                    // left behind is read as this run's output.
-                    let again = work.path().join("jpeg");
-                    tokio::fs::create_dir(&again)
-                        .await
-                        .map_err(|e| Failure::Transient("scratch", format!("scratch dir: {e}")))?;
                     read_secs = Instant::now();
-                    let retry_started = Instant::now();
-                    let retry = self.read_scan(&jpeg, m, &again, &run_id, trace).await;
-                    ocr_read_time += retry_started.elapsed();
-                    let out = retry.map_err(|e| engine_failure(e, &self.cfg.node_id))?;
-                    jpeg_fallback = true;
-                    (jpeg, out)
+                    match self
+                        .read_decoded_jp2(&scan, m, work.path(), &run_id, trace)
+                        .await
+                    {
+                        Ok((out, took)) => {
+                            ocr_read_time += took;
+                            jp2_local_decode = true;
+                            (scan, out)
+                        }
+                        Err(why) => {
+                            tracing::warn!(
+                                doc_id = %key.doc_id(), error = why,
+                                "the JP2 decoded here was not read; reading the IIIF JPEG instead"
+                            );
+                            let fetch_started = Instant::now();
+                            let fetched = self.scans.jpeg(key, &m.batch, &scan.iiif_base).await;
+                            record_image_fetch(&self.metrics, fetch_started, &fetched, true);
+                            let jpeg = fetched?;
+                            // The scan read is the JPEG now, wherever it came from.
+                            self.tracker.scanned(token, jpeg.from_cache);
+                            // A directory of its own, so nothing the crashed run
+                            // left behind is read as this run's output.
+                            let again = work.path().join("jpeg");
+                            tokio::fs::create_dir(&again).await.map_err(|e| {
+                                Failure::Transient("scratch", format!("scratch dir: {e}"))
+                            })?;
+                            read_secs = Instant::now();
+                            let retry_started = Instant::now();
+                            let retry = self.read_scan(&jpeg, m, &again, &run_id, trace).await;
+                            ocr_read_time += retry_started.elapsed();
+                            let out = retry.map_err(|e| engine_failure(e, &self.cfg.node_id))?;
+                            jpeg_fallback = true;
+                            (jpeg, out)
+                        }
+                    }
                 }
                 Err(e) => return Err(engine_failure(e, &self.cfg.node_id)),
             };
@@ -913,6 +941,7 @@ impl Worker {
                     ),
                     KeyValue::new("language", m.language.clone()),
                     KeyValue::new("jpeg_fallback", jpeg_fallback),
+                    KeyValue::new("jp2_local_decode", jp2_local_decode),
                 ],
             );
             Ok((
@@ -921,12 +950,19 @@ impl Worker {
                 scan_sha256,
                 scan.md5,
                 out,
-                jpeg_fallback,
+                (jpeg_fallback, jp2_local_decode),
                 seconds_wall,
             ))
         };
-        let (iiif_base, scan_url, scan_sha256, scan_md5, out, jpeg_fallback, seconds_wall) =
-            tokio::time::timeout_at(deadline.into(), read)
+        let (
+            iiif_base,
+            scan_url,
+            scan_sha256,
+            scan_md5,
+            out,
+            (jpeg_fallback, jp2_local_decode),
+            seconds_wall,
+        ) = tokio::time::timeout_at(deadline.into(), read)
                 .await
                 .map_err(|_| Failure::Abandoned)??;
         // The stored ALTO is written from the engine's parsed ALTO, and the
@@ -1012,6 +1048,7 @@ impl Worker {
             status,
             engine: out.engine,
             jpeg_fallback,
+            jp2_local_decode,
         })
     }
 
@@ -1025,12 +1062,58 @@ impl Worker {
         trace: &ReadTrace,
     ) -> Result<EngineOutput, EngineError> {
         if let Some(c) = &trace.metadata {
-            c.input(scan);
+            c.input(&scan.bytes, scan.format.name());
         }
         // The extension names the format: Tesseract (Leptonica) reads
         // JPEG and, through OpenJPEG, JP2.
-        let image = work.join(format!("page.{}", scan.format.ext()));
-        tokio::fs::write(&image, &scan.bytes)
+        self.read_image(&scan.bytes, scan.format.ext(), m, work, run_id, trace)
+            .await
+    }
+
+    /// Decode `scan`'s JP2 to a PNG in `work/png` and read that (#2134).
+    /// Whatever the engine wrote for the crashed run is not in that
+    /// directory. The error says why no read came of it, and the worker
+    /// then falls back to the IIIF JPEG. The page's source stays the JP2:
+    /// the same pixels, and the file the bag's md5 names.
+    async fn read_decoded_jp2(
+        &self,
+        scan: &Scan,
+        m: &OcrMessage,
+        work: &Path,
+        run_id: &str,
+        trace: &ReadTrace,
+    ) -> Result<(EngineOutput, Duration), String> {
+        let started = Instant::now();
+        let jp2 = scan.bytes.clone();
+        let png = tokio::task::spawn_blocking(move || crate::jp2_decode::to_png(&jp2))
+            .await
+            .map_err(|e| format!("decoding the JP2: {e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+        let dir = work.join("png");
+        tokio::fs::create_dir(&dir)
+            .await
+            .map_err(|e| format!("scratch dir: {e}"))?;
+        if let Some(c) = &trace.metadata {
+            c.input(&png, "png");
+        }
+        match self.read_image(&png, "png", m, &dir, run_id, trace).await {
+            Ok(out) => Ok((out, started.elapsed())),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    }
+
+    /// Write `bytes` to the scratch dir as `page.<ext>` and read it.
+    async fn read_image(
+        &self,
+        bytes: &[u8],
+        ext: &str,
+        m: &OcrMessage,
+        work: &Path,
+        run_id: &str,
+        trace: &ReadTrace,
+    ) -> Result<EngineOutput, EngineError> {
+        let image = work.join(format!("page.{ext}"));
+        tokio::fs::write(&image, bytes)
             .await
             .map_err(|e| anyhow::anyhow!(ScratchError(format!("scratch image: {e}"))))?;
         trace.start(self.engine.describe(&m.language));

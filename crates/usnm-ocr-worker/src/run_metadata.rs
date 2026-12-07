@@ -13,7 +13,6 @@ use usnm_ocr_contract::message::OcrMessage;
 use usnm_ocr_contract::runs::RunRecord;
 
 use crate::engine::{EngineError, EngineOutput, ReadInfo};
-use crate::loc::Scan;
 
 const MAX_BYTES: usize = 4 << 20;
 // The worker tries the original scan, then at most one JPEG fallback.
@@ -135,7 +134,7 @@ impl Capture {
         })
     }
 
-    pub(crate) fn input(&self, scan: &Scan) {
+    pub(crate) fn input(&self, bytes: &[u8], format: &'static str) {
         let mut state = self.state();
         let Some(s) = state.as_mut() else { return };
         if s.observations.len() == MAX_READS {
@@ -143,8 +142,8 @@ impl Capture {
             return;
         }
         s.observations.push(Observation {
-            image_sha256: crate::prefetch::sha256(&scan.bytes),
-            image_format: scan.format.name(),
+            image_sha256: crate::prefetch::sha256(bytes),
+            image_format: format,
             engine_started_at: None,
             engine_finished_at: None,
             seconds_wall: None,

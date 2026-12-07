@@ -38,6 +38,21 @@ impl ScanSource for FakeScans {
             "https://tile.loc.gov/image-services/iiif/service:ndnp:x:{}",
             key.seq
         );
+        // A real JP2 that crashes the engine, whose decoded PNG reads (#2134).
+        if key.seq == 93 {
+            return Ok(Scan {
+                url: format!(
+                    "https://tile.loc.gov/storage-services/service/x/{}.jp2",
+                    key.seq
+                ),
+                iiif_base,
+                format: crate::loc::ScanFormat::Jp2,
+                bytes: bytes::Bytes::from_static(CRASHING_JP2),
+                md5: Some("0123".into()),
+                download: std::time::Duration::ZERO,
+                from_cache: false,
+            });
+        }
         if (94..=97).contains(&key.seq) {
             let body: &'static [u8] = match key.seq {
                 94 => b"\x00\x00\x00\x0cjP  \r\n\x87\n\x00\x00\x01\x00jp2c\xff\x4f\xff\x51",
@@ -117,6 +132,13 @@ impl Engine for FakeEngine {
         _: &Path,
     ) -> Result<EngineOutput, EngineError> {
         let bytes = std::fs::read(image).unwrap();
+        // The engine's own JPEG 2000 path crashes on a JP2 (#2134); a PNG reads.
+        if bytes.starts_with(b"\x00\x00\x00\x0cjP  ") {
+            return Err(exited(136));
+        }
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Ok(fake_output());
+        }
         if let Some(code) = std::str::from_utf8(&bytes)
             .unwrap()
             .split_once(" exit ")
@@ -128,14 +150,41 @@ impl Engine for FakeEngine {
         if language == "haw" {
             return Err(EngineError::Unsupported(language.into()));
         }
-        Ok(EngineOutput {
-            text: "Die  Nebraska Staats-Zeitung\nerscheint  jeden\u{0007} Sonn-\nabend.\n".into(),
-            alto: FAKE_ALTO.as_bytes().to_vec(),
-            page: None,
-            layout_from: "ALTO",
-            engine: "tesseract-5.5.1/deu_latf+deu".into(),
-            read: crate::engine::ReadInfo::local("tesseract-5.5.1"),
-        })
+        Ok(fake_output())
+    }
+}
+
+/// A real, intact JP2 (60 by 40, grey), which the fake engine crashes on.
+const CRASHING_JP2: &[u8] = include_bytes!("../../../testdata/line-60x40.jp2");
+
+fn fake_output() -> EngineOutput {
+    EngineOutput {
+        text: "Die  Nebraska Staats-Zeitung\nerscheint  jeden\u{0007} Sonn-\nabend.\n".into(),
+        alto: FAKE_ALTO.as_bytes().to_vec(),
+        page: None,
+        layout_from: "ALTO",
+        engine: "tesseract-5.5.1/deu_latf+deu".into(),
+        read: crate::engine::ReadInfo::local("tesseract-5.5.1"),
+    }
+}
+
+/// Crashes on anything but a JPEG, as if the decoded PNG crashed it too.
+#[derive(Debug)]
+pub(super) struct JpegOnlyEngine;
+
+#[async_trait]
+impl Engine for JpegOnlyEngine {
+    fn source(&self) -> &str {
+        "usnm-tesseract"
+    }
+    fn can_read(&self, language: &str) -> bool {
+        language != "haw"
+    }
+    async fn ocr(&self, image: &Path, language: &str, work: &Path) -> Result<EngineOutput, EngineError> {
+        if std::fs::read(image).unwrap() != b"jpeg" {
+            return Err(exited(136));
+        }
+        FakeEngine.ocr(image, language, work).await
     }
 }
 

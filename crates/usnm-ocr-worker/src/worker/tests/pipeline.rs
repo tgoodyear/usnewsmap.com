@@ -337,7 +337,7 @@ async fn a_jp2_that_crashes_the_engine_is_read_from_its_jpeg() {
         .iter()
         .find(|c| c.doc_id == "sn83045462_1890-05-03_ed-1_seq-97")
         .expect("seq-97 is in the recent list");
-    assert!(c.jpeg_fallback);
+    assert!(c.jpeg_fallback && !c.jp2_local_decode);
     // The ALTO names the JPEG read, with no bag md5.
     let altos = out.list("alto").await.unwrap();
     let alto = String::from_utf8(out.get(&altos[0]).await.unwrap().unwrap()).unwrap();
@@ -348,6 +348,61 @@ async fn a_jp2_that_crashes_the_engine_is_read_from_its_jpeg() {
     assert!(alto.contains(&crate::prefetch::sha256(b"jpeg")), "{alto}");
     assert!(!alto.contains("md5"), "{alto}");
     assert_eq!(st.since_start.from_loc, 1);
+    assert_eq!(out.list("pages").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_jp2_that_crashes_the_engine_is_read_decoded_before_any_loc_fetch() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let (w, queue, out, scans) = worker_with_scans(dir.path());
+    queue
+        .send(BULK, &msg("sn83045462/1890-05-03/ed-1/seq-93", "deu"))
+        .await
+        .unwrap();
+    let m = queue.receive(BULK, Duration::ZERO).await.unwrap().unwrap();
+    w.handle(m, Instant::now()).await;
+    // Nothing asked of LoC beyond the JP2 itself.
+    assert_eq!(scans.jpeg_requests.load(SeqCst), 0);
+    assert_eq!(queue.approximate_count(BULK).await.unwrap(), 0);
+    let st = w.tracker.status();
+    assert_eq!(st.since_start.done, 1);
+    let c = st
+        .recent
+        .iter()
+        .find(|c| c.doc_id == "sn83045462_1890-05-03_ed-1_seq-93")
+        .expect("seq-93 is in the recent list");
+    assert!(c.jp2_local_decode && !c.jpeg_fallback);
+    // The ALTO still names the JP2 and its bag md5: that is the source.
+    let altos = out.list("alto").await.unwrap();
+    let alto = String::from_utf8(out.get(&altos[0]).await.unwrap().unwrap()).unwrap();
+    assert!(alto.contains("/93.jp2</fileName>"), "{alto}");
+    assert!(alto.contains(&crate::prefetch::sha256(super::CRASHING_JP2)), "{alto}");
+    assert!(alto.contains("0123"), "{alto}");
+    assert_eq!(out.list("pages").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_decoded_jp2_the_engine_also_crashes_on_falls_back_to_the_jpeg() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let (w, queue, out, scans) = worker_with_scans(dir.path());
+    let mut w = w;
+    Arc::get_mut(&mut w).unwrap().engine = Arc::new(super::JpegOnlyEngine);
+    queue
+        .send(BULK, &msg("sn83045462/1890-05-03/ed-1/seq-93", "deu"))
+        .await
+        .unwrap();
+    let m = queue.receive(BULK, Duration::ZERO).await.unwrap().unwrap();
+    w.handle(m, Instant::now()).await;
+    assert_eq!(scans.jpeg_requests.load(SeqCst), 1);
+    let st = w.tracker.status();
+    let c = st
+        .recent
+        .iter()
+        .find(|c| c.doc_id == "sn83045462_1890-05-03_ed-1_seq-93")
+        .expect("seq-93 is in the recent list");
+    assert!(c.jpeg_fallback && !c.jp2_local_decode);
     assert_eq!(out.list("pages").await.unwrap().len(), 1);
 }
 

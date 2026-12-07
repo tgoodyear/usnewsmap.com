@@ -219,6 +219,11 @@ pub struct Completion {
     /// was read instead (#454). Left out of a line when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub jpeg_fallback: bool,
+    /// The engine crashed on the page's JP2 (status 136), and the worker
+    /// decoded that JP2 to a PNG and read it (#2134). Left out of a line
+    /// when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub jp2_local_decode: bool,
 }
 
 const OUTCOMES: [&str; 4] = ["done", "failed", "abandoned", "dead_lettered"];

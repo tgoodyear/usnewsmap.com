@@ -21,6 +21,8 @@ pub mod engine;
 pub mod fetcher;
 /// Georgia Historic Newspapers' IIIF page images (#1193).
 pub mod ghn;
+/// Decoding a JP2 to a PNG for the engine when its own JP2 path crashes (#2134).
+pub mod jp2_decode;
 pub mod loc;
 /// LoC's word confidence per page from the bulk OCR archives (#962).
 pub mod loc_alto;
