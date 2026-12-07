@@ -1,7 +1,7 @@
 //! Reads back what the validator kept: one row per result and mode, with
 //! the page, host, device, time and memory, plus every compared pair's Dice.
 use super::{unit_dirs, JOB_FILE, RESULT_FILE};
-use crate::read;
+use crate::{pairlog::PairLog, read};
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 use usnm_ocr_contract::surya::{Job, ResultManifest, MAX_JSON};
 
@@ -66,10 +66,9 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
     }
     out.push_str("\n| Job | Page | A | B | Agree | Mode | Dice |\n|---|---|---|---|---|---|---|\n");
     if let Ok(text) = std::fs::read_to_string(pairs) {
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
+        // Each unordered pair of a unit once, as first logged (#1857).
+        let log = PairLog::read(&text);
+        for v in &log.pairs {
             let job = v["job_id"].as_str().unwrap_or("");
             let doc = pages.get(job).map(|p| p.0.as_str()).unwrap_or("");
             let modes = v["modes"].as_array().cloned().unwrap_or_default();
@@ -100,6 +99,8 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
                 );
             }
         }
+        let groups = pages.iter().map(|(j, p)| (j.clone(), p.1.clone())).collect();
+        out.push_str(&log.units_table("Group", &groups));
     }
     Ok(out)
 }
