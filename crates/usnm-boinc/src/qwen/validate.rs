@@ -1438,7 +1438,10 @@ pub(crate) mod tests {
         // one must not append: it waits, then finds what the other left and starts a new line.
         let tmp = tempfile::tempdir().unwrap();
         let texts = [("c01", "one two three"), ("c02", "four five six")];
-        let (a, b) = (write(tmp.path(), "a", &texts), write(tmp.path(), "b", &texts));
+        let (a, b) = (
+            write(tmp.path(), "a", &texts),
+            write(tmp.path(), "b", &texts),
+        );
         let log = tmp.path().join("pairs.jsonl");
         let mut other = std::fs::OpenOptions::new()
             .create(true)
@@ -1459,7 +1462,9 @@ pub(crate) mod tests {
             "the row was written while another writer held the log"
         );
         // The other writer leaves a fragment and stops.
-        other.write_all(b"{\"job_id\":\"other\",\"a\":{\"resu").unwrap();
+        other
+            .write_all(b"{\"job_id\":\"other\",\"a\":{\"resu")
+            .unwrap();
         drop(other);
         writer.join().unwrap();
         done_rx.recv().unwrap();
