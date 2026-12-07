@@ -79,6 +79,16 @@ jobs:
       edge: ${{ steps.f.outputs.edge }}
       check: ${{ steps.f.outputs.check }}
       queue: ${{ steps.f.outputs.queue }}
+      boinc_worker: ${{ steps.f.outputs.boinc_worker }}
+      boinc_worker_arches: ${{ steps.f.outputs.boinc_worker_arches }}
+      boinc_qwen: ${{ steps.f.outputs.boinc_qwen }}
+      boinc_qwen_models: ${{ steps.f.outputs.boinc_qwen_models }}
+      boinc_surya: ${{ steps.f.outputs.boinc_surya }}
+      boinc_surya_variants: ${{ steps.f.outputs.boinc_surya_variants }}
+      boinc_ndlocr: ${{ steps.f.outputs.boinc_ndlocr }}
+      boinc_native: ${{ steps.f.outputs.boinc_native }}
+      boinc_ocr_native: ${{ steps.f.outputs.boinc_ocr_native }}
+      ocr_dashboard: ${{ steps.f.outputs.ocr_dashboard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -870,7 +880,13 @@ jobs:
       - ocr-worker-check
     # Skipped, like the other aggregates, when `changes` fails or never gets a runner: that
     # required check already blocks the merge, and this one would only repeat it (#1585).
-    if: always() && needs.changes.result == 'success'
+    # Also skipped when none of the checks it classifies was selected: every child's `if:` reads
+    # one of these four outputs, so they are all skipped too and the gate would only confirm
+    # that, in a runner slot of its own. A skipped job satisfies the required check.
+    if: >-
+      always() && needs.changes.result == 'success'
+      && (needs.changes.outputs.contrib == 'true' || needs.changes.outputs.boinc_pages == 'true'
+      || needs.changes.outputs.ocr_worker == 'true' || needs.changes.outputs.ocr_dash == 'true')
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Every applicable worker and BOINC check must pass
@@ -992,6 +1008,81 @@ jobs:
         run: scripts/ci/check-rust-toolchain.py
       - name: Base images come from the GHCR copies, not mirror.gcr.io
         run: scripts/ci/base-images.sh --check
+
+  # The BOINC image and native-app builds (#1585). Each is its own workflow file, which also takes a
+  # manual dispatch to publish (boinc-worker, -qwen, -surya, -ndlocr-lite); here `changes` has already
+  # worked out whether the change reaches what it builds, so a change that doesn't skips the call and
+  # takes no runner. These used to start from their own `paths:` filter and spend a runner slot each
+  # on a selector job that ran the same scripts/ci/changes.sh. A manual dispatch of ci builds none of
+  # them, as before. Their check jobs run with the read-only token of the called workflow's top-level
+  # `permissions`; the `packages: write` below is only the ceiling GitHub requires for the called
+  # file's dispatch-only publish jobs, which never run from here.
+  boinc-worker:
+    name: boinc-worker
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.boinc_worker == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/boinc-worker.yml
+    with:
+      arches: ${{ needs.changes.outputs.boinc_worker_arches }}
+
+  boinc-qwen:
+    name: boinc-qwen
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.boinc_qwen == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/boinc-qwen.yml
+    with:
+      models: ${{ needs.changes.outputs.boinc_qwen_models }}
+
+  boinc-surya:
+    name: boinc-surya
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.boinc_surya == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/boinc-surya.yml
+    with:
+      variants: ${{ needs.changes.outputs.boinc_surya_variants }}
+
+  boinc-ndlocr-lite:
+    name: boinc-ndlocr-lite
+    needs: changes
+    if: github.event_name != 'workflow_dispatch' && needs.changes.outputs.boinc_ndlocr == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/boinc-ndlocr-lite.yml
+
+  # Pull requests only: these never ran on a push to main.
+  boinc-ocr-native:
+    name: boinc-ocr-native
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.boinc_ocr_native == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/boinc-ocr-native.yml
+
+  boinc-quality-native:
+    name: boinc-quality-native
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.boinc_native == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/boinc-quality-native.yml
+
+  ocr-dashboard:
+    name: ocr-dashboard
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.ocr_dashboard == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ocr-dashboard.yml
 
   infra-checks:
     name: infra configuration checks

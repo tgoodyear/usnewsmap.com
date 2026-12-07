@@ -63,16 +63,16 @@
 # one runs the release job, whose release holds both binaries.
 # boinc_worker, boinc_qwen, boinc_surya, boinc_ndlocr, boinc_native, boinc_ocr_native,
 # ocr_dashboard: the BOINC worker image workflows, the native BOINC apps'
-# builds on five targets and the dashboard's static build, which read these
-# outputs from their own `inputs` job. They run for what each builds, not for
+# builds on five targets and the dashboard's static build, which ci.yml calls
+# as reusable workflows when these outputs are true (#1585). They run for what each builds, not for
 # anything under crates/: a crate counts when it is in the closure of what the
 # image or binary builds (normal and build dependencies from cargo metadata,
 # plus the roots' own dev-dependencies for what builds examples or runs
 # tests), the files those crates embed with include_str!/include_bytes!
 # count, and the workspace manifest and lock file count only when the packages
 # Cargo resolves for the roots change or the manifest's other settings do.
-# Files the image's own recipe reads are listed below. test_changes.py checks
-# the lists and the embedded files against each workflow's `paths:`.
+# Files the image's own recipe reads are listed below. ci.yml's `changes` job is the only
+# filter: those workflows have no `paths:` of their own.
 # A pull request builds the four BOINC worker images (boinc_worker, boinc_qwen,
 # boinc_surya, boinc_ndlocr) only for their own recipe: the files listed below,
 # their workflow and build action. A change that reaches them only through the
