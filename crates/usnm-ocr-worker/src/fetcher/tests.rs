@@ -1542,15 +1542,17 @@ async fn a_stop_ends_a_throttled_wait_and_keeps_the_part() {
     let m = manifest(&[("a", sha(&body))]);
     let mut o = r.mirrored(
         m,
-        mirror_policy("max_bytes_per_sec = 1000\nresume = true\n"),
+        mirror_policy("max_bytes_per_sec = 10\nresume = true\n"),
         true,
     );
     o.workers = 1;
     let (tx, rx) = no_stop();
     let run = tokio::spawn(bulk::run(o, rx));
     // The part is created empty when the transfer starts. The first chunk is written to it
-    // just before the byte cap makes the transfer wait for ~50 minutes, so bytes in the part
-    // mean the stop will arrive during that wait.
+    // just before the byte cap makes the transfer wait for that chunk's cost, so bytes in the
+    // part mean the stop will arrive during that wait. At 10 bytes a second even a 1 KiB chunk
+    // costs 100 s, longer than the limit below, so a wait that ignored the stop could not
+    // end in time by running out.
     let part_dir = r.state().join("part");
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
