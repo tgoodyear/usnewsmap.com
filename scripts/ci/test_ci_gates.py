@@ -47,9 +47,26 @@ class Gates(unittest.TestCase):
         )
 
     def test_worker_gate_reports_success_when_all_path_scoped_jobs_are_skipped(self):
-        self.assertIn("    if: always() && needs.changes.result == 'success'\n", job("worker-contrib"))
         result = self.worker_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_worker_gate_is_skipped_unless_a_child_was_selected(self):
+        # #1585: every child's `if:` reads one of four outputs, so with all four false the gate
+        # would only confirm that everything is skipped, in a runner slot of its own. A skipped
+        # job satisfies the required check.
+        gate = job("worker-contrib")
+        condition = re.search(r"(?ms)^    if: >-\n(.*?)^    runs-on:", gate)[1]
+        self.assertIn("always() && needs.changes.result == 'success'", condition)
+        in_condition = set(re.findall(r"needs\.changes\.outputs\.(\w+)", condition))
+        children = re.findall(r"^      - ([a-z0-9-]+)$", gate, re.M)
+        read_by_children = set()
+        for child in children:
+            if child == "changes":
+                continue
+            text = job(child)
+            read_by_children |= set(re.findall(r"needs\.changes\.outputs\.(\w+)", text.split("steps:", 1)[0]))
+        self.assertEqual(in_condition, read_by_children)
+        self.assertEqual(in_condition, {"contrib", "boinc_pages", "ocr_worker", "ocr_dash"})
 
     def test_worker_gate_accepts_successful_selected_checks(self):
         contrib = {name: "success" for name in (

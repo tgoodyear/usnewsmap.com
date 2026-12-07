@@ -52,7 +52,11 @@ STALE_SOURCE = "stale"
 GUARD_STATUSES = ("match", "maintenance", "drift", "unknown")
 # The hand-off root's optional R2 copy (#1898): its last run, from the status file the copy
 # script leaves. "unknown" is a status file that is missing, unreadable or not the script's.
-HANDOFF_R2_STATUSES = ("ok", "failed", "unknown")
+HANDOFF_R2_STATUSES = ("ok", "failed", "unknown", "off")
+HANDOFF_R2_TIMER = "usnm-handoff-r2-copy.timer"
+# The copy timer runs every 30 minutes (usnm-handoff-r2-copy.timer). The evaluator's
+# "handoff_r2_interval_s" setting names that interval; its thresholds are multiples of it.
+HANDOFF_R2_INTERVAL_S = 1800
 HANDOFF_R2_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
 # The plan policy against the newest native cohort journal (#1715): native-qwen-cohort.php writes a
@@ -662,7 +666,7 @@ def valid(document, now, kind):
             if (not isinstance(copy, dict) or set(copy) != {"status", "reason", "finished_at"}
                     or copy["status"] not in HANDOFF_R2_STATUSES
                     or not isinstance(copy["reason"], str) or not NAME.fullmatch(copy["reason"])
-                    or (copy["finished_at"] is None) != (copy["status"] == "unknown")):
+                    or (copy["finished_at"] is None) != (copy["status"] in ("unknown", "off"))):
                 raise ValueError("invalid handoff R2 copy")
             if copy["finished_at"] is not None and natural(copy["finished_at"]) > now:
                 raise ValueError("handoff R2 copy from the future")
@@ -955,12 +959,39 @@ def inventory(project, container=None, container_project="/project/usnmocr"):
     return data
 
 
-def handoff_r2_copy(status_file):
+def handoff_r2_timer(timer):
+    """Whether the copy's timer is "on" (active or enabled), "off" (installed, neither) or
+    "not_installed", from `systemctl show`; None when systemd can't say. Read-only."""
+    try:
+        shown = dict(item.split("=", 1) for item in run(
+            ["systemctl", "show", timer, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"]
+        ).decode().splitlines() if "=" in item)
+    except Exception:
+        return None
+    if shown.get("LoadState") == "not-found":
+        return "not_installed"
+    # A masked timer is installed and deliberately off; systemd reports it as LoadState=masked.
+    if shown.get("LoadState") not in ("loaded", "masked"):
+        return None
+    if shown.get("ActiveState") == "active" or shown.get("UnitFileState", "").startswith("enabled"):
+        return "on"
+    return "off"
+
+
+def handoff_r2_copy(status_file, timer=None):
     """The hand-off root's R2 copy (#1898): the one JSON line its last run left in the status
     file. Read-only, and never fails the server source: a file that can't be used is "unknown"
     with a fixed reason. A run that found no token or a busy lock writes nothing, so the age
-    of the line is the age of the last copy that ran to its end."""
+    of the line is the age of the last copy that ran to its end. With a timer unit name, a copy
+    whose timer is not installed or not on is "off" (not configured, whatever the file holds),
+    and a timer systemd can't report on is unknown."""
     unknown = {"status": "unknown", "finished_at": None}
+    if timer:
+        state = handoff_r2_timer(timer)
+        if state is None:
+            return unknown | {"reason": "timer_unreadable"}
+        if state != "on":
+            return {"status": "off", "reason": "timer_" + state, "finished_at": None}
     try:
         raw = read_file(status_file, 4096)
     except FileNotFoundError:
@@ -983,7 +1014,8 @@ def handoff_r2_copy(status_file):
 
 
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
-           cohort_unit=None, cohort_timer=None, handoff_r2_status=None, admission_journal=False):
+           cohort_unit=None, cohort_timer=None, handoff_r2_status=None, handoff_r2_timer_unit=None,
+           admission_journal=False):
     # PHP validates config in its own namespace; only inventory crosses the container boundary.
     # Each stage's failure is its own fixed code (SERVER_FAILURES), so a failing minute says where.
     with stage("policy_unreadable"):
@@ -1027,7 +1059,7 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
     if cohort_unit:
         data["cohort"] = cohort(cohort_unit, cohort_timer or cohort_unit.rsplit(".", 1)[0] + ".timer")
     if handoff_r2_status:
-        data["handoff_r2_copy"] = handoff_r2_copy(handoff_r2_status)
+        data["handoff_r2_copy"] = handoff_r2_copy(handoff_r2_status, handoff_r2_timer_unit)
     return data
 
 
@@ -2453,6 +2485,12 @@ def collect(config):
     r2_copy = config.get("handoff_r2_copy", False)
     if type(r2_copy) is not bool:
         raise ValueError("handoff_r2_copy must be true or false")
+    # The copy timer's interval, which its alert thresholds are multiples of: no finished copy
+    # for four intervals (two hours at the timer's 30 minutes) is stale, and a failed copy that
+    # no later run has replaced for one and a half (45 minutes) fires.
+    interval = config.get("handoff_r2_interval_s", HANDOFF_R2_INTERVAL_S)
+    if type(interval) is not int or not 60 <= interval <= 86400:
+        raise ValueError("handoff_r2_interval_s must be a number of seconds from 60 to 86400")
     locations = {"server": config["server"], "controller": config["controller"]}
     # The backlog source is optional until it is deployed: unknown, never healthy.
     if config.get("backlog") is not None:
@@ -2608,6 +2646,7 @@ def collect(config):
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["handoff_r2_copy"] = documents.get("server", {}).get(
             "handoff_r2_copy", {"status": "unknown", "reason": reason, "finished_at": None})
+        facts["handoff_r2_limits"] = {"max_age_s": 4 * interval, "failed_hold_s": interval * 3 // 2}
     if journalled:
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["general_admission"] = documents.get("server", {}).get(
@@ -2670,6 +2709,8 @@ def main(argv=None):
                    "(journal and systemctl show), reported as cohort for usnm_qwen_no_work")
     p.add_argument("--handoff-r2-status", type=Path, help="The hand-off R2 copy's status file (such as "
                    "/var/lib/usnm-handoff-r2/status.json), read-only and reported as handoff_r2_copy")
+    p.add_argument("--handoff-r2-timer", default=HANDOFF_R2_TIMER, help="The copy's timer unit (default "
+                   "%(default)s); a copy whose timer is not installed or not on is reported as off")
     p = sub.add_parser("client")
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--port", type=int, default=31416)
@@ -2713,6 +2754,7 @@ def main(argv=None):
             result.update(server(args.project, args.window_env, args.container, args.container_project,
                                  args.feeder_guard, args.cohort_unit,
                                  handoff_r2_status=args.handoff_r2_status,
+                                 handoff_r2_timer_unit=args.handoff_r2_timer,
                                  admission_journal=args.admission_journal))
         elif args.source == "client":
             session = args.output.with_name(args.output.stem + ".session.json")

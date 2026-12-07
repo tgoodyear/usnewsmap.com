@@ -213,6 +213,30 @@ fn plan(
     (jobs, held)
 }
 
+/// How long a lock that looks held is tried again before it counts as held by someone else.
+/// A `flock` belongs to the open file description, and a child forked while the file is open
+/// shares that description until it execs. A lock just dropped can therefore stay held for the
+/// moment between a spawn's fork and its exec (this process starts tesseract and other
+/// children from several threads), so the first refusal is not always a second run.
+pub(crate) const LOCK_GRACE: Duration = Duration::from_secs(1);
+
+/// Takes the exclusive lock on `lock`, trying again for `grace` while it is refused.
+/// `true` if the lock is held. A real second holder is still refused, `grace` later.
+pub(crate) fn lock_within(lock: &std::fs::File, grace: Duration) -> bool {
+    // std's clock: this runs outside the async runtime's, and a paused tokio clock would
+    // never reach the deadline.
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        if lock.try_lock().is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// An exclusive lock on `path`, held until the file is dropped.
 pub(crate) fn hold_lock(path: &Path) -> anyhow::Result<std::fs::File> {
     let lock = std::fs::OpenOptions::new()
@@ -220,8 +244,9 @@ pub(crate) fn hold_lock(path: &Path) -> anyhow::Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(path)?;
-    lock.try_lock()
-        .map_err(|_| anyhow::anyhow!("another run holds {}", path.display()))?;
+    if !lock_within(&lock, LOCK_GRACE) {
+        bail!("another run holds {}", path.display());
+    }
     Ok(lock)
 }
 

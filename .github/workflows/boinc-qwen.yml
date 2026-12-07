@@ -17,54 +17,13 @@ on:
         description: "Identifies this run, for finding it after the dispatch"
         required: false
         default: "manual"
-  pull_request:
-    paths: &paths
-      - ".github/workflows/boinc-qwen.yml"
-      - ".github/actions/boinc-qwen-build/**"
-      - "boinc/apps/qwen/**"
-      - "boinc/scripts/qwen_disk.py"
-      - "boinc/scripts/qwen_cold_cache.py"
-      # The apt base: the script that installs it and the one that reads its pin (#1683).
-      - "boinc/apps/apt-ubuntu-snapshot.sh"
-      - "scripts/ci/apt-base.sh"
-      # The image builds usnm-boinc from this checkout.
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".dockerignore"
-      # Files the crates it builds embed (scripts/ci/changes.sh finds them).
-      - "ocr/models/chr-phoenix/SHA256SUMS"
-      - "ocr/qe/resources.lock.json"
-      - "boinc/scripts/acceptance_server.py"
-      - "docs/notes/2026-11-05-german-trust-hold.json"
-      - "docs/notes/2026-11-07-serbian-trust-hold.json"
-      - "fixtures/ocr-gold/bundle-v1.lock.json"
-      - "boinc/apps/surya/engine.lock"
-      - "boinc/apps/usnm_qwen_benchmark_in"
-      - "boinc/apps/usnm_qwen_2b_benchmark_in"
-      - "boinc/apps/usnm_qwen_8b_benchmark_in"
-      - "boinc/apps/usnm_qwen_x08_benchmark_in"
-      - "boinc/apps/usnm_ocr_in"
-      - "boinc/apps/usnm_ocr_out"
-      - "boinc/apps/usnm_ndlocr_in"
-      - "boinc/apps/usnm_ndlocr_out"
-      - "boinc/apps/usnm_quality_in"
-      - "boinc/apps/usnm_quality_qe_in"
-      - "boinc/apps/usnm_quality_out"
-      - "ocr/engines/engines.toml"
-      - "ocr/engines/xiaomi-languages.toml"
-      - "ocr/engines/ndlocr-lite/models.lock"
-      - "ocr/engines/tesseract/models.lock"
-      - "ocr/routing/routes.toml"
-      - "boinc/project/native-build-trust.json"
-      - "boinc/project/plan_class_spec.xml"
-      - "!**/*.md"
-  # After a merge, for what pull requests leave to main (#1585): see scripts/ci/changes.sh.
-  push:
-    branches: [main]
-    paths: *paths
-
+  # Called by ci.yml, whose `changes` job selects the change (#1585).
+  workflow_call:
+    inputs:
+      models:
+        description: The models to build as a JSON list (boinc_qwen_models).
+        required: true
+        type: string
 permissions:
   contents: read
 
@@ -77,39 +36,17 @@ env:
   IMAGE: ghcr.io/tgoodyear/usnm-boinc-worker
 
 jobs:
-  # Whether this change touches what the image is built from (scripts/ci/changes.sh):
-  # a crate counts when the image builds it, not for being under crates/, and on main only.
-  # Not named `changes`: ci.yml's required check has that name.
-  inputs:
-    name: qwen worker image inputs
-    if: github.event_name != 'workflow_dispatch'
-    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
-    # request stays on GitHub's.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
-    outputs:
-      build: ${{ steps.f.outputs.boinc_qwen }}
-      models: ${{ steps.f.outputs.boinc_qwen_models }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: f
-        run: scripts/ci/changes.sh
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
   # Pull requests and main after a merge: build and check only, with a read-only token, the
   # models changes.sh selects.
   check:
     name: qwen worker image (build)
-    needs: inputs
-    if: github.event_name != 'workflow_dispatch' && needs.inputs.outputs.build == 'true'
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJSON(needs.inputs.outputs.models) }}
+        model: ${{ fromJSON(inputs.models) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

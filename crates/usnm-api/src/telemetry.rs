@@ -68,6 +68,14 @@ pub struct Metrics {
     /// Valid page views from the web app, by `outcome` (forwarded, bot,
     /// opted_out, other_origin, dropped, off).
     beacons: Counter<u64>,
+    /// Time a preview screenshot waited for a render slot, by `background`
+    /// (warm-up or visitor) and `behind_warmup`.
+    preview_slot_wait: Histogram<f64>,
+    /// Time a preview screenshot took to render with a slot held, by `background`
+    /// and `outcome` (ok, failed).
+    preview_render: Histogram<f64>,
+    /// Warm-up steps by `outcome` (rendered, already_warm, deferred).
+    preview_warm_steps: Counter<u64>,
     index_version: OnceLock<ObservableGauge<u64>>,
 }
 
@@ -131,6 +139,28 @@ impl Metrics {
                      other_origin, dropped, off)",
                 )
                 .build(),
+            preview_slot_wait: meter
+                .f64_histogram("api.preview_slot_wait_seconds")
+                .with_unit("s")
+                .with_description(
+                    "Time a preview screenshot waited for a render slot, by background and \
+                     behind_warmup",
+                )
+                .build(),
+            preview_render: meter
+                .f64_histogram("api.preview_render_seconds")
+                .with_unit("s")
+                .with_description(
+                    "Time a preview screenshot took to render once it held a slot, by background and \
+                     outcome (ok, failed)",
+                )
+                .build(),
+            preview_warm_steps: meter
+                .u64_counter("api.preview_warm_steps")
+                .with_description(
+                    "Preview warm-up steps by outcome (rendered, already_warm, deferred)",
+                )
+                .build(),
             index_version: OnceLock::new(),
         }
     }
@@ -189,6 +219,35 @@ impl Metrics {
                 KeyValue::new("outcome", outcome),
             ],
         );
+    }
+
+    pub(crate) fn preview_render(
+        &self,
+        background: bool,
+        slot_wait: Duration,
+        render: Duration,
+        behind_warmup: bool,
+        ok: bool,
+    ) {
+        self.preview_slot_wait.record(
+            slot_wait.as_secs_f64(),
+            &[
+                KeyValue::new("background", background),
+                KeyValue::new("behind_warmup", behind_warmup),
+            ],
+        );
+        self.preview_render.record(
+            render.as_secs_f64(),
+            &[
+                KeyValue::new("background", background),
+                KeyValue::new("outcome", if ok { "ok" } else { "failed" }),
+            ],
+        );
+    }
+
+    pub(crate) fn preview_warm_step(&self, outcome: &'static str) {
+        self.preview_warm_steps
+            .add(1, &[KeyValue::new("outcome", outcome)]);
     }
 
     pub(crate) fn beacon(&self, outcome: &'static str) {

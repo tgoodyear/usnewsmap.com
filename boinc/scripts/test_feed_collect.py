@@ -1536,7 +1536,65 @@ class CollectionTests(unittest.TestCase):
             with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
                 C.main(["server", "--project", folder, "--window-env", folder, "--output",
                         str(Path(folder) / "server.json"), "--handoff-r2-status", str(status)])
-            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status, "admission_journal": False})
+            self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status,
+                                                       "handoff_r2_timer_unit": C.HANDOFF_R2_TIMER,
+                                                       "admission_journal": False})
+
+    def test_handoff_r2_copy_follows_the_timer_before_the_status_file(self):
+        line = ('{"event":"boinc_handoff_r2_copy","result":"%s","rclone_exit":%d,'
+                '"started":"2026-11-13T15:17:02Z","finished":"2026-11-13T15:19:40Z","bucket":"b"}\n')
+        shown = {
+            "installed and enabled": b"LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n",
+            "installed, not enabled": b"LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n",
+            "masked": b"LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n",
+            "not installed": b"LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            status = Path(folder) / "status.json"
+
+            def copy(state):
+                with patch.object(C, "run", return_value=shown[state]) as run:
+                    record = C.handoff_r2_copy(status, C.HANDOFF_R2_TIMER)
+                self.assertEqual(run.call_args.args[0][:3], ["systemctl", "show", C.HANDOFF_R2_TIMER])
+                return record
+
+            # Not installed, or installed and off: not configured, whatever the file holds.
+            off = {"status": "off", "finished_at": None}
+            for text in (None, line % ("failed", 3)):
+                if text is not None:
+                    status.write_text(text)
+                self.assertEqual(copy("not installed"), off | {"reason": "timer_not_installed"})
+                self.assertEqual(copy("installed, not enabled"), off | {"reason": "timer_off"})
+                self.assertEqual(copy("masked"), off | {"reason": "timer_off"})
+            status.unlink()
+            # On: no file is a missing status, and a file is read as before.
+            self.assertEqual(copy("installed and enabled")["reason"], "status_missing")
+            status.write_text(line % ("failed", 3))
+            self.assertEqual(copy("installed and enabled")["status"], "failed")
+            status.write_text(line % ("ok", 0))
+            self.assertEqual(copy("installed and enabled")["status"], "ok")
+            # systemd that can't answer is unknown, not off.
+            with patch.object(C, "run", side_effect=OSError):
+                self.assertEqual(C.handoff_r2_copy(status, C.HANDOFF_R2_TIMER),
+                                 {"status": "unknown", "reason": "timer_unreadable", "finished_at": None})
+            with patch.object(C, "run", return_value=b"LoadState=error\n"):
+                self.assertEqual(C.handoff_r2_copy(status, C.HANDOFF_R2_TIMER)["reason"], "timer_unreadable")
+
+    def test_the_handoff_r2_interval_sets_the_alert_limits(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller", "handoff_r2_copy": True}
+        docs["/server"]["handoff_r2_copy"] = {"status": "off", "reason": "timer_off", "finished_at": None}
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            facts = C.collect(config)
+            self.assertEqual(facts["handoff_r2_copy"]["status"], "off")
+            self.assertEqual(facts["handoff_r2_limits"], {"max_age_s": 7200, "failed_hold_s": 2700})
+            self.assertEqual(C.collect(config | {"handoff_r2_interval_s": 600})["handoff_r2_limits"],
+                             {"max_age_s": 2400, "failed_hold_s": 900})
+            self.assertNotIn("handoff_r2_limits", C.collect({k: v for k, v in config.items() if k != "handoff_r2_copy"}))
+            for value in (59, 86401, "1800", 1800.0, True, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"handoff_r2_interval_s": value})
 
     def test_handoff_r2_copy_is_opt_in_and_invalid_records_fail_the_server_source(self):
         docs = self.documents()

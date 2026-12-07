@@ -21,11 +21,15 @@
 #
 # Without the env file this exits 0 and does nothing: the copy is off until the token is installed.
 # Each run ends with one JSON line (event boinc_handoff_r2_copy); a failed copy exits non-zero so the
-# unit fails. Feed-health can watch the status file (#1898): the server source reads it with
-# --handoff-r2-status, and the evaluator's opt-in handoff_r2_copy check fires once the last
-# finished copy has been a failed one for 45 minutes, on no finished copy for two hours, and on no
-# status file. Turn that check on when
-# the timer is enabled (docs/boinc/server/boundaries-and-monitoring.md), or a stale copy goes unnoticed.
+# unit fails. Feed-health watches the unit (#1898), and what it needs is described in
+# docs/boinc/server/boundaries-and-monitoring.md ("Hand-off R2 copy"): the server source reads the
+# timer's state with systemctl and the status file with --handoff-r2-status, and the evaluator's
+# opt-in handoff_r2_copy check fires on a failed copy for 45 minutes, on no finished copy for two
+# hours (both follow handoff_r2_interval_s), and on no status file while the timer is on. With the
+# timer not installed or off the check reports not_configured and does not alert.
+# Before the timer may be enabled the maintainer creates the R2 bucket usnm-boinc-handoff-copy and a
+# token scoped to it, in the --r2-env file; then set "handoff_r2_copy": true in the evaluator config
+# and enable the timer last.
 # It copies the live root, not a snapshot with a completion manifest (the design note's recovery-grade
 # copy): until that lands the copy is for inspection, and a recovery from it must verify first.
 # rclone runs at error level with no progress, so the journal carries failures, not per-object paths.
