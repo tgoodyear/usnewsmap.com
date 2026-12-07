@@ -273,14 +273,18 @@ pub fn connection_options(location: &str) -> anyhow::Result<(Config, MakeRustlsC
         .with_context(|| format!("parsing {}", loc.cert))?;
     let key =
         PrivateKeyDer::from_pem_file(&loc.key).with_context(|| format!("reading {}", loc.key))?;
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .context("TLS 1.3")?
-    .with_root_certificates(store)
-    .with_client_auth_cert(chain, key)
-    .context("the client certificate and key")?;
+    // rustls 0.23.48 deprecates the ring provider because ring has no post-quantum key
+    // exchange, and names no replacement. This connection is TLS 1.3 to our own queue
+    // server, authenticated by certificate, so ring stays (aws-lc-rs would add a C build to
+    // every target). Remove the allow when a replacement is documented.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("TLS 1.3")?
+        .with_root_certificates(store)
+        .with_client_auth_cert(chain, key)
+        .context("the client certificate and key")?;
     let mut config = Config::new();
     config
         .host(&loc.host)
