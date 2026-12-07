@@ -3623,6 +3623,114 @@ async fn scan_gate_releases_under_the_published_batch_version_only() {
     assert!(awaiting_files(&fx).await.is_empty());
 }
 
+/// Sync options with the frozen page list `sha` pinned and seeding off.
+fn frozen_pin(sha: &str) -> Options {
+    Options {
+        seed: super::seed::Options {
+            frozen: Some(sha.to_owned()),
+            ..Default::default()
+        },
+        ..Options::default()
+    }
+}
+
+#[tokio::test]
+async fn scan_gate_never_releases_a_seeded_frozen_page() {
+    let fx = fixture(true).await;
+    // All parked before the list was pinned; their scans are held now.
+    park(
+        &fx,
+        &[
+            // Seeded and frozen: stays waiting.
+            parked(5, BATCH, 1, 2, true),
+            // Seeded, not frozen: sent.
+            parked(6, BATCH, 1, 2, true),
+            // Frozen but queued by hand: not bound by the list, sent.
+            parked(7, BATCH, 1, 2, false),
+        ],
+    )
+    .await;
+    let list = format!("page\tsets\n{}\tdeu:keep\n/{}\tdeu:keep\n", key(5), key(7));
+    let sha = crate::alternate::digest(list.as_bytes());
+    fx.stores
+        .curated
+        .put_new(&crate::frozen::path(&sha), list.into_bytes(), "x")
+        .await
+        .unwrap();
+    let opts = frozen_pin(&sha);
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (
+            gate.released,
+            gate.frozen,
+            gate.frozen_unknown,
+            gate.awaiting
+        ),
+        (2, 1, 0, 1),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, BULK).await, [key(6), key(7)]);
+    // The frozen page's row and record are left as they were, run after run.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_some());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.frozen), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, BULK).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_no_seeded_page_while_the_frozen_list_is_unverified() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            parked(5, BATCH, 1, 2, true),
+            // Queued by hand: exempt, sent.
+            parked(6, BATCH, 1, 2, false),
+        ],
+    )
+    .await;
+    let list = format!("page\tsets\n{}\tdeu:keep\n", key(9));
+    let sha = crate::alternate::digest(list.as_bytes());
+    let opts = frozen_pin(&sha);
+    // No list is stored under the pin.
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.frozen_unknown, gate.awaiting),
+        (1, 1, 1),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, BULK).await, [key(6)]);
+    // Stored bytes that don't hash to the pin: still unverified.
+    fx.stores
+        .curated
+        .put_new(&crate::frozen::path(&sha), b"page\tsets\n".to_vec(), "x")
+        .await
+        .unwrap();
+    let status = sync::run(&fx.state, "test", &fx.stores, &opts)
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.frozen_unknown), (0, 1), "{gate:?}");
+    assert!(take_all(&fx, BULK).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    // No pin (or a verified list without the page): it goes.
+    let status = fx.sync().await;
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, BULK).await, [key(5)]);
+}
+
 #[tokio::test]
 async fn scan_gate_counts_pages_released_before_a_failed_put() {
     let fx = fixture(true).await;

@@ -18,8 +18,13 @@
 //! lists can't be read, nothing is released. A seeded page whose row timed
 //! out while it waited is left to the seeder (it no longer holds a slot in
 //! the bulk window), and a page is sent under its batch's published version,
-//! or not at all once the batch is unpublished. A page a release run writes a
-//! new row for but can't send (the deadline, a lost lock, a failed put after
+//! or not at all once the batch is unpublished. A seeded page on the pinned
+//! frozen page list ([`crate::frozen`]) is never released, even one parked
+//! before the list was pinned: it waits until its row times out, and the
+//! seeder never queues it again. While the pinned list can't be verified, no
+//! seeded page is released. Pages queued by hand or asked for by readers
+//! aren't seeded and aren't bound by the list, as when they are queued. A
+//! page a release run writes a new row for but can't send (the deadline, a lost lock, a failed put after
 //! it) keeps that row and gets a new awaiting record; the one whose put
 //! failed or timed out may have gone out, so it is never sent again here.
 //!
@@ -40,6 +45,7 @@ use usnm_store::queue::Queue;
 use usnm_store::{ObjectInfo, ObjectStore};
 
 use super::enqueue::{self, QueueReport, SendContext};
+use super::frozen::Frozen;
 use super::ledger::{self, Ledger, Queued};
 use super::seed::Settled;
 use super::sync::Lease;
@@ -236,6 +242,41 @@ pub struct ReleaseReport {
     /// `not_sent`.
     #[serde(default)]
     pub unpublished: u64,
+    /// Seeded records kept waiting because the page is on the pinned frozen
+    /// page list: held-out study pages are never sent.
+    #[serde(default)]
+    pub frozen: u64,
+    /// Seeded records kept waiting because the pinned frozen page list
+    /// couldn't be verified.
+    #[serde(default)]
+    pub frozen_unknown: u64,
+}
+
+/// The pinned frozen page list, as this run could read it.
+enum FrozenPolicy {
+    /// No list is pinned.
+    Off,
+    Known(Frozen),
+    /// The pinned list is missing, doesn't hash to the pin or is malformed.
+    Unverified,
+}
+
+impl FrozenPolicy {
+    async fn load(curated: &dyn ObjectStore, pin: Option<&str>) -> Self {
+        let Some(sha) = pin else {
+            return Self::Off;
+        };
+        match Frozen::load(curated, sha).await {
+            Ok(f) => Self::Known(f),
+            Err(e) => {
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "scan gate: the pinned frozen page list can't be verified; seeded pages waiting for their scans stay waiting"
+                );
+                Self::Unverified
+            }
+        }
+    }
 }
 
 /// Send the awaiting pages whose scans are now held, user requests first
@@ -247,6 +288,8 @@ pub struct ReleaseReport {
 /// seeder's window no longer counts it). Each page is sent under its
 /// batch's published version (`published`: batch -> version), as the
 /// seeder queues it; a page whose batch is no longer published isn't sent.
+/// A seeded page on the pinned frozen list (`frozen`: its SHA-256) stays
+/// waiting, and every seeded page does while that list can't be verified.
 /// Files whose records are all spent are deleted where the store allows
 /// it. `report` holds what was done even when this fails partway.
 pub(crate) async fn release(
@@ -261,6 +304,7 @@ pub(crate) async fn release(
     let ReleaseOptions {
         handoff,
         published,
+        frozen,
         max,
     } = opts;
     let files = read_awaiting(curated).await?;
@@ -269,6 +313,7 @@ pub(crate) async fn release(
     }
     let ledger = ledger::load(curated).await?;
     let settled = Settled::load(handoff).await;
+    let frozen = FrozenPolicy::load(curated, frozen).await;
     let mut live: Vec<&Awaiting> = Vec::new();
     let mut seen = HashSet::new();
     // Records that still wait after this run: their files are kept.
@@ -325,6 +370,25 @@ pub(crate) async fn release(
                 remaining.insert((r.doc_id.as_str(), r.queued_at));
                 continue;
             }
+            // Held-out study pages: the seeder never queues one, and a
+            // seeded page parked before the list was pinned isn't sent
+            // either. An unverified list might hold any seeded page.
+            if r.seeded {
+                match &frozen {
+                    FrozenPolicy::Off => {}
+                    FrozenPolicy::Known(f) if !f.has_doc_id(&r.doc_id) => {}
+                    FrozenPolicy::Known(_) => {
+                        report.frozen += 1;
+                        remaining.insert((r.doc_id.as_str(), r.queued_at));
+                        continue;
+                    }
+                    FrozenPolicy::Unverified => {
+                        report.frozen_unknown += 1;
+                        remaining.insert((r.doc_id.as_str(), r.queued_at));
+                        continue;
+                    }
+                }
+            }
             live.push(r);
         }
     }
@@ -342,7 +406,8 @@ pub(crate) async fn release(
     let (held, waiting): (Vec<&Awaiting>, Vec<&Awaiting>) = live
         .into_iter()
         .partition(|r| gate.held(&r.batch, &r.doc_id));
-    report.awaiting = waiting.len() as u64 + report.settled_unknown;
+    report.awaiting =
+        waiting.len() as u64 + report.settled_unknown + report.frozen + report.frozen_unknown;
     remaining.extend(waiting.iter().map(|r| (r.doc_id.as_str(), r.queued_at)));
     let mut batch = Vec::new();
     let mut from: Vec<&Awaiting> = Vec::new();
@@ -449,6 +514,8 @@ pub(crate) async fn release(
         awaiting = report.awaiting,
         expired = report.expired,
         unpublished = report.unpublished,
+        frozen = report.frozen,
+        frozen_unknown = report.frozen_unknown,
         dropped = report.dropped,
         deferred = report.deferred,
         "scan gate: awaiting pages checked"
@@ -464,6 +531,9 @@ pub(crate) struct ReleaseOptions<'a> {
     pub handoff: Option<&'a dyn ObjectStore>,
     /// The published version's batches: batch -> version.
     pub published: &'a std::collections::HashMap<String, u16>,
+    /// The SHA-256 of the pinned frozen page list ([`crate::frozen`]), if
+    /// one is pinned: seeded pages on it are never sent.
+    pub frozen: Option<&'a str>,
     /// The most pages to send ([`MAX_RELEASE`]).
     pub max: usize,
 }

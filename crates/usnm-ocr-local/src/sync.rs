@@ -918,6 +918,7 @@ async fn run_locked(
                 super::scan_gate::ReleaseOptions {
                     handoff: stores.handoff.as_deref(),
                     published: &published,
+                    frozen: opts.seed.frozen.as_deref(),
                     max: super::scan_gate::MAX_RELEASE,
                 },
                 Some(lease),
