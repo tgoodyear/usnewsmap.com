@@ -48,6 +48,7 @@ pub mod memgate;
 ))]
 pub mod native;
 pub mod ndlocr;
+pub mod pairlog;
 pub mod quality;
 pub mod qwen;
 pub mod reject;

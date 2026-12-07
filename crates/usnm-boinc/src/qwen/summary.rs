@@ -2,17 +2,15 @@
 //! host, device, model, outcome, times and crops read, plus every compared
 //! pair's Dice per crop and agreement per unit.
 //!
-//! The validator logs a line per compare call, so a unit with a third or
-//! fourth result has its earlier pairs logged again, in both orders (#1857).
+//! A log written before #1857 holds a line per compare call, so a unit with a
+//! third or fourth result has its earlier pairs logged again, in both orders.
 //! Rows of the log are therefore not pairs: this report lists each unordered
-//! pair of a unit once and counts agreement per unit.
+//! pair of a unit once and counts agreement per unit, however the log was
+//! written (`crate::pairlog`).
 use super::{units, JOB_FILE, RESULT_FILE};
+use crate::pairlog::PairLog;
 use crate::read;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-    path::Path,
-};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 use usnm_ocr_contract::qwen::{Job, ResultManifest, MAX_JOB_JSON, MAX_RESULT_JSON};
 
 /// A Markdown report of the kept results and the logged pairs.
@@ -69,8 +67,8 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
         );
     }
     out.push_str("\n| Job | Page | A | B | Agree | Crop | Dice |\n|---|---|---|---|---|---|---|\n");
-    if let Ok(text) = std::fs::read_to_string(pairs) {
-        let log = PairLog::read(&text);
+    if let Ok(bytes) = std::fs::read(pairs) {
+        let log = PairLog::read_bytes(&bytes);
         for v in &log.pairs {
             let job = v["job_id"].as_str().unwrap_or("");
             let doc = pages.get(job).map(|p| p.0.as_str()).unwrap_or("");
@@ -101,83 +99,9 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
                 );
             }
         }
-        out.push_str(&log.units_table(&languages));
+        out.push_str(&log.units_table("Language", &languages));
     }
     Ok(out)
-}
-
-/// What one unit's lines of the pair log say.
-#[derive(Default)]
-struct Unit {
-    results: BTreeSet<String>,
-    rows: usize,
-    pairs: usize,
-    first_agrees: bool,
-    any_agrees: bool,
-}
-
-/// The pair log with each unordered pair of a unit kept once, as first
-/// logged, and every line counted towards its unit.
-#[derive(Default)]
-struct PairLog {
-    pairs: Vec<serde_json::Value>,
-    units: BTreeMap<String, Unit>,
-}
-
-impl PairLog {
-    fn read(text: &str) -> Self {
-        let mut log = Self::default();
-        let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let name = |side: &str| v[side]["result"].as_str().unwrap_or("").to_owned();
-            let job = v["job_id"].as_str().unwrap_or("").to_owned();
-            let (a, b) = (name("a"), name("b"));
-            let agree = v["agree"].as_bool().unwrap_or(false);
-            let unit = log.units.entry(job.clone()).or_default();
-            if unit.rows == 0 {
-                unit.first_agrees = agree;
-            }
-            unit.rows += 1;
-            unit.any_agrees |= agree;
-            unit.results.extend([a.clone(), b.clone()]);
-            let (low, high) = if a <= b { (a, b) } else { (b, a) };
-            if seen.insert((job, low, high)) {
-                unit.pairs += 1;
-                log.pairs.push(v);
-            }
-        }
-        log
-    }
-
-    /// Agreement per unit, by the job's language and its number of results.
-    /// A unit whose job is not under this campaign's root has no language.
-    fn units_table(&self, languages: &BTreeMap<String, String>) -> String {
-        // Units, logged rows, distinct pairs, first pair agrees, any pair agrees.
-        let mut groups: BTreeMap<(&str, usize), [usize; 5]> = BTreeMap::new();
-        for (job, u) in &self.units {
-            let language = languages.get(job).map_or("", String::as_str);
-            let g = groups.entry((language, u.results.len())).or_default();
-            g[0] += 1;
-            g[1] += u.rows;
-            g[2] += u.pairs;
-            g[3] += usize::from(u.first_agrees);
-            g[4] += usize::from(u.any_agrees);
-        }
-        let mut out = String::from(
-            "\n| Language | Results in the unit | Units | Logged rows | Distinct pairs | Units whose first pair agrees | Units with any agreeing pair |\n|---|---|---|---|---|---|---|\n",
-        );
-        for ((language, results), g) in groups {
-            let _ = writeln!(
-                out,
-                "| {language} | {results} | {} | {} | {} | {} | {} |",
-                g[0], g[1], g[2], g[3], g[4]
-            );
-        }
-        out
-    }
 }
 
 #[cfg(test)]
@@ -193,44 +117,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_logged_again_on_a_later_pass_is_listed_once() {
-        // Unit j1: the first pair disagrees, a third result arrives and the
-        // validator logs the old pair again in both orders with the new ones.
-        // Unit j2: one pair that agrees.
-        let rows = [
-            line("j1", "r0", "r1", false),
-            line("j2", "s0", "s1", true),
-            line("j1", "r1", "r0", false),
-            line("j1", "r2", "r0", false),
-            line("j1", "r2", "r1", true),
-            line("j1", "r0", "r1", false),
-            "not json".to_owned(),
-        ];
-        let log = PairLog::read(&rows.join("\n"));
-        let listed: Vec<_> = log
-            .pairs
-            .iter()
-            .map(|v| {
-                (
-                    v["a"]["result"].as_str().unwrap(),
-                    v["b"]["result"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            listed,
-            [("r0", "r1"), ("s0", "s1"), ("r2", "r0"), ("r2", "r1")]
-        );
-        let j1 = &log.units["j1"];
-        assert_eq!((j1.results.len(), j1.rows, j1.pairs), (3, 5, 3));
-        assert!(!j1.first_agrees && j1.any_agrees);
-        let languages = BTreeMap::from([("j1".to_owned(), "de".to_owned())]);
-        let table = log.units_table(&languages);
-        assert!(table.contains("| de | 3 | 1 | 5 | 3 | 0 | 1 |"), "{table}");
-        assert!(table.contains("|  | 2 | 1 | 1 | 1 | 1 | 1 |"), "{table}");
-    }
-
-    #[test]
     fn the_report_lists_a_repeated_pair_once_and_ends_with_the_units() {
         let tmp = tempfile::tempdir().unwrap();
         let pairs = tmp.path().join("pairs.jsonl");
@@ -238,6 +124,30 @@ mod tests {
         std::fs::write(&pairs, rows.join("\n")).unwrap();
         let report = run(tmp.path(), &tmp.path().join("seen"), &pairs).unwrap();
         assert_eq!(report.matches("| j1… |").count(), 1, "{report}");
-        assert!(report.contains("|  | 2 | 1 | 2 | 1 | 0 | 0 |"), "{report}");
+        assert!(report.contains("|  | 2 | 1 | 1 | 0 | 0 |"), "{report}");
+    }
+
+    #[test]
+    fn the_report_is_the_same_for_old_and_new_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pairs = tmp.path().join("pairs.jsonl");
+        let old = [
+            line("j1", "r0", "r1", false),
+            line("j1", "r1", "r0", false),
+            line("j1", "r2", "r0", false),
+            line("j1", "r2", "r1", true),
+            line("j1", "r0", "r1", false),
+        ];
+        let new = [
+            line("j1", "r0", "r1", false),
+            line("j1", "r2", "r0", false),
+            line("j1", "r2", "r1", true),
+        ];
+        std::fs::write(&pairs, old.join("\n")).unwrap();
+        let from_old = run(tmp.path(), &tmp.path().join("seen"), &pairs).unwrap();
+        std::fs::write(&pairs, new.join("\n")).unwrap();
+        let from_new = run(tmp.path(), &tmp.path().join("seen"), &pairs).unwrap();
+        assert_eq!(from_old, from_new);
+        assert!(from_new.contains("|  | 3 | 1 | 3 | 0 | 1 |"), "{from_new}");
     }
 }

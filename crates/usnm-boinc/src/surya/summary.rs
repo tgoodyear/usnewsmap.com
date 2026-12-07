@@ -1,7 +1,7 @@
 //! Reads back what the validator kept: one row per result and mode, with
 //! the page, host, device, time and memory, plus every compared pair's Dice.
 use super::{unit_dirs, JOB_FILE, RESULT_FILE};
-use crate::read;
+use crate::{pairlog::PairLog, read};
 use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 use usnm_ocr_contract::surya::{Job, ResultManifest, MAX_JSON};
 
@@ -65,11 +65,10 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
         }
     }
     out.push_str("\n| Job | Page | A | B | Agree | Mode | Dice |\n|---|---|---|---|---|---|---|\n");
-    if let Ok(text) = std::fs::read_to_string(pairs) {
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
+    if let Ok(bytes) = std::fs::read(pairs) {
+        // Each unordered pair of a unit once, as first logged (#1857).
+        let log = PairLog::read_bytes(&bytes);
+        for v in &log.pairs {
             let job = v["job_id"].as_str().unwrap_or("");
             let doc = pages.get(job).map(|p| p.0.as_str()).unwrap_or("");
             let modes = v["modes"].as_array().cloned().unwrap_or_default();
@@ -100,6 +99,45 @@ pub fn run(root: &Path, seen: &Path, pairs: &Path) -> anyhow::Result<String> {
                 );
             }
         }
+        let groups = pages
+            .iter()
+            .map(|(j, p)| (j.clone(), p.1.clone()))
+            .collect();
+        out.push_str(&log.units_table("Group", &groups));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(job: &str, a: &str, b: &str, agree: bool) -> String {
+        serde_json::json!({
+            "a": {"result": a}, "b": {"result": b}, "agree": agree, "job_id": job,
+            "modes": [{"mode": "page", "dice": 0.9}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_report_counts_pairs_not_rows_and_is_the_same_for_old_and_new_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pairs = tmp.path().join("pairs.jsonl");
+        let old = [
+            line("j1", "r0", "r1", false),
+            line("j1", "r1", "r0", false),
+            line("j1", "r2", "r0", true),
+            line("j1", "r0", "r1", false),
+        ];
+        let new = [line("j1", "r0", "r1", false), line("j1", "r2", "r0", true)];
+        let report = |rows: &[String]| {
+            std::fs::write(&pairs, rows.join("\n")).unwrap();
+            run(tmp.path(), &tmp.path().join("seen"), &pairs).unwrap()
+        };
+        let from_new = report(&new);
+        assert_eq!(report(&old), from_new);
+        assert_eq!(from_new.matches("| j1… |").count(), 2, "{from_new}");
+        assert!(from_new.contains("|  | 3 | 1 | 2 | 0 | 1 |"), "{from_new}");
+    }
 }
