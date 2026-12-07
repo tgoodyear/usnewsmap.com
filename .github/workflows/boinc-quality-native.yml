@@ -1,30 +1,8 @@
 name: boinc-quality-native
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/boinc-quality-native.yml
-      - crates/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      # What its tests read and its crates embed (scripts/ci/changes.sh finds the embedded files).
-      - ocr/contract/**
-      - boinc/apps/qwen/llama.lock
-      - boinc/apps/qwen/libgomp.lock
-      - boinc/apps/qwen/licenses/**
-      - boinc/apps/qwen/weights.lock
-      - boinc/apps/qwen/amd-device-map.cpp
-      - boinc/apps/qwen/disk-policy.json
-      - boinc/scripts/test_amd_device_map.py
-      - boinc/scripts/patch_amd_vulkan_identity.py
-      - boinc/scripts/build_amd_vulkan_runtime.ps1
-      - boinc/scripts/qwen_vulkan_bundle.py
-      - boinc/scripts/qwen_variants.toml
-      - boinc/scripts/test_qwen_vulkan_bundle.py
-      - boinc/infra/boinc/releases/prod-onprem-usnm_qwen-nvidia_vulkan_6gb_8b.json
-      - "!**/*.md"
-
+  # Called by ci.yml, whose `changes` job selects the change (#1585).
+  workflow_call:
 permissions:
   contents: read
 
@@ -33,27 +11,7 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # Whether this change touches what the native apps are built from (scripts/ci/changes.sh):
-  # a crate counts when the apps build or test it, not for being under crates/. This job
-  # also runs on manual dispatch, where the selector says everything.
-  # Not named `changes`: ci.yml's required check has that name.
-  inputs:
-    name: native apps inputs
-    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
-    # request stays on GitHub's.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
-    outputs:
-      build: ${{ steps.f.outputs.boinc_native }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: f
-        run: scripts/ci/changes.sh
   build:
-    needs: inputs
-    if: needs.inputs.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:

@@ -43,20 +43,19 @@ def downgrade_patch(repo: Path, *names: str) -> None:
 
 
 class Dispatch(unittest.TestCase):
-    def test_boinc_build_paths_exclude_markdown_after_positive_patterns(self):
-        for workflow in (ROOT / ".github/workflows").glob("boinc-*.yml"):
-            paths = re.search(r"(?m)^    paths:(?: &\w+)?\n((?:      .*\n)+)", workflow.read_text())
-            self.assertIsNotNone(paths, workflow.name)
-            patterns = [
-                line.strip()[2:].strip("'\"")
-                for line in paths[1].splitlines() if line.strip().startswith("- ")
-            ]
-            if any("**" in pattern for pattern in patterns):
-                with self.subTest(workflow=workflow.name):
-                    self.assertEqual(patterns[-1], "!**/*.md")
-                    self.assertIn(f".github/workflows/{workflow.name}", patterns)
-                    self.assertTrue(any(not p.startswith("!") and "**" in p
-                                        for p in patterns[:-1]))
+    def test_the_image_and_native_workflows_start_only_from_ci_or_a_dispatch(self):
+        # #1585: ci.yml's `changes` job is the one selector. A workflow with its own `pull_request`
+        # or `push` trigger would start a second run, and spend a runner slot on a selector job.
+        for name in GATED_WORKFLOWS:
+            text = (ROOT / ".github/workflows" / name).read_text()
+            triggers = text.split("\npermissions:", 1)[0]
+            with self.subTest(workflow=name):
+                self.assertIn("  workflow_call:", triggers)
+                self.assertIn("  workflow_dispatch:", triggers)
+                self.assertNotRegex(triggers, r"(?m)^  (pull_request|push|schedule):")
+                self.assertNotIn("paths:", triggers)
+                self.assertNotRegex(text, r"(?m)^  inputs:")
+                self.assertNotIn("scripts/ci/changes.sh", text)
 
     def flags(self, scope=None, event="workflow_dispatch", ref="refs/heads/main"):
         env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref,
@@ -394,15 +393,17 @@ class OcrCatalog(unittest.TestCase):
                 self.change = lambda path=path: self.touch(path)
                 self.assertTrue(self.outputs()["rust"])
 
-    def test_boinc_image_filter_includes_embedded_catalog(self):
-        workflow = (ROOT / ".github/workflows/boinc-worker.yml").read_text()
-        self.assertIn("      - ocr/engines/engines.toml\n", workflow)
+    def test_boinc_image_selection_includes_embedded_catalog(self):
+        self.change = lambda: self.touch("ocr/engines/engines.toml")
+        self.assertTrue(self.outputs()["boinc_worker"])
 
 
 BOINC_IMAGES = {"boinc_worker", "boinc_qwen", "boinc_surya", "boinc_ndlocr", "boinc_ocr_native"}
 DASHBOARD = {"ocr_dash", "ocr_dashboard"}
 NATIVE = {"boinc_native"}
-# Workflow file -> the changes.sh output that gates its pull request job.
+# The image workflows that publish on a dispatch and are also built after a merge to main.
+IMAGE_WORKFLOWS = ("boinc-worker.yml", "boinc-qwen.yml", "boinc-surya.yml", "boinc-ndlocr-lite.yml")
+# Workflow file -> the changes.sh output that gates ci.yml's call of it.
 GATED_WORKFLOWS = {
     "boinc-worker.yml": "boinc_worker",
     "boinc-qwen.yml": "boinc_qwen",
@@ -412,14 +413,6 @@ GATED_WORKFLOWS = {
     "boinc-ocr-native.yml": "boinc_ocr_native",
     "ocr-dashboard.yml": "ocr_dashboard",
 }
-# What the workflows leave to the crate closure and the lock-file check.
-CLOSURE_GOVERNED = {"crates/**", "Cargo.toml", "Cargo.lock"}
-
-
-def workflow_paths(workflow: Path) -> list:
-    block = re.search(r"(?m)^    paths:(?: &\w+)?\n((?:      .*\n)+)", workflow.read_text())
-    return [line.strip()[2:].strip("'\"") for line in block[1].splitlines()
-            if line.strip().startswith("- ")]
 
 
 def job_text(workflow: str, job: str) -> str:
@@ -427,46 +420,6 @@ def job_text(workflow: str, job: str) -> str:
     text = workflow.split(f"\n  {job}:\n", 1)[1]
     return re.split(r"\n  [A-Za-z0-9_-]+:\n", text, maxsplit=1)[0]
 
-
-def glob_regex(glob: str) -> re.Pattern:
-    """A workflow `paths:` glob as GitHub reads it: ** crosses directories, * does not."""
-    out, i = "", 0
-    while i < len(glob):
-        if glob.startswith("**", i):
-            out, i = out + ".*", i + 2
-        elif glob[i] == "*":
-            out, i = out + "[^/]*", i + 1
-        elif glob[i] == "?":
-            out, i = out + "[^/]", i + 1
-        else:
-            out, i = out + re.escape(glob[i]), i + 1
-    return re.compile(f"^{out}$")
-
-
-def embedded_files(dev: str, *roots: str) -> set:
-    """The repository files outside crates/ that the crates built for ROOTS embed, as changes.sh
-    finds them (its own functions, run here)."""
-    script = (ROOT / "scripts/ci/changes.sh").read_text()
-    functions = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}$", script)[0]
-                          for name in ("closure_build_crates", "closure_embeds"))
-    program = functions + f'\nclosure_embeds $(closure_build_crates {dev} "$@")'
-    result = subprocess.run(["bash", "-c", program, "bash", *roots], cwd=ROOT, capture_output=True,
-                            text=True, check=True)
-    files = {re.sub(r"\\(.)", r"\1", line)[1:-1] for line in result.stdout.splitlines()}
-    return {f for f in files if not f.startswith("crates/")}
-
-
-# Each gated workflow's roots, and whether its image builds the roots' examples (changes.sh).
-EMBED_ROOTS = {
-    "boinc-worker.yml": ("true", "usnm-boinc"),
-    "boinc-qwen.yml": ("false", "usnm-boinc"),
-    "boinc-surya.yml": ("false", "usnm-boinc"),
-    "boinc-ndlocr-lite.yml": ("true", "usnm-boinc", "usnm-ocr-adapter"),
-    "boinc-quality-native.yml": ("true", "usnm-quality-app", "usnm-qwen-app", "usnm-ocr-quality",
-                                 "usnm-ocr-contract"),
-    "boinc-ocr-native.yml": ("true", "usnm-ocr-app"),
-    "ocr-dashboard.yml": ("false", "usnm-ocr-dash"),
-}
 
 
 class BuildInputs(unittest.TestCase):
@@ -1281,8 +1234,8 @@ class BuildInputs(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
-    """What the selector can't check: the workflows read it, a skipped job is not a missing
-    check, and the lists it keeps by hand name every file the workflows list."""
+    """What the selector can't check: the workflows read it, and a skipped job is not a missing
+    check."""
 
     def workflow(self, name: str) -> str:
         return (ROOT / ".github/workflows" / name).read_text()
@@ -1293,82 +1246,90 @@ class Wiring(unittest.TestCase):
         self.assertIsNotNone(value, flag)
         return re.compile(value[1]) if value[1] else self.pattern(value[2])
 
-    def test_every_non_crate_path_of_a_workflow_is_a_selector_input(self):
-        require_cargo(self)  # without it, files the crates embed look like missing inputs
+    def caller(self, name: str) -> str:
+        """The ci.yml job that calls the workflow file NAME."""
+        ci = self.workflow("ci.yml")
+        for job in re.findall(r"(?m)^  ([a-z0-9_-]+):$", ci.split("\njobs:\n", 1)[1]):
+            text = job_text(ci, job)
+            if f"uses: ./.github/workflows/{name}\n" in text + "\n":
+                return text
+        self.fail(f"ci.yml has no job that calls {name}")
+
+    def test_every_gated_workflow_is_called_from_ci_when_its_output_is_true(self):
+        # #1585: a call that `changes` skips takes no runner, where the workflow's own
+        # selector job took one on every run.
         for name, flag in GATED_WORKFLOWS.items():
-            pattern = self.pattern(flag)
-            for glob in workflow_paths(ROOT / ".github/workflows" / name):
-                if glob.startswith(("!", ".github/")) or glob in CLOSURE_GOVERNED:
-                    continue
-                sample = glob.replace("**", "x/y").replace("*", "x")
-                if any(glob_regex(glob).match(f) for f in embedded_files(*EMBED_ROOTS[name])):
-                    continue  # an embedded file: the selector finds it from the crates
-                with self.subTest(workflow=name, path=glob):
-                    self.assertRegex(sample, pattern)
-
-    @unittest.skipUnless(CARGO, "no cargo")
-    def test_every_workflow_starts_for_the_files_its_crates_embed(self):
-        # A pull request that changes only such a file must start the workflow, whose selector
-        # then runs the job. A file a crate starts to embed fails this until it is listed.
-        for name, roots in EMBED_ROOTS.items():
-            globs = [glob_regex(g) for g in workflow_paths(ROOT / ".github/workflows" / name)
-                     if not g.startswith("!")]
-            embedded = embedded_files(*roots)
-            self.assertTrue(embedded, name)
-            for file in sorted(embedded):
-                with self.subTest(workflow=name, file=file):
-                    self.assertTrue(any(g.match(file) for g in globs))
-
-    def test_the_gated_workflows_still_list_the_crates_so_a_crate_change_reaches_the_selector(self):
-        for name in GATED_WORKFLOWS:
+            text = self.caller(name)
             with self.subTest(workflow=name):
-                self.assertTrue(CLOSURE_GOVERNED <= set(workflow_paths(ROOT / ".github/workflows" / name)))
+                self.assertIn("    needs: changes\n", text)
+                self.assertIn(f"needs.changes.outputs.{flag} == 'true'", text)
+                self.assertIn("github.event_name != 'workflow_dispatch'" if name in IMAGE_WORKFLOWS
+                              else "github.event_name == 'pull_request'", text)
+                self.assertIn(f"{flag}: ${{{{ steps.f.outputs.{flag} }}}}",
+                              job_text(self.workflow("ci.yml"), "changes"))
 
-    def test_pull_request_jobs_wait_for_the_selector_and_publishing_does_not(self):
-        for name, flag in GATED_WORKFLOWS.items():
+    def test_the_selected_lists_reach_the_called_workflows(self):
+        ci_changes = job_text(self.workflow("ci.yml"), "changes")
+        for name, output, key in [("boinc-worker.yml", "boinc_worker_arches", "arches"),
+                                  ("boinc-qwen.yml", "boinc_qwen_models", "models"),
+                                  ("boinc-surya.yml", "boinc_surya_variants", "variants")]:
+            with self.subTest(workflow=name):
+                self.assertIn(f"{output}: ${{{{ steps.f.outputs.{output} }}}}", ci_changes)
+                self.assertIn(f"      {key}: ${{{{ needs.changes.outputs.{output} }}}}\n", self.caller(name))
+                text = self.workflow(name)
+                self.assertIn(f"    inputs:\n      {key}:\n", text.split("\npermissions:", 1)[0])
+
+    def test_publishing_stays_a_dispatch_only_path_that_ci_never_starts(self):
+        # The called files hold the dispatch-only publish jobs, so the caller must allow their
+        # `packages: write`; the check jobs keep the file's read-only token, and a dispatch of
+        # ci builds none of them.
+        for name in IMAGE_WORKFLOWS:
+            text = self.workflow(name)
+            call = self.caller(name)
+            with self.subTest(workflow=name):
+                self.assertIn("github.event_name != 'workflow_dispatch'", call)
+                self.assertIn("      packages: write\n", call)
+                self.assertIn("permissions:\n  contents: read\n", text.split("\njobs:\n", 1)[0])
+                self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'",
+                              job_text(text, "publish"))
+        for name in set(GATED_WORKFLOWS) - set(IMAGE_WORKFLOWS):
+            with self.subTest(workflow=name):
+                self.assertNotIn("packages: write", self.caller(name))
+
+    def test_called_workflows_still_build_on_a_manual_dispatch(self):
+        # What the removed selector did on a dispatch: everything. The dashboard and the native
+        # apps have no check/publish split, so their jobs carry no condition at all.
+        for name in set(GATED_WORKFLOWS) - set(IMAGE_WORKFLOWS):
             text = self.workflow(name)
             with self.subTest(workflow=name):
-                inputs = job_text(text, "inputs")
-                self.assertIn("scripts/ci/changes.sh", inputs)
-                self.assertIn(f"steps.f.outputs.{flag}", inputs)
-                self.assertIn("fetch-depth: 0", inputs)
-                self.assertIn("needs.inputs.outputs.build == 'true'", text)
-                self.assertNotRegex(text, r"(?m)^  changes:")
-                for job in re.findall(r"(?m)^  (publish):", text):
-                    self.assertNotIn("inputs", job_text(text, job))
+                self.assertNotIn("needs.inputs", text)
+                jobs = text.split("\njobs:\n", 1)[1]
+                self.assertNotRegex(jobs, r"(?m)^    if: ")
 
     def test_the_boinc_images_build_on_main_after_a_merge(self):
         # #1585: a pull request leaves the crates' reach to main, so main must run the check.
-        for name in ("boinc-worker.yml", "boinc-qwen.yml", "boinc-surya.yml", "boinc-ndlocr-lite.yml"):
+        for name in IMAGE_WORKFLOWS:
             text = self.workflow(name)
             with self.subTest(workflow=name):
-                self.assertIn("  push:\n    branches: [main]\n    paths: *paths\n", text)
-                self.assertIn("    paths: &paths\n", text.split("  push:", 1)[0])
-                self.assertIn("BEFORE_SHA: ${{ github.event.before }}", job_text(text, "inputs"))
-                self.assertIn("if: github.event_name != 'workflow_dispatch'\n", job_text(text, "inputs"))
-                self.assertIn("if: github.event_name != 'workflow_dispatch' && needs.inputs.outputs.build == 'true'",
-                              job_text(text, "check"))
+                self.assertNotIn("github.event_name == 'pull_request'", self.caller(name))
+                self.assertIn("if: github.event_name != 'workflow_dispatch'", job_text(text, "check"))
                 # A merge never cancels or queues behind a publish run.
                 self.assertIn("github.event_name == 'push' && github.sha || github.ref", text)
 
     def test_the_worker_check_builds_the_selected_architectures_and_publish_builds_both(self):
         text = self.workflow("boinc-worker.yml")
-        self.assertIn("      arches: ${{ steps.f.outputs.boinc_worker_arches }}\n", job_text(text, "inputs"))
         check = job_text(text, "check")
-        self.assertIn("        arch: ${{ fromJSON(needs.inputs.outputs.arches) }}\n", check)
+        self.assertIn("        arch: ${{ fromJSON(inputs.arches) }}\n", check)
         self.assertNotIn("include:", check)
         self.assertIn("        arch: [amd64, arm64]\n", job_text(text, "publish"))
 
     def test_the_qwen_and_surya_pull_request_matrices_follow_the_selector_and_publish_builds_all(self):
-        for name, output, key, every in [("boinc-qwen.yml", "boinc_qwen_models", "model", QWEN_MODELS),
-                                         ("boinc-surya.yml", "boinc_surya_variants", "variant", SURYA_VARIANTS)]:
+        for name, key, every in [("boinc-qwen.yml", "model", QWEN_MODELS),
+                                 ("boinc-surya.yml", "variant", SURYA_VARIANTS)]:
             text = self.workflow(name)
             with self.subTest(workflow=name):
-                read = re.search(rf"(?m)^      (\w+): \$\{{\{{ steps\.f\.outputs\.{output} \}}\}}$",
-                                 job_text(text, "inputs"))
-                self.assertIsNotNone(read)
                 check = job_text(text, "check")
-                self.assertIn(f"        {key}: ${{{{ fromJSON(needs.inputs.outputs.{read[1]}) }}}}\n", check)
+                self.assertIn(f"        {key}: ${{{{ fromJSON(inputs.{key}s) }}}}\n", check)
                 # An `include` adds a combination the selected list leaves out.
                 self.assertNotIn("include:", check.split("    steps:", 1)[0])
                 publish = job_text(text, "publish").split("    steps:", 1)[0]

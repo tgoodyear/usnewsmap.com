@@ -6,53 +6,8 @@ name: boinc-ocr-native
 # runner (boinc/scripts/compare-native-builds.py), and fails if a byte differs.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/boinc-ocr-native.yml
-      - boinc/apps/native/**
-      - boinc/scripts/smoke-native-ocr.sh
-      - boinc/scripts/smoke-native-ocr.ps1
-      - scripts/ci/apt-base.sh
-      - boinc/scripts/check-native-ocr-build.py
-      - boinc/scripts/compare-native-builds.py
-      - boinc/scripts/install.py
-      - boinc/images/appver/check_appver.py
-      - ocr/engines/tesseract/models.lock
-      - ocr/engines/tesseract/Containerfile
-      - ocr/engines/engines.toml
-      - ocr/engines/xiaomi-languages.toml
-      - .dockerignore
-      - crates/**
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      # Files the crates it builds embed (scripts/ci/changes.sh finds them).
-      - "ocr/models/chr-phoenix/SHA256SUMS"
-      - "ocr/qe/resources.lock.json"
-      - "docs/notes/2026-11-05-german-trust-hold.json"
-      - "docs/notes/2026-11-07-serbian-trust-hold.json"
-      - "fixtures/ocr-gold/bundle-v1.lock.json"
-      - "boinc/apps/qwen/disk-policy.json"
-      - "boinc/apps/qwen/weights.lock"
-      - "boinc/apps/surya/engine.lock"
-      - "boinc/apps/usnm_qwen_benchmark_in"
-      - "boinc/apps/usnm_qwen_2b_benchmark_in"
-      - "boinc/apps/usnm_qwen_8b_benchmark_in"
-      - "boinc/apps/usnm_qwen_x08_benchmark_in"
-      - "boinc/apps/usnm_ocr_in"
-      - "boinc/apps/usnm_ocr_out"
-      - "boinc/apps/usnm_ndlocr_in"
-      - "boinc/apps/usnm_ndlocr_out"
-      - "boinc/apps/usnm_quality_in"
-      - "boinc/apps/usnm_quality_qe_in"
-      - "boinc/apps/usnm_quality_out"
-      - "ocr/engines/ndlocr-lite/models.lock"
-      - "ocr/routing/routes.toml"
-      - "boinc/scripts/acceptance_server.py"
-      - "boinc/project/native-build-trust.json"
-      - "boinc/project/plan_class_spec.xml"
-      - "!**/*.md"
-
+  # Called by ci.yml, whose `changes` job selects the change (#1585).
+  workflow_call:
 permissions:
   contents: read
 
@@ -61,24 +16,7 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # A crate counts when the app builds it, not for being under crates/ (scripts/ci/changes.sh).
-  inputs:
-    name: native OCR inputs
-    # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
-    # request stays on GitHub's.
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
-    outputs:
-      build: ${{ steps.f.outputs.boinc_ocr_native }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - id: f
-        run: scripts/ci/changes.sh
   build:
-    needs: inputs
-    if: needs.inputs.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -201,8 +139,6 @@ jobs:
   # runner builds for its own architecture. Each build is its own identity: nothing here compares
   # it with the Linux build or with the container's.
   macos:
-    needs: inputs
-    if: needs.inputs.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -316,8 +252,6 @@ jobs:
   # worker and the engine use the static C runtime, so both import only Windows's own DLLs. It
   # builds and smoke-tests; nothing here compares it with the other builds.
   windows:
-    needs: inputs
-    if: needs.inputs.outputs.build == 'true'
     runs-on: windows-2022
     env:
       RUSTFLAGS: -D warnings -C target-feature=+crt-static
