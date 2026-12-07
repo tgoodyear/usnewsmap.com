@@ -1215,18 +1215,94 @@ mod tests {
         }
     }
 
+    /// A local store that fails every operation while `down` is set.
+    #[derive(Debug)]
+    struct Unavailable {
+        inner: usnm_store::LocalStore,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    impl Unavailable {
+        fn check(&self) -> Result<(), usnm_store::StoreError> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(usnm_store::StoreError::Io("storage unavailable".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl usnm_store::ObjectStore for Unavailable {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.get(path).await
+        }
+        async fn put_new(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.put_new(path, body, content_type).await
+        }
+        async fn put(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> Result<(), usnm_store::StoreError> {
+            self.check()?;
+            self.inner.put(path, body, content_type).await
+        }
+        async fn exists(&self, path: &str) -> Result<bool, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.exists(path).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.list(prefix).await
+        }
+        async fn list_info(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<usnm_store::ObjectInfo>, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.list_info(prefix).await
+        }
+        async fn get_if_match(
+            &self,
+            path: &str,
+            etag: &str,
+            max_bytes: u64,
+        ) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.get_if_match(path, etag, max_bytes).await
+        }
+        async fn delete_if_match(
+            &self,
+            path: &str,
+            etag: &str,
+        ) -> Result<bool, usnm_store::StoreError> {
+            self.check()?;
+            self.inner.delete_if_match(path, etag).await
+        }
+    }
+
     #[tokio::test]
     async fn unpublished_images_are_served_directly_until_shared_storage_recovers() {
         use http_body_util::BodyExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("store");
-        tokio::fs::write(&root, b"storage unavailable")
-            .await
-            .unwrap();
+        // Failures come from the store's own switch, not from the filesystem, so
+        // a publish still running from an earlier request cannot race the recovery.
+        let store = Arc::new(Unavailable {
+            inner: usnm_store::LocalStore::new(dir.path().join("store")),
+            down: std::sync::atomic::AtomicBool::new(true),
+        });
         let mut state = state().await;
-        Arc::get_mut(&mut state).unwrap().responses =
-            Some(Arc::new(usnm_store::LocalStore::new(&root)));
+        Arc::get_mut(&mut state).unwrap().responses = Some(store.clone());
         let card = Card::new("/search/unlisted-phrase", "state=GA").unwrap();
         let path = preview_path(&preview_key(&state, &card).await.unwrap(), &card);
         let body = png(&card).unwrap();
@@ -1275,8 +1351,9 @@ mod tests {
                 .await
         );
 
-        tokio::fs::remove_file(&root).await.unwrap();
-        tokio::fs::create_dir(&root).await.unwrap();
+        store
+            .down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         // A later sharing request retries publication while still serving the PNG.
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while !state
