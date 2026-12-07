@@ -4936,6 +4936,36 @@ def release_native_spot_hold(state, host, note, now):
     spot.get("window", {}).pop(str(host), None)
 
 
+# The phases a third reading leaves a kept-out page in for good: nothing in a tick moves it on.
+NATIVE_SPOT_SETTLED_PHASES = ("first_wins", "rejected", "unresolved")
+NATIVE_SPOT_PAGE_RELEASES = 100
+
+
+def release_native_spot_pages(state, jobs, note, now):
+    """An operator lets kept-out pages through after a review of their readings (#1863): the
+    original result of each job is collected by the next collect, as an undrawn page's is. Only
+    a page the third reading has settled (`first_wins`, `rejected`, `unresolved`) can be let
+    through, since a page still waiting for a replay is settled by it. All of `jobs` or none.
+    The release is kept on record with the page's gate, and changes no limit, tally or window."""
+    require(isinstance(note, str) and note.strip() and len(note) <= 500 and "\n" not in note,
+            "a release needs a one-line note of what was looked at")
+    spot = _spot(state)
+    require(jobs and len(set(jobs)) == len(jobs), "name each kept-out job once")
+    for job_id in jobs:
+        gated = spot.get("gated", {}).get(job_id)
+        require(gated is not None, f"job {job_id} is not a kept-out page of this plan")
+        require(gated["phase"] in NATIVE_SPOT_SETTLED_PHASES,
+                f"job {job_id} is waiting for a reading (phase {gated['phase']}), which settles it")
+    counts = spot.setdefault("counts", {})
+    for job_id in jobs:
+        gated = spot["gated"][job_id]
+        spot.setdefault("page_releases", []).append({"job": job_id, "gate": dict(gated), "note": note,
+                                                     "at": int(now)})
+        native_spot_release(spot, job_id, gated, f"operator release from {gated['phase']}", now)
+        counts["released_by_operator"] = counts.get("released_by_operator", 0) + 1
+    del spot["page_releases"][:-NATIVE_SPOT_PAGE_RELEASES]
+
+
 def native_spot_alerts(config, state):
     if NATIVE_SPOT_KEY not in config:
         return []
@@ -5291,6 +5321,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          low_watermark=None, high_watermark=None, max_global_pending=None, server_status=None,
          refill_cap=None, other_app_budget=None, sibling_archived=None, sibling_claims=None,
          resume_native=False, release_spot_hold=None, release_container_hold=None, pair_log=None,
+         release_spot_pages=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
          gold_refill_when_empty=False, backlog_refill_when_empty=False, sibling_live=None, sibling_claimed=None,
          journal_high=None, journal_low=None):
@@ -5321,6 +5352,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         require(native and NATIVE_SPOT_KEY in config, f"--release-native-spot-hold is for plans with {NATIVE_SPOT_KEY}")
         release_native_spot_hold(state, *release_spot_hold, time.time() if now is None else now)
         state["native_recollect"] = True  # results kept under the released hold (#1993)
+        persist()
+    if release_spot_pages is not None:
+        require(native and NATIVE_SPOT_KEY in config, f"--release-native-spot-page is for plans with {NATIVE_SPOT_KEY}")
+        release_native_spot_pages(state, *release_spot_pages, time.time() if now is None else now)
+        state["native_recollect"] = True  # one of them may be a kept result as well (#1993)
         persist()
     if release_container_hold is not None:
         require(not native and CONTAINER_SPOT_KEY in config,
@@ -6678,12 +6714,16 @@ def run_main(argv=None):
                         help="a native plan with native_spot_check: release HOST's spot-check hold after "
                              "looking at its mismatch record (#1863), with --note; release its trust.json "
                              "hold on the BOINC host too (usnm-boinc host-trust release-hold)")
+    parser.add_argument("--release-native-spot-page", action="append", metavar="JOB",
+                        help="a native plan with native_spot_check: let through a kept-out page the third "
+                             "reading settled (first_wins, rejected or unresolved) after a review of its "
+                             "readings, with --note; its original result is collected. Repeat for more jobs")
     parser.add_argument("--release-container-spot-hold", type=int, metavar="HOST",
                         help=f"a {OCR_APP_NAME} plan with spot_check: release HOST's spot-check hold after "
                              "looking at its mismatch record (#1934), with --note; release its trust.json "
                              "hold on the BOINC host too (usnm-boinc host-trust release-hold)")
-    parser.add_argument("--note", help="what was looked at, for --release-native-spot-hold and "
-                                       "--release-container-spot-hold")
+    parser.add_argument("--note", help="what was looked at, for --release-native-spot-hold, "
+                                       "--release-native-spot-page and --release-container-spot-hold")
     parser.add_argument("--step-lock-wait-secs", type=int, default=0, metavar="SECONDS",
                         help="how long submit-remote and the gold steps wait for the BOINC host's step lock "
                              f"(0 to {MAX_STEP_LOCK_WAIT_SECS}; default 0: the host's own wait). Sent to "
@@ -6871,6 +6911,8 @@ def run_main(argv=None):
                 tick_kwargs["resume_native"] = True
             if args.release_native_spot_hold is not None:
                 tick_kwargs["release_spot_hold"] = (args.release_native_spot_hold, args.note)
+            if args.release_native_spot_page:
+                tick_kwargs["release_spot_pages"] = (args.release_native_spot_page, args.note)
             if args.release_container_spot_hold is not None:
                 tick_kwargs["release_container_hold"] = (args.release_container_spot_hold, args.note)
             if args.low_watermark is not None:

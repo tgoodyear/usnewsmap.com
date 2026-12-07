@@ -818,6 +818,39 @@ class CrossBuildRulingTests(unittest.TestCase):
         self.assertIn("native_spot_first_reading_wins", [a["code"] for a in event["alerts"]])
         self.assertNotIn(job, self.collected())
 
+    def test_an_operator_lets_a_settled_page_through_and_its_original_is_collected(self):
+        job = self.third_pending()
+        spot = self.resolved(job, "outside", True)
+        tally = json.loads(json.dumps(spot["wrong_tally"]))
+        event = self.tick(release_spot_pages=([job], "review: host 16's reading is no worse"))
+        spot = self.state["native_spot"]
+        self.assertEqual(spot["gated"], {})
+        self.assertIn(job, self.published())
+        self.assertNotIn("native_spot_first_reading_wins", [a["code"] for a in event["alerts"]])
+        (release,) = spot["page_releases"]
+        self.assertEqual((release["job"], release["gate"]["phase"], release["note"]),
+                         (job, "first_wins", "review: host 16's reading is no worse"))
+        self.assertEqual(spot["last_released"]["why"], "operator release from first_wins")
+        self.assertEqual(spot["counts"]["released_by_operator"], 1)
+        # Not an unchecked page (it was checked), and the tally of who was wrong stands.
+        self.assertEqual(spot["wrong_tally"], tally)
+        self.assertNotIn(job, [p[0] for p in spot.get("unchecked", {}).get("16", {}).get("pages", [])])
+        self.assertNotIn("native_recollect", self.state)
+
+    def test_an_operator_release_of_a_page_needs_a_note_and_a_settled_page(self):
+        job = self.third_pending()
+        with self.assertRaisesRegex(Exception, "waiting for a reading"):
+            batch.release_native_spot_pages(self.state, [job], "looked", NOW)
+        self.resolved(job, "outside", True)
+        for jobs, note, why in (([job], " ", "one-line note"), ([job], "a\nb", "one-line note"),
+                                (["f" * 64], "looked", "not a kept-out page"),
+                                ([job, "f" * 64], "looked", "not a kept-out page"),
+                                ([job, job], "looked", "once"), ([], "looked", "once")):
+            with self.subTest(jobs=jobs, note=note), self.assertRaisesRegex(Exception, why):
+                batch.release_native_spot_pages(self.state, jobs, note, NOW)
+        self.assertEqual(self.state["native_spot"]["gated"][job]["phase"], "first_wins")
+        self.assertNotIn("page_releases", self.state["native_spot"])
+
     def test_a_third_reading_agreeing_with_both_or_neither_leaves_the_page_with_its_current_text(self):
         for status, agrees, outcome in (("match", True, "both"), ("outside", False, "neither")):
             with self.subTest(outcome):
