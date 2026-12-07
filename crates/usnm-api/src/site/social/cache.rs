@@ -2028,16 +2028,10 @@ mod tests {
     async fn a_visitor_that_queues_behind_a_warm_up_render_says_so() {
         let service = Service::default();
         let (release, hold) = tokio::sync::oneshot::channel::<()>();
-        let warm = service.get_timed(
-            "warm".to_owned(),
-            None,
-            true,
-            Duration::ZERO,
-            async move {
-                let _ = hold.await;
-                Ok(vec![1])
-            },
-        );
+        let warm = service.get_timed("warm".to_owned(), None, true, Duration::ZERO, async move {
+            let _ = hold.await;
+            Ok(vec![1])
+        });
         let visitor = async {
             // The warm-up holds one slot; another visitor holds the other.
             tokio::task::yield_now().await;

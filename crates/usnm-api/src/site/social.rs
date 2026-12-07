@@ -1119,7 +1119,10 @@ mod tests {
         assert!(console.fields("search screenshot already warm").is_empty());
         let deferred = Err(Arc::new(RenderError::Busy));
         record_warm_step(&state, &deferred, false);
-        assert_eq!(console.fields("search screenshot warm-up deferred").len(), 1);
+        assert_eq!(
+            console.fields("search screenshot warm-up deferred").len(),
+            1
+        );
     }
 
     #[tokio::test]
