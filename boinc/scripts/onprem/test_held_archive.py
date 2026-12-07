@@ -276,6 +276,48 @@ class HeldArchive(unittest.TestCase):
         self.assertTrue(ready.exists(), "the holder never took the tick lock")
         return holder
 
+    def hold_lock(self, path, seconds=30):
+        """Holds the flock on `path` for up to `seconds` or until end_group(holder), and has it
+        before this returns. A fixed sleep after starting flock would not say so on a loaded host."""
+        ready = Path(tempfile.mkdtemp(dir=self.root)) / "ready"
+        holder = subprocess.Popen(["flock", str(path), "sh", "-c", f'touch "{ready}"; sleep {seconds}'],
+                                  start_new_session=True)
+        self.addCleanup(self.end_group, holder)
+        deadline = time.monotonic() + 60
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists(), f"the holder never took {path}")
+        return holder
+
+    def start_archive(self, *extra, **env):
+        """Starts the archive without waiting for it: a Popen with both pipes to read."""
+        root = self.root
+        environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                       "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
+                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(root / "lock"), **env}
+        run = subprocess.Popen(
+            ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
+             "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1", *extra],
+            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(self.end_group, run)
+        return run
+
+    def wait_for_output(self, run, text):
+        """Reads the run's stdout until a line has `text`, returns what was read so far."""
+        seen = []
+        while True:
+            line = run.stdout.readline()
+            if not line:
+                self.fail(f"the run ended without printing {text!r}: {''.join(seen)!r}")
+            seen.append(line)
+            if text in line:
+                return "".join(seen)
+
+    def finish(self, run, head=""):
+        """Waits for the run to end after wait_for_output, returns it as run_archive does."""
+        returncode = run.wait(timeout=60)
+        return subprocess.CompletedProcess(run.args, returncode, head + run.stdout.read(), run.stderr.read())
+
     @staticmethod
     def end_group(process):
         try:
@@ -725,9 +767,7 @@ class HeldArchive(unittest.TestCase):
 
     def test_two_archives_never_overlap_even_in_a_gap(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         done = self.run_archive("--lock-wait-mins", "0")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("another held-page archive is running", done.stderr)
@@ -735,10 +775,13 @@ class HeldArchive(unittest.TestCase):
 
     def test_a_busy_archive_lock_is_waited_for_and_the_wait_logged(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "2"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
-        done = self.run_archive("--lock-wait-mins", "1")
+        holder = self.hold_lock(f"{lock}.run")
+        run = self.start_archive("--lock-wait-mins", "1")
+        head = self.wait_for_output(run, '"waiting": true')
+        # The holder lets go once the run has waited a full second, so waited_seconds is at least 1.
+        time.sleep(1.1)
+        self.end_group(holder)
+        done = self.finish(run, head)
         self.assertEqual(done.returncode, 0, done.stderr)
         events = [json.loads(line) for line in done.stdout.splitlines() if "boinc_held_archive_lock_wait" in line]
         self.assertEqual([e["waiting"] for e in events], [True, False])
@@ -750,34 +793,20 @@ class HeldArchive(unittest.TestCase):
         lock = self.root / "lock"
         queued = Path(f"{lock}.queued.d")
         invocation = "0123456789abcdef0123456789abcdef"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "2"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
-        root = self.root
-        environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                       "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
-                       "FAKE_LEFT": str(root / "left"), "USNM_HELD_ARCHIVE_LOCK": str(lock),
-                       "INVOCATION_ID": invocation}
-        run = subprocess.Popen(
-            ["bash", str(SCRIPT), "--config", str(root / "config.json"), "--state-dir", str(root / "state"),
-             "--archive-dir", str(root / "archive"), "--tool", str(root / "tool.py"), "--wait-mins", "1",
-             "--lock-wait-mins", "1"],
-            env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for _ in range(100):
-            if (queued / invocation).exists():
-                break
-            time.sleep(0.05)
+        holder = self.hold_lock(f"{lock}.run")
+        run = self.start_archive("--lock-wait-mins", "1", INVOCATION_ID=invocation)
+        # The marker is written right after the wait event.
+        head = self.wait_for_output(run, '"waiting": true')
         self.assertTrue((queued / invocation).exists(), "the queued run left no marker")
-        out, err = run.communicate(timeout=60)
-        self.assertEqual(run.returncode, 0, err)
-        self.assertIn("boinc_held_archive_lock_wait", out)
+        self.end_group(holder)
+        done = self.finish(run, head)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("boinc_held_archive_lock_wait", done.stdout)
         self.assertEqual(list(queued.iterdir()), [])
 
     def test_a_queued_run_that_times_out_clears_its_marker(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         done = self.run_archive("--lock-wait-mins", "1", USNM_HELD_ARCHIVE_LOCK_WAIT_SECS="1",
                                 INVOCATION_ID="fedcba9876543210fedcba9876543210")
         self.assertNotEqual(done.returncode, 0)
@@ -786,20 +815,20 @@ class HeldArchive(unittest.TestCase):
 
     def test_a_run_outside_systemd_marks_nothing(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "2"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         environment = {k: v for k, v in os.environ.items() if k != "INVOCATION_ID"}
         with unittest.mock.patch.dict(os.environ, environment, clear=True):
-            done = self.run_archive("--lock-wait-mins", "1")
+            run = self.start_archive("--lock-wait-mins", "1")
+        head = self.wait_for_output(run, '"waiting": true')
+        self.assertFalse(Path(f"{lock}.queued.d").exists())
+        self.end_group(holder)
+        done = self.finish(run, head)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertFalse(Path(f"{lock}.queued.d").exists())
 
     def test_skip_if_busy_skips_the_slot_when_another_archive_runs(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         started = time.monotonic()
         done = self.run_archive("--skip-if-busy", "--lock-wait-mins", "90")
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -810,34 +839,32 @@ class HeldArchive(unittest.TestCase):
 
     def test_skip_if_busy_skips_at_most_one_slot_in_a_row(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         first = self.run_archive("--skip-if-busy")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("busy, next slot", first.stdout)
         # The next run after a skip waits for the lock instead of skipping again.
-        second = self.run_archive("--skip-if-busy", "--lock-wait-mins", "1", USNM_HELD_ARCHIVE_LOCK_WAIT_SECS="1")
-        self.assertNotEqual(second.returncode, 0)
+        # It prints the wait event when it starts to wait, however long the host takes to get there,
+        # so the test stops it then and does not time a short wait out.
+        run = self.start_archive("--skip-if-busy", "--lock-wait-mins", "5")
+        head = self.wait_for_output(run, "boinc_held_archive_lock_wait")
+        run.send_signal(signal.SIGTERM)
+        second = self.finish(run, head)
+        self.assertEqual(second.returncode, 143)
         self.assertNotIn("busy, next slot", second.stdout)
-        self.assertIn("boinc_held_archive_lock_wait", second.stdout)
         self.end_group(holder)
         # Once it has the lock the marker is gone, so a later busy slot can be skipped again.
         third = self.run_archive("--skip-if-busy")
         self.assertEqual(third.returncode, 0, third.stderr)
         self.assertNotIn("busy, next slot", third.stdout)
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         fourth = self.run_archive("--skip-if-busy")
         self.assertEqual(fourth.returncode, 0, fourth.stderr)
         self.assertIn("busy, next slot", fourth.stdout)
 
     def test_skip_if_busy_still_fails_when_a_tick_holds_the_archive_lock_too_long(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}")
         done = self.run_archive("--skip-if-busy", "--lock-wait-mins", "1", USNM_HELD_ARCHIVE_LOCK_WAIT_SECS="1")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("another held-page archive is running", done.stderr)
@@ -948,9 +975,7 @@ class HeldArchive(unittest.TestCase):
 
     def test_a_stop_while_waiting_for_the_archive_lock_ends_the_waiter_too(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         root = self.root
         environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                        "FAKE_LOG": str(root / "log"), "FAKE_TIMER": str(root / "timer"),
@@ -978,9 +1003,7 @@ class HeldArchive(unittest.TestCase):
 
     def test_the_wait_for_the_archive_lock_times_out_without_pausing_the_controller(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}", "sleep", "30"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}")
         started = time.monotonic()
         done = self.run_archive("--lock-wait-mins", "1", USNM_HELD_ARCHIVE_LOCK_WAIT_SECS="1")
         self.assertNotEqual(done.returncode, 0)
@@ -990,11 +1013,13 @@ class HeldArchive(unittest.TestCase):
 
     def test_the_budget_starts_once_the_locks_are_held(self):
         lock = self.root / "lock"
-        holder = subprocess.Popen(["flock", f"{lock}.run", "sleep", "2"], start_new_session=True)
-        self.addCleanup(self.end_group, holder)
-        time.sleep(0.3)
+        holder = self.hold_lock(f"{lock}.run")
         # A 1 minute budget the 2 second wait does not touch: both batches still run.
-        done = self.run_archive("--lock-wait-mins", "1", "--max-minutes", "1", "--batch-mins", "0")
+        run = self.start_archive("--lock-wait-mins", "1", "--max-minutes", "1", "--batch-mins", "0")
+        head = self.wait_for_output(run, '"waiting": true')
+        time.sleep(2)
+        self.end_group(holder)
+        done = self.finish(run, head)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
 
