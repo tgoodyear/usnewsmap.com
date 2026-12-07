@@ -81,6 +81,13 @@ class LocalLakeTest(unittest.TestCase):
             self.assertEqual(rows, [{"doc_id": "sn1_1900-01-01_ed-1_seq-1", "reason": "user"}])
             self.assertEqual(m.cached_rows(lake, state, "outcomes", 14, ["doc_id"]), [])
 
+    def test_a_ledger_root_without_ocr_local_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with self.assertRaises(SystemExit):
+                m.open_lake(empty)
+            with self.assertRaises(SystemExit):
+                m.open_lake(empty + "/missing")
+
 
 class OcrClaimTest(unittest.TestCase):
     def test_queued_pages_already_on_the_scan_server_are_claimed_even_while_a_manifest_is_fetched(self):

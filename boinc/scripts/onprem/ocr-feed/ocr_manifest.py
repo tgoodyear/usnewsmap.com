@@ -135,6 +135,10 @@ class LocalLake:
 
     def __init__(self, base):
         self.base = base.rstrip("/")
+        # A missing or mistyped root (or an unmounted share) must fail the run, not read as
+        # a ledger with nothing queued.
+        if not os.path.isdir(os.path.join(self.base, "ocr-local", "queued")):
+            raise SystemExit(f"--curated-url {base}: no ocr-local/queued there; is the lake mounted?")
 
     def list(self, prefix):
         d = os.path.join(self.base, prefix)
