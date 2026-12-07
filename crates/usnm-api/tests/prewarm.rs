@@ -1247,9 +1247,11 @@ async fn a_starting_warm_up_goes_when_no_visitor_searches() {
             prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await
         })
     };
-    // The warm-up starts no search while the visitor's is running, however
-    // long that takes. The pause only gives it time to start one if it
-    // would; the checks below hold for any pause.
+    // The warm-up starts no search while the visitor's is running. The pause
+    // only gives it time to start one if it would. Nothing here depends on
+    // the warm-up having reached its wait by the end of the pause: if it
+    // hasn't, it finds the visitor done and goes ahead, which the checks
+    // after the release allow. The other give-way tests assert `gave_way`.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!warming.is_finished());
     assert_eq!(
@@ -1261,7 +1263,6 @@ async fn a_starting_warm_up_goes_when_no_visitor_searches() {
     visitor.await.unwrap();
     let report = warming.await.unwrap();
     assert!(report.computed > 0, "{report:?}");
-    assert!(report.gave_way > Duration::ZERO, "{report:?}");
 
     // Nobody searching: no wait at all. This half asserts that nothing is skipped, not that
     // the run is fast: 400 real queries take about 3 s on a loaded 4-core runner, so the first
