@@ -599,6 +599,13 @@ async fn the_scan_gate_holds_back_new_and_timed_out_pages_without_a_scan() {
         fx.curated.list("ocr-local/awaiting").await.unwrap().len(),
         1
     );
+    // The seeder's records say so: a timed-out one is left to its retries.
+    let files = fx.curated.list("ocr-local/awaiting").await.unwrap();
+    let body = fx.curated.get(&files[0]).await.unwrap().unwrap();
+    for line in body.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        let r: crate::scan_gate::Awaiting = serde_json::from_slice(line).unwrap();
+        assert!(r.seeded, "{r:?}");
+    }
 }
 
 #[tokio::test]

@@ -3516,3 +3516,137 @@ async fn scan_gate_status_rereads_the_ledger_after_a_failed_release() {
     assert_eq!(l.outstanding_count(), 1);
     assert_eq!(stored_status(&fx).await.outstanding, 1);
 }
+
+/// A page parked under the scan gate `age_days` ago: its ledger row (bulk,
+/// plan `seed-plan`) and its awaiting record.
+fn parked(
+    seq: u16,
+    batch: &str,
+    batch_version: u16,
+    age_days: i64,
+    seeded: bool,
+) -> super::scan_gate::Awaiting {
+    let q = Queued {
+        batch_version,
+        plan: "seed-plan".into(),
+        // Whole microseconds, as the ledger keeps them.
+        queued_at: DateTime::from_timestamp_micros(
+            (Utc::now() - chrono::Duration::days(age_days)).timestamp_micros(),
+        )
+        .unwrap(),
+        ..queued(&key(seq).doc_id(), batch, "bulk")
+    };
+    let message = OcrMessage {
+        v: 1,
+        page: key(seq).to_string(),
+        batch: batch.into(),
+        language: "deu".into(),
+        reason: Reason::Bulk,
+        score: None,
+        queued_at: q
+            .queued_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+    };
+    super::scan_gate::Awaiting::new(&q, &message, seeded)
+}
+
+async fn park(fx: &Fx, records: &[super::scan_gate::Awaiting]) {
+    let rows: Vec<Queued> = records
+        .iter()
+        .map(|r| Queued {
+            doc_id: r.doc_id.clone(),
+            batch: r.batch.clone(),
+            batch_version: r.batch_version,
+            reason: r.reason.clone(),
+            language: r.language.clone(),
+            plan: r.plan.clone(),
+            attempt: r.attempt,
+            request_day: r.request_day,
+            queued_at: r.queued_at,
+            retry_message_at: None,
+            retry_run: None,
+        })
+        .collect();
+    fx.ask(&rows).await;
+    super::scan_gate::write_awaiting(fx.stores.curated.as_ref(), records, Utc::now(), "parked")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scan_gate_leaves_a_seeded_page_that_timed_out_waiting_to_the_seeder() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            // Seeded, timed out while waiting: out of the window, not sent.
+            parked(5, BATCH, 1, 15, true),
+            // Seeded and still in flight: sent.
+            parked(6, BATCH, 1, 2, true),
+            // Queued by hand (not bound by the window), as old: sent.
+            parked(7, BATCH, 1, 15, false),
+        ],
+    )
+    .await;
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.expired), (2, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, BULK).await, [key(7), key(6)]);
+    // Its row is left as it was: the seeder sees it timed out and retries it.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    let q = l.outstanding(&key(5).doc_id()).unwrap();
+    assert!(Utc::now() - q.queued_at > chrono::Duration::days(14));
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_under_the_published_batch_version_only() {
+    let fx = fixture(true).await;
+    park(
+        &fx,
+        &[
+            // Published again (version 1) since it was parked under 0.
+            parked(5, BATCH, 0, 1, false),
+            // Its batch is no longer published.
+            parked(6, "nbu_gone", 1, 1, false),
+        ],
+    )
+    .await;
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!((gate.released, gate.unpublished), (1, 1), "{gate:?}");
+    assert_eq!(take_all(&fx, BULK).await, [key(5)]);
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding(&key(5).doc_id()).unwrap().batch_version, 1);
+    // The unpublished page's row is recorded not sent.
+    assert!(l.outstanding(&key(6).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_counts_pages_released_before_a_failed_put() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5, 6, 7], false).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6, 7]).await;
+    // The second put fails: 5 went out, 6 may have, 7 didn't.
+    let stores = Stores {
+        queue: Arc::new(FailSecondQueue {
+            inner: Arc::clone(&fx.queue),
+            attempts: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        ..fx.stores.clone()
+    };
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    let status = stored_status(&fx).await;
+    assert_eq!(status.last_run.awaiting_released, 1);
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(5)]);
+
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.awaiting_released, 1);
+    assert_eq!(status.totals.awaiting_released, 2);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(7)]);
+}

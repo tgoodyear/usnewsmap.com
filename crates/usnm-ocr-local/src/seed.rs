@@ -750,7 +750,7 @@ pub fn unroutable_wait_hours(cycles: u32) -> i64 {
 
 /// Whether a page counts against the window now: outstanding, bulk, not
 /// waiting out an `unroutable` dead letter, and not timed out.
-fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
+pub(crate) fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
     if q.reason != Reason::Bulk.as_str() || ledger.outstanding(&q.doc_id).is_none() {
         return false;
     }
@@ -1866,6 +1866,7 @@ pub(super) async fn seed(
                 deadline: None,
                 gate,
                 unsent_wait: false,
+                seeded: &|_| true,
             },
             out,
             &mut qr,

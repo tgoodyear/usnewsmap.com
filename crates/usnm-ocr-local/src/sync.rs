@@ -906,21 +906,31 @@ async fn run_locked(
             );
         } else {
             release_ran = true;
-            match super::scan_gate::release(
+            let published: HashMap<String, u16> = batches
+                .iter()
+                .map(|(name, b)| (name.clone(), b.curated.version))
+                .collect();
+            let mut r = super::scan_gate::ReleaseReport::default();
+            let result = super::scan_gate::release(
                 stores.curated.as_ref(),
                 &stores.queue,
                 &gate,
-                stores.handoff.as_deref(),
+                super::scan_gate::ReleaseOptions {
+                    handoff: stores.handoff.as_deref(),
+                    published: &published,
+                    max: super::scan_gate::MAX_RELEASE,
+                },
                 Some(lease),
                 opts.deadline,
-                super::scan_gate::MAX_RELEASE,
+                &mut r,
             )
-            .await
-            {
-                Ok(r) => {
-                    counts.awaiting_released += r.released;
-                    released = Some(r);
-                }
+            .await;
+            // Pages sent before a failure count too: their old records
+            // are superseded and won't be released (or counted) again.
+            counts.awaiting_released += r.released;
+            released = Some(r);
+            match result {
+                Ok(()) => {}
                 Err(e) => {
                     tracing::error!(
                         error = %format!("{e:#}"),

@@ -359,6 +359,14 @@ pub(super) struct SendContext<'a> {
     /// being recorded `not_sent`: the scan gate's release sets this, so a
     /// page it couldn't send waits for the next run rather than being lost.
     pub(super) unsent_wait: bool,
+    /// Which pages the seeder queued, by doc_id: their awaiting records say
+    /// so ([`scan_gate::Awaiting::seeded`]).
+    pub(super) seeded: &'a (dyn Fn(&str) -> bool + Sync),
+}
+
+/// [`SendContext::seeded`] for callers other than the seeder.
+pub(super) fn not_seeded(_: &str) -> bool {
+    false
 }
 
 /// Count the pages a dry run would leave waiting for their scans, and
@@ -456,7 +464,7 @@ async fn unsent(
     if context.unsent_wait {
         let records: Vec<scan_gate::Awaiting> = rest
             .iter()
-            .map(|(q, m)| scan_gate::Awaiting::new(q, m))
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m, (context.seeded)(&q.doc_id)))
             .collect();
         let run = format!("{}-unsent", context.run);
         match scan_gate::write_awaiting(curated, &records, context.now, &run).await {
@@ -499,7 +507,7 @@ pub(super) async fn send_all(
         // match no row, and the release drops them.
         let records: Vec<scan_gate::Awaiting> = awaiting
             .iter()
-            .map(|(q, m)| scan_gate::Awaiting::new(q, m))
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m, (context.seeded)(&q.doc_id)))
             .collect();
         scan_gate::write_awaiting(curated, &records, context.now, context.run).await?;
         *report
@@ -965,6 +973,7 @@ async fn enqueue_with_policy(
                 deadline: policy.deadline,
                 gate,
                 unsent_wait: false,
+                seeded: &not_seeded,
             },
             out,
             &mut report,
@@ -1181,6 +1190,7 @@ async fn requeue_locked(
                 deadline: None,
                 gate,
                 unsent_wait: false,
+                seeded: &not_seeded,
             },
             out,
             &mut report,

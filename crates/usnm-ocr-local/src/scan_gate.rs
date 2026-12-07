@@ -15,7 +15,10 @@
 //! again since is dropped, since its row has changed. So is a page the BOINC
 //! controller has settled since (its held-pages lists, #1754): a new message
 //! for it would be claimed as new work and stop the controller. While those
-//! lists can't be read, nothing is released. A page a release run writes a
+//! lists can't be read, nothing is released. A seeded page whose row timed
+//! out while it waited is left to the seeder (it no longer holds a slot in
+//! the bulk window), and a page is sent under its batch's published version,
+//! or not at all once the batch is unpublished. A page a release run writes a
 //! new row for but can't send (the deadline, a lost lock, a failed put after
 //! it) keeps that row and gets a new awaiting record; the one whose put
 //! failed or timed out may have gone out, so it is never sent again here.
@@ -125,10 +128,16 @@ pub struct Awaiting {
     /// outstanding row still has it.
     pub queued_at: DateTime<Utc>,
     pub message: OcrMessage,
+    /// Written by the seeder: the page holds a slot in its bulk window only
+    /// while its row is in flight, so one that timed out waiting is left to
+    /// the seeder's retries. Other pages (`ocr-enqueue`, `ocr-requeue`, hit
+    /// requests) aren't bound by the window.
+    #[serde(default)]
+    pub seeded: bool,
 }
 
 impl Awaiting {
-    pub fn new(q: &Queued, message: &OcrMessage) -> Self {
+    pub fn new(q: &Queued, message: &OcrMessage, seeded: bool) -> Self {
         Self {
             doc_id: q.doc_id.clone(),
             batch: q.batch.clone(),
@@ -140,6 +149,7 @@ impl Awaiting {
             request_day: q.request_day,
             queued_at: q.queued_at,
             message: message.clone(),
+            seeded,
         }
     }
 
@@ -217,6 +227,15 @@ pub struct ReleaseReport {
     /// couldn't be read.
     #[serde(default)]
     pub settled_unknown: u64,
+    /// Seeded records whose rows timed out while they waited: they no
+    /// longer hold a slot in the bulk window, and the seeder queues them
+    /// again (through the gate) if they have retries left.
+    #[serde(default)]
+    pub expired: u64,
+    /// Records whose batch is no longer published: their rows are recorded
+    /// `not_sent`.
+    #[serde(default)]
+    pub unpublished: u64,
 }
 
 /// Send the awaiting pages whose scans are now held, user requests first
@@ -224,21 +243,29 @@ pub struct ReleaseReport {
 /// message time, so the old record no longer matches and is never sent
 /// twice; a page confirmed unsent gets a new record for its new row. Pages
 /// the controller has settled (read from `handoff`, as the seeder does) are
-/// never sent. Files whose records are all spent are deleted where the
-/// store allows it.
+/// never sent, nor a seeded page whose row timed out while it waited (the
+/// seeder's window no longer counts it). Each page is sent under its
+/// batch's published version (`published`: batch -> version), as the
+/// seeder queues it; a page whose batch is no longer published isn't sent.
+/// Files whose records are all spent are deleted where the store allows
+/// it. `report` holds what was done even when this fails partway.
 pub(crate) async fn release(
     curated: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     gate: &ScanGate,
-    handoff: Option<&dyn ObjectStore>,
+    opts: ReleaseOptions<'_>,
     lease: Option<&Lease>,
     deadline: Option<Instant>,
-    max: usize,
-) -> anyhow::Result<ReleaseReport> {
-    let mut report = ReleaseReport::default();
+    report: &mut ReleaseReport,
+) -> anyhow::Result<()> {
+    let ReleaseOptions {
+        handoff,
+        published,
+        max,
+    } = opts;
     let files = read_awaiting(curated).await?;
     if files.is_empty() {
-        return Ok(report);
+        return Ok(());
     }
     let ledger = ledger::load(curated).await?;
     let settled = Settled::load(handoff).await;
@@ -246,8 +273,10 @@ pub(crate) async fn release(
     let mut seen = HashSet::new();
     // Records that still wait after this run: their files are kept.
     let mut remaining: HashSet<(&str, DateTime<Utc>)> = HashSet::new();
-    // Settled pages' rows, recorded `not_sent` below.
-    let mut settled_rows: Vec<(Queued, OcrMessage)> = Vec::new();
+    // Rows of pages that won't be sent (settled, unpublished), recorded
+    // `not_sent` below.
+    let mut not_sent_rows: Vec<(Queued, OcrMessage)> = Vec::new();
+    let now = Utc::now();
     for (_, rows) in &files {
         for r in rows {
             let user_imported = r.reason == Reason::User.as_str() && ledger.imported(&r.doc_id);
@@ -265,7 +294,28 @@ pub(crate) async fn release(
             if settled.has(&r.doc_id) {
                 report.settled += 1;
                 if let Some(q) = ledger.outstanding(&r.doc_id) {
-                    settled_rows.push((q.clone(), r.message.clone()));
+                    not_sent_rows.push((q.clone(), r.message.clone()));
+                }
+                continue;
+            }
+            // A seeded page that timed out waiting left the seeder's
+            // window, which may have given its slot to another page: sending
+            // it now would overfill the window. The seeder queues it again
+            // if it has retries left.
+            if r.seeded
+                && ledger
+                    .outstanding(&r.doc_id)
+                    .is_some_and(|q| !super::seed::in_flight(q, &ledger, now))
+            {
+                report.expired += 1;
+                continue;
+            }
+            // A batch published again since: BOINC takes only the
+            // published version's pages, so a stale one isn't sent.
+            if !published.contains_key(&r.batch) {
+                report.unpublished += 1;
+                if let Some(q) = ledger.outstanding(&r.doc_id) {
+                    not_sent_rows.push((q.clone(), r.message.clone()));
                 }
                 continue;
             }
@@ -278,13 +328,12 @@ pub(crate) async fn release(
             live.push(r);
         }
     }
-    let now = Utc::now();
     let run = run_id(now);
-    if !settled_rows.is_empty() {
+    if !not_sent_rows.is_empty() {
         if let Some(l) = lease {
             l.check()?;
         }
-        enqueue::record_not_sent(curated, &format!("{run}-settled"), &settled_rows).await;
+        enqueue::record_not_sent(curated, &format!("{run}-dropped"), &not_sent_rows).await;
     }
     let user = Reason::User.as_str();
     live.sort_by(|a, b| {
@@ -296,7 +345,7 @@ pub(crate) async fn release(
     report.awaiting = waiting.len() as u64 + report.settled_unknown;
     remaining.extend(waiting.iter().map(|r| (r.doc_id.as_str(), r.queued_at)));
     let mut batch = Vec::new();
-    let mut sources: Vec<&Awaiting> = Vec::new();
+    let mut from: Vec<&Awaiting> = Vec::new();
     for r in held {
         if batch.len() >= max {
             report.deferred += 1;
@@ -325,7 +374,8 @@ pub(crate) async fn release(
             Queued {
                 doc_id: r.doc_id.clone(),
                 batch: r.batch.clone(),
-                batch_version: r.batch_version,
+                // Checked above: the batch is published.
+                batch_version: published[&r.batch],
                 reason: r.reason.clone(),
                 language: r.language.clone(),
                 plan: r.plan.clone(),
@@ -337,11 +387,18 @@ pub(crate) async fn release(
             },
             msg,
         ));
-        sources.push(r);
+        from.push(r);
     }
     let mut result = Ok(());
     if !batch.is_empty() {
         let n = batch.len() as u64;
+        // A seeded page's new record, if it can't be sent, stays seeded.
+        let seeded: HashSet<&str> = from
+            .iter()
+            .filter(|r| r.seeded)
+            .map(|r| r.doc_id.as_str())
+            .collect();
+        let seeded = |doc_id: &str| seeded.contains(doc_id);
         let mut sent = QueueReport::default();
         result = enqueue::send_all(
             curated,
@@ -354,6 +411,7 @@ pub(crate) async fn release(
                 deadline,
                 gate,
                 unsent_wait: true,
+                seeded: &seeded,
             },
             batch,
             &mut sent,
@@ -365,7 +423,7 @@ pub(crate) async fn release(
         // Where send_all wrote their new rows, it gave the confirmed-unsent
         // ones new records and these old ones no longer match; where it
         // stopped before writing, these still match and must be kept.
-        for r in &sources[sent.queued..] {
+        for r in &from[sent.queued..] {
             remaining.insert((r.doc_id.as_str(), r.queued_at));
         }
     }
@@ -389,11 +447,25 @@ pub(crate) async fn release(
     tracing::info!(
         released = report.released,
         awaiting = report.awaiting,
+        expired = report.expired,
+        unpublished = report.unpublished,
         dropped = report.dropped,
         deferred = report.deferred,
         "scan gate: awaiting pages checked"
     );
-    Ok(report)
+    Ok(())
+}
+
+/// What [`release`] reads besides the awaiting records and the ledger, and
+/// how many pages it may send.
+#[derive(Clone, Copy)]
+pub(crate) struct ReleaseOptions<'a> {
+    /// The controller's held-pages lists (`boinc-handoff`), if given.
+    pub handoff: Option<&'a dyn ObjectStore>,
+    /// The published version's batches: batch -> version.
+    pub published: &'a std::collections::HashMap<String, u16>,
+    /// The most pages to send ([`MAX_RELEASE`]).
+    pub max: usize,
 }
 
 #[cfg(test)]
