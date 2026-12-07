@@ -3348,3 +3348,171 @@ async fn scan_gate_fails_closed_without_a_fetched_list() {
     assert_eq!(status.scan_gate.unwrap().released, 1);
     assert_eq!(take_all(&fx, PRIORITY).await, [key(4)]);
 }
+
+/// A hand-off container whose held-pages list (the controller's settled
+/// pages, #1754) has these pages.
+async fn settled_handoff(fx: &Fx, seqs: &[u16]) -> Arc<dyn ObjectStore> {
+    let handoff = open(fx._dir.path(), "handoff");
+    let digest = usnm_ocr_contract::boinc::sha256(b"a message");
+    let pages: std::collections::BTreeMap<String, Vec<String>> = seqs
+        .iter()
+        .map(|&s| (key(s).doc_id(), vec![digest.clone()]))
+        .collect();
+    let body = serde_json::json!({"schema_version": 1, "pages": pages});
+    handoff
+        .put_new(
+            &format!(
+                "{}queue-feed-13.0000.json",
+                crate::held_pages::HELD_PAGES_PREFIX
+            ),
+            serde_json::to_vec(&body).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    handoff
+}
+
+async fn stored_status(fx: &Fx) -> Status {
+    serde_json::from_slice(&fx.stores.reference.get(STATUS_PATH).await.unwrap().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn scan_gate_never_releases_a_page_the_controller_has_settled() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&2)));
+
+    // While the page waited, the controller settled it.
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    let stores = Stores {
+        handoff: Some(Arc::clone(&handoff)),
+        ..fx.stores.clone()
+    };
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.settled, gate.awaiting),
+        (1, 1, 0),
+        "{gate:?}"
+    );
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6)]);
+    // Its row is recorded not sent, so it holds no slot, and its record is spent.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&key(5).doc_id()).is_none());
+    assert!(awaiting_files(&fx).await.is_empty());
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_releases_nothing_while_settled_pages_are_unknown() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5], false).await;
+    let handoff = open(fx._dir.path(), "handoff");
+    handoff
+        .put_new(
+            &format!(
+                "{}queue-feed-13.0000.json",
+                crate::held_pages::HELD_PAGES_PREFIX
+            ),
+            b"not json".to_vec(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    hold_scans(&fx, "20261003T000000Z", &[4, 5]).await;
+    let stores = Stores {
+        handoff: Some(handoff),
+        ..fx.stores.clone()
+    };
+    let status = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap();
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(
+        (gate.released, gate.settled_unknown, gate.awaiting),
+        (0, 1, 1),
+        "{gate:?}"
+    );
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    assert_eq!(awaiting_files(&fx).await.len(), 1);
+
+    // Readable again (here: none configured): it goes.
+    let status = fx.sync().await;
+    assert_eq!(status.scan_gate.unwrap().released, 1);
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(5)]);
+}
+
+#[tokio::test]
+async fn scan_gate_keeps_pages_a_failed_release_never_sent_and_never_resends_the_ambiguous_one() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    let r = ask_for(&fx, &[5, 6, 7], false).await;
+    assert_eq!((r.queued, r.skipped.get("awaiting_scan")), (0, Some(&3)));
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6, 7]).await;
+
+    // The first put fails: page 5 may have gone out, 6 and 7 surely didn't.
+    let stores = Stores {
+        queue: Arc::new(FailFirstQueue {
+            inner: Arc::clone(&fx.queue),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        ..fx.stores.clone()
+    };
+    let error = sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("injected first-send failure"));
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+    // All three stay outstanding: 5 on its ambiguous row, 6 and 7 waiting.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    for s in [5, 6, 7] {
+        assert!(l.outstanding(&key(s).doc_id()).is_some(), "page {s}");
+    }
+    assert_eq!(stored_status(&fx).await.outstanding, 3);
+
+    // The next run sends 6 and 7, and never 5 again.
+    let status = fx.sync().await;
+    let gate = status.scan_gate.unwrap();
+    assert_eq!(gate.released, 2, "{gate:?}");
+    assert_eq!(take_all(&fx, PRIORITY).await, [key(6), key(7)]);
+    // 5's old record no longer matches its row, so every record is spent.
+    assert!(awaiting_files(&fx).await.is_empty());
+    let status = fx.sync().await;
+    assert!(status.scan_gate.is_none());
+    assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+#[tokio::test]
+async fn scan_gate_status_rereads_the_ledger_after_a_failed_release() {
+    let fx = fixture(true).await;
+    hold_scans(&fx, "20261002T000000Z", &[4]).await;
+    ask_for(&fx, &[5, 6], false).await;
+    let handoff = settled_handoff(&fx, &[5]).await;
+    hold_scans(&fx, "20261003T000000Z", &[4, 5, 6]).await;
+    // No requests store and no seeding: only the release writes the ledger.
+    let stores = Stores {
+        requests: None,
+        handoff: Some(handoff),
+        queue: Arc::new(FailFirstQueue {
+            inner: Arc::clone(&fx.queue),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        ..fx.stores.clone()
+    };
+    sync::run(&fx.state, "test", &stores, &Options::default())
+        .await
+        .unwrap_err();
+    // 5 was recorded not sent (settled); 6's ambiguous row is outstanding.
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 1);
+    assert_eq!(stored_status(&fx).await.outstanding, 1);
+}

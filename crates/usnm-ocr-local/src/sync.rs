@@ -892,6 +892,9 @@ async fn run_locked(
     // left of the window.
     let mut release_error = None;
     let mut released = None;
+    // Whether a release ran: one that failed may still have written rows
+    // and outcomes, so the ledger is read again for the status either way.
+    let mut release_ran = false;
     if awaiting_files {
         if opts.deadline.is_some_and(|d| Instant::now() >= d) {
             tracing::info!(
@@ -902,10 +905,12 @@ async fn run_locked(
                 "scan gate: no fetched list; pages waiting for their scans stay waiting"
             );
         } else {
+            release_ran = true;
             match super::scan_gate::release(
                 stores.curated.as_ref(),
                 &stores.queue,
                 &gate,
+                stores.handoff.as_deref(),
                 Some(lease),
                 opts.deadline,
                 super::scan_gate::MAX_RELEASE,
@@ -981,9 +986,10 @@ async fn run_locked(
         totals,
         queues,
         outstanding: {
-            // Requests and seeding may have written queued rows: reread even
-            // when seeding is disabled or only some messages were sent.
-            let reread = if seeded.is_some() || stores.requests.is_some() || released.is_some() {
+            // Requests, seeding and releases may have written queued rows and
+            // outcomes: reread even when seeding is disabled, only some
+            // messages were sent, or a release failed partway.
+            let reread = if seeded.is_some() || stores.requests.is_some() || release_ran {
                 match ledger::load(stores.curated.as_ref()).await {
                     Ok(l) => Some(l),
                     Err(e) => {

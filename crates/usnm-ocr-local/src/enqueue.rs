@@ -354,6 +354,11 @@ pub(super) struct SendContext<'a> {
     pub(super) deadline: Option<Instant>,
     /// Only pages whose scans are held are sent ([`scan_gate`]).
     pub(super) gate: &'a ScanGate,
+    /// Pages confirmed unsent (after the deadline, a lost lock or a failed
+    /// put) keep their new ledger rows and get awaiting records, instead of
+    /// being recorded `not_sent`: the scan gate's release sets this, so a
+    /// page it couldn't send waits for the next run rather than being lost.
+    pub(super) unsent_wait: bool,
 }
 
 /// Count the pages a dry run would leave waiting for their scans, and
@@ -405,7 +410,7 @@ pub fn message_language(detected: Option<&str>, title_languages: &[String]) -> O
 
 /// Record pages whose ledger rows are written but whose messages were
 /// never put, so they aren't outstanding; returns how many.
-async fn record_not_sent(
+pub(super) async fn record_not_sent(
     curated: &dyn ObjectStore,
     run: &str,
     rest: &[(Queued, OcrMessage)],
@@ -433,6 +438,37 @@ async fn record_not_sent(
         );
     }
     rows.len()
+}
+
+/// Pages whose ledger rows are written but whose messages were confirmed
+/// never put: recorded `not_sent`, or with [`SendContext::unsent_wait`]
+/// left outstanding with an awaiting record, so the scan gate's release
+/// sends them later. If that record can't be written they are recorded
+/// `not_sent` after all. Returns how many.
+async fn unsent(
+    curated: &dyn ObjectStore,
+    context: &SendContext<'_>,
+    rest: &[(Queued, OcrMessage)],
+) -> usize {
+    if rest.is_empty() {
+        return 0;
+    }
+    if context.unsent_wait {
+        let records: Vec<scan_gate::Awaiting> = rest
+            .iter()
+            .map(|(q, m)| scan_gate::Awaiting::new(q, m))
+            .collect();
+        let run = format!("{}-unsent", context.run);
+        match scan_gate::write_awaiting(curated, &records, context.now, &run).await {
+            Ok(_) => return rest.len(),
+            Err(e) => tracing::error!(
+                error = %format!("{e:#}"),
+                pages = rest.len(),
+                "scan gate: could not keep unsent pages waiting; recording them as not sent"
+            ),
+        }
+    }
+    record_not_sent(curated, context.run, rest).await
 }
 
 /// Send messages after writing their ledger rows, checking the lock (when
@@ -479,12 +515,12 @@ pub(super) async fn send_all(
     report.ledger = ledger::write_queued(curated, &rows, context.now, context.run).await?;
     for (i, (q, m)) in batch.iter().enumerate() {
         if context.deadline.is_some_and(|d| Instant::now() >= d) {
-            record_not_sent(curated, context.run, &batch[i..]).await;
+            unsent(curated, &context, &batch[i..]).await;
             report.paused = true;
             return Ok(());
         }
         if let Some(Err(e)) = context.lease.map(Lease::check) {
-            let n = record_not_sent(curated, context.run, &batch[i..]).await;
+            let n = unsent(curated, &context, &batch[i..]).await;
             return Err(e.context(format!("{n} pages recorded as not sent")));
         }
         let encoded = m.encode();
@@ -495,7 +531,7 @@ pub(super) async fn send_all(
                 Err(_) => {
                     // A timed-out send is ambiguous; only later messages are
                     // confirmed unsent and may safely release their cap charge.
-                    record_not_sent(curated, context.run, &batch[i + 1..]).await;
+                    unsent(curated, &context, &batch[i + 1..]).await;
                     report.paused = true;
                     return Ok(());
                 }
@@ -505,7 +541,7 @@ pub(super) async fn send_all(
         };
         if let Err(e) = send {
             // The pages after this one never went out: not outstanding.
-            let n = record_not_sent(curated, context.run, &batch[i + 1..]).await;
+            let n = unsent(curated, &context, &batch[i + 1..]).await;
             let page = if context.private_pages {
                 "a user-requested page"
             } else {
@@ -928,6 +964,7 @@ async fn enqueue_with_policy(
                 private_pages: policy.private_pages,
                 deadline: policy.deadline,
                 gate,
+                unsent_wait: false,
             },
             out,
             &mut report,
@@ -1143,6 +1180,7 @@ async fn requeue_locked(
                 private_pages: false,
                 deadline: None,
                 gate,
+                unsent_wait: false,
             },
             out,
             &mut report,

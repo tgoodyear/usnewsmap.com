@@ -12,7 +12,13 @@
 //! `skipped.awaiting_scan`. Each `ocr-sync` run then [`release`]s awaiting
 //! pages whose scans are now held and whose ledger row is still the one the
 //! record was written with. A page that was imported, timed out, or queued
-//! again since is dropped, since its row has changed.
+//! again since is dropped, since its row has changed. So is a page the BOINC
+//! controller has settled since (its held-pages lists, #1754): a new message
+//! for it would be claimed as new work and stop the controller. While those
+//! lists can't be read, nothing is released. A page a release run writes a
+//! new row for but can't send (the deadline, a lost lock, a failed put after
+//! it) keeps that row and gets a new awaiting record; the one whose put
+//! failed or timed out may have gone out, so it is never sent again here.
 //!
 //! When the list can't be read the gate fails closed: nothing is sent and
 //! every page waits, with an error in the log.
@@ -32,6 +38,7 @@ use usnm_store::{ObjectInfo, ObjectStore};
 
 use super::enqueue::{self, QueueReport, SendContext};
 use super::ledger::{self, Ledger, Queued};
+use super::seed::Settled;
 use super::sync::Lease;
 use super::{run_id, ROOT};
 
@@ -202,17 +209,28 @@ pub struct ReleaseReport {
     pub dropped: u64,
     /// Held pages left for the next run (over [`MAX_RELEASE`] or the deadline).
     pub deferred: u64,
+    /// Records dropped because the controller has settled the page: their
+    /// rows are recorded `not_sent`.
+    #[serde(default)]
+    pub settled: u64,
+    /// Records kept waiting because the controller's held-pages lists
+    /// couldn't be read.
+    #[serde(default)]
+    pub settled_unknown: u64,
 }
 
 /// Send the awaiting pages whose scans are now held, user requests first
 /// and then the oldest, at most `max`. Each gets a new ledger row and
 /// message time, so the old record no longer matches and is never sent
-/// twice. Files whose records are all spent are deleted where the store
-/// allows it.
+/// twice; a page confirmed unsent gets a new record for its new row. Pages
+/// the controller has settled (read from `handoff`, as the seeder does) are
+/// never sent. Files whose records are all spent are deleted where the
+/// store allows it.
 pub(crate) async fn release(
     curated: &dyn ObjectStore,
     queue: &Arc<dyn Queue>,
     gate: &ScanGate,
+    handoff: Option<&dyn ObjectStore>,
     lease: Option<&Lease>,
     deadline: Option<Instant>,
     max: usize,
@@ -223,8 +241,13 @@ pub(crate) async fn release(
         return Ok(report);
     }
     let ledger = ledger::load(curated).await?;
+    let settled = Settled::load(handoff).await;
     let mut live: Vec<&Awaiting> = Vec::new();
     let mut seen = HashSet::new();
+    // Records that still wait after this run: their files are kept.
+    let mut remaining: HashSet<(&str, DateTime<Utc>)> = HashSet::new();
+    // Settled pages' rows, recorded `not_sent` below.
+    let mut settled_rows: Vec<(Queued, OcrMessage)> = Vec::new();
     for (_, rows) in &files {
         for r in rows {
             let user_imported = r.reason == Reason::User.as_str() && ledger.imported(&r.doc_id);
@@ -234,10 +257,34 @@ pub(crate) async fn release(
             }
             // The same row can't be in two files (each send writes a new
             // row), but be sure.
-            if seen.insert((r.doc_id.as_str(), r.queued_at)) {
-                live.push(r);
+            if !seen.insert((r.doc_id.as_str(), r.queued_at)) {
+                continue;
             }
+            // The controller's work on a settled page is done: a new
+            // message would be claimed as new work and stop it (#1754).
+            if settled.has(&r.doc_id) {
+                report.settled += 1;
+                if let Some(q) = ledger.outstanding(&r.doc_id) {
+                    settled_rows.push((q.clone(), r.message.clone()));
+                }
+                continue;
+            }
+            // Unreadable lists: any page might be settled, so none goes.
+            if matches!(settled, Settled::Unreadable) {
+                report.settled_unknown += 1;
+                remaining.insert((r.doc_id.as_str(), r.queued_at));
+                continue;
+            }
+            live.push(r);
         }
+    }
+    let now = Utc::now();
+    let run = run_id(now);
+    if !settled_rows.is_empty() {
+        if let Some(l) = lease {
+            l.check()?;
+        }
+        enqueue::record_not_sent(curated, &format!("{run}-settled"), &settled_rows).await;
     }
     let user = Reason::User.as_str();
     live.sort_by(|a, b| {
@@ -246,14 +293,8 @@ pub(crate) async fn release(
     let (held, waiting): (Vec<&Awaiting>, Vec<&Awaiting>) = live
         .into_iter()
         .partition(|r| gate.held(&r.batch, &r.doc_id));
-    report.awaiting = waiting.len() as u64;
-    // Records that still wait after this run: their files are kept.
-    let mut remaining: HashSet<(&str, DateTime<Utc>)> = waiting
-        .iter()
-        .map(|r| (r.doc_id.as_str(), r.queued_at))
-        .collect();
-    let now = Utc::now();
-    let run = run_id(now);
+    report.awaiting = waiting.len() as u64 + report.settled_unknown;
+    remaining.extend(waiting.iter().map(|r| (r.doc_id.as_str(), r.queued_at)));
     let mut batch = Vec::new();
     let mut sources: Vec<&Awaiting> = Vec::new();
     for r in held {
@@ -312,6 +353,7 @@ pub(crate) async fn release(
                 private_pages: true,
                 deadline,
                 gate,
+                unsent_wait: true,
             },
             batch,
             &mut sent,
@@ -320,6 +362,9 @@ pub(crate) async fn release(
         report.released = sent.queued as u64;
         report.deferred += n - report.released;
         // Messages go out in order: the ones after the last sent weren't.
+        // Where send_all wrote their new rows, it gave the confirmed-unsent
+        // ones new records and these old ones no longer match; where it
+        // stopped before writing, these still match and must be kept.
         for r in &sources[sent.queued..] {
             remaining.insert((r.doc_id.as_str(), r.queued_at));
         }

@@ -763,7 +763,7 @@ fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
 }
 
 /// The pages the controller has settled (#1754), as this run could read them.
-enum Settled {
+pub(crate) enum Settled {
     /// No hand-off store was given.
     Off,
     Known(HeldPages),
@@ -772,7 +772,7 @@ enum Settled {
 }
 
 impl Settled {
-    async fn load(handoff: Option<&dyn ObjectStore>) -> Self {
+    pub(crate) async fn load(handoff: Option<&dyn ObjectStore>) -> Self {
         let Some(handoff) = handoff else {
             return Self::Off;
         };
@@ -788,7 +788,7 @@ impl Settled {
         }
     }
 
-    fn has(&self, doc_id: &str) -> bool {
+    pub(crate) fn has(&self, doc_id: &str) -> bool {
         matches!(self, Self::Known(pages) if pages.contains_key(doc_id))
     }
 }
@@ -1865,6 +1865,7 @@ pub(super) async fn seed(
                 private_pages: false,
                 deadline: None,
                 gate,
+                unsent_wait: false,
             },
             out,
             &mut qr,
