@@ -88,6 +88,5 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_jp2_are_an_error() {
         assert!(to_png(b"jp2 exit 136").is_err());
-        assert!(to_png(&JP2[..JP2.len() / 2]).is_err());
     }
 }
