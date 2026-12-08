@@ -257,50 +257,76 @@ class GoldOnboardShare(unittest.TestCase):
 
 
 class ShareReadable(unittest.TestCase):
-    """bridge-job.sh's share_readable (#2387): it opens up what a step created since the stamp,
-    and searches only the directories that changed since then."""
+    """bridge-job.sh's share_readable (#2387): it opens up what a step created since the stamp.
+    The download tree is searched from its top level only; other trees are walked whole."""
 
     def function(self):
         text = (HERE / "bridge-job.sh").read_text()
         start = text.index("share_readable() {\n")
         return text[start:text.index("\n}\n", start) + 3]
 
-    def test_new_files_and_directories_are_opened_and_old_ones_left(self):
+    def run_on(self, directory, tree, old, created, new_dirs):
+        """Builds `tree` with `old` files from before the stamp and `created` ones after it, runs
+        the function, and returns (mode of a name, the paths chgrp was given, find's command lines)."""
+        stamp, log, finds = directory / "stamp", directory / "chgrp.log", directory / "find.log"
+        for name in old:
+            (tree / name).parent.mkdir(parents=True, exist_ok=True)
+            (tree / name).write_text("x")
+            (tree / name).chmod(0o600)
+        stamp.write_text("")
+        now = stamp.stat().st_mtime
+        for path in sorted(tree.rglob("*"), reverse=True) + [tree]:
+            os.utime(path, (now - 200, now - 200))
+        os.utime(stamp, (now - 100, now - 100))
+        for name in new_dirs:
+            (tree / name).mkdir()
+            (tree / name).chmod(0o700)
+        for name in created:
+            (tree / name).write_text("x")
+            (tree / name).chmod(0o600)
+        stubs = directory / "bin"
+        stubs.mkdir()
+        (stubs / "chgrp").write_text(f"#!/bin/sh\nshift\nprintf '%s\\n' \"$@\" >> '{log}'\n")
+        real = shutil.which("find")
+        (stubs / "find").write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{finds}'\nexec '{real}' \"$@\"\n")
+        for stub in stubs.iterdir():
+            stub.chmod(0o755)
+        script = f"PROJ='{directory}'\n" + self.function() + f"share_readable '{stamp}' '{tree}' '{directory}/absent'\n"
+        subprocess.run(["bash", "-c", script], check=True,
+                       env={**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"})
+        mode = lambda name: (tree / name).stat().st_mode & 0o777
+        named = set(log.read_text().splitlines()) if log.exists() else set()
+        return mode, named, finds.read_text().splitlines()
+
+    def test_download_is_searched_from_its_top_level(self):
         with tempfile.TemporaryDirectory(prefix="share-readable-") as directory:
             directory = Path(directory)
-            tree, stamp, log = directory / "download", directory / "stamp", directory / "chgrp.log"
-            (tree / "old").mkdir(parents=True)
-            (tree / "quiet").mkdir()
-            for name in ("old/before", "quiet/before"):
-                (tree / name).write_text("x")
-                (tree / name).chmod(0o600)
-            stamp.write_text("")
-            now = stamp.stat().st_mtime
-            for path in (tree / "old" / "before", tree / "quiet" / "before", tree / "old", tree / "quiet", tree):
-                os.utime(path, (now - 200, now - 200))
-            os.utime(stamp, (now - 100, now - 100))
-            (tree / "new" / "deep").mkdir(parents=True)
-            created = ["old/after", "new/file", "new/deep/file"]
-            for name in created:
-                (tree / name).write_text("x")
-                (tree / name).chmod(0o600)
-            for name in ("new", "new/deep"):
-                (tree / name).chmod(0o700)
-            stub = directory / "bin" / "chgrp"
-            stub.parent.mkdir()
-            stub.write_text(f"#!/bin/sh\nshift\nprintf '%s\\n' \"$@\" >> '{log}'\n")
-            stub.chmod(0o755)
-            script = self.function() + f"share_readable '{stamp}' '{tree}' '{directory}/absent'\n"
-            subprocess.run(["bash", "-c", script], check=True,
-                           env={**os.environ, "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}"})
-            mode = lambda name: (tree / name).stat().st_mode & 0o777
+            tree = directory / "download"
+            created = ["top", "old/after", "new/file", "new/deep/file"]
+            mode, named, finds = self.run_on(directory, tree, ["old/before", "quiet/before", "app"],
+                                             created, ["new", "new/deep"])
             for name in created:
                 self.assertEqual(mode(name), 0o644, name)
             self.assertEqual((mode("new"), mode("new/deep")), (0o755, 0o755))
-            self.assertEqual((mode("old/before"), mode("quiet/before")), (0o600, 0o600))
-            named = set(log.read_text().splitlines())
+            self.assertEqual((mode("old/before"), mode("quiet/before"), mode("app")), (0o600, 0o600, 0o600))
             self.assertLessEqual({str(tree / name) for name in created + ["new", "new/deep"]}, named)
-            self.assertFalse({str(tree / "old" / "before"), str(tree / "quiet"), str(tree / "quiet" / "before")} & named)
+            self.assertFalse({str(tree / "old" / "before"), str(tree / "quiet"),
+                              str(tree / "quiet" / "before"), str(tree / "app")} & named)
+            # No search starts in the unchanged directory, and none walks the whole tree.
+            self.assertFalse([line for line in finds if line.startswith(str(tree / "quiet"))])
+            for line in finds:
+                if line.split()[0] == str(tree):
+                    self.assertIn("-maxdepth", line)
+
+    def test_another_tree_is_walked_whole(self):
+        with tempfile.TemporaryDirectory(prefix="share-readable-") as directory:
+            directory = Path(directory)
+            tree = directory / "gold"
+            # two directories down, in directories that were there before
+            mode, named, finds = self.run_on(directory, tree, ["a/b/before"], ["a/b/after"], [])
+            self.assertEqual((mode("a/b/after"), mode("a/b/before")), (0o644, 0o600))
+            self.assertIn(str(tree / "a" / "b" / "after"), named)
+            self.assertNotIn(str(tree / "a" / "b" / "before"), named)
 
 
 if __name__ == "__main__":
