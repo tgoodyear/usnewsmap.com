@@ -256,5 +256,52 @@ class GoldOnboardShare(unittest.TestCase):
         self.assertEqual(self.run_tail("[]", 3), (["[]", "rc=3"], True))
 
 
+class ShareReadable(unittest.TestCase):
+    """bridge-job.sh's share_readable (#2387): it opens up what a step created since the stamp,
+    and searches only the directories that changed since then."""
+
+    def function(self):
+        text = (HERE / "bridge-job.sh").read_text()
+        start = text.index("share_readable() {\n")
+        return text[start:text.index("\n}\n", start) + 3]
+
+    def test_new_files_and_directories_are_opened_and_old_ones_left(self):
+        with tempfile.TemporaryDirectory(prefix="share-readable-") as directory:
+            directory = Path(directory)
+            tree, stamp, log = directory / "download", directory / "stamp", directory / "chgrp.log"
+            (tree / "old").mkdir(parents=True)
+            (tree / "quiet").mkdir()
+            for name in ("old/before", "quiet/before"):
+                (tree / name).write_text("x")
+                (tree / name).chmod(0o600)
+            stamp.write_text("")
+            now = stamp.stat().st_mtime
+            for path in (tree / "old" / "before", tree / "quiet" / "before", tree / "old", tree / "quiet", tree):
+                os.utime(path, (now - 200, now - 200))
+            os.utime(stamp, (now - 100, now - 100))
+            (tree / "new" / "deep").mkdir(parents=True)
+            created = ["old/after", "new/file", "new/deep/file"]
+            for name in created:
+                (tree / name).write_text("x")
+                (tree / name).chmod(0o600)
+            for name in ("new", "new/deep"):
+                (tree / name).chmod(0o700)
+            stub = directory / "bin" / "chgrp"
+            stub.parent.mkdir()
+            stub.write_text(f"#!/bin/sh\nshift\nprintf '%s\\n' \"$@\" >> '{log}'\n")
+            stub.chmod(0o755)
+            script = self.function() + f"share_readable '{stamp}' '{tree}' '{directory}/absent'\n"
+            subprocess.run(["bash", "-c", script], check=True,
+                           env={**os.environ, "PATH": f"{stub.parent}{os.pathsep}{os.environ['PATH']}"})
+            mode = lambda name: (tree / name).stat().st_mode & 0o777
+            for name in created:
+                self.assertEqual(mode(name), 0o644, name)
+            self.assertEqual((mode("new"), mode("new/deep")), (0o755, 0o755))
+            self.assertEqual((mode("old/before"), mode("quiet/before")), (0o600, 0o600))
+            named = set(log.read_text().splitlines())
+            self.assertLessEqual({str(tree / name) for name in created + ["new", "new/deep"]}, named)
+            self.assertFalse({str(tree / "old" / "before"), str(tree / "quiet"), str(tree / "quiet" / "before")} & named)
+
+
 if __name__ == "__main__":
     unittest.main()

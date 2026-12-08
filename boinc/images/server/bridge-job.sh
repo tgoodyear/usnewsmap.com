@@ -730,13 +730,20 @@ fi
 # share_readable <stamp> <dir>...: makes files a step created since <stamp> readable by the
 # server's boincadm group. Skipped on SMB/CIFS: the share's mount options fix the owner, group
 # and modes, so chgrp/chmod change nothing there, and walking its download tree takes minutes.
+# Only directories changed since <stamp> are searched (#2387): creating a file changes its
+# directory's time, and find tells a directory from a file without reading each file's times.
+# Reading the times of every file took 17 s a step for 340,000 files on NFS (8 Dec 2026), on the
+# step lock, and grew with the queue; the directories alone took 4 s. A file rewritten in place
+# is not found this way: it keeps the group and mode it had.
 share_readable() {
   local stamp=$1 d
   shift
   for d in "$@"; do
     [ -d "$d" ] || continue
     case "$(stat -f -c %T "$d" 2>/dev/null)" in smb2 | cifs) continue ;; esac
-    find "$d" -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} + 2>/dev/null || true
+    { find "$d" -type d -newer "$stamp" -print0 |
+      xargs -0 -r -I@ find @ -maxdepth 1 -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} +
+    } 2>/dev/null || true
   done
 }
 # A private MySQL defaults file for the runtime database user, removed on exit.
