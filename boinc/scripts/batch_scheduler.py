@@ -962,10 +962,15 @@ HELD_PAGES_PREFIX = "scheduler/held-pages/"
 # Pages in one part of a plan's held-pages list: about 7 MB, well inside the reader's 64 MiB a
 # part, so the 200,000 archived pages of each of several plans never make a part it refuses.
 HELD_PAGES_PER_PART = 50000
-# 1000 (29 Nov): with the hand-off scans on NVMe a page costs about 2 s of a tick (claim, push,
-# export, submit), so 1000 pages stay well inside controller_tick's hour for a running tick,
-# and the journal soft cap's 1000-journal margin under MAX_JOBS still holds one such tick.
-MAX_TICK_PAGES = 1000
+# 2000 (8 Dec 2026): a tick costs about 4 minutes whatever it refills (inventory, journals,
+# collect, the claim's start-up and the wait for the next tick) and about 0.32 s a page on top
+# (push, export, submit; 1000 (29 Nov) was set at about 2 s a page). 2000 pages make a tick of
+# about 15 minutes: under tick_trend's 22-minute median and well inside controller_tick's hour
+# for a running tick. A tick's fixed cost is then a fifth of it, not a third.
+MAX_TICK_PAGES = 2000
+# The journal soft cap sits 1000 journals under the default MAX_JOBS, which holds one refill of
+# this many pages. A larger refill needs the margin its own marks leave (main()).
+MARGIN_TICK_PAGES = 1000
 # --rest-journals: requests at once, and the most changed journals a tick fetches one by one
 # before it takes one az download-batch of all of them (at this rate, a minute's work).
 JOURNAL_REQUESTS = 16
@@ -6874,6 +6879,10 @@ def run_main(argv=None):
         journal_high, journal_low = journal_marks(args.journal_high_mark, args.journal_low_mark)
         require(0 < journal_low < journal_high <= MAX_JOBS,
                 f"--journal-low-mark and --journal-high-mark need 0 < low < high <= {MAX_JOBS}")
+        refill = config.get("batch_size", 0) if args.refill_cap is None else args.refill_cap
+        require(refill <= max(MARGIN_TICK_PAGES, MAX_JOBS - journal_high),
+                f"a refill above {MARGIN_TICK_PAGES} pages needs as many journals between the high mark and "
+                "--max-journals")
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
         require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
                 "--export-together needs --batch-export and a queue plan")
