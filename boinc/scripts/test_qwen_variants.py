@@ -69,9 +69,14 @@ def policy_keys(name):
 
 
 def appver_suffix_lists():
-    """The plan class sets check_appver.py names in its version directory suffix checks."""
-    found = re.findall(r"version_dir\.name\.endswith\(\((.*?)\)\)", CHECK.read_text(), re.S)
-    return [set(re.findall(r'"__([a-z0-9_]+)"', group)) for group in found]
+    """check_appver.py's version directory suffix checks: (plan classes named, files the check requires)."""
+    checks = []
+    # Each part runs from one check's suffix tuple to the next check, so it holds that check's files only.
+    for part in re.split(r"version_dir\.name\.endswith\(\(", CHECK.read_text())[1:]:
+        suffixes, _, branch = part.partition("))")
+        branch = branch.split("missing_extras", 1)[0]
+        checks.append((set(re.findall(r'"__([a-z0-9_]+)"', suffixes)), set(re.findall(r'"([A-Za-z0-9.-]+)"', branch))))
+    return checks
 
 
 class VariantsTableTest(unittest.TestCase):
@@ -160,15 +165,25 @@ class HandListsAgreeTest(unittest.TestCase):
         table = by_class()
         amd = {c for c, row in table.items() if row["vendor"] == "amd"}
         cuda = {c for c, row in table.items() if row["backend"] == "cuda"}
-        lists = appver_suffix_lists()
-        for named in lists:
+        checks = appver_suffix_lists()
+        for named, _ in checks:
             with self.subTest(named=sorted(named)):
                 self.assertLessEqual(named, classes())
                 # Each check asks for one backend's files, so one list never mixes backends.
                 self.assertEqual(len({table[c]["backend"] for c in named}), 1)
-        # The device map goes in every AMD bundle, and the CUDA libraries in every CUDA one.
-        self.assertIn(amd, lists)
-        self.assertIn(cuda, lists)
+
+        def requiring(name):
+            return [named for named, files in checks if name in files]
+
+        # Each list is read with the files its own branch requires, so two swapped lists fail: the
+        # device map goes in every AMD bundle and no other, the CUDA libraries in every CUDA one.
+        self.assertEqual(requiring("usnm-amd-device-map"), [amd])
+        self.assertEqual(requiring("libggml-cuda.so"), [cuda])
+        self.assertEqual(requiring("libcudart.so.12"), [cuda])
+        vulkan = requiring("libggml-vulkan.so")
+        self.assertEqual(len(vulkan), 1)
+        self.assertTrue(vulkan[0])
+        self.assertEqual({table[c]["backend"] for c in vulkan[0]}, {"vulkan"})
 
     def test_app_names_only_classes_in_the_table(self):
         for source in sorted(APP_SOURCES.rglob("*.rs")):
