@@ -1947,6 +1947,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                   '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --root ] && j=$((i + 1)) && root=${!j}; done\n'
                   f'  mkdir -p "$root/jobs/{job}"\n'
                   f'  for f in page request.json record.json; do echo x > "$root/jobs/{job}/$f"; done\n'
+                  '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --scans ] && j=$((i + 1)) && scans=${!j}; done\n'
+                  '  (cd "$scans" && find . -type f | sort | sed "s/^/copied /") >> "$STUB_LOG"\n'
                   'fi\n'
                   'if [ "$1 $2" = "handoff put" ]; then\n'
                   '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --from ] && j=$((i + 1)) && from=${!j}; done\n'
@@ -1971,6 +1973,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # Only the listed files, copied out of the staging tree, which may hold other formats.
         self.assertNotIn(f"--scans {mount} ", export)
         self.assertIn("--scans ", export)
+        # Both files of the scan are there when the export runs, though the copies run side by side.
+        self.assertEqual([c for c in calls if c.startswith("copied ")],
+                         [f"copied ./{scan}", f"copied ./{scan}.json"])
         self.assertIn("record.json", calls)
         self.assertIn("request.json", calls)
         self.assertNotIn("page", calls)
