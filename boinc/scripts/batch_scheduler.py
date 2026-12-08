@@ -6006,7 +6006,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # --backlog-refill-under N: a tail of at most N results doesn't stop the refill either, whatever
     # BOINC has unsent. A plan that keeps thousands of pages out has results arriving during every
     # collect, so hardly a tick ends with none waiting, and it refilled only once the hosts had
-    # run dry (8 Dec 2026). More than N waiting means collection is behind, and the refill waits.
+    # run dry (8 Dec 2026). More than N waiting means collection is behind, and the refill waits,
+    # unless --backlog-refill-when-empty has already opened it: either flag alone opens the refill,
+    # so hosts with nothing to send are fed however far collection is behind.
     if backlog_refill_under is not None and held <= backlog_refill_under:
         backlog_open = True
 
@@ -6686,7 +6688,8 @@ def run_main(argv=None):
     parser.add_argument("--backlog-refill-under", type=int, default=None, metavar="N",
                         help="refill although results wait to be collected while at most N of the plan's "
                              f"wait after the tick's collect (1-{MAX_JOBS}), whatever BOINC has unsent; "
-                             "more than N waiting still stops the refill")
+                             "more than N waiting still stops the refill, unless --backlog-refill-when-empty "
+                             "opens it")
     parser.add_argument("--journal-high-mark", type=int, default=None, metavar="N",
                         help=f"stop claiming and exporting new pages at N dispatch journals (default "
                              f"{JOURNAL_HIGH_PERCENT}%% of {MAX_JOBS}, where read-journals fails); collect, "
@@ -6824,6 +6827,10 @@ def run_main(argv=None):
             require(cap is not None and 0 <= args.other_app_budget
                     < min(cap, validate_global_hard_cap(args.global_hard_cap)),
                     "invalid other_app_budget")
+        if args.backlog_refill_under is not None:
+            # Here as well as in tick: a dry run returns, and --local-lock takes the lock, before tick.
+            require(config.get("app") != SURYA_APP_NAME, "--backlog-refill-under is for OCR plans")
+            require(1 <= args.backlog_refill_under <= MAX_JOBS, f"--backlog-refill-under is 1 to {MAX_JOBS}")
         if args.global_hard_cap is not None:
             require(config.get("app") != SURYA_APP_NAME, "--global-hard-cap is for OCR plans")
             require(args.other_app_budget is not None, "--global-hard-cap needs --other-app-budget")
