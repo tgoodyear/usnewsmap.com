@@ -235,8 +235,8 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
     1)
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "EXPORT_TOGETHER is for queue-fed pages: HANDOFF_CLAIMS=1"
       log "export ${#all_pages[@]} pages of ${#order[@]} batches together"
-      # HANDOFF_PAGE_BATCHES first: these assignments apply in order.
-      if HANDOFF_PAGE_BATCHES=$HANDOFF_BATCHES HANDOFF_BATCHES="" EXPORT_TOGETHER="" HANDOFF_JOB_PAGES="" \
+      together=$HANDOFF_BATCHES
+      if HANDOFF_PAGE_BATCHES=$together HANDOFF_BATCHES="" EXPORT_TOGETHER="" HANDOFF_JOB_PAGES="" \
         bash "${BASH_SOURCE[0]}"; then
         exit 0
       fi
