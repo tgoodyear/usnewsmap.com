@@ -327,6 +327,24 @@ class OnpremStep(unittest.TestCase):
             done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
             self.assertIn(b"pruned 1", done.stdout)
             self.assertFalse(old.exists())
+            # A directory the walk cannot list: the scans are still received, and the prune is not
+            # stamped, so the next receive walks again. Root reads any directory, so not as root.
+            if os.geteuid() != 0:
+                shut = Path(stage, "keep", "shut")
+                shut.mkdir()
+                shut.chmod(0)
+                try:
+                    os.utime(stamp, (0, 0))
+                    done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn(b"could not read 1 directories", done.stderr)
+                    self.assertEqual(stamp.stat().st_mtime, 0)
+                finally:
+                    shut.chmod(0o755)
+                done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
+                self.assertEqual(done.stderr, b"")
+                self.assertLess(time.time() - stamp.stat().st_mtime, 60)
+                self.assertFalse(shut.exists())
 
     def test_scans_receive_prunes_at_four_days(self):
         with tempfile.TemporaryDirectory() as d:

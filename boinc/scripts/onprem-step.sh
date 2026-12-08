@@ -462,20 +462,32 @@ except FileNotFoundError:
     due = True
 cutoff = now - 4 * 86400
 pruned = 0
+unread = []
 if due:
     for top in ("keep", "loc-alto", "line-boxes", "manifests"):
-        for root, dirs, files in os.walk(os.path.join(stage, top), topdown=False):
+        base = os.path.join(stage, top)
+        # A tree that no receive has made yet has nothing to prune.
+        if not os.path.isdir(base):
+            continue
+        for root, dirs, files in os.walk(base, topdown=False, onerror=unread.append):
             for f in files:
                 p = os.path.join(root, f)
                 if os.lstat(p).st_mtime < cutoff:
                     os.unlink(p)
                     pruned += 1
-            if root != os.path.join(stage, top) and not os.listdir(root):
+            if root != base and not os.listdir(root):
                 os.rmdir(root)
-    # Stamped once the walk is done: a walk that failed is tried again by the next receive.
-    with open(stamp_path, "w"):
-        pass
-    os.utime(stamp_path, (now, now))
+    # Stamped only when the walk read every directory: os.walk passes over one it cannot list, and
+    # a walk that left some out, or failed, is tried again by the next receive. The scans are
+    # received either way, so this does not fail the step.
+    if unread:
+        first = unread[0]
+        print(f"warning: the prune could not read {len(unread)} directories, the first {first.filename}: "
+              f"{first.strerror}; the next receive prunes again", file=sys.stderr)
+    else:
+        with open(stamp_path, "w"):
+            pass
+        os.utime(stamp_path, (now, now))
 print(f"received {count} files ({total} bytes), pruned {pruned}")
 ' "$STAGE" "$RUN_DIR/usnm-boinc-scans.lock" "$WAIT_MINS" "$RUN_DIR/usnm-boinc-scans.pruned" || die "the scans were not all received"
   exit 0
