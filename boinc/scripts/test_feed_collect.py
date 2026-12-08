@@ -519,7 +519,8 @@ class EligibilityTests(unittest.TestCase):
     def test_candidate_budgets_stop_construction_before_scanning_remaining_stock(self):
         db = database()
         db["plans"]["intel"]["max_wu_id"] = "0"
-        db["units"] = [dict(db["units"][0], id=i) for i in range(2, 102)]
+        # Units of different kinds (here by disk bound): like units are counted once a slot.
+        db["units"] = [dict(db["units"][0], id=i, rsc_disk_bound=i) for i in range(2, 102)]
         with patch.object(C, "MAX_MATCH_EDGES", 2), patch.object(C, "eligible", wraps=C.eligible) as eligible:
             with self.assertRaisesRegex(C.SupplyUnknown, "candidate_edge_budget"):
                 C.supply(db, [host()], "gpu")
@@ -533,6 +534,62 @@ class EligibilityTests(unittest.TestCase):
         db["units"] = []
         with patch.object(C, "MAX_MATCH_EDGES", 2), self.assertRaisesRegex(C.SupplyUnknown, "candidate_slot_budget"):
             C.supply(db, [host(count=3)], "gpu")
+
+    def test_a_deep_queue_of_like_units_costs_the_match_one_unit_a_slot(self):
+        # 8 Dec 2026: the queue target is 10,000 unsent workunits. Scanned one by one against every
+        # idle slot they spent the candidate budgets and the shortage checks went unknown.
+        db = database()
+        db["units"] = [{"id": i, "app": "usnm_ocr", "batch": 0, "app_version_num": 0, "hr_class": 0,
+                        "assignments": 0, "hosts": [], "unsent": 1, "rsc_memory_bound": 10,
+                        "rsc_disk_bound": 10} for i in range(1, 10001)]
+        hosts = [host(9), host(10)]
+        with patch.object(C, "MAX_MATCH_EDGES", 4), patch.object(C, "eligible", wraps=C.eligible) as eligible:
+            self.assertEqual(C.supply(db, hosts, "cpu"), {"idle": 2, "eligible": 2})
+            self.assertEqual(eligible.call_count, 4)
+        # One unit a slot is not enough when its hosts already hold it: the next of its kind is kept.
+        db["units"][0]["hosts"] = [9, 10]
+        self.assertEqual(C.supply(db, hosts, "cpu"), {"idle": 2, "eligible": 2})
+        self.assertEqual(C.supply(db, [], "cpu"), {"idle": 0, "eligible": 0})
+
+    def test_units_on_each_side_of_a_profile_range_are_kept_apart(self):
+        # The only unit inside the plan class's workunit range is the last of 31 otherwise alike.
+        db = database()
+        inside = dict(db["units"][0], unsent=1)
+        db["units"] = [dict(inside, id=i) for i in range(11, 41)] + [inside]
+        self.assertEqual([u["id"] for u in C.distinct_stock(db["units"], [(host(), [(version(), (2, 10, 8, 8, {117}))],
+                                                                   {"intel_gpu": 1})])], [11, 5])
+        self.assertEqual(C.supply(db, [host()], "gpu"), {"idle": 1, "eligible": 1})
+        db["units"] = [dict(inside, id=i, batch=b) for i, b in ((3, 7), (4, 9), (6, 8))]
+        self.assertEqual(C.supply(db, [host()], "gpu"), {"idle": 1, "eligible": 1})
+
+    def test_the_kept_units_give_the_match_of_the_whole_queue(self):
+        # A mixed queue, matched with the kept units and with every unit.
+        base = database()["units"][0]
+        mixed = []
+        for i in range(2, 62):
+            mixed.append(dict(base, id=i, batch=8 if i % 5 else 7, unsent=1 + i % 2,
+                              hosts=[[], [9], [10], [9, 10]][i % 4], assignments=1 if i % 13 == 0 else 0,
+                              hr_class=1 if i % 17 == 0 else 0, rsc_disk_bound=10 if i % 3 else 2000))
+        for limit, counts in ((10, (1, 1)), (10, (3, 2)), (40, (2, 4)), (61, (6, 6)), (61, (0, 3))):
+            with self.subTest(limit=limit, counts=counts):
+                db = database()
+                db["plans"]["intel"]["max_wu_id"] = str(limit)
+                db["units"] = [dict(u, hosts=list(u["hosts"])) for u in mixed]
+                hosts = [host(9, counts[0]) | {"cpus": 8, "idle_cpu": 8}, host(10, counts[1]) | {"cpus": 8, "idle_cpu": 8}]
+                kept = C.supply(db, hosts, "gpu")
+                with patch.object(C, "distinct_stock", lambda units, prepared: units):
+                    self.assertEqual(C.supply(db, hosts, "gpu"), kept)
+                self.assertLessEqual(kept["eligible"], kept["idle"])
+
+    def test_the_server_inventory_may_list_a_queue_past_the_10000_job_target(self):
+        document = CollectionTests.documents(CollectionTests())["/server"]
+        unit = document["units"][0]
+        for rows in (8001, 24000):
+            document["units"] = [dict(unit, id=i) for i in range(1, rows + 1)]
+            C.fresh(document, NOW, "server")
+        document["units"].append(dict(unit, id=24001))
+        with self.assertRaisesRegex(ValueError, "inventory limit"):
+            C.fresh(document, NOW, "server")
 
     def test_shared_results_and_one_replica_per_host_are_not_double_counted(self):
         db = database()
@@ -2445,7 +2502,7 @@ with socket.create_connection({listener.getsockname()!r}, timeout=2) as connecti
         cases = {
             "timeout": ("return $this->fail(3024);", "database_query_timeout"),
             "other": ("return $this->fail(1146);", "database_query_failed"),
-            "row limit": ("return new Result(array_fill(0, 8001, ['id'=>'1']));", "database_row_limit"),
+            "row limit": ("return new Result(array_fill(0, 24001, ['id'=>'1']));", "database_row_limit"),
             # PHP 8.1+ mysqli throws instead of do_query() returning false.
             "thrown timeout": ("throw new mysqli_sql_exception('timed out', 3024);", "database_query_timeout"),
             "thrown other": ("throw new mysqli_sql_exception('no such table', 1146);", "database_query_failed"),
