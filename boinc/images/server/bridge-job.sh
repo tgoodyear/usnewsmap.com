@@ -329,15 +329,23 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
   for id in "${step_ids[@]}"; do pull_args+=(--job "$id"); done
   states=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --list --parallel "$PULL_PARALLEL" \
     "${pull_args[@]}" ${scan_args[@]+"${scan_args[@]}"}) || fail "the step's pull failed; none of its units was submitted"
-  declare -A pulled=()
-  while read -r id state; do
-    [ -n "$id" ] && pulled[$id]=$state
-  done <<< "$states"
+  # The state the step's pull printed for a job, or nothing. It reads the lines each time: an
+  # associative array needs Bash 4, and this script also runs under Bash 3.2.
+  pulled_state() {
+    local got got_state
+    while read -r got got_state; do
+      if [ "$got" = "$1" ]; then
+        printf '%s\n' "$got_state"
+        return 0
+      fi
+    done <<< "$states"
+    return 0
+  }
   for unit in "${units[@]}"; do
     IFS=+ read -r -a members <<< "$unit"
     job_args=()
     for id in "${members[@]}"; do
-      state=${pulled[$id]:-}
+      state=$(pulled_state "$id")
       [ -n "$state" ] || fail "the pull reported no state for $id; the units from it on were not submitted"
       if [ "$state" = reserved ]; then job_args+=(--job "$id"); else log "job $id is already $state on the server"; fi
     done
