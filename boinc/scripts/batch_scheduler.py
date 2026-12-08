@@ -908,12 +908,13 @@ def chunks(items, size=None):
     return [items[i:i + size] for i in range(0, len(items), size)]
 
 
-def unit_steps(units):
-    """Workunits (lists of job ids) in order, grouped so no group holds more than STEP_IDS ids.
-    A unit is never split: JOB_UNITS keeps each bundle whole."""
+def unit_steps(units, most=None):
+    """Workunits (lists of job ids) in order, grouped so no group holds more than `most` ids
+    (STEP_IDS by default). A unit is never split: JOB_UNITS keeps each bundle whole."""
+    most = STEP_IDS if most is None else most
     groups, current, size = [], [], 0
     for unit in units:
-        if current and size + len(unit) > STEP_IDS:
+        if current and size + len(unit) > most:
             groups.append(current)
             current, size = [], 0
         current.append(unit)
@@ -1120,7 +1121,7 @@ class Admission:
 class Transport:
     def __init__(self, config, directory, *, status_url=None, status_file=None,
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
-                 export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
+                 export_together=False, wide_submit=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
                  step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False):
         self.config = config
@@ -1203,6 +1204,13 @@ class Transport:
         require(not export_together or (batch_export and config.get("source") == "queue"),
                 "export_together needs batch_export and a queue plan")
         self.export_together = export_together
+        # Bundle submit steps of up to WIDE_STEP_IDS ids (#2387). Each submit-remote execution
+        # pays its ssh, podman start and the bridge's search of the download tree for new files
+        # (17 s for 340,000 files, 8 Dec 2026) whatever it submits: 35 s per 100 pages measured,
+        # ten executions for a 1,000-page refill. Needs a server image whose JOB_UNITS takes
+        # WIDE_STEP_IDS ids; an older one refuses the step and submits nothing.
+        require(not wide_submit or batch_submit, "wide_submit needs batch_submit")
+        self.wide_submit = wide_submit
         # List and fetch journals over the storage REST API, not one az process per list or file
         # (--rest-journals): a list of the dispatch prefix costs az half a minute of CPU.
         self.rest_journals = rest_journals
@@ -2440,7 +2448,8 @@ class Transport:
             return
         if units and any(len(unit) > 1 for unit in units):
             url = self.handoff_url
-            groups = unit_steps(units) if self.batch_submit else [[unit] for unit in units]
+            most = WIDE_STEP_IDS if self.wide_submit else STEP_IDS
+            groups = unit_steps(units, most) if self.batch_submit else [[unit] for unit in units]
             for group in groups:
                 self.step("bridge", "submit-remote",
                           JOB_UNITS=",".join("+".join(unit) for unit in group),
@@ -6730,6 +6739,9 @@ def run_main(argv=None):
                         help="optional local file with server_status.php?xml=1 or structured status")
     parser.add_argument("--batch-submit", action="store_true",
                         help="submit a tick's jobs in one bridge execution (needs a bridge image whose submit-remote takes JOB_IDS)")
+    parser.add_argument("--wide-submit", action="store_true",
+                        help="with --batch-submit, submit OCR bundles in steps of up to 500 job ids instead of 100 "
+                             "(needs a server image whose submit-remote takes 500 ids in JOB_UNITS)")
     parser.add_argument("--batch-spool-out", action="store_true",
                         help="spool out a tick's results in one bridge execution (needs spool-out with HANDOFF_SPOOLS)")
     parser.add_argument("--batch-collect", action="store_true",
@@ -6877,6 +6889,7 @@ def run_main(argv=None):
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
         require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
                 "--export-together needs --batch-export and a queue plan")
+        require(not args.wide_submit or args.batch_submit, "--wide-submit needs --batch-submit")
         surya = config.get("app") == SURYA_APP_NAME
         require(not args.local_lock or (config.get("step_command") and not surya
                                         and set(args.onprem_handoff) == set(ONPREM_HANDOFF)),
@@ -6966,7 +6979,7 @@ def run_main(argv=None):
                 status_url=args.server_status_url, status_file=args.server_status_file,
                 batch_submit=args.batch_submit, batch_spool_out=args.batch_spool_out,
                 batch_collect=args.batch_collect, batch_export=args.batch_export,
-                export_together=args.export_together,
+                export_together=args.export_together, wide_submit=args.wide_submit,
                 onprem_handoff=tuple(args.onprem_handoff), rest_journals=args.rest_journals,
                 collect_parallel=args.collect_parallel, timings=timings,
                 skip_truncated=args.skip_truncated_scans,

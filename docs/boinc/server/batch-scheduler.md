@@ -347,6 +347,7 @@ Moving `/opt/usnm` deploys the controller (`boinc/scripts/batch_scheduler.py`, `
 Runtime flags (no hash change) put a tick's pages in one execution per step instead of one per page (an Azure Container Apps execution cost 1 to 2 minutes, about 40 minutes per 10-page tick, 20 October 2026; on-prem steps start none):
 
 - `--batch-submit`: `submit-remote` with `JOB_IDS=<id>,...`; stops at the first failing job, reconciled next tick before any other submission.
+- `--wide-submit` (with `--batch-submit`; #2387): OCR bundle steps take up to 500 job ids in `JOB_UNITS` instead of 100. Each execution pays its ssh, container start and the bridge's search of the download tree for new files whatever it submits (35 s per 100 pages on 8 Dec 2026, ten executions for a 1,000-page refill). Set it only once the BOINC host's server image takes 500 ids: an older image refuses the step with `JOB_UNITS holds at most 100 ids` and submits nothing, and the tick fails until the flag is removed.
 - `--batch-spool-out`: `spool-out` with `HANDOFF_SPOOLS=<id>=<spool>,...`.
 - `--batch-collect`: hand-off `collect` with `JOB_IDS=<id>,...`.
 - `--collect-parallel N`: with `--batch-collect`, N jobs at once (`COLLECT_PARALLEL`, 1 to 8, default 1, #1447; serial is about 2.5 s a job), sharing one token cache ([boinc-onprem.md](onprem.md#hand-off-steps-on-prem)). Needs an image and host `usnm-boinc-step` that allow it.

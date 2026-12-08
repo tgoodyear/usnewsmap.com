@@ -162,7 +162,7 @@
 #                               $SHARE_DIR/gold/trust.json admits the host for the job's scope and
 #                               native digest; stops at the first failure, as JOB_IDS does. One job
 #                               alone takes JOB_ID and NATIVE_TARGET_HOST=<host>.
-#                               JOB_UNITS=<id>[+<id>...][,...] (up to 100 ids, up to 32 a unit)
+#                               JOB_UNITS=<id>[+<id>...][,...] (up to 500 ids, up to 32 a unit)
 #                               submits each +-joined group as one OCR bundle workunit (#1059,
 #                               docs/boinc/apps/ocr-bundles.md), pinned to BUNDLE_APP_VERSION (the
 #                               usnm_ocr version_num whose worker reads bundles; required). A
@@ -306,7 +306,9 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${JOB_IDS:-}" ] || fail "set one of JOB_ID, JOB_IDS or JOB_UNITS"
   unit_re='[0-9a-f]{64}(\+[0-9a-f]{64}){0,31}'
   [[ $JOB_UNITS =~ ^$unit_re(,$unit_re)*$ ]] || fail "JOB_UNITS is <id>[+<id>...][,...], up to 32 ids a unit"
-  [ "$(tr ',+' '\n' <<< "$JOB_UNITS" | wc -l)" -le 100 ] || fail "JOB_UNITS holds at most 100 ids"
+  # 500 since 8 Dec 2026 (#2387, the controller's --wide-submit): each execution searches the
+  # download tree for new files once, whatever it submits.
+  [ "$(tr ',+' '\n' <<< "$JOB_UNITS" | wc -l)" -le 500 ] || fail "JOB_UNITS holds at most 500 ids"
   [[ ${BUNDLE_APP_VERSION:-} =~ ^[1-9][0-9]{0,8}$ ]] || fail "BUNDLE_APP_VERSION is the usnm_ocr version_num whose worker reads bundles"
   validate_handoff_location
   : "${HANDOFF_DIR:?}"

@@ -8084,6 +8084,25 @@ class StepChunkingTests(unittest.TestCase):
         self.assertEqual(batch.unit_steps([ids[:60], ids[60:110], ids[110:]]),
                          [[ids[:60]], [ids[60:110], ids[110:]]])
 
+    def test_wide_submit_takes_up_to_wide_step_ids_a_step(self):
+        ids = self.ids(1000)
+        units = [ids[i:i + 10] for i in range(0, 1000, 10)]
+        cfg = dict(queue_config(), pages_per_unit={"ocr-bulk": 10}, bundle_app_version=106)
+        counts = {}
+        for wide in (False, True):
+            t = batch.Transport(cfg, Path("."), batch_submit=True, wide_submit=wide)
+            sent = self.steps(t, lambda: t.submit_batch(ids, units))
+            groups = [v["JOB_UNITS"].split(",") for _, _, v in sent]
+            self.assertTrue(all(len(u.split("+")) == 10 for g in groups for u in g))
+            self.assertEqual([u for g in groups for u in g], ["+".join(u) for u in units])
+            counts[wide] = [len(g) for g in groups]
+        self.assertEqual(counts, {False: [10] * 10, True: [50, 50]})
+        # A unit that would pass the step's limit starts the next step whole.
+        self.assertEqual(batch.unit_steps([ids[:300], ids[300:520], ids[520:]], batch.WIDE_STEP_IDS),
+                         [[ids[:300]], [ids[300:520]], [ids[520:]]])
+        with self.assertRaisesRegex(ValueError, "wide_submit needs batch_submit"):
+            batch.Transport(cfg, Path("."), wide_submit=True)
+
     def test_claim_and_export_steps_take_up_to_wide_step_ids(self):
         # 29 Nov: each step's ssh, podman and start-up cost 15-20 s whatever it took, so claim and
         # export take WIDE_STEP_IDS (500) a step; the other steps keep STEP_IDS.
