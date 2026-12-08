@@ -1870,6 +1870,28 @@ async fn unreadable_held_lists_hold_back_only_timed_out_retries() {
 }
 
 #[tokio::test]
+async fn the_log_names_how_the_held_lists_were_read() {
+    use super::seed::Settled;
+    let fx = fixture().await;
+    // No hand-off store: nothing is read, which the log tells apart from an empty list.
+    assert_eq!(Settled::load(None).await.lists(), "off");
+    let handoff = open(&fx.dir, "handoff");
+    assert_eq!(Settled::load(Some(handoff.as_ref())).await.lists(), "read");
+    handoff
+        .put_new(
+            &format!("{}broken.0000.json", crate::held_pages::HELD_PAGES_PREFIX),
+            b"not json".to_vec(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        Settled::load(Some(handoff.as_ref())).await.lists(),
+        "unreadable"
+    );
+}
+
+#[tokio::test]
 async fn no_held_lists_behaves_as_without_a_hand_off() {
     let fx = fixture().await;
     settled_fixture(&fx).await;
