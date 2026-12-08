@@ -28,7 +28,9 @@ import xml.etree.ElementTree as ET
 from feed_status import APP_NAMES, MAX_AGE, NO_PROVEN_CLIENTS, NO_SUCCESS_S, TICK_FAILURE_SAME_S, atomic_json
 
 MAX_BYTES = 8 * 1024 * 1024
-MAX_ROWS = 8000
+# Unsent workunits in the server inventory. The queue is kept near 10,000 jobs (workunits), so
+# the limit that suited a queue of a few hundred stopped the monitor below the target.
+MAX_UNIT_ROWS = 24000
 MAX_MATCH_EDGES = 100000
 MAX_PROFILE_CHECKS = 1000000
 TIMEOUT = 15
@@ -626,7 +628,7 @@ def valid(document, now, kind):
                     or type(prefs.get("fallback", False)) is not bool):
                 raise ValueError("invalid host preferences")
         if (not isinstance(document["units"], list) or not isinstance(document["versions"], list)
-                or len(document["units"]) > MAX_ROWS or len(document["versions"]) > 256
+                or len(document["units"]) > MAX_UNIT_ROWS or len(document["versions"]) > 256
                 or any(not isinstance(row, dict) for row in document["units"] + document["versions"])):
             raise ValueError("inventory limit")
         for unit in document["units"]:
@@ -776,13 +778,13 @@ require_once 'boinc_db.inc';
 BoincDb::get_aux(1);
 $db = BoincDb::$instance;
 if (!$db) throw new Exception('database_unavailable');
-function rows($sql) {
+function rows($sql, $limit = 8000) {
     global $db;
     $r = $db->do_query($sql);
     if (!$r) throw new Exception(feed_db_code(method_exists($db, 'base_errno') ? $db->base_errno() : 0));
     $out = [];
     while ($row = $r->fetch_assoc()) {
-        if (count($out) >= 8000) throw new Exception('database_row_limit');
+        if (count($out) >= $limit) throw new Exception('database_row_limit');
         $out[] = $row;
     }
     return $out;
@@ -802,6 +804,8 @@ $preferences = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h.id,h.venue,u.proje
 // assignment has no index on workunitid, so its rows are counted in one pass and joined. A
 // subquery per unsent workunit read the whole table each time and passed 5 s at about 3,600
 // unsent workunits and 11,000 assignments (8 Dec 2026).
+// The join read 4,175 unsent workunits and 11,049 assignments in 0.05 s on the production
+// database (three runs, 8 Dec 2026), so the 24,000-row ceiling is far inside the 5 s limit.
 $units = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,w.id,w.batch,
     w.app_version_num,w.hr_class,w.rsc_memory_bound,w.rsc_disk_bound,
     COUNT(*) AS unsent,
@@ -814,7 +818,7 @@ $units = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,w.id,w.batch
     WHERE a.name IN ('usnm_ocr','usnm_qwen') AND r.server_state=2
         AND r.hostid=0 AND r.sent_time=0 AND r.outcome=0
         AND w.canonical_resultid=0 AND w.error_mask=0
-    GROUP BY w.id LIMIT 8001");
+    GROUP BY w.id LIMIT 24001", 24000);
 $db->do_query('ROLLBACK');
 if ($feed_config_before !== feed_config()) throw new Exception('config_changed');
 echo json_encode(['apps'=>$apps,'versions'=>$versions,'units'=>$units,'preferences'=>$preferences], JSON_THROW_ON_ERROR);
@@ -2146,6 +2150,27 @@ def cpu_work_ruled_out(host, app, database):
     return True
 
 
+def distinct_stock(units, prepared):
+    """The unsent units the match needs. Two units that no host and version can tell apart (same
+    application, pin, bounds, hosts already holding a replica, and the same side of every profile's
+    workunit and batch range) are interchangeable, and a match fills each idle slot once, so as
+    many of each kind as there are slots give the same maximum as all of them. A queue of 10,000
+    workunits is then a few kinds, and the candidate budgets are spent on hosts, not on copies."""
+    total = sum(sum(capacities.values()) for _, _, capacities in prepared)
+    ranges = sorted({tuple(bounds[:4]) for _, profiles, _ in prepared for _, bounds in profiles})
+    kinds, stock = {}, []
+    for unit in units:
+        kind = (unit["app"], unit["app_version_num"], bool(unit["assignments"]), bool(unit["hr_class"]),
+                unit["rsc_memory_bound"], unit["rsc_disk_bound"], min(unit["unsent"], total),
+                frozenset(unit["hosts"]),
+                tuple(lo <= unit["id"] <= hi and first <= unit["batch"] <= last
+                      for lo, hi, first, last in ranges))
+        kinds[kind] = kinds.get(kind, 0) + 1
+        if kinds[kind] <= total:
+            stock.append(unit)
+    return stock
+
+
 def supply(database, hosts, resource, resource_usage=None):
     """Maximum matching: a replica and a host/workunit pair can each be used once.
 
@@ -2218,6 +2243,7 @@ def supply(database, hosts, resource, resource_usage=None):
         host_costs[host["host_id"]] = {"cpu": next(iter(demands)) if len(demands) == 1 else None}
         prepared.append((host, profiles, capacities))
     # No stock-dependent branch can bypass the host/profile validation above.
+    stock = distinct_stock(database["units"], prepared)
     slots, candidates = [], {}
     edges, profile_checks = 0, 0
     for host, profiles, capacities in prepared:
@@ -2228,7 +2254,7 @@ def supply(database, hosts, resource, resource_usage=None):
                 slot = (host["host_id"], device, n)
                 slots.append(slot)
                 candidates[slot] = {}
-                for unit in database["units"]:
+                for unit in stock:
                     demands = []
                     for v, bounds in profiles:
                         if (v["gpu"] or "cpu") != device:
@@ -2279,7 +2305,7 @@ def supply(database, hosts, resource, resource_usage=None):
             pair = ("pair", slot[0], uid)
             edge(slot, pair, 1)
             edge(pair, ("unit", uid), 1)
-    for unit in database["units"]:
+    for unit in stock:
         edge(("unit", unit["id"]), "sink", unit["unsent"])
     flow = 0
     while slots:
