@@ -148,6 +148,72 @@ class OnpremStep(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("must use /lake-state/curated", done.stderr)
 
+    def test_native_retry_submission_reads_the_local_curated_store(self):
+        root = Path(self.conf.name).resolve()
+        lake = root / "lake"
+        lake.mkdir(mode=0o700)
+        (lake / "curated").mkdir()
+        binaries = root / "bin"
+        binaries.mkdir()
+        for name, body in (("flock", "exit 0"), ("podman", "printf '%s\\n' \"$@\"")):
+            path = binaries / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+        env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+               "USNM_BOINC_CONF": str(root), "USNM_BOINC_STEP_RUN": str(root),
+               "USNM_BOINC_LAKE_ROOT": str(lake)}
+        unit = "NATIVE_UNITS=" + "a" * 64 + "=10"
+        mount = f"{lake}/curated:/lake-state/curated:ro"
+
+        def invoke(*variables, step="submit-remote"):
+            argv = ["bash", str(SCRIPT), "--env", "prod", "--target", "bridge", "--step", step,
+                    "--wait-mins", "1"]
+            for variable in variables:
+                argv += ["--var", variable]
+            return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=10)
+
+        done = invoke(unit, "COSMOS_ENDPOINT=https://example.documents.azure.com:443/",
+                      "CURATED_URL=/lake-state/curated")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(mount, done.stdout)
+        # A controller's submission, and a store in Azure, mount nothing.
+        done = invoke(unit)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("/lake-state/", done.stdout)
+        done = invoke(unit, "CURATED_URL=https://lake.blob.core.windows.net/curated")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("/lake-state/", done.stdout)
+        # The host's own setting does the same, for a controller's submission too.
+        (root / "bridge.env").write_text("KEY_VAULT_NAME=kv\nCURATED_URL=/lake-state/curated\n")
+        done = invoke(unit)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.count(mount), 1)
+        (root / "bridge.env").write_text("KEY_VAULT_NAME=kv\nDB_HOST=usnm-boinc-mysql\n")
+        # Another step never gets the store.
+        done = invoke("CURATED_URL=/lake-state/curated", step="batch-inventory")
+        self.assertNotIn(mount, done.stdout)
+        # Any other local path, an open root or a symlinked store is refused.
+        done = invoke(unit, "CURATED_URL=/etc")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("must use /lake-state/curated", done.stderr)
+        lake.chmod(0o755)
+        done = invoke(unit, "CURATED_URL=/lake-state/curated")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("mode 0700", done.stderr)
+        lake.chmod(0o700)
+        (lake / "curated").rmdir()
+        (lake / "elsewhere").mkdir()
+        (lake / "curated").symlink_to(lake / "elsewhere")
+        done = invoke(unit, "CURATED_URL=/lake-state/curated")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("without symlinks", done.stderr)
+
+    def test_curated_store_is_not_an_ssh_input(self):
+        done = self.run_step(ssh="--env prod --target bridge --step submit-remote --what-if --var NATIVE_UNITS="
+                             + "a" * 64 + "=10 --var CURATED_URL=/lake-state/curated")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("CURATED_URL is not a controller bridge-step input", done.stderr)
+
     def test_ssh_takes_only_controller_inputs(self):
         ok = self.run_step(ssh="usnm-boinc-step --env prod --target bridge --step spool-out "
                                "--var JOB_ID=" + "b" * 64 + " --var HANDOFF_SPOOL=/project/x --what-if")

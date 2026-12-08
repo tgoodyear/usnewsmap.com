@@ -186,6 +186,11 @@ Pass `--curated-url` and exactly one of `--state-file` or `--cosmos` again on
 submission. For both `submit` and `submit-remote`, the on-prem bridge forwards
 host-owned `COSMOS_ENDPOINT` and `CURATED_URL` from `bridge.env`; configure its
 existing identity with the native lock/ledger permissions before activation.
+An operator running the step as root on the host may pass the two with `--var`
+instead. When the curated store is the local one (`/lake-state/curated`), the
+step mounts it read-only for `submit` and `submit-remote`; without the mount the
+ledger reads as empty and the submission stops with `retry submission no longer
+owns the exact outstanding reservation`, before any workunit is created.
 Submission holds the native lease while revalidating the exact outstanding
 child, verifying the signed worker, and crossing the write-ahead/create-work
 boundary. A replaced or settled child is refused without submission.
