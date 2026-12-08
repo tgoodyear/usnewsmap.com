@@ -12,8 +12,11 @@ use usnm_state::state::{LockHeld, RunBatch, State};
 use usnm_store::ObjectStore;
 
 /// How long claim and export wait for another holder of `ocr-sync` before
-/// failing. The hourly `ocr-sync` pass holds it for under a minute (#1133).
-const HELD_WAIT_MAX: Duration = Duration::from_secs(120);
+/// failing. The hourly `ocr-sync` pass held it for under a minute when the
+/// wait was set at two minutes (#1133); on 7 December 2026 most passes held
+/// it for one to six minutes, and an export that gave up fell back to one
+/// run per batch, which took longer than the pass did (#2387).
+const HELD_WAIT_MAX: Duration = Duration::from_secs(900);
 /// How often they try again while they wait.
 const HELD_WAIT_POLL: Duration = Duration::from_secs(10);
 
@@ -448,7 +451,7 @@ pub struct Held {
 }
 
 impl Held {
-    /// Waits up to two minutes while another owner holds the lock.
+    /// Waits up to [`HELD_WAIT_MAX`] while another owner holds the lock.
     pub async fn take(state: &State) -> anyhow::Result<Self> {
         let owner = usnm_state::owner_id();
         let lease = take_waiting(state, &owner).await?;
