@@ -397,7 +397,7 @@ class OnpremStep(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no --image or --var", done.stderr)
 
-    def archive(self, root, members, batch="0016", wait="5"):
+    def archive(self, root, members, batch="0016", wait="5", lock_wait=None):
         """Run --target archive over ssh with a tar of `members` ((name, bytes) pairs) on stdin."""
         import io
         import tarfile
@@ -412,9 +412,20 @@ class OnpremStep(unittest.TestCase):
                "USNM_BOINC_ARCHIVE_HANDOFF_DIR": str(root / "handoff"),
                "USNM_BOINC_ARCHIVE_RESULTS": str(root / "results"),
                "SSH_ORIGINAL_COMMAND": "--env prod --target archive --step bridge "
-                                       f"--var ARCHIVE_BATCH={batch} --wait-mins {wait}"}
+                                       f"--var ARCHIVE_BATCH={batch} "
+                                       + (f"--var ARCHIVE_LOCK_WAIT_MINS={lock_wait} " if lock_wait else "")
+                                       + f"--wait-mins {wait}"}
         return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue(),
                               capture_output=True, timeout=60)
+
+    def archive_lock_wait(self, root, *extra):
+        """Run --target archive --step lock-wait over ssh, with nothing on stdin."""
+        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": self.conf.name,
+               "USNM_BOINC_ARCHIVE_ROOT": str(root / "archive"), "USNM_BOINC_STEP_RUN": str(root),
+               "USNM_BOINC_ARCHIVE_HANDOFF_DIR": str(root / "handoff"),
+               "SSH_ORIGINAL_COMMAND": " ".join(("--env prod --target archive --step lock-wait", *extra))}
+        return subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=60)
 
     def archive_root(self, d):
         """A scratch archive root whose archive_history.py logs its arguments and prints a receipt."""
@@ -451,6 +462,43 @@ class OnpremStep(unittest.TestCase):
             done = self.archive(root, self.batch_files())
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(len((root / "archive/archive_history.py.log").read_text().splitlines()), 4)
+
+    def test_archive_bridge_passes_the_lock_wait_to_the_apply_only(self):
+        # #2118: under the controller's pause the wait for the step locks is kept short.
+        with tempfile.TemporaryDirectory() as d:
+            root = self.archive_root(d)
+            done = self.archive(root, self.batch_files(), lock_wait="5")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            batch = root / "archive/batches/0016"
+            calls = (root / "archive/archive_history.py.log").read_text().splitlines()
+            common = f"bridge --batch-dir {batch} --handoff-dir {root / 'handoff'} --results {root / 'results'}"
+            self.assertEqual(calls, [common, common + " --apply --confirm-controller-paused --lock-wait-mins 5"])
+
+    def test_archive_lock_wait_runs_the_tools_bridge_locks_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = self.archive_root(d)
+            log = root / "archive/archive_history.py.log"
+            done = self.archive_lock_wait(root, "--wait-mins 5")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text().splitlines(), [f"bridge-locks --handoff-dir {root / 'handoff'}"])
+            done = self.archive_lock_wait(root, "--var ARCHIVE_LOCK_WAIT_MINS=20", "--wait-mins 21")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text().splitlines()[-1],
+                             f"bridge-locks --handoff-dir {root / 'handoff'} --lock-wait-mins 20")
+            # Nothing is received and no batch directory is made.
+            self.assertFalse((root / "archive/batches").exists())
+            # The tool's refusal (the locks stayed held, or a tool without the step) fails the step.
+            (root / "archive/archive_history.py").write_text("import sys\nsys.exit(1)\n")
+            done = self.archive_lock_wait(root, "--wait-mins 5")
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("were not free in time", done.stderr)
+            for extra, why in ((("--var ARCHIVE_BATCH=0016", "--wait-mins 5"), "ARCHIVE_LOCK_WAIT_MINS=<N>"),
+                               (("--var ARCHIVE_LOCK_WAIT_MINS=x", "--wait-mins 5"), "ARCHIVE_LOCK_WAIT_MINS=<N>"),
+                               ((), "--wait-mins is required")):
+                with self.subTest(extra=extra):
+                    done = self.archive_lock_wait(root, *extra)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(why, done.stderr)
 
     def test_archive_bridge_done_batch_prints_its_receipt_and_runs_nothing(self):
         import hashlib
@@ -499,7 +547,13 @@ class OnpremStep(unittest.TestCase):
                 ("--env prod --target archive --step bridge --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=16 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
                 ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 --var JOB_ID=x --wait-mins 5",
-                 "ARCHIVE_BATCH=<NNNN>")):
+                 "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_LOCK_WAIT_MINS=5 "
+                 "--var ARCHIVE_BATCH=0016 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
+                 "--var ARCHIVE_LOCK_WAIT_MINS=5 --var ARCHIVE_LOCK_WAIT_MINS=6 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>"),
+                ("--env prod --target archive --step bridge --var ARCHIVE_BATCH=0016 "
+                 "--var ARCHIVE_LOCK_WAIT_MINS=-1 --wait-mins 5", "ARCHIVE_BATCH=<NNNN>")):
             with self.subTest(command=command):
                 done = self.run_step(ssh=command)
                 self.assertNotEqual(done.returncode, 0)

@@ -33,8 +33,29 @@
 #                   [--min-age-hours N] [--max-batches N] [--wait-mins N] [--tool FILE]
 #                   [--check-state-dir DIR]... [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
-#                   [--max-pause-mins N]
+#                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
 #                   [--skip-if-busy] [--skip-if-idle]
+#
+# --bridge-lock-wait-mins N (#2118; default 0, off; 1 to 30) moves the wait for the BOINC host's
+# bridge step locks out of the pause. The bridge step takes the host's step lock, which a Qwen
+# ship or a quality collect holds for minutes, and waits for it for up to 30 minutes
+# (archive_history.py bridge --lock-wait-mins) with the controller's timer stopped: on 23 Nov
+# 2026 the main plan's timer was off that way from 01:48 UTC until the run was stopped at 02:07.
+# With N set, each
+# time the run is about to pause a ticking controller (at its start and after each --gap-mins
+# gap) it first asks the BOINC host, with the controller still ticking, to wait until those
+# locks are free: `usnm-boinc-step --target archive --step lock-wait`, for up to 30 minutes, or
+# what is left of --wait-mins and --max-minutes if that is less (the wait counts toward
+# --max-minutes). Only then does it pause, and each bridge step under the pause waits at most N
+# minutes for the locks (ARCHIVE_LOCK_WAIT_MINS=N). Without --gap-mins only the first pause has
+# such a wait before it. The locks are free only at the moment the host answers: a batch's
+# dispatch runs between that and its bridge step, so a ship can still take the step lock first,
+# and N is the most the pause then waits for it. A bridge step refused after N minutes fails the
+# run as any failed bridge does: the controller is started again and the next run bridges that
+# batch first, right after its own wait outside the pause. If the host's locks stay held for
+# the whole wait outside the pause, or the host's step script or installed archive tool does not
+# know the step, the run fails before anything is paused: update the BOINC host's step script
+# and archive tool before setting this.
 #
 # --lock-wait-mins N (#2052; default 30, 0 = fail at once) is how long the run waits for another
 # archive's locks before it gives up. Six archive units (the main plan's and the native plans')
@@ -137,7 +158,10 @@ STATE_DIR=/var/lib/usnm-priority-controller
 ARCHIVE=/srv/usnm-archive
 PAGES=1000 MIN_AGE=1 MAX_BATCHES=10 WAIT_MINS=60 GAP_MINS=0 MAX_MINUTES=0
 PRE_TICK=false BATCH_MINS=10 LOCK_WAIT_MINS=30 SKIP_IF_BUSY=false MAX_PAUSE_MINS=0
-SKIP_IF_IDLE=false
+SKIP_IF_IDLE=false BRIDGE_LOCK_WAIT_MINS=0
+# The most a wait outside the pause for the BOINC host's bridge step locks may take, in minutes
+# (--bridge-lock-wait-mins): the archive tool's own default for the bridge step.
+HOST_LOCK_WAIT_MAX_MINS=30
 # The most the --skip-if-idle dry run may take, in seconds (the variable is for tests).
 IDLE_CHECK_SECS=${USNM_HELD_ARCHIVE_IDLE_CHECK_SECS:-600}
 MIN_BATCH_PAGES=25 FIRST_BATCH_PAGES=100
@@ -167,6 +191,7 @@ while [ $# -gt 0 ]; do
     --skip-if-idle) SKIP_IF_IDLE=true; shift ;;
     --lock-wait-mins) [ $# -ge 2 ] || usage; LOCK_WAIT_MINS=$2; shift 2 ;;
     --max-pause-mins) [ $# -ge 2 ] || usage; MAX_PAUSE_MINS=$2; shift 2 ;;
+    --bridge-lock-wait-mins) [ $# -ge 2 ] || usage; BRIDGE_LOCK_WAIT_MINS=$2; shift 2 ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
@@ -180,9 +205,12 @@ if [ ${#CHECK_DIRS[@]} -eq 0 ]; then
 fi
 CHECKS=()
 for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
-for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS"; do
-  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins and --max-pause-mins are numbers"
+for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
+  [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
 done
+# Base 10, so a leading zero is not read as octal.
+BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
+[ "$BRIDGE_LOCK_WAIT_MINS" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || die "--bridge-lock-wait-mins is at most $HOST_LOCK_WAIT_MAX_MINS"
 # Without a gap the controller stays paused from one batch to the next, so a shorter batch frees nothing.
 [ "$MAX_PAUSE_MINS" -eq 0 ] || [ "$GAP_MINS" -ge 1 ] || die "--max-pause-mins needs --gap-mins"
 [ "$MAX_BATCHES" -ge 1 ] && [ "$WAIT_MINS" -ge 1 ] || die "--max-batches and --wait-mins are at least 1"
@@ -312,17 +340,6 @@ print(json.dumps({"event": "boinc_held_archive", "batches": [], "pages": 0, "hel
     $idle || echo "warning: the --skip-if-idle dry run failed or timed out; running as without it" >&2
   fi
 fi
-exec 9> "$LOCK"
-take_lock 9
-unmark_queued
-trap - TERM INT
-rm -f "$GAP_FILE"
-if $LOCK_WAITED; then
-  printf '{"event": "boinc_held_archive_lock_wait", "waiting": false, "waited_seconds": %s}\n' "$((SECONDS - LOCK_WAIT_START))"
-fi
-# The --max-minutes budget counts from here: time queued behind another archive is not the run's.
-if $LOCK_WAITED; then SECONDS=$LOCK_WAIT_START; fi
-
 # The controller's step command (ssh to the BOINC host with its forced command) and environment.
 mapfile -t STEP < <(python3 -c '
 import json, sys
@@ -334,6 +351,63 @@ for a in c["step_command"]:
 ENV_NAME=${STEP[0]:-}
 STEP=("${STEP[@]:1}")
 [ -n "$ENV_NAME" ] && [ ${#STEP[@]} -ge 1 ] || die "no env or step_command in $CONFIG"
+
+# The most a wait may take, in seconds: --wait-mins, or under --max-minutes what is left of the
+# run's budget (never negative: once it is spent, nothing is waited for).
+wait_secs() {
+  local left=$((WAIT_MINS * 60))
+  if [ "$MAX_MINUTES" -ne 0 ]; then
+    local budget=$((MAX_MINUTES * 60 - SECONDS))
+    [ "$budget" -ge 0 ] || budget=0
+    [ "$budget" -ge "$left" ] || left=$budget
+  fi
+  echo "$left"
+}
+# --bridge-lock-wait-mins (#2118): asks the BOINC host to wait until the locks its bridge step
+# takes are free, with the controller still running; the caller pauses right after. $1 is the most
+# the wait may take, in seconds: whole minutes are used, at least 1 and at most 30. The step's own
+# allowance is a minute more, so a wait that runs out is the tool's refusal, not a kill. In the
+# background, so a stop reaches it: on_lock_wait_stop (before the first pause) and on_stop (later)
+# both end it. HOST_LOCK_WAITED is how long the last one took, in seconds.
+child=""
+HOST_LOCK_WAITED=0
+host_lock_wait() {
+  [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] || return 0
+  local mins=$(($1 / 60)) status=0 started=$SECONDS
+  [ "$mins" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || mins=$HOST_LOCK_WAIT_MAX_MINS
+  [ "$mins" -ge 1 ] || mins=1
+  "${STEP[@]}" --env "$ENV_NAME" --target archive --step lock-wait --var "ARCHIVE_LOCK_WAIT_MINS=$mins" \
+    --wait-mins $((mins + 1)) < /dev/null > /dev/null &
+  LOCK_WAITER=$!
+  child=$LOCK_WAITER
+  wait "$child" || status=$?
+  LOCK_WAITER=""
+  child=""
+  HOST_LOCK_WAITED=$((SECONDS - started))
+  printf '{"event": "boinc_held_archive_bridge_lock_wait", "free": %s, "waited_seconds": %s, "wait_mins": %s}\n' \
+    "$([ "$status" -eq 0 ] && echo true || echo false)" "$HOST_LOCK_WAITED" "$mins"
+  [ "$status" -eq 0 ] ||
+    die "the BOINC host's bridge step locks were not free after $mins minutes (or its step script or archive tool has no lock-wait step); nothing was paused for it"
+}
+# Before the first pause. The run is only queued meanwhile, so other plans' ticks don't skip for
+# it. Not when an operator has paused the controller: the run then ends below without a batch.
+if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] && [ "$(systemctl is-active "$UNIT.timer" || true)" = active ]; then
+  [ -n "$QUEUED_MARKER" ] || mark_queued
+  host_lock_wait "$(wait_secs)"
+  # Not part of --lock-wait-mins: the archive lock keeps its whole wait. It stays in the
+  # --max-minutes budget (below, a queued run's budget starts at LOCK_WAIT_START).
+  LOCK_WAIT_START=$((LOCK_WAIT_START + HOST_LOCK_WAITED))
+fi
+exec 9> "$LOCK"
+take_lock 9
+unmark_queued
+trap - TERM INT
+rm -f "$GAP_FILE"
+if $LOCK_WAITED; then
+  printf '{"event": "boinc_held_archive_lock_wait", "waiting": false, "waited_seconds": %s}\n' "$((SECONDS - LOCK_WAIT_START))"
+fi
+# The --max-minutes budget counts from here: time queued behind another archive is not the run's.
+if $LOCK_WAITED; then SECONDS=$LOCK_WAIT_START; fi
 
 timer=$(systemctl is-active "$UNIT.timer" || true)
 if [ "$timer" != active ] && [ "$UNIT" != "$LEGACY_UNIT" ] &&
@@ -367,7 +441,6 @@ resume() {
 # On a stop (systemd sends SIGTERM to this script only, KillMode=mixed), the archive tool gets
 # SIGTERM, raised in it as KeyboardInterrupt, and is waited for: it then leaves its step resumable and releases the controller's
 # blob lease (archive_history.py's leased()) before the controller starts again.
-child=""
 on_stop() {
   if [ -n "$child" ]; then
     # The job and what it runs (the tool's wrapper, or the bridge's tar and ssh).
@@ -384,17 +457,6 @@ trap on_stop TERM INT
 # tick waits on the lock for the moment this run ends. flock runs as a waited-for child so a
 # stop during the wait reaches on_stop at once (bash defers traps until a foreground command
 # ends); the lock belongs to fd 8's open file, so it stays held after the child exits.
-# The most a wait may take, in seconds: --wait-mins, or under --max-minutes what is left of the
-# run's budget (never negative: once it is spent, nothing is waited for).
-wait_secs() {
-  local left=$((WAIT_MINS * 60))
-  if [ "$MAX_MINUTES" -ne 0 ]; then
-    local budget=$((MAX_MINUTES * 60 - SECONDS))
-    [ "$budget" -ge 0 ] || budget=0
-    [ "$budget" -ge "$left" ] || left=$budget
-  fi
-  echo "$left"
-}
 pause_controller() {
   systemctl stop "$UNIT.timer"
   local allowed
@@ -498,6 +560,8 @@ gap() {
   # The tick start_controller began is the one before the batch when it ended in the gap; one
   # still running, or none, is joined or run by pre_batch_tick (a second would be a whole extra run).
   ! $PRE_TICK || $ticked || pre_batch_tick
+  # --bridge-lock-wait-mins: the controller is running here, so the host's locks are waited for now.
+  host_lock_wait "$(wait_secs)"
   flock -w 60 9 || die "the archive lock is held by another process after the gap"
   rm -f "$GAP_FILE"
   pause_controller
@@ -522,12 +586,16 @@ bridge() {
   local n=$1 dir=$ARCHIVE/batches/$1 out
   local status=0
   out=$(mktemp)
+  # --bridge-lock-wait-mins: under the pause the step waits this long for its locks, not the
+  # tool's 30 minutes. Without it the step's arguments are what they always were.
+  local lock_wait=()
+  [ "$BRIDGE_LOCK_WAIT_MINS" -eq 0 ] || lock_wait=(--var "ARCHIVE_LOCK_WAIT_MINS=$BRIDGE_LOCK_WAIT_MINS")
   # In the background too, so a stop ends the ssh at once (the BOINC host's bridge step
   # resumes on the next run) and the controller is started again within the stop grace.
   {
     tar -C "$dir" -cf - manifest.json receipts/dispatch.json |
       "${STEP[@]}" --env "$ENV_NAME" --target archive --step bridge --var "ARCHIVE_BATCH=$n" \
-        --wait-mins "$WAIT_MINS" > "$out"
+        ${lock_wait[@]+"${lock_wait[@]}"} --wait-mins "$WAIT_MINS" > "$out"
   } &
   child=$!
   wait "$child" || status=$?

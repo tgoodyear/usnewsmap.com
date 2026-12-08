@@ -1264,6 +1264,53 @@ class LockWaitTests(unittest.TestCase):
                 self.fail("took a held lock")
         self.assertGreaterEqual(time.monotonic() - started, 0.3)
 
+    def bridge_locks(self, *extra):
+        handoff = self.locks[0].parent / "handoff"
+        handoff.mkdir(exist_ok=True)
+        (handoff / ".lock").touch()  # as the bridge left it
+        argv = ["bridge-locks", "--handoff-dir", str(handoff), *extra]
+        for path in self.locks:
+            argv += ["--lock-file", str(path)]
+        return run(argv)
+
+    def test_bridge_locks_waits_and_then_holds_nothing(self):
+        # #2118: the controller host asks before it pauses; the answer leaves every lock free.
+        held = self.hold(self.locks[1])
+        timer = threading.Timer(0.2, held.close)
+        timer.start()
+        status, receipt, _ = self.bridge_locks("--lock-wait-mins", "1")
+        timer.join()
+        self.assertEqual(status, 0)
+        self.assertEqual((receipt["event"], receipt["free"]), ("boinc_archive_bridge_locks", True))
+        self.assertGreaterEqual(receipt["waited_seconds"], 0.2)
+        for path in self.locks + [self.locks[0].parent / "handoff/.lock"]:
+            self.hold(path).close()
+        events = self.lock_events()
+        self.assertEqual({e["step"] for e in events}, {"bridge-locks"})
+        # The bridge's own lock is waited for as well, last, as the bridge step takes it.
+        self.assertEqual([(e["phase"], e["lock"]) for e in events][-6:],
+                         [("acquired", "step.lock"), ("acquired", "handoff.lock"), ("acquired", ".lock"),
+                          ("released", "step.lock"), ("released", "handoff.lock"), ("released", ".lock")])
+
+    def test_bridge_locks_refuses_when_a_lock_stays_held(self):
+        held = self.hold(self.locks[0])
+        self.addCleanup(held.close)
+        status, out, errors = self.bridge_locks("--lock-wait-mins", "0")
+        self.assertEqual(status, 1)
+        self.assertIsNone(out)
+        failure = errors[-1]
+        self.assertEqual((failure["event"], failure["step"], failure["apply"]),
+                         ("boinc_archive_failure", "bridge-locks", False))
+        self.assertIn("step.lock is locked", failure["error"])
+
+    def test_bridge_locks_needs_the_bridge_to_have_made_its_lock(self):
+        handoff = self.locks[0].parent / "handoff"
+        handoff.mkdir()
+        status, _, errors = run(["bridge-locks", "--handoff-dir", str(handoff),
+                                 "--lock-file", str(self.locks[0])])
+        self.assertEqual(status, 1)
+        self.assertIn("its holder would have created it", errors[-1]["error"])
+
 
 class FakeMysql:
     """The mysql client over SQLite, with BOINC's two tables as far as the step reads them."""

@@ -73,6 +73,15 @@
 # holds the bridge step locks itself, so this step takes none of them. A batch whose bridge
 # receipt already names the same manifest is done: the step prints that receipt and changes
 # nothing. The db step stays an operator's, as root on the host (#1587).
+# A second --var ARCHIVE_LOCK_WAIT_MINS=<N> is how long the apply waits for those locks (the
+# tool's --lock-wait-mins; its default, 30 minutes, without it).
+#
+# --target archive --step lock-wait [--var ARCHIVE_LOCK_WAIT_MINS=<N>] (#2118) changes nothing: it
+# runs the installed tool's bridge-locks step, which waits until the locks the bridge step's
+# apply takes are all free at once and lets them go. The controller host's archive asks this
+# before it pauses its controller (held-archive.sh --bridge-lock-wait-mins), so a wait for a
+# ship or a collect that holds the step lock is not spent with the controller stopped. It
+# reads nothing from stdin.
 #
 # --target publish --step publish --image <appver image or sha256:<id>> publishes an app version (#961), as the
 # Azure publish job did: the image's own publish-appver.sh runs with the host's settings and
@@ -174,9 +183,22 @@ case $TARGET in
     [ "$STEP" = receive ] || die "--target scans takes --step receive"
     [ -z "$APPVER_IMAGE" ] && [ ${#VARS[@]} -eq 0 ] || die "--target scans takes no --image or --var" ;;
   archive)
-    [ "$STEP" = bridge ] || die "--target archive takes --step bridge"
-    [ -z "$APPVER_IMAGE" ] && [ ${#VARS[@]} -eq 1 ] && [[ ${VARS[0]} =~ ^ARCHIVE_BATCH=[0-9]{4}$ ]] ||
-      die "--target archive takes --var ARCHIVE_BATCH=<NNNN> and nothing else" ;;
+    [ -z "$APPVER_IMAGE" ] || die "--image is for --target publish"
+    # How long the tool waits for the bridge step locks, in minutes (its own default without it).
+    ARCHIVE_LOCK_WAIT=""
+    case $STEP in
+      bridge)
+        [ ${#VARS[@]} -ge 1 ] && [ ${#VARS[@]} -le 2 ] && [[ ${VARS[0]} =~ ^ARCHIVE_BATCH=[0-9]{4}$ ]] &&
+          { [ ${#VARS[@]} -eq 1 ] || [[ ${VARS[1]} =~ ^ARCHIVE_LOCK_WAIT_MINS=[0-9]{1,4}$ ]]; } ||
+          die "--target archive --step bridge takes --var ARCHIVE_BATCH=<NNNN>, then at most --var ARCHIVE_LOCK_WAIT_MINS=<N>, and nothing else"
+        [ ${#VARS[@]} -eq 1 ] || ARCHIVE_LOCK_WAIT=${VARS[1]#*=} ;;
+      lock-wait)
+        [ ${#VARS[@]} -eq 0 ] ||
+          { [ ${#VARS[@]} -eq 1 ] && [[ ${VARS[0]} =~ ^ARCHIVE_LOCK_WAIT_MINS=[0-9]{1,4}$ ]]; } ||
+          die "--target archive --step lock-wait takes at most --var ARCHIVE_LOCK_WAIT_MINS=<N>"
+        [ ${#VARS[@]} -eq 0 ] || ARCHIVE_LOCK_WAIT=${VARS[0]#*=} ;;
+      *) die "--target archive takes --step bridge or --step lock-wait" ;;
+    esac ;;
   publish)
     [ "${USNM_BOINC_STEP_FROM_SSH:-}" != 1 ] || die "--target publish isn't allowed over ssh"
     [ "$STEP" = publish ] || die "--target publish takes --step publish"
@@ -495,10 +517,25 @@ fi
 
 ARCHIVE_ROOT=${USNM_BOINC_ARCHIVE_ROOT:-/srv/usnm-boinc/project/archive}
 if [ "$TARGET" = archive ]; then
-  batch=${VARS[0]#ARCHIVE_BATCH=}
   handoff_dir=${USNM_BOINC_ARCHIVE_HANDOFF_DIR:-/srv/usnm-boinc/project/handoff}
   results=${USNM_BOINC_ARCHIVE_RESULTS:-/srv/usnm-boinc/project/usnmocr/results}
   tool=$ARCHIVE_ROOT/archive_history.py
+  lock_wait=()
+  [ -z "$ARCHIVE_LOCK_WAIT" ] || lock_wait=(--lock-wait-mins "$ARCHIVE_LOCK_WAIT")
+  if [ "$STEP" = lock-wait ]; then
+    # Read-only (#2118): the tool takes the locks its bridge step's apply takes and lets them go.
+    locks=(python3 "$tool" bridge-locks --handoff-dir "$handoff_dir" ${lock_wait[@]+"${lock_wait[@]}"})
+    if $WHAT_IF; then
+      echo "would wait until the bridge step locks are free: ${locks[*]}"
+      exit 0
+    fi
+    [ -n "$WAIT_MINS" ] || die "--wait-mins is required on-prem"
+    [ -f "$tool" ] && [ ! -L "$tool" ] || die "no $tool: install archive_history.py there first (docs/boinc/server/batch-scheduler.md)"
+    timeout --signal=TERM "${WAIT_MINS}m" "${locks[@]}" ||
+      die "the bridge step locks were not free in time, or the installed archive_history.py has no bridge-locks step"
+    exit 0
+  fi
+  batch=${VARS[0]#ARCHIVE_BATCH=}
   if $WHAT_IF; then
     echo "would receive batch $batch's manifest and dispatch receipt from stdin into $ARCHIVE_ROOT/batches/$batch"
     echo "then: python3 $tool bridge --batch-dir $ARCHIVE_ROOT/batches/$batch --handoff-dir $handoff_dir --results $results [--apply --confirm-controller-paused]"
@@ -596,7 +633,8 @@ print(json.dumps({"event": "boinc_archive_bridge", "apply": True, "already": Tru
   fi
   bridge=(python3 "$tool" bridge --batch-dir "$dir" --handoff-dir "$handoff_dir" --results "$results")
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" || die "batch $batch's bridge dry run failed"
-  timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" --apply --confirm-controller-paused ||
+  timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" --apply --confirm-controller-paused \
+    ${lock_wait[@]+"${lock_wait[@]}"} ||
     die "batch $batch's bridge step failed; it resumes when run again"
   exit 0
 fi

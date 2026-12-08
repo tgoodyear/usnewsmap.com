@@ -20,6 +20,8 @@ Three steps, each on the host that holds its stores, in this order for every bat
             dispatch/quarantine/<id>/ and spool/<id>/).
   bridge    On the BOINC host. Archives the batch's bridge journals ($HANDOFF_DIR/jobs/<id>)
             and their spool outputs under the project's results/.
+            `bridge-locks`, also there, only waits until the locks this step's apply takes
+            are free, so the controller host can wait for them before it pauses (#2118).
   db        Where the mysql client reaches the BOINC database. Exports, then deletes, the
             batch's finished workunit rows and their result rows.
 
@@ -1929,6 +1931,28 @@ def remove_empty(directory):
     directory.rmdir()
 
 
+def bridge_lock_paths(args, handoff_dir):
+    """The locks the bridge step's apply holds: the host's step locks, then the bridge's own."""
+    return [Path(path) for path in (args.lock_file or DEFAULT_BRIDGE_LOCKS)] + [handoff_dir / ".lock"]
+
+
+def bridge_locks(args):
+    """Waits until the locks `bridge --apply` takes are all free at once, then lets them go (#2118).
+    Read-only: the controller host's archive run asks this before it pauses the controller, so the
+    wait for a ship or a collect that holds the host's step lock is not spent inside the pause.
+    The locks are free only at that moment: the bridge step still takes them itself."""
+    require(not args.handoff_dir.is_symlink(),
+            f"--handoff-dir {args.handoff_dir} is a symlink: name the directory it points to")
+    handoff_dir = args.handoff_dir.resolve()
+    started = time.monotonic()
+    with flocked(bridge_lock_paths(args, handoff_dir), existing=[handoff_dir / ".lock"],
+                 wait_secs=args.lock_wait_mins * 60, step="bridge-locks"):
+        waited = time.monotonic() - started
+    emit({"event": "boinc_archive_bridge_locks", "schema_version": SCHEMA_VERSION, "free": True,
+          "waited_seconds": round(waited, 3)})
+    return 0
+
+
 def bridge(args):
     for option, path in (("--handoff-dir", args.handoff_dir), ("--results", args.results)):
         require(not path.is_symlink(), f"{option} {path} is a symlink: name the directory it points to")
@@ -1962,7 +1986,7 @@ def bridge(args):
               "before": plan["before"]})
         return 0
     require_apply(args)
-    locks = [Path(path) for path in (args.lock_file or DEFAULT_BRIDGE_LOCKS)] + [handoff_dir / ".lock"]
+    locks = bridge_lock_paths(args, handoff_dir)
     # /run is emptied at boot, but the bridge has created its state directory's lock.
     with flocked(locks, existing=[handoff_dir / ".lock"], wait_secs=args.lock_wait_mins * 60,
                  step="bridge", plan=manifest.get("plan", "")):
@@ -2351,6 +2375,14 @@ def main(argv=None):
                      help="how long to wait for a held bridge lock before refusing "
                           f"(default: {DEFAULT_BRIDGE_LOCK_WAIT_MINS})")
     common(two)
+    locks = steps.add_parser("bridge-locks", help="waits until the bridge step's locks are free, and holds "
+                                                  "none of them afterwards (BOINC host; read-only)")
+    locks.add_argument("--handoff-dir", type=Path, required=True, help="the bridge's HANDOFF_DIR")
+    locks.add_argument("--lock-file", action="append",
+                       help=f"a bridge step lock to wait for (default: {', '.join(DEFAULT_BRIDGE_LOCKS)})")
+    locks.add_argument("--lock-wait-mins", type=minutes, default=DEFAULT_BRIDGE_LOCK_WAIT_MINS,
+                       help="how long to wait for a held bridge lock before refusing "
+                            f"(default: {DEFAULT_BRIDGE_LOCK_WAIT_MINS})")
     three = steps.add_parser("db", help="the BOINC database's workunit and result rows")
     three.add_argument("--batch-dir", type=Path, required=True,
                        help="the batch's directory, after its bridge step")
@@ -2411,12 +2443,12 @@ def main(argv=None):
     if args.step == "dispatch" and args.min_age_hours < 0:
         parser.error("--min-age-hours is 0 or more")
     try:
-        return {"dispatch": dispatch, "bridge": bridge, "db": db, "restore-held": restore_held,
-                "reconcile": reconcile}[args.step](args)
+        return {"dispatch": dispatch, "bridge": bridge, "bridge-locks": bridge_locks, "db": db,
+                "restore-held": restore_held, "reconcile": reconcile}[args.step](args)
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
         message = str(error) if isinstance(error, (ValueError, RuntimeError)) else type(error).__name__
         emit({"event": "boinc_archive_failure", "schema_version": SCHEMA_VERSION, "step": args.step,
-              "apply": args.apply, "error": message}, sys.stderr)
+              "apply": getattr(args, "apply", False), "error": message}, sys.stderr)
         return 1
 
 
