@@ -522,6 +522,43 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotEqual(event["backpressure_reason"], "collection_backlog")
         self.assertGreater(len(self.fake.jobs), len(base_fake.jobs))  # the refill exported and submitted more pages
 
+    def test_a_backlog_tick_refills_under_the_tail_limit(self):
+        # --backlog-refill-under: a plan with thousands of pages out has results arriving during
+        # every collect, so it refilled only when BOINC had nothing unsent.
+        self.tick()
+        self.tick()
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        base_state, base_fake = copy.deepcopy(self.state), copy.deepcopy(self.fake)
+
+        def run(**kwargs):
+            self.state, self.fake = copy.deepcopy(base_state), copy.deepcopy(base_fake)
+            return batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                              server_status=status_xml(ocr_unsent=5), **kwargs)
+
+        event = run(backlog_refill_under=1)  # two wait: collection is behind
+        self.assertEqual((event["collection_backlog"], event["backpressure_reason"]),
+                         (2, "collection_backlog"))
+        self.assertEqual(len(self.fake.jobs), len(base_fake.jobs))
+        for limit in (2, 3):
+            event = run(backlog_refill_under=limit)
+            self.assertEqual(event["collection_backlog"], 2)
+            self.assertNotEqual(event["backpressure_reason"], "collection_backlog")
+            self.assertGreater(len(self.fake.jobs), len(base_fake.jobs))
+        for bad in (0, -1, True, 2.0, batch.MAX_JOBS + 1):
+            with self.assertRaisesRegex(ValueError, "--backlog-refill-under is 1 to"):
+                run(backlog_refill_under=bad)
+        # Either flag alone opens the refill. With both, the limit applies only while BOINC has
+        # work to send: hosts with nothing unsent are fed however far collection is behind.
+        event = run(backlog_refill_under=1, backlog_refill_when_empty=True)
+        self.assertEqual(event["backpressure_reason"], "collection_backlog")
+        self.state, self.fake = copy.deepcopy(base_state), copy.deepcopy(base_fake)
+        event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                           server_status=status_xml(ocr_unsent=0), backlog_refill_under=1,
+                           backlog_refill_when_empty=True)
+        self.assertNotEqual(event["backpressure_reason"], "collection_backlog")
+        self.assertGreater(len(self.fake.jobs), len(base_fake.jobs))
+
     def test_interrupted_export_recovers_authoritative_records(self):
         self.fake.crash_export = True
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
@@ -7227,12 +7264,23 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                     (["--max-global-pending", "9000", "--other-app-budget", "4500", "--global-hard-cap", "100001"],
                      f"--global-hard-cap is {batch.FEEDER_SHMEM_SLOTS} to {batch.MAX_GLOBAL_PENDING}"),
                     (["--max-global-pending", "9000", "--other-app-budget", "4500"],
-                     "invalid other_app_budget")):
+                     "invalid other_app_budget"),
+                    # A dry run refuses a bad tail limit too: it returns before the tick's check.
+                    (["--backlog-refill-under", "0"], f"--backlog-refill-under is 1 to {batch.MAX_JOBS}"),
+                    (["--backlog-refill-under", str(batch.MAX_JOBS + 1)],
+                     f"--backlog-refill-under is 1 to {batch.MAX_JOBS}")):
                 err = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main([
                         "--config", str(cfg_path), "--state-dir", str(directory), *flags]), 1)
                 self.assertEqual(json.loads(err.getvalue())["error"], error)
+            with patch.object(batch.Transport, "lock", return_value=contextlib.nullcontext()), \
+                    patch.object(batch, "tick", return_value={"event": "boinc_batch_tick"}) as mock_tick, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(batch.main([
+                    "--config", str(cfg_path), "--state-dir", str(directory), "--apply", *hard,
+                    "--backlog-refill-under", "2000", "--server-status-file", str(status_path)]), 0)
+            self.assertEqual(mock_tick.call_args.kwargs["backlog_refill_under"], 2000)
             transport_arg = mock_tick.call_args.args[2]
             with contextlib.redirect_stderr(io.StringIO()):  # its timings report the status phase
                 self.assertEqual(transport_arg.server_status()["apps"]["usnm_qwen"]["unsent"], 456)
