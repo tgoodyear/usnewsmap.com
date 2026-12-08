@@ -3,6 +3,9 @@
 # This is the list the hand-written ones must match. test_qwen_variants.py fails when
 # publish-appver.sh, refresh-plan-policy.py, plan_class_spec.xml or qwen_vulkan_bundle.py
 # name a native Qwen plan class or plan/platform pair that is not here, or miss one that is.
+# It also fails when check_appver.py, the app's sources (crates/usnm-qwen-app/src) or a
+# workflow's bundle step name a class that is not here, or when a row's name, vendor or
+# backend does not fit how the app's detect_gpu and check_appver.py pick a class out.
 # Adding a build starts with a row here; the test then names every list still to update.
 #
 # plan_class  BOINC plan class.

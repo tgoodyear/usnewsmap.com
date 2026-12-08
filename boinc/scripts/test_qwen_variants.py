@@ -16,6 +16,10 @@ POLICY = ROOT / "boinc/images/server/refresh-plan-policy.py"
 INSTALL = ROOT / "boinc/scripts/install.py"
 SPEC = ROOT / "boinc/project/plan_class_spec.xml"
 LOCK = ROOT / "boinc/apps/qwen/llama.lock"
+CHECK = ROOT / "boinc/images/appver/check_appver.py"
+APP_SOURCES = ROOT / "crates/usnm-qwen-app/src"
+GPU = APP_SOURCES / "gpu.rs"
+WORKFLOWS = ROOT / ".github/workflows"
 
 BACKENDS = {"cpu", "cuda", "rocm", "metal", "vulkan"}
 VENDORS = {"none", "nvidia", "amd", "intel", "apple"}
@@ -30,6 +34,8 @@ BUNDLER_ASSETS = {"build": [bundle.ASSET], "build-cuda": [bundle.CUDA_ASSET, bun
                   "build-windows": [bundle.WIN_ASSET], "build-macos": [bundle.MAC_ASSET]}
 # The CPU class and Apple's 8B class are open to all work, so refresh-plan-policy.py leaves them alone.
 POLICY_EXEMPT = {"mt", "apple_gpu_8b"}
+# A quoted name in the app's sources that has the shape of a native GPU class, or is the Xiaomi CPU class.
+APP_CLASS_LITERAL = re.compile(r'"(mt_x08|(?:apple_gpu|(?:nvidia|intel|amd)_(?:vulkan|cuda|rocm))_[a-z0-9_]+)"')
 
 
 def rows():
@@ -41,12 +47,31 @@ def classes():
     return {row["plan_class"] for row in rows()}
 
 
-def policy_tuple(name):
+def by_class():
+    return {row["plan_class"]: row for row in rows()}
+
+
+def policy_value(name):
     tree = ast.parse(POLICY.read_text())
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            return set(ast.literal_eval(node.value))
+            return node.value
     raise AssertionError(f"{name} not found in {POLICY.name}")
+
+
+def policy_tuple(name):
+    return set(ast.literal_eval(policy_value(name)))
+
+
+def policy_keys(name):
+    # The dicts map a class to a marker constant, so only their keys are literals.
+    return {ast.literal_eval(key) for key in policy_value(name).keys}
+
+
+def appver_suffix_lists():
+    """The plan class sets check_appver.py names in its version directory suffix checks."""
+    found = re.findall(r"version_dir\.name\.endswith\(\((.*?)\)\)", CHECK.read_text(), re.S)
+    return [set(re.findall(r'"__([a-z0-9_]+)"', group)) for group in found]
 
 
 class VariantsTableTest(unittest.TestCase):
@@ -122,6 +147,70 @@ class HandListsAgreeTest(unittest.TestCase):
                    if not c.startswith("docker_")}
         self.assertEqual(managed, classes() - POLICY_EXEMPT)
         self.assertEqual(policy_tuple("XIAOMI_CLASSES"), {r["plan_class"] for r in rows() if r["model"] == "x08"})
+
+    def test_refresh_plan_policy_single_workunit_and_general_lists(self):
+        cohort = {c for c in policy_tuple("COHORT_CLASSES") if not c.startswith("docker_")}
+        self.assertLessEqual(cohort, classes())
+        self.assertLessEqual(policy_tuple("SINGLE_WORKUNIT_CLASSES"), cohort)
+        # The Xiaomi classes are never opened generally, so none has a marker.
+        self.assertLessEqual(policy_keys("GENERAL_MARKERS"), cohort)
+        self.assertEqual(policy_keys("GENERAL_LABELS"), policy_keys("GENERAL_MARKERS"))
+
+    def test_check_appver_suffix_lists(self):
+        table = by_class()
+        amd = {c for c, row in table.items() if row["vendor"] == "amd"}
+        cuda = {c for c, row in table.items() if row["backend"] == "cuda"}
+        lists = appver_suffix_lists()
+        for named in lists:
+            with self.subTest(named=sorted(named)):
+                self.assertLessEqual(named, classes())
+                # Each check asks for one backend's files, so one list never mixes backends.
+                self.assertEqual(len({table[c]["backend"] for c in named}), 1)
+        # The device map goes in every AMD bundle, and the CUDA libraries in every CUDA one.
+        self.assertIn(amd, lists)
+        self.assertIn(cuda, lists)
+
+    def test_app_names_only_classes_in_the_table(self):
+        for source in sorted(APP_SOURCES.rglob("*.rs")):
+            with self.subTest(source=source.name):
+                self.assertLessEqual(set(APP_CLASS_LITERAL.findall(source.read_text())), classes())
+
+    def test_app_gpu_detection_matches_the_table(self):
+        text = GPU.read_text()
+        table = by_class()
+        constants = dict(re.findall(r'const ([A-Z0-9_]+_PLAN): &str = "([a-z0-9_]+)";', text))
+        self.assertLessEqual(set(constants.values()), classes())
+        amd_plan = text.split("fn amd_plan(plan: &str) -> bool {", 1)[1].split("}", 1)[0]
+        self.assertEqual(set(re.findall(r'"([a-z0-9_]+)"', amd_plan)),
+                         {c for c, row in table.items() if row["vendor"] == "amd"})
+        # detect_gpu takes the CPU classes by name and the others by these parts of the name.
+        cpu_names = text.split("fn detect_gpu(", 1)[1].split("if plan == ", 1)[1].split("{", 1)[0]
+        cpu = set(re.findall(r'"([a-z0-9_]+)"', cpu_names)) | {constants[n] for n in re.findall(r"[A-Z0-9_]+_PLAN", cpu_names)}
+        for part in ("vulkan", "intel", "nvidia", "apple_gpu"):
+            self.assertIn(f'plan.contains("{part}")', text)
+        for name, row in table.items():
+            with self.subTest(plan_class=name):
+                self.assertEqual(name in cpu, row["backend"] == "cpu")
+                self.assertEqual("vulkan" in name, row["backend"] == "vulkan")
+                self.assertEqual("apple_gpu" in name, row["backend"] == "metal")
+                if row["backend"] == "vulkan" and row["vendor"] != "amd":
+                    self.assertIn(row["vendor"], ("intel", "nvidia"))
+                    self.assertIn(row["vendor"], name)
+                    self.assertNotIn("intel" if row["vendor"] == "nvidia" else "nvidia", name)
+
+    def test_workflow_bundles_use_the_rows_bundler(self):
+        calls = []
+        for workflow in sorted(WORKFLOWS.glob("*.yml")):
+            for step in workflow.read_text().split("\n      - ")[1:]:
+                for command in re.findall(r"qwen_vulkan_bundle\.py (build(?:-[a-z]+)?)\s", step):
+                    named = re.findall(r"--plan-class ([a-z0-9_]+)", step)
+                    self.assertEqual(len(named), 1, f"{workflow.name}: one {command} with one --plan-class a step")
+                    calls.append((workflow.name, command, named[0]))
+        self.assertTrue(calls)
+        bundlers = {(row["plan_class"], row["bundler"]) for row in rows()}
+        for workflow, command, plan_class in calls:
+            with self.subTest(workflow=workflow, plan_class=plan_class):
+                self.assertIn((plan_class, command), bundlers)
 
     def test_install_model_templates(self):
         tree = ast.parse(INSTALL.read_text())
