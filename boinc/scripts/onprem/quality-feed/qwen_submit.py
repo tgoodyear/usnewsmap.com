@@ -85,6 +85,18 @@ def jobs(root):
         yield path, json.loads(path.read_text())
 
 
+def jobs_once(root):
+    """`jobs(root)` with each file's bytes, as a list: one open and one read a job, for a caller
+    that would otherwise read the same file again to check or hash it. A publication runs under the
+    bridge step lock and the root is on the share, so every extra read keeps the server's other
+    steps waiting (#2387)."""
+    found = []
+    for path in sorted(root.glob("**/qwen.json")):
+        raw = path.read_bytes()
+        found.append((path, raw, json.loads(raw.decode())))
+    return found
+
+
 def documents(job):
     return {p["doc_id"] for p in job.get("pages", [])} or {job["doc_id"]}
 
@@ -373,7 +385,8 @@ echo json_encode(["ready"=>count($ready), "dispatched"=>count($running),
 
 def assert_submitted(root):
     uncertain = sorted(root.glob("units/*/submitting"))
-    pending = [p for p, _ in jobs(root / "units") if not (p.parent / "submitted").exists()]
+    # Only the job files' names are needed here; admission has read them and the audit reads them next.
+    pending = [p for p in sorted((root / "units").glob("**/qwen.json")) if not (p.parent / "submitted").exists()]
     if uncertain or pending:
         raise RuntimeError(f"Qwen submission incomplete: {len(uncertain)} uncertain, {len(pending)} without receipts")
 
@@ -628,15 +641,19 @@ def assert_request_cohort(job, prompt_version):
                            f"{job['doc_id']}")
 
 
-def assert_root_request_version(a, root):
-    for _, job in jobs(root):
+def assert_root_request_version(a, root, found=None):
+    """`found` is the root's jobs as `jobs_once(root)` gave them, when the caller has them."""
+    for job in [job for _, job in jobs(root)] if found is None else [job for _, _, job in found]:
         if job.get("prompt_version") != a.prompt_version:
             raise RuntimeError(f"Root {a.campaign} holds request version {job.get('prompt_version')}, "
                                f"not {a.prompt_version}; a version gets its own root")
 
 
 def admission(a, state, root):
-    assert_root_request_version(a, root)
+    # One read of every job in the root serves the version check, the identity check and the
+    # comparison with the audit receipt. The checks and their order are unchanged.
+    found = jobs_once(root)
+    assert_root_request_version(a, root, found)
     if list(root.glob("units/*/submitting")):
         raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
     receipt = root / "audit.json"
@@ -644,12 +661,15 @@ def admission(a, state, root):
     verified = json.loads(raw) if raw is not None else {}
     pending = 0
     seen = set()
-    for path, job in jobs(root / "units"):
+    units = root / "units"
+    for path, job_bytes, job in found:
+        if units not in path.parents:
+            continue
         if job["id"] in seen:
             raise RuntimeError(f"Duplicate staged Qwen identity: {job['id']}; reconcile, never replay")
         seen.add(job["id"])
         previous = verified.get(job["id"])
-        if previous is not None and previous["job_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+        if previous is not None and previous["job_sha256"] != hashlib.sha256(job_bytes).hexdigest():
             raise RuntimeError(f"Previously audited Qwen job changed: {path}; reconcile, never replay")
         pending += not (path.parent / "submitted").exists()
     if set(verified) - seen:
@@ -691,8 +711,8 @@ def audit(root, project, batch=8):
     pending = {}
     expected = {}
     bindings = {}
-    for path, job in jobs(root / "units"):
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    for path, job_bytes, job in jobs_once(root / "units"):
+        digest = hashlib.sha256(job_bytes).hexdigest()
         if verified.get(job["id"], {}).get("job_sha256") != digest:
             pending[str(path)] = digest
             expected[job["id"]] = digest

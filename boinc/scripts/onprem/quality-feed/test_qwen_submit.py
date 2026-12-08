@@ -1,8 +1,10 @@
 """The staging and publishing phases of qwen_submit.py, without BOINC or a server."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import types
@@ -252,6 +254,171 @@ class PhaseTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
                 qwen_submit.main()
         self.assertIn("--phase is for a native submission", err.getvalue())
+
+
+def old_admission_checks(a, root):
+    """The admission checks as they were before each job was read once: the outcome, as the
+    error text or the (pending, seen identities) pair."""
+    try:
+        for _, job in qwen_submit.jobs(root):
+            if job.get("prompt_version") != a.prompt_version:
+                raise RuntimeError(f"Root {a.campaign} holds request version {job.get('prompt_version')}, "
+                                   f"not {a.prompt_version}; a version gets its own root")
+        if list(root.glob("units/*/submitting")):
+            raise RuntimeError("Uncertain Qwen submission: reconcile existing markers against BOINC, never replay")
+        receipt = root / "audit.json"
+        verified = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+        pending, seen = 0, []
+        for path, job in qwen_submit.jobs(root / "units"):
+            if job["id"] in seen:
+                raise RuntimeError(f"Duplicate staged Qwen identity: {job['id']}; reconcile, never replay")
+            seen.append(job["id"])
+            previous = verified.get(job["id"])
+            if previous is not None and previous["job_sha256"] != hashlib.sha256(path.read_bytes()).hexdigest():
+                raise RuntimeError(f"Previously audited Qwen job changed: {path}; reconcile, never replay")
+            pending += not (path.parent / "submitted").exists()
+        if set(verified) - set(seen):
+            raise RuntimeError("Previously audited Qwen job missing or identity changed; reconcile, never replay")
+        return pending, len(verified)
+    except RuntimeError as error:
+        return str(error)
+
+
+class PublishReadsTest(unittest.TestCase):
+    """A publication reads each job file once for admission and once for the audit (#2387), and
+    decides exactly what it decided when it read them several times."""
+
+    STATE = {"app_versions": [], "min_version": 0, "fresh_pairs": 0, "unresolved_native": 0, "free_bytes": 2**50}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "qwen" / "camp"
+        self.a = types.SimpleNamespace(campaign="camp", prompt_version=3, preflight=True, max_pages=4,
+                                       max_ready=1000, max_unresolved=2000, reserve_mib=64, min_free_gb=50)
+
+    def put(self, kind, name, identity, *, version=3, submitted=False, audited=False):
+        d = self.root / kind / name
+        d.mkdir(parents=True)
+        path = d / "qwen.json"
+        path.write_text(json.dumps({"id": identity, "prompt_version": version, "doc_id": name}))
+        if submitted:
+            (d / "submitted").write_text("")
+        if audited:
+            receipt = self.root / "audit.json"
+            verified = json.loads(receipt.read_text()) if receipt.exists() else {}
+            verified[identity] = {"job_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            receipt.write_text(json.dumps(verified))
+        return path
+
+    def fixture(self):
+        self.put("units", "bundle-00001-a", "a" * 64, submitted=True, audited=True)
+        self.put("units", "bundle-00002-b", "b" * 64, submitted=True, audited=True)
+        self.put("units", "bundle-00003-c", "c" * 64, submitted=True)
+        self.put("units", "bundle-00004-d", "d" * 64)
+        self.put("units", "bundle-00005-e", "e" * 64)
+        self.put("pages", "page-1", "f" * 64)
+        return self.root
+
+    def new_admission(self):
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                qwen_submit.admission(self.a, dict(self.STATE), self.root)
+        except RuntimeError as error:
+            return str(error)
+        decision = json.loads(out.getvalue())
+        return decision["pending_staged_units"], decision["audit_total"]
+
+    @contextlib.contextmanager
+    def count_job_reads(self):
+        reads = []
+        real_bytes, real_text = Path.read_bytes, Path.read_text
+
+        def read_bytes(path):
+            reads.append(path) if path.name == "qwen.json" else None
+            return real_bytes(path)
+
+        def read_text(path, *args, **kw):
+            reads.append(path) if path.name == "qwen.json" else None
+            return real_text(path, *args, **kw)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes), mock.patch.object(Path, "read_text", read_text):
+            yield reads
+
+    def test_admission_decides_what_it_did_before_on_every_kind_of_root(self):
+        def changed():
+            self.put("units", "bundle-00001-a", "a" * 64, audited=True).write_text(
+                json.dumps({"id": "a" * 64, "prompt_version": 3, "doc_id": "edited"}))
+
+        cases = {
+            "clean": lambda: None,
+            "page of another version": lambda: self.put("pages", "page-2", "9" * 64, version=4),
+            "unit of another version": lambda: self.put("units", "bundle-00006-g", "8" * 64, version=1),
+            "duplicate identity": lambda: self.put("units", "bundle-00007-h", "d" * 64),
+            "audited job changed": changed,
+            "audited job missing": lambda: (self.root / "audit.json").write_text(json.dumps({"7" * 64: {"job_sha256": "0"}})),
+            "uncertain marker": lambda: (self.root / "units/bundle-00004-d/submitting").write_text(""),
+        }
+        for name, damage in cases.items():
+            with self.subTest(name):
+                shutil.rmtree(self.root, ignore_errors=True)
+                if name != "audited job changed":
+                    self.fixture()
+                else:
+                    self.put("units", "bundle-00002-b", "b" * 64, submitted=True, audited=True)
+                damage()
+                before = old_admission_checks(self.a, self.root)
+                self.assertEqual(self.new_admission(), before)
+                self.assertEqual(isinstance(before, str), name != "clean")
+        shutil.rmtree(self.root)
+        self.fixture()
+        self.assertEqual(self.new_admission(), (2, 2))
+
+    def test_admission_reads_each_job_once(self):
+        self.fixture()
+        with self.count_job_reads() as reads:
+            self.assertEqual(self.new_admission(), (2, 2))
+        self.assertEqual(sorted(reads), sorted(self.root.glob("**/qwen.json")))
+
+    def test_the_receipt_check_names_the_same_units_without_reading_them(self):
+        self.fixture()
+        with self.count_job_reads() as reads:
+            with self.assertRaisesRegex(RuntimeError, "0 uncertain, 2 without receipts"):
+                qwen_submit.assert_submitted(self.root)
+            for unit in ("bundle-00004-d", "bundle-00005-e"):
+                (self.root / "units" / unit / "submitted").write_text("")
+            qwen_submit.assert_submitted(self.root)
+            (self.root / "units/bundle-00005-e/submitting").write_text("")
+            with self.assertRaisesRegex(RuntimeError, "1 uncertain, 0 without receipts"):
+                qwen_submit.assert_submitted(self.root)
+        self.assertEqual(reads, [])
+
+    def test_the_audit_sends_the_same_jobs_and_hashes_from_one_read_each(self):
+        self.fixture()
+        units = sorted((self.root / "units").glob("*/qwen.json"))
+        expected = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in units[2:]}
+        sent = {}
+
+        def php(cmd, input, text):
+            sent.update(json.loads(input))
+            return json.dumps({json.loads(Path(p).read_text())["id"]: {"job_sha256": sha, "workunit_id": 1}
+                               for p, sha in sent.items()})
+
+        with mock.patch.object(qwen_submit.subprocess, "check_output", php), \
+                mock.patch.object(qwen_submit, "source_bindings", return_value=None):
+            with self.count_job_reads() as reads:
+                with mock.patch.object(qwen_submit.subprocess, "check_output",
+                                       lambda cmd, input, text: (sent.update(json.loads(input)), "{}")[1]):
+                    with self.assertRaisesRegex(RuntimeError, "Incomplete or changed"):
+                        qwen_submit.audit(self.root, self.root, 8)
+            self.assertEqual(sent, expected)
+            self.assertEqual(reads, units)
+            sent.clear()
+            result = qwen_submit.audit(self.root, self.root, 8)
+        self.assertEqual(sent, expected)
+        self.assertEqual((result["verified_new"], result["verified_total"]), (3, 5))
+        self.assertEqual(qwen_submit.audit(self.root, self.root, 8), {"verified_new": 0, "verified_total": 5})
 
 
 if __name__ == "__main__":
