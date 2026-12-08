@@ -262,6 +262,11 @@ runtime_password() {
 }
 # The scans the controller pushed to this host (#1116, onprem-step.sh --target scans): a job's
 # page comes from there when it is the exported page, so it doesn't travel through Azure.
+# How many pages a bundle submit step pulls at once (usnm-boinc handoff pull --parallel). A pull
+# holds its page in memory, and a page may be 128 MiB: four at once fit the Azure bridge job's
+# 1 GiB. A host with more memory sets USNM_PULL_PARALLEL in its bridge.env (1 to 16).
+PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
+[[ $PULL_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_PULL_PARALLEL is a count from 1 to 16"
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
@@ -315,12 +320,33 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
     chmod 0664 "$PROJ/templates/$template"
   done
   IFS=, read -r -a units <<< "$JOB_UNITS"
+  # Every page of the step is pulled first, by one process, PULL_PARALLEL at a time (#2387).
+  # A process a page, one after another, took 2.2 s of the 3.3 s a ten-page unit cost (8 Dec
+  # 2026). If any pull fails, no unit of this step is submitted: the pages that were pulled
+  # stay reserved on the server and are pulled again, as the same jobs, by the next submit.
+  IFS=,+ read -r -a step_ids <<< "$JOB_UNITS"
+  pull_args=()
+  for id in "${step_ids[@]}"; do pull_args+=(--job "$id"); done
+  states=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --list --parallel "$PULL_PARALLEL" \
+    "${pull_args[@]}" ${scan_args[@]+"${scan_args[@]}"}) || fail "the step's pull failed; none of its units was submitted"
+  # The state the step's pull printed for a job, or nothing. It reads the lines each time: an
+  # associative array needs Bash 4, and this script also runs under Bash 3.2.
+  pulled_state() {
+    local got got_state
+    while read -r got got_state; do
+      if [ "$got" = "$1" ]; then
+        printf '%s\n' "$got_state"
+        return 0
+      fi
+    done <<< "$states"
+    return 0
+  }
   for unit in "${units[@]}"; do
     IFS=+ read -r -a members <<< "$unit"
     job_args=()
     for id in "${members[@]}"; do
-      state=$(usnm-boinc handoff pull --from-url "$HANDOFF_URL" --root "$HANDOFF_DIR" --job "$id" ${scan_args[@]+"${scan_args[@]}"}) ||
-        fail "pull stopped at $id; the units after it were not submitted"
+      state=$(pulled_state "$id")
+      [ -n "$state" ] || fail "the pull reported no state for $id; the units from it on were not submitted"
       if [ "$state" = reserved ]; then job_args+=(--job "$id"); else log "job $id is already $state on the server"; fi
     done
     [ "${#job_args[@]}" -gt 0 ] || continue

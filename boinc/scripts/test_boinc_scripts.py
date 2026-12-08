@@ -2864,12 +2864,18 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         with open(bridge, "w") as f:
             f.write(text.replace('SECRETS="$STUB_SECRETS"\n',
                                  f'SECRETS="$STUB_SECRETS"\nTEMPLATES={templates}\n', 1))
-        self.stub(f'[ "$1 $2" = "handoff pull" ] && {{ case "$*" in *{j2}*) echo submitted ;; *) echo reserved ;; esac; }}\n'
-                  f'[ "$1" = submit-bundle ] && [[ "$*" == *{j4}* ]] && exit 5')
+        # The step's pages are pulled by one call (#2387), which prints "<id> <state>" for each.
+        pull = ('if [ "$1 $2" = "handoff pull" ]; then [ -z "${PULL_EXIT:-}" ] || exit "$PULL_EXIT"; prev=; for a in "$@"; do '
+                'if [ "$prev" = --job ] && [ "$a" != "${PULL_SILENT:-}" ]; then '
+                f'case $a in {j2}) echo "$a submitted" ;; *) echo "$a reserved" ;; esac; fi; prev=$a; done; fi\n')
+        self.stub(pull + f'[ "$1" = submit-bundle ] && [[ "$*" == *{j4}* ]] && exit 5')
         units = {"BRIDGE_STEP": "submit-remote", "JOB_UNITS": f"{j1}+{j2}+{j3},{j4}", "BUNDLE_APP_VERSION": "106"}
         r = subprocess.run([bridge], cwd=ROOT, env={**env, **units}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn(f"stopped at unit {j4}", r.stderr)
+        pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
+        self.assertEqual(len(pulls), 1, pulls)
+        self.assertIn(f"--list --parallel 4 --job {j1} --job {j2} --job {j3} --job {j4}", pulls[0])
         bundles = [c for c in self.calls() if c.startswith("submit-bundle ")]
         self.assertEqual(len(bundles), 2)
         self.assertIn(f"--app-version-num 106 --job {j1} --job {j3}", bundles[0])
@@ -2877,6 +2883,31 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertTrue(os.path.exists(os.path.join(env["PROJECT_DIR"], "usnmocr/templates/usnm_ocr_bundle_in")))
         stubs = [c for c in self.calls() if c.startswith("stub ")]
         self.assertEqual(stubs, ["stub fetch_secrets", "stub render_config"])
+        # The host's bridge.env may set how many pages are pulled at once, from 1 to 16.
+        for count, ok in (("0", False), ("17", False), ("x", False), ("16", True), ("8", True)):
+            with self.subTest(count=count):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, "USNM_PULL_PARALLEL": count},
+                                   capture_output=True, text=True)
+                pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
+                if ok:
+                    self.assertIn(f"--list --parallel {count} --job {j1}", pulls[0])
+                else:
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("USNM_PULL_PARALLEL is a count from 1 to 16", r.stderr)
+                    self.assertEqual(pulls, [])
+        # A pull that fails, or reports nothing for a page, submits no unit that holds the page.
+        for extra, said, submitted in (({"PULL_EXIT": "3"}, "none of its units was submitted", 0),
+                                       ({"PULL_SILENT": j4}, f"no state for {j4}", 1),
+                                       ({"PULL_SILENT": j1}, f"no state for {j1}", 0)):
+            with self.subTest(extra=extra):
+                os.remove(self.log)
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **extra},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(said, r.stderr)
+                self.assertEqual(len([c for c in self.calls() if c.startswith("submit-bundle ")]), submitted)
         for extra in ({"JOB_UNITS": f"{j1}+{j2}", "JOB_ID": j1}, {"JOB_UNITS": "x"},
                       {"JOB_UNITS": "+".join([j1] * 33)}, {"BUNDLE_APP_VERSION": ""}):
             with self.subTest(extra=extra):

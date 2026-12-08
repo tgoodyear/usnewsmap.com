@@ -43,14 +43,21 @@ pub enum HandoffCommands {
         prefix: String,
     },
     /// Server side: copy one exported job into the hand-off root. Prints `reserved` (submit
-    /// it) or the stage the server already had.
+    /// it) or the stage the server already had. With --list, --job may be repeated: the jobs
+    /// are copied --parallel at a time and each prints `<id> <state>`, in the order given.
     Pull {
         #[arg(long)]
         from_url: String,
         #[arg(long)]
         root: PathBuf,
+        #[arg(long, required = true)]
+        job: Vec<String>,
+        /// Print `<id> <state>` for each job, and allow more than one --job.
         #[arg(long)]
-        job: String,
+        list: bool,
+        /// With --list, how many jobs are copied at once.
+        #[arg(long, default_value_t = 1, requires = "list")]
+        parallel: usize,
         /// The scans the controller pushed to this host (`keep/<batch>/...`): the job's page
         /// comes from there when it matches, and from the container otherwise (#1116).
         #[arg(long)]
@@ -136,20 +143,31 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
             from_url,
             root,
             job,
+            list,
+            parallel,
             scans,
-        } => match x::pull_with(
-            usnm_store::open(&from_url)?.as_ref(),
-            &root,
-            &job,
-            scans.as_deref(),
-        )
-        .await?
-        {
-            x::Pulled::Reserved => println!("reserved"),
-            x::Pulled::Already(stage) => {
-                println!("{}", serde_json::to_value(stage)?.as_str().unwrap_or("?"))
+        } => {
+            anyhow::ensure!(list || job.len() == 1, "more than one --job needs --list");
+            let state = |pulled: &x::Pulled| -> anyhow::Result<String> {
+                Ok(match pulled {
+                    x::Pulled::Reserved => "reserved".into(),
+                    x::Pulled::Already(stage) => serde_json::to_value(stage)?
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string(),
+                })
+            };
+            let store = usnm_store::open(&from_url)?;
+            if list {
+                let pulled = x::pull_many(store, &root, &job, scans.as_deref(), parallel).await?;
+                for (id, pulled) in job.iter().zip(&pulled) {
+                    println!("{id} {}", state(pulled)?);
+                }
+            } else {
+                let pulled = x::pull_with(store.as_ref(), &root, &job[0], scans.as_deref()).await?;
+                println!("{}", state(&pulled)?);
             }
-        },
+        }
         HandoffCommands::PutSpool {
             to_url,
             root,

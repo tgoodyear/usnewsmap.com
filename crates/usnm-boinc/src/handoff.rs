@@ -18,6 +18,7 @@
 use crate::{dir, load, read, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use usnm_ocr_contract::boinc;
 use usnm_store::ObjectStore;
 
@@ -207,8 +208,71 @@ pub async fn pull_with(
     id: &str,
     scans: Option<&Path>,
 ) -> anyhow::Result<Pulled> {
-    let target = dir(root, id)?;
+    dir(root, id)?;
     let _lock = Lock::take(root)?;
+    pull_locked(store, root, id, scans).await
+}
+
+/// The most jobs [`pull_many`] copies at once.
+pub const MAX_PULL_PARALLEL: usize = 16;
+
+/// [`pull_with`] for every job of `ids` under one take of the root's lock, up to `parallel` at
+/// a time (#2387): a step's pages used to be pulled by one process each, one after another,
+/// and that was two thirds of a submit step. The results are in the order of `ids`. Every job
+/// is tried; if any fails, the error names the first that did, and the jobs that were pulled
+/// stay pulled, as after a failed submit. Each job writes only its own directory, so the
+/// copies share nothing but the lock.
+pub async fn pull_many(
+    store: Arc<dyn ObjectStore>,
+    root: &Path,
+    ids: &[String],
+    scans: Option<&Path>,
+    parallel: usize,
+) -> anyhow::Result<Vec<Pulled>> {
+    ensure!(
+        (1..=MAX_PULL_PARALLEL).contains(&parallel),
+        "pull takes 1 to {MAX_PULL_PARALLEL} jobs at a time"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for id in ids {
+        dir(root, id)?;
+        ensure!(seen.insert(id), "job {id} is listed twice");
+    }
+    let _lock = Lock::take(root)?;
+    let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (at, id) in ids.iter().enumerate() {
+        let (store, gate, id) = (store.clone(), gate.clone(), id.clone());
+        let (root, scans) = (root.to_path_buf(), scans.map(Path::to_path_buf));
+        tasks.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            let pulled = pull_locked(store.as_ref(), &root, &id, scans.as_deref()).await;
+            (at, pulled)
+        });
+    }
+    let mut results: Vec<Option<anyhow::Result<Pulled>>> = ids.iter().map(|_| None).collect();
+    while let Some(done) = tasks.join_next().await {
+        let (at, pulled) = done?;
+        results[at] = Some(pulled);
+    }
+    ids.iter()
+        .zip(results)
+        .map(|(id, pulled)| {
+            pulled
+                .context("a pull did not report")?
+                .with_context(|| format!("job {id}"))
+        })
+        .collect()
+}
+
+/// One job's copy, for a caller that holds the root's lock.
+async fn pull_locked(
+    store: &dyn ObjectStore,
+    root: &Path,
+    id: &str,
+    scans: Option<&Path>,
+) -> anyhow::Result<Pulled> {
+    let target = dir(root, id)?;
     let src = join(DISPATCH, &format!("jobs/{id}"));
     let mut got = Vec::new();
     for (name, max) in JOB_FILES {

@@ -2449,6 +2449,59 @@ async fn remote_handoff_round_trip_through_the_container() {
     assert_eq!(back.stage, Stage::Published);
 }
 
+/// A step's jobs are pulled together (#2387): the results are in the order asked, a job
+/// listed twice is refused before anything is copied, and one job that fails is named while
+/// the others stay pulled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pull_many_copies_a_steps_jobs_under_one_lock() {
+    use usnm_boinc::handoff::{self, Pulled, DISPATCH};
+    let first = Fixture::new("eng").await;
+    let second = Fixture::new("ger").await;
+    let container = store(first.tmp.path(), "handoff");
+    let mut ids = Vec::new();
+    for fx in [&first, &second] {
+        ids.push(fx.export().await);
+        handoff::put(container.as_ref(), &fx.options.root, DISPATCH)
+            .await
+            .unwrap();
+    }
+    assert_ne!(ids[0], ids[1]);
+    let server = first.tmp.path().join("server-handoff");
+    let pull = |ids: Vec<String>, parallel| {
+        let (container, server) = (container.clone(), server.clone());
+        async move { handoff::pull_many(container, &server, &ids, None, parallel).await }
+    };
+
+    let twice = pull(vec![ids[0].clone(), ids[1].clone(), ids[0].clone()], 4).await;
+    assert!(format!("{:#}", twice.unwrap_err()).contains("listed twice"));
+    assert!(!server.join("jobs").exists());
+    assert!(pull(ids.clone(), 0).await.is_err());
+    assert!(pull(ids.clone(), handoff::MAX_PULL_PARALLEL + 1)
+        .await
+        .is_err());
+
+    let missing = "0".repeat(64);
+    let failed = pull(vec![ids[1].clone(), missing.clone(), ids[0].clone()], 4).await;
+    assert!(format!("{:#}", failed.unwrap_err()).contains(&format!("job {missing}")));
+    for id in &ids {
+        assert_eq!(
+            usnm_boinc::load(&server, id).unwrap().stage,
+            Stage::Reserved
+        );
+        assert!(server.join("jobs").join(id).join("page").is_file());
+    }
+
+    // Again, in the other order and one at a time: the same jobs, still to submit.
+    let again = pull(vec![ids[1].clone(), ids[0].clone()], 1).await.unwrap();
+    assert_eq!(again, vec![Pulled::Reserved, Pulled::Reserved]);
+    assert_eq!(
+        handoff::pull(container.as_ref(), &server, &ids[0])
+            .await
+            .unwrap(),
+        Pulled::Reserved
+    );
+}
+
 /// The bridge refuses a container copy whose page or record is not the exported job's.
 #[tokio::test]
 async fn pull_refuses_a_changed_page_or_another_jobs_record() {
