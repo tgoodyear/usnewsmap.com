@@ -5341,7 +5341,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          resume_native=False, release_spot_hold=None, release_container_hold=None, pair_log=None,
          release_spot_pages=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
-         gold_refill_when_empty=False, backlog_refill_when_empty=False, sibling_live=None, sibling_claimed=None,
+         gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
+         sibling_live=None, sibling_claimed=None,
          journal_high=None, journal_low=None, global_hard_cap=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
@@ -5350,6 +5351,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if config.get("app") == SURYA_APP_NAME:
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
+        require(backlog_refill_under is None, "--backlog-refill-under is for OCR plans")
         require(other_app_budget is None, "--other-app-budget is for OCR plans")
         require(global_hard_cap is None, "--global-hard-cap is for OCR plans")
         return surya_tick(config, state, transport, persist, now, drain=drain,
@@ -5359,6 +5361,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # publish pauses it rather than stopping the tick.
     native = config.get("app") == NATIVE_APP_NAME
     require(native or not resume_native, f"--resume-native is for {NATIVE_APP_NAME} plans")
+    require(backlog_refill_under is None or
+            (type(backlog_refill_under) is int and 1 <= backlog_refill_under <= MAX_JOBS),
+            f"--backlog-refill-under is 1 to {MAX_JOBS}")
     if resume_native:
         state.pop("native_paused", None)
         state.pop("native_lock_retry", None)
@@ -5998,6 +6003,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     kept_out = native_spot_kept_out(config, state)
     held = sum(not settled(record) and record["job"]["id"] not in kept_out and
                bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
+    # --backlog-refill-under N: a tail of at most N results doesn't stop the refill either, whatever
+    # BOINC has unsent. A plan that keeps thousands of pages out has results arriving during every
+    # collect, so hardly a tick ends with none waiting, and it refilled only once the hosts had
+    # run dry (8 Dec 2026). More than N waiting means collection is behind, and the refill waits.
+    if backlog_refill_under is not None and held <= backlog_refill_under:
+        backlog_open = True
 
     if high_target == 0:
         refilling = False
@@ -6672,6 +6683,10 @@ def run_main(argv=None):
                         help="refill although results wait to be collected while BOINC has none of the "
                              "plan's app unsent (per-app server status needed); otherwise a tick with "
                              "uncollected results only collects")
+    parser.add_argument("--backlog-refill-under", type=int, default=None, metavar="N",
+                        help="refill although results wait to be collected while at most N of the plan's "
+                             f"wait after the tick's collect (1-{MAX_JOBS}), whatever BOINC has unsent; "
+                             "more than N waiting still stops the refill")
     parser.add_argument("--journal-high-mark", type=int, default=None, metavar="N",
                         help=f"stop claiming and exporting new pages at N dispatch journals (default "
                              f"{JOURNAL_HIGH_PERCENT}%% of {MAX_JOBS}, where read-journals fails); collect, "
@@ -6959,6 +6974,8 @@ def run_main(argv=None):
                 tick_kwargs["gold_refill_when_empty"] = True
             if args.backlog_refill_when_empty:
                 tick_kwargs["backlog_refill_when_empty"] = True
+            if args.backlog_refill_under is not None:
+                tick_kwargs["backlog_refill_under"] = args.backlog_refill_under
             if args.journal_high_mark is not None:
                 tick_kwargs["journal_high"] = args.journal_high_mark
             if args.journal_low_mark is not None:
