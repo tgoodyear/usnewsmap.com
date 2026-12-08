@@ -423,20 +423,24 @@ WRITERS = 8
 
 
 def store(name, data):
-    dest = os.path.join(stage, name)
-    os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
-    tmp = f"{dest}.tmp-{os.getpid()}"
+    # The permit goes back however the write ends, a directory that cannot be made included:
+    # the reader waits on a permit, and must get one to come round and report the failure.
     try:
-        with open(tmp, "wb") as out:
-            out.write(data)
-        if os.path.getsize(tmp) != len(data):
-            raise OSError(f"{name} was not all written")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dest)
+        dest = os.path.join(stage, name)
+        os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+        tmp = f"{dest}.tmp-{os.getpid()}"
+        try:
+            with open(tmp, "wb") as out:
+                out.write(data)
+            if os.path.getsize(tmp) != len(data):
+                raise OSError(f"{name} was not all written")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, dest)
+        finally:
+            # A failed write leaves no partial file behind.
+            if os.path.exists(tmp):
+                os.unlink(tmp)
     finally:
-        # A failed write leaves no partial file behind.
-        if os.path.exists(tmp):
-            os.unlink(tmp)
         room.release()
 
 
@@ -489,17 +493,18 @@ with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool, \
             sys.exit(f"error: {m.name} is over its size limit")
         # Read whole before any of it is written, so a short or broken stream leaves no partial
         # file behind. A write that failed stops the receive at the next member.
-        data = tar.extractfile(m).read()
-        if len(data) != m.size:
-            sys.exit(f"error: {m.name} came short")
-        for done in [f for f in writes.values() if f.done()]:
-            done.result()
-        # A name that comes twice is written twice in the order it came: the first write ends
-        # before the second starts, and both use the same temporary name.
-        if m.name in writes:
-            writes[m.name].result()
+        # The permit is taken before the read: no more than 2 * WRITERS files are in memory.
         room.acquire()
         try:
+            data = tar.extractfile(m).read()
+            if len(data) != m.size:
+                sys.exit(f"error: {m.name} came short")
+            for done in [f for f in writes.values() if f.done()]:
+                done.result()
+            # A name that comes twice is written twice in the order it came: the first write
+            # ends before the second starts, and both use the same temporary name.
+            if m.name in writes:
+                writes[m.name].result()
             writes[m.name] = pool.submit(store, m.name, data)
         except BaseException:
             room.release()
