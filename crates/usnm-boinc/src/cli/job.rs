@@ -16,11 +16,19 @@ use usnm_state::{
 pub struct ExportArgs {
     #[arg(long)]
     manifest: PathBuf,
-    /// Text file: one canonical page key per line, at most 500 pages from one batch.
+    /// Text file: one canonical page key per line, at most 500 pages, from one batch unless
+    /// --page-batches names each page's.
     #[arg(long)]
     pages: PathBuf,
-    #[arg(long)]
-    batch: String,
+    /// The pages' base batch.
+    #[arg(long, required_unless_present = "page_batches")]
+    batch: Option<String>,
+    /// With --claims, in place of --batch: a text file of `<page key> <base batch>` lines, one
+    /// for each page in --pages and no other (#2387). One run then takes queue-fed pages from
+    /// many base batches, with one ledger read under the `ocr-sync` lock for all of them. Each
+    /// page's claim must name the batch given here.
+    #[arg(long, requires = "claims", conflicts_with_all = ["batch", "line_read"])]
+    page_batches: Option<PathBuf>,
     #[arg(long)]
     scans: PathBuf,
     #[arg(long)]
@@ -86,6 +94,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         timeout_secs,
         claims,
         deadline_retries,
+        page_batches,
         curated_url,
         reference_url,
         state_file,
@@ -108,7 +117,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         &ExportOptions {
             manifest,
             pages,
-            batch,
+            batch: batch.unwrap_or_default(),
             scans,
             root,
             plan,
@@ -116,6 +125,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
             timeout_secs,
             claims,
             deadline_retries,
+            page_batches,
             line_read,
             loc_alto,
             line_boxes,

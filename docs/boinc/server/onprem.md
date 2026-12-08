@@ -685,6 +685,11 @@ until five minutes before it expires. With that image, a batched `collect` takes
 `COLLECT_PARALLEL=<1 to 8>` (the controller's `--collect-parallel`) and collects that many jobs
 at once. The default is still one at a time.
 
+A batched `export` of queue-fed pages takes `EXPORT_TOGETHER=1` (the controller's
+`--export-together`, #2387): one `usnm-boinc export --page-batches` run for all the batches of the
+execution, then each batch on its own only if that run fails. The step runner passes the variable
+only from the commit that added it, so install the new `usnm-boinc-step` with the image.
+
 To ship a hand-off fix without a new server image, build the changed `usnm-boinc` or
 `handoff-job.sh` over the running image, built on bookworm from the running image's source plus the
 fix, and put the new image's `sha256:<id>` in `/etc/usnm-boinc/handoff-image`. Only hand-off steps

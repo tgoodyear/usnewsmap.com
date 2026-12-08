@@ -652,9 +652,9 @@ fn cached(scans: &Path, row: &ManifestRow) -> anyhow::Result<(Vec<u8>, prefetch:
 /// The rows `export` builds queue-fed jobs from: one per selected page, from its claim file,
 /// with the claims by doc id. The scan is then found and checked against its sidecar (doc id,
 /// batch, batch version, checksum) as a manifest page's is.
-fn claimed_rows(
+fn claimed_rows<'a>(
     dir: &Path,
-    batch: &str,
+    batch_of: impl Fn(&str) -> &'a str,
     selected: &BTreeSet<String>,
 ) -> anyhow::Result<(Vec<ManifestRow>, BTreeMap<String, claim::Claim>)> {
     let mut claims = BTreeMap::new();
@@ -666,7 +666,7 @@ fn claimed_rows(
             let message = claim.message()?;
             ensure!(
                 message.page == *page
-                    && message.batch == batch
+                    && message.batch == batch_of(page)
                     && message.language == claim.ledger.language,
                 "the claim for {} is not this page and batch's queue message and ledger row",
                 key.doc_id()
@@ -749,6 +749,12 @@ pub struct ExportOptions {
     /// for the selected page's claim, are under `root`. That page's job takes the recorded
     /// deadline. A job whose page isn't selected is passed over.
     pub deadline_retries: Vec<String>,
+    /// With `claims`, each selected page's base batch, in place of `batch` (which is then
+    /// empty): a text file of `<page key> <base batch>` lines, one for each page in `pages`
+    /// and no other (#2387). Queued pages come about 2.5 to a base batch, and every export
+    /// run loads the ledger under the `ocr-sync` lock; with this, one run takes a tick's
+    /// pages whatever their batches. Each page's claim must still name the batch given here.
+    pub page_batches: Option<PathBuf>,
     /// Read only the page's lines in this language, one LoC ALTO line box at a time, with the
     /// language's line route (#1621): `chr`. Needs `loc_alto` or `line_boxes`; not for queue-fed
     /// pages.
@@ -765,6 +771,30 @@ pub struct ExportOptions {
     /// the English model on the words that are Latin, under profile `chr_phoenix+eng` and rule
     /// `line-merge-v2`. Without it the line job is the one of #1621, `chr_phoenix` alone.
     pub line_words: bool,
+}
+/// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
+/// A page named twice, a line of another shape or an invalid batch name is refused.
+fn read_page_batches(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut batches = BTreeMap::new();
+    for line in String::from_utf8(read(path, 128 * 1024)?)?.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(page), Some(batch), None) = (fields.next(), fields.next(), fields.next()) else {
+            ensure!(
+                line.trim().is_empty(),
+                "--page-batches lines are `<page key> <base batch>`"
+            );
+            continue;
+        };
+        ensure!(
+            usnm_ocr_contract::message::is_base_batch_name(batch),
+            "invalid base batch for {page}"
+        );
+        ensure!(
+            batches.insert(page.to_owned(), batch.to_owned()).is_none(),
+            "--page-batches names {page} twice"
+        );
+    }
+    Ok(batches)
 }
 /// The Tesseract models the worker image holds, from the model lock.
 pub fn installed_models() -> BTreeSet<String> {
@@ -792,10 +822,22 @@ pub async fn export(
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
         "invalid plan id"
     );
-    ensure!(
-        usnm_ocr_contract::message::is_base_batch_name(&opts.batch),
-        "invalid base batch"
-    );
+    let page_batches = match &opts.page_batches {
+        Some(path) => {
+            ensure!(
+                opts.batch.is_empty() && opts.claims.is_some() && opts.line_read.is_none(),
+                "--page-batches is for queue-fed pages (--claims), in place of --batch"
+            );
+            Some(read_page_batches(path)?)
+        }
+        None => {
+            ensure!(
+                usnm_ocr_contract::message::is_base_batch_name(&opts.batch),
+                "invalid base batch"
+            );
+            None
+        }
+    };
     if let Some(language) = &opts.line_read {
         ensure!(
             boinc::LINE_LANGUAGES.contains(&language.as_str()),
@@ -867,6 +909,19 @@ pub async fn export(
             }
         );
     }
+    if let Some(batches) = &page_batches {
+        ensure!(
+            batches.len() == selected.len() && selected.iter().all(|s| batches.contains_key(s)),
+            "--page-batches names one base batch for each page in --pages, and no other page"
+        );
+    }
+    // Checked just above: every selected page has its batch.
+    let batch_of = |page: &str| -> &str {
+        match &page_batches {
+            Some(batches) => batches.get(page).map_or("", String::as_str),
+            None => &opts.batch,
+        }
+    };
     let selected_docs: BTreeSet<String> = selected
         .iter()
         .map(|page| page.parse::<PageKey>().map(|key| key.doc_id()))
@@ -875,7 +930,7 @@ pub async fn export(
     // manifest (#1055), and its claim already holds the batch version the ledger row and
     // the published snapshot agreed on. A cohort page comes from the manifest.
     let (rows, mut claims) = if let Some(dir) = &opts.claims {
-        let (rows, claims) = claimed_rows(dir, &opts.batch, &selected)?;
+        let (rows, claims) = claimed_rows(dir, batch_of, &selected)?;
         (rows, Some(claims))
     } else {
         let rows = usnm_ocr_contract::prefetch::decode_where(
@@ -886,9 +941,10 @@ pub async fn export(
     };
     let mut chosen = BTreeMap::new();
     for row in rows {
-        if row.batch == opts.batch && selected.contains(&row.key()?.to_string()) {
+        let page = row.key()?.to_string();
+        if selected.contains(&page) && row.batch == batch_of(&page) {
             ensure!(
-                chosen.insert(row.key()?.to_string(), row).is_none(),
+                chosen.insert(page, row).is_none(),
                 "duplicate selected manifest page"
             );
         }
