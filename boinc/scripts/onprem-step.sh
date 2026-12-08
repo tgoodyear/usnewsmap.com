@@ -401,6 +401,9 @@ case $TARGET:$STEP in
 esac
 
 STAGE=${USNM_BOINC_SCAN_STAGE:-/srv/usnm-boinc/project/handoff-scans}
+# What a queue-fed export's temporary directory holds besides the scans and the pages (job
+# records, manifests, the ledger and token caches), with room to spare.
+EXPORT_TMPFS_SPARE_MB=2048
 if [ "$TARGET" = scans ]; then
   if $WHAT_IF; then
     echo "would receive scans from stdin into $STAGE"
@@ -411,8 +414,30 @@ if [ "$TARGET" = scans ]; then
   # The tar comes on stdin; python3's tarfile reads it as a stream, member by member. One
   # receive at a time (a lock in the run directory), stopped after --wait-mins.
   python3 -c '
-import fcntl, os, re, signal, sys, tarfile, time
+import concurrent.futures, fcntl, os, re, signal, sys, tarfile, threading, time
 stage, lock_path, wait, stamp_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+# The stage is an NFS mount, where each file costs a create, its writes, a commit when it is
+# closed and a rename: written one after another, those waits were about 60% of a push (8 Dec
+# 2026, 33 MB/s). This many files are written at once instead; the stream is still read in order.
+WRITERS = 8
+
+
+def store(name, data):
+    dest = os.path.join(stage, name)
+    os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+    tmp = f"{dest}.tmp-{os.getpid()}"
+    try:
+        with open(tmp, "wb") as out:
+            out.write(data)
+        if os.path.getsize(tmp) != len(data):
+            raise OSError(f"{name} was not all written")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    finally:
+        # A failed write leaves no partial file behind.
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        room.release()
 
 
 class Member(tarfile.TarInfo):
@@ -435,7 +460,11 @@ manifest_re = re.compile(r"manifests/[A-Za-z0-9][A-Za-z0-9_-]{0,63}/manifest\.pa
 # A GHN line export (#1622): the line finder boxes of each page, by its ghn: doc id.
 boxes_re = re.compile(r"line-boxes/ghn/[a-z]{1,3}[0-9]{1,12}_[0-9]{4}-[0-9]{2}-[0-9]{2}_ed-[0-9]{1,4}_seq-[0-9]{1,5}/boxes\.jsonl")
 count = total = members = 0
-with tarfile.open(fileobj=sys.stdin.buffer, mode="r|", tarinfo=Member) as tar:
+# At most this many files are held in memory, read and not yet written: a scan is 64 MiB at most.
+room = threading.BoundedSemaphore(2 * WRITERS)
+writes = {}
+with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool, \
+        tarfile.open(fileobj=sys.stdin.buffer, mode="r|", tarinfo=Member) as tar:
     for m in tar:
         # Every header counts, directories too (tarfile keeps each one): a push of 100 pages
         # has about 200 files and a few hundred directories.
@@ -458,22 +487,28 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|", tarinfo=Member) as tar:
         total += m.size
         if m.size > cap or count > 1000 or total > 32 * 1024 ** 3:
             sys.exit(f"error: {m.name} is over its size limit")
-        dest = os.path.join(stage, m.name)
-        os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
-        tmp = f"{dest}.tmp-{os.getpid()}"
+        # Read whole before any of it is written, so a short or broken stream leaves no partial
+        # file behind. A write that failed stops the receive at the next member.
+        data = tar.extractfile(m).read()
+        if len(data) != m.size:
+            sys.exit(f"error: {m.name} came short")
+        for done in [f for f in writes.values() if f.done()]:
+            done.result()
+        # A name that comes twice is written twice in the order it came: the first write ends
+        # before the second starts, and both use the same temporary name.
+        if m.name in writes:
+            writes[m.name].result()
+        room.acquire()
         try:
-            src = tar.extractfile(m)
-            with open(tmp, "wb") as out:
-                while chunk := src.read(1 << 20):
-                    out.write(chunk)
-            if os.path.getsize(tmp) != m.size:
-                sys.exit(f"error: {m.name} came short")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, dest)
-        finally:
-            # A short or broken stream leaves no partial file behind.
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+            writes[m.name] = pool.submit(store, m.name, data)
+        except BaseException:
+            room.release()
+            raise
+        del data
+    # Every file is in place before the receive reports them (and before the prune below walks
+    # the stage). Leaving the pool on an error waits for the writes already handed over too.
+    for done in writes.values():
+        done.result()
 # Prune what no job needs any more: a scan is read until its job is submitted, and the lease is 36 hours.
 # At most once an hour (#2387), by the time of a stamp beside the lock: the walk reads the times
 # of every staged file, about 10 s for 46,000 files, and a tick sends ten pushes.
@@ -1023,12 +1058,52 @@ if [ "$TARGET" = handoff ]; then
   # container's copies. Queue-fed exports, and line exports (#1621), whose pages, ALTO and
   # manifest are staged here: any other cohort export's scans still go to the container.
   local_export=false
+  queue_export=false
   for v in ${VARS[@]+"${VARS[@]}"}; do
     case $v in HANDOFF_CLAIMS=1 | HANDOFF_LINE_READ=?*) local_export=true ;; esac
+    case $v in HANDOFF_CLAIMS=1) queue_export=true ;; esac
   done
   if [ "$STEP" = export ] && [ -d "$STAGE" ] && $local_export; then
     echo "HANDOFF_LOCAL_SCANS=1" >> "$envfile"
     run+=(-v "$STAGE:/scans:ro")
+    # The job copies the listed scans into its temporary directory, writes each job's page
+    # beside them and deletes both before it ends: on the container's disk that was about 10 GB
+    # written for a tick's 1,000 pages, to a disk that is itself a file on NFS here (8 Dec 2026).
+    # A queue-fed export keeps them in memory instead, when twice the listed scans and
+    # EXPORT_TMPFS_SPARE_MB for everything else the job puts there come to no more than
+    # USNM_BOINC_EXPORT_TMPFS_MAX_MB (0 turns this off). A larger export, and one that names a
+    # scan this host cannot size, uses the disk as before.
+    tmpfs_max=${USNM_BOINC_EXPORT_TMPFS_MAX_MB:-16384}
+    [[ $tmpfs_max =~ ^[0-9]{1,7}$ ]] || die "USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB"
+    if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
+      tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" ${VARS[@]+"${VARS[@]}"} <<'PY'
+import os
+import sys
+
+stage, most, spare = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+scans = [name for v in sys.argv[4:] if v.startswith("HANDOFF_SCANS=")
+         for name in v.split("=", 1)[1].split(",") if name]
+total = 0
+try:
+    for scan in scans:
+        if not scan.startswith("keep/") or ".." in scan.split("/"):
+            raise ValueError(scan)
+        for name in (scan, scan + ".json"):
+            total += os.lstat(os.path.join(stage, name)).st_size
+except (OSError, ValueError):
+    # The job says which scan is missing or misnamed.
+    sys.exit(0)
+need = (2 * total >> 20) + 1 + spare
+if scans and need <= most:
+    print(need)
+PY
+      ) || tmpfs_mb=
+      if [ -n "$tmpfs_mb" ]; then
+        # exec, as the container's own /tmp allows; podman's tmpfs default is noexec.
+        run+=(--tmpfs "/tmp:rw,exec,nosuid,nodev,mode=1777,size=${tmpfs_mb}m")
+        echo "export keeps its temporary files in memory (up to $tmpfs_mb MiB)" >&2
+      fi
+    fi
   fi
   [ -z "$RETRY_JOURNAL_HOST" ] || run+=(-v "$RETRY_JOURNAL_HOST:/retry-journal:ro")
   "${run[@]}" --timeout "$step_timeout" --entrypoint /usr/local/lib/usnm-boinc/handoff-job.sh "$IMAGE" || rc=$?
