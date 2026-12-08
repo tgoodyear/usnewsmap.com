@@ -347,6 +347,51 @@ class OnpremStep(unittest.TestCase):
                 self.assertLess(time.time() - stamp.stat().st_mtime, 60)
                 self.assertFalse(shut.exists())
 
+    def test_scans_receive_writes_many_files_and_a_repeated_name_in_order(self):
+        # The files of a push are written several at a time (8 Dec 2026): every one lands whole,
+        # a name sent twice ends as the later one, and no temporary file is left.
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            members = []
+            for i in range(1, 61):
+                scan = f"keep/nbu_gage/sn1/1890-05-{i % 28 + 1:02d}/1/{i}.jp2"
+                members.append((scan, bytes([i]) * (1000 + 4096 * i)))
+                members.append((scan + ".json", b'{"n": %d}' % i))
+            again = "keep/nbu_gage/sn1/1890-06-01/1/1.jp2"
+            members += [(again, b"first" * 50000), (again, b"second")]
+            done = self.receive(members, stage)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            total = sum(len(data) for _, data in members)
+            self.assertIn(f"received {len(members)} files ({total} bytes)".encode(), done.stdout)
+            for name, data in members[:-2]:
+                self.assertEqual(Path(stage, name).read_bytes(), data, name)
+            self.assertEqual(Path(stage, again).read_bytes(), b"second")
+            left = sorted(str(p.relative_to(stage)) for p in Path(stage).rglob("*") if p.is_file())
+            self.assertEqual(left, sorted({name for name, _ in members}))
+            self.assertEqual({oct(p.stat().st_mode & 0o777) for p in Path(stage).rglob("*") if p.is_file()},
+                             {"0o644"})
+
+    def test_scans_receive_fails_when_a_file_cannot_be_written(self):
+        # A write that fails in a writer fails the receive, and the files before it stay.
+        if os.geteuid() == 0:
+            self.skipTest("root writes into any directory")
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            shut = Path(stage, "keep/nbu_gage/sn1/1890-05-04/1")
+            shut.mkdir(parents=True)
+            shut.chmod(0o555)
+            try:
+                done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/7.jp2", b"scan"),
+                                     ("keep/nbu_gage/sn1/1890-05-04/1/8.jp2", b"scan"),
+                                     ("keep/nbu_gage/sn1/1890-05-05/1/9.jp2", b"scan")], stage)
+            finally:
+                shut.chmod(0o755)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(b"the scans were not all received", done.stderr)
+            self.assertNotIn(b"received", done.stdout)
+            self.assertEqual(Path(stage, "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").read_bytes(), b"scan")
+            self.assertEqual(list(shut.iterdir()), [])
+
     def test_scans_receive_prunes_at_four_days(self):
         with tempfile.TemporaryDirectory() as d:
             stage = os.path.join(d, "stage")
@@ -1321,6 +1366,63 @@ class OnpremStep(unittest.TestCase):
         done = self.run_step(ssh="usnm-boinc-step --env prod --target handoff --step export "
                                  "--var HANDOFF_LINE_READ=chr --var HANDOFF_LINE_WORDS=1 --what-if")
         self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_queue_export_keeps_its_temporary_files_in_memory_when_they_fit(self):
+        # 8 Dec 2026: a queue-fed export's copies of the scans and its pages go to a tmpfs sized
+        # from the listed scans; a line export, one too large for the cap or for half the host's
+        # available memory, or one naming a scan that is not staged uses the container's disk.
+        self.write_handoff_env()
+        stage = Path(self.conf.name, "stage")
+        scans = [f"keep/dlc_misctopsn83020866/sn83020866/1828-03-06/1/{n}.jpg" for n in (1, 2)]
+        for scan in scans:
+            Path(stage, scan).parent.mkdir(parents=True, exist_ok=True)
+            Path(stage, scan).write_bytes(b"s" * (3 << 20))
+            Path(stage, scan + ".json").write_text("{}")
+
+        meminfo = Path(self.conf.name, "meminfo")
+        meminfo.write_text(f"MemTotal: 33554432 kB\nMemAvailable: {2061 << 11} kB\n")
+
+        def export(*extra, scans=scans, **env):
+            env = {"USNM_BOINC_MEMINFO": str(meminfo), **env}
+            done, _ = self.run_for_real(
+                "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+                "--var", "HANDOFF_PAGES=sn83020866/1828-03-06/ed-1/seq-1,sn83020866/1828-03-06/ed-1/seq-2",
+                "--var", "HANDOFF_BATCH=dlc_misctopsn83020866", "--var", "HANDOFF_PLAN=queue-feed-1",
+                "--var", "HANDOFF_MANIFEST=queue-a/manifest.parquet",
+                "--var", "ENGINE_IMAGE=sha256:" + "c" * 64,
+                "--var", "HANDOFF_SCANS=" + ",".join(scans), *extra,
+                extra_env={"USNM_BOINC_SCAN_STAGE": str(stage), **env})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            arguments = Path(self.conf.name, "podman-args").read_text().splitlines()
+            self.assertIn(f"{stage}:/scans:ro", arguments)
+            return ([a for a, before in zip(arguments[1:], arguments) if before == "--tmpfs"], done.stderr)
+
+        # Twice the 6 MiB of scans, a MiB for the sidecars and the rounding, and the spare 2048.
+        mounts, stderr = export("--var", "HANDOFF_CLAIMS=1")
+        self.assertEqual(mounts, ["/tmp:rw,exec,nosuid,nodev,mode=1777,size=2061m"])
+        self.assertIn("in memory (up to 2061 MiB)", stderr)
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_EXPORT_TMPFS_MAX_MB="2061")[0], mounts)
+        for extra, env in ((("--var", "HANDOFF_LINE_READ=chr"), {}),
+                           (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "2060"}),
+                           (("--var", "HANDOFF_CLAIMS=1"), {"USNM_BOINC_EXPORT_TMPFS_MAX_MB": "0"})):
+            with self.subTest(extra=extra, env=env):
+                mounts, stderr = export(*extra, **env)
+                self.assertEqual(mounts, [])
+                self.assertNotIn("in memory", stderr)
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", scans=scans + [scans[0][:-5] + "3.jpg"])[0], [])
+        # No more than half of what the host reports as available; none where that cannot be read.
+        meminfo.write_text(f"MemAvailable: {(2061 << 11) - 1} kB\n")
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1")[0], [])
+        for unread in ("MemTotal: 33554432 kB\n", "MemAvailable: lots kB\n"):
+            meminfo.write_text(unread)
+            self.assertEqual(export("--var", "HANDOFF_CLAIMS=1")[0], [])
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_MEMINFO=str(meminfo) + ".none")[0], [])
+        done, _ = self.run_for_real(
+            "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
+            "--var", "HANDOFF_CLAIMS=1", "--var", "HANDOFF_SCANS=" + scans[0],
+            extra_env={"USNM_BOINC_SCAN_STAGE": str(stage), "USNM_BOINC_EXPORT_TMPFS_MAX_MB": "lots"})
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB", done.stderr)
 
     def test_line_report_is_an_operators_step_taking_only_job_ids(self):
         self.write_handoff_env()
