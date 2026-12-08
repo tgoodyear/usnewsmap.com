@@ -15,6 +15,16 @@ was staged, not the scan's, because the prune goes by that time.
 Staged files older than 4 days are pruned at most once an hour, as the receive step does. The
 files and directories made here are given the stage directory's owner, so the receive step on
 the BOINC host can still prune them.
+
+The receive step and this helper write and prune one tree from two machines, so both hold one
+lock while they do: a POSIX lock (lockf) on `.stage-scans.lock` in the stage. An NFS server
+applies a client's POSIX lock to its own processes and theirs to the client. It does not do
+that for flock.
+
+The BOINC host can write the stage too, and this helper may run as root, so nothing below the
+stage is reached by a path: each directory is opened from its parent without following a
+symbolic link, and files are made, renamed and deleted by name in an open directory. A
+symbolic link put where a directory or a file goes is refused or replaced, never followed.
 """
 
 import argparse
@@ -23,6 +33,8 @@ import errno
 import fcntl
 import os
 import re
+import secrets
+import signal
 import stat
 import sys
 import time
@@ -35,6 +47,9 @@ SIDECAR_CAP = 64 * 1024
 WRITERS = 8
 PRUNE_AFTER = 4 * 86400
 PRUNE_TOPS = ("keep", "loc-alto", "line-boxes", "manifests")
+LOCK = ".stage-scans.lock"
+STAMP = ".stage-scans.pruned"
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # What copy_file_range answers when it cannot copy between these two files at all.
 NO_RANGE_COPY = {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM}
 
@@ -70,73 +85,105 @@ def copy_data(src, dst, size):
 
 class Stage:
     def __init__(self, root):
-        self.root = root
-        owner = os.stat(root)
+        self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        owner = os.fstat(self.fd)
         self.owner = (owner.st_uid, owner.st_gid)
         self.chown = self.owner != (os.geteuid(), os.getegid())
 
-    def own(self, target):
-        if self.chown:
-            os.chown(target, *self.owner)
+    def open_dir(self, parts):
+        """Open the directory `parts` below the stage, making what is missing with the stage's owner."""
+        fd = os.dup(self.fd)
+        try:
+            for part in parts:
+                try:
+                    below = os.open(part, DIRECTORY, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                        made = True
+                    except FileExistsError:
+                        made = False
+                    below = os.open(part, DIRECTORY, dir_fd=fd)
+                    if made:
+                        os.fchmod(below, 0o755)
+                        if self.chown:
+                            os.fchown(below, *self.owner)
+                os.close(fd)
+                fd = below
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
 
-    def make_dirs(self, directory):
-        """Make the missing directories down to `directory`, each with the stage's owner."""
-        missing = []
-        while not os.path.isdir(directory):
-            missing.append(directory)
-            directory = os.path.dirname(directory)
-        for path in reversed(missing):
-            try:
-                os.mkdir(path, 0o755)
-            except FileExistsError:
-                continue
-            os.chmod(path, 0o755)
-            self.own(path)
+    def open_file(self, name):
+        """Open the lock or the stamp at the top of the stage, making it with the stage's owner."""
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=self.fd)
+        except FileExistsError:
+            fd = os.open(name, flags, dir_fd=self.fd)
+        else:
+            os.fchmod(fd, 0o644)
+            if self.chown:
+                os.fchown(fd, *self.owner)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(f"{name} in the stage is not a regular file")
+        return fd
+
+    def lock(self, wait_mins):
+        """Take the lock the receive step also takes, giving up after `wait_mins`."""
+        def late(_signum, _frame):
+            sys.exit(f"error: the stage was still locked after {wait_mins} minutes")
+        fd = self.open_file(LOCK)
+        signal.signal(signal.SIGALRM, late)
+        signal.alarm(wait_mins * 60)
+        fcntl.lockf(fd, fcntl.LOCK_EX)
+        signal.alarm(0)
+        return fd
 
     def put(self, source, name, cap):
         """Copy one file to its name in the stage; returns its size and whether it was shared."""
-        dest = os.path.join(self.root, name)
-        tmp = f"{dest}.tmp-{os.getpid()}"
-        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        directory, _, base = name.rpartition("/")
+        # A name of its own that nothing else has: the file is made new or not at all.
+        tmp = f"{base}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             info = os.fstat(src)
             if not stat.S_ISREG(info.st_mode):
                 raise OSError(f"{source} is not a regular file")
             if info.st_size > cap:
                 raise OSError(f"{source} is over its size limit")
-            # The receive step on the BOINC host removes a directory its prune finds empty, so
-            # one made here can be gone before the file is in it: make it again.
-            for attempt in range(3):
-                self.make_dirs(os.path.dirname(dest))
-                try:
-                    dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-                    break
-                except FileNotFoundError:
-                    if attempt == 2:
-                        raise
+            where = self.open_dir(directory.split("/"))
             try:
+                dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o644, dir_fd=where)
                 try:
-                    shared = copy_data(src, dst, info.st_size)
-                    os.fchmod(dst, 0o644)
-                    if self.chown:
-                        os.fchown(dst, *self.owner)
-                finally:
-                    os.close(dst)
-                os.replace(tmp, dest)
-            except BaseException:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
-                raise
+                    try:
+                        shared = copy_data(src, dst, info.st_size)
+                        os.fchmod(dst, 0o644)
+                        if self.chown:
+                            os.fchown(dst, *self.owner)
+                    finally:
+                        os.close(dst)
+                    # A rename replaces what has the name, a symbolic link included.
+                    os.replace(tmp, base, src_dir_fd=where, dst_dir_fd=where)
+                except BaseException:
+                    try:
+                        os.unlink(tmp, dir_fd=where)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            finally:
+                os.close(where)
         finally:
             os.close(src)
         return info.st_size, shared
 
-    def prune(self, stamp, now):
+    def prune(self, now):
         """Delete staged files older than 4 days, at most once an hour; returns how many."""
         try:
-            if 0 <= now - os.stat(stamp).st_mtime < 3600:
+            if 0 <= now - os.stat(STAMP, dir_fd=self.fd, follow_symlinks=False).st_mtime < 3600:
                 return 0
         except FileNotFoundError:
             pass
@@ -144,23 +191,32 @@ class Stage:
         pruned = 0
         unread = []
         for top in PRUNE_TOPS:
-            base = os.path.join(self.root, top)
-            if not os.path.isdir(base):
+            try:
+                base = os.open(top, DIRECTORY, dir_fd=self.fd)
+            except FileNotFoundError:
                 continue
-            for root, _dirs, files in os.walk(base, topdown=False, onerror=unread.append):
-                for name in files:
-                    path = os.path.join(root, name)
-                    try:
-                        if os.lstat(path).st_mtime < cutoff:
-                            os.unlink(path)
-                            pruned += 1
-                    except FileNotFoundError:
-                        pass
-                if root != base:
-                    try:
-                        os.rmdir(root)
-                    except OSError:
-                        pass
+            except OSError as err:
+                unread.append(err)
+                continue
+            try:
+                # fwalk hands over each directory open, and does not go into a symbolic link.
+                for _root, dirs, files, here in os.fwalk(
+                        ".", topdown=False, onerror=unread.append, follow_symlinks=False, dir_fd=base):
+                    for name in files:
+                        try:
+                            if os.stat(name, dir_fd=here, follow_symlinks=False).st_mtime < cutoff:
+                                os.unlink(name, dir_fd=here)
+                                pruned += 1
+                        except FileNotFoundError:
+                            pass
+                    # The directories below this one were walked first: the empty ones go.
+                    for name in dirs:
+                        try:
+                            os.rmdir(name, dir_fd=here)
+                        except OSError:
+                            pass
+            finally:
+                os.close(base)
         # Stamped only when the walk read every directory, so one that left some out is tried
         # again by the next run. The scans are staged either way.
         if unread:
@@ -168,9 +224,11 @@ class Stage:
             print(f"warning: the prune could not read {len(unread)} directories, the first "
                   f"{first.filename}: {first.strerror}; the next run prunes again", file=sys.stderr)
         else:
-            with open(stamp, "w"):
-                pass
-            os.utime(stamp, (now, now))
+            stamp = self.open_file(STAMP)
+            try:
+                os.utime(stamp, (now, now))
+            finally:
+                os.close(stamp)
         return pruned
 
 
@@ -195,15 +253,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--stage", required=True, help="the staging tree the BOINC host's export reads")
     parser.add_argument("--no-prune", action="store_true", help="leave the hourly prune to another run")
+    parser.add_argument("--wait-mins", type=int, default=30,
+                        help="how long to wait for the stage's lock (default 30)")
     args = parser.parse_args()
     root = args.stage.rstrip("/")
     if not os.path.isabs(root) or not os.path.isdir(root):
         sys.exit(f"error: --stage {args.stage} is not a directory here")
+    if not 1 <= args.wait_mins <= 1440:
+        sys.exit("error: --wait-mins is 1 to 1440")
     pairs = read_pairs(sys.stdin)
     stage = Stage(root)
-    # One run at a time: the prune removes empty directories, and a run fills them.
-    lock = os.open(os.path.join(root, ".stage-scans.lock"), os.O_WRONLY | os.O_CREAT, 0o644)
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    # One writer or prune at a time, here or on the BOINC host: a prune removes old files and
+    # empty directories, and a run fills them. Held until this process ends.
+    stage.lock(args.wait_mins)
     jobs = []
     for source, name in pairs:
         jobs.append((source, name, SCAN_CAP))
@@ -222,7 +284,7 @@ def main():
             shared += was_shared
     if failed:
         sys.exit(f"error: {len(failed)} of {len(jobs)} files were not staged, the first {sorted(failed)[0]}")
-    pruned = 0 if args.no_prune else stage.prune(os.path.join(root, ".stage-scans.pruned"), time.time())
+    pruned = 0 if args.no_prune else stage.prune(time.time())
     print(f"staged {len(jobs)} files ({total} bytes, {shared} by copy_file_range), pruned {pruned}",
           file=sys.stderr)
 

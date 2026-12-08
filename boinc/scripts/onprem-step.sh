@@ -412,7 +412,8 @@ if [ "$TARGET" = scans ]; then
   [ -n "$WAIT_MINS" ] || die "--wait-mins is required on-prem"
   mkdir -p "$STAGE"
   # The tar comes on stdin; python3's tarfile reads it as a stream, member by member. One
-  # receive at a time (a lock in the run directory), stopped after --wait-mins.
+  # receive at a time (a lock in the run directory, and one in the stage that a copy made on
+  # the machine holding the stage takes too), stopped after --wait-mins.
   python3 -c '
 import concurrent.futures, fcntl, os, re, signal, sys, tarfile, threading, time
 stage, lock_path, wait, stamp_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
@@ -457,6 +458,12 @@ class Member(tarfile.TarInfo):
 signal.alarm(wait * 60)
 lock = open(lock_path, "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
+# The machine that holds the stage can fill and prune it too (stage_scans.py, #2418), and the
+# lock above is a file on this one. Both sides also hold a lock on a file in the stage while
+# they write and prune. It is a POSIX lock (lockf): an NFS server applies a client POSIX lock
+# to its own processes and theirs to the client, which it does not do for flock.
+stage_lock = os.open(os.path.join(stage, ".stage-scans.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+fcntl.lockf(stage_lock, fcntl.LOCK_EX)
 name_re = re.compile(r"keep/[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]{1,4}/[0-9]{1,5}\.(jp2|jpg)(\.json)?")
 # A line export (#1621): LoC ALTO for each page, and a prefetch manifest of the pages.
 alto_re = re.compile(r"loc-alto/[a-z0-9]{1,16}/[0-9]{4}/[0-9]{2}/[0-9]{2}/ed-[0-9]{1,4}/seq-[0-9]{1,5}/ocr\.xml")

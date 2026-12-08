@@ -1,3 +1,5 @@
+import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -217,6 +219,64 @@ class PushKeepPage(unittest.TestCase):
         self.assertEqual(r.returncode, 3, r.stderr)
         self.assertFalse((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
         self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/8.jp2").exists())
+
+    def test_onprem_stage_follows_no_symbolic_link_in_the_stage(self):
+        # The BOINC host can write the stage too: a link it puts there must not send a file
+        # this run writes, or a prune's delete, anywhere else.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=b"scan")
+        self.scan("nbu_gage/sn2/1890-05-03/1/7", "jp2", data=b"scan")
+        stage = self.tmp / "stage"
+        outside = self.tmp / "outside"
+        victim = outside / "victim"
+        old = outside / "kept/old.jp2"
+        old.parent.mkdir(parents=True)
+        for f in (victim, old):
+            f.write_bytes(b"not a scan")
+            os.utime(f, (time.time() - 9 * 86400,) * 2)
+        # A link where the scan goes is replaced by the scan, and what it pointed at is left.
+        named = stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2"
+        named.parent.mkdir(parents=True)
+        named.symlink_to(victim)
+        # A link to a directory among the staged ones is not walked by the prune.
+        (stage / "keep/linked").symlink_to(outside / "kept")
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(named.is_symlink())
+        self.assertEqual(named.read_bytes(), b"scan")
+        self.assertEqual(victim.read_bytes(), b"not a scan")
+        self.assertTrue(old.exists())
+        # A link where a directory goes: the scan is refused, and nothing is written through it.
+        (stage / "keep/nbu_gage/sn2").symlink_to(outside)
+        stage, r = self.stage_push("nbu_gage/sn2/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("were not staged", r.stderr)
+        self.assertEqual(sorted(f.name for f in outside.iterdir()), ["kept", "victim"])
+        # A link where the lock goes: the run stops before it writes anything.
+        (stage / ".stage-scans.lock").unlink()
+        (stage / ".stage-scans.lock").symlink_to(victim)
+        named.unlink()
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(named.exists())
+        self.assertEqual(victim.read_bytes(), b"not a scan")
+
+    def test_onprem_stage_waits_for_the_lock_the_receive_step_holds(self):
+        # The receive step on the BOINC host holds a POSIX lock on this file while it writes and
+        # prunes the same tree over NFS (boinc/scripts/onprem-step.sh).
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        with open(stage / ".stage-scans.lock", "w") as held, \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            push = pool.submit(self.stage_push, "nbu_gage/sn1/1890-05-03/1/7")
+            time.sleep(1.5)
+            self.assertFalse(push.done(), "the push went on while the stage was locked")
+            self.assertFalse((stage / "keep").exists())
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            stage, r = push.result(timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
 
     def test_onprem_stage_argument_checks(self):
         self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
