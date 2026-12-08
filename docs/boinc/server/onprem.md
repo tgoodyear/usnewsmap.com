@@ -690,6 +690,12 @@ A batched `export` of queue-fed pages takes `EXPORT_TOGETHER=1` (the controller'
 execution, then each batch on its own only if that run fails. The step runner passes the variable
 only from the commit that added it, so install the new `usnm-boinc-step` with the image.
 
+A resumed `export` of several batches also takes `HANDOFF_JOB_PAGES`, the page of each job in
+`HANDOFF_JOBS`. The step runner refused it over ssh until 8 December, which failed every export
+of a plan with `--batch-export` once pages of more than one batch had journals but were not yet
+submitted. `test_onprem_step.py` now compares the controller's export variables with the step
+runner's list. Install the new `usnm-boinc-step` before a plan runs with `--batch-export` again.
+
 To ship a hand-off fix without a new server image, build the changed `usnm-boinc` or
 `handoff-job.sh` over the running image, built on bookworm from the running image's source plus the
 fix, and put the new image's `sha256:<id>` in `/etc/usnm-boinc/handoff-image`. Only hand-off steps

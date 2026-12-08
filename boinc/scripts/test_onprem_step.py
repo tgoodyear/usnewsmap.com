@@ -4,6 +4,7 @@ Every case stops before podman: --what-if, or a refusal. The host settings come 
 USNM_BOINC_CONF directory.
 """
 
+import ast
 import json
 import os
 import re
@@ -619,10 +620,43 @@ class OnpremStep(unittest.TestCase):
                         " --var HANDOFF_PLAN=queue-feed-1 --var HANDOFF_MANIFEST=pages-v1/manifest.parquet"
                         " --var ENGINE_IMAGE=sha256:" + "c" * 64 +
                         " --var HANDOFF_SCANS=keep/nbu_gage/sn1/1890-05-03/1/7.jp2,keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"
+                        " --var HANDOFF_CLAIMS=1 --what-if",
+                        # A resumed export of several batches names each journal's page (8 Dec).
+                        "--env prod --target handoff --step export --var HANDOFF_PAGES=sn1/1890-05-03/ed-1/seq-7,"
+                        "sn2/1890-05-03/ed-1/seq-1 --var HANDOFF_BATCHES=nbu_gage,dlc_aaa --var EXPORT_TOGETHER=1"
+                        " --var HANDOFF_PLAN=queue-feed-1 --var HANDOFF_MANIFEST=pages-v1/manifest.parquet"
+                        " --var ENGINE_IMAGE=sha256:" + "c" * 64 +
+                        " --var HANDOFF_SCANS=keep/nbu_gage/sn1/1890-05-03/1/7.jp2,keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"
+                        " --var HANDOFF_JOBS=" + "d" * 64 + "," + "e" * 64 +
+                        " --var HANDOFF_JOB_PAGES=sn1/1890-05-03/ed-1/seq-7,sn2/1890-05-03/ed-1/seq-1"
                         " --var HANDOFF_CLAIMS=1 --what-if"):
             with self.subTest(command=command):
                 done = self.run_step(ssh=command)
                 self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_export_takes_every_variable_the_controller_sends(self):
+        # 8 Dec: the controller sent HANDOFF_JOB_PAGES on a resumed export of several batches and
+        # the step refused it over ssh, so every tick's export failed. The controller's export
+        # variables and the step's list are read from the two files and compared here.
+        tree = ast.parse((SCRIPT.parent / "batch_scheduler.py").read_text())
+        export = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == "export"
+                      and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                              and call.func.attr == "step"
+                              and [arg.value for arg in call.args if isinstance(arg, ast.Constant)]
+                              == ["handoff", "export"] for call in ast.walk(node)))
+        sent = set()
+        for node in ast.walk(export):
+            if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Call)
+                    and getattr(node.value.func, "id", "") == "dict"
+                    and getattr(node.targets[0], "id", "") == "variables"):
+                sent.update(keyword.arg for keyword in node.value.keywords)
+            if (isinstance(node, ast.Subscript) and getattr(node.value, "id", "") == "variables"
+                    and isinstance(node.slice, ast.Constant)):
+                sent.add(node.slice.value)
+        self.assertLessEqual({"HANDOFF_PAGES", "HANDOFF_BATCHES", "HANDOFF_JOB_PAGES"}, sent)
+        allowed = re.search(r'^HANDOFF_EXPORT_VARS="([^"]*)"$', SCRIPT.read_text(), re.M).group(1).split()
+        self.assertEqual(sent - set(allowed), set())
 
     def test_handoff_takes_only_its_steps_inputs(self):
         self.write_handoff_env()
