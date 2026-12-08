@@ -1369,8 +1369,8 @@ class OnpremStep(unittest.TestCase):
 
     def test_queue_export_keeps_its_temporary_files_in_memory_when_they_fit(self):
         # 8 Dec 2026: a queue-fed export's copies of the scans and its pages go to a tmpfs sized
-        # from the listed scans; a line export, one too large, or one naming a scan that is not
-        # staged uses the container's disk as before.
+        # from the listed scans; a line export, one too large for the cap or for half the host's
+        # available memory, or one naming a scan that is not staged uses the container's disk.
         self.write_handoff_env()
         stage = Path(self.conf.name, "stage")
         scans = [f"keep/dlc_misctopsn83020866/sn83020866/1828-03-06/1/{n}.jpg" for n in (1, 2)]
@@ -1379,7 +1379,11 @@ class OnpremStep(unittest.TestCase):
             Path(stage, scan).write_bytes(b"s" * (3 << 20))
             Path(stage, scan + ".json").write_text("{}")
 
+        meminfo = Path(self.conf.name, "meminfo")
+        meminfo.write_text(f"MemTotal: 33554432 kB\nMemAvailable: {2061 << 11} kB\n")
+
         def export(*extra, scans=scans, **env):
+            env = {"USNM_BOINC_MEMINFO": str(meminfo), **env}
             done, _ = self.run_for_real(
                 "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
                 "--var", "HANDOFF_PAGES=sn83020866/1828-03-06/ed-1/seq-1,sn83020866/1828-03-06/ed-1/seq-2",
@@ -1406,6 +1410,13 @@ class OnpremStep(unittest.TestCase):
                 self.assertEqual(mounts, [])
                 self.assertNotIn("in memory", stderr)
         self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", scans=scans + [scans[0][:-5] + "3.jpg"])[0], [])
+        # No more than half of what the host reports as available; none where that cannot be read.
+        meminfo.write_text(f"MemAvailable: {(2061 << 11) - 1} kB\n")
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1")[0], [])
+        for unread in ("MemTotal: 33554432 kB\n", "MemAvailable: lots kB\n"):
+            meminfo.write_text(unread)
+            self.assertEqual(export("--var", "HANDOFF_CLAIMS=1")[0], [])
+        self.assertEqual(export("--var", "HANDOFF_CLAIMS=1", USNM_BOINC_MEMINFO=str(meminfo) + ".none")[0], [])
         done, _ = self.run_for_real(
             "--env", "prod", "--target", "handoff", "--step", "export", "--wait-mins", "1",
             "--var", "HANDOFF_CLAIMS=1", "--var", "HANDOFF_SCANS=" + scans[0],

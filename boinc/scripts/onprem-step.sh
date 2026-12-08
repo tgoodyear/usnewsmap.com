@@ -1076,17 +1076,28 @@ if [ "$TARGET" = handoff ]; then
     # written for a tick's 1,000 pages, to a disk that is itself a file on NFS here (8 Dec 2026).
     # A queue-fed export keeps them in memory instead, when twice the listed scans and
     # EXPORT_TMPFS_SPARE_MB for everything else the job puts there come to no more than
-    # USNM_BOINC_EXPORT_TMPFS_MAX_MB (0 turns this off). A larger export, and one that names a
-    # scan this host cannot size, uses the disk as before.
+    # USNM_BOINC_EXPORT_TMPFS_MAX_MB (0 turns this off), and to no more than half the memory this
+    # host reports as available: exports of two plans can run at once, each under its own plan
+    # lock, and a receive holds up to sixteen scans besides. A larger export, one that names a
+    # scan this host cannot size, and one on a host whose available memory cannot be read use
+    # the disk as before.
     tmpfs_max=${USNM_BOINC_EXPORT_TMPFS_MAX_MB:-16384}
     [[ $tmpfs_max =~ ^[0-9]{1,7}$ ]] || die "USNM_BOINC_EXPORT_TMPFS_MAX_MB is a number of MiB"
     if $queue_export && [ "$tmpfs_max" -gt 0 ]; then
-      tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" ${VARS[@]+"${VARS[@]}"} <<'PY'
+      tmpfs_mb=$(python3 - "$STAGE" "$tmpfs_max" "$EXPORT_TMPFS_SPARE_MB" \
+        "${USNM_BOINC_MEMINFO:-/proc/meminfo}" ${VARS[@]+"${VARS[@]}"} <<'PY'
 import os
 import sys
 
-stage, most, spare = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-scans = [name for v in sys.argv[4:] if v.startswith("HANDOFF_SCANS=")
+stage, most, spare, meminfo = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+try:
+    with open(meminfo) as lines:
+        available = [int(line.split()[1]) for line in lines if line.startswith("MemAvailable:")]
+    # kB to MiB, then half of it.
+    most = min(most, available[0] >> 11)
+except (OSError, ValueError, IndexError):
+    sys.exit(0)
+scans = [name for v in sys.argv[5:] if v.startswith("HANDOFF_SCANS=")
          for name in v.split("=", 1)[1].split(",") if name]
 total = 0
 try:
