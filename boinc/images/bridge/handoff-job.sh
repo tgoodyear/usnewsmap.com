@@ -331,7 +331,7 @@ case "${HANDOFF_STEP:-}" in
     if [ -n "${HANDOFF_SCANS:-}" ]; then
       IFS=, read -r -a scans <<< "$HANDOFF_SCANS"
       [ "${#scans[@]}" -le 500 ] || fail "HANDOFF_SCANS is at most 500 cached scans"
-      staged=()
+      scan_copies=()
       for scan in "${scans[@]}"; do
         [[ "$scan" =~ ^keep/[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] && [[ "$scan" != *..* ]] ||
           fail "HANDOFF_SCANS must name cached scans under keep/"
@@ -342,7 +342,7 @@ case "${HANDOFF_STEP:-}" in
             [ -f "$local_scans/$scan$suffix" ] && [ ! -L "$local_scans/$scan$suffix" ] ||
               fail "no $scan$suffix among the scans pushed to this host"
             mkdir -p "$(dirname "$work/scans/$scan")"
-            staged+=("$scan$suffix")
+            scan_copies+=("$scan$suffix")
           done
           continue
         fi
@@ -351,11 +351,11 @@ case "${HANDOFF_STEP:-}" in
             --to "$work/scans/$scan$suffix"
         done
       done
-      if [ "${#staged[@]}" -gt 0 ]; then
+      if [ "${#scan_copies[@]}" -gt 0 ]; then
         # Eight copies at a time (#2387). One at a time, 500 scans took about 80 s of a 105 s
         # export: the staging tree read at about 50 MB/s, and at about 350 MB/s eight at a time.
         # Every name passed the pattern above, so none holds a blank, a quote or an @.
-        printf '%s\0' "${staged[@]}" |
+        printf '%s\0' "${scan_copies[@]}" |
           xargs -0 -r -P "$STAGE_PARALLEL" -I@ cp "$local_scans/@" "$work/scans/@" ||
           fail "copying the staged scans failed"
       fi
