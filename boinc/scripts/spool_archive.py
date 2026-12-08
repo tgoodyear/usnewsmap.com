@@ -135,11 +135,13 @@ def copy_file(source, path, mtime_ns):
 
 
 def campaign_arg(text):
-    """`ROOT` or `ROOT=TABLE`: a campaign's staging root and the table its collect publishes."""
+    """`ROOT` or `ROOT=TABLE`: a campaign's staging root and the table its collect publishes.
+    Both resolved here: the intent file keeps the roots, and a resume from another working
+    directory has to read the same ones."""
     root, _, table = text.partition("=")
     if not root:
         raise argparse.ArgumentTypeError("a campaign is ROOT or ROOT=TABLE")
-    return Path(root), Path(table) if table else None
+    return Path(root).resolve(), Path(table).resolve() if table else None
 
 
 def staged_units(root):

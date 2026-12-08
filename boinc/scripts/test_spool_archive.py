@@ -33,7 +33,7 @@ class SpoolArchive(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.spool = self.base / "results" / "8"
         self.spool.mkdir(parents=True)
         self.target = self.base / "archive" / "8"
@@ -391,6 +391,36 @@ class SpoolArchive(unittest.TestCase):
         hold.unlink()
         code, report = self.archive("--apply")
         self.assertEqual((code, report["removed"]), (0, 6))
+
+    def test_a_relative_campaign_root_is_kept_resolved_so_a_resume_elsewhere_reads_its_hold(self):
+        self.quiet_spool()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.base)
+        relative = [f"qwen/{name}=tables/{name}/pages.parquet" for name in ("first", "second")]
+        _, report = self.run_tool("account", campaigns=relative)
+        self.assertEqual(sorted(report["campaigns"]), sorted(str(root) for root, _ in self.roots.values()))
+        self.assertEqual(report["campaigns"][str(self.roots["first"][0])]["table"], str(self.roots["first"][1]))
+        unlink, removed = os.unlink, []
+
+        def stopped(path):
+            if len(removed) == 4:
+                raise KeyboardInterrupt
+            removed.append(path)
+            unlink(path)
+
+        with mock.patch.object(tool.os, "unlink", stopped), self.assertRaises(KeyboardInterrupt):
+            self.archive("--expect-files", "10", "--apply", campaigns=relative)
+        intent = json.loads((self.target / "intent.json").read_text())
+        self.assertEqual(sorted(intent["account"]["campaigns"]), sorted(str(root) for root, _ in self.roots.values()))
+        (self.roots["first"][0] / "HOLD").write_text("reopen pending\n")
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        os.chdir(elsewhere)
+        for campaigns in (relative, None):
+            code, report = self.archive("--apply", campaigns=campaigns)
+            self.assertEqual(code, 1)
+            self.assertIn(f"{self.roots['first'][0]} is on hold (HOLD)", report["refused"])
+            self.assertEqual(len(list(self.spool.iterdir())), 6)
 
     def test_a_file_that_changes_while_the_spool_is_emptied_is_not_removed(self):
         self.quiet_spool()
