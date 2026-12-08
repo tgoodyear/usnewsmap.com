@@ -183,6 +183,11 @@ verify no writer remains).
 - **Held pages.** `Transport.publish_held` writes and deletes `scheduler/held-pages/` parts, so it
   is a remote, fenced step too (`write-held-pages`, JSON on stdin, other plans' parts untouched).
   The controller's digest marker is written only after the step succeeds.
+- **Held pages, read off the host (#1613).** The ingest seeder reads the same lists to leave
+  settled pages out. They are on the BOINC host's disk now, not in the exchange account's
+  `boinc-handoff`, so the seeder's host needs a read-only view of the hand-off state before
+  `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Until then
+  the seeder treats no page as settled.
 - **Heartbeat during long steps.** The `lock-*` steps do not take `/run/usnm-boinc-handoff.lock`.
   They take only a short flock on the lock record's sidecar, and the heartbeat runs on its own
   thread beside the controller's blocking step calls, so a collect longer than the TTL does not

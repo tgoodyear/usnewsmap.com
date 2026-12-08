@@ -7,25 +7,29 @@
 # root with az signed in to the environment's subscription; the host installs it as
 # /etc/usnm/ingest.env (home-infra scripts/lab/batch-ct-ingest.sh --env-file -).
 #
-#   scripts/onprem/ingest-env.sh --env prod --curated DIR > ingest.env
+#   scripts/onprem/ingest-env.sh --env prod --curated DIR [--handoff DIR] > ingest.env
 #   scripts/onprem/ingest-env.sh --env prod --curated DIR | ssh root@<proxmox host> /root/batch-ct-ingest.sh --env-file -
 #
 # --curated DIR (required) is the host's local copy of curated, an absolute directory as
 # the container sees it: on-prem jobs never read curated from the lake, whose egress is
 # billed.
+# --handoff DIR is the BOINC controller's hand-off state as the container sees it (a
+# read-only view; scheduler/held-pages/ is under it), an absolute directory. Without it
+# USNM_OCR_HANDOFF_URL is left out and the seeder treats no page as settled (#1613).
 #
 # Nothing in it is a secret: every store takes Entra tokens only (the host's Arc
 # identity), and the Application Insights component refuses ingestion without one, so
 # its connection string names the component and nothing more. No AZURE_CLIENT_ID: the
 # Arc identity is the machine's own.
 set -euo pipefail
-usage() { sed -n '2,20s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,23s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 die() { echo "error: $*" >&2; exit 1; }
-ENV_NAME="" CURATED=""
+ENV_NAME="" CURATED="" HANDOFF=""
 while [ $# -gt 0 ]; do
   case $1 in
     --env) [ $# -ge 2 ] || usage; ENV_NAME=$2; shift 2 ;;
     --curated) [ $# -ge 2 ] || usage; CURATED=$2; shift 2 ;;
+    --handoff) [ $# -ge 2 ] || usage; HANDOFF=$2; shift 2 ;;
     -h|--help) usage ;;
     *) echo "error: unexpected \"$1\"" >&2; usage ;;
   esac
@@ -33,6 +37,7 @@ done
 [ -n "$ENV_NAME" ] || usage
 [ -n "$CURATED" ] || die "--curated DIR: the host's local copy of curated (on-prem jobs don't read curated from the lake)"
 [[ $CURATED == /* ]] || die "--curated: an absolute directory, not \"$CURATED\""
+[ -z "$HANDOFF" ] || [[ $HANDOFF == /* ]] || die "--handoff: an absolute directory, not \"$HANDOFF\""
 cd "$(dirname "$0")/../.."
 # shellcheck source=scripts/lib/env.sh
 . scripts/lib/env.sh
@@ -66,8 +71,10 @@ if [ -n "$queue" ]; then
   line USNM_OCR_OUT_URL "${out}ocr-out"
   line USNM_OCR_QUARANTINE_URL "${out}ocr-quarantine"
   # The controller's held-pages lists (scheduler/held-pages/), which the seeder leaves settled
-  # pages out by (#1754); read only. The Arc identity reads boinc-handoff as an on-prem host.
-  line USNM_OCR_HANDOFF_URL "${out}boinc-handoff"
+  # pages out by (#1754); read only. The controller writes them on its own host since the
+  # hand-off state moved on-prem (#1367), not to the exchange account's boinc-handoff, so
+  # only a directory the container can read is named here (--handoff); none, no line.
+  line USNM_OCR_HANDOFF_URL "$HANDOFF"
   line USNM_OCR_REQUESTS_URL "${blob}ocr-requests"
   line USNM_OCR_USER_DAILY_MAX "$(aget USNM_OCR_USER_DAILY_MAX)"
   # The seeder's settings (infra/main.bicepparam's ocrSeed); empty ones are left out, so
