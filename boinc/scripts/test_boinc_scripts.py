@@ -2870,7 +2870,7 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertIn(f"stopped at unit {j4}", r.stderr)
         pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
         self.assertEqual(len(pulls), 1, pulls)
-        self.assertIn(f"--list --parallel 8 --job {j1} --job {j2} --job {j3} --job {j4}", pulls[0])
+        self.assertIn(f"--list --parallel 4 --job {j1} --job {j2} --job {j3} --job {j4}", pulls[0])
         bundles = [c for c in self.calls() if c.startswith("submit-bundle ")]
         self.assertEqual(len(bundles), 2)
         self.assertIn(f"--app-version-num 106 --job {j1} --job {j3}", bundles[0])
@@ -2878,6 +2878,20 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         self.assertTrue(os.path.exists(os.path.join(env["PROJECT_DIR"], "usnmocr/templates/usnm_ocr_bundle_in")))
         stubs = [c for c in self.calls() if c.startswith("stub ")]
         self.assertEqual(stubs, ["stub fetch_secrets", "stub render_config"])
+        # The host's bridge.env may set how many pages are pulled at once, from 1 to 16.
+        for count, ok in (("0", False), ("17", False), ("x", False), ("16", True), ("8", True)):
+            with self.subTest(count=count):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, "USNM_PULL_PARALLEL": count},
+                                   capture_output=True, text=True)
+                pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
+                if ok:
+                    self.assertIn(f"--list --parallel {count} --job {j1}", pulls[0])
+                else:
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("USNM_PULL_PARALLEL is a count from 1 to 16", r.stderr)
+                    self.assertEqual(pulls, [])
         # A pull that fails, or reports nothing for a page, submits no unit that holds the page.
         for extra, said, submitted in (({"PULL_EXIT": "3"}, "none of its units was submitted", 0),
                                        ({"PULL_SILENT": j4}, f"no state for {j4}", 1),

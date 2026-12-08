@@ -262,8 +262,11 @@ runtime_password() {
 }
 # The scans the controller pushed to this host (#1116, onprem-step.sh --target scans): a job's
 # page comes from there when it is the exported page, so it doesn't travel through Azure.
-# How many pages a bundle submit step pulls at once (usnm-boinc handoff pull --parallel).
-PULL_PARALLEL=8
+# How many pages a bundle submit step pulls at once (usnm-boinc handoff pull --parallel). A pull
+# holds its page in memory, and a page may be 128 MiB: four at once fit the Azure bridge job's
+# 1 GiB. A host with more memory sets USNM_PULL_PARALLEL in its bridge.env (1 to 16).
+PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
+[[ $PULL_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_PULL_PARALLEL is a count from 1 to 16"
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)

@@ -63,8 +63,10 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
 
 - **Submission.** `submit-remote` takes `JOB_UNITS=<id>+<id>...,<id>` and
   `BUNDLE_APP_VERSION`. It pulls every page of the step from the hand-off container in one
-  `usnm-boinc handoff pull --list --parallel 8` call, which copies eight pages at a time under
-  one hold of the hand-off root's lock and prints `<id> <state>` for each. If that call fails,
+  `usnm-boinc handoff pull --list --parallel N` call, which copies N pages at a time under
+  one hold of the hand-off root's lock and prints `<id> <state>` for each. N is 4 unless the
+  host's `bridge.env` sets `USNM_PULL_PARALLEL` (1 to 16): a pull holds its page in memory, a
+  page may be 128 MiB, and the Azure bridge job has 1 GiB. If that call fails,
   no unit of the step is submitted; a repeat of the call reports the state of a page it pulled
   before. Then it runs
   `usnm-boinc submit-bundle` for the units still reserved. That command writes the bundle's
