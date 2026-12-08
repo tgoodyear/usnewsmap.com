@@ -791,6 +791,18 @@ impl Settled {
     pub(crate) fn has(&self, doc_id: &str) -> bool {
         matches!(self, Self::Known(pages) if pages.contains_key(doc_id))
     }
+
+    /// How this run stands with the controller's held-pages lists, for the log lines: `off`
+    /// (no hand-off store was given, so no page is treated as settled), `read` or
+    /// `unreadable`. Without it a run that read no lists and a run that found none held
+    /// both log `settled_held` 0 (#1613).
+    pub(crate) fn lists(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Known(_) => "read",
+            Self::Unreadable => "unreadable",
+        }
+    }
 }
 
 /// What a seeding run queued from one unit.
@@ -1392,6 +1404,7 @@ pub(super) async fn seed(
         tracing::info!(
             plan = opts.plan,
             queue_depth = report.queue_depth,
+            held_lists = settled.lists(),
             settled_held = report.settled_held,
             settled_hidden = report.settled_hidden,
             queue_ready = report.queue_ready,
@@ -1901,6 +1914,7 @@ pub(super) async fn seed(
         window = report.window,
         in_flight = report.in_flight,
         queue_depth = report.queue_depth,
+        held_lists = settled.lists(),
         settled_held = report.settled_held,
         settled_hidden = report.settled_hidden,
         queue_ready = report.queue_ready,
