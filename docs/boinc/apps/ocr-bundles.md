@@ -472,8 +472,8 @@ tar -C <tree> -c keep loc-alto manifests |
   <to CT 230> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
 ```
 
-The receive step takes only that layout. Staged files are pruned 4 days after they arrive, so
-export and submit each staged batch within 4 days.
+The receive step takes only that layout. Staged files are pruned 4 days after they arrive, by
+the first receive of each hour, so export and submit each staged batch within 4 days.
 
 ### 4. Export the line jobs
 
