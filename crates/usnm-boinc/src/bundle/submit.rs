@@ -5,6 +5,7 @@
 use crate::{atomic, atomic_download, dir, load, read, save, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::process::Command;
 use usnm_ocr_contract::boinc::{
     self,
@@ -96,43 +97,54 @@ fn by_bytes(pages: Vec<(String, u64)>, limit: u64) -> Vec<Vec<String>> {
     groups
 }
 
-/// Submit reserved pages `ids` as one unit (2 to 32 pages, one image and one queue). A page
-/// taken out of an earlier bundle, and a page left alone, go as single-page units.
-pub async fn submit(
-    root: &Path,
-    project: &Path,
-    ids: &[String],
-    app_version: Option<u32>,
-) -> anyhow::Result<Submitted> {
+/// The most bundles [`submit_units`] creates at once.
+pub const MAX_SUBMIT_PARALLEL: usize = 16;
+
+/// What [`submit_units`] did.
+#[derive(Debug, Default)]
+pub struct Units {
+    /// What was submitted of each unit, in the order given. After a failure this lists only
+    /// what was created before it.
+    pub units: Vec<Submitted>,
+    /// The first failure, naming its unit. Nothing was started after it.
+    pub error: Option<anyhow::Error>,
+}
+
+/// How one unit's pages go: which alone, which together, and the version that reads them.
+struct Plan {
+    alone: Vec<String>,
+    bundles: Vec<Vec<String>>,
+    lines: std::collections::BTreeSet<String>,
+    app_version: u32,
+}
+
+/// Sorts a unit's reserved pages `ids`, for a caller that holds the root's lock. It creates
+/// nothing.
+fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result<Plan> {
     ensure!(
         !ids.is_empty() && ids.len() <= boinc::bundle::MAX_PAGES,
         "a unit holds 1 to {} pages",
         boinc::bundle::MAX_PAGES
     );
-    let mut out = Submitted::default();
-    let (mut alone, together, lines) = {
-        let _lock = Lock::take(root)?;
-        let mut alone = vec![];
-        let mut together = vec![];
-        let mut lines = std::collections::BTreeSet::new();
-        for id in ids {
-            let record = load(root, id)?;
-            ensure!(
-                record.retry.is_none(),
-                "retry jobs use pinned single-page submit"
-            );
-            // A line job (#1621) never goes in a bundle: it goes alone, pinned like one.
-            if record.job.lines.is_some() {
-                lines.insert(id.clone());
-            }
-            if record.unbundled.is_some() || record.job.lines.is_some() {
-                alone.push(id.clone());
-            } else {
-                together.push((id.clone(), record.job.scan.bytes));
-            }
+    let mut alone = vec![];
+    let mut together = vec![];
+    let mut lines = std::collections::BTreeSet::new();
+    for id in ids {
+        let record = load(root, id)?;
+        ensure!(
+            record.retry.is_none(),
+            "retry jobs use pinned single-page submit"
+        );
+        // A line job (#1621) never goes in a bundle: it goes alone, pinned like one.
+        if record.job.lines.is_some() {
+            lines.insert(id.clone());
         }
-        (alone, together, lines)
-    };
+        if record.unbundled.is_some() || record.job.lines.is_some() {
+            alone.push(id.clone());
+        } else {
+            together.push((id.clone(), record.job.scan.bytes));
+        }
+    }
     // Split by the bundle's byte limit as well as its page count, in order; a page left on
     // its own goes alone.
     let mut bundles = vec![];
@@ -157,25 +169,143 @@ pub async fn submit(
             "a bundle or a line job needs --app-version-num, the usnm_ocr version whose worker reads it",
         )?,
     };
-    for id in &alone {
-        let pin = lines.contains(id).then_some(app_version);
-        crate::submit::submit_pinned(root, project, id, None, None, pin).await?;
-        out.alone.push(id.clone());
+    Ok(Plan {
+        alone,
+        bundles,
+        lines,
+        app_version,
+    })
+}
+
+/// Submit reserved pages `ids` as one unit (2 to 32 pages, one image and one queue). A page
+/// taken out of an earlier bundle, and a page left alone, go as single-page units.
+pub async fn submit(
+    root: &Path,
+    project: &Path,
+    ids: &[String],
+    app_version: Option<u32>,
+) -> anyhow::Result<Submitted> {
+    let mut done = submit_units(root, project, &[ids.to_vec()], app_version, 1).await?;
+    match done.error {
+        Some(error) => Err(error),
+        None => Ok(done.units.remove(0)),
     }
-    for group in bundles {
-        out.bundles
-            .push(submit_bundle(root, project, &group, app_version).await?);
+}
+
+/// [`submit`] for every unit of `units`, with up to `parallel` bundles created at a time
+/// (#2387): a step's units used to be one process each, one after another, at 1.2 s or more
+/// a unit. Every unit is sorted first, and a unit that can't be submitted as asked fails the
+/// call before anything is created. The single-page units then go one at a time, in order,
+/// and the bundles after them under one take of the root's lock. A bundle writes only its own
+/// directory, its own pages' records and its own two download files, so the bundles share
+/// nothing but the lock. After a failure nothing more is started; the bundles already being
+/// created finish, and [`Units::error`] names the failed unit. What was not started stays
+/// reserved.
+pub async fn submit_units(
+    root: &Path,
+    project: &Path,
+    units: &[Vec<String>],
+    app_version: Option<u32>,
+    parallel: usize,
+) -> anyhow::Result<Units> {
+    ensure!(
+        (1..=MAX_SUBMIT_PARALLEL).contains(&parallel),
+        "submit creates 1 to {MAX_SUBMIT_PARALLEL} bundles at a time"
+    );
+    ensure!(!units.is_empty(), "no unit to submit");
+    let mut seen = std::collections::HashSet::new();
+    for id in units.iter().flatten() {
+        ensure!(seen.insert(id), "job {id} is listed twice");
     }
+    let plans = {
+        let _lock = Lock::take(root)?;
+        let mut plans = Vec::with_capacity(units.len());
+        for (at, ids) in units.iter().enumerate() {
+            plans.push(plan(root, ids, app_version).map_err(|error| named(error, at, units))?);
+        }
+        plans
+    };
+    let mut out = Units {
+        units: units.iter().map(|_| Submitted::default()).collect(),
+        error: None,
+    };
+    for (at, plan) in plans.iter().enumerate() {
+        for id in &plan.alone {
+            let pin = plan.lines.contains(id).then_some(plan.app_version);
+            if let Err(error) =
+                crate::submit::submit_pinned(root, project, id, None, None, pin).await
+            {
+                out.error = Some(named(error, at, units));
+                return Ok(out);
+            }
+            out.units[at].alone.push(id.clone());
+        }
+    }
+    let _lock = Lock::take(root)?;
+    let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut slots: Vec<Vec<Option<String>>> = vec![];
+    for (at, plan) in plans.into_iter().enumerate() {
+        slots.push(plan.bundles.iter().map(|_| None).collect());
+        for (nth, group) in plan.bundles.into_iter().enumerate() {
+            // Taken here, not in the task, so bundles start in order and none starts after a
+            // failure that has already been seen.
+            let permit = gate.clone().acquire_owned().await?;
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let (root, project, stop) = (root.to_path_buf(), project.to_path_buf(), stop.clone());
+            let app_version = plan.app_version;
+            tasks.spawn(async move {
+                let made = submit_bundle_locked(&root, &project, &group, app_version).await;
+                if made.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                drop(permit);
+                (at, nth, made)
+            });
+        }
+    }
+    let mut failed: Option<(usize, anyhow::Error)> = None;
+    while let Some(done) = tasks.join_next().await {
+        let (at, nth, made) = done?;
+        match made {
+            Ok(id) => slots[at][nth] = Some(id),
+            Err(error) if failed.as_ref().is_none_or(|(first, _)| at < *first) => {
+                failed = Some((at, error));
+            }
+            Err(_) => {}
+        }
+    }
+    for (at, made) in slots.into_iter().enumerate() {
+        out.units[at].bundles.extend(made.into_iter().flatten());
+    }
+    out.error = failed.map(|(at, error)| named(error, at, units));
     Ok(out)
 }
 
-async fn submit_bundle(
+/// `error` with its unit's place in the call and first page. A call of one unit keeps the
+/// error as it is: there is no other unit to tell it from.
+fn named(error: anyhow::Error, at: usize, units: &[Vec<String>]) -> anyhow::Error {
+    if units.len() == 1 {
+        return error;
+    }
+    let first = units[at].first().map(String::as_str).unwrap_or("no page");
+    error.context(format!(
+        "unit {} of {}, which starts with job {first}",
+        at + 1,
+        units.len()
+    ))
+}
+
+/// Creates one bundle of reserved pages `ids`, for a caller that holds the root's lock.
+async fn submit_bundle_locked(
     root: &Path,
     project: &Path,
     ids: &[String],
     app_version: u32,
 ) -> anyhow::Result<String> {
-    let _lock = Lock::take(root)?;
     let project = project.canonicalize()?;
     let mut records = Vec::with_capacity(ids.len());
     let mut jobs: Vec<Job> = Vec::with_capacity(ids.len());
@@ -590,6 +720,113 @@ pub(crate) mod tests {
         let (s, ids) = Server::new(&[1, 2, 3]);
         let out = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
         assert_eq!((out.bundles.len(), out.alone.len()), (1, 0));
+    }
+
+    /// A step's units in one call (#2387): each is its own workunit, listed in the order given.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_steps_units_are_created_together_and_listed_in_order() {
+        let (s, ids) = Server::new(&[1, 2, 3, 4, 5, 6, 7]);
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec(), ids[4..7].to_vec()];
+        // Nothing is created for a call that can't be run as asked.
+        for parallel in [0, MAX_SUBMIT_PARALLEL + 1] {
+            let refused = submit_units(&s.root, &s.project, &units, Some(106), parallel).await;
+            assert!(refused.unwrap_err().to_string().contains("at a time"));
+        }
+        assert!(submit_units(&s.root, &s.project, &[], Some(106), 2)
+            .await
+            .is_err());
+        let twice = vec![ids[0..2].to_vec(), ids[1..3].to_vec()];
+        let refused = submit_units(&s.root, &s.project, &twice, Some(106), 2).await;
+        assert!(refused.unwrap_err().to_string().contains("listed twice"));
+        // A unit that needs a version and has none fails the call before the units ahead of it
+        // are created, and the error names it.
+        let refused = submit_units(&s.root, &s.project, &units, None, 2).await;
+        assert!(format!("{:#}", refused.unwrap_err()).contains("unit 1 of 3"));
+        assert!(s.calls().is_empty());
+
+        let done = submit_units(&s.root, &s.project, &units, Some(106), 3)
+            .await
+            .unwrap();
+        assert!(done.error.is_none());
+        assert_eq!(s.calls().len(), 3);
+        for (unit, made) in units.iter().zip(&done.units) {
+            assert_eq!((made.bundles.len(), made.alone.len()), (1, 0));
+            for id in unit {
+                let r = load(&s.root, id).unwrap();
+                assert_eq!(
+                    (r.stage, r.bundle.as_deref()),
+                    (Stage::Submitted, Some(made.bundles[0].as_str()))
+                );
+            }
+            let staged = std::fs::read(
+                s.project
+                    .join("download")
+                    .join(format!("{}_pages", made.bundles[0])),
+            )
+            .unwrap();
+            let pages: usize = unit
+                .iter()
+                .map(|id| load(&s.root, id).unwrap().job.scan.bytes as usize)
+                .sum();
+            assert_eq!(staged.len(), pages);
+        }
+        // The root's lock is free again.
+        Lock::take(&s.root).unwrap();
+    }
+
+    /// A lone page of one unit goes first, as a single-page unit; the bundles follow.
+    #[tokio::test]
+    async fn a_lone_page_of_a_step_goes_before_its_bundles() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let units = vec![ids[0..2].to_vec(), ids[2..3].to_vec()];
+        let done = submit_units(&s.root, &s.project, &units, Some(106), 2)
+            .await
+            .unwrap();
+        assert!(done.error.is_none());
+        assert_eq!(done.units[0].bundles.len(), 1);
+        assert!(done.units[0].alone.is_empty());
+        assert!(done.units[1].bundles.is_empty());
+        assert_eq!(done.units[1].alone, vec![ids[2].clone()]);
+        let calls = s.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains(&format!("--wu_name usnm_{}", ids[2])));
+        assert!(calls[1].contains("--wu_name usnm_ocrb_"));
+    }
+
+    /// After a failed bundle nothing more is started, and the error names the unit.
+    #[tokio::test]
+    async fn a_failed_unit_stops_the_units_after_it() {
+        let (s, ids) = Server::new(&[1, 2, 3, 4, 5, 6]);
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec(), ids[4..6].to_vec()];
+        s.tool(true);
+        let done = submit_units(&s.root, &s.project, &units, Some(106), 1)
+            .await
+            .unwrap();
+        let error = format!("{:#}", done.error.unwrap());
+        assert!(error.contains("unit 1 of 3"), "{error}");
+        assert!(error.contains(&ids[0]), "{error}");
+        assert!(error.contains("automatic resubmission disabled"), "{error}");
+        assert_eq!(s.calls().len(), 1);
+        assert!(done.units.iter().all(|u| u.bundles.is_empty()));
+        for id in &ids[0..2] {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!(r.stage, Stage::Submitting);
+            assert!(r.error.is_some());
+        }
+        for id in &ids[2..] {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!((r.stage, r.bundle), (Stage::Reserved, None));
+        }
+        // Side by side, the first unit still starts first, so it is the one named.
+        let (s, ids) = Server::new(&[1, 2, 3, 4, 5, 6]);
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec(), ids[4..6].to_vec()];
+        s.tool(true);
+        let done = submit_units(&s.root, &s.project, &units, Some(106), 3)
+            .await
+            .unwrap();
+        assert!(format!("{:#}", done.error.unwrap()).contains("unit 1 of 3"));
+        assert!((1..=3).contains(&s.calls().len()));
+        Lock::take(&s.root).unwrap();
     }
 
     #[test]

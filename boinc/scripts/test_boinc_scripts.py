@@ -2872,14 +2872,17 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
         units = {"BRIDGE_STEP": "submit-remote", "JOB_UNITS": f"{j1}+{j2}+{j3},{j4}", "BUNDLE_APP_VERSION": "106"}
         r = subprocess.run([bridge], cwd=ROOT, env={**env, **units}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn(f"stopped at unit {j4}", r.stderr)
+        self.assertIn("stopped at the unit the error names", r.stderr)
         pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
         self.assertEqual(len(pulls), 1, pulls)
         self.assertIn(f"--list --parallel 4 --job {j1} --job {j2} --job {j3} --job {j4}", pulls[0])
+        # The step's units go to one submit call (#2387), one bundle at a time unless the host
+        # says otherwise; a page already past reserved is left out of its unit.
         bundles = [c for c in self.calls() if c.startswith("submit-bundle ")]
-        self.assertEqual(len(bundles), 2)
-        self.assertIn(f"--app-version-num 106 --job {j1} --job {j3}", bundles[0])
+        self.assertEqual(len(bundles), 1, bundles)
+        self.assertIn(f"--app-version-num 106 --parallel 1 --unit {j1}+{j3} --unit {j4}", bundles[0])
         self.assertNotIn(j2, bundles[0])
+        self.assertNotIn("--job", bundles[0])
         self.assertTrue(os.path.exists(os.path.join(env["PROJECT_DIR"], "usnmocr/templates/usnm_ocr_bundle_in")))
         stubs = [c for c in self.calls() if c.startswith("stub ")]
         self.assertEqual(stubs, ["stub fetch_secrets", "stub render_config"])
@@ -2897,21 +2900,49 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                     self.assertEqual(r.returncode, 1, r.stderr)
                     self.assertIn("USNM_PULL_PARALLEL is a count from 1 to 16", r.stderr)
                     self.assertEqual(pulls, [])
-        # A pull that fails, or reports nothing for a page, submits no unit that holds the page.
-        for extra, said, submitted in (({"PULL_EXIT": "3"}, "none of its units was submitted", 0),
-                                       ({"PULL_SILENT": j4}, f"no state for {j4}", 1),
-                                       ({"PULL_SILENT": j1}, f"no state for {j1}", 0)):
+        # The host's bridge.env may also set how many bundles are created at once, from 1 to 16.
+        for count, ok in (("0", False), ("17", False), ("x", False), ("16", True), ("8", True)):
+            with self.subTest(submit=count):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, "USNM_SUBMIT_PARALLEL": count},
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                calls = [c for c in self.calls() if c.startswith(("submit-bundle ", "handoff pull "))]
+                if ok:
+                    self.assertIn(f"--parallel {count} --unit {j1}+{j3} --unit {j4}", calls[1])
+                else:
+                    self.assertIn("USNM_SUBMIT_PARALLEL is a count from 1 to 16", r.stderr)
+                    self.assertEqual(calls, [])
+        # A step whose pages are all past reserved submits nothing and succeeds.
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, "JOB_UNITS": j2}, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("submit-bundle ")])
+        # A pull that fails, or reports nothing for a page, submits no unit that holds the page:
+        # the units ahead of the silent page go in the one call, and the step then fails.
+        for extra, said, submitted in (({"PULL_EXIT": "3"}, "none of its units was submitted", None),
+                                       ({"PULL_SILENT": j4}, f"no state for {j4}", f"--unit {j1}+{j3}"),
+                                       ({"PULL_SILENT": j1}, f"no state for {j1}", None)):
             with self.subTest(extra=extra):
-                os.remove(self.log)
+                if os.path.exists(self.log):
+                    os.remove(self.log)
                 r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **extra},
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn(said, r.stderr)
-                self.assertEqual(len([c for c in self.calls() if c.startswith("submit-bundle ")]), submitted)
+                bundles = [c for c in self.calls() if c.startswith("submit-bundle ")]
+                if submitted is None:
+                    self.assertEqual(bundles, [])
+                else:
+                    self.assertEqual(len(bundles), 1, bundles)
+                    self.assertTrue(bundles[0].endswith(submitted), bundles[0])
         for extra in ({"JOB_UNITS": f"{j1}+{j2}", "JOB_ID": j1}, {"JOB_UNITS": "x"},
                       {"JOB_UNITS": "+".join([j1] * 33)}, {"BUNDLE_APP_VERSION": ""}):
             with self.subTest(extra=extra):
-                os.remove(self.log)
+                if os.path.exists(self.log):
+                    os.remove(self.log)
                 r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **extra},
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1, r.stderr)

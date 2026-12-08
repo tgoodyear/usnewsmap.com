@@ -69,7 +69,15 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   page may be 128 MiB, and the Azure bridge job has 1 GiB. If that call fails,
   no unit of the step is submitted; a repeat of the call reports the state of a page it pulled
   before. Then it runs
-  `usnm-boinc submit-bundle` for the units still reserved. That command writes the bundle's
+  `usnm-boinc submit-bundle` once for the step, with a `--unit <id>+<id>...` for each unit
+  that still has reserved pages, and `--parallel M`. M is 1 unless the host's `bridge.env`
+  sets `USNM_SUBMIT_PARALLEL` (1 to 16): a bundle's pages are held in memory while it is
+  created, a bundle may be 512 MiB, and the Azure bridge job has 1 GiB. Every unit is checked
+  before anything is created. The single-page units go first, one at a time; the bundles
+  follow, M at a time under one hold of the hand-off root's lock. After a failure nothing
+  more is started, the command prints what it created and names the failed unit, and the
+  units it did not start stay reserved for the next submit. For each bundle the command
+  writes the bundle's
   inputs under `<hand-off root>/bundles/<id>/` and into the download tree. It moves every
   member to `submitting` with `bundle` set on its server record, then runs stock `create_work`
   with `--app_version_num` set to the version whose worker reads bundles, so an older worker
