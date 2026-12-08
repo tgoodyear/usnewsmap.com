@@ -59,7 +59,7 @@
 # place of the ALTO. Only that layout is taken
 # (regular files, size capped); each is written to $USNM_BOINC_SCAN_STAGE (default
 # /srv/usnm-boinc/project/handoff-scans) through a temporary name, and staged files older than 4
-# days are pruned. The hand-off export reads them (mounted read-only as /scans), and the
+# days are pruned, by the first receive of each hour. The hand-off export reads them (mounted read-only as /scans), and the
 # bridge's submit takes a job's page from them, so no scan goes through Azure. The BOINC host
 # never reads /tank/ocr itself.
 #
@@ -390,7 +390,7 @@ if [ "$TARGET" = scans ]; then
   # receive at a time (a lock in the run directory), stopped after --wait-mins.
   python3 -c '
 import fcntl, os, re, signal, sys, tarfile, time
-stage, lock_path, wait = sys.argv[1], sys.argv[2], int(sys.argv[3])
+stage, lock_path, wait, stamp_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
 
 
 class Member(tarfile.TarInfo):
@@ -453,19 +453,31 @@ with tarfile.open(fileobj=sys.stdin.buffer, mode="r|", tarinfo=Member) as tar:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 # Prune what no job needs any more: a scan is read until its job is submitted, and the lease is 36 hours.
-cutoff = time.time() - 4 * 86400
+# At most once an hour (#2387), by the time of a stamp beside the lock: the walk reads the times
+# of every staged file, about 10 s for 46,000 files, and a tick sends ten pushes.
+now = time.time()
+try:
+    due = not 0 <= now - os.stat(stamp_path).st_mtime < 3600
+except FileNotFoundError:
+    due = True
+cutoff = now - 4 * 86400
 pruned = 0
-for top in ("keep", "loc-alto", "line-boxes", "manifests"):
-    for root, dirs, files in os.walk(os.path.join(stage, top), topdown=False):
-        for f in files:
-            p = os.path.join(root, f)
-            if os.lstat(p).st_mtime < cutoff:
-                os.unlink(p)
-                pruned += 1
-        if root != os.path.join(stage, top) and not os.listdir(root):
-            os.rmdir(root)
+if due:
+    for top in ("keep", "loc-alto", "line-boxes", "manifests"):
+        for root, dirs, files in os.walk(os.path.join(stage, top), topdown=False):
+            for f in files:
+                p = os.path.join(root, f)
+                if os.lstat(p).st_mtime < cutoff:
+                    os.unlink(p)
+                    pruned += 1
+            if root != os.path.join(stage, top) and not os.listdir(root):
+                os.rmdir(root)
+    # Stamped once the walk is done: a walk that failed is tried again by the next receive.
+    with open(stamp_path, "w"):
+        pass
+    os.utime(stamp_path, (now, now))
 print(f"received {count} files ({total} bytes), pruned {pruned}")
-' "$STAGE" "$RUN_DIR/usnm-boinc-scans.lock" "$WAIT_MINS" || die "the scans were not all received"
+' "$STAGE" "$RUN_DIR/usnm-boinc-scans.lock" "$WAIT_MINS" "$RUN_DIR/usnm-boinc-scans.pruned" || die "the scans were not all received"
   exit 0
 fi
 

@@ -306,6 +306,24 @@ class OnpremStep(unittest.TestCase):
                                   capture_output=True, timeout=60)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(b"more tar entries", done.stderr)
+            # The earlier receives pruned within the hour, so this one leaves the old scan (#2387).
+            done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"pruned 0", done.stdout)
+            self.assertTrue(old.exists())
+            # An hour after the last prune, and with a stamp from a clock that ran ahead, it prunes.
+            stamp = Path(stage + "-run", "usnm-boinc-scans.pruned")
+            for at, gone in ((time.time() - 3500, False), (time.time() - 3700, True)):
+                os.utime(stamp, (at, at))
+                done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
+                self.assertIn(b"pruned 1" if gone else b"pruned 0", done.stdout)
+                self.assertEqual(old.exists(), not gone)
+            self.assertLess(time.time() - stamp.stat().st_mtime, 60)
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b"old")
+            os.utime(old, (0, 0))
+            ahead = time.time() + 86400
+            os.utime(stamp, (ahead, ahead))
             done = self.receive([("keep/nbu_gage/sn1/1890-05-03/1/2.jpg", b"s")], stage)
             self.assertIn(b"pruned 1", done.stdout)
             self.assertFalse(old.exists())
@@ -1239,6 +1257,8 @@ class OnpremStep(unittest.TestCase):
             old.parent.mkdir(parents=True)
             old.write_bytes(b"old")
             os.utime(old, (0, 0))
+            # The receives above pruned within the hour: put the stamp back so this one prunes.
+            os.utime(Path(stage + "-run", "usnm-boinc-scans.pruned"), (0, 0))
             done = self.receive([(manifest, b"PAR1")], stage)
             self.assertIn(b"pruned 1", done.stdout)
             self.assertFalse(old.exists())
@@ -1268,6 +1288,8 @@ class OnpremStep(unittest.TestCase):
             old.parent.mkdir(parents=True)
             old.write_bytes(b"old")
             os.utime(old, (0, 0))
+            # The receives above pruned within the hour: put the stamp back so this one prunes.
+            os.utime(Path(stage + "-run", "usnm-boinc-scans.pruned"), (0, 0))
             done = self.receive([("manifests/chr-ghn-a/manifest.parquet", b"PAR1")], stage)
             self.assertIn(b"pruned 1", done.stdout)
             self.assertFalse(old.exists())
