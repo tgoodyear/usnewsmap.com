@@ -161,6 +161,7 @@ impl Fixture {
             timeout_secs: 600,
             claims: None,
             deadline_retries: vec![],
+            page_batches: None,
             line_read: None,
             loc_alto: None,
             line_boxes: None,
@@ -2657,6 +2658,169 @@ mod queue_feed {
             )
             .await
             .unwrap();
+    }
+
+    /// A second queued page for `f`, in base batch `test_other`: its scan, the published
+    /// batch, its ledger row and its message on `ocr-bulk`. Returns the page key.
+    async fn second_batch_page(f: &Fed) -> String {
+        let fx = &f.fx;
+        let key = PageKey::new(
+            "sn00000001",
+            NaiveDate::from_ymd_opt(1900, 1, 2).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let first = prefetch::decode(bytes::Bytes::from(
+            std::fs::read(&fx.options.manifest).unwrap(),
+        ))
+        .unwrap()
+        .remove(0);
+        let source = scan_path(&fx.options.scans, &first, ImageSize::Full, ScanFormat::Jpeg);
+        let row = ManifestRow::new(&key, "test_other", 1, Some("ger".into()), "detected", 0.5);
+        let path = scan_path(&fx.options.scans, &row, ImageSize::Full, ScanFormat::Jpeg);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::copy(&source, &path).unwrap();
+        let mut side: Sidecar =
+            serde_json::from_slice(&std::fs::read(sidecar_path(&source)).unwrap()).unwrap();
+        side.doc_id = key.doc_id();
+        side.batch = "test_other".into();
+        std::fs::write(sidecar_path(&path), serde_json::to_vec(&side).unwrap()).unwrap();
+        let batch = |name: &str| RunBatch {
+            batch: name.into(),
+            curated: Curated {
+                version: 1,
+                parts: vec![format!("pages/{name}_ver01/part-0.parquet")],
+                counts: String::new(),
+                pages: 1,
+                ok_pages: 1,
+                lccns: vec!["sn00000001".into()],
+                source_sha256: String::new(),
+                first: String::new(),
+                last: String::new(),
+            },
+        };
+        fx.stores
+            .reference
+            .put(
+                "v1/batches.json",
+                serde_json::to_vec(&[batch("test_pilot"), batch("test_other")]).unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        let mut message = f.message.clone();
+        message.page = key.to_string();
+        message.batch = "test_other".into();
+        let mut queued = f.queued.clone();
+        queued.doc_id = key.doc_id();
+        queued.batch = "test_other".into();
+        ledger::write_queued(
+            fx.stores.curated.as_ref(),
+            std::slice::from_ref(&queued),
+            queued.queued_at,
+            "seed-test-run-2",
+        )
+        .await
+        .unwrap();
+        fx.stores.queue.send(BULK, &message.encode()).await.unwrap();
+        let pages: HashSet<Fetched> =
+            [("test_pilot", DOC.to_owned()), ("test_other", key.doc_id())]
+                .into_iter()
+                .map(|(batch, doc_id)| Fetched {
+                    batch: batch.into(),
+                    doc_id,
+                })
+                .collect();
+        fx.stores
+            .out
+            .put(
+                &fetched::path("v1", "node3", "20261016T000000Z"),
+                fetched::encode("v1", &pages).unwrap(),
+                "application/octet-stream",
+            )
+            .await
+            .unwrap();
+        key.to_string()
+    }
+
+    /// #2387: one export run takes queue-fed pages of two base batches when --page-batches
+    /// names each page's, and refuses a page whose claim is for another batch than named.
+    #[tokio::test]
+    async fn export_takes_claimed_pages_of_two_batches_with_page_batches() {
+        let mut f = fed(true).await;
+        let other = second_batch_page(&f).await;
+        let claims = f.fx.tmp.path().join("claims");
+        let report = pull(&f, &claims, Duration::from_secs(3600)).await;
+        assert_eq!(report.claims.len(), 2);
+        let root = f.fx.tmp.path().to_path_buf();
+        std::fs::write(&f.fx.options.pages, format!("{PAGE}\n{other}\n")).unwrap();
+        let batches = root.join("page-batches.txt");
+        f.fx.options.claims = Some(claims);
+        f.fx.options.page_batches = Some(batches.clone());
+        let export = |f: &Fed| {
+            let (options, state) = (f.fx.options.clone(), f.fx.state.clone());
+            let (curated, reference) = (f.fx.stores.curated.clone(), f.fx.stores.reference.clone());
+            async move {
+                usnm_boinc::export(&options, &state, curated.as_ref(), reference.as_ref()).await
+            }
+        };
+        // --batch is not given with --page-batches.
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        let err = export(&f).await.unwrap_err().to_string();
+        assert!(err.contains("in place of --batch"), "{err}");
+        f.fx.options.batch = String::new();
+        // Each page's claim must be for the batch named for it.
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_pilot\n")).unwrap();
+        let err = export(&f).await.unwrap_err().to_string();
+        assert!(
+            err.contains("is not this page and batch's queue message"),
+            "{err}"
+        );
+        // A batch for every selected page, and for no other.
+        for listed in [
+            format!("{PAGE} test_pilot\n"),
+            format!(
+                "{PAGE} test_pilot\n{other} test_other\nsn00000001/1900-01-03/ed-1/seq-1 test_other\n"
+            ),
+        ] {
+            std::fs::write(&batches, listed).unwrap();
+            let err = export(&f).await.unwrap_err().to_string();
+            assert!(err.contains("one base batch for each page"), "{err}");
+        }
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{PAGE} test_pilot\n")).unwrap();
+        let err = export(&f).await.unwrap_err().to_string();
+        assert!(err.contains("twice"), "{err}");
+        assert!(!f.fx.options.root.join("jobs").exists());
+
+        std::fs::write(&batches, format!("{PAGE} test_pilot\n{other} test_other\n")).unwrap();
+        let ids = export(&f).await.unwrap();
+        assert_eq!(ids.len(), 2);
+        let mut exported: Vec<(String, String)> = ids
+            .iter()
+            .map(|id| {
+                let record = usnm_boinc::load(&f.fx.options.root, id).unwrap();
+                assert_eq!(record.stage, Stage::Reserved);
+                (record.job.message.page, record.job.message.batch)
+            })
+            .collect();
+        exported.sort();
+        assert_eq!(
+            exported,
+            [
+                (PAGE.to_owned(), "test_pilot".to_owned()),
+                (other.clone(), "test_other".to_owned())
+            ]
+        );
+        // A replay builds the same jobs.
+        assert_eq!(export(&f).await.unwrap(), ids);
+        // One page alone, by --batch, is the same job as in the run for both.
+        std::fs::write(&f.fx.options.pages, &other).unwrap();
+        f.fx.options.page_batches = None;
+        f.fx.options.batch = "test_other".into();
+        let alone = export(&f).await.unwrap();
+        assert_eq!(alone.len(), 1);
+        assert!(ids.contains(&alone[0]));
     }
 
     #[tokio::test]

@@ -5430,18 +5430,11 @@ class BatchedStepsTests(unittest.TestCase):
                             "--batch-submit", "--batch-collect", "--collect-parallel", "3"])
             self.assertEqual((seen["batch_submit"], seen["batch_spool_out"], seen["batch_collect"],
                               seen["collect_parallel"], seen["skip_truncated"]), (True, False, True, 3, False))
-            self.assertEqual((seen["batch_export"], seen["export_parallel"]), (False, 1))
-            with self.assertRaises(SystemExit):
-                batch.main(["--config", "c.json", "--state-dir", d, "--apply",
-                            "--batch-export", "--export-parallel", "8"])
-            self.assertEqual((seen["batch_export"], seen["export_parallel"]), (True, 8))
             with self.assertRaises(SystemExit):
                 batch.main(["--config", "c.json", "--state-dir", d, "--apply", "--skip-truncated-scans"])
             self.assertTrue(seen["skip_truncated"])
             for bad, message in ((["--batch-collect", "--collect-parallel", "9"], "invalid --collect-parallel"),
-                                 (["--collect-parallel", "2"], "needs --batch-collect"),
-                                 (["--batch-export", "--export-parallel", "9"], "invalid --export-parallel"),
-                                 (["--export-parallel", "2"], "needs --batch-export")):
+                                 (["--collect-parallel", "2"], "needs --batch-collect")):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply", *bad]), 1)
@@ -5500,26 +5493,44 @@ class BatchedStepsTests(unittest.TestCase):
             t.export(many, [])
         self.assertEqual(step.call_count, 3)
         self.assertEqual(sum(len(c.kwargs["HANDOFF_BATCHES"].split(",")) for c in step.call_args_list), len(many))
-        self.assertFalse(any("EXPORT_PARALLEL" in c.kwargs for c in step.call_args_list))
-        # #2387: with export_parallel an execution runs that many batches at once and takes that
-        # many times more, so the same pages go in fewer executions.
-        t = batch.Transport(cfg, Path("."), batch_export=True, export_parallel=2)
+        # One batch needs no HANDOFF_BATCHES, so an older hand-off image still takes it.
+        t = batch.Transport(queue_config(), Path("."), batch_export=True)
+        with patch.object(t, "step") as step:
+            t.export(pages[:1], [])
+        self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], "dlc_bbb")
+
+    def test_export_together_sends_one_run_for_up_to_250_batches(self):
+        # #2387: one export run for an execution's batches, so far more batches go in each.
+        def page(i):
+            return {"page": f"sn1/1890-05-03/ed-1/seq-{i}", "batch": f"dlc_b{i:03d}",
+                    "scan": f"/tank/ocr/scans/keep/dlc_b{i:03d}/sn1/1890-05-03/1/{i}.jp2"}
+        cfg = queue_config()
+        cfg["scans_root"] = "/tank/ocr/scans"
+        t = batch.Transport(cfg, Path("."), batch_export=True, export_together=True)
+        many = [page(i) for i in range(1, batch.EXPORT_TOGETHER_BATCHES + 2)]
         with patch.object(t, "step") as step:
             t.export(many, [])
         self.assertEqual([len(c.kwargs["HANDOFF_BATCHES"].split(",")) for c in step.call_args_list],
-                         [batch.EXPORT_BATCHES * 2, 1])
-        self.assertEqual({c.kwargs["EXPORT_PARALLEL"] for c in step.call_args_list}, {"2"})
-        # One batch needs no HANDOFF_BATCHES, so an older hand-off image still takes it.
-        for parallel in (1, 2):
-            t = batch.Transport(queue_config(), Path("."), batch_export=True, export_parallel=parallel)
-            with patch.object(t, "step") as step:
-                t.export(pages[:1], [])
-            self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], "dlc_bbb")
-            self.assertNotIn("EXPORT_PARALLEL", step.call_args.kwargs)
-        for bad in ({"export_parallel": 2}, {"batch_export": True, "export_parallel": 0},
-                    {"batch_export": True, "export_parallel": 9}):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "export_parallel"):
-                batch.Transport(queue_config(), Path("."), **bad)
+                         [batch.EXPORT_TOGETHER_BATCHES, 1])
+        first, last = (c.kwargs for c in step.call_args_list)
+        self.assertEqual((first["EXPORT_TOGETHER"], first["HANDOFF_CLAIMS"]), ("1", "1"))
+        self.assertEqual((last["EXPORT_TOGETHER"], last["HANDOFF_BATCHES"]), ("1", many[-1]["batch"]))
+        # A tick whose pages share one batch still goes as HANDOFF_BATCH, with nothing to take together.
+        with patch.object(t, "step") as step:
+            t.export(many[:1], [])
+        self.assertNotIn("EXPORT_TOGETHER", step.call_args.kwargs)
+        self.assertEqual(step.call_args.kwargs["HANDOFF_BATCH"], many[0]["batch"])
+        # Without the flag nothing changes: EXPORT_BATCHES an execution, no EXPORT_TOGETHER.
+        t = batch.Transport(cfg, Path("."), batch_export=True)
+        with patch.object(t, "step") as step:
+            t.export(many[:batch.EXPORT_BATCHES + 1], [])
+        self.assertEqual(step.call_count, 2)
+        self.assertFalse(any("EXPORT_TOGETHER" in c.kwargs for c in step.call_args_list))
+        # Only with batch_export, and only a queue plan.
+        for config, flags in ((cfg, dict(batch_export=False)), (dict(cfg, source="manifest"), dict(batch_export=True))):
+            with self.subTest(flags=flags, source=config.get("source")):
+                with self.assertRaisesRegex(ValueError, "export_together needs batch_export and a queue plan"):
+                    batch.Transport(config, Path("."), export_together=True, **flags)
 
 
 class Ticker:

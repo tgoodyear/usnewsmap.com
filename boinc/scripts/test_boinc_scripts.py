@@ -2165,48 +2165,76 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("HANDOFF_JOB_PAGES names one page", r.stderr)
 
-    def test_handoff_export_batches_runs_batches_at_once_sharing_one_token_cache(self):
-        # #2387: EXPORT_PARALLEL exports that many base batches at once, starting the next as soon
-        # as any ends and going on past a failed one, and every usnm-boinc process of the
-        # execution shares one token cache.
-        self.stub(self.COPY_STUB + "\n"
-                  'printf "%s\\n" "${USNM_TOKEN_CACHE:-}" >> "$STUB_LOG.cache"\n'
-                  'case "$*" in\n'
-                  '  "export "*) all="$*"; batch=${all#*--batch }; batch=${batch%% *}; echo "start $batch" >> "$STUB_LOG.order"\n'
-                  '    touch "$STUB_LOG.run.$$"; if [ "$batch" = dlc_aaa ]; then sleep 2.5; else sleep 0.3; fi\n'
-                  '    ls "$STUB_LOG".run.* | wc -l >> "$STUB_LOG.peak"; rm "$STUB_LOG.run.$$"\n'
-                  '    echo "end $batch" >> "$STUB_LOG.order"; [ "$batch" != dlc_bbb ] || exit 4 ;;\n'
-                  'esac')
-        batches = ["dlc_aaa", "dlc_bbb", "dlc_ccc"]
-        common = dict(
-            HANDOFF_MANIFEST="pages-v1/manifest.parquet",
-            HANDOFF_PAGES=",".join(f"sn{i}/1890-05-03/ed-1/seq-1" for i in (1, 2, 3)),
-            HANDOFF_BATCHES=",".join(batches),
-            HANDOFF_SCANS=",".join(f"keep/{b}/sn{i}/1890-05-03/1/1.jp2" for i, b in enumerate(batches, 1)),
-            HANDOFF_PLAN="queue-feed", ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_CLAIMS="1")
-        r = self.handoff("export", **common, EXPORT_PARALLEL="2")
+    def test_handoff_export_together_runs_one_export_for_all_batches(self):
+        # #2387: one export run takes every batch's queue-fed pages, each with its own batch.
+        show = ('for ((i = 1; i <= $#; i++)); do [ "${!i}" = --page-batches ] && j=$((i + 1)) && '
+                'sed "s/^/page-batch: /" "${!j}" >> "$STUB_LOG"; done')
+        pages = ["sn1/1890-05-03/ed-1/seq-1", "sn2/1890-05-03/ed-1/seq-1", "sn1/1890-05-03/ed-1/seq-2"]
+        j1, j2 = "1" * 64, "2" * 64
+        common = dict(HANDOFF_MANIFEST="pages-v1/manifest.parquet", HANDOFF_PAGES=",".join(pages),
+                      HANDOFF_BATCHES="dlc_aaa,dlc_bbb,dlc_aaa",
+                      HANDOFF_SCANS="keep/dlc_aaa/sn1/1890-05-03/1/1.jp2,keep/dlc_bbb/sn2/1890-05-03/1/1.jp2,"
+                                    "keep/dlc_aaa/sn1/1890-05-03/1/2.jp2",
+                      HANDOFF_PLAN="queue-feed", ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_CLAIMS="1",
+                      HANDOFF_JOBS=f"{j1},{j2}", HANDOFF_JOB_PAGES=f"{pages[0]},{pages[1]}")
+        self.stub(self.COPY_STUB + "\n" + show)
+        r = self.handoff("export", **common, EXPORT_TOGETHER="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("export 3 pages of 2 batches together", r.stderr)
+        self.assertNotIn("on its own", r.stderr)
+        calls = self.calls()
+        [export] = [c for c in calls if c.startswith("export ")]
+        self.assertIn("--page-batches ", export)
+        self.assertNotIn("--batch ", export)
+        self.assertIn("--claims ", export)
+        self.assertEqual([c for c in calls if c.startswith("page-batch: ")],
+                         [f"page-batch: {pages[0]} dlc_aaa", f"page-batch: {pages[1]} dlc_bbb",
+                          f"page-batch: {pages[2]} dlc_aaa"])
+        # The one run reads every page's claim and every journal once.
+        self.assertEqual(len([c for c in calls if "--path claims/" in c]), 3)
+        self.assertEqual(len([c for c in calls if "--path dispatch/jobs/" in c and "record.json" in c]), 2)
+        # If that run fails, each batch is exported on its own, with its own journals.
+        os.unlink(self.log)
+        self.stub(self.COPY_STUB + "\n" + 'case "$*" in "export "*"--page-batches"*) exit 4 ;; esac')
+        r = self.handoff("export", **common, EXPORT_TOGETHER="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("exporting each batch on its own", r.stderr)
+        exports = [c for c in self.calls() if c.startswith("export ")]
+        self.assertEqual(len(exports), 3, exports)
+        self.assertIn("--page-batches ", exports[0])
+        self.assertIn("--batch dlc_aaa", exports[1])
+        self.assertIn("--batch dlc_bbb", exports[2])
+        self.assertFalse(any("--page-batches" in c for c in exports[1:]))
+        # A batch that fails on its own too fails the execution, as without EXPORT_TOGETHER.
+        os.unlink(self.log)
+        self.stub(self.COPY_STUB + "\n" +
+                  'case "$*" in "export "*"--page-batches"* | "export "*"--batch dlc_bbb"*) exit 4 ;; esac')
+        r = self.handoff("export", **common, EXPORT_TOGETHER="1")
         self.assertEqual(r.returncode, 1, r.stderr)
-        self.assertIn("export failed for 1 of 3 batches", r.stderr)
-        with open(self.log + ".order") as f:
-            order = f.read().splitlines()
-        self.assertEqual(sorted(order), sorted(f"{e} {b}" for e in ("start", "end") for b in batches))
-        # The slow first batch doesn't hold up the third: it starts once the second ends.
-        self.assertLess(order.index("start dlc_ccc"), order.index("end dlc_aaa"), order)
-        with open(self.log + ".peak") as f:
-            self.assertEqual(max(int(n) for n in f.read().split()), 2)
-        with open(self.log + ".cache") as f:
-            caches = set(f.read().splitlines())
-        self.assertEqual(len(caches), 1, caches)
-        # Each batch's run still takes only its own page's claim and scan.
-        claims = [c for c in self.calls() if "--path claims/" in c]
-        self.assertEqual(len(claims), 3, claims)
-        for bad in ("0", "9", "2x"):
-            with self.subTest(bad=bad):
+        self.assertIn("export failed for 1 of 2 batches", r.stderr)
+
+    def test_handoff_export_together_is_for_queue_fed_batches(self):
+        self.stub(self.COPY_STUB)
+        common = dict(HANDOFF_MANIFEST="pages-v1/manifest.parquet",
+                      HANDOFF_PAGES="sn1/1890-05-03/ed-1/seq-1,sn2/1890-05-03/ed-1/seq-1",
+                      HANDOFF_SCANS="keep/a/1.jp2,keep/b/1.jp2", HANDOFF_PLAN="queue-feed",
+                      ENGINE_IMAGE="sha256:" + "a" * 64)
+        for extra, message in (
+                (dict(HANDOFF_BATCHES="dlc_aaa,dlc_bbb", EXPORT_TOGETHER="1"), "EXPORT_TOGETHER is for queue-fed pages"),
+                (dict(HANDOFF_BATCHES="dlc_aaa,dlc_bbb", EXPORT_TOGETHER="2", HANDOFF_CLAIMS="1"),
+                 "EXPORT_TOGETHER is 1 or unset"),
+                # HANDOFF_PAGE_BATCHES is the job's own: never with a batch, a line read or no claims.
+                (dict(HANDOFF_PAGE_BATCHES="dlc_aaa,dlc_bbb", HANDOFF_BATCH="dlc_aaa", HANDOFF_CLAIMS="1"),
+                 "HANDOFF_PAGE_BATCHES is for queue-fed pages"),
+                (dict(HANDOFF_PAGE_BATCHES="dlc_aaa,dlc_bbb"), "HANDOFF_PAGE_BATCHES is for queue-fed pages"),
+                (dict(HANDOFF_PAGE_BATCHES="dlc_aaa,../x", HANDOFF_CLAIMS="1"), "comma-separated base batches"),
+                (dict(HANDOFF_PAGE_BATCHES="dlc_aaa", HANDOFF_CLAIMS="1"), "one batch for each of HANDOFF_PAGES")):
+            with self.subTest(extra=extra):
                 if os.path.exists(self.log):
                     os.unlink(self.log)
-                r = self.handoff("export", **common, EXPORT_PARALLEL=bad)
+                r = self.handoff("export", **common, **extra)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertIn("EXPORT_PARALLEL is 1 to 8", r.stderr)
+                self.assertIn(message, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
     def test_handoff_export_batches_must_match_the_pages(self):

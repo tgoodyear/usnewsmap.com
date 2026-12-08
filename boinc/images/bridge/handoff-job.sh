@@ -16,8 +16,8 @@
 #                         previously journaled ids (the batch controller always supplies this)
 #                         [HANDOFF_BATCHES=<batch>[,...]] in place of HANDOFF_BATCH: each page's
 #                         batch, in HANDOFF_PAGES' order, for one execution over many batches
-#                         [EXPORT_PARALLEL=<1 to 8, default 1>] with HANDOFF_BATCHES: batches
-#                         exported at once (#2387)
+#                         [EXPORT_TOGETHER=1] with HANDOFF_BATCHES and HANDOFF_CLAIMS=1: one
+#                         export run for all the batches first; each on its own if that fails
 #                         [HANDOFF_CLAIMS=1] the pages came off the work queues (step claim):
 #                         their claims/<doc_id>.json come down too and each job keeps its queue
 #                         message and ledger row (usnm-boinc export --claims)
@@ -151,22 +151,6 @@ if [ -z "${USNM_TOKEN_CACHE:-}" ]; then
   export USNM_TOKEN_CACHE=$token_cache
   trap 'rm -rf "$token_cache"' EXIT
 fi
-failed=0 running=()
-# reap: waits for any of a batched step's runs at once (collect's jobs, export's batches) to end
-# (bash 3.2 has no wait -n) and counts its failure.
-reap() {
-  local i
-  while :; do
-    for i in "${!running[@]}"; do
-      ! kill -0 "${running[i]}" 2> /dev/null || continue
-      wait "${running[i]}" || failed=$((failed + 1))
-      unset 'running[i]'
-      running=(${running[@]+"${running[@]}"})
-      return
-    done
-    sleep 0.1
-  done
-}
 # collect for a tick's jobs in one execution (#932): JOB_IDS. Each job runs this script's
 # single-job collect again, with its own work directory; a failed one doesn't stop the rest,
 # and the run fails at the end so the controller sees it. COLLECT_PARALLEL=<1 to 8, default 1>
@@ -180,6 +164,21 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
   [ "$parallel" -eq 1 ] || [ "$(printf '%s\n' "${batch_ids[@]}" | sort -u | wc -l)" -eq "${#batch_ids[@]}" ] ||
     fail "JOB_IDS names each job once when COLLECT_PARALLEL is above 1"
+  failed=0 running=()
+  # reap: waits for any running collect to end (bash 3.2 has no wait -n) and counts its failure.
+  reap() {
+    local i
+    while :; do
+      for i in "${!running[@]}"; do
+        ! kill -0 "${running[i]}" 2> /dev/null || continue
+        wait "${running[i]}" || failed=$((failed + 1))
+        unset 'running[i]'
+        running=(${running[@]+"${running[@]}"})
+        return
+      done
+      sleep 0.1
+    done
+  }
   for id in "${batch_ids[@]}"; do
     [ "${#running[@]}" -lt "$parallel" ] || reap
     log "collect $id"
@@ -197,13 +196,15 @@ fi
 # export for a tick's pages from many base batches in one execution (#1055): HANDOFF_BATCHES
 # names each page's batch, in HANDOFF_PAGES' (and HANDOFF_SCANS') order. Each batch runs this
 # script's single-batch export again; a failed one doesn't stop the rest, and the run fails at
-# the end so the controller sees it. EXPORT_PARALLEL=<1 to 8, default 1> runs that many batches
-# at once (#2387: a batch's run is 3 to 6 s whatever it holds, and requested pages come about
-# 2.5 to a batch): each has its own work directory and dispatch root, a page is in one batch so
-# no two write the same journal entry, and they share the ledger and token caches above.
+# the end so the controller sees it.
+# EXPORT_TOGETHER=1 (#2387), for queue-fed pages (HANDOFF_CLAIMS=1): one export run takes all
+# the pages first, each with its own batch (usnm-boinc export --page-batches). Every run loads
+# the ledger under the ocr-sync lock, about 2 s of a batch's 3.6 s, and requested pages come
+# about 2.5 to a batch. One bad page fails that whole run, so if it fails each batch is then
+# exported on its own, as without EXPORT_TOGETHER. The failed run reserved nothing (it checks
+# every page's ledger row before it marks one job reserved), and a batch's own run builds the
+# same job ids again.
 if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
-  parallel=${EXPORT_PARALLEL:-1}
-  [[ $parallel =~ ^[1-8]$ ]] || fail "EXPORT_PARALLEL is 1 to 8 batches exported at once"
   [ -z "${HANDOFF_BATCH:-}" ] || fail "set HANDOFF_BATCH or HANDOFF_BATCHES, not both"
   [ -z "${HANDOFF_LINE_READ:-}" ] || fail "HANDOFF_LINE_READ exports one batch: set HANDOFF_BATCH"
   [[ ${HANDOFF_PAGES:-} =~ ^[A-Za-z0-9/_,-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
@@ -229,8 +230,21 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
   IFS=, read -r -a all_job_pages <<< "${HANDOFF_JOB_PAGES:-}"
   [ -z "${HANDOFF_JOB_PAGES:-}" ] || [ "${#all_job_pages[@]}" -eq "${#all_jobs[@]}" ] ||
     fail "HANDOFF_JOB_PAGES names one page for each of HANDOFF_JOBS"
+  case "${EXPORT_TOGETHER:-}" in
+    "") ;;
+    1)
+      [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "EXPORT_TOGETHER is for queue-fed pages: HANDOFF_CLAIMS=1"
+      log "export ${#all_pages[@]} pages of ${#order[@]} batches together"
+      # HANDOFF_PAGE_BATCHES first: these assignments apply in order.
+      if HANDOFF_PAGE_BATCHES=$HANDOFF_BATCHES HANDOFF_BATCHES="" EXPORT_TOGETHER="" HANDOFF_JOB_PAGES="" \
+        bash "${BASH_SOURCE[0]}"; then
+        exit 0
+      fi
+      log "the export of all batches together failed; exporting each batch on its own" ;;
+    *) fail "EXPORT_TOGETHER is 1 or unset" ;;
+  esac
+  failed=0
   for b in "${order[@]}"; do
-    [ "${#running[@]}" -lt "$parallel" ] || reap
     pages=() scans=() jobs=()
     for i in "${!all_pages[@]}"; do
       [ "${all_batches[i]}" = "$b" ] || continue
@@ -244,20 +258,11 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
       jobs=(${all_jobs[@]+"${all_jobs[@]}"})
     fi
     log "export $b (${#pages[@]} pages)"
-    if [ "$parallel" -eq 1 ]; then
-      HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
-        HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
-        HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
-        { log "export failed for $b"; failed=$((failed + 1)); }
-    else
-      (HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
-        HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
-        HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
-        { log "export failed for $b"; exit 1; }) &
-      running+=("$!")
-    fi
+    EXPORT_TOGETHER="" HANDOFF_PAGE_BATCHES="" HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
+      HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
+      HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
+      { log "export failed for $b"; failed=$((failed + 1)); }
   done
-  while [ "${#running[@]}" -gt 0 ]; do reap; done
   [ "$failed" -eq 0 ] || fail "export failed for $failed of ${#order[@]} batches"
   exit 0
 fi
@@ -283,7 +288,19 @@ case "${HANDOFF_STEP:-}" in
     [[ ${HANDOFF_MANIFEST:-} =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] &&
       [[ $HANDOFF_MANIFEST != *..* ]] || fail "HANDOFF_MANIFEST is a path under manifests/"
     [[ ${HANDOFF_PAGES:-} =~ ^[A-Za-z0-9/_,-]+$ ]] || fail "HANDOFF_PAGES is a comma-separated list of page keys"
-    : "${HANDOFF_BATCH:?set HANDOFF_BATCH}" "${HANDOFF_PLAN:?set HANDOFF_PLAN}" "${ENGINE_IMAGE:?set ENGINE_IMAGE}"
+    : "${HANDOFF_PLAN:?set HANDOFF_PLAN}" "${ENGINE_IMAGE:?set ENGINE_IMAGE}"
+    # HANDOFF_PAGE_BATCHES is this script's own, from the EXPORT_TOGETHER run above: each of
+    # HANDOFF_PAGES' base batch, in place of HANDOFF_BATCH.
+    batch_args=()
+    if [ -n "${HANDOFF_PAGE_BATCHES:-}" ]; then
+      [ -z "${HANDOFF_BATCH:-}" ] && [ "${HANDOFF_CLAIMS:-}" = 1 ] && [ -z "${HANDOFF_LINE_READ:-}" ] ||
+        fail "HANDOFF_PAGE_BATCHES is for queue-fed pages, in place of HANDOFF_BATCH"
+      [[ $HANDOFF_PAGE_BATCHES =~ ^[a-z]{2,10}_[A-Za-z0-9_]+(,[a-z]{2,10}_[A-Za-z0-9_]+){0,499}$ ]] ||
+        fail "HANDOFF_PAGE_BATCHES is 1 to 500 comma-separated base batches"
+    else
+      : "${HANDOFF_BATCH:?set HANDOFF_BATCH}"
+      batch_args=(--batch "$HANDOFF_BATCH")
+    fi
     if [ -n "${HANDOFF_LINE_READ:-}" ]; then
       # Line jobs (#1621): cohort pages whose scans, ALTO and manifest were staged on this host.
       [ "$HANDOFF_LINE_READ" = chr ] || fail "HANDOFF_LINE_READ is a line route's language: chr"
@@ -360,6 +377,13 @@ case "${HANDOFF_STEP:-}" in
     [ "${HANDOFF_CLAIMS:-}" = 1 ] || [ -f "$work/manifests/$HANDOFF_MANIFEST" ] ||
       fail "no manifests/$HANDOFF_MANIFEST in the hand-off container"
     tr ',' '\n' <<< "$HANDOFF_PAGES" > "$work/pages.txt"
+    if [ -n "${HANDOFF_PAGE_BATCHES:-}" ]; then
+      tr ',' '\n' <<< "$HANDOFF_PAGE_BATCHES" > "$work/batches.txt"
+      [ "$(wc -l < "$work/batches.txt")" -eq "$(wc -l < "$work/pages.txt")" ] ||
+        fail "HANDOFF_PAGE_BATCHES names one batch for each of HANDOFF_PAGES"
+      paste -d ' ' "$work/pages.txt" "$work/batches.txt" > "$work/page-batches.txt"
+      batch_args=(--page-batches "$work/page-batches.txt")
+    fi
     claim_args=()
     if [ -n "${HANDOFF_LINE_READ:-}" ]; then
       # Each page's LoC ALTO, as usnm-boinc's lines::loc_alto_path names it, or for a GHN page
@@ -423,7 +447,7 @@ case "${HANDOFF_STEP:-}" in
     sleep 1
     rc=0
     usnm-boinc export --manifest "$work/manifests/$HANDOFF_MANIFEST" --pages "$work/pages.txt" \
-      --batch "$HANDOFF_BATCH" --scans "$work/scans" --root "$root" --plan "$HANDOFF_PLAN" \
+      "${batch_args[@]}" --scans "$work/scans" --root "$root" --plan "$HANDOFF_PLAN" \
       --image "$ENGINE_IMAGE" --curated-url "$CURATED_URL" --reference-url "$REFERENCE_URL" \
       --cosmos "$COSMOS_ENDPOINT" ${claim_args[@]+"${claim_args[@]}"} || rc=$?
     # Whatever export got to (it journals each entry before it reserves) goes back.

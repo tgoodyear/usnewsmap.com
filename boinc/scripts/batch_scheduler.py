@@ -103,7 +103,6 @@ FEEDER_SHMEM_SLOTS = 4096
 MAX_STATUS_BYTES = 1024 * 1024
 MAX_FAILURE_OUTPUT_CHARS = 16384
 MAX_COLLECT_PARALLEL = 8  # handoff-job.sh's COLLECT_PARALLEL
-MAX_EXPORT_PARALLEL = 8  # handoff-job.sh's EXPORT_PARALLEL
 OCR_APP_NAME = "usnm_ocr"
 # The native OCR build's app (#1780, docs/boinc/apps/native-ocr.md): a plan whose `app` it is
 # sends every unit to one of its `native_hosts`, as the trust list admits.
@@ -927,9 +926,12 @@ def unit_steps(units):
 # --onprem-handoff choices and the hand-off steps each one moves to the on-prem host. A claim's
 # release and its lease renewal go with it: they take pages off, hold them and put them back.
 # Most base batches one batched export execution takes (--batch-export): each is about half a
-# minute of the hand-off job's 30-minute timeout. With --export-parallel N the execution runs N
-# at once and takes N times as many (#2387), so it lasts about as long.
+# minute of the hand-off job's 30-minute timeout.
 EXPORT_BATCHES = 20
+# Most base batches one execution takes with --export-together (#2387), where one export run
+# takes them all. If that run fails the job exports each batch on its own, 3.6 s a batch
+# (8 Dec 2026), so 250 batches stay inside half the job's 30-minute timeout.
+EXPORT_TOGETHER_BATCHES = 250
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
@@ -1118,7 +1120,7 @@ class Admission:
 class Transport:
     def __init__(self, config, directory, *, status_url=None, status_file=None,
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
-                 onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1, export_parallel=1,
+                 export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
                  skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
                  step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False):
         self.config = config
@@ -1196,10 +1198,11 @@ class Transport:
         # One hand-off execution for all of a tick's export batches (HANDOFF_BATCHES), instead of
         # one per base batch: queued pages come from many batches.
         self.batch_export = batch_export
-        # Base batches the batched export runs at once (EXPORT_PARALLEL, #2387): one by default.
-        require(1 <= export_parallel <= MAX_EXPORT_PARALLEL and (export_parallel == 1 or batch_export),
-                f"export_parallel is 1 to {MAX_EXPORT_PARALLEL}, and above 1 only with batch_export")
-        self.export_parallel = export_parallel
+        # With batch_export, on a queue plan: one export run for all of an execution's batches
+        # (EXPORT_TOGETHER, #2387), not one run per base batch.
+        require(not export_together or (batch_export and config.get("source") == "queue"),
+                "export_together needs batch_export and a queue plan")
+        self.export_together = export_together
         # List and fetch journals over the storage REST API, not one az process per list or file
         # (--rest-journals): a list of the dispatch prefix costs az half a minute of CPU.
         self.rest_journals = rest_journals
@@ -2141,12 +2144,12 @@ class Transport:
         if self.batch_export and len(groups) > 1:
             # One execution per EXPORT_BATCHES batches: HANDOFF_BATCHES names each page's batch,
             # in HANDOFF_PAGES' order, and the job exports each batch on its own, going on past
-            # one that fails (#1055). The cap keeps an execution well inside the job's timeout:
-            # --export-parallel batches run at once (#2387), so it takes that many times more.
-            per_execution = EXPORT_BATCHES * self.export_parallel
-            groups = [(None, [(batch, page) for batch, group in groups[i:i + per_execution]
+            # one that fails (#1055). The cap keeps an execution well inside the job's timeout.
+            # With export_together the job first tries one export run for them all (#2387).
+            most = EXPORT_TOGETHER_BATCHES if self.export_together else EXPORT_BATCHES
+            groups = [(None, [(batch, page) for batch, group in groups[i:i + most]
                               for page in group])
-                      for i in range(0, len(groups), per_execution)]
+                      for i in range(0, len(groups), most)]
         else:
             groups = [(batch, [(batch, page) for page in group]) for batch, group in groups]
         job_pages = job_ids if isinstance(job_ids, dict) else None
@@ -2163,8 +2166,8 @@ class Transport:
                 HANDOFF_JOBS=",".join(ids))
             if batch is None:
                 variables["HANDOFF_BATCHES"] = ",".join(b for b, _ in group)
-                if self.export_parallel > 1:
-                    variables["EXPORT_PARALLEL"] = str(self.export_parallel)
+                if self.export_together:
+                    variables["EXPORT_TOGETHER"] = "1"
                 if job_pages is not None and ids:
                     variables["HANDOFF_JOB_PAGES"] = ",".join(job_pages[job] for job in ids)
             else:
@@ -6728,10 +6731,10 @@ def run_main(argv=None):
     parser.add_argument("--batch-export", action="store_true",
                         help="export a tick's pages from all their batches in one hand-off execution "
                              "(needs a hand-off image whose export takes HANDOFF_BATCHES)")
-    parser.add_argument("--export-parallel", type=int, default=1,
-                        help=f"with --batch-export, export up to this many base batches at once (1 to "
-                             f"{MAX_EXPORT_PARALLEL}, default 1), and that many times more batches an execution; "
-                             "needs a hand-off image whose export takes EXPORT_PARALLEL, #2387)")
+    parser.add_argument("--export-together", action="store_true",
+                        help="with --batch-export on a queue plan: one export run for all of an execution's "
+                             f"batches, up to {EXPORT_TOGETHER_BATCHES}, not one run per batch (#2387; needs a "
+                             "hand-off image and host usnm-boinc-step that take EXPORT_TOGETHER)")
     parser.add_argument("--check-state-dir", action="append", default=[], type=Path, metavar="DIR",
                         help="another plan's state directory, read only: pages it archived as held "
                              "(archived_held) are kept hidden here and their jobs settled as held, "
@@ -6850,8 +6853,8 @@ def run_main(argv=None):
         require(0 < journal_low < journal_high <= MAX_JOBS,
                 f"--journal-low-mark and --journal-high-mark need 0 < low < high <= {MAX_JOBS}")
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
-        require(1 <= args.export_parallel <= MAX_EXPORT_PARALLEL, "invalid --export-parallel")
-        require(args.export_parallel == 1 or args.batch_export, "--export-parallel needs --batch-export")
+        require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
+                "--export-together needs --batch-export and a queue plan")
         surya = config.get("app") == SURYA_APP_NAME
         require(not args.local_lock or (config.get("step_command") and not surya
                                         and set(args.onprem_handoff) == set(ONPREM_HANDOFF)),
@@ -6941,8 +6944,9 @@ def run_main(argv=None):
                 status_url=args.server_status_url, status_file=args.server_status_file,
                 batch_submit=args.batch_submit, batch_spool_out=args.batch_spool_out,
                 batch_collect=args.batch_collect, batch_export=args.batch_export,
+                export_together=args.export_together,
                 onprem_handoff=tuple(args.onprem_handoff), rest_journals=args.rest_journals,
-                collect_parallel=args.collect_parallel, export_parallel=args.export_parallel, timings=timings,
+                collect_parallel=args.collect_parallel, timings=timings,
                 skip_truncated=args.skip_truncated_scans,
                 extra_claim_languages=tuple(args.claim_language),
                 skip_claim_languages=tuple(args.skip_claim_language),
