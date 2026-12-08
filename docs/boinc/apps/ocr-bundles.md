@@ -80,7 +80,12 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   more is started, the command prints what it created and names the earliest failed unit,
   and the units it did not start stay reserved for the next submit. With M over 1, another
   bundle may fail beside the named one: the error lists each by its first page, and each
-  needs the same check in BOINC before it is reconciled. For each bundle the command
+  needs the same check in BOINC before it is reconciled. When the failed bundle is not the
+  first of a unit cut at 512 MiB, the error also gives that bundle's own first page, since
+  the unit's first page is then in a bundle that was created. If the root's lock is held
+  when the bundles are due, none is started, the single pages already created are still
+  printed, and the bundles stay reserved; a call of single pages only does not take that
+  lock. For each bundle the command
   writes the bundle's
   inputs under `<hand-off root>/bundles/<id>/` and into the download tree. It moves every
   member to `submitting` with `bundle` set on its server record, then runs stock `create_work`

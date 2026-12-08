@@ -224,13 +224,28 @@ pub async fn submit(
 /// directory, its own pages' records and its own two download files, so the bundles share
 /// nothing but the lock. After a failure nothing more is started; the bundles already being
 /// created finish, and [`Units::error`] names the earliest failed unit and lists any other
-/// bundle that failed beside it. What was not started stays reserved.
+/// bundle that failed beside it. What was not started stays reserved. An all-single-page call
+/// takes no lock for bundles, and a refused take is reported in [`Units::error`] too, beside
+/// the single pages already created.
 pub async fn submit_units(
     root: &Path,
     project: &Path,
     units: &[Vec<String>],
     app_version: Option<u32>,
     parallel: usize,
+) -> anyhow::Result<Units> {
+    submit_units_with(root, project, units, app_version, parallel, Lock::take).await
+}
+
+/// [`submit_units`] with the take of the root's lock for the bundles given, so a test can
+/// refuse it.
+async fn submit_units_with(
+    root: &Path,
+    project: &Path,
+    units: &[Vec<String>],
+    app_version: Option<u32>,
+    parallel: usize,
+    bundles_lock: fn(&Path) -> anyhow::Result<Lock>,
 ) -> anyhow::Result<Units> {
     ensure!(
         (1..=MAX_SUBMIT_PARALLEL).contains(&parallel),
@@ -271,7 +286,19 @@ pub async fn submit_units(
             out.units[at].alone.push(id.clone());
         }
     }
-    let _lock = Lock::take(root)?;
+    // Single pages are created by now. From here on a failure goes in `out.error`, never out
+    // as the call's own error, or the caller would not hear of the units already created.
+    let Some(first) = plans.iter().position(|p| !p.bundles.is_empty()) else {
+        return Ok(out);
+    };
+    let _lock = match bundles_lock(root) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let error = error.context("no bundle was started; the bundles are still reserved");
+            out.error = Some(named(error, first, units));
+            return Ok(out);
+        }
+    };
     let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tasks = tokio::task::JoinSet::new();
@@ -298,8 +325,17 @@ pub async fn submit_units(
         }
     }
     let mut failed: Vec<(usize, usize, String, anyhow::Error)> = vec![];
+    let mut lost = None;
     while let Some(done) = tasks.join_next().await {
-        let (at, nth, group, made) = done?;
+        let (at, nth, group, made) = match done {
+            Ok(done) => done,
+            // A task that panicked or was cancelled names no bundle. Go on reading the others.
+            Err(error) => {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                lost.get_or_insert(error);
+                continue;
+            }
+        };
         match made {
             Ok(id) => slots[at][nth] = Some(id),
             Err(error) => failed.push((at, nth, group[0].clone(), error)),
@@ -308,9 +344,32 @@ pub async fn submit_units(
     for (at, made) in slots.into_iter().enumerate() {
         out.units[at].bundles.extend(made.into_iter().flatten());
     }
+    out.error = failure(failed, units);
+    if let Some(lost) = lost {
+        let note = "a bundle's task stopped before it reported: any bundle of this call that is not listed may exist in BOINC and needs the same check";
+        out.error = Some(match out.error.take() {
+            Some(error) => error.context(note),
+            None => anyhow::Error::from(lost).context(note),
+        });
+    }
+    Ok(out)
+}
+
+/// The call's error from its failed bundles, each `(unit, bundle of the unit, the bundle's
+/// first page, error)`: the earliest one, with the others listed.
+fn failure(
+    mut failed: Vec<(usize, usize, String, anyhow::Error)>,
+    units: &[Vec<String>],
+) -> Option<anyhow::Error> {
     failed.sort_by_key(|(at, nth, ..)| (*at, *nth));
     let mut failed = failed.into_iter();
-    out.error = failed.next().map(|(at, _, _, error)| {
+    failed.next().map(|(at, _, first, error)| {
+        // A unit split at the byte limit has several bundles, and the unit's first page may be
+        // in one that was created: say which bundle failed, since that is the one to reconcile.
+        let error = match units[at].first() == Some(&first) {
+            true => error,
+            false => error.context(format!("the bundle that failed starts with job {first}")),
+        };
         // The other bundles that failed beside this one are not in `out` either, and each may
         // exist in BOINC: name them, so none is taken for a unit that was never started.
         let beside: Vec<String> = failed.map(|(_, _, first, _)| first).collect();
@@ -323,8 +382,7 @@ pub async fn submit_units(
             )),
         };
         named(error, at, units)
-    });
-    Ok(out)
+    })
 }
 
 /// `error` with its unit's place in the call and first page. A call of one unit keeps the
@@ -880,6 +938,81 @@ pub(crate) mod tests {
         }
         assert_eq!(error.contains("failed beside it"), calls > 1, "{error}");
         Lock::take(&s.root).unwrap();
+    }
+
+    /// The lock for the bundles is taken after the single pages are created: a refusal there
+    /// still reports them, and a call with no bundle never asks for it.
+    #[tokio::test]
+    async fn a_refused_lock_for_the_bundles_keeps_the_single_pages_reported() {
+        fn refused(_: &Path) -> anyhow::Result<Lock> {
+            anyhow::bail!("another BOINC bridge process owns this state directory")
+        }
+        let (s, ids) = Server::new(&[1, 2, 3, 4]);
+        let units = vec![ids[0..1].to_vec(), ids[1..3].to_vec(), ids[3..4].to_vec()];
+        let done = submit_units_with(&s.root, &s.project, &units, Some(106), 2, refused)
+            .await
+            .unwrap();
+        assert_eq!(done.units[0].alone, vec![ids[0].clone()]);
+        assert_eq!(done.units[2].alone, vec![ids[3].clone()]);
+        let error = format!("{:#}", done.error.unwrap());
+        assert!(error.contains("unit 2 of 3"), "{error}");
+        assert!(error.contains(&ids[1]), "{error}");
+        assert!(error.contains("no bundle was started"), "{error}");
+        assert!(error.contains("owns this state directory"), "{error}");
+        assert_eq!(s.calls().len(), 2);
+        for id in &ids[1..3] {
+            let r = load(&s.root, id).unwrap();
+            assert_eq!((r.stage, r.bundle), (Stage::Reserved, None));
+        }
+        // Single pages only: nothing asks for the lock, so its refusal is never met.
+        let (s, ids) = Server::new(&[1, 2]);
+        let units = vec![ids[0..1].to_vec(), ids[1..2].to_vec()];
+        let done = submit_units_with(&s.root, &s.project, &units, None, 1, refused)
+            .await
+            .unwrap();
+        assert!(done.error.is_none());
+        assert_eq!(done.units.iter().map(|u| u.alone.len()).sum::<usize>(), 2);
+    }
+
+    /// A unit split at the byte limit: the error gives the first page of the bundle that
+    /// failed, not only the unit's, which may be in a bundle that was created.
+    #[test]
+    fn a_failed_bundle_of_a_split_unit_is_named_by_its_own_first_page() {
+        let units = vec![
+            vec!["a1".to_string(), "a2".into(), "a3".into(), "a4".into()],
+            vec!["b1".to_string(), "b2".into()],
+        ];
+        let failed = |at, nth, first: &str| (at, nth, first.to_string(), anyhow::anyhow!("boom"));
+        // The unit's second bundle failed; its first was created.
+        let error = format!("{:#}", failure(vec![failed(0, 1, "a3")], &units).unwrap());
+        assert!(
+            error.contains("unit 1 of 2, which starts with job a1"),
+            "{error}"
+        );
+        assert!(
+            error.contains("the bundle that failed starts with job a3"),
+            "{error}"
+        );
+        // The unit's first bundle: its first page is the unit's, so nothing is added.
+        let error = format!("{:#}", failure(vec![failed(1, 0, "b1")], &units).unwrap());
+        assert!(error.contains("which starts with job b1"), "{error}");
+        assert!(!error.contains("the bundle that failed"), "{error}");
+        // A call of one unit keeps the bundle's page too, and the earliest failure leads.
+        let one = &units[..1];
+        let error = format!(
+            "{:#}",
+            failure(vec![failed(0, 2, "a4"), failed(0, 1, "a3")], one).unwrap()
+        );
+        assert!(
+            error.contains("the bundle that failed starts with job a3"),
+            "{error}"
+        );
+        assert!(
+            error.contains("1 more bundle(s) failed beside it"),
+            "{error}"
+        );
+        assert!(error.contains("job(s) a4"), "{error}");
+        assert!(failure(vec![], &units).is_none());
     }
 
     /// What submitting a unit would refuse is refused for the whole call first (#2401): a
