@@ -46,7 +46,9 @@
 # gap) it first asks the BOINC host, with the controller still ticking, to wait until those
 # locks are free: `usnm-boinc-step --target archive --step lock-wait`, for up to 30 minutes, or
 # what is left of --wait-mins and --max-minutes if that is less (the wait counts toward
-# --max-minutes). Only then does it pause, and each bridge step under the pause waits at most N
+# --max-minutes; whole minutes are asked for, and with under a minute left the host tries the
+# locks once without waiting). A wait that uses the budget up ends the run well with the
+# controller running. Only then does it pause, and each bridge step under the pause waits at most N
 # minutes for the locks (ARCHIVE_LOCK_WAIT_MINS=N). Without --gap-mins only the first pause has
 # such a wait before it. The locks are free only at the moment the host answers: a batch's
 # dispatch runs between that and its bridge step, so a ship can still take the step lock first,
@@ -353,11 +355,12 @@ STEP=("${STEP[@]:1}")
 [ -n "$ENV_NAME" ] && [ ${#STEP[@]} -ge 1 ] || die "no env or step_command in $CONFIG"
 
 # The most a wait may take, in seconds: --wait-mins, or under --max-minutes what is left of the
-# run's budget (never negative: once it is spent, nothing is waited for).
+# run's budget (never negative: once it is spent, nothing is waited for). $1 is the budget's clock
+# when that is not SECONDS yet (before the locks are held, when a queued run's time still counts).
 wait_secs() {
   local left=$((WAIT_MINS * 60))
   if [ "$MAX_MINUTES" -ne 0 ]; then
-    local budget=$((MAX_MINUTES * 60 - SECONDS))
+    local budget=$((MAX_MINUTES * 60 - ${1:-$SECONDS}))
     [ "$budget" -ge 0 ] || budget=0
     [ "$budget" -ge "$left" ] || left=$budget
   fi
@@ -365,7 +368,8 @@ wait_secs() {
 }
 # --bridge-lock-wait-mins (#2118): asks the BOINC host to wait until the locks its bridge step
 # takes are free, with the controller still running; the caller pauses right after. $1 is the most
-# the wait may take, in seconds: whole minutes are used, at least 1 and at most 30. The step's own
+# the wait may take, in seconds: whole minutes are used, at most 30, and under a minute is one try
+# with no wait (0 minutes), so the wait never outlasts what is left of the budget. The step's own
 # allowance is a minute more, so a wait that runs out is the tool's refusal, not a kill. In the
 # background, so a stop reaches it: on_lock_wait_stop (before the first pause) and on_stop (later)
 # both end it. HOST_LOCK_WAITED is how long the last one took, in seconds.
@@ -375,7 +379,6 @@ host_lock_wait() {
   [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] || return 0
   local mins=$(($1 / 60)) status=0 started=$SECONDS
   [ "$mins" -le "$HOST_LOCK_WAIT_MAX_MINS" ] || mins=$HOST_LOCK_WAIT_MAX_MINS
-  [ "$mins" -ge 1 ] || mins=1
   "${STEP[@]}" --env "$ENV_NAME" --target archive --step lock-wait --var "ARCHIVE_LOCK_WAIT_MINS=$mins" \
     --wait-mins $((mins + 1)) < /dev/null > /dev/null &
   LOCK_WAITER=$!
@@ -387,16 +390,29 @@ host_lock_wait() {
   printf '{"event": "boinc_held_archive_bridge_lock_wait", "free": %s, "waited_seconds": %s, "wait_mins": %s}\n' \
     "$([ "$status" -eq 0 ] && echo true || echo false)" "$HOST_LOCK_WAITED" "$mins"
   [ "$status" -eq 0 ] ||
-    die "the BOINC host's bridge step locks were not free after $mins minutes (or its step script or archive tool has no lock-wait step); nothing was paused for it"
+    die "the BOINC host's bridge step locks were not free within $mins minutes (or its step script or archive tool has no lock-wait step); nothing was paused for it"
 }
 # Before the first pause. The run is only queued meanwhile, so other plans' ticks don't skip for
 # it. Not when an operator has paused the controller: the run then ends below without a batch.
 if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ] && [ "$(systemctl is-active "$UNIT.timer" || true)" = active ]; then
   [ -n "$QUEUED_MARKER" ] || mark_queued
-  host_lock_wait "$(wait_secs)"
+  # The budget's clock so far: a run that queued on the run lock has used none of it (below, its
+  # budget starts at LOCK_WAIT_START), so the queue's time does not shorten this wait.
+  budget_clock=$SECONDS
+  if $LOCK_WAITED; then budget_clock=$LOCK_WAIT_START; fi
+  host_lock_wait "$(wait_secs "$budget_clock")"
   # Not part of --lock-wait-mins: the archive lock keeps its whole wait. It stays in the
-  # --max-minutes budget (below, a queued run's budget starts at LOCK_WAIT_START).
+  # --max-minutes budget.
   LOCK_WAIT_START=$((LOCK_WAIT_START + HOST_LOCK_WAITED))
+  # The wait used the budget up: no batch would follow, and a pause now could wait for nothing
+  # (wait_secs is 0), so the run ends here with nothing paused.
+  if [ "$MAX_MINUTES" -ne 0 ] && [ $((budget_clock + HOST_LOCK_WAITED)) -ge $((MAX_MINUTES * 60)) ]; then
+    printf '{"event": "boinc_held_archive", "batches": [], "pages": 0, "held": 0, "budget_ended": true, "skipped": "%s"}\n' \
+      "the wait for the BOINC host's bridge step locks used up --max-minutes"
+    mark_no_pause
+    unmark_queued
+    exit 0
+  fi
 fi
 exec 9> "$LOCK"
 take_lock 9
@@ -561,7 +577,13 @@ gap() {
   # still running, or none, is joined or run by pre_batch_tick (a second would be a whole extra run).
   ! $PRE_TICK || $ticked || pre_batch_tick
   # --bridge-lock-wait-mins: the controller is running here, so the host's locks are waited for now.
-  host_lock_wait "$(wait_secs)"
+  # The tick before it and the wait itself can use the budget up: the run then ends as above, with
+  # the controller left running.
+  if [ "$BRIDGE_LOCK_WAIT_MINS" -ne 0 ]; then
+    if over_budget; then BUDGET_ENDED=true; return 0; fi
+    host_lock_wait "$(wait_secs)"
+    if over_budget; then BUDGET_ENDED=true; return 0; fi
+  fi
   flock -w 60 9 || die "the archive lock is held by another process after the gap"
   rm -f "$GAP_FILE"
   pause_controller

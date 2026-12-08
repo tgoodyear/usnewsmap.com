@@ -97,6 +97,8 @@ if args[args.index("--step") + 1] == "lock-wait":
         open(os.environ["FAKE_TIMER"]).read().strip(), "free" if free else "held",
         "present" if os.path.exists(lock + ".gap") else "absent", ",".join(queued)))
     time.sleep(float(os.environ.get("FAKE_LOCK_WAIT_SLEEP", "0")))
+    if os.path.exists(lock + ".gap"):
+        time.sleep(float(os.environ.get("FAKE_LOCK_WAIT_GAP_SLEEP", "0")))
     sys.exit(1 if os.environ.get("FAKE_LOCK_WAIT_FAILS") else 0)
 time.sleep(float(os.environ.get("FAKE_BRIDGE_SLEEP", "0")))
 if os.environ.get("FAKE_BRIDGE_FAILS"):
@@ -1154,14 +1156,76 @@ class HeldArchive(unittest.TestCase):
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
 
     def test_the_bridge_lock_wait_counts_toward_the_budget(self):
-        # A 1 minute budget and batches expected to take none of it: the 2 s wait still leaves room.
-        done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "1", "--batch-mins", "0",
+        # A 2 minute budget and batches expected to take none of it: the 2 s wait still leaves room.
+        done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "2", "--batch-mins", "0",
                                 FAKE_LOCK_WAIT_SLEEP="2")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         waited = json.loads([line for line in done.stdout.splitlines() if "bridge_lock_wait" in line][0])
         self.assertGreaterEqual(waited["waited_seconds"], 1)
         self.assertEqual(waited["wait_mins"], 1)
+
+    def test_under_a_minute_of_budget_asks_the_host_for_one_try_without_a_wait(self):
+        # 30 s of a 1 minute budget are left: 0 whole minutes, so the host tries the locks once
+        # (it is not asked to wait a minute the budget does not have).
+        done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "1", "--batch-mins", "0",
+                                SECONDS="30")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        log = self.log()
+        self.assertEqual(log.count(self.LOCK_WAIT + "0 --wait-mins 1"), 1, log)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        # Under the pause the bridge steps keep the option's own value.
+        bridges = [line for line in log if "--step bridge" in line]
+        self.assertTrue(bridges and all("ARCHIVE_LOCK_WAIT_MINS=2" in line for line in bridges), log)
+
+    def test_time_queued_behind_another_archive_does_not_shorten_the_bridge_lock_wait(self):
+        lock = self.root / "lock"
+        holder = self.hold_lock(f"{lock}.run")
+        # The clock starts 2 s early so a slow start can't cost the whole minute this test reads.
+        run = self.start_archive("--lock-wait-mins", "1", "--bridge-lock-wait-mins", "2", "--wait-mins", "2",
+                                 "--max-minutes", "2", "--batch-mins", "0", SECONDS="-2")
+        head = self.wait_for_output(run, '"waiting": true')
+        time.sleep(3.5)
+        self.end_group(holder)
+        done = self.finish(run, head)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # The run's budget has not started: the whole 2 minutes, not what the queue left of them.
+        log = self.log()
+        self.assertEqual(log.count(self.LOCK_WAIT + "2 --wait-mins 3"), 1, log)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+
+    def test_a_bridge_lock_wait_that_uses_the_budget_up_before_the_first_pause_ends_the_run_unpaused(self):
+        invocation = "0123456789abcdef0123456789abcdef"
+        # 2 s of the budget are left and the host answers after 3.
+        done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-minutes", "1", "--batch-mins", "0",
+                                SECONDS="58", FAKE_LOCK_WAIT_SLEEP="3", INVOCATION_ID=invocation)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["budget_ended"]), ([], True))
+        self.assertIn("used up --max-minutes", summary["skipped"])
+        log = "\n".join(self.log())
+        self.assertNotIn("systemctl stop", log)
+        self.assertNotIn("--step bridge", log)
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        # Monitoring does not count the run as a pause, and no queued marker is left.
+        self.assertTrue((Path(f"{self.root / 'lock'}.no-pause.d") / invocation).exists())
+        self.assertEqual(os.listdir(f"{self.root / 'lock'}.queued.d"), [])
+
+    def test_a_bridge_lock_wait_that_uses_the_budget_up_in_a_gap_ends_the_run_without_pausing_again(self):
+        (self.root / "left").write_text("5")
+        # 12 s of the budget are left at the start; the host answers at once before the first pause
+        # and after 12 s in the gap, past the minute.
+        done = self.run_archive("--bridge-lock-wait-mins", "2", "--max-batches", "5", "--max-minutes", "1",
+                                "--gap-mins", "1", "--batch-mins", "0", SECONDS="48",
+                                FAKE_LOCK_WAIT_GAP_SLEEP="12", USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = self.summary(done)
+        self.assertEqual((summary["batches"], summary["budget_ended"]), (["0001"], True))
+        log = self.log()
+        self.assertEqual(len([line for line in log if line.startswith(self.LOCK_WAIT)]), 2, log)
+        self.assertEqual(log.count(self.STOP), 1, log)
+        self.assertEqual((self.root / "timer").read_text().strip(), "active")
+        self.assertFalse(Path(f"{self.root / 'lock'}.gap").exists())
 
 if __name__ == "__main__":
     unittest.main()
