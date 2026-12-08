@@ -17,4 +17,7 @@ ExecStart=/usr/local/bin/usnm-throughput-collect --source ${USNM_THROUGHPUT_SOUR
 TimeoutStartSec=8min
 Nice=19
 IOSchedulingClass=idle
-MemoryMax=256M
+# At 256M the kernel killed every run on the controller host from 7 Dec 2026 02:09 UTC, and on
+# the ship host from 7 Dec 00:45 UTC at the latest, so the dashboard's counters stopped. Both
+# hosts have run with 1G since 8 Dec. The run's peak was not measured.
+MemoryMax=1G
