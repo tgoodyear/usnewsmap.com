@@ -730,13 +730,28 @@ fi
 # share_readable <stamp> <dir>...: makes files a step created since <stamp> readable by the
 # server's boincadm group. Skipped on SMB/CIFS: the share's mount options fix the owner, group
 # and modes, so chgrp/chmod change nothing there, and walking its download tree takes minutes.
+# The download tree is searched from its top level only (#2387): BOINC's dir_hier_path puts a
+# file in the top level or one directory down, and creating a file changes its directory's
+# time, so the top level's times name every directory to search; each of those is searched
+# whole. Walking the whole tree read the times of 340,000 files over NFS, on the step lock:
+# 17 s with the times cached and 5 to 10 minutes without (native-spot, 8 Dec 2026), and it grew
+# with the queue. A file rewritten in place, or created two directories down in a directory
+# that already existed, is not found this way: it keeps the group and mode it had. The other
+# trees are small and are walked whole.
 share_readable() {
   local stamp=$1 d
   shift
   for d in "$@"; do
     [ -d "$d" ] || continue
     case "$(stat -f -c %T "$d" 2>/dev/null)" in smb2 | cifs) continue ;; esac
-    find "$d" -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} + 2>/dev/null || true
+    if [ "$d" = "$PROJ/download" ]; then
+      { find "$d" -maxdepth 0 -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} +
+        find "$d" -mindepth 1 -maxdepth 1 -newer "$stamp" -print0 |
+          xargs -0 -r -I@ find @ -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} +
+      } 2>/dev/null || true
+    else
+      find "$d" -newer "$stamp" -exec chgrp boincadm {} + -exec chmod g+rX,o+rX {} + 2>/dev/null || true
+    fi
   done
 }
 # A private MySQL defaults file for the runtime database user, removed on exit.
