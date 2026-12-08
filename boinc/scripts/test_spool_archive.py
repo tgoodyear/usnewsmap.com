@@ -103,12 +103,14 @@ class SpoolArchive(unittest.TestCase):
     def test_account_counts_the_files_by_unit_and_campaign(self):
         self.quiet_spool()
         self.result(5, names=tool.OUTPUTS[:2])
+        self.gave_up(5)
         self.root("third", [5])
         code, report = self.run_tool("account")
         self.assertEqual(code, 0)
         self.assertEqual(report["event"], "boinc_spool_account")
-        self.assertEqual((report["entries"], report["files"]), (12, 12))
-        self.assertEqual(report["units"], {"total": 5, "with_result": 3, "gave_up": 1, "partial": 1})
+        self.assertEqual((report["entries"], report["files"]), (13, 13))
+        self.assertEqual(report["units"], {"total": 5, "with_result": 3, "gave_up": 2, "partial": 1,
+                                           "partial_without_give_up": {"count": 0, "sample": []}})
         first = report["campaigns"][str(self.roots["first"][0])]
         self.assertEqual((first["staged_units"], first["units_in_spool"], first["files"],
                           first["staged_without_files"]), (3, 2, 6, 1))
@@ -159,7 +161,40 @@ class SpoolArchive(unittest.TestCase):
         self.age(table, 41)
         _, report = self.run_tool("account")
         self.assertFalse(report["campaigns"][str(root)]["published_after_newest"])
-        self.assertEqual(report["refusals"], [f"{root}: {table} is older than the campaign's newest file in the spool"])
+        self.assertEqual(len(report["refusals"]), 1)
+        self.assertIn(f"{root}: {table} was not written at least 1 day after", report["refusals"][0])
+
+    def test_a_table_written_within_a_day_of_the_newest_file_blocks_the_archive(self):
+        # The table's time is when its collect ended: one that ended hours after the last result
+        # may have listed the spool before that result arrived.
+        self.quiet_spool()
+        root, table = self.roots["second"]
+        self.age(table, 39.5)
+        _, report = self.run_tool("account")
+        self.assertFalse(report["campaigns"][str(root)]["published_after_newest"])
+        self.assertEqual(len(report["refusals"]), 1)
+        self.assertIn("so its collect may have started before that file", report["refusals"][0])
+        self.age(table, 39)
+        _, report = self.run_tool("account")
+        self.assertTrue(report["campaigns"][str(root)]["published_after_newest"])
+        self.assertTrue(report["archivable"])
+
+    def test_a_unit_with_some_outputs_and_no_give_up_file_blocks_the_archive(self):
+        # Collect reads a unit's outputs only when all three are there.
+        self.quiet_spool()
+        self.root("third", [5])
+        self.result(5, names=("readings.json", "result.json"))
+        _, report = self.run_tool("account")
+        self.assertEqual(report["units"]["partial_without_give_up"],
+                         {"count": 1, "sample": [f"usnm_qwen_{job_id(5)}"]})
+        self.assertEqual(report["refusals"],
+                         ["1 units have some of their 3 outputs and no give-up file; collect reads none of them"])
+        code, report = self.archive("--expect-files", "12", "--apply")
+        self.assertEqual((code, report["applied"]), (1, False))
+        self.assertFalse(self.target.exists())
+        self.gave_up(5, marker="_no_output_files")
+        _, report = self.run_tool("account")
+        self.assertTrue(report["archivable"])
 
     def test_a_campaign_with_files_needs_its_table(self):
         self.quiet_spool()
@@ -331,6 +366,72 @@ class SpoolArchive(unittest.TestCase):
         self.assertEqual((report["copied"], report["removed"], report["archived_files"]), (0, 6, 10))
         self.assertEqual(list(self.spool.iterdir()), [])
         self.assertEqual(self.tree(self.target / "files"), before)
+
+    def test_a_hold_set_after_the_plan_stops_the_resume_and_its_dry_run(self):
+        self.quiet_spool()
+        unlink, removed = os.unlink, []
+
+        def stopped(path):
+            if len(removed) == 4:
+                raise KeyboardInterrupt
+            removed.append(path)
+            unlink(path)
+
+        with mock.patch.object(tool.os, "unlink", stopped), self.assertRaises(KeyboardInterrupt):
+            self.archive("--expect-files", "10", "--apply")
+        hold = self.roots["second"][0] / "HOLD"
+        hold.write_text("reopen pending\n")
+        # The plan's roots are checked, whatever campaigns this run names.
+        for extra in ((), ("--apply",)):
+            code, report = self.archive(*extra, campaigns=self.campaigns("first"))
+            self.assertEqual(code, 1)
+            self.assertIn(f"{self.roots['second'][0]} is on hold (HOLD)", report["refused"])
+            self.assertEqual(len(list(self.spool.iterdir())), 6)
+        self.assertFalse((self.target / "receipt.json").exists())
+        hold.unlink()
+        code, report = self.archive("--apply")
+        self.assertEqual((code, report["removed"]), (0, 6))
+
+    def test_a_file_that_changes_while_the_spool_is_emptied_is_not_removed(self):
+        self.quiet_spool()
+        unlink, removed = os.unlink, []
+        late = self.spool / f"usnm_qwen_{job_id(3)}__file_result.json"
+
+        def rewritten(path):
+            unlink(path)
+            if not removed:
+                late.write_text("another result\n")
+            removed.append(path)
+
+        with mock.patch.object(tool.os, "unlink", rewritten):
+            code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{late.name} changed in the spool while it was being emptied", report["refused"])
+        self.assertEqual(late.read_text(), "another result\n")
+        self.assertFalse((self.target / "receipt.json").exists())
+
+    def test_a_file_that_arrives_while_the_spool_is_emptied_leaves_no_receipt(self):
+        self.quiet_spool()
+        unlink, removed = os.unlink, []
+
+        def arriving(path):
+            unlink(path)
+            if not removed:
+                self.result(9, days_ago=0)
+            removed.append(path)
+
+        with mock.patch.object(tool.os, "unlink", arriving):
+            code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("3 entries arrived in the spool while it was being emptied", report["refused"])
+        self.assertIn("no receipt was written", report["refused"])
+        self.assertFalse((self.target / "receipt.json").exists())
+        self.assertEqual(len(list(self.spool.iterdir())), 3)
+        # The late files are never moved by this plan: the batch was not quiet.
+        code, report = self.archive("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("3 entries arrived in the spool after the archive was planned", report["refused"])
+        self.assertEqual(len(list(self.spool.iterdir())), 3)
 
     def test_a_resume_refuses_when_an_archived_file_is_gone_from_both_places(self):
         self.quiet_spool()

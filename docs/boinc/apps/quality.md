@@ -638,16 +638,21 @@ python3 boinc/scripts/spool_archive.py account --spool /project/usnmocr/results/
     --campaign ...
 ```
 
-It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and whether the table is newer (`published_after_newest`). `refusals` lists every reason an archive would be refused and `archivable` is true when the list is empty.
+It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and whether the table was written at least a day later (`published_after_newest`). `refusals` lists every reason an archive would be refused and `archivable` is true when the list is empty.
 
-A file counts as collected when its workunit is a staged unit of a campaign whose table was written after the file arrived, because collect looks every staged unit's files up by name on each run. That is a check of names and times. It does not open the table, so whether a reading became a row or a dead letter is still the collector's own report.
+A file counts as collected when its workunit is a staged unit of a campaign whose table was written at least a day after the file arrived, because collect looks every staged unit's files up by name on each run. That is a check of names and times. It does not open the table, so whether a reading became a row or a dead letter is still the collector's own report.
 
-**Archive.** The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. The archive has to stay readable so a full collect can run again. The step refuses while the count lists a reason: an entry that is not a spool file, a file of no staged unit, a newest file younger than 30 days, a campaign with files but no table or an older one, or a root with a `HOLD` file. The 30 days are not an option.
+Two limits of that check:
+
+- The table's time is when its collect finished, and nothing records when it started. The one-day margin stands in for the start: it holds for a collect that takes less than a day from listing the spool to publishing. If a collect ran longer than that, run it once more before the count.
+- Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result, so the count refuses it (`partial_without_give_up`). Find out why the output is missing before anything is moved.
+
+**Archive.** The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. The archive has to stay readable so a full collect can run again. The step refuses while the count lists a reason: an entry that is not a spool file, a file of no staged unit, a unit with some of its outputs and no give-up file, a newest file younger than 30 days, a campaign with files but no table or one written less than a day after its newest file, or a root with a `HOLD` file. The 30 days are not an option.
 
 Two things the step can't see are checked by hand first:
 
 1. The BOINC database holds no unsent or in-progress workunit of the batch.
-2. No collect still reads the batch directory. `usnm-qwen-results` publishes a complete snapshot, so a run against an emptied spool would publish tables without those readings. Stop the timer, or point the collector's spool option at the archive, before `--apply`.
+2. Every collect that reads the batch directory is stopped. `usnm-qwen-results` publishes a complete snapshot, so a run against a spool that is empty or half moved would publish tables without those readings. Stop the timer before `--apply` and keep it stopped until `<archive>/<batch>/receipt.json` exists. Only then point the collector's spool option at `<archive>/<batch>/files` and start it again. The archive's `files/` directory is not complete before the receipt, so it is not a spool until then.
 
 ```
 python3 boinc/scripts/spool_archive.py archive --spool /project/usnmocr/results/<batch> \
@@ -656,7 +661,7 @@ python3 boinc/scripts/spool_archive.py archive --spool /project/usnmocr/results/
 python3 boinc/scripts/spool_archive.py archive ... --archive-dir <archive>/<batch> --expect-files <files> --apply
 ```
 
-Without `--apply` nothing is written. With it the step writes `intent.json` (every file with its size and time), copies each file to `<archive>/<batch>/files/` under its own name and modification time, reads the copy back and compares SHA-256, writes `manifest.json`, checks that the spool holds exactly the planned files unchanged, removes them, and writes `receipt.json`. A file that arrives or changes after the plan stops the step before anything more is removed. A stopped step is finished by running the same command again: it removes only files whose verified copy is in the archive. It always moves the whole directory, never part of one.
+Without `--apply` nothing is written. With it the step writes `intent.json` (every file with its size and time), copies each file to `<archive>/<batch>/files/` under its own name and modification time, reads the copy back and compares SHA-256, writes `manifest.json`, checks that the spool holds exactly the planned files unchanged, removes them, and writes `receipt.json`. A file that arrives or changes after the plan stops the step before anything more is removed. Each file's size and time are read again right before it is removed, and the spool is listed once more before the receipt is written. A file that arrived while the spool was being emptied leaves no receipt and stays in the spool: the batch was not quiet, and the next step is the operator's to choose. That last listing narrows the window and does not close it, which is why check 1 comes first. A stopped step is finished by running the same command again: it removes only files whose verified copy is in the archive. A resume, dry run included, is refused while a root of the plan has a `HOLD` file, and collect stays stopped for as long as the spool is half moved. It always moves the whole directory, never part of one.
 
 A full collect of an archived batch names `<archive>/<batch>/files` as its spool (`--qwen-spool`, or `--qwen-xiaomi-spool` for batch 108). Put the archive where the collector's container can read it.
 

@@ -6,14 +6,16 @@ project's `results/` (`<workunit>__file_<output>`, or `<workunit>_error` and
 `<workunit>_no_output_files` when BOINC gave the unit up). `quality collect` reads those files
 by workunit name for every unit staged under a campaign's root (`<root>/units/<unit>/qwen.json`),
 so a file is accounted for when its workunit is a staged unit of a campaign that collect has
-published since the file arrived. Nothing archived them, and nothing printed that count.
+published since the file arrived. Collect reads a unit's three outputs only when all three are
+there, so a unit with some of them and no give-up file is not accounted for. Nothing archived
+these files, and nothing printed that count.
 
 Two steps, both for one batch directory:
 
   account  Reads only. Prints the spool's files by kind, the files that belong to no staged
            unit of the campaigns given, each campaign's newest file and whether its published
-           table is newer, how long the spool has been quiet, and every reason an archive of it
-           would be refused.
+           table was written at least a day later, how long the spool has been quiet, and every
+           reason an archive of it would be refused.
   archive  A dry run unless --apply is given. Moves the whole batch directory's files into
            --archive-dir, never part of it: every file is copied, read back and compared by
            SHA-256, and only then removed from the spool. Refused while `account` lists a reason.
@@ -24,14 +26,19 @@ least 30 days old and no campaign that reads it is on hold. The copy keeps each 
 modification time under `<archive-dir>/files`, so a full collect can still read it by naming
 that directory as its spool.
 
+The tool reads a table's write time, not the time its collect started. No file records that
+start, so the table has to be at least a day newer than the campaign's newest file. That
+covers a collect that runs for less than a day from its listing of the spool to its publish.
+
 What this tool cannot see, and the operator checks before --apply: that the BOINC database
-holds no unsent or in-progress workunit of the batch, and that no collect timer still reads
-the batch directory. A collect that publishes a complete snapshot from an emptied spool would
-publish its tables without those readings, so such a timer is stopped or pointed at
-`<archive-dir>/files` first.
+holds no unsent or in-progress workunit of the batch, and that every collect that reads the
+batch directory is stopped. A collect that publishes a complete snapshot from a spool that is
+empty or half moved would publish its tables without those readings. Collect stays stopped
+until `<archive-dir>/receipt.json` exists, and only then is it pointed at `<archive-dir>/files`.
 
 A step stopped half way is resumed by running it again with the same arguments: the intent
 file names the files, and a file is removed only when its verified copy is in the archive.
+A resume is refused while a campaign of the plan is on hold.
 
     spool_archive.py account --spool <results>/8 --campaign <root>=<published table> [...]
     spool_archive.py archive --spool <results>/8 --campaign <root>=<published table> [...] \\
@@ -66,6 +73,9 @@ SPOOL_NAME = re.compile(
 # The science coordinator's rule on #1864. A shorter wait is a change to the rule, not a flag.
 MIN_QUIET_DAYS = 30
 DAY = 86400
+# A table's write time is when a collect ended. This much later than the campaign's newest file
+# stands in for "the collect started after that file arrived".
+MIN_COLLECT_MARGIN_DAYS = 1
 SAMPLE = 10
 INTENT, MANIFEST, RECEIPT, FILES = "intent.json", "manifest.json", "receipt.json", "files"
 
@@ -189,16 +199,23 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
     quiet_days = None if last is None else (now - last / 1e9) / DAY
     with_result = sum(1 for kinds in units.values() if kinds.issuperset(OUTPUTS))
     gave_up = sum(1 for kinds in units.values() if kinds.intersection(GAVE_UP))
-    partial = sum(1 for kinds in units.values()
-                  if kinds.intersection(OUTPUTS) and not kinds.issuperset(OUTPUTS))
+    partial = sorted(workunit for workunit, kinds in units.items()
+                     if kinds.intersection(OUTPUTS) and not kinds.issuperset(OUTPUTS))
+    # Collect reads a unit's outputs only when all three exist, and no give-up file says BOINC
+    # is done with these.
+    unreadable = [workunit for workunit in partial if not units[workunit].intersection(GAVE_UP)]
 
     refusals, by_campaign = [], {}
+    margin = MIN_COLLECT_MARGIN_DAYS * DAY * 10**9
     if not entries:
         refusals.append("the spool is empty")
     if unrecognised:
         refusals.append(f"{len(unrecognised)} entries are not {APP} spool files")
     if unstaged:
         refusals.append(f"{len(unstaged)} files belong to no staged unit of the campaigns given")
+    if unreadable:
+        refusals.append(f"{len(unreadable)} units have some of their {len(OUTPUTS)} outputs and no give-up file; "
+                        "collect reads none of them")
     if quiet_days is not None and quiet_days < min_quiet_days:
         refusals.append(f"the newest file is {quiet_days:.1f} days old; the rule asks for {min_quiet_days}")
     for root, table in campaigns:
@@ -213,7 +230,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
                "table": None if table is None else str(table),
                "published": None if published is None else iso(published / 1e9),
                "published_after_newest": bool(newest[root] is not None and published is not None
-                                              and published > newest[root]),
+                                              and published >= newest[root] + margin),
                "on_hold": held}
         by_campaign[str(root)] = row
         if held:
@@ -225,16 +242,18 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
         elif published is None:
             refusals.append(f"{root}: {table} is not a file")
         elif not row["published_after_newest"]:
-            refusals.append(f"{root}: {table} is older than the campaign's newest file in the spool")
+            refusals.append(f"{root}: {table} was not written at least {MIN_COLLECT_MARGIN_DAYS} day after the "
+                            "campaign's newest file in the spool, so its collect may have started before that file")
     return {
         "spool": str(spool), "app": APP, "entries": len(entries), "files": len(regular),
-        "units": {"total": len(units), "with_result": with_result, "gave_up": gave_up, "partial": partial},
+        "units": {"total": len(units), "with_result": with_result, "gave_up": gave_up, "partial": len(partial),
+                  "partial_without_give_up": {"count": len(unreadable), "sample": unreadable[:SAMPLE]}},
         "unrecognised": {"count": len(unrecognised), "sample": unrecognised[:SAMPLE]},
         "unstaged": {"count": len(unstaged), "sample": unstaged[:SAMPLE]},
         "campaigns": by_campaign,
         "newest": None if last is None else iso(last / 1e9),
         "quiet_days": None if quiet_days is None else round(quiet_days, 1),
-        "min_quiet_days": min_quiet_days,
+        "min_quiet_days": min_quiet_days, "min_collect_margin_days": MIN_COLLECT_MARGIN_DAYS,
         "archivable": not refusals, "refusals": refusals,
     }, entries
 
@@ -282,6 +301,11 @@ def resume(args, spool, target):
             f"{target / INTENT} is another spool's or another version's")
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), "resumed": True,
                **intent["account"]}
+    # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of
+    # the move too, and a dry run says so.
+    held = sorted(root for root in intent["account"]["campaigns"] if (Path(root) / HOLD_FILE).exists())
+    require(not held, f"{', '.join(held[:1])} is on hold ({HOLD_FILE}); the archive is not resumed, "
+                      "and collect stays stopped while the spool is half moved")
     if not args.apply:
         emit(summary)
         return 0
@@ -332,9 +356,16 @@ def move(spool, target, summary):
     there = check_spool()
     removed = 0
     for name in sorted(there):
+        # Checked again at each file: the listing above is as old as the removals before this one.
+        state = (spool / name).lstat()
+        require(stat.S_ISREG(state.st_mode) and (state.st_size, state.st_mtime_ns) == wanted[name],
+                f"{name} changed in the spool while it was being emptied; it was not removed")
         os.unlink(spool / name)
         removed += 1
     fsync_dir(spool)
+    late = sorted(list_spool(spool))
+    require(not late, f"{len(late)} entries arrived in the spool while it was being emptied "
+                      f"({', '.join(late[:1])}); no receipt was written")
     receipt = {"schema": SCHEMA_VERSION, "spool": str(spool), "files": len(wanted),
                "bytes": sum(entry[0] for entry in wanted.values()), "finished": iso(time.time())}
     write_json(target / RECEIPT, receipt)
