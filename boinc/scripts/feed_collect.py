@@ -799,13 +799,18 @@ $versions = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,
     WHERE av.deprecated=0 AND a.name IN ('usnm_ocr','usnm_qwen')");
 $preferences = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ h.id,h.venue,u.project_prefs
     FROM host h JOIN user u ON u.id=h.userid LIMIT 8001");
+// assignment has no index on workunitid, so its rows are counted in one pass and joined. A
+// subquery per unsent workunit read the whole table each time and passed 5 s at about 3,600
+// unsent workunits and 11,000 assignments (8 Dec 2026).
 $units = rows("SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.name AS app,w.id,w.batch,
     w.app_version_num,w.hr_class,w.rsc_memory_bound,w.rsc_disk_bound,
     COUNT(*) AS unsent,
-    (SELECT COUNT(*) FROM assignment x WHERE x.workunitid=w.id) AS assignments,
+    IFNULL(MAX(x.n),0) AS assignments,
     (SELECT JSON_ARRAYAGG(r2.hostid) FROM result r2 WHERE r2.workunitid=w.id
         AND r2.hostid>0) AS hosts
     FROM workunit w JOIN app a ON a.id=w.appid JOIN result r ON r.workunitid=w.id
+    LEFT JOIN (SELECT workunitid,COUNT(*) AS n FROM assignment GROUP BY workunitid) x
+        ON x.workunitid=w.id
     WHERE a.name IN ('usnm_ocr','usnm_qwen') AND r.server_state=2
         AND r.hostid=0 AND r.sent_time=0 AND r.outcome=0
         AND w.canonical_resultid=0 AND w.error_mask=0
