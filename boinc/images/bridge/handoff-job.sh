@@ -37,9 +37,11 @@
 #                         pages or none
 #                         [HANDOFF_LINE_WORDS=1] with HANDOFF_LINE_READ: read each word in its
 #                         script (#1666; usnm-boinc export --line-words)
-#                         [HANDOFF_TIMEOUT_SECS=<1 to 3600>] with HANDOFF_LINE_READ: the jobs' page
-#                         deadline (usnm-boinc export --timeout-secs); a GHN page exported again
-#                         after a failure takes another one (#1622)
+#                         [HANDOFF_TIMEOUT_SECS=<1 to 3600>] the jobs' page deadline (usnm-boinc
+#                         export --timeout-secs) in place of export's default: a plan's own
+#                         (the controller's page_deadline_secs), or with HANDOFF_LINE_READ a GHN
+#                         page exported again after a failure, which takes another one (#1622).
+#                         A page the plan journaled already keeps the deadline it has (#1159)
 #                         copies scans/ and the manifest down, runs usnm-boinc export (the
 #                         ocr-sync lease in Cosmos, the native ledger reservation) and writes
 #                         back the journal entries it touched; prints the job ids
@@ -316,7 +318,6 @@ case "${HANDOFF_STEP:-}" in
       *) fail "HANDOFF_LINE_WORDS is 1 or unset" ;;
     esac
     if [ -n "${HANDOFF_TIMEOUT_SECS:-}" ]; then
-      [ -n "${HANDOFF_LINE_READ:-}" ] || fail "HANDOFF_TIMEOUT_SECS goes with HANDOFF_LINE_READ"
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
     fi
@@ -426,7 +427,6 @@ case "${HANDOFF_STEP:-}" in
         claim_args=(--line-read "$HANDOFF_LINE_READ" --loc-alto "$work/loc-alto")
       fi
       [ "${HANDOFF_LINE_WORDS:-}" != 1 ] || claim_args+=(--line-words)
-      [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
     fi
     if [ "${HANDOFF_CLAIMS:-}" = 1 ]; then
       IFS=, read -r -a pages <<< "$HANDOFF_PAGES"
@@ -438,6 +438,7 @@ case "${HANDOFF_STEP:-}" in
       done
       claim_args=(--claims "$work/claims")
     fi
+    [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
       [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,499}$ ]] ||
