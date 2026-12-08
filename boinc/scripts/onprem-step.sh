@@ -716,6 +716,24 @@ while IFS= read -r line || [ -n "$line" ]; do
   fi
 done < "$SETTINGS"
 LAKE_MOUNTS=()
+LAKE_ROOT=${USNM_BOINC_LAKE_ROOT:-/srv/usnm-boinc/lake-state}
+# A local lake store is a real directory under a root only the runner can enter.
+lake_store() {
+  python3 - "$LAKE_ROOT" "$1" <<'PY' || die "invalid local lake store"
+import os
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+store = root / sys.argv[2]
+info = root.stat()
+if (not root.is_absolute() or root.resolve() != root or info.st_uid != os.geteuid()
+        or info.st_mode & 0o777 != 0o700):
+    raise SystemExit("local lake root must be canonical, owned by the runner user and mode 0700")
+if not store.is_dir() or store.resolve() != store:
+    raise SystemExit("local lake store must be an existing directory without symlinks")
+PY
+}
 if [ "$TARGET" = handoff ]; then
   for line in "${LINES[@]}"; do
     case $line in
@@ -730,22 +748,26 @@ if [ "$TARGET" = handoff ]; then
       "/lake-state/$store") ;;
       *) die "local $store must use /lake-state/$store" ;;
     esac
-    root=${USNM_BOINC_LAKE_ROOT:-/srv/usnm-boinc/lake-state}
-    python3 - "$root" "$store" <<'PY' || die "invalid local lake store"
-import os
-from pathlib import Path
-import sys
-
-root = Path(sys.argv[1])
-store = root / sys.argv[2]
-info = root.stat()
-if (not root.is_absolute() or root.resolve() != root or info.st_uid != os.geteuid()
-        or info.st_mode & 0o777 != 0o700):
-    raise SystemExit("local lake root must be canonical, owned by the runner user and mode 0700")
-if not store.is_dir() or store.resolve() != store:
-    raise SystemExit("local lake store must be an existing directory without symlinks")
-PY
-    LAKE_MOUNTS+=(-v "$root/$store:/lake-state/$store")
+    lake_store "$store"
+    LAKE_MOUNTS+=(-v "$LAKE_ROOT/$store:/lake-state/$store")
+  done
+fi
+# A deliberate native retry (#1919) is submitted with COSMOS_ENDPOINT and CURATED_URL, from
+# bridge.env or from an operator as root on the host: usnm-boinc submit checks that the retry
+# still owns its ledger reservation. With a local curated store the bridge container needs that
+# store too, read-only: without it the ledger reads as empty and the submission is refused.
+# Never from a variable over ssh, where CURATED_URL is not an input.
+if [ "$TARGET" = bridge ] && { [ "$STEP" = submit ] || [ "$STEP" = submit-remote ]; }; then
+  retry_stores=(${LINES[@]+"${LINES[@]}"})
+  [ "${USNM_BOINC_STEP_FROM_SSH:-}" = 1 ] || retry_stores+=(${VARS[@]+"${VARS[@]}"})
+  for v in ${retry_stores[@]+"${retry_stores[@]}"}; do
+    case $v in
+      CURATED_URL=https://*) ;;
+      CURATED_URL=/lake-state/curated)
+        lake_store curated
+        LAKE_MOUNTS=(-v "$LAKE_ROOT/curated:/lake-state/curated:ro") ;;
+      CURATED_URL=*) die "local curated must use /lake-state/curated" ;;
+    esac
   done
 fi
 QUEUE_MOUNTS=()
