@@ -470,8 +470,21 @@ pub struct SubmitBundleArgs {
     project: PathBuf,
     /// A reserved page, in bundle order; 1 to 32. Pages taken out of an earlier bundle, and
     /// a page left alone, go as single-page units.
-    #[arg(long = "job", required = true)]
+    #[arg(
+        long = "job",
+        required_unless_present = "units",
+        conflicts_with = "units"
+    )]
     jobs: Vec<String>,
+    /// One unit's reserved pages, joined by `+`, in bundle order; repeat it for every unit of
+    /// a step. Each unit is submitted as `--job` submits one, and the output lists the units
+    /// in the order given.
+    #[arg(long = "unit")]
+    units: Vec<String>,
+    /// With `--unit`: how many bundles to create at once, 1 to 16. A bundle's pages are held
+    /// in memory while it is created.
+    #[arg(long, default_value_t = 1, requires = "units")]
+    parallel: usize,
     /// The `usnm_ocr` app version whose worker reads bundles (`--app_version_num`); required
     /// to submit a bundle, so an older worker never gets one.
     #[arg(long)]
@@ -483,16 +496,36 @@ pub async fn submit_bundle(args: SubmitBundleArgs) -> anyhow::Result<()> {
         root,
         project,
         jobs,
+        units,
+        parallel,
         app_version_num,
     } = args;
-    let out = crate::bundle::submit::submit(&root, &project, &jobs, app_version_num).await?;
-    for bundle in out.bundles {
-        println!("bundle {bundle}");
+    let print = |out: crate::bundle::submit::Submitted| {
+        for bundle in out.bundles {
+            println!("bundle {bundle}");
+        }
+        for id in out.alone {
+            println!("alone {id}");
+        }
+    };
+    if units.is_empty() {
+        print(crate::bundle::submit::submit(&root, &project, &jobs, app_version_num).await?);
+        return Ok(());
     }
-    for id in out.alone {
-        println!("alone {id}");
+    let units: Vec<Vec<String>> = units
+        .iter()
+        .map(|unit| unit.split('+').map(str::to_owned).collect())
+        .collect();
+    let done =
+        crate::bundle::submit::submit_units(&root, &project, &units, app_version_num, parallel)
+            .await?;
+    // What was created is printed even when a later unit failed: the log is how an operator
+    // sees which workunits exist.
+    done.units.into_iter().for_each(print);
+    match done.error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 #[derive(Clone, Copy, ValueEnum)]

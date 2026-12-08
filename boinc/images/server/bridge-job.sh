@@ -267,6 +267,12 @@ runtime_password() {
 # 1 GiB. A host with more memory sets USNM_PULL_PARALLEL in its bridge.env (1 to 16).
 PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
 [[ $PULL_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_PULL_PARALLEL is a count from 1 to 16"
+# How many bundles a submit step creates at once (usnm-boinc submit-bundle --parallel). A
+# bundle's pages are held in memory while it is created, and a bundle may be 512 MiB: one at a
+# time fits the Azure bridge job's 1 GiB. A host with more memory sets USNM_SUBMIT_PARALLEL in
+# its bridge.env (1 to 16).
+SUBMIT_PARALLEL=${USNM_SUBMIT_PARALLEL:-1}
+[[ $SUBMIT_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SUBMIT_PARALLEL is a count from 1 to 16"
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
@@ -341,19 +347,29 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
     done <<< "$states"
     return 0
   }
+  # The step's units go to one submit-bundle call, SUBMIT_PARALLEL bundles at a time (#2387): a
+  # process a unit, one after another, took 1.2 s or more a unit (8 Dec 2026). A unit of pages
+  # that are all past reserved is left out. A page the pull printed no state for ends the list:
+  # the units ahead of it are submitted and the step then fails.
+  unit_args=() missing=""
   for unit in "${units[@]}"; do
     IFS=+ read -r -a members <<< "$unit"
-    job_args=()
+    reserved=()
     for id in "${members[@]}"; do
       state=$(pulled_state "$id")
-      [ -n "$state" ] || fail "the pull reported no state for $id; the units from it on were not submitted"
-      if [ "$state" = reserved ]; then job_args+=(--job "$id"); else log "job $id is already $state on the server"; fi
+      if [ -z "$state" ]; then missing=$id; break 2; fi
+      if [ "$state" = reserved ]; then reserved+=("$id"); else log "job $id is already $state on the server"; fi
     done
-    [ "${#job_args[@]}" -gt 0 ] || continue
-    log "submit-remote unit of $((${#job_args[@]} / 2))"
-    usnm-boinc submit-bundle --root "$HANDOFF_DIR" --project "$PROJ" --app-version-num "$BUNDLE_APP_VERSION" \
-      "${job_args[@]}" || fail "submit-remote stopped at unit $unit; the units after it were not submitted"
+    [ "${#reserved[@]}" -gt 0 ] || continue
+    log "submit-remote unit of ${#reserved[@]}"
+    unit_args+=(--unit "$(IFS=+; printf '%s' "${reserved[*]}")")
   done
+  if [ "${#unit_args[@]}" -gt 0 ]; then
+    usnm-boinc submit-bundle --root "$HANDOFF_DIR" --project "$PROJ" --app-version-num "$BUNDLE_APP_VERSION" \
+      --parallel "$SUBMIT_PARALLEL" "${unit_args[@]}" ||
+      fail "submit-remote stopped at the unit the error names; the units printed as created exist, a bundle the error lists as failed beside it may exist in BOINC as the named one may, and no other was started"
+  fi
+  [ -z "$missing" ] || fail "the pull reported no state for $missing; the units from it on were not submitted"
   exit 0
 fi
 if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
