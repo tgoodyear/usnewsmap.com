@@ -185,7 +185,14 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
+    "page_deadline_secs",
 }
+# A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
+# `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
+# default, PAGE_DEADLINE_DEFAULT. A plan may only raise it, to at most the most any job may
+# have (`usnm-boinc`'s MAX_TIMEOUT_SECS): dense pages on a slow host run past the default.
+PAGE_DEADLINE_DEFAULT = 1800
+PAGE_DEADLINE_MAX = 3600
 # The most units one host may hold (#2029). A plan's pages_per_host is at most 100 unless its
 # config raises the ceiling with pages_per_host_max, which is itself at most 1,000 and at most
 # the plan's max_pending.
@@ -559,6 +566,10 @@ def load_config(path):
     ceiling = pages_per_host_ceiling(config)
     require(type(config["pages_per_host"]) is int and 1 <= config["pages_per_host"] <= ceiling,
             "invalid pages_per_host")
+    if "page_deadline_secs" in config:
+        deadline = config["page_deadline_secs"]
+        require(type(deadline) is int and PAGE_DEADLINE_DEFAULT <= deadline <= PAGE_DEADLINE_MAX,
+                f"page_deadline_secs: {PAGE_DEADLINE_DEFAULT} to {PAGE_DEADLINE_MAX}")
     if "app" in config or "platform" in config or "resource" in config or \
             "low_watermark" in config or "high_watermark" in config:
         _validate_cohort_spec({
@@ -642,9 +653,10 @@ def load_config(path):
 
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
 # (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
-# pages_per_host may be, and pages_per_host is allocation.
+# pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
+# the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max")
+               "pages_per_host_max", "page_deadline_secs")
 
 
 def digest(config):
@@ -2182,6 +2194,8 @@ class Transport:
             retried = sorted({page["supersedes"] for _, page in group if page.get("supersedes")})
             if retried:
                 variables["HANDOFF_DEADLINE_RETRIES"] = ",".join(retried)
+            if "page_deadline_secs" in self.config:
+                variables["HANDOFF_TIMEOUT_SECS"] = str(self.config["page_deadline_secs"])
             self.step("handoff", "export", **variables)
         return truncated_pages
 

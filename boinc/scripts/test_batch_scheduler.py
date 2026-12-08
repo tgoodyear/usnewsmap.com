@@ -1289,6 +1289,29 @@ class SchedulerTests(unittest.TestCase):
             path.unlink()
             directory.rmdir()
 
+    def test_page_deadline_secs_is_1800_to_3600_and_not_allocation(self):
+        # A plan may raise its pages' deadline from export's default to at most the cap; the
+        # key is not part of the allocation digest, so setting it needs no migration.
+        directory = Path(__file__).parent.resolve() / (".page-deadline-test-" + uuid.uuid4().hex)
+        directory.mkdir()
+        path = directory / "config.json"
+
+        def load(**changes):
+            path.write_text(json.dumps({**self.config, **changes}))
+            return batch.load_config(path)
+
+        try:
+            self.assertNotIn("page_deadline_secs", load())
+            for deadline in (1800, 2400, 3600):
+                self.assertEqual(load(page_deadline_secs=deadline)["page_deadline_secs"], deadline)
+            self.assertEqual(batch.digest(load()), batch.digest(load(page_deadline_secs=3600)))
+            for deadline in (1799, 3601, 0, -1, 3600.0, "3600", True, None):
+                with self.subTest(deadline=deadline), self.assertRaises(ValueError):
+                    load(page_deadline_secs=deadline)
+        finally:
+            path.unlink()
+            directory.rmdir()
+
     def test_batch_validation_matches_native_base_batch_shape_and_bound(self):
         directory = Path(__file__).parent.resolve() / (".batch-name-test-" + uuid.uuid4().hex)
         directory.mkdir()
@@ -6717,6 +6740,28 @@ class QueueTransportTests(unittest.TestCase):
             t.export([plain], [])
         push.assert_not_called()
         self.assertNotIn("HANDOFF_DEADLINE_RETRIES", step.call_args.kwargs)
+
+    def test_export_passes_the_plans_page_deadline(self):
+        # page_deadline_secs goes to every export execution as HANDOFF_TIMEOUT_SECS; a plan
+        # without it sends no deadline, and export keeps its default.
+        pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": batch_name, "pushed_to": "onprem",
+                  "scan_base": f"keep/{batch_name}/sn1/1890-05-03/1/{n}",
+                  "scan": f"/tank/ocr/scans/keep/{batch_name}/sn1/1890-05-03/1/{n}.jp2"}
+                 for n, batch_name in ((1, "dlc_aaa"), (2, "dlc_bbb"))]
+        for deadline in (3600, None):
+            with self.subTest(deadline=deadline):
+                cfg = queue_config()
+                cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+                cfg["scans_root"] = "/tank/ocr/scans"
+                if deadline:
+                    cfg["page_deadline_secs"] = deadline
+                t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+                with patch.object(t, "push_pages") as push, patch.object(t, "step") as step:
+                    t.export(pages, [])
+                push.assert_not_called()
+                self.assertEqual(step.call_count, 2)
+                for call in step.call_args_list:
+                    self.assertEqual(call.kwargs.get("HANDOFF_TIMEOUT_SECS"), "3600" if deadline else None)
 
     def test_deadline_retry_reads_the_record_only_when_it_exists(self):
         cfg = queue_config()
