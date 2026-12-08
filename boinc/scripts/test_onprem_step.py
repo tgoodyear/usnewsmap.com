@@ -522,6 +522,14 @@ class OnpremStep(unittest.TestCase):
                         " --var HANDOFF_BATCH=nbu_gage --var HANDOFF_PLAN=queue-feed-1"
                         " --var HANDOFF_MANIFEST=pages-v1/manifest.parquet --var ENGINE_IMAGE=sha256:" + "c" * 64 +
                         " --var HANDOFF_SCANS=keep/nbu_gage/sn1/1890-05-03/1/7.jp2 --var HANDOFF_JOBS=" + "d" * 64 +
+                        " --var HANDOFF_CLAIMS=1 --what-if",
+                        # #2387: a batched export's batches at once.
+                        "--env prod --target handoff --step export"
+                        " --var HANDOFF_PAGES=sn1/1890-05-03/ed-1/seq-7,sn2/1890-05-03/ed-1/seq-1"
+                        " --var HANDOFF_BATCHES=nbu_gage,dlc_aaa --var EXPORT_PARALLEL=8"
+                        " --var HANDOFF_PLAN=queue-feed-1"
+                        " --var HANDOFF_MANIFEST=pages-v1/manifest.parquet --var ENGINE_IMAGE=sha256:" + "c" * 64 +
+                        " --var HANDOFF_SCANS=keep/nbu_gage/sn1/1890-05-03/1/7.jp2,keep/dlc_aaa/sn2/1890-05-03/1/1.jp2"
                         " --var HANDOFF_CLAIMS=1 --what-if"):
             with self.subTest(command=command):
                 done = self.run_step(ssh=command)
@@ -539,6 +547,7 @@ class OnpremStep(unittest.TestCase):
             ("--env prod --target handoff --step claim --var JOB_ID=" + "a" * 64 + " --what-if", "takes only"),
             ("--env prod --target handoff --step release --var CLAIM_NONCE=abcdefgh12 --what-if", "takes only"),
             ("--env prod --target handoff --step export --var JOB_ID=" + "a" * 64 + " --what-if", "takes only"),
+            ("--env prod --target handoff --step collect --var EXPORT_PARALLEL=2 --what-if", "takes only"),
             ("--env prod --target handoff --step texts-export --what-if", "stays in Azure"),
         ):
             with self.subTest(command=command):
