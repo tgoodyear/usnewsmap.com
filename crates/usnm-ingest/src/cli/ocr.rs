@@ -266,8 +266,9 @@ pub(crate) struct OcrSyncArgs {
     /// The API's daily page-id-only request container.
     #[arg(long, env = "USNM_OCR_REQUESTS_URL")]
     requests_url: Option<String>,
-    /// The exchange account's `boinc-handoff` container, read only for the controller's
-    /// held-pages lists: the seeder leaves settled pages out (#1754). Unset: it doesn't.
+    /// The BOINC controller's hand-off state (a directory, or a Blob container URL), read
+    /// only for its held-pages lists: the seeder leaves settled pages out (#1754). Unset:
+    /// it doesn't.
     #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
     handoff_url: Option<String>,
     /// The most parts checked in one run; the rest wait for the next.
@@ -316,8 +317,9 @@ pub(crate) struct OcrSeedArgs {
     /// wait under `ocr-local/awaiting/`. Unset: every page waits.
     #[arg(long, env = "USNM_OCR_OUT_URL")]
     out_url: Option<String>,
-    /// The exchange account's `boinc-handoff`, for the controller's held-pages lists: the
-    /// seeder leaves settled pages out of its window and retries (#1754). Unset: it doesn't.
+    /// The BOINC controller's hand-off state (a directory, or a Blob container URL), for
+    /// its held-pages lists: the seeder leaves settled pages out of its window and retries
+    /// (#1754). Unset: it doesn't.
     #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
     handoff_url: Option<String>,
     #[command(flatten)]
