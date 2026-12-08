@@ -1350,6 +1350,17 @@ class MaintenanceTests(unittest.TestCase):
 
 
 class CollectionTests(unittest.TestCase):
+    def test_inventory_counts_assignments_in_one_pass(self):
+        # assignment has no index on workunitid: a subquery per unsent workunit reads the whole
+        # table each time, and the read passed its 5 s limit as the queue grew (8 Dec 2026).
+        units = C.PHP[C.PHP.index("$units = rows("):C.PHP.index("$db->do_query('ROLLBACK')")]
+        self.assertEqual(units.count("assignment"), 2)  # the derived table and the column
+        self.assertIn("LEFT JOIN (SELECT workunitid,COUNT(*) AS n FROM assignment GROUP BY workunitid) x", units)
+        self.assertNotRegex(units, r"FROM assignment \w+ WHERE")
+        self.assertIn("IFNULL(MAX(x.n),0) AS assignments", units)
+        # The fixture's database tells the apps read by this text; the units read must not hold it.
+        self.assertNotIn("COALESCE(MAX", units)
+
     def documents(self):
         def doc(source, **fields):
             return {"schema_version": 1, "source": source, "observed_at": NOW, **fields}
