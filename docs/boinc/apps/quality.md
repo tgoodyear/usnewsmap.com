@@ -626,6 +626,30 @@ A collection reads the Qwen and Surya results it joins only when it computes its
 
 Before relying on digest reuse on a new filesystem, test on that mount (its version alone is not enough) nonzero nanosecond ctime, same-size rewrites with restored mtime, atomic replacement and fresh-open visibility; then verify cold progress, a full publication and load, clean-pass idempotence and late-reading invalidation **before restoring any paused results timer**.
 
+### Counting a Qwen results spool (#1864)
+
+The assimilator writes each `usnm_qwen` result into its batch directory under `results/` and nothing removes it: three files for a unit with a result (`<workunit>__file_readings.json`, `__file_result.json`, `__file_diag.txt`), or one empty `<workunit>_error` or `<workunit>_no_output_files` when BOINC gave the unit up. `boinc/scripts/spool_account.py` reads one batch directory against the campaign roots that stage its units. It reads only, needs only Python and runs on the BOINC host. Since #2008 the batch inventory looks spool files up by job name, so these files don't count toward `USNM_MAX_SPOOL_ENTRIES`.
+
+Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote:
+
+```
+python3 boinc/scripts/spool_account.py --spool /project/usnmocr/results/8 \
+    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ...
+```
+
+It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and whether the table was written at least a day later (`published_after_newest`).
+
+`blockers` lists every condition of the archive rule that the spool does not meet. The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. A blocker is an entry that is not a spool file, a file of no staged unit, a unit with some of its outputs and no give-up file, a newest file younger than 30 days, a campaign with files but no table or one written less than a day after its newest file, or a root with a `HOLD` file.
+
+An empty `blockers` list does not make a spool ready to archive. The count compares names and times, and it does not open the table. Three limits follow:
+
+- Collect joins a page's Qwen readings only once the page's quality unit has its result, and it publishes the table either way. A newer table does not show that a file became a row or a dead letter. That is still the collector's own report.
+- The table's time is when its collect finished, and nothing records when it started. The one-day margin stands in for the start.
+- Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`).
+
+No archive step exists. It needs a coverage record written by the collector, which #2407 tracks. Until then nothing moves these files. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+
 ### Sustained non-English Qwen crop feed
 
 The **Temporal singleton is the only Qwen prepare/ship owner**; `usnm-qwen-feed.timer` and `usnm-qwen-ship.timer` stay disabled. Preparation and shipping are separate activities, so a preparation failure never holds READY work. A campaign-local ship lock and the project mutexes serialize consumers and publication. The ordinary quality feeder is unaffected.
