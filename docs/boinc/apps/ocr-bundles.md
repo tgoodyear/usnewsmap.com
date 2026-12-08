@@ -73,10 +73,14 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   that still has reserved pages, and `--parallel M`. M is 1 unless the host's `bridge.env`
   sets `USNM_SUBMIT_PARALLEL` (1 to 16): a bundle's pages are held in memory while it is
   created, a bundle may be 512 MiB, and the Azure bridge job has 1 GiB. Every unit is checked
-  before anything is created. The single-page units go first, one at a time; the bundles
+  from its pages' records before anything is created: each page is reserved, each bundle's
+  pages belong to one plan and make a valid bundle, and the call holds line jobs or bundles,
+  not both. The single-page units go first, one at a time; the bundles
   follow, M at a time under one hold of the hand-off root's lock. After a failure nothing
-  more is started, the command prints what it created and names the failed unit, and the
-  units it did not start stay reserved for the next submit. For each bundle the command
+  more is started, the command prints what it created and names the earliest failed unit,
+  and the units it did not start stay reserved for the next submit. With M over 1, another
+  bundle may fail beside the named one: the error lists each by its first page, and each
+  needs the same check in BOINC before it is reconciled. For each bundle the command
   writes the bundle's
   inputs under `<hand-off root>/bundles/<id>/` and into the download tree. It moves every
   member to `submitting` with `bundle` set on its server record, then runs stock `create_work`

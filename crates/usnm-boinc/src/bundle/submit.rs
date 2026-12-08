@@ -106,7 +106,10 @@ pub struct Units {
     /// What was submitted of each unit, in the order given. After a failure this lists only
     /// what was created before it.
     pub units: Vec<Submitted>,
-    /// The first failure, naming its unit. Nothing was started after it.
+    /// The failure of the earliest unit that failed, naming it. Nothing was started after a
+    /// failure was seen, but with more than one bundle created at a time another may have
+    /// failed beside it: the error then lists each one's first page, and each may exist in
+    /// BOINC just as the named one may.
     pub error: Option<anyhow::Error>,
 }
 
@@ -118,8 +121,9 @@ struct Plan {
     app_version: u32,
 }
 
-/// Sorts a unit's reserved pages `ids`, for a caller that holds the root's lock. It creates
-/// nothing.
+/// Sorts a unit's reserved pages `ids`, for a caller that holds the root's lock, and checks
+/// from the records what submitting them checks again: every page is reserved, and each
+/// bundle's pages belong to one plan and make a valid bundle. It creates nothing.
 fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result<Plan> {
     ensure!(
         !ids.is_empty() && ids.len() <= boinc::bundle::MAX_PAGES,
@@ -129,11 +133,16 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     let mut alone = vec![];
     let mut together = vec![];
     let mut lines = std::collections::BTreeSet::new();
+    let mut records = std::collections::HashMap::new();
     for id in ids {
         let record = load(root, id)?;
         ensure!(
             record.retry.is_none(),
             "retry jobs use pinned single-page submit"
+        );
+        ensure!(
+            record.stage == Stage::Reserved,
+            "job {id} is not reserved; uncertain submissions require reconciliation"
         );
         // A line job (#1621) never goes in a bundle: it goes alone, pinned like one.
         if record.job.lines.is_some() {
@@ -144,6 +153,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         } else {
             together.push((id.clone(), record.job.scan.bytes));
         }
+        records.insert(id.clone(), record);
     }
     // Split by the bundle's byte limit as well as its page count, in order; a page left on
     // its own goes alone.
@@ -154,6 +164,20 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         } else {
             bundles.push(group);
         }
+    }
+    for group in &bundles {
+        let first = &records[&group[0]];
+        for id in group {
+            ensure!(
+                records[id].bundle.is_none(),
+                "job {id} is not reserved; uncertain submissions require reconciliation"
+            );
+            ensure!(
+                records[id].plan == first.plan,
+                "a bundle's pages belong to one plan"
+            );
+        }
+        Bundle::new(group.iter().map(|id| records[id].job.clone()).collect())?;
     }
     // A line job's pin is a docker_lines version, which serves only batch 1621 (#1621), and a
     // bundle's is a docker one: one --app-version-num can't serve both, so refuse before
@@ -199,8 +223,8 @@ pub async fn submit(
 /// and the bundles after them under one take of the root's lock. A bundle writes only its own
 /// directory, its own pages' records and its own two download files, so the bundles share
 /// nothing but the lock. After a failure nothing more is started; the bundles already being
-/// created finish, and [`Units::error`] names the failed unit. What was not started stays
-/// reserved.
+/// created finish, and [`Units::error`] names the earliest failed unit and lists any other
+/// bundle that failed beside it. What was not started stays reserved.
 pub async fn submit_units(
     root: &Path,
     project: &Path,
@@ -223,6 +247,12 @@ pub async fn submit_units(
         for (at, ids) in units.iter().enumerate() {
             plans.push(plan(root, ids, app_version).map_err(|error| named(error, at, units))?);
         }
+        // One --app-version-num serves the whole call, so the line-job rule of one unit holds
+        // across them all: a line job's pin would leave another unit's bundle with no worker.
+        ensure!(
+            plans.iter().all(|p| p.lines.is_empty()) || plans.iter().all(|p| p.bundles.is_empty()),
+            "line jobs and bundles take different app versions (docker_lines and docker): submit them in separate calls"
+        );
         plans
     };
     let mut out = Units {
@@ -263,25 +293,37 @@ pub async fn submit_units(
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 drop(permit);
-                (at, nth, made)
+                (at, nth, group, made)
             });
         }
     }
-    let mut failed: Option<(usize, anyhow::Error)> = None;
+    let mut failed: Vec<(usize, usize, String, anyhow::Error)> = vec![];
     while let Some(done) = tasks.join_next().await {
-        let (at, nth, made) = done?;
+        let (at, nth, group, made) = done?;
         match made {
             Ok(id) => slots[at][nth] = Some(id),
-            Err(error) if failed.as_ref().is_none_or(|(first, _)| at < *first) => {
-                failed = Some((at, error));
-            }
-            Err(_) => {}
+            Err(error) => failed.push((at, nth, group[0].clone(), error)),
         }
     }
     for (at, made) in slots.into_iter().enumerate() {
         out.units[at].bundles.extend(made.into_iter().flatten());
     }
-    out.error = failed.map(|(at, error)| named(error, at, units));
+    failed.sort_by_key(|(at, nth, ..)| (*at, *nth));
+    let mut failed = failed.into_iter();
+    out.error = failed.next().map(|(at, _, _, error)| {
+        // The other bundles that failed beside this one are not in `out` either, and each may
+        // exist in BOINC: name them, so none is taken for a unit that was never started.
+        let beside: Vec<String> = failed.map(|(_, _, first, _)| first).collect();
+        let error = match beside.is_empty() {
+            true => error,
+            false => error.context(format!(
+                "{} more bundle(s) failed beside it and need the same check, starting with job(s) {}",
+                beside.len(),
+                beside.join(", ")
+            )),
+        };
+        named(error, at, units)
+    });
     Ok(out)
 }
 
@@ -824,9 +866,56 @@ pub(crate) mod tests {
         let done = submit_units(&s.root, &s.project, &units, Some(106), 3)
             .await
             .unwrap();
-        assert!(format!("{:#}", done.error.unwrap()).contains("unit 1 of 3"));
-        assert!((1..=3).contains(&s.calls().len()));
+        let error = format!("{:#}", done.error.unwrap());
+        assert!(error.contains("unit 1 of 3"), "{error}");
+        let calls = s.calls().len();
+        assert!((1..=3).contains(&calls));
+        // The named unit and every bundle that failed beside it are given by their first page,
+        // and no other page was touched.
+        for unit in &units {
+            let stage = load(&s.root, &unit[0]).unwrap().stage;
+            let tried = stage == Stage::Submitting;
+            assert_eq!(stage == Stage::Reserved, !tried);
+            assert_eq!(tried, error.contains(&unit[0]), "{error}");
+        }
+        assert_eq!(error.contains("failed beside it"), calls > 1, "{error}");
         Lock::take(&s.root).unwrap();
+    }
+
+    /// What submitting a unit would refuse is refused for the whole call first (#2401): a
+    /// later unit's fault never leaves the units ahead of it created.
+    #[tokio::test]
+    async fn a_later_units_fault_is_found_before_anything_is_created() {
+        // A page that is past reserved.
+        let (s, ids) = Server::new(&[1, 2, 3, 4]);
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec()];
+        let mut record = load(&s.root, &ids[3]).unwrap();
+        record.stage = Stage::Submitting;
+        save(&s.root, &record).unwrap();
+        let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("unit 2 of 2"), "{error}");
+        assert!(error.contains("is not reserved"), "{error}");
+        assert!(s.calls().is_empty());
+        // Pages of two plans in one bundle.
+        let (s, ids) = Server::new(&[1, 2, 3, 4]);
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec()];
+        let mut record = load(&s.root, &ids[3]).unwrap();
+        record.plan = "another-plan".into();
+        save(&s.root, &record).unwrap();
+        let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("belong to one plan"), "{error}");
+        assert!(s.calls().is_empty());
+        // A line job in one unit and a bundle in another: one version can't serve both.
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let line = as_line_job(&s, &ids[2], 9);
+        let units = vec![ids[0..2].to_vec(), vec![line]];
+        let refused = submit_units(&s.root, &s.project, &units, Some(108), 1).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("separate calls"), "{error}");
+        assert!(s.calls().is_empty());
+        assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Reserved);
     }
 
     #[test]

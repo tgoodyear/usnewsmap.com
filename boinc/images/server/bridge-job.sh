@@ -367,7 +367,7 @@ if [ "$step" = submit-remote ] && [ -n "${JOB_UNITS:-}" ]; then
   if [ "${#unit_args[@]}" -gt 0 ]; then
     usnm-boinc submit-bundle --root "$HANDOFF_DIR" --project "$PROJ" --app-version-num "$BUNDLE_APP_VERSION" \
       --parallel "$SUBMIT_PARALLEL" "${unit_args[@]}" ||
-      fail "submit-remote stopped at the unit the error names; the units printed as created exist, and no other was started"
+      fail "submit-remote stopped at the unit the error names; the units printed as created exist, a bundle the error lists as failed beside it may exist in BOINC as the named one may, and no other was started"
   fi
   [ -z "$missing" ] || fail "the pull reported no state for $missing; the units from it on were not submitted"
   exit 0
