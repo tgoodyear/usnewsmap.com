@@ -626,6 +626,42 @@ A collection reads the Qwen and Surya results it joins only when it computes its
 
 Before relying on digest reuse on a new filesystem, test on that mount (its version alone is not enough) nonzero nanosecond ctime, same-size rewrites with restored mtime, atomic replacement and fresh-open visibility; then verify cold progress, a full publication and load, clean-pass idempotence and late-reading invalidation **before restoring any paused results timer**.
 
+### Counting and archiving a Qwen results spool (#1864)
+
+The assimilator writes each `usnm_qwen` result into its batch directory under `results/` and nothing removes it: three files for a unit with a result (`<workunit>__file_readings.json`, `__file_result.json`, `__file_diag.txt`), or one empty `<workunit>_error` or `<workunit>_no_output_files` when BOINC gave the unit up. `boinc/scripts/spool_archive.py` reads one batch directory against the campaign roots that stage its units. It needs only Python and runs on the BOINC host. Since #2008 the batch inventory looks spool files up by job name, so these files don't count toward `USNM_MAX_SPOOL_ENTRIES`. Archiving them is housekeeping, not a way out of a full inventory.
+
+**Count (reads only).** Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote:
+
+```
+python3 boinc/scripts/spool_archive.py account --spool /project/usnmocr/results/8 \
+    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ...
+```
+
+It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and whether the table is newer (`published_after_newest`). `refusals` lists every reason an archive would be refused and `archivable` is true when the list is empty.
+
+A file counts as collected when its workunit is a staged unit of a campaign whose table was written after the file arrived, because collect looks every staged unit's files up by name on each run. That is a check of names and times. It does not open the table, so whether a reading became a row or a dead letter is still the collector's own report.
+
+**Archive.** The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. The archive has to stay readable so a full collect can run again. The step refuses while the count lists a reason: an entry that is not a spool file, a file of no staged unit, a newest file younger than 30 days, a campaign with files but no table or an older one, or a root with a `HOLD` file. The 30 days are not an option.
+
+Two things the step can't see are checked by hand first:
+
+1. The BOINC database holds no unsent or in-progress workunit of the batch.
+2. No collect still reads the batch directory. `usnm-qwen-results` publishes a complete snapshot, so a run against an emptied spool would publish tables without those readings. Stop the timer, or point the collector's spool option at the archive, before `--apply`.
+
+```
+python3 boinc/scripts/spool_archive.py archive --spool /project/usnmocr/results/<batch> \
+    --campaign <root>=<table> ... --archive-dir <archive>/<batch>
+# read the line, then repeat it with the file count it printed:
+python3 boinc/scripts/spool_archive.py archive ... --archive-dir <archive>/<batch> --expect-files <files> --apply
+```
+
+Without `--apply` nothing is written. With it the step writes `intent.json` (every file with its size and time), copies each file to `<archive>/<batch>/files/` under its own name and modification time, reads the copy back and compares SHA-256, writes `manifest.json`, checks that the spool holds exactly the planned files unchanged, removes them, and writes `receipt.json`. A file that arrives or changes after the plan stops the step before anything more is removed. A stopped step is finished by running the same command again: it removes only files whose verified copy is in the archive. It always moves the whole directory, never part of one.
+
+A full collect of an archived batch names `<archive>/<batch>/files` as its spool (`--qwen-spool`, or `--qwen-xiaomi-spool` for batch 108). Put the archive where the collector's container can read it.
+
+Not covered: `usnm_quality` outputs, which share batch 0 with `usnm_ocrb` files, where moving a few units' files out of a live directory would break a full collect unless collect learns a second spool directory.
+
 ### Sustained non-English Qwen crop feed
 
 The **Temporal singleton is the only Qwen prepare/ship owner**; `usnm-qwen-feed.timer` and `usnm-qwen-ship.timer` stay disabled. Preparation and shipping are separate activities, so a preparation failure never holds READY work. A campaign-local ship lock and the project mutexes serialize consumers and publication. The ordinary quality feeder is unaffected.
