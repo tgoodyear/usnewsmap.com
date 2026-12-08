@@ -6632,6 +6632,45 @@ class QueueTransportTests(unittest.TestCase):
         self.assertEqual(rest[3::2], ["--onprem-step-arg"] * len(cfg["step_command"]))
         self.assertEqual(rest[4::2], cfg["step_command"])
 
+    def test_scan_stage_copies_scans_on_the_controller_instead_of_the_step_command(self):
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "-i", "/root/.ssh/k", "root@boinc.example", "--"]
+        sent = batch.Transport(cfg, Path("."), onprem_handoff=("claim", "collect", "export"))
+        cfg = {**cfg, "scan_stage": "/srv/usnm-handoff-scans"}
+        staged = batch.Transport(cfg, Path("."), onprem_handoff=("claim", "collect", "export"))
+        self.assertEqual(staged.push_destination, sent.push_destination)
+        argv = staged.push_args(skip_truncated=True)
+        self.assertNotIn("--onprem-step-arg", argv)
+        head = sent.push_args()[:sent.push_args().index("--to-onprem")]
+        self.assertEqual(argv[len(head):], ["--to-onprem", "--onprem-env", cfg["env"],
+                                            "--onprem-stage", "/srv/usnm-handoff-scans", "--skip-truncated"])
+        # Export in the hand-off container takes its scans from the container, as before.
+        self.assertNotIn("--onprem-stage", batch.Transport(cfg, Path("."), onprem_handoff=("claim",)).push_args())
+
+    def test_scan_stage_is_an_absolute_directory_of_a_queue_plan_and_not_allocation(self):
+        directory = Path(__file__).parent.resolve() / (".scan-stage-test-" + uuid.uuid4().hex)
+        directory.mkdir()
+        path = directory / "config.json"
+
+        def load(base, **changes):
+            path.write_text(json.dumps({**base, **changes}))
+            return batch.load_config(path)
+
+        try:
+            queue = queue_config()
+            del queue["pages"]
+            self.assertEqual(load(queue, scan_stage="/srv/usnm-handoff-scans")["scan_stage"], "/srv/usnm-handoff-scans")
+            self.assertEqual(batch.digest(load(queue)), batch.digest(load(queue, scan_stage="/srv/usnm-handoff-scans")))
+            for stage in ("stage", "/", "/srv/../etc", "/srv/a b", "", None, 7, ["/srv/stage"]):
+                with self.subTest(stage=stage), self.assertRaises(ValueError):
+                    load(queue, scan_stage=stage)
+            with self.assertRaises(ValueError):
+                load(config(), scan_stage="/srv/usnm-handoff-scans")
+            load(config())
+        finally:
+            path.unlink()
+            directory.rmdir()
+
     def test_export_restages_scans_pushed_to_another_destination(self):
         # A page pushed to the container before export moved on-prem is pushed again first.
         cfg = queue_config()

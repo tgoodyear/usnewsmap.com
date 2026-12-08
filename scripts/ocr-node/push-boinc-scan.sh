@@ -35,6 +35,12 @@
 # --manifest is not uploaded (a queue-fed export doesn't read it). It prints the same `pushed` and
 # `missing` lines once the host has every file.
 #
+# --onprem-stage <dir> (with --to-onprem) is for a controller that has the BOINC host's staging
+# tree (onprem-step.sh, USNM_BOINC_SCAN_STAGE) as a directory of its own: stage_scans.py, beside
+# this script, copies each scan and sidecar there under the same keep/ name, and no tar goes over
+# the step command (no --onprem-step-arg is needed). Where the cache and the stage share a ZFS
+# pool the copy shares the scan's blocks, so nothing is read or written twice.
+#
 # Each --scan goes up with its sidecar (<scan>.json) as scans/<path under --scans-root>, and
 # --manifest as manifests/<path under --manifests-root> (the hand-off job's HANDOFF_MANIFEST),
 # so each manifest snapshot keeps its own name. A blob already there with the same size is
@@ -43,7 +49,7 @@
 set -euo pipefail
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
 ACCOUNT="" MANIFEST="" SCANS_ROOT=/tank/ocr/scans MANIFESTS_ROOT=/tank/ocr/manifests WHAT_IF=false
-SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false
+SCANS=() KEEP_PAGES=() TO_ONPREM=false ONPREM_ENV=prod STEP_CMD=() SKIP_TRUNCATED=false ONPREM_STAGE=""
 while [ $# -gt 0 ]; do
   case $1 in
     --account) [ $# -ge 2 ] || usage; ACCOUNT=$2; shift 2 ;;
@@ -56,6 +62,7 @@ while [ $# -gt 0 ]; do
     --to-onprem) TO_ONPREM=true; shift ;;
     --onprem-step-arg) [ $# -ge 2 ] || usage; STEP_CMD+=("$2"); shift 2 ;;
     --onprem-env) [ $# -ge 2 ] || usage; ONPREM_ENV=$2; shift 2 ;;
+    --onprem-stage) [ $# -ge 2 ] || usage; ONPREM_STAGE=${2%/}; shift 2 ;;
     --skip-truncated) SKIP_TRUNCATED=true; shift ;;
     -h | --help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
@@ -69,8 +76,16 @@ CONTAINER=boinc-handoff
 # (usnm_store::validate_path), so the hand-off job can copy them.
 segments='^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$'
 uploads=() missing=() staged=() found_pages=() truncated=()
+[ -z "$ONPREM_STAGE" ] || $TO_ONPREM || die "--onprem-stage goes with --to-onprem"
 if $TO_ONPREM; then
-  [ ${#STEP_CMD[@]} -gt 0 ] || die "--to-onprem needs the step command (--onprem-step-arg ...)"
+  if [ -n "$ONPREM_STAGE" ]; then
+    [[ $ONPREM_STAGE =~ ^/[A-Za-z0-9_./-]+$ ]] && [[ $ONPREM_STAGE != *..* ]] ||
+      die "--onprem-stage is an absolute directory"
+    [ ${#STEP_CMD[@]} -eq 0 ] || die "--onprem-stage sends nothing over the step command (no --onprem-step-arg)"
+    $WHAT_IF || [ -d "$ONPREM_STAGE" ] || die "--onprem-stage $ONPREM_STAGE is not a directory here"
+  else
+    [ ${#STEP_CMD[@]} -gt 0 ] || die "--to-onprem needs the step command (--onprem-step-arg ...) or --onprem-stage"
+  fi
   [ ${#SCANS[@]} -eq 0 ] || die "--to-onprem takes --keep-page pages only"
   [[ $ONPREM_ENV =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--onprem-env is an environment name"
 fi
@@ -122,6 +137,22 @@ for ((i = 0; i < ${#found_pages[@]}; i += 3)); do
     echo "pushed $name"
   fi
 done
+if $TO_ONPREM && [ -n "$ONPREM_STAGE" ]; then
+  if [ ${#staged[@]} -gt 0 ]; then
+    if $WHAT_IF; then
+      echo "would stage $((${#staged[@]} / 2)) scans in $ONPREM_STAGE"
+    else
+      for ((i = 0; i < ${#staged[@]}; i += 2)); do printf '%s\t%s\n' "${staged[i]}" "${staged[i + 1]}"; done |
+        python3 "$(dirname "${BASH_SOURCE[0]}")/stage_scans.py" --stage "$ONPREM_STAGE" ||
+        die "the scans were not all staged in $ONPREM_STAGE"
+    fi
+    for ((i = 1; i < ${#staged[@]}; i += 2)); do echo "pushed ${staged[i]}"; done
+  fi
+  for p in ${missing[@]+"${missing[@]}"}; do echo "missing $p"; done
+  for t in ${truncated[@]+"${truncated[@]}"}; do echo "truncated $t"; done
+  [ ${#missing[@]} -eq 0 ] && [ ${#truncated[@]} -eq 0 ] || exit 3
+  exit 0
+fi
 if $TO_ONPREM; then
   if [ ${#staged[@]} -gt 0 ]; then
     # Links named as the host files them; tar -h archives the files they point to.

@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Stage scans for the BOINC host's hand-off export by copying them on this machine.
+
+push-boinc-scan.sh --to-onprem --onprem-stage <dir> runs this when the staging tree the BOINC
+host reads (onprem-step.sh, USNM_BOINC_SCAN_STAGE) is also a directory here. Each line on stdin
+is `<scan file><tab>keep/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`. The scan and its `.json`
+sidecar are copied to that name under --stage through a temporary name, as `--target scans
+--step receive` writes them, so export finds the same files either way.
+
+The copy is copy_file_range(2): a file system that can share blocks between two files (ZFS with
+block cloning, when the cache and the stage are in one pool) stages a scan without reading or
+writing its data, and any other falls back to an ordinary copy. A staged file gets the time it
+was staged, not the scan's, because the prune goes by that time.
+
+Staged files older than 4 days are pruned at most once an hour, as the receive step does. The
+files and directories made here are given the stage directory's owner, so the receive step on
+the BOINC host can still prune them.
+
+The receive step and this helper write and prune one tree from two machines, so both hold one
+lock while they do: a POSIX lock (lockf) on `.stage-scans.lock` in the stage. An NFS server
+applies a client's POSIX lock to its own processes and theirs to the client. It does not do
+that for flock.
+
+The BOINC host can write the stage too, and this helper may run as root, so nothing below the
+stage is reached by a path: each directory is opened from its parent without following a
+symbolic link, and files are made, renamed and deleted by name in an open directory. A
+symbolic link put where a directory or a file goes is refused or replaced, never followed.
+"""
+
+import argparse
+import concurrent.futures
+import errno
+import fcntl
+import os
+import re
+import secrets
+import signal
+import stat
+import sys
+import time
+
+# The names the receive step takes for a scan (boinc/scripts/onprem-step.sh).
+NAME = re.compile(
+    r"keep/[a-z]{2,10}_[A-Za-z0-9_]+/[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]{1,4}/[0-9]{1,5}\.(jp2|jpg)")
+SCAN_CAP = 64 * 1024 * 1024
+SIDECAR_CAP = 64 * 1024
+WRITERS = 8
+PRUNE_AFTER = 4 * 86400
+PRUNE_TOPS = ("keep", "loc-alto", "line-boxes", "manifests")
+LOCK = ".stage-scans.lock"
+STAMP = ".stage-scans.pruned"
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+# What copy_file_range answers when it cannot copy between these two files at all.
+NO_RANGE_COPY = {errno.EXDEV, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM}
+
+
+def copy_data(src, dst, size):
+    """Copy `size` bytes from the start of src to dst; True when no data had to be read here."""
+    done = 0
+    try:
+        while done < size:
+            n = os.copy_file_range(src, dst, size - done)
+            if n == 0:
+                break
+            done += n
+    except OSError as err:
+        if err.errno not in NO_RANGE_COPY or done:
+            raise
+    if done == size:
+        return True
+    if done:
+        raise OSError(f"the copy stopped at {done} of {size} bytes")
+    while True:
+        block = os.read(src, 1024 * 1024)
+        if not block:
+            break
+        view = memoryview(block)
+        while view:
+            view = view[os.write(dst, view):]
+        done += len(block)
+    if done != size:
+        raise OSError(f"read {done} bytes of {size}")
+    return False
+
+
+class Stage:
+    def __init__(self, root):
+        self.fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        owner = os.fstat(self.fd)
+        self.owner = (owner.st_uid, owner.st_gid)
+        self.chown = self.owner != (os.geteuid(), os.getegid())
+
+    def open_dir(self, parts):
+        """Open the directory `parts` below the stage, making what is missing with the stage's owner."""
+        fd = os.dup(self.fd)
+        try:
+            for part in parts:
+                try:
+                    below = os.open(part, DIRECTORY, dir_fd=fd)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                        made = True
+                    except FileExistsError:
+                        made = False
+                    below = os.open(part, DIRECTORY, dir_fd=fd)
+                    if made:
+                        os.fchmod(below, 0o755)
+                        if self.chown:
+                            os.fchown(below, *self.owner)
+                os.close(fd)
+                fd = below
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def open_file(self, name):
+        """Open the lock or the stamp at the top of the stage, making it with the stage's owner."""
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=self.fd)
+        except FileExistsError:
+            fd = os.open(name, flags, dir_fd=self.fd)
+        else:
+            os.fchmod(fd, 0o644)
+            if self.chown:
+                os.fchown(fd, *self.owner)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError(f"{name} in the stage is not a regular file")
+        return fd
+
+    def lock(self, wait_mins):
+        """Take the lock the receive step also takes, giving up after `wait_mins`."""
+        def late(_signum, _frame):
+            sys.exit(f"error: the stage was still locked after {wait_mins} minutes")
+        fd = self.open_file(LOCK)
+        signal.signal(signal.SIGALRM, late)
+        signal.alarm(wait_mins * 60)
+        fcntl.lockf(fd, fcntl.LOCK_EX)
+        signal.alarm(0)
+        return fd
+
+    def put(self, source, name, cap):
+        """Copy one file to its name in the stage; returns its size and whether it was shared."""
+        directory, _, base = name.rpartition("/")
+        # A name of its own that nothing else has: the file is made new or not at all.
+        tmp = f"{base}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        src = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(src)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"{source} is not a regular file")
+            if info.st_size > cap:
+                raise OSError(f"{source} is over its size limit")
+            where = self.open_dir(directory.split("/"))
+            try:
+                dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o644, dir_fd=where)
+                try:
+                    try:
+                        shared = copy_data(src, dst, info.st_size)
+                        os.fchmod(dst, 0o644)
+                        if self.chown:
+                            os.fchown(dst, *self.owner)
+                    finally:
+                        os.close(dst)
+                    # A rename replaces what has the name, a symbolic link included.
+                    os.replace(tmp, base, src_dir_fd=where, dst_dir_fd=where)
+                except BaseException:
+                    try:
+                        os.unlink(tmp, dir_fd=where)
+                    except FileNotFoundError:
+                        pass
+                    raise
+            finally:
+                os.close(where)
+        finally:
+            os.close(src)
+        return info.st_size, shared
+
+    def prune(self, now):
+        """Delete staged files older than 4 days, at most once an hour; returns how many."""
+        try:
+            if 0 <= now - os.stat(STAMP, dir_fd=self.fd, follow_symlinks=False).st_mtime < 3600:
+                return 0
+        except FileNotFoundError:
+            pass
+        cutoff = now - PRUNE_AFTER
+        pruned = 0
+        unread = []
+        for top in PRUNE_TOPS:
+            try:
+                base = os.open(top, DIRECTORY, dir_fd=self.fd)
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                unread.append(err)
+                continue
+            try:
+                # fwalk hands over each directory open, and does not go into a symbolic link.
+                for _root, dirs, files, here in os.fwalk(
+                        ".", topdown=False, onerror=unread.append, follow_symlinks=False, dir_fd=base):
+                    for name in files:
+                        try:
+                            if os.stat(name, dir_fd=here, follow_symlinks=False).st_mtime < cutoff:
+                                os.unlink(name, dir_fd=here)
+                                pruned += 1
+                        except FileNotFoundError:
+                            pass
+                    # The directories below this one were walked first: the empty ones go.
+                    for name in dirs:
+                        try:
+                            os.rmdir(name, dir_fd=here)
+                        except OSError:
+                            pass
+            finally:
+                os.close(base)
+        # Stamped only when the walk read every directory, so one that left some out is tried
+        # again by the next run. The scans are staged either way.
+        if unread:
+            first = unread[0]
+            print(f"warning: the prune could not read {len(unread)} directories, the first "
+                  f"{first.filename}: {first.strerror}; the next run prunes again", file=sys.stderr)
+        else:
+            stamp = self.open_file(STAMP)
+            try:
+                os.utime(stamp, (now, now))
+            finally:
+                os.close(stamp)
+        return pruned
+
+
+def read_pairs(lines):
+    pairs = []
+    seen = set()
+    for line in lines:
+        line = line.rstrip("\n")
+        if not line:
+            continue
+        source, tab, name = line.partition("\t")
+        if not tab or not os.path.isabs(source) or not NAME.fullmatch(name):
+            sys.exit(f"error: {line!r} is not `<scan file><tab>keep/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`")
+        if name in seen:
+            sys.exit(f"error: {name} is listed twice")
+        seen.add(name)
+        pairs.append((source, name))
+    return pairs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--stage", required=True, help="the staging tree the BOINC host's export reads")
+    parser.add_argument("--no-prune", action="store_true", help="leave the hourly prune to another run")
+    parser.add_argument("--wait-mins", type=int, default=30,
+                        help="how long to wait for the stage's lock (default 30)")
+    args = parser.parse_args()
+    root = args.stage.rstrip("/")
+    if not os.path.isabs(root) or not os.path.isdir(root):
+        sys.exit(f"error: --stage {args.stage} is not a directory here")
+    if not 1 <= args.wait_mins <= 1440:
+        sys.exit("error: --wait-mins is 1 to 1440")
+    pairs = read_pairs(sys.stdin)
+    stage = Stage(root)
+    # One writer or prune at a time, here or on the BOINC host: a prune removes old files and
+    # empty directories, and a run fills them. Held until this process ends.
+    stage.lock(args.wait_mins)
+    jobs = []
+    for source, name in pairs:
+        jobs.append((source, name, SCAN_CAP))
+        jobs.append((source + ".json", name + ".json", SIDECAR_CAP))
+    total = shared = 0
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool:
+        futures = {pool.submit(stage.put, *job): job for job in jobs}
+        for future in concurrent.futures.as_completed(futures):
+            try:
+                size, was_shared = future.result()
+            except OSError as err:
+                failed.append(f"{futures[future][1]}: {err}")
+                continue
+            total += size
+            shared += was_shared
+    if failed:
+        sys.exit(f"error: {len(failed)} of {len(jobs)} files were not staged, the first {sorted(failed)[0]}")
+    pruned = 0 if args.no_prune else stage.prune(time.time())
+    print(f"staged {len(jobs)} files ({total} bytes, {shared} by copy_file_range), pruned {pruned}",
+          file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

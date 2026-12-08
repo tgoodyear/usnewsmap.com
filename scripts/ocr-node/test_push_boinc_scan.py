@@ -1,8 +1,11 @@
+import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -127,6 +130,169 @@ class PushKeepPage(unittest.TestCase):
         r = self.run_push("nbu_gage/sn1/1890-05-03/1/7", extra=["--to-onprem", "--onprem-step-arg", str(step)])
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("pushed", r.stdout)
+
+    def stage_push(self, *pages, extra=()):
+        stage = self.tmp / "stage"
+        stage.mkdir(exist_ok=True)
+        return stage, self.run_push(*pages, extra=["--to-onprem", "--onprem-stage", str(stage), *extra])
+
+    def test_onprem_stage_copies_the_scans_here_and_sends_nothing(self):
+        # The staging tree is a directory on this machine: no tar, no step command, no Azure.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", cache_set="buffer", data=b"buffer scan")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jpg", data=b"keep scan")
+        old = time.time() - 30 * 86400
+        os.utime(self.root / "keep/nbu_gage/sn1/1890-05-03/1/8.jpg", (old, old))
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1/8",
+                                   "nbu_gage/sn1/1890-05-03/1/9")
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [
+            "pushed keep/nbu_gage/sn1/1890-05-03/1/7.jp2", "pushed keep/nbu_gage/sn1/1890-05-03/1/8.jpg",
+            "missing nbu_gage/sn1/1890-05-03/1/9"])
+        self.assertIn("staged 4 files", r.stderr)
+        files = {str(f.relative_to(stage)): f.read_bytes() for f in stage.rglob("*")
+                 if f.is_file() and not f.name.startswith(".")}
+        self.assertEqual(set(files), {
+            "keep/nbu_gage/sn1/1890-05-03/1/7.jp2", "keep/nbu_gage/sn1/1890-05-03/1/7.jp2.json",
+            "keep/nbu_gage/sn1/1890-05-03/1/8.jpg", "keep/nbu_gage/sn1/1890-05-03/1/8.jpg.json"})
+        self.assertEqual(files["keep/nbu_gage/sn1/1890-05-03/1/7.jp2"], b"buffer scan")
+        self.assertEqual(files["keep/nbu_gage/sn1/1890-05-03/1/8.jpg"], b"keep scan")
+        self.assertEqual(json.loads(files["keep/nbu_gage/sn1/1890-05-03/1/8.jpg.json"])["bytes"], 9)
+        # A staged file is as old as its staging, whatever the scan's age: the prune goes by it.
+        staged = stage / "keep/nbu_gage/sn1/1890-05-03/1/8.jpg"
+        self.assertGreater(staged.stat().st_mtime, time.time() - 600)
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o644)
+        self.assertEqual([f.name for f in stage.rglob("*.tmp-*")], [])
+        self.assertFalse(self.log.exists() and self.log.read_text().strip(), "nothing went to Azure")
+
+    def test_onprem_stage_stages_a_page_again_over_its_old_copy(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=b"scan")
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        staged = stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2"
+        old = time.time() - 3 * 86400
+        os.utime(staged, (old, old))
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(staged.read_bytes(), b"scan")
+        self.assertGreater(staged.stat().st_mtime, time.time() - 600)
+
+    def test_onprem_stage_prunes_old_staged_files_once_an_hour(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        stage = self.tmp / "stage"
+        stale = stage / "keep/nbu_gage/sn1/1880-01-01/1/1.jp2"
+        fresh = stage / "loc-alto/sn1/1880/01/01/ed-1/seq-1/ocr.xml"
+        for f, age in ((stale, 5), (fresh, 3)):
+            f.parent.mkdir(parents=True)
+            f.write_bytes(b"x")
+            os.utime(f, (time.time() - age * 86400,) * 2)
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pruned 1", r.stderr)
+        self.assertFalse(stale.exists())
+        self.assertFalse(stale.parent.parent.exists(), "the emptied directories go too")
+        self.assertTrue(fresh.exists())
+        self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
+        # Within the hour the walk is not repeated.
+        os.utime(fresh, (time.time() - 5 * 86400,) * 2)
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pruned 0", r.stderr)
+        self.assertTrue(fresh.exists())
+
+    def test_onprem_stage_fails_when_a_scan_cannot_be_staged(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jp2")
+        stage = self.tmp / "stage"
+        (stage / "keep/nbu_gage/sn1").mkdir(parents=True)
+        (stage / "keep/nbu_gage/sn1/1890-05-03").write_text("a file where a directory goes")
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1/8")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("were not staged", r.stderr)
+
+    def test_onprem_stage_keeps_a_cut_short_jp2_out(self):
+        cut = JP2_VECTORS["cut short: no EOC"]
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=bytes.fromhex(cut["hex"]))
+        self.scan("nbu_gage/sn1/1890-05-03/1/8", "jp2", data=bytes.fromhex(JP2_VECTORS["complete: one tile"]["hex"]))
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7", "nbu_gage/sn1/1890-05-03/1/8",
+                                   extra=["--skip-truncated"])
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
+        self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/8.jp2").exists())
+
+    def test_onprem_stage_follows_no_symbolic_link_in_the_stage(self):
+        # The BOINC host can write the stage too: a link it puts there must not send a file
+        # this run writes, or a prune's delete, anywhere else.
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2", data=b"scan")
+        self.scan("nbu_gage/sn2/1890-05-03/1/7", "jp2", data=b"scan")
+        stage = self.tmp / "stage"
+        outside = self.tmp / "outside"
+        victim = outside / "victim"
+        old = outside / "kept/old.jp2"
+        old.parent.mkdir(parents=True)
+        for f in (victim, old):
+            f.write_bytes(b"not a scan")
+            os.utime(f, (time.time() - 9 * 86400,) * 2)
+        # A link where the scan goes is replaced by the scan, and what it pointed at is left.
+        named = stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2"
+        named.parent.mkdir(parents=True)
+        named.symlink_to(victim)
+        # A link to a directory among the staged ones is not walked by the prune.
+        (stage / "keep/linked").symlink_to(outside / "kept")
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(named.is_symlink())
+        self.assertEqual(named.read_bytes(), b"scan")
+        self.assertEqual(victim.read_bytes(), b"not a scan")
+        self.assertTrue(old.exists())
+        # A link where a directory goes: the scan is refused, and nothing is written through it.
+        (stage / "keep/nbu_gage/sn2").symlink_to(outside)
+        stage, r = self.stage_push("nbu_gage/sn2/1890-05-03/1/7")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("were not staged", r.stderr)
+        self.assertEqual(sorted(f.name for f in outside.iterdir()), ["kept", "victim"])
+        # A link where the lock goes: the run stops before it writes anything.
+        (stage / ".stage-scans.lock").unlink()
+        (stage / ".stage-scans.lock").symlink_to(victim)
+        named.unlink()
+        stage, r = self.stage_push("nbu_gage/sn1/1890-05-03/1/7")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(named.exists())
+        self.assertEqual(victim.read_bytes(), b"not a scan")
+
+    def test_onprem_stage_waits_for_the_lock_the_receive_step_holds(self):
+        # The receive step on the BOINC host holds a POSIX lock on this file while it writes and
+        # prunes the same tree over NFS (boinc/scripts/onprem-step.sh).
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        stage = self.tmp / "stage"
+        stage.mkdir()
+        with open(stage / ".stage-scans.lock", "w") as held, \
+                concurrent.futures.ThreadPoolExecutor(1) as pool:
+            fcntl.lockf(held, fcntl.LOCK_EX)
+            push = pool.submit(self.stage_push, "nbu_gage/sn1/1890-05-03/1/7")
+            time.sleep(1.5)
+            self.assertFalse(push.done(), "the push went on while the stage was locked")
+            self.assertFalse((stage / "keep").exists())
+            fcntl.lockf(held, fcntl.LOCK_UN)
+            stage, r = push.result(timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((stage / "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").exists())
+
+    def test_onprem_stage_argument_checks(self):
+        self.scan("nbu_gage/sn1/1890-05-03/1/7", "jp2")
+        page = "nbu_gage/sn1/1890-05-03/1/7"
+        for extra, said in (
+            (["--onprem-stage", str(self.tmp)], "goes with --to-onprem"),
+            (["--to-onprem", "--onprem-stage", "stage"], "absolute directory"),
+            (["--to-onprem", "--onprem-stage", str(self.tmp / "none")], "not a directory here"),
+            (["--to-onprem", "--onprem-stage", str(self.tmp), "--onprem-step-arg", "ssh"], "no --onprem-step-arg"),
+        ):
+            r = self.run_push(page, extra=extra)
+            self.assertEqual(r.returncode, 1, extra)
+            self.assertIn(said, r.stderr)
+        r = self.run_push(page, extra=["--to-onprem", "--onprem-stage", str(self.tmp / "none"), "--what-if"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"would stage 1 scans in {self.tmp / 'none'}", r.stdout)
 
     def test_skip_truncated_names_a_jp2_cut_short_at_loc_and_pushes_the_rest(self):
         complete = JP2_VECTORS["encoded 16x16 tiles: complete"]

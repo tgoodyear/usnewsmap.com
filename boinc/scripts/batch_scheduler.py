@@ -185,7 +185,7 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
-    "page_deadline_secs",
+    "page_deadline_secs", "scan_stage",
 }
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
 # `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
@@ -597,6 +597,13 @@ def load_config(path):
                 re.fullmatch(r"/[A-Za-z0-9_./-]+", config["handoff_root"]) and
                 ".." not in config["handoff_root"] and config["handoff_root"] != "/",
                 "local handoff_root requires a queue plan and an absolute directory")
+    if "scan_stage" in config:
+        # The BOINC host's staging tree (onprem-step.sh, USNM_BOINC_SCAN_STAGE) as a directory
+        # on the controller: a queue-fed page's scan is copied there, not sent over ssh.
+        require(queue and isinstance(config["scan_stage"], str) and
+                re.fullmatch(r"/[A-Za-z0-9_./-]+", config["scan_stage"]) and
+                ".." not in config["scan_stage"] and config["scan_stage"] != "/",
+                "scan_stage requires a queue plan and an absolute directory")
     if "gold_onboarding" in config:
         _validate_gold_onboarding(config["gold_onboarding"])
     _validate_native_plan(config)
@@ -655,8 +662,10 @@ def load_config(path):
 # (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
 # pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
+# scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
+# under the same names either way.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs")
+               "pages_per_host_max", "page_deadline_secs", "scan_stage")
 
 
 def digest(config):
@@ -2106,8 +2115,13 @@ class Transport:
             # Export runs on the BOINC host, so the scans go there over the step command
             # (onprem-step.sh --target scans), not to the hand-off container (#1116).
             argv += ["--to-onprem", "--onprem-env", self.config["env"]]
-            for word in self.config["step_command"]:
-                argv += ["--onprem-step-arg", word]
+            if self.config.get("scan_stage"):
+                # The host's staging tree is a directory here too: the push copies each scan
+                # into it and nothing goes over the step command.
+                argv += ["--onprem-stage", self.config["scan_stage"]]
+            else:
+                for word in self.config["step_command"]:
+                    argv += ["--onprem-step-arg", word]
         if skip_truncated:
             argv.append("--skip-truncated")
         return argv

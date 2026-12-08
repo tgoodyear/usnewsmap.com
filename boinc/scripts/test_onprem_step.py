@@ -413,6 +413,27 @@ class OnpremStep(unittest.TestCase):
                 self.assertLess(time.time() - stamp.stat().st_mtime, 60)
                 self.assertFalse(shut.exists())
 
+    def test_scans_receive_waits_for_the_lock_a_local_staging_holds(self):
+        # #2418: the machine that holds the stage can fill and prune it too (stage_scans.py).
+        # Both hold a POSIX lock on a file in the stage while they do.
+        import concurrent.futures
+        import fcntl
+        with tempfile.TemporaryDirectory() as d:
+            stage = os.path.join(d, "stage")
+            os.makedirs(stage)
+            with open(os.path.join(stage, ".stage-scans.lock"), "w") as held, \
+                    concurrent.futures.ThreadPoolExecutor(1) as pool:
+                fcntl.lockf(held, fcntl.LOCK_EX)
+                receive = pool.submit(self.receive, [("keep/nbu_gage/sn1/1890-05-03/1/7.jp2", b"scan")], stage)
+                time.sleep(1.5)
+                self.assertFalse(receive.done(), "the receive went on while the stage was locked")
+                self.assertFalse(os.path.exists(os.path.join(stage, "keep")))
+                fcntl.lockf(held, fcntl.LOCK_UN)
+                done = receive.result(timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"received 1 files", done.stdout)
+            self.assertEqual(Path(stage, "keep/nbu_gage/sn1/1890-05-03/1/7.jp2").read_bytes(), b"scan")
+
     def test_scans_receive_writes_many_files_and_a_repeated_name_in_order(self):
         # The files of a push are written several at a time (8 Dec 2026): every one lands whole,
         # a name sent twice ends as the later one, and no temporary file is left.
@@ -432,7 +453,9 @@ class OnpremStep(unittest.TestCase):
             for name, data in members[:-2]:
                 self.assertEqual(Path(stage, name).read_bytes(), data, name)
             self.assertEqual(Path(stage, again).read_bytes(), b"second")
-            left = sorted(str(p.relative_to(stage)) for p in Path(stage).rglob("*") if p.is_file())
+            # Besides the lock the receive and a local staging share (#2418).
+            left = sorted(str(p.relative_to(stage)) for p in Path(stage).rglob("*")
+                          if p.is_file() and p.name != ".stage-scans.lock")
             self.assertEqual(left, sorted({name for name, _ in members}))
             self.assertEqual({oct(p.stat().st_mode & 0o777) for p in Path(stage).rglob("*") if p.is_file()},
                              {"0o644"})
@@ -501,7 +524,7 @@ class OnpremStep(unittest.TestCase):
             done = subprocess.run(["bash", str(SCRIPT), "--from-ssh"], env=env, input=buf.getvalue()[:60000],
                                   capture_output=True, timeout=60)
             self.assertNotEqual(done.returncode, 0)
-            left = [str(p) for p in Path(stage).rglob("*") if p.is_file()]
+            left = [str(p) for p in Path(stage).rglob("*") if p.is_file() and p.name != ".stage-scans.lock"]
             self.assertEqual(left, [])
 
     def test_scans_receive_takes_no_vars(self):
