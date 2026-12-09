@@ -109,7 +109,8 @@ class BuildTasks(unittest.TestCase):
         return tasks, sizes, p.stdout
 
     def test_clip_gap(self):
-        """--clip-gap widens a clip to the words beside it and to the line box at a line end; nothing else changes."""
+        """--clip-gap widens a clip to the words beside it and to the line box at a line end, and the task's mark follows the
+        widened clip; nothing else changes, and every clip keeps the line image's height."""
         try:
             from PIL import Image
         except ImportError:
@@ -133,7 +134,13 @@ class BuildTasks(unittest.TestCase):
             self.assertEqual([gap[k]["word"] for k in sorted(gap)],
                              ["de/t1/words/p1_l1_w0_g.jpg", "de/t1/words/p1_l1_w2_g.jpg", "de/t1/words/p1_l1_w3.jpg"])
             for k in plain:
-                self.assertEqual({f: v for f, v in plain[k].items() if f != "word"}, {f: v for f, v in gap[k].items() if f != "word"})
+                self.assertEqual({f: v for f, v in plain[k].items() if f not in ("word", "box")},
+                                 {f: v for f, v in gap[k].items() if f not in ("word", "box")})
+            # the mark is reading a's box on a plain clip, and the clip's own left and right edges on a widened one
+            self.assertEqual([plain[k]["box"] for k in sorted(plain)], [[round(60 / 460, 4), 0.1667, round(50 / 460, 4), 0.6667],
+                             [round(269 / 460, 4), 0.1667, round(83 / 460, 4), 0.6667], [round(360 / 460, 4), 0.1667, round(80 / 460, 4), 0.6667]])
+            self.assertEqual([gap[k]["box"] for k in sorted(gap)], [[round(6 / 460, 4), 0.1667, round(114 / 460, 4), 0.6667],
+                             [round(206 / 460, 4), 0.1667, round(156 / 460, 4), 0.6667], [round(360 / 460, 4), 0.1667, round(80 / 460, 4), 0.6667]])
             self.assertEqual([plain_sizes[k] for k in sorted(plain)], [(50 + 20, 60), (83 + 20, 60), (80 + 20, 60)])
             self.assertEqual([gap_sizes[k] for k in sorted(gap)], [(120 - 6, 60), (352 + 10 - 206, 60), (80 + 20, 60)])
             self.assertIn("2 word clips widened", gap_out)

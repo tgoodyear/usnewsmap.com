@@ -28,8 +28,11 @@ cached as immutable. Ids, readings and line clips are unchanged, and the summary
 With --clip-gap (sets whose word boxes are an OCR engine's own, such as de/rz-controls-v1) a word clip runs sideways to the
 edges of the words beside it on the printed line, or at a line end to the line's `line_box` when the row has one, at most
 --clip-gap-max median word heights from the box (line_clip.gap_span), so a letter reading a dropped at an edge of the word
-is in the clip. Widened clips get new word clip keys (--clip-gap-suffix,
-after --clip-suffix when both apply). Ids, readings, boxes and line clips are unchanged, and the summary counts them.
+is in the clip. A widened clip gets a new word clip key (--clip-gap-suffix, after --clip-suffix when both apply), and its
+task's `box`, the mark on the line clip, takes the clip's left and right edges, so the mark does not show which letters
+reading a has. The clip's height is not changed by --clip-gap: it is the whole height of the line image, or with
+--clip-band the line's word band with the word's own box. Ids, readings and line clips are unchanged, and the summary
+counts the widened clips.
 
 Look-alike letters (lookalike.py): for each pair of letters that differ at the same position, both are drawn in the font
 the page asks for first and the pair is recorded in the task's `lookalikes` when the pictures nearly coincide. Cherokee
@@ -316,6 +319,7 @@ def main() -> None:
                     wide = wide and span != (x0, x1)
                     x0, x1 = span if wide else (x0, x1)
                 widened += wide
+                mark_x, mark_w = (x0, x1 - x0) if wide else (x, w)
                 word_key = f"{prefix}/words/{ln['id']}_w{k}{a.clip_suffix if cut else ''}{a.clip_gap_suffix if wide else ''}.jpg"
                 img.crop((x0, y0, x1, y1)).save(os.path.join(root, word_key), quality=a.quality)
                 ad, bd = letter_diff(ta, wb, equivalents)
@@ -326,7 +330,7 @@ def main() -> None:
                     "id": f"{prefix}/{word_id}", "lang": a.lang, "set": a.set,
                     "page": ln.get("page"), "source": ln.get("source"), "label": ln.get("label"),
                     "line": line_key, "word": word_key,
-                    "box": [round(x / W, 4), round(y / H, 4), round(w / W, 4), round(h / H, 4)],
+                    "box": [round(mark_x / W, 4), round(y / H, 4), round(mark_w / W, 4), round(h / H, 4)],
                     "a": ta, "b": wb,
                     "a_diff": ad, "b_diff": bd, "a_is": ln.get("a_is", a.a_is), "b_is": ln.get("b_is", a.b_is),
                     **({"lookalikes": alike} if alike else {}),

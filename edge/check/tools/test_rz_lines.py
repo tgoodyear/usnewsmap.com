@@ -113,6 +113,16 @@ class Row(unittest.TestCase):
         self.assertEqual((row["a"], row["b"], row["a_is"], row["b_is"]), ("dieſe echte", "dieſe Geſchlechte", "tesseract", "reference"))
         self.assertEqual(row["label"], "Deutscher Reichsanzeiger, 1857, issue 114, page 453")
 
+    def test_a_word_box_is_cut_to_the_line_image(self):
+        """frak2021's box can start above the line image, be taller than it, or run past its end. The line image is the
+        GT line's, so the row's box is the part inside it and the mark on the line clip stays on the image."""
+        ln = {"id": "l1", "text": "x", "box": [100, 100, 500, 40]}
+        row, crop = rz.line_row("1857_114_0453", ln, [word("oben", [120.0, 90.0, 60.0, 40.0]), word("hoch", [200.0, 80.0, 60.0, 90.0]),
+                                                      word("ende", [560.0, 104.0, 80.0, 30.0])], (3000, 4000))
+        self.assertEqual(crop, (94, 94, 606, 146))
+        self.assertEqual([w["box"] for w in row["a_words"]], [[26, 0, 60, 36], [106, 0, 60, 52], [466, 10, 46, 30]])
+        self.assertEqual(rz.fit([5, 6, 20, 10], 512, 52), [5, 6, 20, 10])
+
     def test_row_at_the_page_edge(self):
         ln = {"id": "l1", "text": "x", "box": [2, 3, 600, 40]}
         row, crop = rz.line_row("1857_114_0453", ln, [], (604, 4000))
@@ -156,15 +166,16 @@ class Files(unittest.TestCase):
 class Tool(unittest.TestCase):
     """rz_lines.py on two pages whose frak2021 ALTO is already in OUT/alto (so the engine is not run)."""
 
-    def build(self, d, out, extra=()):
-        return subprocess.run([sys.executable, os.path.join(HERE, "rz_lines.py"), "--gt-dir", os.path.join(d, "gt"), "--images",
-                               os.path.join(d, "img"), "--gpu-study-pages", os.path.join(d, "gpu.txt"), "--out", out,
-                               "--engine-cmd", "false", "--lines", "3", *extra], check=True, capture_output=True, text=True)
+    def build(self, d, out, extra=(), images=True, check=True):
+        return subprocess.run([sys.executable, os.path.join(HERE, "rz_lines.py"), "--gt-dir", os.path.join(d, "gt"),
+                               *(["--images", os.path.join(d, "img")] if images else []), "--gpu-study-pages",
+                               os.path.join(d, "gpu.txt"), "--out", out, "--engine-cmd", "false", "--lines", "3", *extra],
+                              check=check, capture_output=True, text=True)
 
     @unittest.skipUnless(Image, "Pillow not installed")
     def test_build_and_picks(self):
         with tempfile.TemporaryDirectory() as d:
-            for sub in ("gt", "img", "out/alto", "again/alto"):
+            for sub in ("gt", "img", "out/alto", "again/alto", "reuse/alto", "short/alto"):
                 os.makedirs(os.path.join(d, sub))
             with open(os.path.join(d, "gpu.txt"), "w", encoding="utf-8") as f:
                 f.write("reichsanzeiger/1860_001_0003\nother/1857_114_0453\n")
@@ -179,7 +190,7 @@ class Tool(unittest.TestCase):
                 for k, t in enumerate(texts.values()):
                     crowd = stem == "1857_114_0453" and k == 2
                     words += [(w, [110 + (60 if crowd else 250) * j, 203 + 60 * k, 200, 34]) for j, w in enumerate(t.split())]
-                for out in ("out", "again"):
+                for out in ("out", "again", "reuse", "short"):
                     with open(os.path.join(d, out, "alto", stem + ".xml"), "w", encoding="utf-8") as f:
                         f.write(alto_xml(words))
             p = self.build(d, os.path.join(d, "out"))
@@ -209,6 +220,23 @@ class Tool(unittest.TestCase):
                 self.assertEqual([json.loads(r) for r in f], rows)
             with open(os.path.join(d, "again", "dropped-picks.tsv"), encoding="utf-8") as f:
                 self.assertEqual(f.read().splitlines(), ["page\tline\treason", "1857_114_0453\tl2\tcrowded"])
+            # a third build with no page images: the first build's line images are taken byte for byte
+            picks_arg = ["--picks", os.path.join(d, "picks.tsv"), "--line-images", os.path.join(d, "out")]
+            p = self.build(d, os.path.join(d, "reuse"), picks_arg, images=False)
+            self.assertIn("1 earlier picks no longer usable; 3 line images taken from the earlier build", p.stderr)
+            with open(os.path.join(d, "reuse", "lines.jsonl"), encoding="utf-8") as f:
+                self.assertEqual([json.loads(r) for r in f], rows)
+            for r in rows:
+                with open(os.path.join(d, "out", r["image"]), "rb") as f, open(os.path.join(d, "reuse", r["image"]), "rb") as g:
+                    self.assertEqual(f.read(), g.read())
+            # an earlier line image of another size stops the build, and so does --line-images without --picks
+            Image.new("L", (812, 50), 255).save(os.path.join(d, "out", rows[1]["image"]))
+            p = self.build(d, os.path.join(d, "short"), picks_arg, images=False, check=False)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn(f"{rows[1]['id']}: the earlier line image is 812x50, this build crops 812x52", p.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "short", "lines.jsonl")))
+            p = self.build(d, os.path.join(d, "short"), ["--line-images", os.path.join(d, "out")], images=False, check=False)
+            self.assertIn("--line-images needs --picks", p.stderr)
 
 
 if __name__ == "__main__":

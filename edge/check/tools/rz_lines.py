@@ -25,17 +25,24 @@ the GT line box in that image, for build_tasks.py --clip-gap. Writes OUT/lines.j
 OUT/merged-lines.jsonl, OUT/picks.tsv and OUT/alto/<stem>.xml. Needs Pillow.
 
 Reichsanzeiger-GT (UB Mannheim) is CC0 1.0. Its page images are fetched by a person: the image host's robots.txt asks
-automated clients not to.
+automated clients not to. A rebuild from an earlier build's picks needs no page image when that build's output is kept:
+with --line-images (the earlier build's output folder) a page with no image under --images is read from its ALTO in
+OUT/alto, and each picked line's image is the earlier build's file, copied byte for byte. The rebuild stops when that file
+is missing or is not the size this build would crop (a page's size is not known without its image, so a line whose box
+and pad reach past the page's right or bottom edge stops it).
 
-  python3 rz_lines.py --gt-dir DIR --images DIR --gpu-study-pages FILE --out DIR \
-    --engine-cmd 'podman run ... {imgdir} ... {imgname}' [--lines 20] [--seed 20261121] [--years 1850-1920] [--picks picks.tsv]
+  python3 rz_lines.py --gt-dir DIR [--images DIR] --gpu-study-pages FILE --out DIR \
+    --engine-cmd 'podman run ... {imgdir} ... {imgname}' [--lines 20] [--seed 20261121] [--years 1850-1920]
+    [--picks picks.tsv [--line-images EARLIER_OUT]]
 """
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import unicodedata
@@ -164,15 +171,24 @@ def rounds(stems: list, usable: dict, n: int) -> list:
     return order
 
 
+def fit(box: list, width: int, height: int) -> list:
+    """`box` [x, y, w, h] cut to an image of `width` x `height`. A frak2021 box can be taller than the GT line or run
+    past its end; the line image is the GT line's, so the part of the box outside it is not in any clip."""
+    x0, y0 = max(0, box[0]), max(0, box[1])
+    return [x0, y0, min(width, box[0] + box[2]) - x0, min(height, box[1] + box[3]) - y0]
+
+
 def line_row(stem: str, ln: dict, words: list, size: tuple) -> tuple:
-    """(row for lines.jsonl, crop box in the page image) for one GT line and its words; `size` is the page image's."""
+    """(row for lines.jsonl, crop box in the page image) for one GT line and its words; `size` is the page image's.
+    A word's box is cut to the line image (`fit`)."""
     x, y, w, h = ln["box"]
     pad = round(LINE_PAD * h)
     cx0, cy0 = max(0, x - pad), max(0, y - pad)
     cx1, cy1 = min(size[0], x + w + pad), min(size[1], y + h + pad)
     lid = f"{stem}_{ln['id']}"
-    a_words = [{"text": wd["text"], "box": [round(wd["box"][0] - cx0), round(wd["box"][1] - cy0),
-                                            round(wd["box"][2]), round(wd["box"][3])]} for wd in words]
+    a_words = [{"text": wd["text"], "box": fit([round(wd["box"][0] - cx0), round(wd["box"][1] - cy0),
+                                                round(wd["box"][2]), round(wd["box"][3])], cx1 - cx0, cy1 - cy0)}
+               for wd in words]
     year, issue, page = stem.split("_")
     return {"id": lid, "image": f"lines/{lid}.png", "page": f"reichsanzeiger/{stem}",
             "source": f"https://github.com/UB-Mannheim/reichsanzeiger-gt/blob/main/data/reichsanzeiger-1820-1939/GT-PAGE/{stem}.xml",
@@ -183,14 +199,21 @@ def line_row(stem: str, ln: dict, words: list, size: tuple) -> tuple:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    for name in ("gt-dir", "images", "gpu-study-pages", "out", "engine-cmd"):
+    for name in ("gt-dir", "gpu-study-pages", "out", "engine-cmd"):
         ap.add_argument("--" + name, required=True)
+    ap.add_argument("--images", help="folder of page images, <stem>.jpg; needed unless --line-images supplies every picked line")
     ap.add_argument("--lines", type=int, default=20)
     ap.add_argument("--seed", default="20261121")
     ap.add_argument("--years", default="1850-1920")
     ap.add_argument("--min-words", type=int, default=3)
     ap.add_argument("--picks", help="an earlier build's picks.tsv: take its lines, in its order, instead of the rounds")
+    ap.add_argument("--line-images", help="with --picks: the earlier build's output folder. A page with no image is read from "
+                    "its ALTO in OUT/alto, and a picked line's image is copied from here when it has the size this build crops")
     a = ap.parse_args()
+    if a.line_images and not a.picks:
+        ap.error("--line-images needs --picks")
+    if not (a.images or a.line_images):
+        ap.error("give --images, or --picks with --line-images")
     from PIL import Image
 
     y0, y1 = map(int, a.years.split("-"))
@@ -208,13 +231,16 @@ def main() -> None:
     print(f"{len(stems)} non-GPU-study pages in {a.years}", file=sys.stderr)
     os.makedirs(os.path.join(a.out, "lines"), exist_ok=True)
     os.makedirs(os.path.join(a.out, "alto"), exist_ok=True)
-    usable, merged, unused = {}, [], {}
+    usable, merged, unused, pages = {}, [], {}, {}
     for stem in stems:
-        img_path = os.path.join(a.images, stem + ".jpg")
-        if not os.path.exists(img_path):
-            print(f"{stem}: no image", file=sys.stderr)
-            continue
+        img_path = os.path.join(a.images or a.out, stem + ".jpg")
         alto_file = os.path.join(a.out, "alto", stem + ".xml")
+        if not (a.images and os.path.exists(img_path)):
+            if not (a.line_images and os.path.exists(alto_file)):
+                print(f"{stem}: no image", file=sys.stderr)
+                continue
+            img_path = None
+        pages[stem] = img_path
         if not os.path.exists(alto_file):
             cmd = a.engine_cmd.format(imgdir=shlex.quote(os.path.dirname(os.path.abspath(img_path))),
                                       imgname=shlex.quote(os.path.basename(img_path)))
@@ -245,12 +271,23 @@ def main() -> None:
                     order.append((stem, k))
     else:
         order = rounds(stems, usable, a.lines)
-    rows, picks = [], []
+    rows, picks, reused = [], [], 0
     for stem, k in order:
         ln, words = usable[stem][k]
-        with Image.open(os.path.join(a.images, stem + ".jpg")) as im:
-            row, crop = line_row(stem, ln, words, im.size)
-            im.crop(crop).convert("RGB").save(os.path.join(a.out, row["image"]))
+        if pages[stem]:
+            with Image.open(pages[stem]) as im:
+                row, crop = line_row(stem, ln, words, im.size)
+                im.crop(crop).convert("RGB").save(os.path.join(a.out, row["image"]))
+        else:
+            row, crop = line_row(stem, ln, words, (math.inf, math.inf))
+            earlier, want = os.path.join(a.line_images, row["image"]), (crop[2] - crop[0], crop[3] - crop[1])
+            if not os.path.exists(earlier):
+                sys.exit(f"{row['id']}: no page image, and no line image in {a.line_images}")
+            with Image.open(earlier) as im:
+                if im.size != want:
+                    sys.exit(f"{row['id']}: the earlier line image is {im.size[0]}x{im.size[1]}, this build crops {want[0]}x{want[1]}")
+            shutil.copyfile(earlier, os.path.join(a.out, row["image"]))
+            reused += 1
         rows.append(row)
         picks.append((stem, ln["id"], k + 1, len(words), len(ln["text"].split())))
     with open(os.path.join(a.out, "lines.jsonl"), "w", encoding="utf-8") as f:
@@ -271,7 +308,8 @@ def main() -> None:
     crowded_lines = sum(r == "crowded" for u in unused.values() for r in u.values())
     print(f"{len(rows)} lines from {len({p[0] for p in picks})} pages ({sum(1 for v in usable.values() if v)} pages with a usable "
           f"line); {len(merged)} merged GT lines and {crowded_lines} crowded lines left out on {len(usable)} pages read"
-          + (f"; {len(dropped)} earlier picks no longer usable" if a.picks else ""), file=sys.stderr)
+          + (f"; {len(dropped)} earlier picks no longer usable" if a.picks else "")
+          + (f"; {reused} line images taken from the earlier build" if a.line_images else ""), file=sys.stderr)
 
 
 if __name__ == "__main__":
