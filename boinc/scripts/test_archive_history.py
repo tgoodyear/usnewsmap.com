@@ -1639,6 +1639,15 @@ class ReconcileFixture(unittest.TestCase):
             patch.stop()
         self.tmp.cleanup()
 
+    def take_listing_again(self, text=None):
+        """A --bridge-jobs listing taken after the run was planned. A resume compares the file's
+        time with the second the run was planned in, so the time is set ahead here: a listing
+        written just before or after that second would pass or fail by the clock (#2405)."""
+        if text is not None:
+            self.bridge.write_text(text)
+        later = time.time() + 5
+        os.utime(self.bridge, (later, later))
+
     def argv(self, *extra, bridge=True):
         config_path, state_dir = self.paths[self.DRAINING]
         live_config, live_state = self.paths[self.LIVE]
@@ -2052,12 +2061,12 @@ class ReconcileTests(ReconcileFixture):
                                         "--kind", "dead-lettered", "--kind", "journal-less",
                                         "--expect-dead-lettered", "1", "--expect-journal-less", "1", bridge=False))
         self.assertIn("resuming needs a fresh --bridge-jobs listing", errors[-1]["error"])
-        self.bridge.write_text("\n".join([job_id(3), job_id(4), job_id(50)]) + "\n")
+        self.take_listing_again("\n".join([job_id(3), job_id(4), job_id(50)]) + "\n")
         code, _, errors = self.apply()
         self.assertEqual(code, 1)
         self.assertIn("now have a bridge journal", errors[-1]["error"])
         self.assertEqual(before, self.snapshot())
-        self.bridge.write_text("\n".join([job_id(4), job_id(50)]) + "\n")
+        self.take_listing_again("\n".join([job_id(4), job_id(50)]) + "\n")
         # The resume finishes the planned run; it doesn't plan again, so the counts aren't rechecked.
         code, receipt, _ = self.apply()
         self.assertEqual(code, 0, receipt)
@@ -2070,7 +2079,7 @@ class ReconcileTests(ReconcileFixture):
         code, _, errors = self.apply()
         self.assertIn("injected", errors[-1]["error"])
         self.container.fail_deletes_after = None
-        self.bridge.write_text("\n".join([job_id(4), job_id(50)]) + "\n")  # taken again
+        self.take_listing_again("\n".join([job_id(4), job_id(50)]) + "\n")
 
     def test_a_resume_needs_the_plans_it_was_planned_with(self):
         self.stop_half_way()
@@ -2287,13 +2296,11 @@ class StrandedRetryTests(ReconcileFixture):
         self.container.fail_deletes_after = None
         # The child reached BOINC meanwhile: the resume stops.
         listing = self.bridge.read_text()
-        self.bridge.write_text(listing + job_id(31) + "\n")
-        os.utime(self.bridge, (time.time() + 5, time.time() + 5))
+        self.take_listing_again(listing + job_id(31) + "\n")
         code, _, errors = self.retry_apply()
         self.assertEqual(code, 1)
         self.assertIn("now have a bridge journal", errors[-1]["error"])
-        self.bridge.write_text(listing)
-        os.utime(self.bridge, (time.time() + 5, time.time() + 5))
+        self.take_listing_again(listing)
         # Nor does it go on once the plan holds a claim of one of the pages.
         self.write_state(self.DRAINING, {page_key(30): claim(30)})
         code, _, errors = self.retry_apply()
@@ -2380,6 +2387,7 @@ class StrandedRetryTests(ReconcileFixture):
         code, _, errors = self.retry_apply("--expect-left-refusing", "2")
         self.assertEqual(code, 1)
         self.container.fail_deletes_after = None
+        self.take_listing_again()
         code, _, errors = self.retry_apply()
         self.assertEqual(code, 1)
         self.assertIn("resume it with --expect-left-refusing 2", errors[-1]["error"])

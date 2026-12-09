@@ -444,10 +444,15 @@ fn page_mode_reads_regions_concurrently_on_one_server() {
         .unwrap()
         .parse()
         .unwrap();
-    // Starting the server is timed from before the launch, and the read is timed a moment
-    // before the manifest's, so the two differ by a few milliseconds either way.
-    let manifest = result.load_ms + result.engine_ms;
-    assert!(ms + 100 >= manifest, "{ms} against {manifest}");
+    // It holds the whole load, which is timed from before the launch, and the whole read: nine
+    // 0.3 s requests, three at a time, take 0.9 s at least (850 allows for rounding). The
+    // manifest's engine time is not a lower bound: it stops later, after the checkpoint is
+    // written, and a loaded CI runner put 109 ms between the two (8 Dec 2026, #2405).
+    assert!(
+        ms >= result.load_ms + 850,
+        "{ms} against load {}",
+        result.load_ms
+    );
     assert!(ms < result.load_ms + result.engine_ms + 3000, "{ms}");
     // Concurrency is proven by the stub's peak of three requests in flight (above), not by
     // timing: a loaded CI runner took 2452 ms here (29 Nov 2026), against about 900 ms ideal.
