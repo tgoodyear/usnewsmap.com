@@ -1,0 +1,10 @@
+# A day file closes after 01:00 UTC and the hourly copy brings it over by 02:25 UTC.
+[Unit]
+Description=usnewsmap readers' word marks into usnm_quality, daily (#2294)
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

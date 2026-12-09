@@ -203,6 +203,12 @@ def main(argv=None):
     for day in days:
         if not DAY_RE.match(day):
             sys.exit(f"not a day: {day!r}")
+    if not days:
+        # A timer runs this from the store's first day on: with no closed day there is
+        # nothing to load, and the ALTO directory (large) is not listed.
+        note = {"msg": "word feedback: no day files"}
+        print(json.dumps(note), file=sys.stderr if a.print else sys.stdout, flush=True)
+        return
     # The directory is listed once for the run, and a file's head is read once, however many
     # days name it.
     files = alto_files(a.alto)
