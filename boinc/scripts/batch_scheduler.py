@@ -5878,7 +5878,23 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             except (OSError, ValueError):
                 pass
 
+    def only_terminal_failures(error, found):
+        """Whether a failed collect left nothing behind but pages whose BOINC workunit failed for
+        good: in the journals read after it (`found`), every job it was given is published or at
+        failed, and at least one is at failed. A job left at any other stage, or evidence of the
+        failure that could not be kept, is not that."""
+        if found is None or isinstance(error, FailureReceiptError):
+            return False
+        stages = {}
+        for record in found:
+            if record.get("plan") == config["plan"]:
+                stages.setdefault(record["job"]["id"], set()).add(record.get("stage"))
+        given = [stages.get(job_id, set()) for job_id, _ in to_collect]
+        return (all(stage and stage <= {"published", "failed"} for stage in given)
+                and any("failed" in stage for stage in given))
+
     attempted = None  # the jobs a failed collect got to, when it stops at the first failure
+    collect_reported = False  # the failure path has already logged what the collect published
     try:
         if hasattr(transport, "collect_batch"):
             transport.collect_batch(to_collect)
@@ -5903,21 +5919,36 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             tried = set(attempted[-1:]) if attempted is not None else {job_id for job_id, _ in to_collect}
             recollect_failed = bool(recollect & tried & {job_id for job_id, _ in to_collect})
         # Pages collected before the failure count too.
+        after = None
         if to_collect:
             try:
-                report_collected(read_records())
+                after = read_records()
+                report_collected(after)
+                collect_reported = True
             except (RuntimeError, OSError, ValueError, KeyError):
                 pass
         # A native plan goes on below, if the failure left a result unpublished.
         if not native:
-            raise
-        collect_error = error
+            # The collect step fails when a page's BOINC workunit failed for good, after marking
+            # its journal failed (#2340). With --dead-letter-failed, when that is all the failure
+            # left behind, the tick goes on: settle_failed below dead-letters the page now, and
+            # the refill is not lost to a tick the next one would only repeat.
+            if not (dead_letter_failed and feed is not None and only_terminal_failures(error, after)):
+                raise
+            try:
+                print(json.dumps({"event": "boinc_batch_collect_terminal_only", "schema_version": 1,
+                                  "at": int(now), "plan": config["plan"], "jobs": len(to_collect)},
+                                 sort_keys=True), file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+        else:
+            collect_error = error
     count = len(to_collect)
     native_pause_cleared = None
     if count:
         records = read_records()
         owned = own(records)
-        if collect_error is None:
+        if collect_error is None and not collect_reported:
             report_collected(records)
     if native:
         # A native result a collect attempt didn't publish (the trust list doesn't admit its host

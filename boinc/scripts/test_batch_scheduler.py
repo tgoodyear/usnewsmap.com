@@ -3471,6 +3471,61 @@ class QueueModeTests(unittest.TestCase):
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "dead-letter"]), 1)
 
+    def test_a_collect_that_fails_only_on_terminal_failures_does_not_cost_the_tick(self):
+        # On the server the collect step marks a failed-for-good page's journal failed and then
+        # fails. With --dead-letter-failed that alone doesn't stop the tick: the page is
+        # dead-lettered in the same tick, and the feed claims and exports in its place.
+        self.tick()
+        job_ids = sorted(self.fake.jobs)
+        self.assertGreaterEqual(len(job_ids), 2)
+        collect = self.fake.collect
+
+        def terminal_collect(job_id, spool):
+            self.fake.terminal = True
+            try:
+                collect(job_id, spool)
+            finally:
+                self.fake.terminal = False
+            raise RuntimeError("collect failed; inspect the execution privately before retrying")
+
+        self.fake.collect = terminal_collect
+        # A job the failed collect never got to is left unpublished: the tick fails as before.
+        for job_id in job_ids[:2]:
+            self.fake.jobs[job_id]["spool"] = "/project/usnmocr/results/batch1"
+        before = len(self.fake.actions)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "collect failed"):
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertEqual([a[0] for a in self.fake.actions[before:] if a[0] in ("collect", "dead-letter", "export")],
+                         ["collect"])
+        failed = [row["job"]["id"] for row in self.fake.rows if row["stage"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        # The next tick dead-letters that page first, as before. The other one's collect then
+        # fails the same way, with nothing else left behind: the tick goes on.
+        before = len(self.fake.actions)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        after = self.fake.actions[before:]
+        failed_now = sorted(row["job"]["id"] for row in self.fake.rows if row["stage"] == "failed")
+        self.assertEqual(len(failed_now), 2)
+        second = [job_id for job_id in failed_now if job_id not in failed]
+        self.assertEqual([a for a in after if a[0] == "dead-letter"],
+                         [("dead-letter", failed), ("dead-letter", second)])
+        self.assertEqual([a for a in after if a[0] == "collect"], [("collect", second[0])])
+        self.assertTrue([a for a in after if a[0] == "claim"], after)
+        self.assertTrue([a for a in after if a[0] == "export"], after)
+        self.assertIn("selected", event)
+        events = [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+        self.assertEqual([e["jobs"] for e in events if e.get("event") == "boinc_batch_collect_terminal_only"], [1])
+        # Without the flag the same failure stops the tick at the collect, as it always did.
+        third = next(job_id for job_id in sorted(self.fake.jobs)
+                     if job_id not in failed_now and self.fake.jobs[job_id]["stage"] == "submitted")
+        self.fake.jobs[third]["spool"] = "/project/usnmocr/results/batch1"
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "collect failed"):
+                self.tick()
+
     def test_a_page_exported_again_under_a_failed_first_attempts_id_is_collected_as_failed(self):
         # #2340: a page given back and requested again has a new journal, at reserved, under the
         # job id of its first attempt. BOINC still has that workunit, the bridge its journal at
