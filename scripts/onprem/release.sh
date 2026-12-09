@@ -4,6 +4,7 @@
 # one step at a time, each in its own run directory.
 #
 #   scripts/onprem/release.sh --run-dir DIR --step mirror
+#   scripts/onprem/release.sh --run-dir DIR --step curate [--list PATH_OR_URL] [--dry-run]
 #   scripts/onprem/release.sh --run-dir DIR --step seed [--sample 1pct]
 #   scripts/onprem/release.sh --run-dir DIR --step release [--split-docs N] (--expect-revoked N | --no-db-holds)
 #   scripts/onprem/release.sh --run-dir DIR --step finish --index-version V [--split-docs N] (--expect-revoked N | --no-db-holds)
@@ -14,10 +15,35 @@
 #
 # mirror   copies the lake's current.json, catalog/ and the serving
 #          version's snapshot into DIR/reference.
+# curate   curates the batches LoC published since the serving version into
+#          the local copy of curated, so the release includes them (#1702).
+#          Run it after mirror and before seed. It writes DIR/state.json's
+#          batch records from the serving version's batch list, queues from
+#          LoC's batch listing every batch that list lacks and every newer
+#          version of a batch it has (usnm-ingest enqueue), and curates what
+#          it queued (usnm-ingest curate, paced for LoC's bulk limit). --list
+#          names a saved copy of the listing, or another https URL. If the
+#          listing can't be read the step stops with nothing curated.
+#          --dry-run lists what it would curate and curates nothing: it
+#          queues in a scratch state file that it removes. With nothing new
+#          the step curates nothing, and the release is the one seed alone
+#          gives. A rerun continues: it queues again a batch that failed and
+#          curates what is still queued (a batch a stopped run was curating
+#          is free again when its 2 hour lease ends). The step exits 1 while
+#          a batch it queued isn't curated. seed may still follow: the
+#          release leaves such a batch out, and keeps the served version of
+#          a batch whose newer version isn't curated. A curated batch that
+#          names a title the mirrored catalog lacks is listed: the release
+#          leaves it out until the lake's catalog has the title. The batches
+#          and their state are also in DIR/curate-report.tsv. USNM_CURATED
+#          must be writable for this step, and the new files are in that copy
+#          only, not in the lake. USNM_CURATE_MAX_RUNTIME_SECS (optional)
+#          stops curation claiming batches after that many seconds.
 # seed     writes DIR/state.json's batch records from the serving version's
 #          batch list (--sample 1pct: every 100th batch from the 40th), and
 #          reserves the version names the lake has for today and the next
-#          two days. Run it the day the release starts.
+#          two days. Run it the day the release starts. It keeps the
+#          records the curate step wrote, and refuses --sample after it.
 # release  builds a full staged version: the Quickwit writer on DIR/qw
 #          (file://), the WAL in DIR/wal, curated read from the local copy
 #          USNM_CURATED names, with the
@@ -87,14 +113,15 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,86s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,112s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
-RUN="" STEP="" SAMPLE="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
+RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --run-dir) RUN=${2:-}; shift 2 ;;
     --step) STEP=${2:-}; shift 2 ;;
     --sample) SAMPLE=${2:-}; shift 2 ;;
+    --list) LIST=${2:-}; shift 2 ;;
     --split-docs) SPLIT_DOCS=${2:-}; shift 2 ;;
     --index-version) VERSION=${2:-}; shift 2 ;;
     --app-url) APP_URL=${2:-}; shift 2 ;;
@@ -127,6 +154,8 @@ READY_TRIES=${USNM_READY_TRIES:-60}
 READY_WAIT=${USNM_READY_WAIT_SECS:-10}
 [[ $READY_TRIES =~ ^[1-9][0-9]*$ ]] || die "USNM_READY_TRIES: a number of tries, at least 1"
 [[ $READY_WAIT =~ ^[0-9]+$ ]] || die "USNM_READY_WAIT_SECS: a number of seconds"
+CURATE_MAX_RUNTIME=${USNM_CURATE_MAX_RUNTIME_SECS:-}
+[ -z "$CURATE_MAX_RUNTIME" ] || [[ $CURATE_MAX_RUNTIME =~ ^[1-9][0-9]*$ ]] || die "USNM_CURATE_MAX_RUNTIME_SECS: a number of seconds, at least 1"
 LAKE=${USNM_LAKE:-stusnmdffapzy}
 INDEX_ACCOUNT=${USNM_INDEX_ACCOUNT:-usnmqwstprodffapzy}
 INGEST=${USNM_INGEST:-/srv/usnm/target/release/usnm-ingest}
@@ -155,6 +184,18 @@ staged_version() {
   v=$(jq -r '.index_version // empty' "$pointer") || die "$pointer isn't JSON"
   [[ $v =~ ^pages-v[0-9]{8}-[0-9]+$ ]] || die "$pointer: index_version isn't pages-vYYYYMMDD-N"
   echo "$v"
+}
+# What the curate step leaves for seed, and for a reader: the batches it queued.
+CURATE_REPORT=$RUN/curate-report.tsv
+# The batch records a listing queued in state file $1, one per line: the batch with its version,
+# a tab, and its status (curated only once the listed version is). seed-state's records name
+# their source "seeded:<version>", and enqueue replaces that with the listing's URL.
+listed_batches() {
+  jq -r '.[] | select(.[0] == "batches") | .[2]
+    | select((.source_url // "") | startswith("seeded:") | not)
+    | (.version | tostring | if length < 2 then "0" + . else . end) as $v
+    | (if .status == "curated" and .curated.version == .version then "curated" else .status end) as $status
+    | "\(.batch)_ver\($v)\t\($status)"' "$1"
 }
 # What release and finish share: the writer's environment (the E4
 # profile's tuning, infra/modules/ingestjobs.bicep, so a run here compares
@@ -190,7 +231,73 @@ case "$STEP" in
     "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       mirror-store --from "$LAKE_URL/reference" --to "$RUN/reference" --prefixes "catalog,$(serving)"
     ;;
+  curate)
+    [ -z "$SAMPLE" ] || die "--sample: not with --step curate (a sample is seeded in a run directory without it)"
+    [ -s "$RUN/reference/current.json" ] || die "no $RUN/reference/current.json: run --step mirror first"
+    version=$(serving)
+    [ -n "$version" ] && [ "$version" != null ] || die "$RUN/reference/current.json names no index_version"
+    list=()
+    if [ -n "$LIST" ]; then
+      [[ $LIST == https://* ]] || [ -r "$LIST" ] || die "--list: no readable file $LIST (a saved copy of LoC's batch listing, or an https URL)"
+      list=(--list "$LIST")
+    fi
+    state=$RUN/state.json
+    if $DRY_RUN; then
+      state=$RUN/curate-dry-run-state.json
+      trap 'rm -f "$state"' EXIT
+      rm -f "$state"
+      [ ! -e "$RUN/state.json" ] || cp "$RUN/state.json" "$state"
+    else
+      # A state file from seed alone may hold a sample, which seeding every batch here would undo.
+      [ ! -e "$state" ] || [ -e "$CURATE_REPORT" ] || die "$state exists and the curate step didn't write it: curate comes before seed, in a run directory of its own (mirror into a new one)"
+      pages=$CURATED
+      [ ! -d "$CURATED/pages" ] || pages=$CURATED/pages
+      [ -w "$pages" ] || die "USNM_CURATED: $pages isn't writable, and the curate step writes the new batches' curated files there"
+      [ -e "$CURATE_REPORT" ] || : > "$CURATE_REPORT"
+    fi
+    ingest=("$INGEST" --state-file "$state" --curated "$CURATED" --reference "$RUN/reference")
+    # The serving version's records go in first, so a batch whose newer version fails or stays
+    # queued keeps the curation it is served from (enqueue keeps `curated` on a new version).
+    "${ingest[@]}" seed-state --from-version "$version"
+    "${ingest[@]}" enqueue ${list[@]+"${list[@]}"} \
+      || die "the batch listing (${LIST:-LoC's own, usnm-ingest's default}) could not be read or queued from, so nothing was curated: rerun the step, or give a saved copy of the listing with --list"
+    new=$(listed_batches "$state")
+    total=$(awk 'NF { n++ } END { print n + 0 }' <<< "$new")
+    left=$(awk -F '\t' 'NF && $2 != "curated" { n++ } END { print n + 0 }' <<< "$new")
+    if $DRY_RUN; then
+      echo "curate (dry run): $left batches published since $version would be curated"
+      [ "$left" -eq 0 ] || awk -F '\t' '$2 != "curated" { print "  " $1 }' <<< "$new"
+      exit 0
+    fi
+    if [ "$left" -gt 0 ]; then
+      runtime=()
+      [ -z "$CURATE_MAX_RUNTIME" ] || runtime=(--max-runtime-secs "$CURATE_MAX_RUNTIME")
+      "${ingest[@]}" curate ${runtime[@]+"${runtime[@]}"}
+      new=$(listed_batches "$state")
+      left=$(awk -F '\t' 'NF && $2 != "curated" { n++ } END { print n + 0 }' <<< "$new")
+    fi
+    if [ "$total" -eq 0 ]; then : > "$CURATE_REPORT"; else printf '%s\n' "$new" > "$CURATE_REPORT"; fi
+    echo "curate: $total batches published since $version, $((total - left)) curated"
+    [ "$total" -eq 0 ] || sed 's/^/  /' "$CURATE_REPORT"
+    titles=$RUN/reference/catalog/titles.json
+    if [ -s "$titles" ]; then
+      waiting=$(jq -r --slurpfile titles "$titles" '
+        ($titles[0] | map(.lccn)) as $have
+        | .[] | select(.[0] == "batches") | .[2]
+        | select((.source_url // "") | startswith("seeded:") | not)
+        | select(.status == "curated" and .curated.version == .version)
+        | ((.curated.lccns // []) - $have) as $lacks
+        | select($lacks | length > 0)
+        | "  \(.batch)\t\($lacks | join(","))"' "$state")
+      if [ -n "$waiting" ]; then
+        echo "note: curated, but the release leaves these batches out until the lake's catalog has their titles (the LCCNs the mirrored catalog lacks):" >&2
+        echo "$waiting" >&2
+      fi
+    fi
+    [ "$left" -eq 0 ] || die "$left of $total new batches aren't curated (listed above, usnm-ingest's log says why): rerun the step to continue. A release seeded now leaves them out"
+    ;;
   seed)
+    [ -z "$SAMPLE" ] || [ ! -e "$CURATE_REPORT" ] || die "--sample: the curate step ran in $RUN, so its state holds every serving batch: seed a sample in a new run directory, without the curate step"
     every=()
     [ "$SAMPLE" != 1pct ] || every=(--every 100 --offset 39)
     "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
@@ -341,5 +448,5 @@ case "$STEP" in
     # The delete run plans again and rechecks what it keeps before each delete.
     prune_ingest --delete | tee "$RUN/prune.log"
     ;;
-  *) die "--step: mirror, seed, release, finish, publish, restore, ready or prune" ;;
+  *) die "--step: mirror, curate, seed, release, finish, publish, restore, ready or prune" ;;
 esac
