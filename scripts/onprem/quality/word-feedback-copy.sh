@@ -39,6 +39,12 @@ for f in "$STORE"/days/*.jsonl; do
   day=$(basename "$f" .jsonl)
   [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
   [[ $day > $last ]] && continue
+  # A link in the copy could point into the store, and the mode and owner below would then
+  # change the store's file. Unlinking it leaves its target as it was, and a fresh copy follows.
+  if [ -L "$DEST/$day.jsonl" ] || { [ -e "$DEST/$day.jsonl" ] && [ "$(stat -c %h "$DEST/$day.jsonl")" -gt 1 ]; }; then
+    echo "warning: $DEST/$day.jsonl was a link; replaced with a copy" >&2
+    rm -f "$DEST/$day.jsonl"
+  fi
   if cmp -s "$f" "$DEST/$day.jsonl"; then
     # An earlier copy may have other modes or another owner: set them on every run.
     chmod 0600 "$DEST/$day.jsonl"
