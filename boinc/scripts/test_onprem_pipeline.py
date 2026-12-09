@@ -357,12 +357,33 @@ with open({str(lock_path)!r}, 'a') as lock:
         renew.write_text(artifacts.settings_hash(env.read_bytes()) + "\n")
         return conf, env, renew
 
-    def install_across(self, conf, configs):
-        restarted = []
-        def restart(*argv, **kwargs):
-            restarted.append(rendered.call_count)
+    SERVING = "COMMAND\n/usr/bin/python3 /usr/bin/supervisord -n -c /opt/usnm/supervisord.conf\napache2 -k start"
+    STARTING = "COMMAND\n/bin/bash /opt/usnm/entrypoint.sh serve\ncurl https://supervisord.example/secret"
+
+    def install_across(self, conf, configs, tops=(), states=()):
+        """Runs install with the host's commands faked. `tops` and `states` are what `podman top` and
+        the controller unit's ActiveState answer in turn (an exception is raised); then the server
+        is serving and the unit inactive. `self.asked` is the pin each ActiveState query saw."""
+        restarted, tops, states, self.asked = [], list(tops), list(states), []
+        def call(*argv, **kwargs):
+            if argv[:2] == ("systemctl", "restart"):
+                restarted.append(rendered.call_count)
+            elif argv[:2] == ("podman", "top"):
+                self.assertEqual(argv, ("podman", "top", "usnm-boinc-server", "args"))
+                reply = tops.pop(0) if tops else self.SERVING
+            elif argv[:2] == ("systemctl", "show"):
+                self.assertEqual(argv, ("systemctl", "show", "usnm-qwen-cohort-auto.service",
+                                        "--property=ActiveState", "--value"))
+                self.asked.append((conf / "qwen-cohort-auto.env").read_bytes())
+                reply = states.pop(0) if states else "inactive"
+            else:
+                self.fail(argv)
+            if argv[1] != "restart":
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
         with patch.object(artifacts, "inspect"), patch.object(artifacts, "verify_runtime"), patch.object(
-                artifacts, "call", side_effect=restart), patch.object(
+                artifacts, "call", side_effect=call), patch.object(artifacts.time, "sleep"), patch.object(
                 artifacts, "rendered_config", side_effect=configs) as rendered:
             result = artifacts.install(manifest(), conf)
         return result, restarted, rendered.call_count
@@ -398,6 +419,52 @@ with open({str(lock_path)!r}, 'a') as lock:
         self.assertEqual(self.install_across(conf, [after, again])[0], "updated")
         self.assertIn(hashlib.sha256(again).hexdigest().encode(), env.read_bytes())
         self.assertEqual((conf / "qwen-cohort-auto.env.pre-repin").read_bytes(), middle)
+
+    def test_the_post_restart_read_waits_for_the_server_to_have_rendered_its_config(self):
+        # The share still holds the previous container's config.xml until the entrypoint has rendered
+        # it again, which is done once supervisord has replaced the entrypoint.
+        before, after = self.CONFIG % (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b""), self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        failed = subprocess.CalledProcessError(125, "podman")
+        conf, env, renew = self.cohort_fixture(before)
+        result, restarted, reads = self.install_across(conf, [before, after], tops=[failed, self.STARTING, self.STARTING])
+        self.assertEqual((result, restarted, reads), ("updated", [1], 2))
+        # Never seen serving in the time allowed: the file is not read, and the pin stays.
+        for tops in ([self.STARTING] * 5, [failed] * 5, [subprocess.TimeoutExpired("podman", 30)] * 5):
+            with self.subTest(tops=tops[0]):
+                conf, env, renew = self.cohort_fixture(before)
+                old = env.read_bytes()
+                with patch.object(artifacts, "RENDER_WAIT", 0):
+                    result, restarted, reads = self.install_across(conf, [before, before], tops=tops)
+                self.assertEqual((result, reads, env.read_bytes()), ("left-unread", 1, old))
+        # Without a controller env file the installer asks nothing about the server's processes.
+        conf, env, renew = self.cohort_fixture(before)
+        env.unlink()
+        self.assertEqual(self.install_across(conf, [], tops=[failed])[0], "absent")
+
+    def test_a_controller_start_that_read_the_old_pin_ends_before_the_lock_is_released(self):
+        # systemd expands CONFIG_SHA256 before flock runs. A start that did so before the rewrite
+        # is "activating" until it ends at the held lock, so the installer waits it out.
+        before, after = self.CONFIG % (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b""), self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        new = b"CONFIG_SHA256=" + hashlib.sha256(after).hexdigest().encode()
+        failed = subprocess.CalledProcessError(1, "systemctl")
+        conf, env, renew = self.cohort_fixture(before)
+        self.assertEqual(self.install_across(conf, [before, after], states=["activating", failed, "activating", "failed"])[0],
+                         "updated")
+        # Each query came after the new pin was in place, both pins.
+        self.assertEqual(len(self.asked), 4)
+        self.assertTrue(all(new in asked for asked in self.asked))
+        self.assertEqual(renew.read_text().strip(), artifacts.settings_hash(env.read_bytes()))
+        for states in (["activating"] * 3, [failed] * 3):
+            with self.subTest(states=states[0]):
+                conf, env, renew = self.cohort_fixture(before)
+                with patch.object(artifacts, "CONTROLLER_WAIT", 0):
+                    result = self.install_across(conf, [before, after], states=states)[0]
+                self.assertEqual(result, "updated-controller-unseen")
+                self.assertIn(new, env.read_bytes())
+        # No rewrite, no query.
+        conf, env, renew = self.cohort_fixture(before)
+        self.assertEqual(self.install_across(conf, [before, before])[0], "unchanged")
+        self.assertEqual(self.asked, [])
 
     def test_any_other_config_change_or_doubt_leaves_the_cohort_pin_alone(self):
         host = (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b"")
@@ -463,11 +530,14 @@ with open({str(lock_path)!r}, 'a') as lock:
         self.assertEqual(renew.read_text().strip(), artifacts.settings_hash(old))
 
     def test_runtime_phase_records_the_cohort_pin_in_fixed_words(self):
-        for reply, recorded, warned in (('{"installed": "b", "cohort_pin": "updated"}', "updated", False),
-                                        ('{"installed": "b", "cohort_pin": "left-config-differs"}', "left-config-differs", True),
-                                        ('{"installed": "b", "cohort_pin": "updated-renew-pin-left"}', "updated-renew-pin-left", True),
-                                        ('{"installed": "b", "cohort_pin": "secret host output"}', "unknown", True),
-                                        ('{"installed": "b"}', "unknown", True)):
+        by_hand = "pinned by hand"
+        for reply, recorded, warned in (('{"installed": "b", "cohort_pin": "updated"}', "updated", ""),
+                                        ('{"installed": "b", "cohort_pin": "left-config-differs"}', "left-config-differs", by_hand),
+                                        ('{"installed": "b", "cohort_pin": "updated-renew-pin-left"}', "updated-renew-pin-left", by_hand),
+                                        ('{"installed": "b", "cohort_pin": "updated-controller-unseen"}',
+                                         "updated-controller-unseen", "can still stop the window"),
+                                        ('{"installed": "b", "cohort_pin": "secret host output"}', "unknown", by_hand),
+                                        ('{"installed": "b"}', "unknown", by_hand)):
             with self.subTest(reply=reply):
                 self.p.state.update(done=list(pipeline.PHASES[:4]), active=None, status="ready")
                 self.p.state.pop("cohort_pin", None)
@@ -479,7 +549,8 @@ with open({str(lock_path)!r}, 'a') as lock:
                     result = self.p.execute()
                 self.assertEqual((result["cohort_pin"], self.p.state["cohort_pin"]), (recorded, recorded))
                 self.assertEqual(json.loads(self.p.path.read_text())["cohort_pin"], recorded)
-                self.assertEqual("pinned by hand" in stderr.getvalue(), warned)
+                self.assertEqual(stderr.getvalue().count("\n"), 1 if warned else 0)
+                self.assertIn(warned, stderr.getvalue())
                 self.assertNotIn("secret", stderr.getvalue())
 
     def test_runtime_readback_refuses_pin_or_running_container_mismatch(self):

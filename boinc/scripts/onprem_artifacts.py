@@ -15,7 +15,7 @@ LOCK_FD = None
 # EX_TEMPFAIL: another step held the production step lock, so the operation did not start.
 BUSY = 75
 # What install reports about the Qwen cohort controller's config.xml pin (#551).
-COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "left-unread",
+COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "updated-controller-unseen", "left-unread",
                "left-pin-mismatch", "left-config-differs", "left-write-failed")
 
 
@@ -139,6 +139,36 @@ def read_config():
         return None
 
 
+RENDER_WAIT, CONTROLLER_WAIT = 180, 60
+
+
+def wait_until(ready, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if ready():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
+
+
+def serving():
+    # entrypoint.sh fetches secrets, renders config.xml and only then replaces itself with
+    # supervisord. Until then the share can still hold the file the previous container rendered.
+    return any("/usr/bin/supervisord" in line.split()
+               for line in call("podman", "top", "usnm-boinc-server", "args").splitlines())
+
+
+def controller_idle():
+    # systemd reads the controller's env file as it starts the unit, before flock runs. A start
+    # that read the old pin is still "activating", and it ends at the step lock held here.
+    return call("systemctl", "show", "usnm-qwen-cohort-auto.service",
+                "--property=ActiveState", "--value") != "activating"
+
+
 def without_host(config):
     # render_config writes the container's host name twice: <host> and the log directory under it.
     hosts = re.findall(rb"<host>([A-Za-z0-9][A-Za-z0-9.-]*)</host>", config)
@@ -208,12 +238,15 @@ def repin_cohort(before, after, conf):
         replace_file(path, renewed, os.stat(path).st_mode & 0o777)
     except OSError:
         return "left-write-failed"
+    renew_left = False
     try:
         if renew_follows:
             replace_file(renew, settings_hash(renewed).encode() + b"\n", os.stat(renew).st_mode & 0o777)
     except OSError:
-        return "updated-renew-pin-left"
-    return "updated"
+        renew_left = True
+    # Only now, with the new pin in place: a start seen idle from here on reads the new pin.
+    idle = wait_until(controller_idle, CONTROLLER_WAIT)
+    return "updated-renew-pin-left" if renew_left else "updated" if idle else "updated-controller-unseen"
 
 
 def install(value, conf=Path("/etc/usnm-boinc")):
@@ -249,7 +282,7 @@ def install(value, conf=Path("/etc/usnm-boinc")):
     # Also reconciles interruption after env replacement but before restart.
     call("systemctl", "restart", "usnm-boinc-server.service", timeout=300)
     wait_for_runtime(value, conf)
-    return repin_cohort(before, read_config() if cohort else None, conf)
+    return repin_cohort(before, read_config() if cohort and wait_until(serving, RENDER_WAIT) else None, conf)
 
 
 def wait_for_runtime(value, conf, timeout=180):

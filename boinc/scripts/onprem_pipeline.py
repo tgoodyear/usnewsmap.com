@@ -269,6 +269,9 @@ class OnpremPipeline(Pipeline):
             if self.state["cohort_pin"] == "updated-renew-pin-left":
                 print("cohort controller pin moved, but the window renewer's pin was not; renewal stops "
                       "until its settings are pinned by hand", file=sys.stderr)
+            elif self.state["cohort_pin"] == "updated-controller-unseen":
+                print("cohort controller pin moved, but its unit was not seen idle before the step lock "
+                      "was released; a start that read the old pin can still stop the window", file=sys.stderr)
             elif self.state["cohort_pin"] not in ("absent", "unchanged", "updated"):
                 print("cohort controller pin not moved (" + self.state["cohort_pin"] + "); its window stops "
                       "until config.xml is reviewed and pinned by hand", file=sys.stderr)
