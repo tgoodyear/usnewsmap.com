@@ -175,8 +175,13 @@ pairs and do not change this legacy scorer or any benchmark release.
 
 A release has two committed files: a recipe, `ocr/bench/<version>/spec.json`, and an inventory
 of its inputs, `ocr/bench/<version>/inputs.sha256`. For v1.0.0 the inputs are the ten Iris
-campaign roots on the BOINC project share. A copy of them is served from the project's public
-download directory as `usnm-ocr-bench-inputs-v1.0.0.tar`.
+campaign roots on the BOINC project share. A copy of them is published as
+`usnm-ocr-bench-inputs-v1.0.0.tar` in the GitHub release
+[`ocr-bench-inputs-v1.0.0`](https://github.com/tgoodyear/usnewsmap.com/releases/tag/ocr-bench-inputs-v1.0.0),
+SHA-256 `c76071074fe949bc88cddb4ae85f47dccc964908ed4afa03e77c2664ebf6ca0b`. The first copy was
+served from the project's public download directory, which returned HTTP 404 for it on
+10 November 2026 (#1706). The published tar was made again from the same files on 9 December 2026.
+Its own hash differs from the first copy's, and every file in it matches the inventory.
 
 The `ocr-bench` workflow runs on every pull request that touches the benchmark:
 
@@ -190,6 +195,20 @@ The build is reproducible, so a second build gives the same bytes. After merge, 
 publishes the GitHub release, fetches it back and verifies it. Once a release is published, its
 spec and inventory must not change. A fix or an addition is a new version, so earlier results
 stay valid for the bytes they were measured on.
+
+CI does not rebuild a published release. It fetches the archive and verifies it. To rebuild one
+by hand, download its inputs tar, unpack it into an empty directory, check the files there with
+`sha256sum -c --quiet` against the inventory, then run:
+
+```sh
+usnm-ocr-survey bench-build --spec ocr/bench/v1.0.0/spec.json \
+  --inventory ocr/bench/v1.0.0/inputs.sha256 --inputs UNPACKED_DIR --out OUT_DIR
+```
+
+The command prints the release's entry, which must equal its entry in `ocr/bench/releases.json`.
+On 9 December 2026 this rebuilt v1.0.0 from the published inputs tar and gave the published
+archive: 68,325,888 bytes, SHA-256
+`4835d64e5607b1642290102bcaf02ebc807237931a187b25aea162195ea60a42`.
 
 To add a release:
 
