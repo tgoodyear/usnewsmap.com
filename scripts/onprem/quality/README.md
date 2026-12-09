@@ -226,6 +226,20 @@ Where each source comes in:
   word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"
   ```
 
+  **Schedule (#2436).** Two timers. Where the store is, `usnm-quality-word-feedback-copy.timer`
+  runs `word-feedback-copy.sh` at 01:20 UTC. It copies each closed day file to a directory the
+  loader can read, and it never writes to the store. A day closes at 01:00 UTC of the next day,
+  so today's file is never copied. Where the loader is, `usnm-quality-word-feedback.timer` runs
+  `word-feedback-daily.sh` at 02:20 UTC. It loads each day whose copy changed since its last
+  load, by its SHA-256 kept in `STATE`. `--list` shows those days and loads nothing.
+
+  Install `word-feedback-copy.sh`, `word-feedback-daily.sh`, `word_feedback.py` and `load.py`
+  in `/opt/usnm-quality-feed/`, and the units in `/etc/systemd/system/`.
+  `/etc/usnm/quality-word-feedback-copy.env` sets `STORE` (the store's directory that holds
+  `days/`) and `DEST`. `/etc/usnm/quality-word-feedback.env` sets `DSN`, `DAYS` (the copy,
+  mounted read-only on the loader's side), `ALTO` and `STATE`. Then
+  `systemctl enable --now` each timer on its own side.
+
 ## Ranking
 
 `rank.sql` (as `quality_reader`) holds the queries that order pages:

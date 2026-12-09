@@ -1,0 +1,10 @@
+[Unit]
+Description=usnewsmap word marks: load changed closed days into the quality database (#2436)
+ConditionPathExists=/etc/usnm/quality-word-feedback.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/usnm/quality-word-feedback.env
+ExecStart=/opt/usnm-quality-feed/word-feedback-daily.sh
+Nice=10
+TimeoutStartSec=1h

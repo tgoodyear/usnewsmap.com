@@ -1,0 +1,10 @@
+[Unit]
+Description=usnewsmap word marks: load, daily after the copy
+
+[Timer]
+OnCalendar=*-*-* 02:20:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
