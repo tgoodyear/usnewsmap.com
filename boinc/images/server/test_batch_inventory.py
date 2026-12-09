@@ -54,6 +54,19 @@ class InventoryTests(unittest.TestCase):
         self.write("_error")
         self.assertEqual(self.payload()["jobs"][self.job]["spool"], str(self.spool))
 
+    def test_a_terminal_marker_is_reported_and_whole_outputs_alone_are_not(self):
+        # #2340: the controller may collect a job whose bridge journal is at failed only when
+        # the spool is a terminal failure's.
+        for suffix in ("__file_result.json", "__file_text.txt", "__file_layout.xml"):
+            self.write(suffix)
+        self.assertEqual(self.payload()["jobs"][self.job], {"stage": "submitted", "spool": str(self.spool)})
+        for marker in ("_error", "_no_output_files"):
+            with self.subTest(marker=marker):
+                self.write(marker)
+                self.assertEqual(self.payload()["jobs"][self.job],
+                                 {"stage": "submitted", "spool": str(self.spool), "spool_failed": True})
+                (self.spool / ("usnm_" + self.job + marker)).unlink()
+
     def test_ambiguous_spools_fail_closed(self):
         self.write("_error")
         second = self.results / "batch2"
@@ -446,6 +459,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(payload["existing_jobs"], pages[:1])
         self.assertEqual(payload["jobs"][pages[0]]["spool"], str(self.spool))
         self.assertIsNone(payload["jobs"][pages[1]]["spool"])
+        # A bundle's marker sends its pages back to reserved, so it is not a page's failure (#2340).
+        self.assertNotIn("spool_failed", payload["jobs"][pages[0]])
         # The same page in a single-page workunit and a bundle is refused.
         with self.assertRaises(ValueError):
             inventory.inventory(self.root, self.results, [3, 2], "b" * 32, [], [pages[0]],
