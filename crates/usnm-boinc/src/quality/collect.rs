@@ -1427,6 +1427,9 @@ pub struct Collected {
     pub summary: Summary,
     pub pages: Vec<PageRow>,
     pub crops: Vec<CropRow>,
+    /// The Qwen spool as the run listed it before reading any result, with the pages the
+    /// tables hold rows for (#2407). None for a warming run and a campaign with no Qwen root.
+    pub qwen_coverage: Option<super::qwen_coverage::Listing>,
 }
 
 impl Summary {
@@ -1587,6 +1590,20 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
         "--warm-only and --max-compute-secs need --cache"
     );
     let started = std::time::Instant::now();
+    // The Qwen spool is listed before the cache keys anything and before any result is read,
+    // so every file the listing holds is one this run's rows could have been built from. A
+    // file that lands later is in no record until the next run lists it. A warming run
+    // publishes nothing and lists nothing.
+    let mut coverage = if !opts.warm_only && opts.qwen_root.is_dir() {
+        Some(super::qwen_coverage::list(
+            &opts.qwen_root,
+            &opts.qwen_spool,
+            opts.qwen_xiaomi_spool.as_deref(),
+            &opts.qwen_exclusions,
+        )?)
+    } else {
+        None
+    };
     // A warming run's budget bounds the fingerprinting of the executable and every dependency
     // too, which on a cold digest index is the longest part: it stops between inputs, keeps the
     // digests it has, and leaves the rest to the next round.
@@ -1611,6 +1628,7 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
                     summary: Summary::default(),
                     pages: Vec::new(),
                     crops: Vec::new(),
+                    qwen_coverage: None,
                 },
                 Progress {
                     deferred: true,
@@ -1674,6 +1692,17 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
         if !files.iter().all(|f| f.exists()) {
             summary.pending += 1;
             continue;
+        }
+        // From here the unit's pages are in the publication, from a cached part or computed
+        // now, and either way their Qwen readings were looked up. The units skipped above
+        // joined none, which is why a newer table alone does not cover a Qwen file.
+        if let Some(coverage) = &mut coverage {
+            if job.pages.is_empty() {
+                coverage.joined(&job.doc_id);
+            }
+            for bp in &job.pages {
+                coverage.joined(&bp.doc_id);
+            }
         }
         // Keying a warming run's unit is bounded by its budget too, so one large cold file can't
         // carry the round past it; a computation that has started is not, and finishes.
@@ -2014,6 +2043,7 @@ pub fn collect_units(opts: &Options) -> anyhow::Result<(Collected, Progress)> {
             summary,
             pages,
             crops: crop_table,
+            qwen_coverage: coverage,
         },
         Progress {
             dirty,
@@ -2092,7 +2122,8 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         "invalid campaign name {:?}",
         opts.campaign
     );
-    let (c, progress) = collect_units(opts)?;
+    let (mut c, progress) = collect_units(opts)?;
+    let coverage = c.qwen_coverage.take();
     // One JSON line the driver and the operator read: where the time went, and whether a unit
     // was left for the next run. Stdout stays free for the caller's own output.
     eprintln!(
@@ -2122,6 +2153,20 @@ pub async fn run(opts: &Options) -> anyhow::Result<Summary> {
         for (name, bytes, _) in &out {
             atomic(&dir.join(name), bytes)?;
         }
+        // The Qwen coverage record, after the tables it describes and with their digests: a
+        // run that stops between the two leaves a record that does not match its tables. It
+        // holds this host's paths and is read on this host, so `--curated-url` uploads none.
+        if let Some(listing) = coverage {
+            let tables = out
+                .iter()
+                .filter(|(name, ..)| name.ends_with(".parquet"))
+                .map(|(name, bytes, _)| (name.clone(), usnm_ocr_contract::boinc::sha256(bytes)))
+                .collect();
+            atomic(
+                &dir.join(super::qwen_coverage::FILE),
+                &serde_json::to_vec(&listing.record(&opts.campaign, tables))?,
+            )?;
+        }
     }
     if let Some(url) = &opts.curated_url {
         let store = usnm_store::open(url)?;
@@ -2148,6 +2193,7 @@ pub(super) mod tests {
             summary: Summary::default(),
             pages: Vec::new(),
             crops: Vec::new(),
+            qwen_coverage: None,
         };
         let kv = |bytes: &[u8]| {
             use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder as Reader;
@@ -2178,6 +2224,7 @@ pub(super) mod tests {
             summary: Summary::default(),
             pages: Vec::new(),
             crops: Vec::new(),
+            qwen_coverage: None,
         };
         let meta = |bytes: &[u8]| -> Vec<(String, String)> {
             use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder as Reader;
