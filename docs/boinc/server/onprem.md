@@ -83,6 +83,40 @@ exclusion remains held for operator reconciliation rather than permitting overla
 The rollback receipt and replacement env pin are file- and directory-fsynced before
 restart submission; a failed artifact/source check cannot modify the privileged config.
 
+**The cohort controller's pin (#551).** The Qwen cohort controller stops its window when
+`config.xml` no longer matches `CONFIG_SHA256` in `/etc/usnm-boinc/qwen-cohort-auto.env`
+([boinc-intel-gpu.md](../apps/intel-gpu.md)). The restart renders `config.xml` again, and
+the container's host name in it can change. Installation reads the file before and after
+the restart, under the step lock that the controller and the window renewer also take, so
+neither runs in between. It moves the pin only when both of these hold:
+
+- the pin named the file as it was before the restart;
+- the two files differ only in the host name, in `<host>` and in the log directory named
+  after it.
+
+The previous env file is kept as `qwen-cohort-auto.env.pre-repin`. The pin of
+`usnm-qwen-window-renew` covers `CONFIG_SHA256`, so it moves too, if it named the settings
+as they were. Any other difference leaves both pins alone. The controller then stops its
+window, as before, until someone has read the difference and pinned the new hash by hand.
+The pipeline's state and its final result carry the outcome as `cohort_pin`:
+
+| `cohort_pin`             | Meaning                                                                                 |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| `absent`                 | The server has no controller env file.                                                  |
+| `unchanged`              | The pin named the file, and the restart rendered the same file.                         |
+| `updated`                | Only the host name differed, and the pin moved.                                         |
+| `updated-renew-pin-left` | The pin moved, but the renewer's pin could not be written. Pin the settings by hand.    |
+| `left-pin-mismatch`      | The env file did not have exactly one `CONFIG_SHA256` line naming the file as it was.   |
+| `left-config-differs`    | The file changed beyond the host name.                                                  |
+| `left-unread`            | `config.xml` could not be read before or after the restart, or the env file could not.  |
+| `left-write-failed`      | The env file could not be rewritten.                                                    |
+| `unknown`                | The installer reported none of these, as an installer from an older source commit does. |
+
+For every value after `updated`, the pipeline prints one line and goes on to the `sign`
+phase. The hand re-pin is in boinc-intel-gpu.md. A runtime phase that was interrupted and
+retried reads the file only at the retry, so it reports `left-pin-mismatch` when the first
+attempt's restart had already changed the file.
+
 Two independent review checkpoints remain mandatory:
 
 1. A version-1 manifest at

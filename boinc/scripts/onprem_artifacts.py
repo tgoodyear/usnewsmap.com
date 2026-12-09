@@ -2,6 +2,7 @@
 """Root-local immutable BOINC artifact builder/installer (invoked by the pipeline)."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ import time
 LOCK_FD = None
 # EX_TEMPFAIL: another step held the production step lock, so the operation did not start.
 BUSY = 75
+# What install reports about the Qwen cohort controller's config.xml pin (#551).
+COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "left-unread",
+               "left-pin-mismatch", "left-config-differs", "left-write-failed")
 
 
 def image_id(value):
@@ -120,10 +124,104 @@ def verify_runtime(value, conf=Path("/etc/usnm-boinc")):
         raise ValueError("running server differs from reviewed bridge image")
 
 
+def rendered_config():
+    # config.xml holds the database password: its bytes stay in memory and are never logged.
+    return subprocess.check_output(
+        ("podman", "exec", "usnm-boinc-server", "cat", "/project/usnmocr/config.xml"),
+        timeout=30, stderr=subprocess.DEVNULL, start_new_session=True,
+        pass_fds=() if LOCK_FD is None else (LOCK_FD,))
+
+
+def read_config():
+    try:
+        return rendered_config()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def without_host(config):
+    # render_config writes the container's host name twice: <host> and the log directory under it.
+    hosts = re.findall(rb"<host>([A-Za-z0-9][A-Za-z0-9.-]*)</host>", config)
+    if len(hosts) != 1:
+        raise ValueError("config.xml must have exactly one host field")
+    return config.replace(b"<host>" + hosts[0] + b"</host>", b"<host></host>").replace(
+        b"/log_" + hosts[0] + b"/</log_dir>", b"/log_/</log_dir>")
+
+
+def settings_hash(env):
+    # The hash usnm-qwen-window-renew pins: every line of the env file but ENABLED_UNTIL.
+    lines = env.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    return hashlib.sha256(b"".join(line + b"\n" for line in lines
+                                   if not line.startswith(b"ENABLED_UNTIL="))).hexdigest()
+
+
+def replace_file(path, payload, mode):
+    staged = path.with_name(path.name + ".bootstrap-new")
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as stream:
+        os.fchmod(stream.fileno(), mode)
+        stream.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(staged, path)
+    sync_directory(path.parent)
+
+
+def repin_cohort(before, after, conf):
+    """Moves the cohort controller's config.xml pin across a restart that changed only the host name.
+
+    The caller holds the step lock, which the controller and the window renewer also take, so
+    neither reads the env file between the restart and this rewrite. Any other difference in
+    config.xml leaves the pin alone: the controller then stops its window until someone has
+    read the difference and pinned the new hash by hand.
+    """
+    path = conf / "qwen-cohort-auto.env"
+    if not path.exists():
+        return "absent"
+    if before is None or after is None:
+        return "left-unread"
+    old, new = (hashlib.sha256(config).hexdigest().encode() for config in (before, after))
+    try:
+        env = path.read_bytes()
+    except OSError:
+        return "left-unread"
+    lines = env.split(b"\n")
+    # Checked before anything else, so a retry after an earlier restart reports the stale pin.
+    if [line for line in lines if line.startswith(b"CONFIG_SHA256=")] != [b"CONFIG_SHA256=" + old]:
+        return "left-pin-mismatch"
+    if old == new:
+        return "unchanged"
+    try:
+        if without_host(before) != without_host(after):
+            return "left-config-differs"
+    except ValueError:
+        return "left-config-differs"
+    renewed = b"\n".join(b"CONFIG_SHA256=" + new if line.startswith(b"CONFIG_SHA256=") else line
+                         for line in lines)
+    renew = conf / "qwen-window-renew.sha256"
+    try:
+        # The renewer's pin covers CONFIG_SHA256. Move it only if it named the settings as they were.
+        renew_follows = renew.exists() and b"".join(renew.read_bytes().split()) == settings_hash(env).encode()
+        replace_file(conf / "qwen-cohort-auto.env.pre-repin", env, 0o600)
+        replace_file(path, renewed, os.stat(path).st_mode & 0o777)
+    except OSError:
+        return "left-write-failed"
+    try:
+        if renew_follows:
+            replace_file(renew, settings_hash(renewed).encode() + b"\n", os.stat(renew).st_mode & 0o777)
+    except OSError:
+        return "updated-renew-pin-left"
+    return "updated"
+
+
 def install(value, conf=Path("/etc/usnm-boinc")):
     validate(value)
     for key in ("base", "bin", "server", "bridge"):
         inspect(value["images"][key], value["source_commit"])
+    cohort = (conf / "qwen-cohort-auto.env").exists()
+    before = read_config() if cohort else None
     current, lines = host_image(conf)
     desired = value["images"]["bridge"]
     if current != desired:
@@ -151,6 +249,7 @@ def install(value, conf=Path("/etc/usnm-boinc")):
     # Also reconciles interruption after env replacement but before restart.
     call("systemctl", "restart", "usnm-boinc-server.service", timeout=300)
     wait_for_runtime(value, conf)
+    return repin_cohort(before, read_config() if cohort else None, conf)
 
 
 def wait_for_runtime(value, conf, timeout=180):
@@ -234,8 +333,7 @@ def main():
             if args.operation == "build":
                 result = build(Path(value["source"]), value["commit"])
             elif args.operation == "install":
-                install(value)
-                result = {"installed": value["images"]["bridge"]}
+                result = {"installed": value["images"]["bridge"], "cohort_pin": install(value)}
             elif args.operation == "verify":
                 verify_runtime(value)
                 result = {"verified": value["images"]["bridge"]}
