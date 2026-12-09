@@ -8,6 +8,12 @@
 #
 # Install: held_view.py to /usr/local/lib/usnm-held-view/ (root, 0755), this unit and its timer to
 # /etc/systemd/system/, then `systemctl daemon-reload` and `systemctl enable --now usnm-boinc-held-view.timer`.
+#
+# Moving from the earlier file-by-file copy: its part files (<stem>.<NNNN>.json) stay in the view. held_view.py
+# never removes them, because the seeder skips a listed file that has gone. It counts them as "legacy" in its
+# JSON line and exits 1 while any remain. Stop the seeder's timer on the ingest host and wait for any seed run
+# to end, run this unit once (it writes each plan's one file and fails on the count), remove the part files
+# from the view by hand, run it again (legacy 0, exit 0), then start the seeder's timer.
 [Unit]
 Description=Publish the controller's held-pages lists to the lake for the ingest seeder (#1613)
 RequiresMountsFor=/srv/usnm-boinc/lake-state/ocr-out

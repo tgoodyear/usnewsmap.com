@@ -199,8 +199,15 @@ verify no writer remains).
   tried without blocking and held only for the local read. It refuses a set a writer left
   half done (a gap in the part numbers, a part older than the one before it, ids out of
   order) and writes the view as one file per plan, `<stem>.json`, replaced by a rename. A
-  plan that is busy or refused keeps its last file, and a refusal fails the unit. One case
-  is not caught: a writer that died after replacing every old part and before writing a
+  plan that is busy or refused keeps its last file, and a refusal fails the unit. The reader
+  lists the view and then reads each name, and it skips a name that has gone since the
+  listing, so the script removes only one kind of file: a plan's own `<stem>.json` once the
+  source holds no part for that plan, which reads the same as the empty list it stands for.
+  Part files left in the view by the earlier file-by-file copy (`<stem>.<NNNN>.json`) are
+  never removed by the script. It counts them as `legacy` in its JSON line and fails the
+  unit while any remain, and an operator removes them once, after the unit's first run,
+  with the seeder's timer stopped and no seed run active. Until then they read as settled
+  pages beside the plan's one file. One case is not caught: a writer that died after replacing every old part and before writing a
   further new one leaves the source itself short, for the claim step too, until the plan's
   next tick writes the list again. A plan's one file must fit the reader's 64 MiB limit
   (about ten times the main plan's list in December 2026), and a larger list is refused. The

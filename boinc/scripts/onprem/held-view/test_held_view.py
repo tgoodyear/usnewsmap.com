@@ -51,6 +51,12 @@ class HeldView(unittest.TestCase):
     def run_view(self, wait=0.0):
         return hv.run(self.source, self.view, self.locks, wait)
 
+    def status(self):
+        """The script's exit status for one run, its JSON line kept off the test output."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return hv.main(["--source", str(self.source), "--view", str(self.view),
+                            "--lock-dir", str(self.locks), "--plan-wait-secs", "0"])
+
     def pages(self, stem):
         return json.loads((self.view / f"{stem}.json").read_text())["pages"]
 
@@ -123,13 +129,23 @@ class HeldView(unittest.TestCase):
         self.assertEqual(result["removed"], ["gone"])
         self.assertEqual([path.name for path in self.view.iterdir()], ["main.json"])
 
-    def test_part_files_of_the_earlier_copy_leave_the_view(self):
+    def test_part_files_of_the_earlier_copy_are_counted_and_never_removed(self):
+        # A seed run may have listed them before the plan's one file existed (the reader skips
+        # a listed name that has gone), so only an operator removes them, with the seeder stopped.
         self.view.mkdir()
         (self.view / "main.0000.json").write_text(part(["old"]))
         (self.view / "gone.0000.json").write_text(part(["old"]))
         self.put("main.0000.json", ["a"])
-        self.run_view()
-        self.assertEqual([path.name for path in self.view.iterdir()], ["main.json"])
+        for _ in range(2):
+            result = self.run_view()
+            self.assertEqual(result["legacy"], 2)
+            self.assertEqual(sorted(path.name for path in self.view.iterdir()),
+                             ["gone.0000.json", "main.0000.json", "main.json"])
+        self.assertEqual((self.view / "main.0000.json").read_text(), part(["old"]))
+        self.assertEqual(self.status(), 1)
+        (self.view / "main.0000.json").unlink()
+        (self.view / "gone.0000.json").unlink()
+        self.assertEqual(self.status(), 0)
 
     def test_a_plan_whose_lock_is_held_is_skipped_and_keeps_its_view(self):
         self.put("main.0000.json", ["a"])

@@ -28,8 +28,14 @@ Not caught: a writer that died after its new parts had replaced every old part a
 wrote a further one (a list that grew past a cut). The source is then short itself, for the
 controller's own claim step too, until that plan's next tick writes the list again.
 
-Prints one JSON line. Exit 1 when a list was refused, a write failed or the source holds a
-name this does not know; else 0."""
+Part files in the view (<stem>.<NNNN>.json, from the earlier file-by-file copy) are counted as
+"legacy" and left alone. They read as settled pages for as long as they stay, and this does not
+remove them: the reader skips a listed name that has gone, so a seed run that listed them before
+the plan's one file existed would lose those pages. Remove them by hand once, after a first run
+here, with the seeder stopped and no seed run active.
+
+Prints one JSON line. Exit 1 when a list was refused, a write failed, the source holds a name
+this does not know or the view holds legacy part files; else 0."""
 import argparse
 import contextlib
 import fcntl
@@ -202,12 +208,15 @@ def names(directory, pattern):
 
 def run(source, view, lock_dir, plan_wait_secs):
     result = {"event": "held_view", "published": [], "unchanged": [], "removed": [], "busy": [],
-              "refused": {}, "unknown": 0}
+              "refused": {}, "unknown": 0, "legacy": 0}
     view.mkdir(parents=True, exist_ok=True)
     known = names(source, PART)
     result["unknown"] = sum(1 for path in source.iterdir() if not path.name.startswith(".")
                             and not ((match := PART.fullmatch(path.name)) and match["stem"] in known))
-    for stem in sorted(known | names(view, PART) | names(view, MERGED)):
+    # Never removed here: the reader lists the view and then reads each name, and skips one that
+    # has gone, so a seed run that listed these before the plan's one file existed would lose them.
+    result["legacy"] = sum(1 for path in view.iterdir() if PART.fullmatch(path.name))
+    for stem in sorted(known | names(view, MERGED)):
         plan = plan_of(stem)
         deadline = time.monotonic() + plan_wait_secs
         try:
@@ -227,12 +236,6 @@ def run(source, view, lock_dir, plan_wait_secs):
             elif target.exists():
                 target.unlink()
                 result["removed"].append(plan)
-            # Part files in the view are from the earlier file-by-file copy: the plan's one
-            # file replaces them.
-            for path in view.iterdir():
-                match = PART.fullmatch(path.name)
-                if match and match["stem"] == stem:
-                    path.unlink()
         except Busy:
             result["busy"].append(plan)
         except Refused as error:
@@ -253,7 +256,7 @@ def main(argv=None):
         parser.error("--plan-wait-secs must be 0..60")
     result = run(args.source, args.view, args.lock_dir, args.plan_wait_secs)
     print(json.dumps(result, sort_keys=True))
-    return 1 if result["refused"] or result["unknown"] else 0
+    return 1 if result["refused"] or result["unknown"] or result["legacy"] else 0
 
 
 if __name__ == "__main__":
