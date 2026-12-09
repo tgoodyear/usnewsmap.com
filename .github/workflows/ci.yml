@@ -273,6 +273,9 @@ jobs:
       - name: The release window and app-version-outcomes tests pass
         working-directory: .
         run: python3 -m unittest -v boinc/scripts/onprem/test_release_window.py
+      - name: The held-pages view is one complete list per plan (#1613)
+        working-directory: .
+        run: python3 -m unittest -v boinc/scripts/onprem/held-view/test_held_view.py
       - name: Held app versions are held and released, native Qwen included (#1672)
         working-directory: .
         run: python3 -m unittest -v boinc/scripts/test_app_version_hold.py

@@ -186,8 +186,38 @@ verify no writer remains).
 - **Held pages, read off the host (#1613).** The ingest seeder reads the same lists to leave
   settled pages out. They are on the BOINC host's disk now, not in the exchange account's
   `boinc-handoff`, so the seeder's host needs a read-only view of the hand-off state before
-  `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Until then
-  the seeder treats no page as settled.
+  `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Without it
+  the seeder treats no page as settled. In production the view is published by
+  `usnm-boinc-held-view.timer` on the BOINC host
+  ([`boinc/scripts/onprem/held-view/`](../../../boinc/scripts/onprem/held-view/)) every 15
+  minutes to `ocr-out/boinc-held-view/` on the lake, which both hosts already mount, and the
+  seeder reads it there ([on-prem OCR](../../operations/onprem-ocr.md)). A plan's list is
+  several parts once it passes 50,000 pages, and a write replaces them one after another, so
+  a file-by-file copy could pair a new part with an old one and lose the pages that moved
+  across the cut. `held_view.py` therefore reads one plan's parts at a time under that plan's
+  locks in the runner's order (the gate, the hand-off lock shared, the plan's lock), each
+  tried without blocking and held only for the local read. It refuses a set a writer left
+  half done (a gap in the part numbers, a part older than the one before it, ids out of
+  order) and writes the view as one file per plan, `<stem>.json`, replaced by a rename. A
+  plan that is busy or refused keeps its last file, and a refusal fails the unit. The reader
+  lists the view and then reads each name, and it skips a name that has gone since the
+  listing, so the script removes only one kind of file: a plan's own `<stem>.json` once the
+  source holds no part for that plan, which reads the same as the empty list it stands for.
+  Part files left in the view by the earlier file-by-file copy (`<stem>.<NNNN>.json`) are
+  never removed by the script. It counts them as `legacy` in its JSON line and fails the
+  unit while any remain. An operator removes them once, with the seeder's timer stopped and
+  no seed run active, and only after a run of the unit whose JSON line has `busy`, `refused`
+  and `missing` empty and `unknown` 0. Every plan in the source then has its one file. A plan
+  that was skipped as busy before it ever had one is listed in `missing` and fails the unit,
+  because its part files are all the view holds of it. Until they are removed the part files
+  read as settled pages beside the plan's one file. The unit runs as root (the lock files are
+  root's) on a share that other hosts write, so it can write only the view and the lock
+  directory, and the script makes its staged file new and never follows a name it finds in
+  the view. One case is not caught: a writer that died after replacing every old part and before writing a
+  further new one leaves the source itself short, for the claim step too, until the plan's
+  next tick writes the list again. A plan's one file must fit the reader's 64 MiB limit
+  (about ten times the main plan's list in December 2026), and a larger list is refused. The
+  view holds only those lists, so the seeder's host sees no journal, claim or lock.
 - **Heartbeat during long steps.** The `lock-*` steps do not take `/run/usnm-boinc-handoff.lock`.
   They take only a short flock on the lock record's sidecar, and the heartbeat runs on its own
   thread beside the controller's blocking step calls, so a collect longer than the TTL does not
