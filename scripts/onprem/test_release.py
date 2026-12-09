@@ -1,7 +1,8 @@
-"""Tests for scripts/onprem/release.sh's publish, restore, ready and prune steps (#1061, #1703):
-python3 -m unittest -v scripts/onprem/test_release.py. Needs bash, curl and jq. Nothing
-here reaches Azure: usnm-ingest is a stub that records its arguments, and the app the
-ready step polls is a server on the loopback interface."""
+"""Tests for scripts/onprem/release.sh's curate, publish, restore, ready and prune steps (#1061,
+#1702, #1703): python3 -m unittest -v scripts/onprem/test_release.py. Needs bash, curl and jq.
+Nothing here reaches Azure or LoC: usnm-ingest is a stub that records its arguments (for the
+curate step, one that also keeps a state file and reads the batch listing from a local file),
+and the app the ready step polls is a server on the loopback interface."""
 
 import http.server
 import json
@@ -507,6 +508,573 @@ class Prune(Ready):
         self.assertIn("needs --app-url", p.stderr)
         p = self.release("--step", "prune", "--app-url", "https://app.example", USNM_RELEASE_PRUNE="true")
         self.assertIn("needs --index-version", p.stderr)
+
+
+# The curate step reads the state file usnm-ingest writes, so its stub keeps one: a model of
+# seed-state, enqueue and curate (crates/usnm-ingest/src/onprem/seed.rs, source.rs, worker.rs)
+# in the layout of usnm-state's FileDocs, a JSON array of [container, key, document, etag].
+# enqueue reads its listing from --list, or from STUB_LOC_LISTING where the real one would ask
+# LoC, and fails when there is no such file. Like the real one, it keeps a copy of a listing it
+# asked LoC for in the raw store when USNM_RAW_URL names one. seed-state writes every --every th
+# batch from --offset when given them, fails with STUB_SEED_FAILS, and with STUB_SEED_STOPS_AFTER
+# it stops once it has written that many records (a seeding that was killed). curate fails the batches
+# STUB_CURATE_FAILS names, leaves the ones STUB_CURATE_LEAVES names queued (the runtime limit),
+# exits with STUB_CURATE_EXIT, and with STUB_CURATE_KILLS it kills the script that called it once
+# the state is written (a step stopped before it could finish).
+STATEFUL_INGEST = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_CALLS"], "a") as f:
+    f.write(json.dumps(args) + "\n")
+
+
+def option(name):
+    return args[args.index(name) + 1] if name in args else None
+
+
+path = option("--state-file")
+batches = {}
+if os.path.exists(path):
+    with open(path) as f:
+        batches = {d[1]: d[2] for d in json.load(f) if d[0] == "batches"}
+
+
+def save():
+    with open(path, "w") as f:
+        json.dump([["batches", k, v, "etag"] for k, v in sorted(batches.items())], f)
+
+
+if "seed-state" in args:
+    if os.environ.get("STUB_SEED_FAILS"):
+        sys.exit("Error: seed-state failed")
+    version = option("--from-version")
+    with open(os.path.join(option("--reference"), version, "batches.json")) as f:
+        listed = sorted(json.load(f), key=lambda b: b["batch"])
+    if "--every" in args:
+        every, offset = int(option("--every")), int(option("--offset"))
+        listed = [b for i, b in enumerate(listed) if i >= offset and (i - offset) % every == 0]
+    stop = int(os.environ.get("STUB_SEED_STOPS_AFTER", len(listed)))
+    for b in listed[:stop]:
+        record = {"batch": b["batch"], "version": b["curated"]["version"], "status": "curated",
+                  "source_url": "seeded:" + version, "curated": b["curated"]}
+        batches.setdefault(b["batch"], record)
+    save()
+    if stop < len(listed):
+        sys.exit("Error: seed-state stopped")
+elif "enqueue" in args:
+    listing = option("--list") or os.environ.get("STUB_LOC_LISTING", "")
+    if not os.path.exists(listing):
+        sys.exit("Error: the batch listing can't be fetched")
+    with open(listing) as f:
+        listed = json.load(f)
+    raw = os.environ.get("USNM_RAW_URL")
+    if raw and not option("--list"):
+        os.makedirs(os.path.join(raw, "listings"), exist_ok=True)
+        with open(os.path.join(raw, "listings", "listing.json"), "w") as f:
+            json.dump(listed, f)
+    for entry in listed:
+        name, _, version = entry["name"].rpartition("_ver")
+        version = int(version)
+        b = batches.get(name)
+        if b is None:
+            b = batches[name] = {"batch": name, "version": 0, "status": "queued", "curated": None}
+        failed = b["status"] == "failed" and (b["curated"] or {}).get("version") != version
+        if version > b["version"] or (version == b["version"] and failed):
+            b.update(version=version, source_url=entry["url"], status="queued", lccns=entry["lccns"])
+    save()
+elif "curate" in args:
+    fails = os.environ.get("STUB_CURATE_FAILS", "").split(",")
+    leaves = os.environ.get("STUB_CURATE_LEAVES", "").split(",")
+    for name, b in batches.items():
+        if b["status"] != "queued" or name in leaves:
+            continue
+        if name in fails:
+            b["status"] = "failed"
+            continue
+        b.update(status="curated", curated={"version": b["version"], "lccns": b["lccns"]})
+        # A version curated again gets new files beside the earlier ones (a new attempt path).
+        os.makedirs(os.path.join(option("--curated"), "pages", name, "v%02d" % b["version"]), exist_ok=True)
+    save()
+    if os.environ.get("STUB_CURATE_KILLS"):
+        os.kill(os.getppid(), 9)
+    sys.exit(int(os.environ.get("STUB_CURATE_EXIT", "0")))
+"""
+LOC = "https://loc.example/data/batches/"
+
+
+class Curate(ReleaseScript):
+    """The curate step: the batches LoC published since the serving version (#1702). The serving
+    version has alpha and beta at version 1; LoC's listing adds beta's version 2 and gamma."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.ingest, "w") as f:
+            f.write(STATEFUL_INGEST)
+        self.calls_file = os.path.join(self.dir, "ingest-calls")
+        self.state = os.path.join(self.run_dir, "state.json")
+        self.report = os.path.join(self.run_dir, "curate-report.tsv")
+        self.served = [
+            self.batch("batch_dlc_alpha", 1, "sn00000001"),
+            self.batch("batch_dlc_beta", 1, "sn00000002"),
+        ]
+        self.listing = self.write_listing("loc.json", alpha=1, beta=2, gamma=1)
+
+    @staticmethod
+    def batch(name, version, lccn):
+        return {"batch": name, "curated": {"version": version, "lccns": [lccn]}}
+
+    def write_listing(self, name, titles=None, **versions):
+        """A listing with each batch at the version given. titles names a batch's LCCNs when they
+        aren't the one it is served with."""
+        lccns = {"alpha": ["sn00000001"], "beta": ["sn00000002"], "gamma": ["sn00000001"], **(titles or {})}
+        path = os.path.join(self.dir, name)
+        with open(path, "w") as f:
+            json.dump([{"name": f"batch_dlc_{batch}_ver{version:02}", "lccns": lccns[batch],
+                        "url": f"{LOC}batch_dlc_{batch}_ver{version:02}.tar"}
+                       for batch, version in versions.items()], f)  # fmt: skip
+        return path
+
+    def mirror(self, run_dir=None, titles=("sn00000001", "sn00000002")):
+        """What the mirror step leaves: current.json, the catalog and the serving version's batch list."""
+        reference = os.path.join(run_dir or self.run_dir, "reference")
+        os.makedirs(os.path.join(reference, VERSION))
+        os.makedirs(os.path.join(reference, "catalog"))
+        for name, content in [
+            ("current.json", {"index_version": VERSION}),
+            (VERSION + "/batches.json", self.served),
+            ("catalog/titles.json", [{"lccn": lccn} for lccn in titles]),
+        ]:
+            with open(os.path.join(reference, name), "w") as f:
+                json.dump(content, f)
+
+    def curate(self, *args, **env):
+        return self.release("--step", "curate", *args, STUB_CALLS=self.calls_file, **env)
+
+    def calls(self):
+        """Each usnm-ingest call so far: its subcommand, then all its arguments."""
+        if not os.path.exists(self.calls_file):
+            return []
+        with open(self.calls_file) as f:
+            calls = [json.loads(line) for line in f]
+        commands = ("seed-state", "enqueue", "curate")
+        return [(next(a for a in call if a in commands), call) for call in calls]
+
+    def batches(self, path=None):
+        with open(path or self.state) as f:
+            return {d[1]: d[2] for d in json.load(f)}
+
+    def test_it_seeds_queues_and_curates_before_seed(self):
+        self.mirror()
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        stores = ["--state-file", self.state, "--curated", self.curated,
+                  "--reference", self.run_dir + "/reference"]  # fmt: skip
+        self.assertEqual([call for _, call in self.calls()], [
+            [*stores, "seed-state", "--from-version", VERSION],
+            [*stores, "enqueue", "--list", self.listing],
+            [*stores, "curate"],
+        ])  # fmt: skip
+        batches = self.batches()
+        versions = {n: (b["version"], b["status"], b["curated"]["version"]) for n, b in batches.items()}
+        self.assertEqual(versions, {
+            "batch_dlc_alpha": (1, "curated", 1),
+            "batch_dlc_beta": (2, "curated", 2),
+            "batch_dlc_gamma": (1, "curated", 1),
+        })  # fmt: skip
+        self.assertEqual(batches["batch_dlc_alpha"]["source_url"], "seeded:" + VERSION)
+        written = sorted(os.listdir(os.path.join(self.curated, "pages")))
+        self.assertEqual(written, ["batch_dlc_beta", "batch_dlc_gamma"])
+        self.assertIn(f"curate: 2 batches published since {VERSION}, 2 curated", p.stdout)
+        with open(self.report) as f:
+            self.assertEqual(f.read(), "batch_dlc_beta_ver02\tcurated\nbatch_dlc_gamma_ver01\tcurated\n")
+        self.assertNotIn("note:", p.stderr)
+        # The seed step that follows keeps every record, and the release reads them.
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        lake = "https://lakeexample.blob.core.windows.net/reference"
+        self.assertEqual(self.calls()[-1][1][-4:], ["--from-version", VERSION, "--reserve-from", lake])
+        self.assertEqual(self.batches(), batches)
+
+    def test_no_new_batch_curates_nothing_and_leaves_the_state_seed_alone_writes(self):
+        self.mirror()
+        p = self.curate("--list", self.write_listing("same.json", alpha=1, beta=1))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([command for command, _ in self.calls()], ["seed-state", "enqueue"])
+        self.assertIn(f"curate: 0 batches published since {VERSION}, 0 curated", p.stdout)
+        self.assertEqual(os.listdir(self.curated), [])
+        self.assertEqual(os.path.getsize(self.report), 0)
+        curated_first = self.batches()
+        self.run_dir = os.path.join(self.dir, "seed-only")
+        self.mirror()
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches(os.path.join(self.run_dir, "state.json")), curated_first)
+
+    def test_a_dry_run_lists_what_it_would_curate_and_changes_nothing(self):
+        self.mirror()
+        p = self.curate("--list", self.listing, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(
+            p.stdout,
+            f"curate (dry run): 2 batches published since {VERSION} would be curated\n"
+            "  batch_dlc_beta_ver02\n  batch_dlc_gamma_ver01\n",
+        )
+        self.assertEqual([command for command, _ in self.calls()], ["seed-state", "enqueue"])
+        scratch = os.path.join(self.run_dir, "curate-dry-run-state.json")
+        for _, call in self.calls():
+            self.assertEqual(call[:2], ["--state-file", scratch])
+        self.assertEqual(os.listdir(self.run_dir), ["reference"])
+        self.assertEqual(os.listdir(self.curated), [])
+        # After a run that left a batch, the dry run lists what is left.
+        self.curate("--list", self.listing, STUB_CURATE_FAILS="batch_dlc_gamma")
+        p = self.curate("--list", self.listing, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("1 batches published", p.stdout)
+        self.assertEqual(p.stdout.splitlines()[1:], ["  batch_dlc_gamma_ver01"])
+        self.assertEqual(self.batches()["batch_dlc_gamma"]["status"], "failed")
+
+    def test_a_listing_that_cannot_be_read_stops_the_step_with_nothing_curated(self):
+        self.mirror()
+        # No --list: usnm-ingest asks LoC, which the stub has no copy of.
+        p = self.curate()
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("the batch listing (LoC's own, usnm-ingest's default) could not be read", p.stderr)
+        self.assertIn("nothing was curated", p.stderr)
+        self.assertEqual([command for command, _ in self.calls()], ["seed-state", "enqueue"])
+        self.assertEqual(self.calls()[-1][1][-1], "enqueue")
+        self.assertEqual(os.listdir(self.curated), [])
+        os.remove(self.calls_file)
+        p = self.curate("--list", os.path.join(self.dir, "missing.json"))
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--list: no readable file", p.stderr)
+        self.assertEqual(self.calls(), [])
+        # The same run directory curates once the listing can be read.
+        p = self.curate(STUB_LOC_LISTING=self.listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_gamma"]["status"], "curated")
+
+    def test_a_batch_left_uncurated_fails_the_step_and_a_rerun_continues(self):
+        self.mirror()
+        p = self.curate("--list", self.listing, STUB_CURATE_FAILS="batch_dlc_beta")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("1 of 2 new batches aren't curated", p.stderr)
+        self.assertIn("  batch_dlc_beta_ver02\tfailed\n  batch_dlc_gamma_ver01\tcurated\n", p.stdout)
+        # The served version of the batch is still what a release would read.
+        self.assertEqual(self.batches()["batch_dlc_beta"]["curated"], self.served[1]["curated"])
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(f"curate: 2 batches published since {VERSION}, 2 curated", p.stdout)
+        self.assertEqual(self.batches()["batch_dlc_beta"]["curated"]["version"], 2)
+        # Nothing is left: a third run curates nothing.
+        os.remove(self.calls_file)
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([command for command, _ in self.calls()], ["seed-state", "enqueue"])
+
+    def test_a_curated_batch_whose_title_the_catalog_lacks_is_named(self):
+        self.mirror(titles=["sn00000002"])
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("note: curated, but the release leaves these batches out", p.stderr)
+        self.assertIn("  batch_dlc_gamma\tsn00000001\n", p.stderr)
+        self.assertNotIn("batch_dlc_beta", p.stderr)
+
+    def upgraded(self):
+        """A listing where beta's version 2 adds a title the mirrored catalog lacks, and the record
+        beta is served from."""
+        listing = self.write_listing("upgrade.json", titles={"beta": ["sn00000002", "sn00000009"]},
+                                     alpha=1, beta=2, gamma=1)  # fmt: skip
+        served = {"batch": "batch_dlc_beta", "version": 1, "status": "curated",
+                  "source_url": "seeded:" + VERSION, "curated": self.served[1]["curated"]}  # fmt: skip
+        return listing, served
+
+    def report_lines(self):
+        with open(self.report) as f:
+            return f.read().splitlines()
+
+    def test_a_served_batch_stays_served_when_its_newer_version_names_a_title_the_catalog_lacks(self):
+        self.mirror()
+        listing, served = self.upgraded()
+        p = self.curate("--list", listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # The record a release reads is the served one again, so the release keeps the batch.
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        self.assertEqual(self.batches()["batch_dlc_gamma"]["curated"]["version"], 1)
+        self.assertIn("2 batches published", p.stdout)
+        self.assertIn(", 1 curated, 1 kept on the served version\n", p.stdout)
+        kept = "batch_dlc_beta_ver02\tkept-served\tsn00000009"
+        self.assertEqual(self.report_lines(), ["batch_dlc_gamma_ver01\tcurated", kept])
+        self.assertIn("note: these served batches stay on the curation they are served from", p.stderr)
+        self.assertIn("  batch_dlc_beta_ver02\tsn00000009\n", p.stderr)
+        self.assertNotIn("the release leaves these batches out", p.stderr)
+        # The newer version's files stay in the local copy, beside the served version's.
+        self.assertTrue(os.path.isdir(os.path.join(self.curated, "pages", "batch_dlc_beta", "v02")))
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        self.assertEqual(self.report_lines(), ["batch_dlc_gamma_ver01\tcurated", kept])
+        # Once the mirrored catalog has the title, the step curates the newer version and keeps it.
+        with open(os.path.join(self.run_dir, "reference", "catalog", "titles.json"), "w") as f:
+            json.dump([{"lccn": lccn} for lccn in ("sn00000001", "sn00000002", "sn00000009")], f)
+        p = self.curate("--list", listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"]["curated"]["version"], 2)
+        self.assertIn("2 curated, 0 kept on the served version", p.stdout)
+        curated = ["batch_dlc_beta_ver02\tcurated", "batch_dlc_gamma_ver01\tcurated"]
+        self.assertEqual(self.report_lines(), curated)
+
+    def test_a_served_batch_stays_served_when_the_curation_fails_or_is_stopped(self):
+        self.mirror()
+        listing, served = self.upgraded()
+        p = self.curate("--list", listing, STUB_CURATE_FAILS="batch_dlc_gamma", STUB_CURATE_EXIT="3")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("usnm-ingest curate stopped with exit 3", p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        kept = "batch_dlc_beta_ver02\tkept-served\tsn00000009"
+        self.assertEqual(self.report_lines(), ["batch_dlc_gamma_ver01\tfailed", kept])
+        # A step killed after the curation leaves the newer version's record. seed puts the served
+        # one back, and so does a rerun of the step.
+        for step in (["--step", "seed"], ["--step", "curate", "--list", listing]):
+            self.run_dir = os.path.join(self.dir, "stopped-before-" + step[1])
+            self.state = os.path.join(self.run_dir, "state.json")
+            self.report = os.path.join(self.run_dir, "curate-report.tsv")
+            self.mirror()
+            p = self.curate("--list", listing, STUB_CURATE_KILLS="1")
+            self.assertEqual(p.returncode, -9)
+            self.assertEqual(self.batches()["batch_dlc_beta"]["curated"]["version"], 2)
+            p = self.release(*step, STUB_CALLS=self.calls_file)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(self.batches()["batch_dlc_beta"], served)
+            self.assertIn("  batch_dlc_beta_ver02\tsn00000009\n", p.stderr)
+            self.assertIn(kept, self.report_lines())
+
+    def interrupted(self):
+        """A step killed once beta's version 2, which names a title the catalog lacks, is the
+        curation in beta's record. Returns a listing where LoC has since published beta's version
+        3, whose titles the catalog has, and the record beta is served from."""
+        listing, served = self.upgraded()
+        p = self.curate("--list", listing, STUB_CURATE_KILLS="1")
+        self.assertEqual(p.returncode, -9)
+        self.assertEqual(self.batches()["batch_dlc_beta"]["curated"]["version"], 2)
+        return self.write_listing("newer.json", alpha=1, beta=3, gamma=1), served
+
+    def test_a_served_batch_stays_served_when_a_version_after_an_interrupted_one_fails(self):
+        self.mirror()
+        listing, served = self.interrupted()
+        p = self.curate("--list", listing, STUB_CURATE_FAILS="batch_dlc_beta")
+        # The failed version 3 is reported and fails the step. The record's curation was version 2,
+        # which the release would leave out, so the served one is back whatever the record's status.
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("1 of 2 new batches aren't curated", p.stderr)
+        self.assertIn("2 batches published", p.stdout)
+        self.assertIn(", 1 curated, 1 kept on the served version\n", p.stdout)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        kept = "batch_dlc_beta_ver02\tkept-served\tsn00000009"
+        failed = "batch_dlc_beta_ver03\tfailed"
+        self.assertEqual(self.report_lines(), [failed, "batch_dlc_gamma_ver01\tcurated", kept])
+        self.assertIn("  batch_dlc_beta_ver02\tsn00000009\n", p.stderr)
+        self.assertIn("they aren't curated and a release seeded now leaves them out", p.stderr)
+        self.assertIn("  " + failed + "\n", p.stderr)
+        # A rerun queues version 3 again, and curated it is the record's curation.
+        p = self.curate("--list", listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"]["curated"]["version"], 3)
+        curated = ["batch_dlc_beta_ver03\tcurated", "batch_dlc_gamma_ver01\tcurated"]
+        self.assertEqual(self.report_lines(), curated)
+
+    def test_a_served_batch_stays_served_when_a_version_after_an_interrupted_one_stays_queued(self):
+        self.mirror()
+        listing, served = self.interrupted()
+        p = self.curate("--list", listing, STUB_CURATE_LEAVES="batch_dlc_beta")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("1 of 2 new batches aren't curated", p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        kept = "batch_dlc_beta_ver02\tkept-served\tsn00000009"
+        queued = "batch_dlc_beta_ver03\tqueued"
+        self.assertEqual(self.report_lines(), [queued, "batch_dlc_gamma_ver01\tcurated", kept])
+        self.assertIn("  " + queued + "\n", p.stderr)
+
+    def test_seed_and_release_see_a_failed_version_after_an_interrupted_one_when_the_step_stopped(self):
+        self.mirror()
+        listing, served = self.interrupted()
+        # The rerun is killed too, with version 3 failed: no run of the step put the record back.
+        p = self.curate("--list", listing, STUB_CURATE_FAILS="batch_dlc_beta", STUB_CURATE_KILLS="1")
+        self.assertEqual(p.returncode, -9)
+        held = self.batches()["batch_dlc_beta"]
+        self.assertEqual((held["version"], held["status"], held["curated"]["version"]), (3, "failed", 2))
+        # A dry run names it and changes nothing.
+        p = self.curate("--dry-run", "--list", listing)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("would put back the curation they are served from", p.stderr)
+        self.assertIn("  batch_dlc_beta_ver02\tsn00000009\n", p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], held)
+        # The release step reads the state file as it is, so it refuses until seed has run.
+        quickwit = os.path.join(self.dir, "quickwit")
+        with open(quickwit, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(quickwit, 0o755)
+        before = self.calls()
+        p = self.release("--step", "release", "--no-db-holds", STUB_CALLS=self.calls_file,
+                         USNM_QUICKWIT_BIN=quickwit)  # fmt: skip
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("(batch_dlc_beta_ver02): run --step seed first", p.stderr)
+        self.assertEqual(self.calls(), before)
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        self.assertIn("  batch_dlc_beta_ver03\tfailed\n", p.stderr)
+        kept = "batch_dlc_beta_ver02\tkept-served\tsn00000009"
+        self.assertEqual(self.report_lines(), ["batch_dlc_beta_ver03\tfailed", kept])
+        p = self.release("--step", "release", "--no-db-holds", STUB_CALLS=self.calls_file,
+                         USNM_QUICKWIT_BIN=quickwit)  # fmt: skip
+        self.assertNotIn("run --step seed first", p.stderr)
+
+    def build(self):
+        """The release step, with a quickwit to find."""
+        quickwit = os.path.join(self.dir, "quickwit")
+        with open(quickwit, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(quickwit, 0o755)
+        return self.release("--step", "release", "--no-db-holds", STUB_CALLS=self.calls_file,
+                            USNM_QUICKWIT_BIN=quickwit)  # fmt: skip
+
+    def test_release_is_refused_while_the_state_lacks_a_serving_batch(self):
+        self.mirror()
+        listing, served = self.upgraded()
+        # seed-state writes a record at a time. Stopped after the first, it leaves beta out.
+        # Stopped before the first, it leaves no state file.
+        for after, lacks in (("1", "1 of the 2"), ("0", "2 of the 2")):
+            self.run_dir = os.path.join(self.dir, "seeding-stopped-after-" + after)
+            self.state = os.path.join(self.run_dir, "state.json")
+            self.mirror()
+            p = self.curate("--list", listing, STUB_SEED_STOPS_AFTER=after)
+            self.assertNotEqual(p.returncode, 0)
+            if after == "0":
+                os.remove(self.state)
+            else:
+                self.assertEqual(list(self.batches()), ["batch_dlc_alpha"])
+            before = self.calls()
+            p = self.build()
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("has no record for " + lacks + " batches the serving version has", p.stderr)
+            self.assertIn("batch_dlc_beta", p.stderr)
+            self.assertIn("run --step seed first", p.stderr)
+            self.assertEqual(self.calls(), before)
+        # Putting a served record back takes the held one out first. When seed-state then fails,
+        # the state file has neither.
+        self.run_dir = os.path.join(self.dir, "run")
+        self.state = os.path.join(self.run_dir, "state.json")
+        p = self.curate("--list", listing, STUB_CURATE_KILLS="1")
+        self.assertEqual(p.returncode, -9)
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file, STUB_SEED_FAILS="1")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("seed-state could not put the served records back", p.stderr)
+        self.assertNotIn("batch_dlc_beta", self.batches())
+        p = self.build()
+        self.assertEqual(p.returncode, 1)
+        lacks = "has no record for 1 of the 2 batches the serving version has (batch_dlc_beta)"
+        self.assertIn(lacks, p.stderr)
+        # seed writes the record the state lacks, and the release starts.
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        self.assertEqual(self.build().returncode, 0)
+
+    def test_a_release_from_a_sample_isn_t_asked_for_every_serving_batch(self):
+        self.served += [self.batch("batch_dlc_c%03d" % i, 1, "sn00000001") for i in range(60)]
+        self.mirror()
+        p = self.release("--step", "seed", "--sample", "1pct", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.batches()), 1)
+        p = self.build()
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_dry_run_writes_nothing_to_the_raw_store_and_a_real_run_keeps_the_listing_there(self):
+        self.mirror()
+        raw = os.path.join(self.dir, "raw")
+        os.mkdir(raw)
+        # No --list: usnm-ingest asks LoC, and keeps what it fetched in a raw store it is given.
+        p = self.curate("--dry-run", STUB_LOC_LISTING=self.listing, USNM_RAW_URL=raw)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("curate (dry run): 2 batches published", p.stdout)
+        self.assertEqual(os.listdir(raw), [])
+        # A raw store that can't be written doesn't stop a dry run. It stops a real one.
+        unwritable = os.path.join(self.listing, "raw")
+        p = self.curate("--dry-run", STUB_LOC_LISTING=self.listing, USNM_RAW_URL=unwritable)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.curate(STUB_LOC_LISTING=self.listing, USNM_RAW_URL=unwritable)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("or its copy could not be written to the raw store, USNM_RAW_URL", p.stderr)
+        self.assertNotIn("batch_dlc_gamma", self.batches())
+        p = self.curate(STUB_LOC_LISTING=self.listing, USNM_RAW_URL=raw)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(os.listdir(raw), ["listings"])
+
+    def test_it_needs_the_mirror_and_comes_before_seed(self):
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("reference/current.json: run --step mirror first", p.stderr)
+        self.mirror()
+        os.rename(self.run_dir + "/reference/catalog/titles.json", self.dir + "/titles.json")
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("reference/catalog/titles.json: run --step mirror first", p.stderr)
+        self.assertEqual(self.calls(), [])
+        os.rename(self.dir + "/titles.json", self.run_dir + "/reference/catalog/titles.json")
+        p = self.release("--step", "seed", "--sample", "1pct", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        os.remove(self.calls_file)
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("curate comes before seed", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_sample_is_refused_with_it_and_after_it(self):
+        self.mirror()
+        p = self.curate("--list", self.listing, "--sample", "1pct")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--sample: not with --step curate", p.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.curate("--list", self.listing).returncode, 0)
+        os.remove(self.calls_file)
+        p = self.release("--step", "seed", "--sample", "1pct", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--sample: the curate step ran in", p.stderr)
+        self.assertEqual(self.calls(), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_the_local_copy_of_curated_must_be_writable(self):
+        self.mirror()
+        os.chmod(self.curated, 0o555)
+        self.addCleanup(os.chmod, self.curated, 0o755)
+        p = self.curate("--list", self.listing)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("isn't writable", p.stderr)
+        self.assertEqual(self.calls(), [])
+        # A dry run writes nothing there, so it needs no write access.
+        p = self.curate("--list", self.listing, "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_the_runtime_limit_is_passed_to_the_curation(self):
+        self.mirror()
+        p = self.curate("--list", self.listing, USNM_CURATE_MAX_RUNTIME_SECS="soon")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("USNM_CURATE_MAX_RUNTIME_SECS: a number of seconds", p.stderr)
+        p = self.curate("--list", self.listing, USNM_CURATE_MAX_RUNTIME_SECS="3600")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls()[-1][1][-3:], ["curate", "--max-runtime-secs", "3600"])
+
+    def test_the_usage_and_the_step_list_name_it(self):
+        p = self.release("--help")
+        self.assertIn("--step curate [--list PATH_OR_URL] [--dry-run]", p.stderr)
+        self.assertIn("curate   curates the batches LoC published since the serving version", p.stderr)
+        self.assertIn("usnm must be in the himds group.", p.stderr)
+        self.assertNotIn("set -euo pipefail", p.stderr)
+        p = self.release("--step", "nothing")
+        self.assertIn("--step: mirror, curate, seed, release,", p.stderr)
 
 
 if __name__ == "__main__":
