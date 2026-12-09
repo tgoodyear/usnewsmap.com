@@ -515,7 +515,9 @@ class Prune(Ready):
 # in the layout of usnm-state's FileDocs, a JSON array of [container, key, document, etag].
 # enqueue reads its listing from --list, or from STUB_LOC_LISTING where the real one would ask
 # LoC, and fails when there is no such file. Like the real one, it keeps a copy of a listing it
-# asked LoC for in the raw store when USNM_RAW_URL names one. curate fails the batches
+# asked LoC for in the raw store when USNM_RAW_URL names one. seed-state writes every --every th
+# batch from --offset when given them, fails with STUB_SEED_FAILS, and with STUB_SEED_STOPS_AFTER
+# it stops once it has written that many records (a seeding that was killed). curate fails the batches
 # STUB_CURATE_FAILS names, leaves the ones STUB_CURATE_LEAVES names queued (the runtime limit),
 # exits with STUB_CURATE_EXIT, and with STUB_CURATE_KILLS it kills the script that called it once
 # the state is written (a step stopped before it could finish).
@@ -546,13 +548,22 @@ def save():
 
 
 if "seed-state" in args:
+    if os.environ.get("STUB_SEED_FAILS"):
+        sys.exit("Error: seed-state failed")
     version = option("--from-version")
     with open(os.path.join(option("--reference"), version, "batches.json")) as f:
-        for b in json.load(f):
-            record = {"batch": b["batch"], "version": b["curated"]["version"], "status": "curated",
-                      "source_url": "seeded:" + version, "curated": b["curated"]}
-            batches.setdefault(b["batch"], record)
+        listed = sorted(json.load(f), key=lambda b: b["batch"])
+    if "--every" in args:
+        every, offset = int(option("--every")), int(option("--offset"))
+        listed = [b for i, b in enumerate(listed) if i >= offset and (i - offset) % every == 0]
+    stop = int(os.environ.get("STUB_SEED_STOPS_AFTER", len(listed)))
+    for b in listed[:stop]:
+        record = {"batch": b["batch"], "version": b["curated"]["version"], "status": "curated",
+                  "source_url": "seeded:" + version, "curated": b["curated"]}
+        batches.setdefault(b["batch"], record)
     save()
+    if stop < len(listed):
+        sys.exit("Error: seed-state stopped")
 elif "enqueue" in args:
     listing = option("--list") or os.environ.get("STUB_LOC_LISTING", "")
     if not os.path.exists(listing):
@@ -920,6 +931,66 @@ class Curate(ReleaseScript):
         p = self.release("--step", "release", "--no-db-holds", STUB_CALLS=self.calls_file,
                          USNM_QUICKWIT_BIN=quickwit)  # fmt: skip
         self.assertNotIn("run --step seed first", p.stderr)
+
+    def build(self):
+        """The release step, with a quickwit to find."""
+        quickwit = os.path.join(self.dir, "quickwit")
+        with open(quickwit, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(quickwit, 0o755)
+        return self.release("--step", "release", "--no-db-holds", STUB_CALLS=self.calls_file,
+                            USNM_QUICKWIT_BIN=quickwit)  # fmt: skip
+
+    def test_release_is_refused_while_the_state_lacks_a_serving_batch(self):
+        self.mirror()
+        listing, served = self.upgraded()
+        # seed-state writes a record at a time. Stopped after the first, it leaves beta out.
+        # Stopped before the first, it leaves no state file.
+        for after, lacks in (("1", "1 of the 2"), ("0", "2 of the 2")):
+            self.run_dir = os.path.join(self.dir, "seeding-stopped-after-" + after)
+            self.state = os.path.join(self.run_dir, "state.json")
+            self.mirror()
+            p = self.curate("--list", listing, STUB_SEED_STOPS_AFTER=after)
+            self.assertNotEqual(p.returncode, 0)
+            if after == "0":
+                os.remove(self.state)
+            else:
+                self.assertEqual(list(self.batches()), ["batch_dlc_alpha"])
+            before = self.calls()
+            p = self.build()
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("has no record for " + lacks + " batches the serving version has", p.stderr)
+            self.assertIn("batch_dlc_beta", p.stderr)
+            self.assertIn("run --step seed first", p.stderr)
+            self.assertEqual(self.calls(), before)
+        # Putting a served record back takes the held one out first. When seed-state then fails,
+        # the state file has neither.
+        self.run_dir = os.path.join(self.dir, "run")
+        self.state = os.path.join(self.run_dir, "state.json")
+        p = self.curate("--list", listing, STUB_CURATE_KILLS="1")
+        self.assertEqual(p.returncode, -9)
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file, STUB_SEED_FAILS="1")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("seed-state could not put the served records back", p.stderr)
+        self.assertNotIn("batch_dlc_beta", self.batches())
+        p = self.build()
+        self.assertEqual(p.returncode, 1)
+        lacks = "has no record for 1 of the 2 batches the serving version has (batch_dlc_beta)"
+        self.assertIn(lacks, p.stderr)
+        # seed writes the record the state lacks, and the release starts.
+        p = self.release("--step", "seed", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.batches()["batch_dlc_beta"], served)
+        self.assertEqual(self.build().returncode, 0)
+
+    def test_a_release_from_a_sample_isn_t_asked_for_every_serving_batch(self):
+        self.served += [self.batch("batch_dlc_c%03d" % i, 1, "sn00000001") for i in range(60)]
+        self.mirror()
+        p = self.release("--step", "seed", "--sample", "1pct", STUB_CALLS=self.calls_file)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.batches()), 1)
+        p = self.build()
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_a_dry_run_writes_nothing_to_the_raw_store_and_a_real_run_keeps_the_listing_there(self):
         self.mirror()

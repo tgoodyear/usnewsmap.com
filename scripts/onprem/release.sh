@@ -45,10 +45,11 @@
 #          not curated, and is queued again by a later run of the step.
 #          seed does the same for a run of this step that was stopped, a
 #          dry run names such a record and leaves it, and release refuses
-#          to start while the state holds one. The batches and their state
-#          are also in DIR/curate-report.tsv. USNM_CURATED must be writable
-#          for this step, and the new files are in that copy only, not in
-#          the lake.
+#          to start while the state holds one, or lacks the record of a
+#          serving batch (a seeding that was stopped: seed writes it). The
+#          batches and their state are also in DIR/curate-report.tsv.
+#          USNM_CURATED must be writable for this step, and the new files
+#          are in that copy only, not in the lake.
 #          USNM_CURATE_MAX_RUNTIME_SECS (optional) stops curation claiming
 #          batches after that many seconds. USNM_RAW_URL, if the environment
 #          has it, is usnm-ingest's raw store: the step then keeps there a
@@ -131,7 +132,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,130s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,131s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -241,6 +242,21 @@ held_served() {
         else "\t" end) as $pending
     | "\($b)\t\($b)\($v)\t\($lacks | join(","))\t\($pending)"' "$state" \
     || die "could not read $state, $TITLES or $served"
+}
+# unseeded STATE VERSION prints the served batches STATE has no record for, all of them when
+# there is no such file. seed-state writes the records one at a time, so one that was stopped
+# leaves the file short of them, and so does keep_served when its seed-state fails.
+unseeded() {
+  local state=$1 served=$RUN/reference/$2/batches.json
+  [ -s "$served" ] || die "no $served: run --step mirror first"
+  if [ ! -e "$state" ]; then
+    jq -r '.[].batch' "$served" || die "could not read $served"
+    return 0
+  fi
+  jq -r --slurpfile served "$served" '
+    ([.[] | select(.[0] == "batches") | {key: .[2].batch, value: true}] | from_entries) as $have
+    | $served[0][] | .batch | select(. as $b | $have | has($b) | not)' "$state" \
+    || die "could not read $state or $served"
 }
 # not_curated HELD prints the versions held_served found queued or failed, each with its status.
 not_curated() { awk -F '\t' '$4 != "" { print $4 "\t" $5 }' <<< "$1"; }
@@ -412,9 +428,18 @@ case "$STEP" in
       seed-state --from-version "$(serving)" --reserve-from "$LAKE_URL/reference" "${every[@]}"
     ;;
   release)
-    if [ -e "$CURATE_REPORT" ] && [ -e "$RUN/state.json" ]; then
-      # seed puts these back. A release started without it, after a curate step that was stopped,
-      # would leave the batches out.
+    if [ -e "$CURATE_REPORT" ]; then
+      # The curate step ran here, so the state file is to hold every serving batch (seed refuses
+      # a sample after it). seed writes the records it lacks and puts back the ones held. A
+      # release started without it, after a seeding or a curate step that was stopped, would
+      # leave those batches out.
+      missing=$(unseeded "$RUN/state.json" "$(serving)")
+      if [ -n "$missing" ]; then
+        n=$(awk 'END { print NR }' <<< "$missing")
+        more=""
+        [ "$n" -le 5 ] || more=" and more"
+        die "$RUN/state.json has no record for $n of the $(jq length "$RUN/reference/$(serving)/batches.json") batches the serving version has ($(head -n 5 <<< "$missing" | paste -s -d ' ')$more): run --step seed first, which writes them"
+      fi
       held=$(held_served "$RUN/state.json" "$(serving)")
       [ -z "$held" ] || die "$RUN/state.json holds a curation the release would leave out for served batches ($(cut -f2 <<< "$held" | paste -s -d ' ')): run --step seed first, which puts back the curation they are served from"
     fi
