@@ -34,11 +34,22 @@
 #          release leaves such a batch out, and keeps the served version of
 #          a batch whose newer version isn't curated. A curated batch that
 #          names a title the mirrored catalog lacks is listed: the release
-#          leaves it out until the lake's catalog has the title. The batches
-#          and their state are also in DIR/curate-report.tsv. USNM_CURATED
-#          must be writable for this step, and the new files are in that copy
-#          only, not in the lake. USNM_CURATE_MAX_RUNTIME_SECS (optional)
-#          stops curation claiming batches after that many seconds.
+#          leaves it out until the lake's catalog has the title. A served
+#          batch is never lost that way: when its newer version names such a
+#          title, the step puts back the record it is served from
+#          (kept-served in the report), and a later run of the step curates
+#          the newer version again. seed does the same for a run of this step
+#          that was stopped. The batches and their state are also in
+#          DIR/curate-report.tsv. USNM_CURATED must be writable for this
+#          step, and the new files are in that copy only, not in the lake.
+#          USNM_CURATE_MAX_RUNTIME_SECS (optional) stops curation claiming
+#          batches after that many seconds. USNM_RAW_URL, if the environment
+#          has it, is usnm-ingest's raw store: the step then keeps there a
+#          copy of a listing fetched over https and each archive it
+#          downloads, and reads an archive it holds from there, not from
+#          LoC. A store it can't write stops the step at the listing. Prod
+#          keeps no raw store, so leave it unset or name a local directory.
+#          A dry run ignores it, and writes nothing but its scratch state.
 # seed     writes DIR/state.json's batch records from the serving version's
 #          batch list (--sample 1pct: every 100th batch from the 40th), and
 #          reserves the version names the lake has for today and the next
@@ -113,7 +124,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,112s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,123s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -197,6 +208,42 @@ listed_batches() {
     | (if .status == "curated" and .curated.version == .version then "curated" else .status end) as $status
     | "\(.batch)_ver\($v)\t\($status)"' "$1"
 }
+TITLES=$RUN/reference/catalog/titles.json
+# keep_served STATE VERSION puts a served batch back on the record it is served from when its
+# newer version is curated and names a title the mirrored catalog lacks. A release reads only a
+# record's `curated` and leaves out a batch with such a title, so the served pages would go with
+# the newer version's. The record is taken out of the state file and seed-state writes the served
+# one again (the served files are still there: a version is curated under its own path). Prints
+# the batches: the name with the newer version, a tab, kept-served, a tab, the LCCNs.
+keep_served() {
+  local state=$1 version=$2 served=$RUN/reference/$2/batches.json kept
+  [ -s "$TITLES" ] || die "no $TITLES: run --step mirror first"
+  [ -s "$served" ] || die "no $served: run --step mirror first"
+  kept=$(jq -r --slurpfile titles "$TITLES" --slurpfile served "$served" '
+    ($titles[0] | map(.lccn)) as $have
+    | ($served[0] | map(.batch)) as $served
+    | .[] | select(.[0] == "batches") | .[2]
+    | select((.source_url // "") | startswith("seeded:") | not)
+    | select(.status == "curated" and .curated.version == .version)
+    | select(.batch as $b | any($served[]; . == $b))
+    | ((.curated.lccns // []) - $have) as $lacks
+    | select($lacks | length > 0)
+    | (.version | tostring | if length < 2 then "0" + . else . end) as $v
+    | "\(.batch)_ver\($v)\tkept-served\t\($lacks | join(","))"' "$state") \
+    || die "could not read $state, $TITLES or $served"
+  [ -n "$kept" ] || return 0
+  jq --arg kept "$kept" '
+    ($kept | split("\n") | map(split("\t")[0] | sub("_ver[0-9]+$"; ""))) as $names
+    | map(select((.[0] == "batches" and (.[2].batch as $b | any($names[]; . == $b))) | not))' "$state" > "$state.tmp" \
+    || die "could not rewrite $state"
+  mv "$state.tmp" "$state" || die "could not rewrite $state"
+  "$INGEST" --state-file "$state" --curated "$CURATED" --reference "$RUN/reference" \
+    seed-state --from-version "$version" >&2 \
+    || die "seed-state could not put the served records back in $state: run --step curate again before --step seed"
+  echo "note: these served batches stay on the version they are served from. The newer version is curated, but it names titles the mirrored catalog lacks, and the release would leave the whole batch out (the newer version, then the LCCNs):" >&2
+  awk -F '\t' '{ print "  " $1 "\t" $3 }' <<< "$kept" >&2
+  printf '%s\n' "$kept"
+}
 # What release and finish share: the writer's environment (the E4
 # profile's tuning, infra/modules/ingestjobs.bicep, so a run here compares
 # with the Azure ones), the #283 settings and the writer's data. A finish
@@ -236,6 +283,7 @@ case "$STEP" in
     [ -s "$RUN/reference/current.json" ] || die "no $RUN/reference/current.json: run --step mirror first"
     version=$(serving)
     [ -n "$version" ] && [ "$version" != null ] || die "$RUN/reference/current.json names no index_version"
+    [ -s "$TITLES" ] || die "no $TITLES: run --step mirror first"
     list=()
     if [ -n "$LIST" ]; then
       [[ $LIST == https://* ]] || [ -r "$LIST" ] || die "--list: no readable file $LIST (a saved copy of LoC's batch listing, or an https URL)"
@@ -247,6 +295,8 @@ case "$STEP" in
       trap 'rm -f "$state"' EXIT
       rm -f "$state"
       [ ! -e "$RUN/state.json" ] || cp "$RUN/state.json" "$state"
+      # With a raw store usnm-ingest keeps a copy of a listing it fetches, which a dry run must not.
+      unset USNM_RAW_URL
     else
       # A state file from seed alone may hold a sample, which seeding every batch here would undo.
       [ ! -e "$state" ] || [ -e "$CURATE_REPORT" ] || die "$state exists and the curate step didn't write it: curate comes before seed, in a run directory of its own (mirror into a new one)"
@@ -259,8 +309,10 @@ case "$STEP" in
     # The serving version's records go in first, so a batch whose newer version fails or stays
     # queued keeps the curation it is served from (enqueue keeps `curated` on a new version).
     "${ingest[@]}" seed-state --from-version "$version"
+    raw=""
+    [ -z "${USNM_RAW_URL:-}" ] || raw=" (or its copy could not be written to the raw store, USNM_RAW_URL)"
     "${ingest[@]}" enqueue ${list[@]+"${list[@]}"} \
-      || die "the batch listing (${LIST:-LoC's own, usnm-ingest's default}) could not be read or queued from, so nothing was curated: rerun the step, or give a saved copy of the listing with --list"
+      || die "the batch listing (${LIST:-LoC's own, usnm-ingest's default}) could not be read or queued from$raw, so nothing was curated: rerun the step, or give a saved copy of the listing with --list"
     new=$(listed_batches "$state")
     total=$(awk 'NF { n++ } END { print n + 0 }' <<< "$new")
     left=$(awk -F '\t' 'NF && $2 != "curated" { n++ } END { print n + 0 }' <<< "$new")
@@ -269,35 +321,48 @@ case "$STEP" in
       [ "$left" -eq 0 ] || awk -F '\t' '$2 != "curated" { print "  " $1 }' <<< "$new"
       exit 0
     fi
+    stopped=0
     if [ "$left" -gt 0 ]; then
       runtime=()
       [ -z "$CURATE_MAX_RUNTIME" ] || runtime=(--max-runtime-secs "$CURATE_MAX_RUNTIME")
-      "${ingest[@]}" curate ${runtime[@]+"${runtime[@]}"}
-      new=$(listed_batches "$state")
-      left=$(awk -F '\t' 'NF && $2 != "curated" { n++ } END { print n + 0 }' <<< "$new")
+      "${ingest[@]}" curate ${runtime[@]+"${runtime[@]}"} || stopped=$?
     fi
-    if [ "$total" -eq 0 ]; then : > "$CURATE_REPORT"; else printf '%s\n' "$new" > "$CURATE_REPORT"; fi
-    echo "curate: $total batches published since $version, $((total - left)) curated"
+    # Whatever the curation's end, and with nothing queued too (an earlier run may have been
+    # stopped): no served batch is left on a version the release would leave out.
+    kept=$(keep_served "$state" "$version")
+    new=$(listed_batches "$state")
+    left=$(awk -F '\t' 'NF && $2 != "curated" { n++ } END { print n + 0 }' <<< "$new")
+    printf '%s\n' "$new" "$kept" | awk 'NF' > "$CURATE_REPORT"
+    total=$(awk 'END { print NR }' "$CURATE_REPORT")
+    nkept=$(awk 'NF { n++ } END { print n + 0 }' <<< "$kept")
+    echo "curate: $total batches published since $version, $((total - left - nkept)) curated, $nkept kept on the served version"
     [ "$total" -eq 0 ] || sed 's/^/  /' "$CURATE_REPORT"
-    titles=$RUN/reference/catalog/titles.json
-    if [ -s "$titles" ]; then
-      waiting=$(jq -r --slurpfile titles "$titles" '
-        ($titles[0] | map(.lccn)) as $have
-        | .[] | select(.[0] == "batches") | .[2]
-        | select((.source_url // "") | startswith("seeded:") | not)
-        | select(.status == "curated" and .curated.version == .version)
-        | ((.curated.lccns // []) - $have) as $lacks
-        | select($lacks | length > 0)
-        | "  \(.batch)\t\($lacks | join(","))"' "$state")
-      if [ -n "$waiting" ]; then
-        echo "note: curated, but the release leaves these batches out until the lake's catalog has their titles (the LCCNs the mirrored catalog lacks):" >&2
-        echo "$waiting" >&2
-      fi
+    waiting=$(jq -r --slurpfile titles "$TITLES" '
+      ($titles[0] | map(.lccn)) as $have
+      | .[] | select(.[0] == "batches") | .[2]
+      | select((.source_url // "") | startswith("seeded:") | not)
+      | select(.status == "curated" and .curated.version == .version)
+      | ((.curated.lccns // []) - $have) as $lacks
+      | select($lacks | length > 0)
+      | "  \(.batch)\t\($lacks | join(","))"' "$state")
+    if [ -n "$waiting" ]; then
+      echo "note: curated, but the release leaves these batches out until the lake's catalog has their titles (the LCCNs the mirrored catalog lacks):" >&2
+      echo "$waiting" >&2
     fi
+    [ "$stopped" -eq 0 ] || die "usnm-ingest curate stopped with exit $stopped (its log says why): rerun the step to continue"
     [ "$left" -eq 0 ] || die "$left of $total new batches aren't curated (listed above, usnm-ingest's log says why): rerun the step to continue. A release seeded now leaves them out"
     ;;
   seed)
     [ -z "$SAMPLE" ] || [ ! -e "$CURATE_REPORT" ] || die "--sample: the curate step ran in $RUN, so its state holds every serving batch: seed a sample in a new run directory, without the curate step"
+    if [ -e "$CURATE_REPORT" ] && [ -e "$RUN/state.json" ]; then
+      # The curate step does this itself. A run of it that was stopped may not have.
+      kept=$(keep_served "$RUN/state.json" "$(serving)")
+      if [ -n "$kept" ]; then
+        { awk -F '\t' 'NR == FNR { k[$1]; next } !($1 in k)' <(printf '%s\n' "$kept") "$CURATE_REPORT"
+          printf '%s\n' "$kept"; } > "$CURATE_REPORT.tmp"
+        mv "$CURATE_REPORT.tmp" "$CURATE_REPORT"
+      fi
+    fi
     every=()
     [ "$SAMPLE" != 1pct ] || every=(--every 100 --offset 39)
     "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
