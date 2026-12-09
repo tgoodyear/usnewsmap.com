@@ -71,9 +71,9 @@ export default function PrivacyPage() {
           local storage. It is not made from anything about you or your device, and it is not tied to a name or an
           account. The site uses it to count how many different browsers marked a word. Every mark from this browser
           carries the same key, so the marks from one browser can be linked to each other through it. To reset it, clear
-          the site's data in your browser's settings. Your next mark then gets a new key with no link to the old one.
-          If your browser sends Do Not Track or Global Privacy Control, or can't keep the key, your mark is sent without
-          a key, and the server drops any key that arrives with either signal. Marks made before the key was added have
+          the site's data in your browser's settings. Your next mark then gets a new key with no link to the old one. If
+          your browser sends Do Not Track or Global Privacy Control, or can't keep the key, your mark is sent without a
+          key, and the server drops any key that arrives with either signal. Marks made before the key was added have
           none.
         </p>
         <p>
@@ -168,9 +168,9 @@ export default function PrivacyPage() {
         <p>
           Microsoft Azure processes and stores the site's reports in its East US 2 region (Virginia, United States).
           Page views, request records and the server's error reports are deleted after 90 days, and its other logs after
-          30 days. The search words and the word marks described above, with their keys, are kept indefinitely. The on-prem servers also keep
-          published search data, response caches, stored word marks and operational service journals; Cloudflare's
-          records are separate as described above.
+          30 days. The search words and the word marks described above, with their keys, are kept indefinitely. The
+          on-prem servers also keep published search data, response caches, stored word marks and operational service
+          journals; Cloudflare's records are separate as described above.
         </p>
 
         <h2>Legal basis</h2>

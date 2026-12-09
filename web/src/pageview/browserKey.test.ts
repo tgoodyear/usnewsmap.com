@@ -22,7 +22,7 @@ function memory(initial: Record<string, string> = {}) {
 describe("browserKey (#2044)", () => {
   it("makes 32 lowercase hex digits from the browser's random source and keeps them", () => {
     const storage = memory();
-    const random = vi.fn((bytes: Uint8Array) => bytes.map((_, i) => i * 17));
+    const random = vi.fn((bytes: Uint8Array) => bytes.set(Array.from(bytes, (_, i) => i * 17)));
     const key = browserKey({ storage, random });
     expect(key).toBe("00112233445566778899aabbccddeeff");
     expect(random).toHaveBeenCalledTimes(1);
@@ -64,7 +64,7 @@ describe("browserKey (#2044)", () => {
       { nav: { globalPrivacyControl: true } },
     ]) {
       const storage = memory();
-      const random = vi.fn((bytes: Uint8Array) => bytes);
+      const random = vi.fn((bytes: Uint8Array) => void bytes.fill(1));
       expect(browserKey({ ...deps, storage, random })).toBeUndefined();
       expect(random).not.toHaveBeenCalled();
       expect(storage.kept.size).toBe(0);

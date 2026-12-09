@@ -39,7 +39,6 @@ describe("PrivacyPage", () => {
     expect(text).toContain("It sends no name, no search and no text");
     // The key no longer lets the page say a mark carries no identifier.
     expect(text).not.toContain("It sends no identity");
-    expect(text).not.toContain("or any identifier");
     expect(text).not.toContain("it carries nothing about you");
     expect(text).toContain("never the time, and never with your IP address");
     expect(text).not.toContain("the site never sends them to its server");

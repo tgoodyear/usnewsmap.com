@@ -140,7 +140,11 @@ fn parse(bytes: &[u8]) -> Result<Mark, ApiError> {
             "word_id must be {stamp}:{block}:{line}:{word}, as the layout gives it",
         ));
     }
-    if body.browser_key.as_deref().is_some_and(|k| !browser_key_ok(k)) {
+    if body
+        .browser_key
+        .as_deref()
+        .is_some_and(|k| !browser_key_ok(k))
+    {
         return Err(bad(
             "browser_key must be exactly 32 lowercase hex digits; leave it out to send none",
         ));

@@ -167,9 +167,7 @@ async fn a_browser_key_is_stored_with_its_mark_and_a_mark_without_one_is_stored_
     assert_eq!(
         lines,
         vec![
-            format!(
-                r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"right"}}"#
-            ),
+            format!(r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"right"}}"#),
             format!(
                 r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"wrong","browser_key":"{KEY}"}}"#
             ),
@@ -389,8 +387,7 @@ async fn do_not_track_does_not_stop_an_explicit_mark_but_drops_its_browser_key()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     rows.sort_by_key(|r| r["word_id"].as_str().unwrap().to_owned());
-    let plain =
-        |i: u32| json!({"v": 1, "doc_id": DOC, "word_id": format!("20261101T120000Z:0:1:{i}"), "verdict": "wrong"});
+    let plain = |i: u32| json!({"v": 1, "doc_id": DOC, "word_id": format!("20261101T120000Z:0:1:{i}"), "verdict": "wrong"});
     let mut kept = plain(3);
     kept["browser_key"] = json!(KEY);
     assert_eq!(rows, vec![plain(0), plain(1), plain(2), kept]);

@@ -15,7 +15,8 @@ type Deps = {
   nav?: Parameters<typeof optedOut>[0];
   win?: { doNotTrack?: string | null };
   storage?: Pick<Storage, "getItem" | "setItem">;
-  random?: (bytes: Uint8Array) => Uint8Array;
+  /** Fills `bytes` with random values, as `crypto.getRandomValues` does. */
+  random?: (bytes: Uint8Array) => void;
 };
 
 /**
@@ -32,8 +33,10 @@ export function browserKey(deps: Deps = {}): string | undefined {
     const storage = deps.storage ?? window.localStorage;
     const kept = storage.getItem(KEY);
     if (kept !== null && SHAPE.test(kept)) return kept;
-    const random = deps.random ?? ((bytes: Uint8Array) => crypto.getRandomValues(bytes));
-    const key = Array.from(random(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const bytes = new Uint8Array(16);
+    if (deps.random) deps.random(bytes);
+    else crypto.getRandomValues(bytes);
+    const key = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
     if (!SHAPE.test(key)) return undefined;
     storage.setItem(KEY, key);
     return storage.getItem(KEY) === key ? key : undefined;
