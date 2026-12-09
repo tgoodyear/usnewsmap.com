@@ -87,6 +87,20 @@ class Page(unittest.TestCase):
         self.assertEqual([(m["line"], m["median"]) for m in merged], [("l5", 40)])
         self.assertEqual(unused, {"l3": "crowded", "l4": "no words"})
 
+    def test_a_line_of_specks_is_unread(self):
+        """Words whose median height is under a quarter of the GT line box's height: the engine boxed specks."""
+        self.assertFalse(rz.unread(40, [word("a", [0, 0, 50, 10])]))  # exactly a quarter is enough
+        self.assertTrue(rz.unread(40, [word("a", [0, 0, 50, 9])]))
+        self.assertFalse(rz.unread(87, [word("m", [0, 0, 2, 3]), word("Landes", [9, 0, 90, 60]), word("im", [120, 0, 30, 50])]))
+        self.assertTrue(rz.unread(87, [word("m", [0, 0, 2, 3]), word("alei", [9, 0, 7, 8]), word("im", [120, 0, 30, 50])]))
+        specks = [word("m", [10, 420, 2, 3]), word("alei", [200, 425, 7, 8])]
+        usable, _, unused = rz.page_lines(self.lines, self.words + specks, "seed", "1857_114_0453")
+        self.assertEqual(unused, {"l3": "crowded", "l4": "unread"})
+        self.assertEqual([ln["id"] for ln, _ in usable], ["l0"])
+        # a line that is crowded and unread keeps the reason "crowded"
+        specks = [word("m", [10, 420, 7, 8]), word("alei", [12, 425, 7, 8])]
+        self.assertEqual(rz.page_lines(self.lines, self.words + specks, "seed", "1857_114_0453")[2], {"l3": "crowded", "l4": "crowded"})
+
     def test_order_is_by_seed(self):
         lines = [line(i, [0, 100 * i, 600, 40]) for i in range(6)]
         words = [word(f"w{i}", [10, 100 * i + 2, 80, 36]) for i in range(6)]
@@ -175,27 +189,30 @@ class Tool(unittest.TestCase):
     @unittest.skipUnless(Image, "Pillow not installed")
     def test_build_and_picks(self):
         with tempfile.TemporaryDirectory() as d:
-            for sub in ("gt", "img", "out/alto", "again/alto", "reuse/alto", "short/alto"):
+            for sub in ("gt", "img", "out/alto", "again/alto", "reuse/alto", "short/alto", "gone/alto"):
                 os.makedirs(os.path.join(d, sub))
             with open(os.path.join(d, "gpu.txt"), "w", encoding="utf-8") as f:
                 f.write("reichsanzeiger/1860_001_0003\nother/1857_114_0453\n")
-            texts = {"l0": "eins zwei drei", "l1": "vier fünf sechs", "l2": "sieben acht neun", "l3": "zehn elf zwölf", "l4": "und so weiter"}
+            texts = {"l0": "eins zwei drei", "l1": "vier fünf sechs", "l2": "sieben acht neun", "l3": "zehn elf zwölf", "l4": "und so weiter",
+                     "l5": "noch ein Satz"}
             for stem in ("1857_114_0453", "1859_020_0081", "1860_001_0003", "1930_001_0001"):
                 with open(os.path.join(d, "gt", stem + ".xml"), "w", encoding="utf-8") as f:
                     f.write(page_xml([(i, [100, 200 + 60 * k, 800, 40], t) for k, (i, t) in enumerate(texts.items())]))
                 Image.new("L", (1000, 1400), 255).save(os.path.join(d, "img", stem + ".jpg"))
-            # every line gets three words side by side, but on the first page l2 gets two that overlap sideways
+            # every line gets three words side by side, but on the first page l2 gets two that overlap sideways, and l5 gets
+            # three specks, 8 pixels high on a 40-pixel line
             for stem in ("1857_114_0453", "1859_020_0081"):
                 words = []
                 for k, t in enumerate(texts.values()):
                     crowd = stem == "1857_114_0453" and k == 2
-                    words += [(w, [110 + (60 if crowd else 250) * j, 203 + 60 * k, 200, 34]) for j, w in enumerate(t.split())]
-                for out in ("out", "again", "reuse", "short"):
+                    words += [(w, [110 + 250 * j, 520, 7, 8] if k == 5 else [110 + (60 if crowd else 250) * j, 203 + 60 * k, 200, 34])
+                              for j, w in enumerate(t.split())]
+                for out in ("out", "again", "reuse", "short") + (("gone",) if stem == "1857_114_0453" else ()):
                     with open(os.path.join(d, out, "alto", stem + ".xml"), "w", encoding="utf-8") as f:
                         f.write(alto_xml(words))
             p = self.build(d, os.path.join(d, "out"))
             self.assertIn("2 non-GPU-study pages in 1850-1920", p.stderr)
-            self.assertIn("3 lines from 2 pages (2 pages with a usable line); 0 merged GT lines and 1 crowded lines left out", p.stderr)
+            self.assertIn("3 lines from 2 pages (2 pages with a usable line); 0 merged GT lines, 1 crowded lines and 2 unread lines left out", p.stderr)
             with open(os.path.join(d, "out", "lines.jsonl"), encoding="utf-8") as f:
                 rows = [json.loads(r) for r in f]
             self.assertEqual(len(rows), 3)
@@ -211,19 +228,20 @@ class Tool(unittest.TestCase):
                 picks = f.read().splitlines()
             self.assertEqual(picks[0], "page\tline\trank\tours_words\tgt_words")
             self.assertEqual([p.split("\t")[0] + "_" + p.split("\t")[1] for p in picks[1:]], [r["id"] for r in rows])
-            # a second build from the first one's picks, with the crowded line added as a pick the rules no longer allow
+            # a second build from the first one's picks, with the crowded line and a line of specks added as picks the rules
+            # no longer allow
             with open(os.path.join(d, "picks.tsv"), "w", encoding="utf-8") as f:
-                f.write("\n".join(picks[:2] + ["1857_114_0453\tl2\t9\t3\t3"] + picks[2:]) + "\n")
+                f.write("\n".join(picks[:2] + ["1857_114_0453\tl2\t9\t3\t3"] + picks[2:] + ["1859_020_0081\tl5\t9\t3\t3"]) + "\n")
             p = self.build(d, os.path.join(d, "again"), ["--picks", os.path.join(d, "picks.tsv"), "--lines", "1"])
-            self.assertIn("1 earlier picks no longer usable", p.stderr)
+            self.assertIn("2 earlier picks no longer usable", p.stderr)
             with open(os.path.join(d, "again", "lines.jsonl"), encoding="utf-8") as f:
                 self.assertEqual([json.loads(r) for r in f], rows)
             with open(os.path.join(d, "again", "dropped-picks.tsv"), encoding="utf-8") as f:
-                self.assertEqual(f.read().splitlines(), ["page\tline\treason", "1857_114_0453\tl2\tcrowded"])
+                self.assertEqual(f.read().splitlines(), ["page\tline\treason", "1857_114_0453\tl2\tcrowded", "1859_020_0081\tl5\tunread"])
             # a third build with no page images: the first build's line images are taken byte for byte
             picks_arg = ["--picks", os.path.join(d, "picks.tsv"), "--line-images", os.path.join(d, "out")]
             p = self.build(d, os.path.join(d, "reuse"), picks_arg, images=False)
-            self.assertIn("1 earlier picks no longer usable; 3 line images taken from the earlier build", p.stderr)
+            self.assertIn("2 earlier picks no longer usable; 3 line images taken from the earlier build", p.stderr)
             with open(os.path.join(d, "reuse", "lines.jsonl"), encoding="utf-8") as f:
                 self.assertEqual([json.loads(r) for r in f], rows)
             for r in rows:
@@ -237,6 +255,12 @@ class Tool(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(d, "short", "lines.jsonl")))
             p = self.build(d, os.path.join(d, "short"), ["--line-images", os.path.join(d, "out")], images=False, check=False)
             self.assertIn("--line-images needs --picks", p.stderr)
+            # a picked line on a page this build did not read (no page image, no kept ALTO) stops the build
+            p = self.build(d, os.path.join(d, "gone"), picks_arg, images=False, check=False)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("1859_020_0081: no image", p.stderr)
+            self.assertRegex(p.stderr, r"1859_020_0081: line l\d is picked, but this build did not read the page")
+            self.assertFalse(os.path.exists(os.path.join(d, "gone", "lines.jsonl")))
 
 
 if __name__ == "__main__":

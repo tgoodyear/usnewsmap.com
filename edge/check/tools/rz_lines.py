@@ -12,12 +12,16 @@ was in its box. GT line boxes are loose, so a line also got words of the printed
 became tasks whose crop showed another line.
 
 A page's usable lines are its TextLines with at least --min-words words, at least 90% Latin-script letters, not merged
-(merged_lines.py rule on the GT line boxes), with frak2021 words, and with no two of those words overlapping sideways
-by more than OVERLAP_TOL of the narrower one (crowded): such a line still holds words of two printed lines, and it is
-not used at all. Usable lines are ordered by md5(seed||stem||line id). Lines are taken in rounds until --lines: round k
+(merged_lines.py rule on the GT line boxes), with frak2021 words, with no two of those words overlapping sideways
+by more than OVERLAP_TOL of the narrower one (crowded: such a line still holds words of two printed lines), and with
+words whose median height is at least MIN_WORD_HEIGHT of the GT line box's height (unread otherwise: frak2021 boxed
+specks there, not the line's words, and a speck's text would be paired with a reference word). A crowded or unread line
+is not used at all. Usable lines are ordered by md5(seed||stem||line id). Lines are taken in rounds until --lines: round k
 takes every page's k-th usable line, pages in their md5 order (so round 1 is one line per page). With --picks (an earlier
 build's picks.tsv) the lines are that build's lines in its order instead, and a pick that is no longer usable is left
-out and written to OUT/dropped-picks.tsv with the reason.
+out and written to OUT/dropped-picks.tsv with the reason. A pick whose page this build did not read (no page image and
+no kept ALTO, a failed engine run, or a page outside the selection) stops the build: its line would be missing from the
+set without the rules having left it out.
 
 Reading a is frak2021 (it has the word boxes build_tasks.py needs), reading b is the GT line (`a_is` tesseract, `b_is`
 reference per line). A line image is the GT line box with LINE_PAD of its height on every side; the row's `line_box` is
@@ -43,6 +47,7 @@ import os
 import re
 import shlex
 import shutil
+import statistics
 import subprocess
 import sys
 import unicodedata
@@ -53,6 +58,7 @@ import merged_lines  # noqa: E402
 
 MIN_OVERLAP = 0.5  # a word goes to a GT line only when the line's box covers at least this much of the word's height
 OVERLAP_TOL = 0.2  # a line is not used when two of its words overlap sideways by more than this much of the narrower one
+MIN_WORD_HEIGHT = 0.25  # a line is not used when its words' median height is under this much of the GT line box's height
 BAND = 100  # assign_words looks up lines by rows of this many pixels
 LINE_PAD = 0.15  # a line image is the GT line box and this much of its height on every side
 
@@ -139,10 +145,16 @@ def crowded(words: list, tol: float = OVERLAP_TOL) -> bool:
     return False
 
 
+def unread(line_height: float, words: list, min_height: float = MIN_WORD_HEIGHT) -> bool:
+    """True when the median height of the words is under `min_height` of the GT line box's height: the engine boxed
+    specks on the line, not its words."""
+    return statistics.median(wd["box"][3] for wd in words) < min_height * line_height
+
+
 def page_lines(lines: list, words: list, seed: str, stem: str, min_words: int = 3) -> tuple:
     """(usable, merged, unused) for one page. usable: [(GT line, its frak2021 words)] in md5(seed||stem||line id) order.
-    merged: the lines the merged-line rule leaves out. unused: {line id: "no words" or "crowded"} for the other lines
-    that pass the text rules."""
+    merged: the lines the merged-line rule leaves out. unused: {line id: "no words", "crowded" or "unread"} for the
+    other lines that pass the text rules (a line that is crowded and unread is "crowded")."""
     median = merged_lines.page_median([ln["box"][3] for ln in lines])
     assigned = assign_words(lines, words)
     usable, merged, unused = [], [], {}
@@ -155,6 +167,8 @@ def page_lines(lines: list, words: list, seed: str, stem: str, min_words: int = 
                 unused[ln["id"]] = "no words"
             elif crowded(ws):
                 unused[ln["id"]] = "crowded"
+            elif unread(ln["box"][3], ws):
+                unused[ln["id"]] = "unread"
             else:
                 usable.append((ln, ws))
     usable.sort(key=lambda u: md5(seed + stem + u[0]["id"]))
@@ -264,6 +278,9 @@ def main() -> None:
             next(f)
             for raw in f:
                 stem, line_id = raw.rstrip("\n").split("\t")[:2]
+                if stem not in usable:
+                    sys.exit(f"{stem}: line {line_id} is picked, but this build did not read the page (no page image and no "
+                             "kept ALTO, a failed engine run, or a page outside --years or in --gpu-study-pages)")
                 k = next((k for k, u in enumerate(usable.get(stem, [])) if u[0]["id"] == line_id), None)
                 if k is None:
                     dropped.append((stem, line_id, unused.get(stem, {}).get(line_id, "not a usable line")))
@@ -305,9 +322,9 @@ def main() -> None:
             f.write("page\tline\treason\n")
             for d in dropped:
                 f.write("\t".join(d) + "\n")
-    crowded_lines = sum(r == "crowded" for u in unused.values() for r in u.values())
+    crowded_lines, unread_lines = (sum(r == why for u in unused.values() for r in u.values()) for why in ("crowded", "unread"))
     print(f"{len(rows)} lines from {len({p[0] for p in picks})} pages ({sum(1 for v in usable.values() if v)} pages with a usable "
-          f"line); {len(merged)} merged GT lines and {crowded_lines} crowded lines left out on {len(usable)} pages read"
+          f"line); {len(merged)} merged GT lines, {crowded_lines} crowded lines and {unread_lines} unread lines left out on {len(usable)} pages read"
           + (f"; {len(dropped)} earlier picks no longer usable" if a.picks else "")
           + (f"; {reused} line images taken from the earlier build" if a.line_images else ""), file=sys.stderr)
 

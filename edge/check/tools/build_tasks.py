@@ -34,6 +34,11 @@ reading a has. The clip's height is not changed by --clip-gap: it is the whole h
 --clip-band the line's word band with the word's own box. Ids, readings and line clips are unchanged, and the summary
 counts the widened clips.
 
+With --same-word-count (control sets, whose reference reading must be the right answer for the crop shown) a differing
+pair is left out when the stretch of differing words it is in has more words in one reading than in the other. One
+reading joined or split words there, so a's box can hold more print than b's word, or print with no box of a's can sit
+between the boxes. The summary counts the tasks the rule leaves out.
+
 Look-alike letters (lookalike.py): for each pair of letters that differ at the same position, both are drawn in the font
 the page asks for first and the pair is recorded in the task's `lookalikes` when the pictures nearly coincide. Cherokee
 uses the font the site serves; for a script the site serves no font for, the installed reference font is used, or one given
@@ -47,7 +52,8 @@ Writes OUT_DIR/clips/<lang>/<set>/{lines,words}/..., OUT_DIR/tasks.jsonl and OUT
   python3 build_tasks.py --lines lines.jsonl --images DIR --lang yi --set loc-yidj2-v1 \
     --a-is loc --b-is yidj2 --language-config languages/yi.json --out-dir OUT \
     [--equivalent װ=וו ...] [--min-similarity 0.34] [--skip-punctuation-only] [--examples examples.json] \
-    [--font Hebrew=font.ttf ...] [--lookalike-threshold 0.82] [--clip-band] [--clip-gap]
+    [--font Hebrew=font.ttf ...] [--lookalike-threshold 0.82] [--clip-band] [--clip-gap] \
+    [--same-word-count]
 """
 import argparse
 import difflib
@@ -145,15 +151,19 @@ def best_pairs(a_words: list, b_words: list, equivalents: dict, min_similarity: 
     return out
 
 
-def pair_words(a_words: list, b_words: list, equivalents: dict, min_similarity: float) -> tuple:
+def pair_words(a_words: list, b_words: list, equivalents: dict, min_similarity: float, same_count: bool = False) -> tuple:
     """([(index in a, b's word)], left out): the words of a that pair with a word of b and differ from it,
-    and how many other words of a differ but have no partner alike enough."""
+    and how many other words of a differ but have no partner alike enough. With `same_count`, a stretch of differing
+    words that has more words in one reading than in the other gives no pairs: one reading joined or split words there."""
     fa = [fold(w, equivalents) for w in a_words]
     fb = [fold(w, equivalents) for w in b_words]
     sm = difflib.SequenceMatcher(None, fa, fb, autojunk=False)
     out, left = [], 0
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":
+            continue
+        if same_count and i2 - i1 != j2 - j1:
+            left += i2 - i1
             continue
         pairs = [(i1 + i, j1 + j) for i, j in best_pairs(a_words[i1:i2], b_words[j1:j2], equivalents, min_similarity)]
         # only words in this unmatched span count as neighbours: a word that matched exactly isn't part of a split
@@ -248,6 +258,9 @@ def main() -> None:
     ap.add_argument("--clip-gap-max", type=float, default=line_clip.GAP_MAX,
                     help="widen at most this many median word heights past the word's box on a side")
     ap.add_argument("--clip-gap-suffix", default="_g", help="added to the word clip key of a widened clip")
+    ap.add_argument("--same-word-count", action="store_true", help="leave out a differing pair when the stretch of differing "
+                    "words it is in has more words in one reading than in the other (one reading joined or split words there); "
+                    "for control sets, whose reference must be the right answer for the crop shown")
     a = ap.parse_args()
 
     from PIL import Image  # only the clip cutting and the look-alike check need Pillow
@@ -264,7 +277,7 @@ def main() -> None:
     os.makedirs(os.path.join(root, prefix, "lines"), exist_ok=True)
     os.makedirs(os.path.join(root, prefix, "words"), exist_ok=True)
 
-    lines = tasks = unpaired = merged = clipped = widened = stray = 0
+    lines = tasks = unpaired = merged = clipped = widened = stray = uneven = 0
     with open(a.lines, encoding="utf-8") as src, open(os.path.join(a.out_dir, "tasks.jsonl"), "w", encoding="utf-8") as out:
         for raw in src:
             if not raw.strip():
@@ -281,15 +294,22 @@ def main() -> None:
                 # only those), so pair them by position: aligning would re-pair repeated words and shift the ids.
                 if len(a_words) != len(b_words):
                     raise SystemExit(f"{ln['id']}: `words` needs readings of equal length")
-                pairs = [(k, b_words[k]) for k in ln["words"] if a_words[k] != b_words[k]]
+                pairs = every = [(k, b_words[k]) for k in ln["words"] if a_words[k] != b_words[k]]
                 left = 0
             else:
                 pairs, left = pair_words(a_words, b_words, equivalents, a.min_similarity)
-            kept = [(k, wb) for k, wb in pairs
-                    if has_letter(a_words[k]) and has_letter(wb) and not stray_marks(a_words[k], wb, equivalents)
-                    and not (stray_at(a_words[k]) or stray_at(wb))
-                    and not (a.skip_punctuation_only
-                             and letters_only(a_words[k], equivalents) == letters_only(wb, equivalents))]
+                every = pairs
+                if a.same_word_count:
+                    pairs, left = pair_words(a_words, b_words, equivalents, a.min_similarity, True)
+
+            def offered(found: list) -> list:
+                return [(k, wb) for k, wb in found
+                        if has_letter(a_words[k]) and has_letter(wb) and not stray_marks(a_words[k], wb, equivalents)
+                        and not (stray_at(a_words[k]) or stray_at(wb))
+                        and not (a.skip_punctuation_only
+                                 and letters_only(a_words[k], equivalents) == letters_only(wb, equivalents))]
+            kept = offered(pairs)
+            uneven += len(offered(every)) - len(kept)
             stray += sum(stray_at(a_words[k]) or stray_at(wb) for k, wb in pairs)
             unpaired += left + len(pairs) - len(kept)
             pairs = kept
@@ -356,6 +376,8 @@ def main() -> None:
         print(f"{clipped} word clips cut to their printed line (new keys ending {a.clip_suffix})")
     if a.clip_gap:
         print(f"{widened} word clips widened to the words beside them (new keys ending {a.clip_gap_suffix})")
+    if a.same_word_count:
+        print(f"{uneven} tasks left out where the readings have different numbers of words (--same-word-count)")
     print(f"{flagged} tasks with look-alike letters (overlap at least {threshold}), {marked} differing only in marks; reference fonts: "
           + ", ".join(f"{s or 'other'}={os.path.basename(p) if p else 'none found'}" for s, p in sorted(fonts.paths.items())))
     if fonts.unmeasured:
