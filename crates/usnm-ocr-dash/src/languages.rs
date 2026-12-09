@@ -42,8 +42,9 @@ pub struct Table {
     /// tables, which counted the title's first language.
     #[serde(default)]
     pub counted_by: Option<String>,
-    /// Japanese-OCR pages marked without LoC text that may have it from
-    /// another batch: their LoC read is not counted.
+    /// Pages marked without LoC text that may have it from another batch:
+    /// their LoC read is not counted. Served in the JSON; the page gives
+    /// every language the same table and no note of its own.
     #[serde(default)]
     pub loc_text_uncertain: Option<u64>,
     pub languages: Vec<Row>,

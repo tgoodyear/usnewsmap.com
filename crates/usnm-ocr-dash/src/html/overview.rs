@@ -31,7 +31,7 @@ const APP_WORK: &[(&str, &str)] = &[
         "usnm_gold_native",
         "jobs testing a volunteer's OCR against known text",
     ),
-    ("usnm_ndlocr", "jobs reading Japanese pages"),
+    ("usnm_ndlocr", "jobs reading newspaper pages with OCR"),
     ("usnm_ocr", "jobs reading newspaper pages with OCR"),
     (
         "usnm_quality",
@@ -743,13 +743,6 @@ fn languages(v: &View, o: &mut String) {
         );
     }
     o.push_str("</tbody></table>");
-    if let Some(n) = t.loc_text_uncertain.filter(|&n| n > 0) {
-        let _ = write!(
-            o,
-            "<p>Up to {} Japanese pages counted without the Library's text may have it from another batch.</p>",
-            int(n)
-        );
-    }
     o.push_str("<p>JSON: <a href=\"/api/languages.json\">/api/languages.json</a>.</p></section>");
 }
 
@@ -773,9 +766,11 @@ mod tests {
     fn the_language_table_has_sort_buttons_and_values() {
         let mut v = super::super::tests::summary_view();
         let doc = crate::languages::tests::document();
+        let mut table = crate::languages::parse(&serde_json::to_vec(&doc).unwrap()).unwrap();
+        table.loc_text_uncertain = Some(6);
         v.languages = crate::languages::LanguagesView {
             configured: true,
-            table: Some(crate::languages::parse(&serde_json::to_vec(&doc).unwrap()).unwrap()),
+            table: Some(table),
             error: None,
             modified: None,
         };
@@ -786,6 +781,8 @@ mod tests {
         assert!(o.contains("<th class=\"r\" aria-sort=\"descending\"><button type=\"button\" data-sort=\"number\">Pages</button></th>"));
         assert!(o.contains("data-v=\"115334\">115,334</td>"));
         assert!(o.contains("data-v=\"1886\">1886</td>"));
+        // Every language gets the same table: no note about one of them under it.
+        assert!(o.contains("</tbody></table><p>JSON: "));
     }
 
     #[test]
@@ -1082,5 +1079,7 @@ mod tests {
             assert_ne!(work(app), "other jobs", "{app}");
         }
         assert_eq!(work("usnm_surya"), "other jobs");
+        // A page is a page: no language has its own kind of job.
+        assert_eq!(work("usnm_ndlocr"), work("usnm_ocr"));
     }
 }
