@@ -70,6 +70,16 @@ Priority: **P0** = must ship at relaunch (legacy parity plus accuracy); **P1** =
 - Hosting page images or PDFs. We link to LoC, which is canonical, free and IIIF-enabled.
 - Re-OCR of pages. We use LoC's improved OCR (NDNP-Open-OCR) as it is released.
 
+### 2.4.4 Planned requirements that are not built
+
+As of December 2026 five requirements in the tables above are not built. All five stay in the requirements as plans (#1708). The order below is a rough priority, meaning the order we expect to build them in. It is not a schedule. The Pri column above keeps the original plan.
+
+1. **F-24, first appearance layer.** The API returns each place's first matching day (`places.first_day`, [06 §6.3.3](06-api-design.md#633-get-v1aggregate-response)) and the place table shows it as a column. The map layer and its legend ([07 §7.3](07-frontend-design.md#73-client-side-temporal-engine-replaces-update) and §7.4) are not built. The median date view (`norm=when`, #127) is a different measure.
+2. **F-23, multi-term comparison.** `/v1/compare` is not served ([06 §6.3.2](06-api-design.md#632-endpoints), #1047), the timeline draws one series ([07 §7.1](07-frontend-design.md#71-stack)) and the URL has no `q1…q4`. It needs an API design first.
+3. **F-08, time-aware coverage layer.** `/v1/coverage` serves the pages published per place and bucket, and the site uses them as the relative rate's baseline. The map has no layer that shows which places have pages in the current window.
+4. **F-09, embed mode.** The site does not read `embed=1`, and the share button only copies the link.
+5. **F-21, OCR-tolerant matching with fuzzy terms. Blocked.** The search engine version in use has no fuzzy term queries (risk R-15 in [10 §10.3](10-roadmap-and-risks.md#103-risk-register)), so the API answers 422 to a fuzzy request and does not miscount (`capabilities.fuzzy` in `/v1/meta` is false). Wildcards inside words and `word~ocr` (#124, [06 §6.4](06-api-design.md#64-query-language-and-validation)) cover part of the need. F-21 gets a place in the order when one of the two routes in R-15 is chosen: expanding a fuzzy term in the API from a term dictionary built with each index version, or fuzzy support in the engine.
+
 ## 2.5 Non-functional requirements
 
 | Category                | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
