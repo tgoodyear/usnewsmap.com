@@ -212,6 +212,18 @@ class Engines(unittest.TestCase):
             self.assertEqual(read.call_count, 1)
             self.assertEqual(out.getvalue().count("tesseract 5.5.0"), 6)
 
+    def test_a_run_with_no_day_files_lists_nothing_and_loads_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "days"))
+            out = io.StringIO()
+            with mock.patch.object(m, "alto_files") as listed, mock.patch.object(m.load, "psql") as ran, \
+                    contextlib.redirect_stdout(out):
+                # No ALTO directory exists here: it must not be opened.
+                m.main(["--days", os.path.join(d, "days"), "--alto", os.path.join(d, "alto"), "--dsn", "x"])
+            listed.assert_not_called()
+            ran.assert_not_called()
+            self.assertEqual(json.loads(out.getvalue()), {"msg": "word feedback: no day files"})
+
     def test_print_writes_sql_only_to_stdout(self):
         with tempfile.TemporaryDirectory() as d:
             os.mkdir(os.path.join(d, "days"))

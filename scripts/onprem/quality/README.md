@@ -217,6 +217,10 @@ Where each source comes in:
   `word_feedback.sql` again before loading a day that has keys. One mark of 17 November 2026 was sent while checking a deploy. It was removed from the store
   by hand on 9 December 2026 (#2044), and the store held no other mark then. The script still
   leaves out that one "right" mark (`SKIP`), so a copy of that day put back would not count it.
+  On the batch host `usnm-quality-feedback-load.timer` runs the script once a day over a
+  read-only copy of the day files (the unit file names the directory). `quality-feed-install.sh`
+  installs the unit and enables it once that directory is there. The day files hold browser
+  keys, so that copy is kept private and the unit prints counts only.
 
   ```sh
   word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"

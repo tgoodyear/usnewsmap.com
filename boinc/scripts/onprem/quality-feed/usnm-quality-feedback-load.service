@@ -1,0 +1,23 @@
+# Loads readers' word marks (#2294) into usnm_quality as quality_loader, in the batch
+# container: every closed day file under the read-only /srv/word-feedback/days (a copy of the
+# serving host's feedback store, which the storage host refreshes hourly), joined to the
+# engine named in the stored ALTO file each mark was made on. Every run loads every day
+# again (a day's rows are replaced, so a rerun is safe). The day files hold readers' browser
+# keys: the copy stays read-only and private, and this unit prints counts only.
+[Unit]
+Description=usnewsmap readers' word marks into usnm_quality (#2294)
+Wants=network-online.target
+After=network-online.target
+ConditionPathIsDirectory=/srv/word-feedback/days
+ConditionPathIsDirectory=/srv/curated/ocr-local/alto
+ConditionPathExists=/etc/usnm/quality-db/dsn
+
+[Service]
+Type=oneshot
+Environment=LC_ALL=C.UTF-8
+ExecStart=/bin/sh -c 'exec /opt/usnm-quality-feed/venv/bin/python /opt/usnm-quality-feed/word_feedback.py \
+  --days /srv/word-feedback/days --alto /srv/curated/ocr-local/alto \
+  --dsn "$(cat /etc/usnm/quality-db/dsn)"'
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=2h

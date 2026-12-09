@@ -18,7 +18,9 @@
 # the text writer's certificate and /srv/text-agreement are there), and
 # usnm-quality-refresh.{service,timer} (the page summary, every 6 hours, as the loader), and
 # usnm-ocr-manifest.{service,timer} (OCR's prefetch manifests, hourly, #1055), and
-# usnm-quality-locwc-load.{service,timer} (LoC's word confidence, once /srv/locstats is there).
+# usnm-quality-locwc-load.{service,timer} (LoC's word confidence, once /srv/locstats is there), and
+# word_feedback.py with usnm-quality-feedback-load.{service,timer} (readers' word marks, daily,
+# once /srv/word-feedback/days is there, #2294).
 # On the host it
 # installs quality-ship.sh, quality_receive.py,
 # usnm-quality-ship.{service,timer} and /etc/usnm/quality-ship.env, plus
@@ -82,6 +84,8 @@ scp -q "$HERE/quality_feed.py" "$HERE/scan_quarantine.py" "$HERE/quality_campaig
   "$HERE/usnm-quality-results.service" "$HERE/usnm-quality-results.timer" \
   "$HERE/usnm-quality-inventory.service" "$HERE/usnm-quality-inventory.timer" \
   "$HERE/usnm-quality-ship.timer" "$HERE/../../../../scripts/onprem/quality/load.py" \
+  "$HERE/../../../../scripts/onprem/quality/word_feedback.py" \
+  "$HERE/usnm-quality-feedback-load.service" "$HERE/usnm-quality-feedback-load.timer" \
   "$HERE/usnm-quality-agree-load.service" "$HERE/usnm-quality-agree-load.timer" \
   "$HERE/usnm-quality-refresh.service" "$HERE/usnm-quality-refresh.timer" \
   "$HERE/../ocr-feed/ocr_manifest.py" "$HERE/../ocr-feed/usnm-ocr-manifest.service" \
@@ -104,11 +108,14 @@ pct push "$ct" "$stage/quality_feed.py" /opt/usnm-quality-feed/quality_feed.py -
 pct push "$ct" "$stage/quality_campaign.py" /opt/usnm-quality-feed/quality_campaign.py --perms 755
 pct push "$ct" "$stage/quality_gain.py" /opt/usnm-quality-feed/quality_gain.py --perms 755
 pct push "$ct" "$stage/load.py" /opt/usnm-quality-feed/load.py --perms 755
+pct push "$ct" "$stage/word_feedback.py" /opt/usnm-quality-feed/word_feedback.py --perms 755
 pct push "$ct" "$stage/ocr_manifest.py" /opt/usnm-quality-feed/ocr_manifest.py --perms 755
 pct push "$ct" "$stage/usnm-ocr-manifest.service" /etc/systemd/system/usnm-ocr-manifest.service
 pct push "$ct" "$stage/usnm-ocr-manifest.timer" /etc/systemd/system/usnm-ocr-manifest.timer
 pct push "$ct" "$stage/usnm-quality-locwc-load.service" /etc/systemd/system/usnm-quality-locwc-load.service
 pct push "$ct" "$stage/usnm-quality-locwc-load.timer" /etc/systemd/system/usnm-quality-locwc-load.timer
+pct push "$ct" "$stage/usnm-quality-feedback-load.service" /etc/systemd/system/usnm-quality-feedback-load.service
+pct push "$ct" "$stage/usnm-quality-feedback-load.timer" /etc/systemd/system/usnm-quality-feedback-load.timer
 for u in usnm-quality-follow.service usnm-quality-build.service usnm-quality-build.timer; do
   pct push "$ct" "$stage/$u" "/etc/systemd/system/$u"
 done
@@ -136,6 +143,11 @@ fi
 if in_ct test -d /srv/locstats && in_ct test -s /etc/usnm/quality-db/dsn; then
   in_ct systemctl enable usnm-quality-locwc-load.timer
   in_ct systemctl start usnm-quality-locwc-load.timer
+fi
+# Readers' word marks, daily, once the read-only copy of the day files is mounted (#2294).
+if in_ct test -d /srv/word-feedback/days && in_ct test -s /etc/usnm/quality-db/dsn; then
+  in_ct systemctl enable usnm-quality-feedback-load.timer
+  in_ct systemctl start usnm-quality-feedback-load.timer
 fi
 # OCR's prefetch manifests, hourly (#1055).
 in_ct systemctl enable usnm-ocr-manifest.timer
