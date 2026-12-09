@@ -459,8 +459,8 @@ export function OurOcr({ s, now }: { s: Status; now: number }) {
         quality checks. The counts below include replacements in the published index, not work still being processed.
       </p>
       <p>
-        The <Ext href={OCR_STATUS}>processing status page</Ext> shows the work still under way: scans fetched, pages
-        read per day and accuracy.
+        The <Ext href={OCR_STATUS}>processing status page</Ext> shows the work still under way: scans fetched, pages per
+        day and accuracy.
       </p>
       {sources === undefined ? (
         <p className="status-empty">This server doesn&apos;t say how many pages that is.</p>

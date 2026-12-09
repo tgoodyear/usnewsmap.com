@@ -132,8 +132,8 @@ export function BoincSection({ now }: { now: number }) {
       <p>
         Completed and validated means a task passed BOINC validation—not that its text is accepted or searchable.
         Quality checks, collection and an index update are separate steps.{" "}
-        <Ext href={`${PROJECT}/server_status.php`}>Project status</Ext> · <Ext href={OCR_STATUS}>Processing status</Ext>
-        .
+        <Ext href={`${PROJECT}/server_status.php`}>Project status</Ext> and{" "}
+        <Ext href={OCR_STATUS}>processing status</Ext>.
       </p>
     </section>
   );

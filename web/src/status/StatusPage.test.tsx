@@ -155,7 +155,7 @@ describe("DatasetsPage", () => {
       "Technical details",
     ]);
     // Both OCR sections link to the live processing page.
-    const live = ["processing status page", "Processing status"].map((name) => screen.getByRole("link", { name }));
+    const live = ["processing status page", "processing status"].map((name) => screen.getByRole("link", { name }));
     expect(live.map((a) => a.getAttribute("href"))).toEqual([
       "https://ocr.usnewsmap.com/",
       "https://ocr.usnewsmap.com/",
