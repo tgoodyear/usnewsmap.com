@@ -202,6 +202,8 @@ got=$("$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 
 [ "$(ls "$wf/copy" | tr '\n' ' ')" = "2026-12-08.jsonl 2026-12-09.jsonl " ] || die "copy after 01:00: $(ls "$wf/copy")"
 [[ $got == *'"copied":1,"unchanged":1'* ]] || die "copy report: $got"
 [ "$(cd "$wf/store" && find . -type f -exec sha256sum {} + | sort)" = "$before" ] || die "the copy changed the store"
+chmod 0644 "$wf/copy/2026-12-08.jsonl"
+"$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z > /dev/null
 [ "$(stat -c %a "$wf/copy" "$wf/copy/2026-12-08.jsonl" | tr '\n' ' ')" = "700 600 " ] || die "the copy is not private"
 for bad in "$wf/store/days" "$wf/store/x"; do
   ! "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$bad" 2> /dev/null || die "a copy into the store was accepted: $bad"

@@ -39,7 +39,12 @@ for f in "$STORE"/days/*.jsonl; do
   day=$(basename "$f" .jsonl)
   [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || continue
   [[ $day > $last ]] && continue
-  if cmp -s "$f" "$DEST/$day.jsonl"; then same=$((same + 1)); continue; fi
+  if cmp -s "$f" "$DEST/$day.jsonl"; then
+    # An earlier copy may have other modes or another owner: set them on every run.
+    chmod 0600 "$DEST/$day.jsonl"
+    [ -z "$OWNER" ] || chown "$OWNER" "$DEST/$day.jsonl"
+    same=$((same + 1)); continue
+  fi
   tmp=$(mktemp "$DEST/.$day.XXXXXX")
   cp "$f" "$tmp" && chmod 0600 "$tmp" && { [ -z "$OWNER" ] || chown "$OWNER" "$tmp"; } && mv -f "$tmp" "$DEST/$day.jsonl" || { rm -f "$tmp"; die "copy of $day failed"; }
   copied=$((copied + 1))
