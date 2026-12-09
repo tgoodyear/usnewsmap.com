@@ -1,0 +1,568 @@
+//! Which `usnm_qwen` spool files a `quality collect` publication covers (#2407).
+//!
+//! Nothing archives a Qwen results spool, because nothing showed that a collect had read a
+//! file of it. A table's write time is when its collect ended, and collect publishes while a
+//! page's quality unit is pending or failed: a page whose Qwen readings it never looked up.
+//!
+//! A publishing run therefore lists the spool once, before it reads any result, and writes
+//! that listing beside its tables as `qwen-coverage.json`: every staged Qwen unit with a file
+//! in the spool, each file's size and modification time, and whether the published tables
+//! account for the unit.
+//!
+//! The record holds what the run saw at `listed_at`, so a reader compares each spool file
+//! with it. A file that is not in the record, or whose size or time is not the record's,
+//! arrived or changed after the listing and is not covered.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use usnm_ocr_contract::qwen;
+
+use super::exclusions::Exclusions;
+
+/// The record's name beside `pages.parquet`.
+pub const FILE: &str = "qwen-coverage.json";
+pub const SCHEMA: u32 = 1;
+/// What the assimilator leaves, after the workunit's name, for a unit BOINC gave up.
+const GAVE_UP: [&str; 2] = ["_error", "_no_output_files"];
+
+/// One file of a unit as the listing found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpoolFile {
+    /// The file's name in its spool directory.
+    pub name: String,
+    pub bytes: u64,
+    /// Modification time in nanoseconds since the epoch (Python's `st_mtime_ns`).
+    pub mtime_ns: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// All three outputs are there: the result collect reads.
+    Result,
+    /// A give-up marker without all three outputs. Collect reads no result, and none is coming.
+    GaveUp,
+    /// One or two outputs and no marker. Collect reads no result yet.
+    Partial,
+}
+
+/// A staged Qwen unit with at least one file in its spool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unit {
+    pub workunit: String,
+    /// Which of the record's `spools` holds the files.
+    pub spool: usize,
+    pub state: State,
+    /// The exclusion list drops the whole unit, so its result reads as none.
+    pub excluded: bool,
+    /// The pages the unit reads: one, or a bundle's count.
+    pub pages: usize,
+    /// How many of them have rows in this publication. Collect looks a page's Qwen readings up
+    /// when it builds the page's rows, and only then.
+    pub pages_joined: usize,
+    /// Whether the publication accounts for the unit's files: a result with every page joined,
+    /// a result the exclusion list drops, or a unit BOINC gave up.
+    pub accounted: bool,
+    pub files: Vec<SpoolFile>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    /// Qwen units staged under the root, with or without a file in the spool.
+    pub staged: usize,
+    pub with_result: usize,
+    pub gave_up: usize,
+    pub partial: usize,
+    pub accounted: usize,
+    pub files: usize,
+}
+
+/// `qwen-coverage.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: u32,
+    pub campaign: String,
+    /// When the run began listing the spool (UTC). It read every result after this.
+    pub listed_at: String,
+    pub listed_at_unix: i64,
+    pub qwen_root: String,
+    /// The spool directories the campaign reads. A unit's `spool` is an index into this.
+    pub spools: Vec<String>,
+    /// SHA-256 of each Parquet table published with this record.
+    pub tables: BTreeMap<String, String>,
+    pub counts: Counts,
+    pub units: Vec<Unit>,
+}
+
+/// The spool as a run saw it before it read any result, and the pages the run then joined.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    listed_at: chrono::DateTime<chrono::Utc>,
+    qwen_root: String,
+    spools: Vec<String>,
+    staged: usize,
+    /// Each unit with the doc ids of its pages.
+    units: Vec<(Unit, Vec<String>)>,
+    joined: BTreeSet<String>,
+}
+
+fn resolved(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .display()
+        .to_string()
+}
+
+fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0)
+}
+
+fn stat(dir: &Path, name: String) -> anyhow::Result<Option<SpoolFile>> {
+    let path = dir.join(&name);
+    match std::fs::metadata(&path) {
+        Ok(m) => Ok(Some(SpoolFile {
+            name,
+            bytes: m.len(),
+            mtime_ns: mtime_ns(&m),
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("{}", path.display())),
+    }
+}
+
+/// Lists the files of every Qwen unit staged under `root`, in the spool collect reads the unit
+/// from. It opens no result: sizes and times only.
+pub fn list(
+    root: &Path,
+    spool: &Path,
+    xiaomi_spool: Option<&Path>,
+    exclusions: &Exclusions,
+) -> anyhow::Result<Listing> {
+    let listed_at = chrono::Utc::now();
+    let dir = crate::qwen::units(root);
+    let mut unit_dirs: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.join(crate::qwen::JOB_FILE).exists())
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("{}", dir.display())),
+    };
+    unit_dirs.sort();
+    let staged = unit_dirs.len();
+    let mut units = Vec::new();
+    for unit in unit_dirs {
+        let job: qwen::Job = serde_json::from_slice(&crate::read(
+            &unit.join(crate::qwen::JOB_FILE),
+            qwen::MAX_JOB_JSON,
+        )?)
+        .with_context(|| format!("{}", unit.display()))?;
+        let Some(at) = super::collect::qwen_spool_for(&job, spool, xiaomi_spool) else {
+            continue;
+        };
+        let wu = job.workunit();
+        let mut files = Vec::new();
+        for name in crate::qwen::outputs() {
+            files.extend(stat(at, format!("{wu}__file_{name}"))?);
+        }
+        let outputs = files.len();
+        for marker in GAVE_UP {
+            files.extend(stat(at, format!("{wu}{marker}"))?);
+        }
+        let state = if outputs == crate::qwen::outputs().len() {
+            State::Result
+        } else if files.len() > outputs {
+            State::GaveUp
+        } else if outputs > 0 {
+            State::Partial
+        } else {
+            continue;
+        };
+        let docs: Vec<String> = if job.pages.is_empty() {
+            vec![job.doc_id.clone()]
+        } else {
+            job.pages.iter().map(|p| p.doc_id.clone()).collect()
+        };
+        units.push((
+            Unit {
+                workunit: wu,
+                spool: usize::from(at != spool),
+                state,
+                excluded: exclusions.job(&job.id).is_some_and(|e| e.whole),
+                pages: docs.len(),
+                pages_joined: 0,
+                accounted: false,
+                files,
+            },
+            docs,
+        ));
+    }
+    units.sort_by(|a, b| a.0.workunit.cmp(&b.0.workunit));
+    Ok(Listing {
+        listed_at,
+        qwen_root: resolved(root),
+        spools: std::iter::once(spool)
+            .chain(xiaomi_spool)
+            .map(resolved)
+            .collect(),
+        staged,
+        units,
+        joined: BTreeSet::new(),
+    })
+}
+
+impl Listing {
+    /// The page `doc` has rows in the publication: its Qwen readings were looked up for them.
+    pub fn joined(&mut self, doc: &str) {
+        self.joined.insert(doc.to_owned());
+    }
+
+    /// The record of a publication of `tables` (name to SHA-256).
+    pub fn record(self, campaign: &str, tables: BTreeMap<String, String>) -> Record {
+        let mut counts = Counts {
+            staged: self.staged,
+            ..Counts::default()
+        };
+        let mut units = Vec::with_capacity(self.units.len());
+        for (mut unit, docs) in self.units {
+            unit.pages_joined = docs.iter().filter(|d| self.joined.contains(*d)).count();
+            unit.accounted = match unit.state {
+                State::Result => unit.excluded || unit.pages_joined == unit.pages,
+                State::GaveUp => true,
+                State::Partial => false,
+            };
+            match unit.state {
+                State::Result => counts.with_result += 1,
+                State::GaveUp => counts.gave_up += 1,
+                State::Partial => counts.partial += 1,
+            }
+            counts.accounted += usize::from(unit.accounted);
+            counts.files += unit.files.len();
+            units.push(unit);
+        }
+        Record {
+            schema: SCHEMA,
+            campaign: campaign.to_owned(),
+            listed_at: self
+                .listed_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            listed_at_unix: self.listed_at.timestamp(),
+            qwen_root: self.qwen_root,
+            spools: self.spools,
+            tables,
+            counts,
+            units,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality::collect::{run, tests::cached_fixture, Options};
+    use crate::quality::{ALTO_FILE, PAGE_FILE};
+    use usnm_ocr_contract::boinc::sha256;
+
+    /// A single-page Qwen unit for `doc`, staged as `name` under the campaign's Qwen root.
+    fn stage(opts: &Options, quality_unit: &Path, name: &str, doc: &str) -> qwen::Job {
+        let dir = crate::qwen::units(&opts.qwen_root).join(name);
+        let quality: usnm_ocr_contract::quality::Job = serde_json::from_slice(
+            &std::fs::read(quality_unit.join(crate::quality::JOB_FILE)).unwrap(),
+        )
+        .unwrap();
+        let mut job = crate::qwen::stage::local_unit(
+            &quality_unit.join(PAGE_FILE),
+            &quality_unit.join(ALTO_FILE),
+            &dir,
+            crate::qwen::stage::tests::engine(),
+            quality.crop_seed,
+            quality.k_crops,
+            600,
+            4,
+        )
+        .unwrap();
+        job.doc_id = doc.into();
+        job.id = job.identity().unwrap();
+        std::fs::write(
+            dir.join(crate::qwen::JOB_FILE),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        job
+    }
+
+    fn spool_path(opts: &Options, job: &qwen::Job, name: &str) -> PathBuf {
+        opts.qwen_spool
+            .join(format!("{}__file_{name}", job.workunit()))
+    }
+
+    /// A canonical result for `job` in the Qwen spool, valid enough for collect to join.
+    fn result(opts: &Options, job: &qwen::Job) {
+        std::fs::create_dir_all(&opts.qwen_spool).unwrap();
+        let readings = qwen::Readings {
+            refused: Vec::new(),
+            v: qwen::VERSION,
+            job_id: job.id.clone(),
+            device: "cuda".into(),
+            diag: Default::default(),
+            model: Some("qwen3-vl-8b-q4km".into()),
+            outcome: qwen::Outcome::Ok,
+            prompt_version: qwen::PROMPT_VERSION,
+            readings: job
+                .crops
+                .iter()
+                .map(|c| qwen::Reading {
+                    id: c.id.clone(),
+                    ms: 1,
+                    text: "the council reads this crop".into(),
+                    tokens: 3,
+                })
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&readings).unwrap();
+        let manifest = qwen::ResultManifest {
+            v: qwen::VERSION,
+            job_id: job.id.clone(),
+            completed_at: "2026-10-14T00:00:00Z".into(),
+            crops: job.crops.len() as u32,
+            device: "cuda".into(),
+            diag_bytes: 4,
+            diag_sha256: sha256(b"diag"),
+            engine: job.engine.clone(),
+            engine_ms: 5,
+            gpu_mem_peak_mib: None,
+            host: Default::default(),
+            load_ms: 1,
+            model: Some("qwen3-vl-8b-q4km".into()),
+            outcome: qwen::Outcome::Ok,
+            peak_rss_kib: None,
+            read: job.crops.len() as u32,
+            readings_bytes: bytes.len() as u64,
+            readings_sha256: sha256(&bytes),
+            unit_error: None,
+        };
+        for (name, bytes) in [
+            (crate::qwen::READINGS_FILE, bytes),
+            (
+                crate::qwen::RESULT_FILE,
+                serde_json::to_vec(&manifest).unwrap(),
+            ),
+            (crate::qwen::DIAG_FILE, b"diag".to_vec()),
+        ] {
+            std::fs::write(spool_path(opts, job, name), bytes).unwrap();
+        }
+    }
+
+    fn published(opts: &Options) -> Record {
+        serde_json::from_slice(&std::fs::read(opts.out_dir.as_ref().unwrap().join(FILE)).unwrap())
+            .unwrap()
+    }
+
+    fn unit<'a>(record: &'a Record, job: &qwen::Job) -> &'a Unit {
+        let wu = job.workunit();
+        record
+            .units
+            .iter()
+            .find(|u| u.workunit == wu)
+            .unwrap_or_else(|| panic!("{wu} is not in the record"))
+    }
+
+    #[tokio::test]
+    async fn a_publication_records_each_qwen_unit_it_listed_and_whether_it_accounts_for_it() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        // The page's own unit, with a result collect joins.
+        let page = stage(&opts, &quality_unit, "page", &quality.doc_id);
+        result(&opts, &page);
+        // A result for a page with no quality unit: collect reads it and joins it to nothing.
+        let unjoined = stage(
+            &opts,
+            &quality_unit,
+            "unjoined",
+            "a-page-with-no-quality-unit",
+        );
+        result(&opts, &unjoined);
+        // A unit BOINC gave up, and one with a single output so far.
+        let failed = stage(&opts, &quality_unit, "failed", "a-page-boinc-gave-up");
+        std::fs::write(
+            opts.qwen_spool.join(format!("{}_error", failed.workunit())),
+            b"",
+        )
+        .unwrap();
+        let partial = stage(&opts, &quality_unit, "partial", "a-page-half-assimilated");
+        std::fs::write(spool_path(&opts, &partial, crate::qwen::DIAG_FILE), b"diag").unwrap();
+        // A staged unit with nothing in the spool is counted and not listed.
+        stage(&opts, &quality_unit, "waiting", "a-page-still-out");
+
+        let before = chrono::Utc::now().timestamp();
+        let summary = run(&opts).await.unwrap();
+        let after = chrono::Utc::now().timestamp();
+        assert_eq!(summary.with_readings, 1);
+
+        let record = published(&opts);
+        assert_eq!(record.schema, SCHEMA);
+        assert_eq!(record.campaign, "test");
+        assert!((before..=after).contains(&record.listed_at_unix));
+        assert_eq!(record.spools.len(), 1);
+        assert_eq!(
+            record.counts,
+            Counts {
+                staged: 5,
+                with_result: 2,
+                gave_up: 1,
+                partial: 1,
+                accounted: 2,
+                files: 8,
+            }
+        );
+        let out = opts.out_dir.as_ref().unwrap();
+        assert_eq!(
+            record.tables["pages.parquet"],
+            sha256(&std::fs::read(out.join("pages.parquet")).unwrap())
+        );
+        assert_eq!(
+            record.tables["crops.parquet"],
+            sha256(&std::fs::read(out.join("crops.parquet")).unwrap())
+        );
+
+        let joined = unit(&record, &page);
+        assert_eq!(
+            (joined.state, joined.pages, joined.pages_joined),
+            (State::Result, 1, 1)
+        );
+        assert!(joined.accounted);
+        // Each file is named as it is in the spool, with the size and time it had.
+        for name in crate::qwen::outputs() {
+            let path = spool_path(&opts, &page, name);
+            let meta = std::fs::metadata(&path).unwrap();
+            let file = joined
+                .files
+                .iter()
+                .find(|f| Some(f.name.as_str()) == path.file_name().unwrap().to_str())
+                .unwrap();
+            assert_eq!(file.bytes, meta.len());
+            assert_eq!(file.mtime_ns, mtime_ns(&meta));
+            assert!(file.mtime_ns > 0);
+        }
+
+        let read_only = unit(&record, &unjoined);
+        assert_eq!(
+            (read_only.state, read_only.pages_joined),
+            (State::Result, 0)
+        );
+        assert!(!read_only.accounted);
+        let gave_up = unit(&record, &failed);
+        assert_eq!(gave_up.state, State::GaveUp);
+        assert_eq!(gave_up.files.len(), 1);
+        assert!(gave_up.accounted);
+        let half = unit(&record, &partial);
+        assert_eq!(half.state, State::Partial);
+        assert!(!half.accounted);
+    }
+
+    /// The case #2407 was filed for: the table is published and newer than the Qwen result,
+    /// and the result was never looked up.
+    #[tokio::test]
+    async fn a_result_whose_page_is_pending_is_listed_and_not_accounted_for() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, quality) = cached_fixture(dir.path()).await;
+        let page = stage(&opts, &quality_unit, "page", &quality.doc_id);
+        result(&opts, &page);
+        std::fs::remove_file(opts.spool.join(format!(
+            "{}__file_{}",
+            quality.workunit(),
+            crate::quality::RESULT_FILE
+        )))
+        .unwrap();
+
+        let summary = run(&opts).await.unwrap();
+        assert_eq!((summary.pending, summary.pages), (1, 0));
+        assert!(opts
+            .out_dir
+            .as_ref()
+            .unwrap()
+            .join("pages.parquet")
+            .exists());
+
+        let record = published(&opts);
+        let listed = unit(&record, &page);
+        assert_eq!(
+            (listed.state, listed.pages_joined, listed.files.len()),
+            (State::Result, 0, 3)
+        );
+        assert!(!listed.accounted);
+        assert_eq!(record.counts.accounted, 0);
+    }
+
+    #[tokio::test]
+    async fn a_wholly_excluded_result_is_accounted_for_and_marked() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, _) = cached_fixture(dir.path()).await;
+        let job = stage(
+            &opts,
+            &quality_unit,
+            "dropped",
+            "a-page-with-no-quality-unit",
+        );
+        result(&opts, &job);
+        let exclusions = Exclusions::from_rows([usnm_ocr_local::quality_db::ExcludedQwenReading {
+            job_id: job.id.clone(),
+            wu_id: 1,
+            crop_id: None,
+        }]);
+        let listing = list(&opts.qwen_root, &opts.qwen_spool, None, &exclusions).unwrap();
+        let record = listing.record("test", BTreeMap::new());
+        let dropped = unit(&record, &job);
+        assert!(dropped.excluded);
+        assert_eq!(dropped.pages_joined, 0);
+        assert!(dropped.accounted);
+    }
+
+    #[tokio::test]
+    async fn a_xiaomi_unit_is_listed_from_its_own_spool_or_not_at_all() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let (opts, quality_unit, _) = cached_fixture(dir.path()).await;
+        let mut job = stage(&opts, &quality_unit, "xiaomi", "a-xiaomi-page");
+        job.model = Some(format!(
+            "{}test",
+            usnm_ocr_contract::qwen::XIAOMI_MODEL_PREFIX
+        ));
+        job.prompt_version = usnm_ocr_contract::qwen::PROMPT_VERSION_XIAOMI;
+        job.id = job.identity().unwrap();
+        std::fs::write(
+            crate::qwen::units(&opts.qwen_root)
+                .join("xiaomi")
+                .join(crate::qwen::JOB_FILE),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        let xiaomi = dir.path().join("xiaomi-spool");
+        std::fs::create_dir_all(&xiaomi).unwrap();
+        std::fs::create_dir_all(&opts.qwen_spool).unwrap();
+        // A marker of the same name in the other spool is not this unit's.
+        for spool in [&xiaomi, &opts.qwen_spool] {
+            std::fs::write(
+                spool.join(format!("{}_no_output_files", job.workunit())),
+                b"",
+            )
+            .unwrap();
+        }
+        let none = Exclusions::default();
+        let without = list(&opts.qwen_root, &opts.qwen_spool, None, &none).unwrap();
+        let record = without.record("test", BTreeMap::new());
+        assert_eq!((record.counts.staged, record.units.len()), (1, 0));
+        let with = list(&opts.qwen_root, &opts.qwen_spool, Some(&xiaomi), &none).unwrap();
+        let record = with.record("test", BTreeMap::new());
+        assert_eq!(record.spools.len(), 2);
+        let listed = unit(&record, &job);
+        assert_eq!((listed.spool, listed.state), (1, State::GaveUp));
+    }
+}

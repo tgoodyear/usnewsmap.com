@@ -354,7 +354,7 @@ To stop, `systemctl disable --now usnm-qwen-sibling-priority.timer`. Raised resu
 - `local-unit`: a unit from local files (`--page`, `--alto`, `--texts`, `--places`, `--function-words`, `--dir`, `--engine-image`, `--crop-seed` 522, `--k-crops` 12) for `usnm-boinc work --dir <dir>`.
 - `check`: `--init_script` (`--files <result.json> <confusions.json> <diag.txt>`, optional `--keep <dir>`).
 - `compare`: `--compare_script` (`--files <r1...> --files2 <r2...>`, optional `--log <pairs.jsonl>`).
-- `collect`: joins canonical `usnm_quality` (`--root`, `--spool`), `usnm_qwen` (`--qwen-root`, `--qwen-spool`, `--qwen-crop-states`, `--qwen-pages`) and optional `usnm_surya` crop results (`--surya-root`, `--surya-spool`; reader `surya`, #968) for `--campaign`. With a Qwen reading it recomputes the crop-level hat (`legibility.basis` `crop-hat+qwen`). Writes `pages.parquet`, `crops.parquet`, `summary.md` to `--out-dir` or `--curated-url` under `audit/quality/<campaign>/`. A bundle's page sizes come from its `dims.json` when it has one, so its `page.jpg` can be pruned after collection ([Unit copies](#unit-copies-1743)).
+- `collect`: joins canonical `usnm_quality` (`--root`, `--spool`), `usnm_qwen` (`--qwen-root`, `--qwen-spool`, `--qwen-crop-states`, `--qwen-pages`) and optional `usnm_surya` crop results (`--surya-root`, `--surya-spool`; reader `surya`, #968) for `--campaign`. With a Qwen reading it recomputes the crop-level hat (`legibility.basis` `crop-hat+qwen`). Writes `pages.parquet`, `crops.parquet`, `summary.md` to `--out-dir` or `--curated-url` under `audit/quality/<campaign>/`. With `--out-dir` and a Qwen root it also writes `qwen-coverage.json` ([The Qwen coverage record](#the-qwen-coverage-record-2407)). A bundle's page sizes come from its `dims.json` when it has one, so its `page.jpg` can be pruned after collection ([Unit copies](#unit-copies-1743)).
   - `--qwen-crop-states`: only vouched crops join; others keep rows without the reading, with `vlm_crop_state` `strict-v1`, `agree`, `looped`, `no_text` or `unjudged`. Records are part of the row-cache keys.
   - `--qwen-pages` (#1435, `/project/usnmocr/qwen/pages`): a bundle with no canonical result joins each page `page-ledger` calls `accepted` (`vlm_crop_state` `page-strict-v1`), using the first agreeing record by file name and the side whose result name sorts first, which must have finished and name its device (the two names must differ). The bundle's other pages keep rows without a reading. A canonical result, once present, wins. Only bundles' cache keys change.
 - `page-dims`: writes `dims.json`, the page sizes collect uses, into bundle units packed before stage wrote it (`--root`, repeatable `--unit`, `--max-units`, `--dry-run`, `--check`, `--decode`; [Unit copies](#unit-copies-1743)). Prints a JSON summary and fails if any unit failed.
@@ -474,7 +474,7 @@ A quality campaign lives under `$SHARE_DIR/quality/<QUALITY_CAMPAIGN>` and a Qwe
    boinc/scripts/start-boinc-bridge.sh --env prod --step qwen-summary --var QWEN_CAMPAIGN=v1-probe
    ```
 
-6. **Collect (`BRIDGE_STEP=quality-collect`).** Joins assimilated `usnm_quality` (`QUALITY_SPOOL`), optional `usnm_qwen` (`QWEN_CAMPAIGN`, `QWEN_SPOOL`) and optional `usnm_surya` crop (`SURYA_CAMPAIGN`, `SURYA_SPOOL`, #968) results into `<campaign>/out/{pages.parquet,crops.parquet,summary.md}`, or uploads to `QUALITY_CURATED_URL` under `audit/quality/<QUALITY_CAMPAIGN>/`:
+6. **Collect (`BRIDGE_STEP=quality-collect`).** Joins assimilated `usnm_quality` (`QUALITY_SPOOL`), optional `usnm_qwen` (`QWEN_CAMPAIGN`, `QWEN_SPOOL`) and optional `usnm_surya` crop (`SURYA_CAMPAIGN`, `SURYA_SPOOL`, #968) results into `<campaign>/out/{pages.parquet,crops.parquet,summary.md}`, with `qwen-coverage.json` beside them when the campaign has a Qwen root, or uploads the three to `QUALITY_CURATED_URL` under `audit/quality/<QUALITY_CAMPAIGN>/`:
 
    ```sh
    boinc/scripts/start-boinc-bridge.sh --env prod --step quality-collect \
@@ -648,7 +648,37 @@ An empty `blockers` list does not make a spool ready to archive. The count compa
 - The table's time is when its collect finished, and nothing records when it started. The one-day margin stands in for the start.
 - Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`).
 
-No archive step exists. It needs a coverage record written by the collector, which #2407 tracks. Until then nothing moves these files. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+No archive step exists, and nothing moves these files. The collector now writes the coverage record such a step needs ([The Qwen coverage record](#the-qwen-coverage-record-2407)). This count does not read it. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+
+### The Qwen coverage record (#2407)
+
+A `collect` run that publishes to `--out-dir` for a campaign with a Qwen root writes `qwen-coverage.json` beside the tables (`crates/usnm-boinc/src/quality/qwen_coverage.rs`). Before the run reads any result, it lists the files of each staged Qwen unit in the spool it reads that unit from. A Xiaomi-model unit is listed from the Xiaomi spool, or not at all when none is configured. The listing takes sizes and modification times and opens no result. The record holds what the run saw and which of it the published tables account for.
+
+- `schema` (1), `campaign`, `qwen_root` and `spools` (the directories, resolved).
+- `listed_at` and `listed_at_unix`: when the listing began. The run read every result after that.
+- `tables`: the SHA-256 of `pages.parquet` and of `crops.parquet` as published with the record. The record is written after the tables. A record whose digests are not those of the tables beside it belongs to another publication and covers nothing.
+- `units`: one entry for each staged unit with a file in its spool, with `workunit`, `spool` (an index into `spools`), `state`, `excluded`, `pages`, `pages_joined`, `accounted` and `files` (each with `name`, `bytes` and `mtime_ns`).
+- `counts`: `staged` (every staged unit, with or without a file), `with_result`, `gave_up`, `partial`, `accounted` and `files`.
+
+A unit's `state` is `result` when all three outputs are there, `gave_up` when a give-up file is there without all three outputs, and `partial` when one or two outputs are there with no give-up file.
+
+`accounted` is true in three cases:
+
+- A result whose every page has rows in this publication. Collect looks a page's Qwen readings up when it builds the page's rows. A row part reused from the cache is keyed on the same Qwen files.
+- A result the exclusion list drops whole (`excluded`), which collect reads as no result.
+- A unit BOINC gave up. `quality collect` writes no dead letter for a Qwen give-up, so the record is where the give-up is written down.
+
+A result whose page has no rows yet is listed with `accounted` false. That is the case of a page whose quality unit is pending or failed, where collect publishes the tables and never looks the Qwen readings up. A `partial` unit is never accounted for.
+
+A reader has to compare each spool file with the record. A file in no unit's `files`, or one whose size or modification time is not the record's, arrived or changed after the listing and is not covered. A file of a unit with `accounted` false is not covered either.
+
+What the record does not do:
+
+- A `--curated-url` run writes none. The record holds local paths and is read on the host that holds the spool.
+- `qwen page-collect`, the collector of page-mode units, writes none.
+- Nothing reads it yet. The archive step still needs a lock on the spool directory and a sync of the directories it renames into, which #2407 tracks.
+
+The listing adds one read of each Qwen job file and five `stat` calls for each staged unit to every publishing run. Its cost on a large campaign has not been measured.
 
 ### Sustained non-English Qwen crop feed
 
