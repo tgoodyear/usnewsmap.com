@@ -1013,6 +1013,12 @@ jobs:
         run: scripts/ci/check-rust-toolchain.py
       - name: Base images come from the GHCR copies, not mirror.gcr.io
         run: scripts/ci/base-images.sh --check
+      # macOS and Windows disks ignore case; Linux CI wouldn't otherwise notice a pair like
+      # DeepZoom.tsx and deepzoom.ts (#2431).
+      - name: No two paths that differ only in case
+        run: |
+          scripts/ci/no-case-collisions.py
+          python3 -m unittest -v scripts/ci/test_no_case_collisions.py
 
   # The BOINC image and native-app builds (#1585). Each is its own workflow file, which also takes a
   # manual dispatch to publish (boinc-worker, -qwen, -ndlocr-lite); here `changes` has already

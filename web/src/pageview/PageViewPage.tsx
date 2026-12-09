@@ -23,7 +23,7 @@ import {
 import { browserKey } from "./browserKey";
 import { loadMarks, saveMark } from "./marks";
 import { DeepZoom, type DeepZoomHandle, type DeepZoomState } from "./DeepZoom";
-import { canDeepZoom, DEEP_STEP } from "./deepzoom";
+import { canDeepZoom, DEEP_STEP } from "./deepzoomGeometry";
 
 const ext = { target: "_blank", rel: "noopener noreferrer" } as const;
 

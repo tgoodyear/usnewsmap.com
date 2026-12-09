@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canDeepZoom, iiifTileSource, pageTransform, revealDelta, scaleFactors, visibleView } from "./deepzoom";
+import { canDeepZoom, iiifTileSource, pageTransform, revealDelta, scaleFactors, visibleView } from "./deepzoomGeometry";
 
 describe("scaleFactors", () => {
   it("stops at the first level where the scan fits one tile", () => {
