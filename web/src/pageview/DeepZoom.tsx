@@ -1,7 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type OpenSeadragon from "openseadragon";
-import { iiifTileSource, PAGE_BASE, pageTransform, revealDelta, visibleView } from "./deepzoom";
+import { iiifTileSource, PAGE_BASE, pageTransform, revealDelta, visibleView } from "./deepzoomGeometry";
 
 export type DeepZoomHandle = {
   /** Multiplies the zoom by `factor`, within the viewer's limits. */
