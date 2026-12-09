@@ -751,8 +751,13 @@ class Timings:
             self._add(self.execution_routes, execution_route, seconds, cpu, ok)
 
     def summary(self):
+        tick_seconds = self.clock() - self.started
+        # What no phase holds: the controller's own work between steps (reading and writing
+        # state, planning, sorting). A phase still open when this is read is not yet counted.
+        phased = sum(entry["seconds"] for entry in self.phases.values())
         return {
-            "tick_seconds": round(self.clock() - self.started, 3),
+            "tick_seconds": round(tick_seconds, 3),
+            "unphased_seconds": round(max(0.0, tick_seconds - phased), 3),
             "cpu_seconds": round(self.cpu() - self.cpu_started, 3),
             "phases": copy.deepcopy(self.phases),
             "commands": copy.deepcopy(self.commands),
@@ -770,6 +775,14 @@ def timed(phase):
                 return method(self, *args, **kwargs)
         return run
     return wrap
+
+
+def acquire_admission(admission, transport):
+    """Take the admission lock as the tick's `admission_wait` phase, so the time a plan spends
+    behind another plan's refill shows in the tick's timings and as a phase line when it ends."""
+    timings = getattr(transport, "timings", None)
+    with timings.phase("admission_wait") if timings is not None else contextlib.nullcontext():
+        return admission.acquire()
 
 
 class Terminated(BaseException):
@@ -5737,7 +5750,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if admission is not None and not drain and not after_gold and config.get("gold_onboarding"):
         # Gold units take room under the global cap as a refill does: one plan at a time (#1836),
         # counted from every plan's work as it stands once the lock is held.
-        gold_admitted = admission.acquire()
+        gold_admitted = acquire_admission(admission, transport)
         if gold_admitted:
             gold_demand, _, _, gold_records, gold_inventory = fresh_room()
     if gold_admitted and not drain and not after_gold and config.get("gold_onboarding"):
@@ -6130,7 +6143,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     room_other = budgeted_other
     room_inventory = snapshot
     if admission is not None:
-        admitted = admission.acquire()
+        admitted = acquire_admission(admission, transport)
         if admitted:
             demand, room_in_flight, room_pending, records, fresh = fresh_room()
             # Count again under the lock (#2131): plans admitted one after another each see what

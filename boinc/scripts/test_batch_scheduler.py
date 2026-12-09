@@ -5887,7 +5887,20 @@ class TimingsTests(unittest.TestCase):
         summary["phases"]["collect"]["count"] = 99
         self.assertEqual(timings.summary()["phases"]["collect"]["count"], 2)
 
-    def test_transport_counts_each_command_and_the_outer_phase_once(self):
+    def test_time_outside_every_phase_is_reported(self):
+        ticker = Ticker()
+        timings = ticker.timings()
+        ticker.now += 12
+        with timings.phase("collect"):
+            ticker.now += 30
+        ticker.now += 8
+        with timings.phase("admission_wait"):
+            ticker.now += 50
+        summary = timings.summary()
+        self.assertEqual(summary["tick_seconds"], 100)
+        self.assertEqual(summary["unphased_seconds"], 20)
+        self.assertEqual(summary["phases"]["admission_wait"]["seconds"], 50)
+
         ticker = Ticker()
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         t = batch.Transport(queue_config(), directory, timings=ticker.timings())
@@ -8806,6 +8819,7 @@ class SideBySidePlanTests(unittest.TestCase):
         config = queue_config()
         config["plan"] = "plan-a"
         view = PlanView(world, "plan-a")
+        view.timings = batch.Timings()
         holder = batch.Admission(directory / "admission.lock", 0)
         self.assertTrue(holder.acquire())
         try:
@@ -8817,8 +8831,14 @@ class SideBySidePlanTests(unittest.TestCase):
         self.assertFalse(lock.held)
         self.assertEqual([a for a in view.actions if a[0] in ("claim", "export", "submit")], [])
         self.assertEqual(world.rows, [])
+        # The wait is a phase of the tick: one acquire that lasted as long as the wait allowed.
+        waited = event["timings"]["phases"]["admission_wait"]
+        self.assertEqual((waited["count"], waited["failed"]), (1, 0))
+        self.assertGreaterEqual(waited["seconds"], 0.2)
         # The next tick, with the lock free, claims as before.
+        view.timings = batch.Timings()
         event = batch.tick(config, {}, view, lambda: None, NOW, admission=lock)
+        self.assertEqual(event["timings"]["phases"]["admission_wait"]["count"], 1)
         self.assertTrue(event["admission"]["held"])
         self.assertTrue([a for a in view.actions if a[0] == "claim"])
         self.assertFalse(lock.held)
