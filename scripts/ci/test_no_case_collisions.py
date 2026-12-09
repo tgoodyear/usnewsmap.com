@@ -18,8 +18,8 @@ class Collisions(unittest.TestCase):
     def test_modules_that_differ_in_case_and_extension(self):
         # The pair behind #2431: "./DeepZoom" found deepzoom.ts on macOS.
         self.assertEqual(
-            check.collisions(["web/src/pageview/DeepZoom.tsx", "web/src/pageview/deepzoom.ts"]),
-            [("web/src/pageview/DeepZoom.tsx", "web/src/pageview/deepzoom.ts")],
+            check.collisions(["app/pageview/DeepZoom.tsx", "app/pageview/deepzoom.ts"]),
+            [("app/pageview/DeepZoom.tsx", "app/pageview/deepzoom.ts")],
         )
         self.assertEqual(len(check.collisions(["src/Map.jsx", "src/map.mjs"])), 1)
 
