@@ -323,6 +323,24 @@ describe("submitWordFeedback (#2026)", () => {
       word_id: "20261101T120000Z:0:1:2",
       verdict: "wrong",
     });
+    // No key was given, so the body has no key field at all, as before #2044.
+    expect(init.body).not.toContain("browser_key");
+  });
+
+  it("adds the browser key when it is given one, and nothing else (#2044)", async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await submitWordFeedback("d", "w", "right", "00112233445566778899aabbccddeeff");
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.credentials).toBe("omit");
+    expect(init.headers).toEqual({ "content-type": "text/plain;charset=UTF-8" });
+    expect(JSON.parse(init.body as string)).toEqual({
+      v: 1,
+      doc_id: "d",
+      word_id: "w",
+      verdict: "right",
+      browser_key: "00112233445566778899aabbccddeeff",
+    });
   });
 
   it("rejects with the problem on a refusal and does not retry", async () => {

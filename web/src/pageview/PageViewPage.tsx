@@ -20,6 +20,7 @@ import {
   ZOOM_STEP,
   type PlacedWord,
 } from "./placement";
+import { browserKey } from "./browserKey";
 import { loadMarks, saveMark } from "./marks";
 import { DeepZoom, type DeepZoomHandle, type DeepZoomState } from "./DeepZoom";
 import { canDeepZoom, DEEP_STEP } from "./deepzoom";
@@ -235,7 +236,7 @@ function Viewer({ layout, docId: urlId, viewer }: { layout: PageLayout; docId: s
     saveMark(docId, word.id, verdict);
     // One try, no retry: a failure keeps the local mark and says so, without blocking the page.
     const seq = ++sendSeq.current;
-    submitWordFeedback(docId, word.id, verdict).then(
+    submitWordFeedback(docId, word.id, verdict, browserKey()).then(
       () => {
         if (seq === sendSeq.current) setSendFailed(false);
       },

@@ -435,14 +435,21 @@ const FEEDBACK_TIMEOUT_MS = 10_000;
 
 /**
  * Sends a reader's verdict on one word: `POST /v1/word-feedback` with the page id, the word
- * id and the verdict, and nothing else (#2026). No cookies, and no retry: a mark that fails
+ * id and the verdict (#2026), and this browser's random key when there is one (#2044,
+ * `pageview/browserKey.ts`). Nothing else goes. No cookies, and no retry: a mark that fails
  * stays in the reader's own localStorage and the caller says it wasn't sent. The body goes as
  * text/plain, which needs no CORS preflight, as the beacon does. Rejects on any failure.
  */
-export async function submitWordFeedback(docId: string, wordId: string, verdict: WordVerdict): Promise<void> {
+export async function submitWordFeedback(
+  docId: string,
+  wordId: string,
+  verdict: WordVerdict,
+  browserKey?: string,
+): Promise<void> {
   const res = await fetch(`${API_BASE}/v1/word-feedback`, {
     method: "POST",
-    body: JSON.stringify({ v: 1, doc_id: docId, word_id: wordId, verdict }),
+    // An absent key is left out of the body: `undefined` is dropped by JSON.stringify.
+    body: JSON.stringify({ v: 1, doc_id: docId, word_id: wordId, verdict, browser_key: browserKey }),
     credentials: "omit",
     headers: { "content-type": "text/plain;charset=UTF-8" },
     signal: AbortSignal.timeout(FEEDBACK_TIMEOUT_MS),

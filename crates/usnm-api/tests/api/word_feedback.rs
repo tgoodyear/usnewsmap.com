@@ -1,5 +1,6 @@
 //! `POST /v1/word-feedback` (06 §6.3.13, #2026): what a mark may hold, what
-//! is refused, what is stored, and that nothing about the reader is.
+//! is refused, what is stored, and that nothing about the reader is but the
+//! random key the browser chose to send (#2044).
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use super::common::{config, fixture_backend, refdata};
 
 const DOC: &str = "sn99000001_1896-05-04_ed-1_seq-1";
 const WORD: &str = "20261101T120000Z:0:1:2";
+const KEY: &str = "00112233445566778899aabbccddeeff";
 
 fn dir(name: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("usnm-word-feedback-{name}-{}", std::process::id()));
@@ -66,6 +68,11 @@ async fn send(
 
 fn mark(doc: &str, word: &str, verdict: &str) -> String {
     json!({"v": 1, "doc_id": doc, "word_id": word, "verdict": verdict}).to_string()
+}
+
+fn keyed(doc: &str, word: &str, verdict: &str, key: &Value) -> String {
+    json!({"v": 1, "doc_id": doc, "word_id": word, "verdict": verdict, "browser_key": key})
+        .to_string()
 }
 
 /// Every stored line under today's staging directory, once the writer has stopped.
@@ -129,6 +136,101 @@ async fn a_mark_is_accepted_and_stored_with_only_page_word_and_verdict() {
         .unwrap();
     assert_eq!(paths.len(), 1);
     assert!(paths[0].ends_with(".jsonl"), "{paths:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_browser_key_is_stored_with_its_mark_and_a_mark_without_one_is_stored_as_before() {
+    let root = dir("key");
+    let fb = feedback(&root);
+    let s = state_with(Some(fb.clone())).await;
+    let other = "ffeeddccbbaa99887766554433221100";
+    for body in [
+        keyed(DOC, WORD, "wrong", &json!(KEY)),
+        // The web app's media type, and a second browser on the same word.
+        keyed(&format!("loc:{DOC}"), WORD, "wrong", &json!(other)),
+        mark(DOC, WORD, "right"),
+    ] {
+        let req = Request::post("/v1/word-feedback")
+            .header(header::CONTENT_TYPE, "text/plain;charset=UTF-8")
+            .header("user-agent", "Mozilla/5.0 secret-agent")
+            .header("x-forwarded-for", "203.0.113.9")
+            .header("cookie", "a=b")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        assert_eq!(send(&s, req).await.0, StatusCode::NO_CONTENT, "{body}");
+    }
+    let mut lines = stored(&root, &fb).await;
+    lines.sort();
+    // The key is stored as sent, after the four fields a mark always had. The
+    // mark without one is the line this route wrote before the key existed.
+    assert_eq!(
+        lines,
+        vec![
+            format!(
+                r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"right"}}"#
+            ),
+            format!(
+                r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"wrong","browser_key":"{KEY}"}}"#
+            ),
+            format!(
+                r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"wrong","browser_key":"{other}"}}"#
+            ),
+        ]
+    );
+    let text = lines.join("\n");
+    for private in ["secret-agent", "203.0.113.9", "a=b"] {
+        assert!(!text.contains(private), "{private}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn a_browser_key_of_any_other_shape_refuses_the_mark_and_nothing_is_stored() {
+    let root = dir("badkey");
+    let fb = feedback(&root);
+    let s = state_with(Some(fb.clone())).await;
+    let keys = [
+        json!(""),
+        json!(null),
+        json!(7),
+        json!(true),
+        json!([KEY]),
+        json!({ "k": KEY }),
+        // One short, one long.
+        json!(&KEY[1..]),
+        json!(format!("{KEY}0")),
+        json!(KEY.to_uppercase()),
+        json!(KEY.replace('f', "g")),
+        json!("00112233-4455-6677-8899-aabbccddeeff"),
+        json!(format!(" {}", &KEY[1..])),
+        // 32 bytes, 31 characters.
+        json!(format!("{}\u{e9}", &KEY[2..])),
+        json!("../../../../../../../../../../.."),
+    ];
+    for key in keys {
+        let body = keyed(DOC, WORD, "wrong", &key);
+        let (status, headers, problem) = send(&s, request(&body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(headers[header::CONTENT_TYPE], "application/problem+json");
+        assert_eq!(problem["type"], "/errors/bad-parameter", "{body}");
+    }
+    // Two keys, or the key under another name, are refused too.
+    for body in [
+        format!(
+            r#"{{"v":1,"doc_id":"{DOC}","word_id":"{WORD}","verdict":"wrong","browser_key":"{KEY}","browser_key":"{KEY}"}}"#
+        ),
+        json!({"v": 1, "doc_id": DOC, "word_id": WORD, "verdict": "wrong", "key": KEY}).to_string(),
+        json!({"v": 1, "doc_id": DOC, "word_id": WORD, "verdict": "wrong", "browserKey": KEY})
+            .to_string(),
+    ] {
+        assert_eq!(
+            send(&s, request(&body)).await.0,
+            StatusCode::BAD_REQUEST,
+            "{body}"
+        );
+    }
+    assert!(stored(&root, &fb).await.is_empty());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -251,18 +353,47 @@ async fn unset_config_answers_503_with_a_problem() {
 }
 
 #[tokio::test]
-async fn do_not_track_does_not_stop_an_explicit_mark() {
+async fn do_not_track_does_not_stop_an_explicit_mark_but_drops_its_browser_key() {
     let root = dir("dnt");
     let fb = feedback(&root);
     let s = state_with(Some(fb.clone())).await;
+    let signals: [&[(&str, &str)]; 4] = [
+        &[("dnt", "1"), ("sec-gpc", "1")],
+        &[("dnt", "1")],
+        &[("sec-gpc", " 1 ")],
+        // Not a signal: the key is kept.
+        &[("dnt", "0"), ("sec-gpc", "0")],
+    ];
+    for (i, headers) in signals.iter().enumerate() {
+        let mut req =
+            Request::post("/v1/word-feedback").header(header::CONTENT_TYPE, "application/json");
+        for (name, value) in *headers {
+            req = req.header(*name, *value);
+        }
+        let word = format!("20261101T120000Z:0:1:{i}");
+        let req = req
+            .body(Body::from(keyed(DOC, &word, "wrong", &json!(KEY))))
+            .unwrap();
+        assert_eq!(send(&s, req).await.0, StatusCode::NO_CONTENT, "{headers:?}");
+    }
+    // A key of the wrong shape is still the client's error with the signal set.
     let req = Request::post("/v1/word-feedback")
         .header(header::CONTENT_TYPE, "application/json")
         .header("dnt", "1")
-        .header("sec-gpc", "1")
-        .body(Body::from(mark(DOC, WORD, "wrong")))
+        .body(Body::from(keyed(DOC, WORD, "wrong", &json!("nope"))))
         .unwrap();
-    assert_eq!(send(&s, req).await.0, StatusCode::NO_CONTENT);
-    assert_eq!(stored(&root, &fb).await.len(), 1);
+    assert_eq!(send(&s, req).await.0, StatusCode::BAD_REQUEST);
+    let mut rows: Vec<Value> = stored(&root, &fb)
+        .await
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    rows.sort_by_key(|r| r["word_id"].as_str().unwrap().to_owned());
+    let plain =
+        |i: u32| json!({"v": 1, "doc_id": DOC, "word_id": format!("20261101T120000Z:0:1:{i}"), "verdict": "wrong"});
+    let mut kept = plain(3);
+    kept["browser_key"] = json!(KEY);
+    assert_eq!(rows, vec![plain(0), plain(1), plain(2), kept]);
     let _ = std::fs::remove_dir_all(root);
 }
 

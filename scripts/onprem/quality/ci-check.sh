@@ -143,7 +143,9 @@ got=$(psql_admin -d usnm_quality -tA -c "SELECT engine_family, engine_version, s
 [ "$got" = "abbyy|12.0|FineReader|CCS Content Conversion Specialists" ] || die "loc_software after the load: $got"
 { echo "SET ROLE quality_reader;"; cat "$here/rank.sql"; } | psql_admin -d usnm_quality -v limit=5 > /dev/null
 # Readers' word marks (#2044), as the loader: a day loads, a rerun replaces it, and the rates
-# join the page's language. The deploy-check mark is left out.
+# join the page's language. The deploy-check mark is left out. The second day's marks carry
+# browser keys: the rates count them as marks like any other, and the key counts are per word
+# over both days (key a marked word 0 on both days and is one key).
 feedback=$(mktemp -d)
 mkdir "$feedback/days" "$feedback/alto"
 cat > "$feedback/days/2026-11-17.jsonl" <<'JSONL'
@@ -151,6 +153,15 @@ cat > "$feedback/days/2026-11-17.jsonl" <<'JSONL'
 {"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"right"}
 {"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:1","verdict":"wrong"}
 {"v":1,"doc_id":"2017270200_1891-10-08_ed-1_seq-2","word_id":"20261012T034307209479Z:0:0:0","verdict":"right"}
+JSONL
+cat > "$feedback/days/2026-12-20.jsonl" <<'JSONL'
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"wrong","browser_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"wrong","browser_key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"right","browser_key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"wrong","browser_key":"not-a-key"}
+JSONL
+cat > "$feedback/days/2026-12-21.jsonl" <<'JSONL'
+{"v":1,"doc_id":"sn1_1900-01-01_ed-1_seq-1","word_id":"20261101T120000Z:0:0:0","verdict":"wrong","browser_key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 JSONL
 cat > "$feedback/alto/sn1_1900-01-01_ed-1_seq-1.node1.20261101T120000Z.xml" <<'XML'
 <alto><Description><OCRProcessing ID="o"><ocrProcessingStep><processingSoftware>
@@ -161,9 +172,24 @@ for _ in 1 2; do
   { echo "SET ROLE quality_loader;"; python3 "$here/word_feedback.py" --days "$feedback/days" --alto "$feedback/alto" --print 2> /dev/null; } |
     psql_admin -d usnm_quality > /dev/null
 done
-rm -rf "$feedback"
 got=$(psql_admin -d usnm_quality -tA -c "SET ROLE quality_reader" -c "SELECT engine, lang, pages, words, marks, marks_wrong, round(wrong_rate::numeric, 3) FROM quality.word_feedback_rates")
-[ "$got" = "tesseract 5.5.0|eng|1|2|3|2|0.667" ] || die "word_feedback_rates after the load: $got"
+[ "$got" = "tesseract 5.5.0|eng|1|2|7|5|0.714" ] || die "word_feedback_rates after the load: $got"
+# Word 0 has 3 marks from key a and key b on day one of keys, 1 from key a the next day and 2
+# with no key from November: 2 keys said wrong (a twice, on two days), 1 said right, 1 said
+# both. Word 1 has one mark with no key. The line with a malformed key is not a mark.
+got=$(psql_admin -d usnm_quality -tA -c "SET ROLE quality_reader" -c "SELECT word_id, keys_right, keys_wrong, keys_both, unkeyed_right, unkeyed_wrong FROM quality.word_feedback_key_counts ORDER BY word_id")
+want='20261101T120000Z:0:0:0|1|2|1|1|1
+20261101T120000Z:0:0:1|0|0|0|0|1'
+[ "$got" = "$want" ] || die "word_feedback_key_counts after the load: $got"
+# Reloading one day replaces its keyed rows with it: a day file that lost its keys leaves none.
+sed -i 's/,"browser_key":"[0-9a-f]*"//' "$feedback/days/2026-12-21.jsonl"
+{ echo "SET ROLE quality_loader;"; python3 "$here/word_feedback.py" --days "$feedback/days" --alto "$feedback/alto" --day 2026-12-21 --print 2> /dev/null; } |
+  psql_admin -d usnm_quality > /dev/null
+got=$(psql_admin -d usnm_quality -tA -c "SELECT count(*) FILTER (WHERE day = '2026-12-21'), count(*) FROM quality.word_feedback_keyed")
+[ "$got" = "0|2" ] || die "word_feedback_keyed after one day's reload: $got"
+got=$(psql_admin -d usnm_quality -tA -c "SELECT keys_wrong, unkeyed_wrong FROM quality.word_feedback_key_counts WHERE word_id = '20261101T120000Z:0:0:0'")
+[ "$got" = "2|2" ] || die "word_feedback_key_counts after one day's reload: $got"
+rm -rf "$feedback"
 # crop_res (#968 A/B): existing rows read half.
 got=$(psql_admin -d usnm_quality -tA -c "SELECT DISTINCT crop_res FROM quality.reader_scores")
 [ "$got" = "half" ] || die "reader_scores' crop_res default: $got"
