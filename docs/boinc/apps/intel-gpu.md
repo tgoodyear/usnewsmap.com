@@ -212,6 +212,12 @@ hash from the repository, because the rendered file carries the host's secrets a
 app-version image prepared on the old `SERVER_IMAGE` renders the old file when it publishes,
 so prepare it again on the new one.
 
+The reviewed release pipeline's runtime install makes this re-pin itself when the restart
+changed only the host name in `config.xml`, and moves the window renewer's pin with it
+([The cohort controller's pin](../server/onprem.md#reviewed-resumable-release-pipeline-551)).
+It holds the step lock across the restart and the rewrite, so the timer stays enabled. Any
+other difference is left for the review above.
+
 The helper rechecks pristine DB state **inside the policy lock** and accepts an
 expected policy SHA and `--admit-until` deadline (checked under the lock and again
 just before the atomic rename; closing remains allowed), so a stale preview cannot overwrite a concurrent operator.

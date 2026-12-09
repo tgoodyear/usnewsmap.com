@@ -293,7 +293,7 @@ with open({str(lock_path)!r}, 'a') as lock:
             self.p.remote(self.directory, "verify", manifest())
         self.p.state.update(done=list(pipeline.PHASES[:4]))
         self.p.save()
-        self.p.run.side_effect = [pipeline.CommandFailed("ssh", 75), '{"installed": "bridge"}']
+        self.p.run.side_effect = [pipeline.CommandFailed("ssh", 75), '{"installed": "bridge", "cohort_pin": "absent"}']
         with patch.object(pipeline, "PHASES", pipeline.PHASES[:5]), patch.object(self.p, "preflight"), \
                 patch.object(self.p, "receipt"), patch.object(self.p, "workspace", return_value=self.directory), \
                 patch.object(self.p, "assert_reviewed"), patch.object(self.p, "candidate", return_value=manifest()):
@@ -344,6 +344,220 @@ with open({str(lock_path)!r}, 'a') as lock:
             artifacts.install(value, conf)
         call.assert_called_once_with("systemctl", "restart", "usnm-boinc-server.service", timeout=300)
         verify.assert_called_once_with(value, conf)
+
+    def cohort_fixture(self, before):
+        conf = self.directory / ("etc-" + uuid.uuid4().hex)
+        conf.mkdir()
+        (conf / "server.env").write_text("SERVER_IMAGE=sha256:" + "f" * 64 + "\n")
+        env = conf / "qwen-cohort-auto.env"
+        env.write_text("HELPER_SHA256=" + "1" * 64 + "\nCONFIG_SHA256=" + hashlib.sha256(before).hexdigest() +
+                       "\nMAX_ADMISSIONS=500\nENABLED_UNTIL=1765000000\nCAMPAIGN_ARGS=--campaign a b\n")
+        env.chmod(0o640)
+        renew = conf / "qwen-window-renew.sha256"
+        renew.write_text(artifacts.settings_hash(env.read_bytes()) + "\n")
+        return conf, env, renew
+
+    SERVING = "COMMAND\n/usr/bin/python3 /usr/bin/supervisord -n -c /opt/usnm/supervisord.conf\napache2 -k start"
+    STARTING = "COMMAND\n/bin/bash /opt/usnm/entrypoint.sh serve\ncurl https://supervisord.example/secret"
+
+    def install_across(self, conf, configs, tops=(), states=()):
+        """Runs install with the host's commands faked. `tops` and `states` are what `podman top` and
+        the controller unit's ActiveState answer in turn (an exception is raised); then the server
+        is serving and the unit inactive. `self.asked` is the pin each ActiveState query saw."""
+        restarted, tops, states, self.asked = [], list(tops), list(states), []
+        def call(*argv, **kwargs):
+            if argv[:2] == ("systemctl", "restart"):
+                restarted.append(rendered.call_count)
+            elif argv[:2] == ("podman", "top"):
+                self.assertEqual(argv, ("podman", "top", "usnm-boinc-server", "args"))
+                reply = tops.pop(0) if tops else self.SERVING
+            elif argv[:2] == ("systemctl", "show"):
+                self.assertEqual(argv, ("systemctl", "show", "usnm-qwen-cohort-auto.service",
+                                        "--property=ActiveState", "--value"))
+                self.asked.append((conf / "qwen-cohort-auto.env").read_bytes())
+                reply = states.pop(0) if states else "inactive"
+            else:
+                self.fail(argv)
+            if argv[1] != "restart":
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        with patch.object(artifacts, "inspect"), patch.object(artifacts, "verify_runtime"), patch.object(
+                artifacts, "call", side_effect=call), patch.object(artifacts.time, "sleep"), patch.object(
+                artifacts, "rendered_config", side_effect=configs) as rendered:
+            result = artifacts.install(manifest(), conf)
+        return result, restarted, rendered.call_count
+
+    CONFIG = (b"<boinc><config><db_passwd>secret</db_passwd><host>%s</host>"
+              b"<log_dir>/project/usnmocr/log_%s/</log_dir>%s</config></boinc>\n")
+
+    def test_a_restart_that_changes_only_the_host_name_moves_the_cohort_pin(self):
+        before, after = self.CONFIG % (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b""), self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        conf, env, renew = self.cohort_fixture(before)
+        old = env.read_bytes()
+        # The renewer hashes the settings with grep and sha256sum; the installer's hash must agree.
+        shell = subprocess.run("grep -v '^ENABLED_UNTIL=' " + str(env) + " | sha256sum | cut -d' ' -f1",
+                               shell=True, check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(artifacts.settings_hash(old), shell)
+        self.assertEqual(artifacts.settings_hash(old[:-1]), shell)
+        result, restarted, reads = self.install_across(conf, [before, after])
+        self.assertEqual((result, restarted, reads), ("updated", [1], 2))
+        self.assertEqual(env.read_bytes(), old.replace(hashlib.sha256(before).hexdigest().encode(),
+                                                       hashlib.sha256(after).hexdigest().encode()))
+        self.assertNotEqual(env.read_bytes(), old)
+        self.assertEqual(env.stat().st_mode & 0o777, 0o640)
+        self.assertEqual((conf / "qwen-cohort-auto.env.pre-repin").read_bytes(), old)
+        self.assertEqual((conf / "qwen-cohort-auto.env.pre-repin").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(renew.read_text(), artifacts.settings_hash(env.read_bytes()) + "\n")
+        self.assertNotEqual(renew.read_text().strip(), shell)
+        self.assertEqual(sorted(path.name for path in conf.iterdir()), [
+            "qwen-cohort-auto.env", "qwen-cohort-auto.env.pre-repin", "qwen-window-renew.sha256",
+            "server.env", "server.env.before-" + manifest()["source_commit"]])
+        # The next restart moves it again, and the kept copy follows.
+        again = self.CONFIG % (b"112233445566", b"112233445566", b"")
+        middle = env.read_bytes()
+        self.assertEqual(self.install_across(conf, [after, again])[0], "updated")
+        self.assertIn(hashlib.sha256(again).hexdigest().encode(), env.read_bytes())
+        self.assertEqual((conf / "qwen-cohort-auto.env.pre-repin").read_bytes(), middle)
+
+    def test_the_post_restart_read_waits_for_the_server_to_have_rendered_its_config(self):
+        # The share still holds the previous container's config.xml until the entrypoint has rendered
+        # it again, which is done once supervisord has replaced the entrypoint.
+        before, after = self.CONFIG % (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b""), self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        failed = subprocess.CalledProcessError(125, "podman")
+        conf, env, renew = self.cohort_fixture(before)
+        result, restarted, reads = self.install_across(conf, [before, after], tops=[failed, self.STARTING, self.STARTING])
+        self.assertEqual((result, restarted, reads), ("updated", [1], 2))
+        # Never seen serving in the time allowed: the file is not read, and the pin stays.
+        for tops in ([self.STARTING] * 5, [failed] * 5, [subprocess.TimeoutExpired("podman", 30)] * 5):
+            with self.subTest(tops=tops[0]):
+                conf, env, renew = self.cohort_fixture(before)
+                old = env.read_bytes()
+                with patch.object(artifacts, "RENDER_WAIT", 0):
+                    result, restarted, reads = self.install_across(conf, [before, before], tops=tops)
+                self.assertEqual((result, reads, env.read_bytes()), ("left-unread", 1, old))
+        # Without a controller env file the installer asks nothing about the server's processes.
+        conf, env, renew = self.cohort_fixture(before)
+        env.unlink()
+        self.assertEqual(self.install_across(conf, [], tops=[failed])[0], "absent")
+
+    def test_a_controller_start_that_read_the_old_pin_ends_before_the_lock_is_released(self):
+        # systemd expands CONFIG_SHA256 before flock runs. A start that did so before the rewrite
+        # is "activating" until it ends at the held lock, so the installer waits it out.
+        before, after = self.CONFIG % (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b""), self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        new = b"CONFIG_SHA256=" + hashlib.sha256(after).hexdigest().encode()
+        failed = subprocess.CalledProcessError(1, "systemctl")
+        conf, env, renew = self.cohort_fixture(before)
+        self.assertEqual(self.install_across(conf, [before, after], states=["activating", failed, "activating", "failed"])[0],
+                         "updated")
+        # Each query came after the new pin was in place, both pins.
+        self.assertEqual(len(self.asked), 4)
+        self.assertTrue(all(new in asked for asked in self.asked))
+        self.assertEqual(renew.read_text().strip(), artifacts.settings_hash(env.read_bytes()))
+        for states in (["activating"] * 3, [failed] * 3):
+            with self.subTest(states=states[0]):
+                conf, env, renew = self.cohort_fixture(before)
+                with patch.object(artifacts, "CONTROLLER_WAIT", 0):
+                    result = self.install_across(conf, [before, after], states=states)[0]
+                self.assertEqual(result, "updated-controller-unseen")
+                self.assertIn(new, env.read_bytes())
+        # No rewrite, no query.
+        conf, env, renew = self.cohort_fixture(before)
+        self.assertEqual(self.install_across(conf, [before, before])[0], "unchanged")
+        self.assertEqual(self.asked, [])
+
+    def test_any_other_config_change_or_doubt_leaves_the_cohort_pin_alone(self):
+        host = (b"0a1b2c3d4e5f", b"0a1b2c3d4e5f", b"")
+        before = self.CONFIG % host
+        moved = self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"")
+        failed = subprocess.CalledProcessError(1, "podman")
+        cases = (
+            ("left-config-differs", [before, self.CONFIG % (b"9f8e7d6c5b4a", b"9f8e7d6c5b4a", b"<daemon>new</daemon>")]),
+            ("left-config-differs", [before, self.CONFIG % (b"9f8e7d6c5b4a", b"0a1b2c3d4e5f", b"<x>9f8e7d6c5b4a</x>")]),
+            ("left-config-differs", [before, moved.replace(b"</config>", b"<host>second</host></config>")]),
+            ("left-config-differs", [before, moved.replace(b"<host>9f8e7d6c5b4a</host>", b"<host>bad host</host>")]),
+            # The host name must be in both places in each file: one without it compares as no host change.
+            ("left-config-differs", [before, before.replace(b"log_0a1b2c3d4e5f/", b"log_/")]),
+            ("left-config-differs", [before.replace(b"log_0a1b2c3d4e5f/", b"log_/"), before]),
+            ("left-config-differs", [before.replace(b"</config>", b"<host></host></config>"),
+                                     moved.replace(b"<boinc><config>", b"<boinc><config><host></host>")]),
+            ("left-config-differs", [before, moved.replace(b"</config>", b"<log_dir>/x/log_/</log_dir></config>")]),
+            ("left-unread", [failed, moved]), ("left-unread", [before, failed]),
+            ("left-unread", [before, subprocess.TimeoutExpired("podman", 30)]),
+            ("unchanged", [before, before]),
+        )
+        for index, (expected, configs) in enumerate(cases):
+            with self.subTest(expected=expected, index=index):
+                conf, env, renew = self.cohort_fixture(configs[0] if isinstance(configs[0], bytes) else before)
+                old, pinned = env.read_bytes(), renew.read_bytes()
+                self.assertEqual(self.install_across(conf, configs)[0], expected)
+                self.assertEqual((env.read_bytes(), renew.read_bytes()), (old, pinned))
+                self.assertFalse((conf / "qwen-cohort-auto.env.pre-repin").exists())
+        for text in ("CONFIG_SHA256=" + "0" * 64 + "\n",
+                     "CONFIG_SHA256=" + hashlib.sha256(before).hexdigest() + "\n" * 2 + "CONFIG_SHA256=" + "0" * 64 + "\n",
+                     "CONFIG_SHA256=" + hashlib.sha256(before).hexdigest() + " \n", "OTHER=1\n"):
+            with self.subTest(env=text):
+                conf, env, renew = self.cohort_fixture(before)
+                env.write_text(text)
+                self.assertEqual(self.install_across(conf, [before, moved])[0], "left-pin-mismatch")
+                self.assertEqual(env.read_text(), text)
+        # A retried runtime phase reads only the file its first attempt had already rendered.
+        conf, env, renew = self.cohort_fixture(before)
+        self.assertEqual(self.install_across(conf, [moved, moved])[0], "left-pin-mismatch")
+        self.assertIn(hashlib.sha256(before).hexdigest(), env.read_text())
+
+    def test_cohort_pin_without_a_controller_a_matching_renew_pin_or_a_writable_directory(self):
+        before, after = self.CONFIG % (b"aa", b"aa", b""), self.CONFIG % (b"bb", b"bb", b"")
+        conf, env, renew = self.cohort_fixture(before)
+        env.unlink()
+        self.assertEqual(self.install_across(conf, [])[0:3:2], ("absent", 0))
+        # A renew pin that did not name the settings was already refusing: it is not touched.
+        conf, env, renew = self.cohort_fixture(before)
+        renew.write_text("0" * 64 + "\n")
+        self.assertEqual(self.install_across(conf, [before, after])[0], "updated")
+        self.assertEqual(renew.read_text(), "0" * 64 + "\n")
+        conf, env, renew = self.cohort_fixture(before)
+        renew.unlink()
+        self.assertEqual(self.install_across(conf, [before, after])[0], "updated")
+        self.assertFalse(renew.exists())
+        conf, env, renew = self.cohort_fixture(before)
+        old = env.read_bytes()
+        with patch.object(artifacts, "replace_file", side_effect=PermissionError):
+            self.assertEqual(self.install_across(conf, [before, after])[0], "left-write-failed")
+        self.assertEqual(env.read_bytes(), old)
+        written = artifacts.replace_file
+        def third_fails(path, payload, mode):
+            if path == renew:
+                raise PermissionError
+            written(path, payload, mode)
+        with patch.object(artifacts, "replace_file", side_effect=third_fails):
+            self.assertEqual(self.install_across(conf, [before, after])[0], "updated-renew-pin-left")
+        self.assertIn(hashlib.sha256(after).hexdigest().encode(), env.read_bytes())
+        self.assertEqual(renew.read_text().strip(), artifacts.settings_hash(old))
+
+    def test_runtime_phase_records_the_cohort_pin_in_fixed_words(self):
+        by_hand = "pinned by hand"
+        for reply, recorded, warned in (('{"installed": "b", "cohort_pin": "updated"}', "updated", ""),
+                                        ('{"installed": "b", "cohort_pin": "left-config-differs"}', "left-config-differs", by_hand),
+                                        ('{"installed": "b", "cohort_pin": "updated-renew-pin-left"}', "updated-renew-pin-left", by_hand),
+                                        ('{"installed": "b", "cohort_pin": "updated-controller-unseen"}',
+                                         "updated-controller-unseen", "can still stop the window"),
+                                        ('{"installed": "b", "cohort_pin": "secret host output"}', "unknown", by_hand),
+                                        ('{"installed": "b"}', "unknown", by_hand)):
+            with self.subTest(reply=reply):
+                self.p.state.update(done=list(pipeline.PHASES[:4]), active=None, status="ready")
+                self.p.state.pop("cohort_pin", None)
+                self.p.run = Mock(return_value=reply)
+                with patch.object(pipeline, "PHASES", pipeline.PHASES[:5]), patch.object(self.p, "preflight"), \
+                        patch.object(self.p, "receipt"), patch.object(self.p, "workspace", return_value=self.directory), \
+                        patch.object(self.p, "assert_reviewed"), patch.object(self.p, "candidate", return_value=manifest()), \
+                        patch.object(onprem.sys, "stderr", new_callable=io.StringIO) as stderr:
+                    result = self.p.execute()
+                self.assertEqual((result["cohort_pin"], self.p.state["cohort_pin"]), (recorded, recorded))
+                self.assertEqual(json.loads(self.p.path.read_text())["cohort_pin"], recorded)
+                self.assertEqual(stderr.getvalue().count("\n"), 1 if warned else 0)
+                self.assertIn(warned, stderr.getvalue())
+                self.assertNotIn("secret", stderr.getvalue())
 
     def test_runtime_readback_refuses_pin_or_running_container_mismatch(self):
         conf = self.directory / "etc"
@@ -518,7 +732,7 @@ if '--dry-run' not in sys.argv:
                 failed_once = True
                 raise pipeline.PipelineError("interrupted after env write")
             self.assertIn("review-runtime", calls)
-            return {}
+            return {"installed": value["images"]["bridge"], "cohort_pin": "updated"} if action == "install" else {}
         def ct(command):
             if "--target publish" in command:
                 self.assertIn("review-app", calls)
@@ -554,6 +768,7 @@ if '--dry-run' not in sys.argv:
         self.assertEqual(calls.count("build"), 1)
         self.assertEqual(calls.count("publish"), 1)
         self.assertEqual(calls.count("install"), 2 if interrupt else 1)
+        self.assertEqual(self.p.state["cohort_pin"], "updated")
         final = json.loads((repo / self.p.settings).read_text())
         artifacts.validate(final)
         self.assertEqual(final["images"]["appver"], "sha256:" + "e" * 64)

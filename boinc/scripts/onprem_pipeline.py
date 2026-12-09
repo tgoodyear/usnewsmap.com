@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import re
 import shlex
+import sys
 
 from bootstrap_pipeline import Blocked, CommandFailed, Pipeline, PipelineError, atomic, fingerprint, load, release_mode_args
-from onprem_artifacts import BUSY, validate
+from onprem_artifacts import BUSY, COHORT_PINS, validate
 
 
 def load_onprem(path, args):
@@ -130,6 +131,12 @@ class OnpremPipeline(Pipeline):
                 raise PipelineError("missing reviewed main on-prem entrypoint: " + name)
         if self.config["kind"] == "native":
             verify_binary(self.config)
+
+    def execute(self):
+        result = super().execute()
+        if "cohort_pin" in self.state:
+            result["cohort_pin"] = self.state["cohort_pin"]
+        return result
 
     def release(self):
         return {key: self.config[key] for key in ("app", "version", "platform", "plan_class", "kind")}
@@ -256,7 +263,18 @@ class OnpremPipeline(Pipeline):
         elif phase == "runtime":
             work = self.workspace("runtime")
             self.assert_reviewed(work, "runtime")
-            self.remote(work, "install", self.candidate(work))
+            pin = self.remote(work, "install", self.candidate(work)).get("cohort_pin")
+            # Fixed words only: nothing the host printed reaches the state or the terminal.
+            self.state["cohort_pin"] = pin if pin in COHORT_PINS else "unknown"
+            if self.state["cohort_pin"] == "updated-renew-pin-left":
+                print("cohort controller pin moved, but the window renewer's pin was not; renewal stops "
+                      "until its settings are pinned by hand", file=sys.stderr)
+            elif self.state["cohort_pin"] == "updated-controller-unseen":
+                print("cohort controller pin moved, but its unit was not seen idle before the step lock "
+                      "was released; a start that read the old pin can still stop the window", file=sys.stderr)
+            elif self.state["cohort_pin"] not in ("absent", "unchanged", "updated"):
+                print("cohort controller pin not moved (" + self.state["cohort_pin"] + "); its window stops "
+                      "until config.xml is reviewed and pinned by hand", file=sys.stderr)
         elif phase in ("sign", "review-app"):
             work = self.workspace("signing")
             if phase == "review-app":
