@@ -1848,6 +1848,76 @@ async fn fetched_source_preserves_mixed_case_and_full_length_batches() {
 }
 
 #[tokio::test]
+async fn bulk_enqueue_leaves_a_permanent_failure_alone() {
+    let fx = fixture(true).await;
+    let curated = fx.stores.curated.as_ref();
+    let doc = key(4).doc_id();
+    let at = Utc::now() - chrono::Duration::hours(2);
+    let mut previous = queued(&doc, BATCH, "bulk");
+    previous.queued_at = at;
+    ledger::write_queued(curated, std::slice::from_ref(&previous), at, "prior")
+        .await
+        .unwrap();
+    let failed = at + chrono::Duration::minutes(1);
+    ledger::write_outcomes(
+        curated,
+        &[ledger::Outcome {
+            doc_id: doc.clone(),
+            outcome: ledger::DEAD_LETTERED.into(),
+            cause: Some("permanent".into()),
+            kind: None,
+            source: "prior-dead-letter".into(),
+            at: failed,
+            run: "prior".into(),
+            message_sha256: None,
+        }],
+        failed,
+        "prior",
+    )
+    .await
+    .unwrap();
+    let l = ledger::load(curated).await.unwrap();
+    assert!(l.outstanding(&doc).is_none() && l.failed_permanently(&doc));
+    let opts = EnqueueOptions {
+        pages: vec![doc.clone()],
+        reason: Reason::Bulk,
+        plan: "other-plan".into(),
+        batch: None,
+        include_outstanding: false,
+        dry_run: false,
+    };
+    let bulk = enqueue::enqueue(
+        &fx.state,
+        curated,
+        fx.stores.reference.as_ref(),
+        &fx.queue,
+        &opts,
+        &fx.gate().await,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk.queued, 0, "{bulk:?}");
+    assert_eq!(bulk.skipped.get("permanent_failure"), Some(&1));
+    let l = ledger::load(curated).await.unwrap();
+    assert_eq!(l.queued.get(&doc).map(|q| q.attempt), Some(1));
+    // A user request is unchanged: it queues the page again.
+    let user = enqueue::enqueue(
+        &fx.state,
+        curated,
+        fx.stores.reference.as_ref(),
+        &fx.queue,
+        &EnqueueOptions {
+            reason: Reason::User,
+            ..opts.clone()
+        },
+        &fx.gate().await,
+    )
+    .await
+    .unwrap();
+    assert_eq!(user.queued, 1, "{user:?}");
+}
+
+#[tokio::test]
 async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
     let fx = fixture(true).await;
     let doc = key(4).doc_id();

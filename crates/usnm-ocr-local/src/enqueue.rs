@@ -886,6 +886,18 @@ async fn enqueue_with_policy(
             skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
             continue;
         }
+        // A bulk list never resends a permanent failure. The BOINC plan that
+        // settled it may still hold the page, so a second message would be
+        // claimed as new work, and the bound retry would refuse the page.
+        if opts.reason == Reason::Bulk && ledger.failed_permanently(doc_id) {
+            skip_page(
+                &mut report,
+                "permanent_failure",
+                doc_id,
+                policy.private_pages,
+            );
+            continue;
+        }
         if policy.private_pages && ledger.imported(doc_id) {
             skip_page(&mut report, "already_ocr", doc_id, true);
             continue;

@@ -474,6 +474,20 @@ impl Ledger {
         }
     }
 
+    /// Whether the page's latest attempt ended in a `permanent` dead letter.
+    /// Such a page is sent again only by `ocr-requeue --cause permanent` or by
+    /// the BOINC retry, which is bound to the failed message.
+    pub fn failed_permanently(&self, doc_id: &str) -> bool {
+        let Some(q) = self.queued.get(doc_id) else {
+            return false;
+        };
+        self.outcomes.get(doc_id).is_some_and(|o| {
+            o.at >= q.queued_at
+                && o.outcome == DEAD_LETTERED
+                && o.cause.as_deref() == Some("permanent")
+        })
+    }
+
     /// How many distinct `unroutable` dead letters the page has had.
     pub fn unroutable_cycles(&self, doc_id: &str) -> u32 {
         self.unroutable
