@@ -406,11 +406,17 @@ def inventory(root, results, counts, nonce, pending_ids=(), existing_ids=None,
         else:
             complete = {"__file_result.json", "__file_text.txt", "__file_layout.xml"} <= names
             owners = [name]
-        if complete or names & {"_error", "_no_output_files"}:
+        terminal = bool(names & {"_error", "_no_output_files"})
+        if complete or terminal:
             for job_id in owners:
                 if jobs[job_id]["spool"] not in (None, directory):
                     raise ValueError("multiple assimilator spools for one job")
                 jobs[job_id]["spool"] = directory
+            if terminal and not bundled:
+                # The page's own unit failed for good (#2340): collect reads these markers before
+                # any output, so this spool can only mark the job failed, never publish it. Not
+                # for a bundle's marker: its pages go back to reserved, not to failed (#1059).
+                jobs[name]["spool_failed"] = True
     payload = {
         "schema_version": 1,
         "nonce": nonce,

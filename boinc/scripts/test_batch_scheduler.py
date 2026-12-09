@@ -3471,6 +3471,64 @@ class QueueModeTests(unittest.TestCase):
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         self.assertEqual(len([a for a in self.fake.actions if a[0] == "dead-letter"]), 1)
 
+    def test_a_page_exported_again_under_a_failed_first_attempts_id_is_collected_as_failed(self):
+        # #2340: a page given back and requested again has a new journal, at reserved, under the
+        # job id of its first attempt. BOINC still has that workunit, the bridge its journal at
+        # failed, and the server the spool with BOINC's terminal marker.
+        self.tick()
+        job_id, page = self.fake.rows[0]["job"]["id"], self.fake.rows[0]["job"]["message"]["page"]
+        self.assertEqual(self.fake.rows[0]["stage"], "reserved")
+        self.fake.extra_existing = {job_id}
+        spool = "/project/usnmocr/results/first-attempt"
+        # Without the inventory's word that the spool is a terminal failure's, the tick stops as
+        # before: a journal can be at failed with a whole result in its spool (a rejected one).
+        for remote in ({"stage": "failed", "spool": None}, {"stage": "failed", "spool": spool}):
+            with self.subTest(remote=remote):
+                self.fake.jobs[job_id] = remote
+                before = len(self.fake.actions)
+                with self.assertRaisesRegex(ValueError, f"SQL/journal mismatch for job {job_id}"):
+                    self.tick()
+                self.assertEqual(self.fake.actions[before:], [])
+        self.fake.jobs[job_id] = {"stage": "failed", "spool": spool, "spool_failed": True}
+        # Only a first attempt still at reserved: a retry's journal has its own id and rules.
+        self.assertTrue(batch.rebuilt_failed_first_attempt(self.fake.rows[0], self.fake.jobs[job_id]))
+        self.assertFalse(batch.rebuilt_failed_first_attempt(
+            {**self.fake.rows[0], "retry": {"previous_job": "f" * 64}}, self.fake.jobs[job_id]))
+        self.assertFalse(batch.rebuilt_failed_first_attempt(
+            {**self.fake.rows[0], "stage": "submitted"}, self.fake.jobs[job_id]))
+        self.assertFalse(batch.rebuilt_failed_first_attempt(self.fake.rows[0], None))
+        # With it, the tick collects the job, which marks it failed, and stops naming the page.
+        self.fake.terminal = True
+        before = len(self.fake.actions)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaisesRegex(ValueError, f"terminal BOINC failure: {page} .*--dead-letter-failed"):
+                self.tick()
+        self.assertIn(("collect", job_id), self.fake.actions[before:])
+        self.assertEqual(self.fake.rows[0]["stage"], "failed")
+        events = [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+        rebuilt = [event for event in events if event.get("event") == "boinc_batch_rebuilt_failed_job"]
+        self.assertEqual([event["pages"] for event in rebuilt], [[{"page": page, "job": job_id}]])
+        # Dead-lettered like any other terminal failure, once, and never submitted again.
+        self.fake.terminal = False
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        after = self.fake.actions[before:]
+        self.assertEqual([a for a in after if a[0] == "dead-letter"], [("dead-letter", [job_id])])
+        self.assertNotIn(("submit", job_id), after)
+        self.assertEqual(self.fake.jobs[job_id]["stage"], "failed")
+
+    def test_a_spool_failed_mark_must_be_true_and_name_a_spool(self):
+        self.tick()
+        job_id = self.fake.rows[0]["job"]["id"]
+        for remote in ({"stage": "failed", "spool": None, "spool_failed": True},
+                       {"stage": "failed", "spool": "/project/usnmocr/results/x", "spool_failed": False},
+                       {"stage": "failed", "spool": "/project/usnmocr/results/x", "spool_failed": "yes"}):
+            with self.subTest(remote=remote):
+                self.fake.jobs[job_id] = remote
+                with self.assertRaisesRegex(ValueError, "invalid server job record"):
+                    self.tick()
+
     def test_refill_cap_shortens_the_refill_but_not_collection(self):
         # #1447: a smaller batch_size leaves results held, and a held result stops the refill.
         for batch_size, refill_cap, held, collects in ((1, None, 1, 1), (2, 1, 0, 2)):

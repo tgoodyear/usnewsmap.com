@@ -3843,6 +3843,21 @@ def owed_native_pause_clears(state):
     return [clear for clear in owed if isinstance(clear, dict)] if isinstance(owed, list) else []
 
 
+def rebuilt_failed_first_attempt(record, remote):
+    """A first attempt exported again under the job id of one that failed for good (#2340): the
+    plan and the queue time are not in a first attempt's id, so a page given back and requested
+    again can get it. The bridge's journal of the old attempt is at `failed`, and the inventory
+    says its spool holds BOINC's terminal marker (`spool_failed`). Collect reads that marker
+    before any output, so collecting this job can only mark it failed, and the page is
+    dead-lettered like any other terminal failure. It is never submitted: submission needs a
+    bridge journal that is absent or reserved. Without `spool_failed` (an older server image, a
+    spool already archived, or a journal marked failed for another reason, such as a rejected
+    result) this is false, and the tick stops as before."""
+    return (record["stage"] == "reserved" and not record.get("retry") and bool(remote)
+            and remote.get("stage") == "failed" and remote.get("spool_failed") is True
+            and bool(remote.get("spool")))
+
+
 def settled(record):
     """Nothing more for the controller to do with this job: published, failed for good, or kept
     by a held trust scope."""
@@ -5516,7 +5531,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(isinstance(server, dict) and len(server) <= MAX_JOBS, "invalid server job inventory")
     for job_id, job in server.items():
         require(ID.fullmatch(job_id) and isinstance(job, dict) and job.get("stage") in STAGES
-                and (job.get("spool") is None or isinstance(job["spool"], str)),
+                and (job.get("spool") is None or isinstance(job["spool"], str))
+                and ("spool_failed" not in job
+                     or (job["spool_failed"] is True and isinstance(job.get("spool"), str))),
                 "invalid server job record")
     warn_near_cap("bridge_journals", len(server), MAX_JOBS, now)
     # Bundles whose journals are gone count as rows but add no pages, so warn on the larger.
@@ -5637,8 +5654,21 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # A held job (#835) is settled like a published one and never submitted again; one
         # restored from the archive has no bridge journal left, but may still have its row.
         require(settled(record) or job_id not in existing_jobs or
-                server.get(job_id, {}).get("stage") == "submitted",
+                server.get(job_id, {}).get("stage") == "submitted" or
+                rebuilt_failed_first_attempt(record, server.get(job_id)),
                 f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
+    rebuilt = sorted((page, record["job"]["id"]) for page, record in owned.items()
+                     if rebuilt_failed_first_attempt(record, server.get(record["job"]["id"])))
+    if rebuilt:
+        try:
+            print(json.dumps({
+                "event": "boinc_batch_rebuilt_failed_job", "schema_version": 1, "plan": config["plan"],
+                "pages": [{"page": page, "job": job_id} for page, job_id in rebuilt],
+                "message": "exported again under the job id of a first attempt that failed for good: "
+                           "collected as failed from the kept spool, never submitted (#2340)"},
+                sort_keys=True), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
     selected = state.setdefault("selected", {})
     for page in owned:
         selected.setdefault(page, now)
