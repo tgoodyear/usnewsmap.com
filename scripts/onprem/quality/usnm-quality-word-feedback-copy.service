@@ -1,9 +1,9 @@
 [Unit]
-Description=usnewsmap word marks: copy the feedback store's closed days for the loader (#2436)
+Description=usnewsmap word marks: copy the feedback store's closed days for usnm-quality-feedback-load (#2436)
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/usnm/quality-word-feedback-copy.env
-ExecStart=/opt/usnm-quality-feed/word-feedback-copy.sh --store ${STORE} --dest ${DEST}
+ExecStart=/opt/usnm-quality-feed/word-feedback-copy.sh --store ${STORE} --dest ${DEST} --owner ${OWNER}
 Nice=10
 TimeoutStartSec=15min

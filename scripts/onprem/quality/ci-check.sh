@@ -190,8 +190,8 @@ got=$(psql_admin -d usnm_quality -tA -c "SELECT count(*) FILTER (WHERE day = '20
 got=$(psql_admin -d usnm_quality -tA -c "SELECT keys_wrong, unkeyed_wrong FROM quality.word_feedback_key_counts WHERE word_id = '20261101T120000Z:0:0:0'")
 [ "$got" = "2|2" ] || die "word_feedback_key_counts after one day's reload: $got"
 rm -rf "$feedback"
-# The schedule (#2436): the copy takes closed days only and leaves the store as it was, and the
-# daily load picks the days whose copy changed since their last load.
+# The copy of the day files (#2436): closed days only, private, never into the store, and the
+# store is left as it was.
 wf=$(mktemp -d)
 mkdir -p "$wf/store/days"
 for d in 2026-12-08 2026-12-09 2026-12-10; do echo "{\"d\":\"$d\"}" > "$wf/store/days/$d.jsonl"; done
@@ -202,14 +202,10 @@ got=$("$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 
 [ "$(ls "$wf/copy" | tr '\n' ' ')" = "2026-12-08.jsonl 2026-12-09.jsonl " ] || die "copy after 01:00: $(ls "$wf/copy")"
 [[ $got == *'"copied":1,"unchanged":1'* ]] || die "copy report: $got"
 [ "$(cd "$wf/store" && find . -type f -exec sha256sum {} + | sort)" = "$before" ] || die "the copy changed the store"
-got=$(DAYS="$wf/copy" ALTO="$wf" STATE="$wf/state" "$here/word-feedback-daily.sh" --list | tr '\n' ' ')
-[ "$got" = "2026-12-08 2026-12-09 " ] || die "days due with no state: $got"
-mkdir -p "$wf/state"; sha256sum < "$wf/copy/2026-12-08.jsonl" | cut -d' ' -f1 > "$wf/state/2026-12-08.sha256"
-got=$(DAYS="$wf/copy" ALTO="$wf" STATE="$wf/state" "$here/word-feedback-daily.sh" --list | tr '\n' ' ')
-[ "$got" = "2026-12-09 " ] || die "days due after one load: $got"
-echo '{"d":"changed"}' > "$wf/copy/2026-12-08.jsonl"
-got=$(DAYS="$wf/copy" ALTO="$wf" STATE="$wf/state" "$here/word-feedback-daily.sh" --list | tr '\n' ' ')
-[ "$got" = "2026-12-08 2026-12-09 " ] || die "days due after a changed copy: $got"
+[ "$(stat -c %a "$wf/copy" "$wf/copy/2026-12-08.jsonl" | tr '\n' ' ')" = "700 600 " ] || die "the copy is not private"
+for bad in "$wf/store/days" "$wf/store/x"; do
+  ! "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$bad" 2> /dev/null || die "a copy into the store was accepted: $bad"
+done
 rm -rf "$wf"
 # crop_res (#968 A/B): existing rows read half.
 got=$(psql_admin -d usnm_quality -tA -c "SELECT DISTINCT crop_res FROM quality.reader_scores")
