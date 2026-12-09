@@ -218,7 +218,7 @@ Where each source comes in:
   by hand on 9 December 2026 (#2044), and the store held no other mark then. The script still
   leaves out that one "right" mark (`SKIP`), so a copy of that day put back would not count it.
   On the batch host `usnm-quality-feedback-load.timer` runs the script once a day over a
-  read-only copy of the day files at `/srv/word-feedback/days`. `quality-feed-install.sh`
+  read-only copy of the day files (the unit file names the directory). `quality-feed-install.sh`
   installs the unit and enables it once that directory is there. The day files hold browser
   keys, so that copy is kept private and the unit prints counts only.
 
