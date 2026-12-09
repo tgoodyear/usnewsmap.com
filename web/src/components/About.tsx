@@ -111,6 +111,14 @@ export const About = forwardRef<HTMLDialogElement>(function About(_, ref) {
           1/2 as well. Each result links to the full page image at the Library of Congress.
         </p>
         <p>
+          We read some pages again ourselves, with help from volunteers&apos; computers, and use our text after quality
+          checks. <a href="/datasets">Dataset details</a> lists what is searchable, and the{" "}
+          <a href="https://ocr.usnewsmap.com/" {...ext}>
+            processing status page
+          </a>{" "}
+          shows the work under way.
+        </p>
+        <p>
           US News Map is maintained by{" "}
           <a href="https://goodyeartechnical.com/" {...ext}>
             Trevor Goodyear

@@ -5,7 +5,7 @@ import { AMERICAN_STORIES_BADGE } from "../lib/matchSource";
 import { count, when } from "./format";
 import { auditRate, japaneseOcr, lastUpdate, localDate, longDate, ocrAudit } from "./now";
 import { LanguagesSection, PageLanguagesSection, SortableTable, StatesSection, type Column } from "./PagesTables";
-import { Bar, Ext, Table, Time, Unavailable } from "./parts";
+import { Bar, Ext, OCR_STATUS, Table, Time, Unavailable } from "./parts";
 import {
   byDecade,
   dayDate,
@@ -457,6 +457,10 @@ export function OurOcr({ s, now }: { s: Status; now: number }) {
       <p>
         Missing or garbled text hides search matches. We reprocess selected scans and use replacement text only after
         quality checks. The counts below include replacements in the published index, not work still being processed.
+      </p>
+      <p>
+        The <Ext href={OCR_STATUS}>processing status page</Ext> shows the work still under way: scans fetched, pages per
+        day and accuracy.
       </p>
       {sources === undefined ? (
         <p className="status-empty">This server doesn&apos;t say how many pages that is.</p>

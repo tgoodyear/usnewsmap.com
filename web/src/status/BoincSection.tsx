@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { count } from "./format";
-import { Ext, Table, Time } from "./parts";
+import { Ext, OCR_STATUS, Table, Time } from "./parts";
 
 const PROJECT = "https://boinc.usnewsmap.com";
 const LABELS: Record<string, string> = {
@@ -132,7 +132,8 @@ export function BoincSection({ now }: { now: number }) {
       <p>
         Completed and validated means a task passed BOINC validation—not that its text is accepted or searchable.
         Quality checks, collection and an index update are separate steps.{" "}
-        <Ext href={`${PROJECT}/server_status.php`}>Project status</Ext>.
+        <Ext href={`${PROJECT}/server_status.php`}>Project status</Ext> and{" "}
+        <Ext href={OCR_STATUS}>processing status</Ext>.
       </p>
     </section>
   );

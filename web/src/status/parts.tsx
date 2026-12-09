@@ -96,6 +96,9 @@ export function Time({ iso, now }: { iso: string | null; now: number }) {
   );
 }
 
+/** The live page for our own OCR work: scans fetched, pages per day, volunteer computing and accuracy. */
+export const OCR_STATUS = "https://ocr.usnewsmap.com/";
+
 /** A link that opens another site in a new tab. */
 export function Ext({ href, children }: { href: string; children: ReactNode }) {
   return (
