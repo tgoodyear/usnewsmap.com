@@ -82,6 +82,19 @@ class Pairing(unittest.TestCase):
         self.assertEqual(bt.pair_words(["של", "ום"], ["שלום"], {}, 0.34), ([], 2))
         self.assertEqual(bt.pair_words(["זאָגט", "של", "ום"], ["זאגט", "שלום"], {}, 0.34), ([(0, "זאגט")], 2))
 
+    def test_same_count_leaves_out_a_stretch_one_reading_joined_or_split(self):
+        """Control sets: reading a's one box "1,20.1.25" holds the print "1,20—1,25", more than reading b's "1,20"."""
+        for a, b, pair in ((["zu", "1,20.1.25", "bez."], ["zu", "1,20", "—", "1,25", "bez."], (1, "1,20")),
+                           (["auf", "bi", "Geld"], ["auf", "bz", "G", "Geld"], (1, "bz")),
+                           (["um", "31", "an"], ["um", "3", "Uhr:", "an"], (1, "3"))):
+            self.assertEqual(bt.pair_words(a, b, {}, 0.34), ([pair], 0))
+            self.assertEqual(bt.pair_words(a, b, {}, 0.34, True), ([], 1))
+        # a stretch with as many words in one reading as in the other pairs as it does without the rule
+        for a, b in ((["der", "Rcchte", "und", "Pflichtcn", "des"], ["der", "Rechte", "und", "Pflichten", "des"]),
+                     (["der", "Rcchte", "Pflichtcn", "des"], ["der", "Rechte", "Pflichten", "des"])):
+            self.assertEqual(bt.pair_words(a, b, {}, 0.34, True), bt.pair_words(a, b, {}, 0.34))
+            self.assertEqual([wb for _, wb in bt.pair_words(a, b, {}, 0.34, True)[0]], ["Rechte", "Pflichten"])
+
     def test_matched_neighbour_is_not_a_split(self):
         self.assertEqual(bt.pair_words(["איז", "זי"], ["אי", "זי"], {}, 0.34), ([(0, "אי")], 0))
 
@@ -160,6 +173,36 @@ class Build(unittest.TestCase):
             self.assertEqual(Image.open(os.path.join(out, "clips", t["word"])).size, (80 + 2 * 7, 40))
             lang = json.load(open(os.path.join(out, "language.json"), encoding="utf-8"))
             self.assertEqual(lang, {"name": "Yiddish", "dir": "rtl", "examples": {}, "equivalents": {"װ": "וו"}})
+
+    def test_same_word_count(self):
+        """--same-word-count leaves out the pair in a stretch one reading joined, keeps the others and counts what it left out."""
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as d:
+            Image.new("L", (400, 40), 255).save(os.path.join(d, "l1.png"))
+            texts = ["zu", "1,20.1.25", "bez.", "Rcchte"]
+            line = {"id": "p1_l1", "image": "l1.png", "page": "reichsanzeiger/1857_114_0453", "source": "https://example.org/", "label": "L",
+                    "a": " ".join(texts), "a_words": [{"text": t, "box": [10 + 100 * k, 5, 80, 30]} for k, t in enumerate(texts)],
+                    "b": "zu 1,20 — 1,25 bez. Rechte"}
+            with open(os.path.join(d, "lines.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            with open(os.path.join(d, "cfg.json"), "w", encoding="utf-8") as f:
+                json.dump({"name": "German", "dir": "ltr"}, f)
+            got = {}
+            for name, extra in (("plain", []), ("same", ["--same-word-count"])):
+                out = os.path.join(d, name)
+                p = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "build_tasks.py"), "--lines",
+                                    os.path.join(d, "lines.jsonl"), "--images", d, "--lang", "de", "--set", "t1", "--a-is", "tesseract",
+                                    "--b-is", "reference", "--language-config", os.path.join(d, "cfg.json"), "--out-dir", out, *extra],
+                                   check=True, capture_output=True, text=True)
+                got[name] = ([json.loads(x)["id"] for x in open(os.path.join(out, "tasks.jsonl"), encoding="utf-8")], p.stdout)
+            self.assertEqual(got["plain"][0], ["de/t1/p1_l1~1", "de/t1/p1_l1~3"])
+            self.assertNotIn("--same-word-count", got["plain"][1])
+            self.assertEqual(got["same"][0], ["de/t1/p1_l1~3"])
+            self.assertIn("1 lines, 1 tasks, 1 words of reading a left out", got["same"][1])
+            self.assertIn("1 tasks left out where the readings have different numbers of words (--same-word-count)", got["same"][1])
 
     def test_explicit_words_pair_by_position(self):
         """Repeated words: aligning `ᎠᎵ ᎠᎴ ᎠᎴ` with `ᎠᎴ ᎠᎴ ᎠᎴ` finds no pair, but the line says word 0 differs."""
