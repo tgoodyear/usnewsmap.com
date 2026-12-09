@@ -3497,20 +3497,41 @@ class QueueModeTests(unittest.TestCase):
         self.assertFalse(batch.rebuilt_failed_first_attempt(
             {**self.fake.rows[0], "stage": "submitted"}, self.fake.jobs[job_id]))
         self.assertFalse(batch.rebuilt_failed_first_attempt(self.fake.rows[0], None))
-        # With it, the tick collects the job, which marks it failed, and stops naming the page.
-        self.fake.terminal = True
+        # With it, the tick collects the job. As on the server, the collect step marks the journal
+        # failed and then fails ("BOINC terminal failure"), which fails a container plan's tick.
+        collect = self.fake.collect
+
+        def terminal_collect(job_id, spool):
+            self.fake.terminal = True
+            try:
+                collect(job_id, spool)
+            finally:
+                self.fake.terminal = False
+            raise RuntimeError("collect failed; inspect the execution privately before retrying")
+
+        self.fake.collect = terminal_collect
         before = len(self.fake.actions)
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            with self.assertRaisesRegex(ValueError, f"terminal BOINC failure: {page} .*--dead-letter-failed"):
+            with self.assertRaisesRegex(RuntimeError, "collect failed"):
                 self.tick()
-        self.assertIn(("collect", job_id), self.fake.actions[before:])
+        self.assertEqual([a for a in self.fake.actions[before:] if a[0] in ("collect", "submit", "dead-letter")],
+                         [("collect", job_id)])
         self.assertEqual(self.fake.rows[0]["stage"], "failed")
         events = [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
         rebuilt = [event for event in events if event.get("event") == "boinc_batch_rebuilt_failed_job"]
         self.assertEqual([event["pages"] for event in rebuilt], [[{"page": page, "job": job_id}]])
+        # The next tick no longer stops on the mismatch. It names the page as a terminal failure,
+        # before any collect, and says so each tick until the page is dead-lettered.
+        for _ in range(2):
+            ticked = len(self.fake.actions)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaisesRegex(ValueError, f"terminal BOINC failure: {page} .*--dead-letter-failed"):
+                    self.tick()
+            self.assertEqual([a for a in self.fake.actions[ticked:] if a[0] in ("collect", "submit", "dead-letter")], [])
+            self.assertNotIn("boinc_batch_rebuilt_failed_job", stderr.getvalue())
         # Dead-lettered like any other terminal failure, once, and never submitted again.
-        self.fake.terminal = False
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
         after = self.fake.actions[before:]
