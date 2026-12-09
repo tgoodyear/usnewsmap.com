@@ -1268,7 +1268,7 @@ class AppReleaseArgs(unittest.TestCase):
 
 
 class AppReleaseSigningKeyFile(unittest.TestCase):
-    """--signing-key-file, the operator-authorized fallback to the cold/signing dataset."""
+    """--signing-key-file, the operator-authorized fallback to the signing dataset."""
 
     def script(self):
         return Path(APP_RELEASE_SCRIPT).read_text()

@@ -145,8 +145,9 @@ With `"server": "onprem"` in the settings (prod since 21 October 2026) the scrip
 unless it also gets `--onprem-host` and `--onprem-ct` (step 4 below). Every `--env prod`
 release command on this page then takes them.
 
-`--signing-key-dir` (default `/cold/signing/boinc`) and `--signing-dataset` (default
-`cold/signing`) name where the private key is on the signing host. `--what-if` runs the
+`--signing-key-dir` and `--signing-dataset` name where the private key is on the signing host:
+the directory that holds `code_sign_private`, and the ZFS dataset that directory is in. Both have
+defaults in the script, which match the signing host as it is set up now. `--what-if` runs the
 read-only checks and prints the plan.
 
 For a **PR-first release**, use `--prepare-only` to stage, sign and build the
@@ -612,12 +613,13 @@ only batch-1621 units. Why, and how line jobs and their gold are submitted, is i
 - `codeSignPublicKey` in the settings: the public half of the key on the signing host.
 - `images.worker`: the public GHCR worker image, by digest (below).
 - SSH as root to the signing host, with the key's dataset unlocked by hand:
-  `zfs load-key cold/signing && zfs mount cold/signing`. The script never unlocks it.
+  `zfs load-key <dataset> && zfs mount <dataset>`, where `<dataset>` is the `--signing-dataset`
+  value. The script never unlocks it.
 - podman on the signing host.
 
 ## Operator-authorized Key Vault signing
 
-The usual signing key is `code_sign_private` in the `cold/signing` dataset on the signing host,
+The usual signing key is `code_sign_private` in an encrypted dataset on the signing host,
 whose passphrase only the maintainer holds (`keylocation=prompt`). When the maintainer can't
 unlock it and explicitly authorizes a release anyway, `--signing-key-file FILE` signs with the
 key's backup in the home Key Vault (secret `boinc-code-sign-private`, base64, with a `sha256` tag

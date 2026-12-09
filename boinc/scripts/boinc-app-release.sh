@@ -174,7 +174,7 @@ esac
 [[ $KEY_DATASET =~ ^[A-Za-z0-9/._-]+$ ]] || die "--signing-dataset must be a ZFS dataset name"
 # --signing-key-file: the operator-authorized fallback (docs/boinc/apps/app-release.md, "Operator-
 # authorized Key Vault signing"): the private key in a root-only tmpfs file on the signing host
-# instead of the unlocked cold/signing dataset. It replaces the dataset, never adds to it.
+# instead of the unlocked signing dataset. It replaces the dataset, never adds to it.
 if [ -n "$KEY_FILE" ]; then
   ! $KEY_DIR_SET && ! $KEY_DATASET_SET ||
     die "--signing-key-file replaces --signing-key-dir and --signing-dataset; give one or the other"
