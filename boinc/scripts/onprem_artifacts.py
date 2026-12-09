@@ -172,10 +172,14 @@ def controller_idle():
 def without_host(config):
     # render_config writes the container's host name twice: <host> and the log directory under it.
     hosts = re.findall(rb"<host>([A-Za-z0-9][A-Za-z0-9.-]*)</host>", config)
-    if len(hosts) != 1:
+    if len(hosts) != 1 or config.count(b"<host>") != 1:
         raise ValueError("config.xml must have exactly one host field")
-    return config.replace(b"<host>" + hosts[0] + b"</host>", b"<host></host>").replace(
-        b"/log_" + hosts[0] + b"/</log_dir>", b"/log_/</log_dir>")
+    # Both must be there once and name the same host, or a file without the name in one of them
+    # (a log directory changed to "log_/", say) would compare equal to one that has it.
+    log = b"/log_" + hosts[0] + b"/</log_dir>"
+    if config.count(log) != 1 or config.count(b"</log_dir>") != 1:
+        raise ValueError("config.xml must have exactly one log directory, named for its host")
+    return config.replace(b"<host>" + hosts[0] + b"</host>", b"<host></host>").replace(log, b"/log_/</log_dir>")
 
 
 def settings_hash(env):

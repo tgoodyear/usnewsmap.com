@@ -476,13 +476,19 @@ with open({str(lock_path)!r}, 'a') as lock:
             ("left-config-differs", [before, self.CONFIG % (b"9f8e7d6c5b4a", b"0a1b2c3d4e5f", b"<x>9f8e7d6c5b4a</x>")]),
             ("left-config-differs", [before, moved.replace(b"</config>", b"<host>second</host></config>")]),
             ("left-config-differs", [before, moved.replace(b"<host>9f8e7d6c5b4a</host>", b"<host>bad host</host>")]),
+            # The host name must be in both places in each file: one without it compares as no host change.
+            ("left-config-differs", [before, before.replace(b"log_0a1b2c3d4e5f/", b"log_/")]),
+            ("left-config-differs", [before.replace(b"log_0a1b2c3d4e5f/", b"log_/"), before]),
+            ("left-config-differs", [before.replace(b"</config>", b"<host></host></config>"),
+                                     moved.replace(b"<boinc><config>", b"<boinc><config><host></host>")]),
+            ("left-config-differs", [before, moved.replace(b"</config>", b"<log_dir>/x/log_/</log_dir></config>")]),
             ("left-unread", [failed, moved]), ("left-unread", [before, failed]),
             ("left-unread", [before, subprocess.TimeoutExpired("podman", 30)]),
             ("unchanged", [before, before]),
         )
         for index, (expected, configs) in enumerate(cases):
             with self.subTest(expected=expected, index=index):
-                conf, env, renew = self.cohort_fixture(before)
+                conf, env, renew = self.cohort_fixture(configs[0] if isinstance(configs[0], bytes) else before)
                 old, pinned = env.read_bytes(), renew.read_bytes()
                 self.assertEqual(self.install_across(conf, configs)[0], expected)
                 self.assertEqual((env.read_bytes(), renew.read_bytes()), (old, pinned))

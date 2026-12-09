@@ -117,7 +117,7 @@ The pipeline's state and its final result carry the outcome as `cohort_pin`:
 | `updated-renew-pin-left`    | The pin moved, but the renewer's pin could not be written. Pin the settings by hand.                                                              |
 | `updated-controller-unseen` | The pin moved, but the controller's unit was not seen idle before the lock was released. A start that read the old pin can still stop the window. |
 | `left-pin-mismatch`         | The env file did not have exactly one `CONFIG_SHA256` line naming the file as it was.                                                             |
-| `left-config-differs`       | The file changed beyond the host name.                                                                                                            |
+| `left-config-differs`       | The file changed beyond the host name, or one of the two files does not name its host once in `<host>` and once in the log directory.             |
 | `left-unread`               | `config.xml` could not be read before the restart, the server was not seen serving after it, or a file could not be read.                         |
 | `left-write-failed`         | The env file could not be rewritten.                                                                                                              |
 | `unknown`                   | The installer reported none of these, as an installer from an older source commit does.                                                           |
