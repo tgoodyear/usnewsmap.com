@@ -5,7 +5,8 @@ Input (--lines) is JSON lines, one printed line each:
   {"id": "<line id>", "image": "<line image, relative to --images>", "page": "<lccn>/<date>/ed-N/seq-N",
    "source": "<page URL>", "label": "<shown above the line>",
    "a": "<reading a>", "a_words": [{"text": "...", "box": [x, y, w, h]}, ...], "b": "<reading b>",
-   "a_is": "<optional: what reading a is on this line>", "b_is": "<optional>"}
+   "a_is": "<optional: what reading a is on this line>", "b_is": "<optional>",
+   "line_box": [x, y, w, h]}   (optional: the printed line's box in the line image, for --clip-gap)
 
 `a_words` are reading a's words in reading order with their boxes in the line image's pixels, as OCR
 layout files (ALTO, hOCR) give them. Reading b only needs its text: its words are paired with a's by
@@ -24,6 +25,12 @@ line image reaches into the printed line above or below is cut to the word's own
 that makes it more than --clip-shrink shorter; those tasks get new word clip keys (--clip-suffix), since served clips are
 cached as immutable. Ids, readings and line clips are unchanged, and the summary counts the cut tasks.
 
+With --clip-gap (sets whose word boxes are an OCR engine's own, such as de/rz-controls-v1) a word clip runs sideways to the
+edges of the words beside it on the printed line, or at a line end to the line's `line_box` when the row has one, at most
+--clip-gap-max median word heights from the box (line_clip.gap_span), so a letter reading a dropped at an edge of the word
+is in the clip. Widened clips get new word clip keys (--clip-gap-suffix,
+after --clip-suffix when both apply). Ids, readings, boxes and line clips are unchanged, and the summary counts them.
+
 Look-alike letters (lookalike.py): for each pair of letters that differ at the same position, both are drawn in the font
 the page asks for first and the pair is recorded in the task's `lookalikes` when the pictures nearly coincide. Cherokee
 uses the font the site serves; for a script the site serves no font for, the installed reference font is used, or one given
@@ -37,7 +44,7 @@ Writes OUT_DIR/clips/<lang>/<set>/{lines,words}/..., OUT_DIR/tasks.jsonl and OUT
   python3 build_tasks.py --lines lines.jsonl --images DIR --lang yi --set loc-yidj2-v1 \
     --a-is loc --b-is yidj2 --language-config languages/yi.json --out-dir OUT \
     [--equivalent װ=וו ...] [--min-similarity 0.34] [--skip-punctuation-only] [--examples examples.json] \
-    [--font Hebrew=font.ttf ...] [--lookalike-threshold 0.82] [--clip-band]
+    [--font Hebrew=font.ttf ...] [--lookalike-threshold 0.82] [--clip-band] [--clip-gap]
 """
 import argparse
 import difflib
@@ -232,6 +239,12 @@ def main() -> None:
                     "line (line_clip.py) when that makes it more than --clip-shrink shorter; such tasks get new word clip keys")
     ap.add_argument("--clip-shrink", type=float, default=line_clip.SHRINK)
     ap.add_argument("--clip-suffix", default="_b", help="added to the word clip key of a cut task")
+    ap.add_argument("--clip-gap", action="store_true", help="widen a word clip sideways to the edges of the words beside it on "
+                    "the printed line (line_clip.gap_span), for sets whose word boxes are an OCR engine's own; widened clips get "
+                    "new word clip keys")
+    ap.add_argument("--clip-gap-max", type=float, default=line_clip.GAP_MAX,
+                    help="widen at most this many median word heights past the word's box on a side")
+    ap.add_argument("--clip-gap-suffix", default="_g", help="added to the word clip key of a widened clip")
     a = ap.parse_args()
 
     from PIL import Image  # only the clip cutting and the look-alike check need Pillow
@@ -248,7 +261,7 @@ def main() -> None:
     os.makedirs(os.path.join(root, prefix, "lines"), exist_ok=True)
     os.makedirs(os.path.join(root, prefix, "words"), exist_ok=True)
 
-    lines = tasks = unpaired = merged = clipped = stray = 0
+    lines = tasks = unpaired = merged = clipped = widened = stray = 0
     with open(a.lines, encoding="utf-8") as src, open(os.path.join(a.out_dir, "tasks.jsonl"), "w", encoding="utf-8") as out:
         for raw in src:
             if not raw.strip():
@@ -295,7 +308,15 @@ def main() -> None:
                     top, bottom, cut = line_clip.clip_span(y0, y1, band, a.clip_shrink)
                     y0, y1 = (max(0, int(top)), min(H, math.ceil(bottom))) if cut else (y0, y1)
                 clipped += cut
-                word_key = f"{prefix}/words/{ln['id']}_w{k}{a.clip_suffix if cut else ''}.jpg"
+                wide = False
+                if a.clip_gap:
+                    left, right, wide = line_clip.gap_span([w["box"] for w in ln["a_words"]], wa["box"], max(4, h // 4),
+                                                            a.clip_gap_max, ln.get("line_box"))
+                    span = (max(0, math.floor(left)), min(W, math.ceil(right)))
+                    wide = wide and span != (x0, x1)
+                    x0, x1 = span if wide else (x0, x1)
+                widened += wide
+                word_key = f"{prefix}/words/{ln['id']}_w{k}{a.clip_suffix if cut else ''}{a.clip_gap_suffix if wide else ''}.jpg"
                 img.crop((x0, y0, x1, y1)).save(os.path.join(root, word_key), quality=a.quality)
                 ad, bd = letter_diff(ta, wb, equivalents)
                 alike, marks = lookalike.analyse(ta, wb, equivalents, fonts, threshold)
@@ -329,6 +350,8 @@ def main() -> None:
         print(f"{merged} lines marked merged_line left out")
     if a.clip_band:
         print(f"{clipped} word clips cut to their printed line (new keys ending {a.clip_suffix})")
+    if a.clip_gap:
+        print(f"{widened} word clips widened to the words beside them (new keys ending {a.clip_gap_suffix})")
     print(f"{flagged} tasks with look-alike letters (overlap at least {threshold}), {marked} differing only in marks; reference fonts: "
           + ", ".join(f"{s or 'other'}={os.path.basename(p) if p else 'none found'}" for s, p in sorted(fonts.paths.items())))
     if fonts.unmeasured:

@@ -18,6 +18,7 @@ Cherokee (the _Cherokee Phoenix_, 1828–34) was the first language, Yiddish (Ne
 | `tools/yiddish_lines.py`       | Makes `build_tasks.py`'s input for Yiddish: LoC's ALTO against our `yidj2` model.                                           |
 | `tools/serbian_lines.py`       | Makes `build_tasks.py`'s input for Serbian: LoC's ALTO against our held BOINC ALTO.                                         |
 | `tools/german_lines.py`        | Makes `build_tasks.py`'s input for German: LoC's ALTO against our held frak2021 ALTO (shares `serbian_lines.py`'s loop).    |
+| `tools/rz_lines.py`            | Makes `build_tasks.py`'s input for the German control set: frak2021 against the Reichsanzeiger-GT reference text.           |
 | `tools/from_tap_data.py`       | Turns a glyph-check data file (Cherokee) into tasks, clips and a configuration.                                             |
 | `tools/phoenix_lines.py`       | Picks Cherokee lines from LoC's ALTO and our production re-read for `build_tasks.py`.                                       |
 | `tools/lookalike.py`           | Finds letters of two readings the page draws almost alike, and pairs that differ only in a mark; also a command on exports. |
@@ -381,6 +382,26 @@ usnm-glyphs add-checked --bank bank --out bank-checked --export check-chr-rare.j
   --index check-glyph-index.jsonl --images images --exclude-manifest testset/v2/manifest.json
 ```
 
+## German controls from Reichsanzeiger-GT (`de/rz-controls`)
+
+A control set for German, where one reading is known to be right: reading a is frak2021 on a Deutscher Reichsanzeiger page and reading b is that page's reference text from [Reichsanzeiger-GT](https://github.com/UB-Mannheim/reichsanzeiger-gt) (UB Mannheim, CC0 1.0). `tools/rz_lines.py` makes the lines for `build_tasks.py`. The reference has a box for each line and none for words, so the word boxes are frak2021's own.
+
+**What was wrong with `rz-controls-v1`.** In the export of 9 December 2026 its 53 tasks have 107 answers, and 33 of them, on 19 tasks, are Bad crop. The build had two defects:
+
+- **Crops that cut the word.** A word crop was frak2021's box with a quarter of its height on each side. Where frak2021 dropped letters, its box does not cover them, and the crop shows part of the printed word. In 12 tasks reading a is the start or the end of reading b. One is "echte", whose box starts 63 pixels after the word before it. The median gap between words in the set is 28 pixels.
+- **Words from another line.** A line got every frak2021 word whose centre was inside the reference line's box. Those boxes are loose and reach into the lines above and below, so a line could get words of two printed lines. 25 of the 80 lines have two words that overlap sideways by more than a fifth of the narrower one.
+
+**The rules for a rebuild.** They are fixed here, before any rebuild, and were chosen without v1's answers:
+
+- **One line per word** (`rz_lines.assign_words`). A word's candidate lines are the reference lines whose box holds the word's horizontal centre. The word goes to the candidate whose box covers the most of the word's height, and to none when that is under half of it (`MIN_OVERLAP = 0.5`). Every line of the page takes part, also the ones a build cannot use.
+- **No crowded lines** (`rz_lines.crowded`). A line with two words that overlap sideways by more than a fifth of the narrower one (`OVERLAP_TOL = 0.2`) still holds two printed lines. It is not used at all.
+- **Wider crops** (`build_tasks.py --clip-gap`, off unless given). A word crop runs to the edge of the nearest word on each side of the same printed line (`line_clip.gap_span`), and at a line end to the reference line's box, which `rz_lines.py` writes as the row's `line_box`. No side runs further than two median word heights past the word's box (`GAP_MAX = 2.0`). A word is beside another when they share more than half of the shorter one's height (`SAME_LINE = 0.5`). A widened clip gets a new key ending `_g`. Task ids, readings, the marked box and the line clip do not change.
+- **The same lines** (`rz_lines.py --picks picks.tsv`). A rebuild takes the earlier build's lines in its order. A pick the rules no longer allow is left out and listed in `dropped-picks.tsv` with the reason. No line is added in its place.
+
+**What the rules do to v1's lines.** Applied to v1's kept inputs (its frak2021 ALTO and picks, and the reference files), 66 of the 80 lines are kept and 14 are crowded. 13 of the 66 have fewer frak2021 words than in v1. 37 of the 53 tasks come out again with the same two readings: 14 were on the crowded lines and 2 paired a word that now belongs to another line. No new task appears. This count used blank line images, so it says nothing yet about how the wider crops look.
+
+A rebuild is a new set (`rz-controls-v2`, with new clip keys), and v1's tasks are then held as [above](#bad-crop). The rules and the commit are posted on [#835](https://github.com/tgoodyear/usnewsmap.com/issues/835) before it is built. The page images come from the image list in Reichsanzeiger-GT and are fetched by a person, because the image host's robots.txt asks automated clients not to.
+
 ## Blind picks: Xiaomi against LoC on English (#1867)
 
 `en` holds a blind comparison of Xiaomi-OCR-0 and LoC's OCR on Chronicling America English pages. It uses the same pick page and answers as the other languages; nothing is new on the page. Nothing is loaded yet, so `/en` doesn't exist and the language list doesn't show it: `languages/en.json` is skipped by the language sync until the language is loaded.
@@ -575,7 +596,7 @@ From now on, when a language's tasks are built, the inputs are archived before t
 
 - `lines.jsonl` and the line images it names (`--images`), exactly as `build_tasks.py` read them;
 - `merged-lines.jsonl`, the lines the line tool left out because their ALTO box covers more than one printed line ([above](#words-cut-from-a-merged-line)); it is empty when none were;
-- `command.txt`, the exact `build_tasks.py` command line (and the `yiddish_lines.py`, `serbian_lines.py` or `phoenix_lines.py` command before it);
+- `command.txt`, the exact `build_tasks.py` command line (and the `yiddish_lines.py`, `serbian_lines.py`, `phoenix_lines.py` or `rz_lines.py` command before it);
 - `tool-commit.txt`, the output of `git rev-parse HEAD` for the checkout that ran them, plus `git status --porcelain` (empty for a clean build);
 - `SHA256SUMS` for all of the above.
 
