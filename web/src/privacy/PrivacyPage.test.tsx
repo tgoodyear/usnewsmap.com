@@ -30,14 +30,39 @@ describe("PrivacyPage", () => {
     expect(text).not.toContain("copied from the search engine's own log");
   });
 
-  it("says a word mark sends only the page id, the word id and the verdict (#2026)", () => {
+  it("says a word mark sends the page id, the word id, the verdict and a random key (#2026, #2044)", () => {
     const { container } = render(<PrivacyPage />);
     const text = container.textContent ?? "";
     expect(screen.getByRole("heading", { name: "Word marks" })).toBeTruthy();
-    expect(text).toContain("the page's id, the word's id on that page and your verdict");
-    expect(text).toContain("It sends no identity, no search and no text");
+    expect(text).toContain("four things: the page's id, the word's id on that page, your verdict (right or wrong)");
+    expect(text).toContain("a random key kept in this browser");
+    expect(text).toContain("It sends no name, no search and no text");
+    // The key no longer lets the page say a mark carries no identifier.
+    expect(text).not.toContain("It sends no identity");
+    expect(text).not.toContain("it carries nothing about you");
     expect(text).toContain("never the time, and never with your IP address");
     expect(text).not.toContain("the site never sends them to its server");
+  });
+
+  it("says what the word-mark key is, what it is for, what it links and how to reset it (#2044)", () => {
+    const { container } = render(<PrivacyPage />);
+    const text = (container.textContent ?? "").replace(/\s+/g, " ");
+    expect(text).toContain("The site does keep three things in your browser's local storage");
+    expect(text).toContain("a random key that goes with your marks, made the first time you mark a word");
+    expect(text).toContain("The key is 32 random characters");
+    expect(text).toContain("It is not made from anything about you or your device");
+    expect(text).toContain("it is not tied to a name or an account");
+    // A count of browsers, never of people.
+    expect(text).toContain("to count how many different browsers marked a word");
+    expect(text).not.toMatch(/how many (different )?(people|readers|visitors) marked/);
+    expect(text).toContain("the marks from one browser can be linked to each other through it");
+    expect(text).toContain("To reset it, clear the site's data in your browser's settings");
+    expect(text).toContain("Your next mark then gets a new key with no link to the old one");
+    expect(text).toContain("If your browser sends Do Not Track or Global Privacy Control, or can't keep the key");
+    expect(text).toContain("your mark is sent without a key");
+    expect(text).toContain("The server stores each mark with its key, if it has one, and the day it arrived");
+    expect(text).toContain("word marks described above, with their keys, are kept indefinitely");
+    expect(text).toContain("the random key for word marks");
   });
 
   it("discloses primary/fallback serving, operational logs and Cloudflare caching", () => {

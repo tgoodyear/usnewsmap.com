@@ -1,11 +1,15 @@
 //! Per-word feedback from the page view (`POST /v1/word-feedback`, #2026).
 //!
-//! Stored as [`crate::ocr_requests`] stores page ids: a mark keeps only the
-//! page id, the word id and the verdict. There is no query, request time
-//! beyond its UTC day, address, user agent or session. Marks are shuffled
-//! before they leave the process, written create-only, and a closed day is
-//! shuffled again into one `days/<day>.jsonl` file (the same layout and the
-//! same [`close_day`]). Queues are bounded: a full one refuses the mark.
+//! Stored as [`crate::ocr_requests`] stores page ids: a mark keeps the page
+//! id, the word id, the verdict and, when the browser sent one, its random
+//! key (#2044). The key is 128 random bits the browser made and keeps; it
+//! lets marks from one browser be counted once and so links them to each
+//! other. It is stored as sent, and a mark without one is as valid as one
+//! with. There is no query, request time beyond its UTC day, address, user
+//! agent or account. Marks are shuffled before they leave the process,
+//! written create-only, and a closed day is shuffled again into one
+//! `days/<day>.jsonl` file (the same layout and the same [`close_day`]).
+//! Queues are bounded: a full one refuses the mark.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,7 +43,19 @@ pub enum Verdict {
     Wrong,
 }
 
-/// One stored mark: nothing but its version, the page, the word and the verdict.
+/// How many characters a browser key has: 128 random bits as lowercase hex.
+pub const BROWSER_KEY_LEN: usize = 32;
+
+/// Whether `key` has the one shape a browser key may have: exactly
+/// [`BROWSER_KEY_LEN`] of `0-9a-f`.
+pub fn browser_key_ok(key: &str) -> bool {
+    key.len() == BROWSER_KEY_LEN && key.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// One stored mark: its version, the page, the word, the verdict and, when
+/// the browser sent one, its random key. A line written before the key
+/// existed has no `browser_key` and reads as a mark without one; a mark
+/// without one is written as those lines were.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mark {
@@ -47,16 +63,25 @@ pub struct Mark {
     pub doc_id: String,
     pub word_id: String,
     pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_key: Option<String>,
 }
 
 impl Mark {
-    /// `doc_id` is the bare LoC id, as `ocr_requests` stores it.
-    pub fn new(doc_id: String, word_id: String, verdict: Verdict) -> Self {
+    /// `doc_id` is the bare LoC id, as `ocr_requests` stores it. The caller
+    /// has checked `browser_key` with [`browser_key_ok`].
+    pub fn new(
+        doc_id: String,
+        word_id: String,
+        verdict: Verdict,
+        browser_key: Option<String>,
+    ) -> Self {
         Self {
             v: FORMAT,
             doc_id,
             word_id,
             verdict,
+            browser_key,
         }
     }
 }
@@ -371,7 +396,7 @@ mod tests {
     }
 
     fn mark() -> Mark {
-        Mark::new("a".into(), "w".into(), Verdict::Right)
+        Mark::new("a".into(), "w".into(), Verdict::Right, None)
     }
 
     #[tokio::test]
@@ -408,24 +433,63 @@ mod tests {
     }
 
     #[test]
-    fn a_mark_has_only_its_version_page_word_and_verdict() {
+    fn a_mark_without_a_key_has_only_its_version_page_word_and_verdict() {
         let mark = Mark::new(
             "sn83045462_1890-05-03_ed-1_seq-7".into(),
             "20261102T000000Z:0:1:2".into(),
             Verdict::Wrong,
+            None,
         );
+        let line = serde_json::to_string(&mark).unwrap();
+        // Byte for byte the line written before the key existed (#2044).
         assert_eq!(
-            serde_json::to_value(&mark).unwrap(),
-            serde_json::json!({
-                "v": 1,
-                "doc_id": "sn83045462_1890-05-03_ed-1_seq-7",
-                "word_id": "20261102T000000Z:0:1:2",
-                "verdict": "wrong"
-            })
+            line,
+            r#"{"v":1,"doc_id":"sn83045462_1890-05-03_ed-1_seq-7","word_id":"20261102T000000Z:0:1:2","verdict":"wrong"}"#
         );
+        assert_eq!(serde_json::from_str::<Mark>(&line).unwrap(), mark);
         assert!(serde_json::from_value::<Mark>(serde_json::json!({
             "v": 1, "doc_id": "a", "word_id": "b", "verdict": "right", "note": "x"
         }))
         .is_err());
+    }
+
+    #[test]
+    fn a_mark_with_a_key_adds_only_the_key() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let mark = Mark::new(
+            "sn83045462_1890-05-03_ed-1_seq-7".into(),
+            "20261102T000000Z:0:1:2".into(),
+            Verdict::Right,
+            Some(key.into()),
+        );
+        let value = serde_json::to_value(&mark).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "v": 1,
+                "doc_id": "sn83045462_1890-05-03_ed-1_seq-7",
+                "word_id": "20261102T000000Z:0:1:2",
+                "verdict": "right",
+                "browser_key": key
+            })
+        );
+        assert_eq!(serde_json::from_value::<Mark>(value).unwrap(), mark);
+    }
+
+    #[test]
+    fn a_browser_key_is_32_lowercase_hex_digits() {
+        assert!(browser_key_ok("0123456789abcdef0123456789abcdef"));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcdeg",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            " 123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcd\u{e9}",
+        ] {
+            assert!(!browser_key_ok(bad), "{bad}");
+        }
     }
 }

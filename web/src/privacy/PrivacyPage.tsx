@@ -19,18 +19,19 @@ export default function PrivacyPage() {
       </header>
       <main className="privacy">
         <h1>Privacy</h1>
-        <p className="privacy-updated">Last updated 21 November 2026.</p>
+        <p className="privacy-updated">Last updated 9 December 2026.</p>
         <p>
           US News Map has no accounts and sets no cookies. It shows no ads and runs no analytics or tracking scripts
           from other companies. Your browser's ordinary cache keeps copies of the site's files, as it does for any
           website.
         </p>
         <p>
-          The site does keep two things in your browser's local storage. One is whether the place lists in the side
-          panel are shown or hidden. The other is the words you mark right or wrong on a page's text view, saved per
-          page so you can see what you marked. The place-list setting never leaves your browser. A mark is sent to the
-          server only at the moment you make it, as described under Word marks below. Nothing else reads either one.
-          Clear the site's data in your browser's settings to remove them.
+          The site does keep three things in your browser's local storage. One is whether the place lists in the side
+          panel are shown or hidden. Another is the words you mark right or wrong on a page's text view, saved per page
+          so you can see what you marked. The third is a random key that goes with your marks, made the first time you
+          mark a word. The place-list setting never leaves your browser. A mark and its key are sent to the server only
+          at the moment you make the mark, as described under Word marks below. Nothing else reads any of them. Clear
+          the site's data in your browser's settings to remove them.
         </p>
 
         <h2>Page views</h2>
@@ -61,14 +62,26 @@ export default function PrivacyPage() {
 
         <h2>Word marks</h2>
         <p>
-          When you mark a word right or wrong on a page's text view, your browser sends the server three things: the
-          page's id, the word's id on that page and your verdict (right or wrong). It sends no identity, no search and
-          no text, and nothing is sent unless you press Right or Wrong. The server stores each mark with only the day it
-          arrived, never the time, and never with your IP address, browser details, location or any identifier. Marks
-          are stored in random order, so their order says nothing about who made them. Do Not Track and Global Privacy
-          Control do not stop a mark, because you send it yourself and it carries nothing about you. Mark nothing and
-          nothing is sent. Only the site's maintainer can read the stored marks. As with every request, Cloudflare sees
-          the request itself, as described below.
+          When you mark a word right or wrong on a page's text view, your browser sends the server four things: the
+          page's id, the word's id on that page, your verdict (right or wrong) and a random key kept in this browser. It
+          sends no name, no search and no text, and nothing is sent unless you press Right or Wrong.
+        </p>
+        <p>
+          The key is 32 random characters. Your browser makes it the first time you mark a word and keeps it in its
+          local storage. It is not made from anything about you or your device, and it is not tied to a name or an
+          account. The site uses it to count how many different browsers marked a word. Every mark from this browser
+          carries the same key, so the marks from one browser can be linked to each other through it. To reset it, clear
+          the site's data in your browser's settings. Your next mark then gets a new key with no link to the old one. If
+          your browser sends Do Not Track or Global Privacy Control, or can't keep the key, your mark is sent without a
+          key, and the server drops any key that arrives with either signal. Marks made before the key was added have
+          none.
+        </p>
+        <p>
+          The server stores each mark with its key, if it has one, and the day it arrived, never the time, and never
+          with your IP address, browser details or location. Marks are stored in random order, so their order says
+          nothing about who made them. Do Not Track and Global Privacy Control do not stop a mark, because you send it
+          yourself. Mark nothing and nothing is sent. Only the site's maintainer can read the stored marks and their
+          keys. As with every request, Cloudflare sees the request itself, as described below.
         </p>
 
         <h2>Check site</h2>
@@ -155,9 +168,9 @@ export default function PrivacyPage() {
         <p>
           Microsoft Azure processes and stores the site's reports in its East US 2 region (Virginia, United States).
           Page views, request records and the server's error reports are deleted after 90 days, and its other logs after
-          30 days. The search words and word marks described above are kept indefinitely. The on-prem servers also keep
-          published search data, response caches, stored word marks and operational service journals; Cloudflare's
-          records are separate as described above.
+          30 days. The search words and the word marks described above, with their keys, are kept indefinitely. The
+          on-prem servers also keep published search data, response caches, stored word marks and operational service
+          journals; Cloudflare's records are separate as described above.
         </p>
 
         <h2>Legal basis</h2>
@@ -165,10 +178,11 @@ export default function PrivacyPage() {
           The site uses this data for aggregate statistics, such as visits per day and which sites send visitors, and to
           keep the service working. That is a legitimate interest, and the site's anonymous reports keep no IP address,
           cookie or identifier. The same legitimate interest covers using Cloudflare to deliver and protect the site.
-          The site doesn't ask for consent because the only things it stores on your device are the two settings
-          described at the top of this page, which you set yourself, and, on the check site, the random id and the
-          letter-names setting described above, which it needs to count each browser's answer once. A word mark is sent
-          only when you make it.
+          The site doesn't ask for consent because the only things it stores on your device are the place-list setting
+          and your own marks described at the top of this page, which you set yourself, the random key for word marks,
+          which it needs to count how many different browsers marked a word, and, on the check site, the random id and
+          the letter-names setting described above, which it needs to count each browser's answer once. A word mark and
+          its key are sent only when you make the mark.
         </p>
 
         <h2>Other sites</h2>

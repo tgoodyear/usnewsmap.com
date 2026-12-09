@@ -1,19 +1,30 @@
 //! `POST /v1/word-feedback`: a reader's verdict on one word of a page view
 //! (06 §6.3.13, #2026).
 //!
-//! The body is `{v, doc_id, word_id, verdict}` and nothing else: unknown
-//! fields are refused and there is no free text. The page and word ids are
-//! checked for shape only; the ALTO is not read on this path, so a mark for a
-//! word that doesn't exist costs no more than a valid one. The mark is stored
-//! as [`crate::ocr_requests`] stores page ids (see [`crate::word_feedback`]):
-//! no address, user agent or time beyond the UTC day.
+//! The body is `{v, doc_id, word_id, verdict}` with an optional
+//! `browser_key` (#2044) and nothing else: unknown fields are refused and
+//! there is no free text. The page and word ids are checked for shape only;
+//! the ALTO is not read on this path, so a mark for a word that doesn't exist
+//! costs no more than a valid one. The mark is stored as
+//! [`crate::ocr_requests`] stores page ids (see [`crate::word_feedback`]): no
+//! address, user agent or time beyond the UTC day.
+//!
+//! `browser_key` is a random key the reader's browser made and keeps, so that
+//! marks from one browser on a word can be counted once. It must be exactly
+//! 32 lowercase hex digits; any other value, `null` included, refuses the
+//! whole mark and nothing is stored. A mark without the field is as valid as
+//! before. The key is stored as sent and nothing is derived from the request
+//! to go with it.
 //!
 //! A request whose `Origin` is another site is refused with 403; one with no
 //! `Origin` is accepted, as for `/v1/beacon`.
 //!
-//! `DNT` and `Sec-GPC` are not read. They opt a visitor out of tracking and
-//! analytics, and a mark carries no identity; the reader marks a word on
-//! purpose. Declining to mark is the opt-out.
+//! `DNT` and `Sec-GPC` do not stop a mark: the reader marks a word on
+//! purpose, and declining to mark is the opt-out. They do stop the key. The
+//! key links one browser's marks to each other, which is what those signals
+//! ask a site not to do, so a mark that arrives with either is stored without
+//! its key. The web app sends none in that case; this covers a client that
+//! sent one anyway, as `/v1/beacon` does for page views.
 //!
 //! With no store (`USNM_WORD_FEEDBACK_URL` unset) the route answers 503, not
 //! 204: a search's page-id queue is a side effect nobody sees, but here the
@@ -23,19 +34,20 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use usnm_core::ids::PageKey;
 use usnm_core::page_id::{PageId, Source};
 
 use super::beacon::{is_other_origin, read_body};
 use crate::error::ApiError;
-use crate::word_feedback::{Mark, Verdict};
+use crate::word_feedback::{browser_key_ok, Mark, Verdict};
 use crate::AppState;
 
-/// Largest body accepted, in bytes: a page id, a word id and a verdict.
+/// Largest body accepted, in bytes: a page id, a word id, a verdict and a
+/// browser key.
 pub const MAX_BODY: usize = 512;
 /// Longest word id, in bytes: a stamp, three counters and the colons.
 pub const MAX_WORD_ID: usize = 64;
@@ -53,6 +65,20 @@ struct Body {
     doc_id: String,
     word_id: String,
     verdict: Verdict,
+    /// Absent, or a string: `null` is not "absent" and is refused.
+    #[serde(default, deserialize_with = "a_string")]
+    browser_key: Option<String>,
+}
+
+/// A field that, when present, must be a string.
+fn a_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// Whether the request carries Do Not Track or Global Privacy Control.
+fn opted_out(headers: &HeaderMap) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    header("dnt").map(str::trim) == Some("1") || header("sec-gpc").map(str::trim) == Some("1")
 }
 
 pub async fn word_feedback(State(state): State<Arc<AppState>>, req: Request) -> Response {
@@ -68,10 +94,14 @@ pub async fn word_feedback(State(state): State<Arc<AppState>>, req: Request) -> 
         Ok(bytes) => bytes,
         Err(e) => return e.into_response(),
     };
-    let mark = match parse(&bytes) {
+    let mut mark = match parse(&bytes) {
         Ok(mark) => mark,
         Err(e) => return e.into_response(),
     };
+    // The mark is kept; the key that would link it to the browser's others isn't.
+    if opted_out(&parts.headers) {
+        mark.browser_key = None;
+    }
     let Some(feedback) = &state.word_feedback else {
         return ApiError::Unavailable("word feedback is not enabled on this server".to_owned())
             .into_response();
@@ -95,11 +125,11 @@ fn parse(bytes: &[u8]) -> Result<Mark, ApiError> {
     // Only an object: serde would also read a struct from an array.
     if bytes.trim_ascii_start().first() != Some(&b'{') {
         return Err(bad(
-            "the body must be a JSON object with v, doc_id, word_id and verdict",
+            "the body must be a JSON object with v, doc_id, word_id, verdict and, optionally, browser_key",
         ));
     }
     let body: Body = serde_json::from_slice(bytes).map_err(|_| {
-        bad("the body must be a JSON object with v, doc_id, word_id (right or wrong) and verdict, and no other field")
+        bad("the body must be a JSON object with v, doc_id, word_id, verdict (right or wrong) and, optionally, browser_key (a string), and no other field")
     })?;
     if body.v != VERSION {
         return Err(bad("v must be 1"));
@@ -110,7 +140,21 @@ fn parse(bytes: &[u8]) -> Result<Mark, ApiError> {
             "word_id must be {stamp}:{block}:{line}:{word}, as the layout gives it",
         ));
     }
-    Ok(Mark::new(doc_id, body.word_id, body.verdict))
+    if body
+        .browser_key
+        .as_deref()
+        .is_some_and(|k| !browser_key_ok(k))
+    {
+        return Err(bad(
+            "browser_key must be exactly 32 lowercase hex digits; leave it out to send none",
+        ));
+    }
+    Ok(Mark::new(
+        doc_id,
+        body.word_id,
+        body.verdict,
+        body.browser_key,
+    ))
 }
 
 /// The bare LoC page id of `raw`, bare or with the `loc:` prefix.

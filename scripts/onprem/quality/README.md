@@ -208,7 +208,13 @@ Where each source comes in:
   is the one with the stamp in the word id. A day it is given replaces that day's rows, so a
   rerun is safe. `quality.word_feedback_rates` gives marks and the share that said "wrong" per
   engine and page language. Readers choose the words they mark, so that share is not an error
-  rate. One mark of 17 November 2026 was sent while checking a deploy; it stays in the store,
+  rate. A mark may carry a browser key (#2044, 06 §6.3.13): `quality.word_feedback_keyed` has each
+  day's marks per word and key, and `quality.word_feedback_key_counts` gives, per word over all
+  days, the distinct keys that said right (`keys_right`), wrong (`keys_wrong`) and both
+  (`keys_both`), with the marks that had no key in `unkeyed_right` and `unkeyed_wrong`. Those
+  are counts of browser keys, not of people, and the marks with no key came from an unknown
+  number of browsers. The script reads day files with and without keys. Apply
+  `word_feedback.sql` again before loading a day that has keys. One mark of 17 November 2026 was sent while checking a deploy; it stays in the store,
   which is create-only, and the script leaves out that one "right" mark (`SKIP`).
 
   ```sh

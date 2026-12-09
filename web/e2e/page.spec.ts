@@ -301,16 +301,75 @@ test("keyboard: one tab stop, arrows move between words, Enter marks a word and 
   await expect(words.nth(1)).toHaveAttribute("data-verdict", "wrong");
   await expect(page.getByText("You have marked 1 on this page.")).toBeVisible();
 
-  // One POST with the page id, the word id and the verdict, and nothing else; the mark is
-  // also this browser's own.
+  // One POST with the page id, the word id, the verdict and this browser's random key, and
+  // nothing else; the mark is also this browser's own.
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0]).toEqual({
-    body: { v: 1, doc_id: DOC, word_id: "20261101T120000Z:0:0:1", verdict: "wrong" },
+    body: {
+      v: 1,
+      doc_id: DOC,
+      word_id: "20261101T120000Z:0:0:1",
+      verdict: "wrong",
+      browser_key: expect.stringMatching(/^[0-9a-f]{32}$/),
+    },
     contentType: "text/plain;charset=UTF-8",
   });
   await expect(page.locator(".pv-notice")).toHaveCount(0);
   await page.reload();
   await expect(words.nth(1)).toHaveAttribute("data-verdict", "wrong");
+});
+
+const KEY_STORE = "usnm:word-mark-key:v1";
+
+/** Marks word `i` with `name` ("Right" or "Wrong"). */
+async function markWord(page: Page, i: number, name: string) {
+  await wordButtons(page).nth(i).click();
+  await page.getByRole("dialog").getByRole("button", { name }).click();
+}
+
+test("marks carry one random key kept in this browser, and a new one after the site's data is cleared (#2044)", async ({
+  page,
+}) => {
+  await mockLayout(page, layout());
+  const sent = await mockFeedback(page);
+  await page.goto(PATH);
+  await expect(wordButtons(page)).toHaveCount(9);
+  // Nothing is made or kept until the reader marks a word.
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), KEY_STORE)).toBeNull();
+
+  await markWord(page, 2, "Right");
+  await markWord(page, 3, "Wrong");
+  await expect.poll(() => sent.length).toBe(2);
+  const first = (sent[0]!.body as { browser_key?: string }).browser_key;
+  expect(first).toMatch(/^[0-9a-f]{32}$/);
+  expect((sent[1]!.body as { browser_key?: string }).browser_key).toBe(first);
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), KEY_STORE)).toBe(first);
+
+  // The key outlives a reload, and clearing the site's data ends it.
+  await page.reload();
+  await markWord(page, 4, "Right");
+  await expect.poll(() => sent.length).toBe(3);
+  expect((sent[2]!.body as { browser_key?: string }).browser_key).toBe(first);
+  await page.evaluate(() => window.localStorage.clear());
+  await markWord(page, 5, "Right");
+  await expect.poll(() => sent.length).toBe(4);
+  const second = (sent[3]!.body as { browser_key?: string }).browser_key;
+  expect(second).toMatch(/^[0-9a-f]{32}$/);
+  expect(second).not.toBe(first);
+});
+
+test("with Global Privacy Control a mark is sent without a key and none is kept (#2044)", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, "globalPrivacyControl", { get: () => true, configurable: true });
+  });
+  await mockLayout(page, layout());
+  const sent = await mockFeedback(page);
+  await page.goto(PATH);
+  await markWord(page, 2, "Wrong");
+  await expect(wordButtons(page).nth(2)).toHaveAttribute("data-verdict", "wrong");
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]!.body).toEqual({ v: 1, doc_id: DOC, word_id: expect.any(String), verdict: "wrong" });
+  expect(await page.evaluate((k) => window.localStorage.getItem(k), KEY_STORE)).toBeNull();
 });
 
 test("a mark that can't be sent stays on the page, says so, and is not retried", async ({ page }) => {
