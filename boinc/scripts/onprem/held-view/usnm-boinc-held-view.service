@@ -1,15 +1,21 @@
-# Copies the controller's held-pages lists (scheduler/held-pages/ of the on-prem hand-off) to the lake, so
+# Publishes the controller's held-pages lists (scheduler/held-pages/ of the on-prem hand-off) to the lake, so
 # the ingest seeder can read them as USNM_OCR_HANDOFF_URL (#1613). Runs on the BOINC host. Not a
-# controller step: its failure never reaches a tick, and the seeder then reads the last copy.
+# controller step: its failure never reaches a tick, and the seeder then reads the last view.
+#
+# held_view.py reads one plan's parts at a time under that plan's hand-off locks, held only for the local
+# read, and writes the view as one file per plan, replaced by a rename. A plan whose locks are busy is
+# skipped and a list that fails the checks is refused: both keep the plan's last published file.
+#
+# Install: held_view.py to /usr/local/lib/usnm-held-view/ (root, 0755), this unit and its timer to
+# /etc/systemd/system/, then `systemctl daemon-reload` and `systemctl enable --now usnm-boinc-held-view.timer`.
 [Unit]
-Description=Copy the controller's held-pages lists to the lake for the ingest seeder (#1613)
+Description=Publish the controller's held-pages lists to the lake for the ingest seeder (#1613)
 RequiresMountsFor=/srv/usnm-boinc/lake-state/ocr-out
 ConditionPathIsDirectory=/srv/usnm-boinc/handoff-state/scheduler/held-pages
 
 [Service]
 Type=oneshot
-ExecStartPre=/bin/mkdir -p /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages
-ExecStart=/usr/bin/rsync -rt --delete --exclude=.* --chmod=D755,F644 /srv/usnm-boinc/handoff-state/scheduler/held-pages/ /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages/
+ExecStart=/usr/bin/python3 /usr/local/lib/usnm-held-view/held_view.py --source /srv/usnm-boinc/handoff-state/scheduler/held-pages --view /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=900

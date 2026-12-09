@@ -187,13 +187,24 @@ verify no writer remains).
   settled pages out. They are on the BOINC host's disk now, not in the exchange account's
   `boinc-handoff`, so the seeder's host needs a read-only view of the hand-off state before
   `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Without it
-  the seeder treats no page as settled. In production the view is a copy:
+  the seeder treats no page as settled. In production the view is published by
   `usnm-boinc-held-view.timer` on the BOINC host
-  ([`boinc/scripts/onprem/held-view/`](../../../boinc/scripts/onprem/held-view/)) copies
-  `scheduler/held-pages/` every 15 minutes to `ocr-out/boinc-held-view/` on the lake, which
-  both hosts already mount, and the seeder reads it there
-  ([on-prem OCR](../../operations/onprem-ocr.md)). The copy holds only those lists, so the
-  seeder's host sees no journal, claim or lock.
+  ([`boinc/scripts/onprem/held-view/`](../../../boinc/scripts/onprem/held-view/)) every 15
+  minutes to `ocr-out/boinc-held-view/` on the lake, which both hosts already mount, and the
+  seeder reads it there ([on-prem OCR](../../operations/onprem-ocr.md)). A plan's list is
+  several parts once it passes 50,000 pages, and a write replaces them one after another, so
+  a file-by-file copy could pair a new part with an old one and lose the pages that moved
+  across the cut. `held_view.py` therefore reads one plan's parts at a time under that plan's
+  locks in the runner's order (the gate, the hand-off lock shared, the plan's lock), each
+  tried without blocking and held only for the local read. It refuses a set a writer left
+  half done (a gap in the part numbers, a part older than the one before it, ids out of
+  order) and writes the view as one file per plan, `<stem>.json`, replaced by a rename. A
+  plan that is busy or refused keeps its last file, and a refusal fails the unit. One case
+  is not caught: a writer that died after replacing every old part and before writing a
+  further new one leaves the source itself short, for the claim step too, until the plan's
+  next tick writes the list again. A plan's one file must fit the reader's 64 MiB limit
+  (about ten times the main plan's list in December 2026), and a larger list is refused. The
+  view holds only those lists, so the seeder's host sees no journal, claim or lock.
 - **Heartbeat during long steps.** The `lock-*` steps do not take `/run/usnm-boinc-handoff.lock`.
   They take only a short flock on the lock record's sidecar, and the heartbeat runs on its own
   thread beside the controller's blocking step calls, so a collect longer than the TTL does not
