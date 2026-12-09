@@ -154,6 +154,12 @@ describe("DatasetsPage", () => {
       "Versions",
       "Technical details",
     ]);
+    // Both OCR sections link to the live processing page.
+    const live = ["processing status page", "Processing status"].map((name) => screen.getByRole("link", { name }));
+    expect(live.map((a) => a.getAttribute("href"))).toEqual([
+      "https://ocr.usnewsmap.com/",
+      "https://ocr.usnewsmap.com/",
+    ]);
     const datasets = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
     for (const name of [
       "Chronicling America",

@@ -97,6 +97,9 @@ export function Time({ iso, now }: { iso: string | null; now: number }) {
 }
 
 /** A link that opens another site in a new tab. */
+/** The live page for our own OCR work: scans fetched, pages read per day, volunteer computing and accuracy. */
+export const OCR_STATUS = "https://ocr.usnewsmap.com/";
+
 export function Ext({ href, children }: { href: string; children: ReactNode }) {
   return (
     <a href={href} target="_blank" rel="noopener noreferrer">
