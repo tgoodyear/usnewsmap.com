@@ -214,8 +214,9 @@ Where each source comes in:
   (`keys_both`), with the marks that had no key in `unkeyed_right` and `unkeyed_wrong`. Those
   are counts of browser keys, not of people, and the marks with no key came from an unknown
   number of browsers. The script reads day files with and without keys. Apply
-  `word_feedback.sql` again before loading a day that has keys. One mark of 17 November 2026 was sent while checking a deploy; it stays in the store,
-  which is create-only, and the script leaves out that one "right" mark (`SKIP`).
+  `word_feedback.sql` again before loading a day that has keys. One mark of 17 November 2026 was sent while checking a deploy. It was removed from the store
+  by hand on 9 December 2026 (#2044), and the store held no other mark then. The script still
+  leaves out that one "right" mark (`SKIP`), so a copy of that day put back would not count it.
 
   ```sh
   word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"
