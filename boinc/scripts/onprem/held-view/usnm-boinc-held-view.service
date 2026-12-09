@@ -8,12 +8,21 @@
 #
 # Install: held_view.py to /usr/local/lib/usnm-held-view/ (root, 0755), this unit and its timer to
 # /etc/systemd/system/, then `systemctl daemon-reload` and `systemctl enable --now usnm-boinc-held-view.timer`.
+# The view's top directory (the first ReadWritePaths entry below) must exist before the first run:
+# `install -d -m 0755` it once.
+#
+# It runs as root, because the hand-off's lock files in /run are root's and the step runner makes them.
+# Other hosts write the share the view is on, so the unit can write only the view and /run (the locks and
+# their holder notes), and the script never follows a name it finds in the view.
 #
 # Moving from the earlier file-by-file copy: its part files (<stem>.<NNNN>.json) stay in the view. held_view.py
 # never removes them, because the seeder skips a listed file that has gone. It counts them as "legacy" in its
 # JSON line and exits 1 while any remain. Stop the seeder's timer on the ingest host and wait for any seed run
-# to end, run this unit once (it writes each plan's one file and fails on the count), remove the part files
-# from the view by hand, run it again (legacy 0, exit 0), then start the seeder's timer.
+# to end, then run this unit (it writes each plan's one file and fails on the count). Read its JSON line:
+# remove the part files only when "busy", "refused" and "missing" are empty and "unknown" is 0, so that every
+# plan in the source has its one file. A plan skipped as busy has none yet: run the unit again until it has.
+# Then remove the part files from the view by hand, run it again (legacy 0, exit 0) and start the seeder's
+# timer.
 [Unit]
 Description=Publish the controller's held-pages lists to the lake for the ingest seeder (#1613)
 RequiresMountsFor=/srv/usnm-boinc/lake-state/ocr-out
@@ -24,4 +33,9 @@ Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/lib/usnm-held-view/held_view.py --source /srv/usnm-boinc/handoff-state/scheduler/held-pages --view /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages
 Nice=10
 IOSchedulingClass=idle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/usnm-boinc/lake-state/ocr-out/boinc-held-view /run
 TimeoutStartSec=900

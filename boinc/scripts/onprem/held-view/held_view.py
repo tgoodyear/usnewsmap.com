@@ -31,11 +31,20 @@ controller's own claim step too, until that plan's next tick writes the list aga
 Part files in the view (<stem>.<NNNN>.json, from the earlier file-by-file copy) are counted as
 "legacy" and left alone. They read as settled pages for as long as they stay, and this does not
 remove them: the reader skips a listed name that has gone, so a seed run that listed them before
-the plan's one file existed would lose those pages. Remove them by hand once, after a first run
-here, with the seeder stopped and no seed run active.
+the plan's one file existed would lose those pages. Remove them by hand once, with the seeder
+stopped and no seed run active, and only after a run here whose JSON line has "busy", "refused"
+and "missing" empty and "unknown" 0: every plan in the source then has its one file. A plan that
+was skipped as busy before it ever had one is in "missing", and its part files are all the view
+holds of it.
+
+The view is on a share that other hosts write, and this runs as root. The staged file is made
+new (O_EXCL, O_NOFOLLOW) and its mode is set on the open file, so a name planted there as a
+link is never written through. The unit adds a read-only file system outside the view and the
+lock directory.
 
 Prints one JSON line. Exit 1 when a list was refused, a write failed, the source holds a name
-this does not know or the view holds legacy part files; else 0."""
+this does not know, a plan in the source has no file in the view ("missing") or the view holds
+legacy part files; else 0."""
 import argparse
 import contextlib
 import fcntl
@@ -188,14 +197,19 @@ def publish(view, stem, body):
     """Put `body` at <stem>.json by a rename. False when the file already holds it."""
     target = view / f"{stem}.json"
     with contextlib.suppress(FileNotFoundError):
-        if target.stat().st_size == len(body) and target.read_bytes() == body:
+        if not target.is_symlink() and target.stat().st_size == len(body) and target.read_bytes() == body:
             return False
+    # Other hosts can write the view's share, so a name there is never followed: what a stopped
+    # run or anyone else left at the staged name is unlinked, and the file is made new.
     staged = view / f".{stem}.tmp"
-    with open(staged, "wb") as out:
+    with contextlib.suppress(FileNotFoundError):
+        staged.unlink()
+    handle = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with open(handle, "wb") as out:
+        os.fchmod(out.fileno(), 0o644)
         out.write(body)
         out.flush()
         os.fsync(out.fileno())
-    os.chmod(staged, 0o644)
     os.replace(staged, target)
     return True
 
@@ -208,7 +222,7 @@ def names(directory, pattern):
 
 def run(source, view, lock_dir, plan_wait_secs):
     result = {"event": "held_view", "published": [], "unchanged": [], "removed": [], "busy": [],
-              "refused": {}, "unknown": 0, "legacy": 0}
+              "refused": {}, "unknown": 0, "legacy": 0, "missing": []}
     view.mkdir(parents=True, exist_ok=True)
     known = names(source, PART)
     result["unknown"] = sum(1 for path in source.iterdir() if not path.name.startswith(".")
@@ -242,6 +256,9 @@ def run(source, view, lock_dir, plan_wait_secs):
             result["refused"][plan] = str(error)
         except OSError as error:
             result["refused"][plan] = f"{type(error).__name__}: {error.strerror}"
+    # A plan with parts in the source and no file here: skipped or refused before its first one.
+    result["missing"] = sorted(plan_of(stem) for stem in known
+                               if not (view / f"{stem}.json").is_file() or (view / f"{stem}.json").is_symlink())
     return result
 
 
@@ -256,7 +273,7 @@ def main(argv=None):
         parser.error("--plan-wait-secs must be 0..60")
     result = run(args.source, args.view, args.lock_dir, args.plan_wait_secs)
     print(json.dumps(result, sort_keys=True))
-    return 1 if result["refused"] or result["unknown"] or result["legacy"] else 0
+    return 1 if result["refused"] or result["unknown"] or result["legacy"] or result["missing"] else 0
 
 
 if __name__ == "__main__":

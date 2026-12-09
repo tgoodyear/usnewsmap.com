@@ -215,6 +215,40 @@ class HeldView(unittest.TestCase):
         self.hold(hv.PLAN_LOCK.format(plan="-q"))
         self.assertEqual(self.run_view()["busy"], ["-q"])
 
+    def test_a_plan_skipped_before_its_first_file_is_missing_and_fails_the_run(self):
+        # Its legacy part files are all the view holds of it: the operator must not remove them yet.
+        self.put("main.0000.json", ["a"])
+        self.put("native-feed-9.0000.json", ["n"])
+        held = self.hold("usnm-boinc-handoff.plan-native-feed-9.lock")
+        result = self.run_view()
+        self.assertEqual((result["busy"], result["missing"]), (["native-feed-9"], ["native-feed-9"]))
+        self.assertEqual(self.status(), 1)
+        held.close()
+        self.assertEqual(self.run_view()["missing"], [])
+        self.assertEqual(self.status(), 0)
+        # Busy again with its file in place: skipped, not missing, and the run passes.
+        self.hold("usnm-boinc-handoff.plan-native-feed-9.lock")
+        result = self.run_view()
+        self.assertEqual((result["busy"], result["missing"]), (["native-feed-9"], []))
+        self.assertEqual(self.status(), 0)
+
+    def test_a_link_planted_at_a_view_name_is_replaced_and_never_written_through(self):
+        self.view.mkdir()
+        for name in (".main.tmp", "main.json"):
+            victim = self.source.parent / f"victim-{name}"
+            victim.write_text("keep")
+            os.chmod(victim, 0o600)
+            (self.view / name).symlink_to(victim)
+        self.put("main.0000.json", ["a"])
+        self.assertEqual(self.run_view()["published"], ["main"])
+        for name in (".main.tmp", "main.json"):
+            victim = self.source.parent / f"victim-{name}"
+            self.assertEqual((victim.read_text(), victim.stat().st_mode & 0o777), ("keep", 0o600))
+        self.assertFalse((self.view / "main.json").is_symlink())
+        self.assertFalse((self.view / ".main.tmp").exists())
+        self.assertEqual(((self.view / "main.json").stat().st_mode & 0o777, sorted(self.pages("main"))),
+                         (0o644, ["a"]))
+
     def test_a_name_this_does_not_know_is_counted_and_fails_the_run(self):
         self.put("main.0000.json", ["a"])
         (self.source / "notes.json").write_text("{}")

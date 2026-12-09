@@ -205,9 +205,15 @@ verify no writer remains).
   source holds no part for that plan, which reads the same as the empty list it stands for.
   Part files left in the view by the earlier file-by-file copy (`<stem>.<NNNN>.json`) are
   never removed by the script. It counts them as `legacy` in its JSON line and fails the
-  unit while any remain, and an operator removes them once, after the unit's first run,
-  with the seeder's timer stopped and no seed run active. Until then they read as settled
-  pages beside the plan's one file. One case is not caught: a writer that died after replacing every old part and before writing a
+  unit while any remain. An operator removes them once, with the seeder's timer stopped and
+  no seed run active, and only after a run of the unit whose JSON line has `busy`, `refused`
+  and `missing` empty and `unknown` 0. Every plan in the source then has its one file. A plan
+  that was skipped as busy before it ever had one is listed in `missing` and fails the unit,
+  because its part files are all the view holds of it. Until they are removed the part files
+  read as settled pages beside the plan's one file. The unit runs as root (the lock files are
+  root's) on a share that other hosts write, so it can write only the view and the lock
+  directory, and the script makes its staged file new and never follows a name it finds in
+  the view. One case is not caught: a writer that died after replacing every old part and before writing a
   further new one leaves the source itself short, for the claim step too, until the plan's
   next tick writes the list again. A plan's one file must fit the reader's 64 MiB limit
   (about ten times the main plan's list in December 2026), and a larger list is refused. The
