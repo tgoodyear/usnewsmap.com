@@ -1,0 +1,15 @@
+# Copies the controller's held-pages lists (scheduler/held-pages/ of the on-prem hand-off) to the lake, so
+# the ingest seeder can read them as USNM_OCR_HANDOFF_URL (#1613). Runs on the BOINC host. Not a
+# controller step: its failure never reaches a tick, and the seeder then reads the last copy.
+[Unit]
+Description=Copy the controller's held-pages lists to the lake for the ingest seeder (#1613)
+RequiresMountsFor=/srv/usnm-boinc/lake-state/ocr-out
+ConditionPathIsDirectory=/srv/usnm-boinc/handoff-state/scheduler/held-pages
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/mkdir -p /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages
+ExecStart=/usr/bin/rsync -rt --delete --exclude=.* --chmod=D755,F644 /srv/usnm-boinc/handoff-state/scheduler/held-pages/ /srv/usnm-boinc/lake-state/ocr-out/boinc-held-view/scheduler/held-pages/
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900

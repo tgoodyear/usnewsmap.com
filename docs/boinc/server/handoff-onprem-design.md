@@ -186,8 +186,14 @@ verify no writer remains).
 - **Held pages, read off the host (#1613).** The ingest seeder reads the same lists to leave
   settled pages out. They are on the BOINC host's disk now, not in the exchange account's
   `boinc-handoff`, so the seeder's host needs a read-only view of the hand-off state before
-  `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Until then
-  the seeder treats no page as settled.
+  `USNM_OCR_HANDOFF_URL` can be set (`scripts/onprem/ingest-env.sh --handoff`). Without it
+  the seeder treats no page as settled. In production the view is a copy:
+  `usnm-boinc-held-view.timer` on the BOINC host
+  ([`boinc/scripts/onprem/held-view/`](../../../boinc/scripts/onprem/held-view/)) copies
+  `scheduler/held-pages/` every 15 minutes to `ocr-out/boinc-held-view/` on the lake, which
+  both hosts already mount, and the seeder reads it there
+  ([on-prem OCR](../../operations/onprem-ocr.md)). The copy holds only those lists, so the
+  seeder's host sees no journal, claim or lock.
 - **Heartbeat during long steps.** The `lock-*` steps do not take `/run/usnm-boinc-handoff.lock`.
   They take only a short flock on the lock record's sidecar, and the heartbeat runs on its own
   thread beside the controller's blocking step calls, so a collect longer than the TTL does not
