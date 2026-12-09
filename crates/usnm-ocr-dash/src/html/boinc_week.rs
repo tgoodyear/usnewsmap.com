@@ -277,11 +277,10 @@ fn row(o: &mut String, label: &str, value: &str, app: bool) {
 /// A kind of job, by its app, in a word or two.
 pub(super) fn app_label(app: &str) -> &'static str {
     match app {
-        "usnm_ocr" => "Page OCR",
+        "usnm_ocr" | "usnm_ndlocr" => "Page OCR",
         "usnm_quality" => "Text comparison",
         "usnm_qwen" => "AI snippet reading",
         "usnm_gold" | "usnm_gold_native" => "Test jobs",
-        "usnm_ndlocr" => "Japanese OCR",
         "usnm_surya" => "Retired engine trial",
         _ => "Other",
     }
@@ -628,6 +627,7 @@ mod tests {
         assert!(!tip.contains("usnm_"));
         assert_eq!(app_label("usnm_surya"), "Retired engine trial");
         assert_eq!(app_label("usnm_new_thing"), "Other");
+        assert_eq!(app_label("usnm_ndlocr"), app_label("usnm_ocr"));
         assert!(tip.contains("Computers"));
         assert!(!html.contains("own accounts") && !html.contains("All computers"));
         assert!(!html.contains("stale"));
