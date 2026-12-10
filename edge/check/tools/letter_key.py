@@ -23,8 +23,11 @@ An instance (one printed letter) qualifies only when
     disputed word or its neighbours. A page's key serves all its tasks, so all their lines are left out;
   * its line is set in the page's body type: the line's type height (below) within --min-line-height..--max-line-height
     times the page's median (no headlines, no lines that ran into each other);
-  * it is not part of a ligature (`glyph_ligatures` in the language config: Fraktur ch, ck, tz, ſt; a one-letter entry
-    such as ß is a sort never cut out), which the reader splits into letters at a guess;
+  * it is not part of a ligature (`glyph_ligatures` in the language config: Fraktur ch, ck, tz, ſt; English ct, ff, ffi,
+    ffl, fi, fl, ſt, ſſ; a one-letter entry such as ß is a sort never cut out), which the reader splits into letters at a
+    guess. Each ligature of two or more letters is instead its own glyph, labelled with its letters ("ct"): the letters'
+    boxes joined, held to the same checks and levels as a single letter, and left out of the key (never drawn in the
+    typeface) when no print of it passes;
   * its label is in the language's `glyphs` list (else `labels`, else `examples`).
 Among the qualifying instances of a glyph at a level, the first --per-glyph by sha256(seed:glyph:page:word:char) are taken.
 
@@ -264,21 +267,32 @@ def body_lines(tess: list, band: tuple) -> set:
     return {k for k, h in heights.items() if band[0] * med <= h <= band[1] * med}
 
 
-def tied_letters(chars: list, ligatures, equivalents=None) -> set:
-    """Indexes of letters cast as one piece with a neighbour (a ligature: Fraktur ch, ck, tz, ſt; English fi, fl): the
-    reader splits such a piece into letters at a guess, so neither half's box is the letter alone. Runs are matched with
-    the language's one-letter `equivalents` applied to both sides, as agreement is, so a reader's "st" for a printed ſt
-    is caught too."""
+def tied_runs(chars: list, ligatures, equivalents=None) -> list:
+    """[(start, ligature)] for each run of letters cast as one piece (a ligature: Fraktur ch, ck, tz, ſt; English ct, fi,
+    fl). Runs are matched with the language's one-letter `equivalents` applied to both sides, as agreement is, so a
+    reader's "st" for a printed ſt is caught too."""
     eq = {k: v for k, v in (equivalents or {}).items() if len(k) == 1 and len(v) == 1}
     text = [eq.get(t, t) for t in (unicodedata.normalize("NFC", c["text"]) for c in chars)]
-    out = set()
+    out = []
     for lig in ligatures or ():
         run = [eq.get(ch, ch) for ch in lig]
         n = len(run)
         for k in range(len(text) - n + 1):
             if text[k:k + n] == run:
-                out.update(range(k, k + n))
+                out.append((k, unicodedata.normalize("NFC", lig)))
     return out
+
+
+def tied_letters(chars: list, ligatures, equivalents=None) -> set:
+    """Indexes of letters in a ligature (tied_runs): the reader splits such a piece into letters at a guess, so neither
+    half's box is the letter alone."""
+    return {k + i for k, lig in tied_runs(chars, ligatures, equivalents) for i in range(len(lig))}
+
+
+def ligature_glyphs(cfg: dict) -> list:
+    """The language's ligatures of two or more letters, each its own key entry labelled with its letters (ct, ſt). A
+    one-letter entry such as ß is a sort, never cut out."""
+    return [unicodedata.normalize("NFC", x) for x in cfg.get("glyph_ligatures") or () if len(x) > 1]
 
 
 def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set, equivalents: dict,
@@ -294,7 +308,29 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         a, b = normalise(lw["text"], equivalents), normalise(tw["text"], equivalents)
         if not a or a != b:
             continue
-        tied = tied_letters(tw["chars"], ligatures, equivalents)
+        runs = tied_runs(tw["chars"], ligatures, equivalents)
+        tied = {k + i for k, lig in runs for i in range(len(lig))}
+        taken = set()
+        raw = [unicodedata.normalize("NFC", ch["text"]) for ch in tw["chars"]]
+        exact = lambda r: "".join(raw[r[0]:r[0] + len(r[1])]) == r[1]  # noqa: E731
+        for k, lig in sorted(runs, key=lambda r: (-len(r[1]), not exact(r), r[0])):
+            # the ligature whole, longest first: a printed ffi is one ffi, not also an ff and an fi. Of runs the same
+            # length on one span (ſſ and ſs match alike through ſ = s), the one spelled as the reader read it wins
+            span = set(range(k, k + len(lig)))
+            if span & taken:
+                continue
+            taken |= span  # its letters' boxes joined, at its least sure letter's confidence
+            if lig not in glyphs or len(lig) < 2:
+                continue
+            part = tw["chars"][k:k + len(lig)]
+            conf = min(ch["conf"] for ch in part)
+            box = [min(ch["box"][0] for ch in part), min(ch["box"][1] for ch in part),
+                   max(ch["box"][2] for ch in part), max(ch["box"][3] for ch in part)]
+            if conf < min_conf or box[2] - box[0] < 2 or box[3] - box[1] < 3:
+                continue
+            out.append({"g": lig, "page": page_id, "word": j, "char": k, "box": box, "band": tw["band"],
+                        "wbox": [tw["box"][0], tw["box"][1], tw["box"][0] + tw["box"][2], tw["box"][1] + tw["box"][3]],
+                        "conf": conf})
         for c, ch in enumerate(tw["chars"]):
             if c in tied:
                 continue
@@ -383,7 +419,7 @@ def ikey(x: dict) -> tuple:
 
 
 def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, seed: str, font, snaps=None,
-           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5, sizes=None, twin_drops=None) -> list:
+           caps=(20, 10, 10), size_band=(0.6, 1.6), mad_k=1.5, sizes=None, twin_drops=None, no_font=()) -> list:
     """For the task page `page`: [{g, level, picks: [instance]}] in `glyphs` order. `pool` maps a page to its
     instances by glyph; `pages` maps a page to its record (only pages in it are sources).
 
@@ -393,7 +429,7 @@ def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, see
     pool's median, then (with `sizes`) those that hold more than the letter against its base letter or other case
     (twin_filter), then those whose shape is further from the pool's medoid than median + mad_k x MAD (shape_filter).
     The glyph then takes up to --per-glyph survivors, closest to the medoid first, from the first level that has any;
-    none at all, and it is drawn in the typeface."""
+    none at all, and it is drawn in the typeface, or left out when it is in `no_font` (the ligatures)."""
     out = []
     for g in glyphs:
         lv = levels_for(page, pool, pages, g, seed, caps if snaps is not None else None)
@@ -418,6 +454,8 @@ def choose(page: str, pool: dict, pages: dict, glyphs: list, per_glyph: int, see
                     entry = {"g": g, "level": level, "picks": keep[:per_glyph]}
                     break
         if entry is None:
+            if g in no_font:
+                continue  # a ligature with no clean print is left out: a typeface's ligature may not match the paper's
             entry = {"g": g, "level": "font" if font else "none", "picks": []}
         out.append(entry)
     return out
@@ -800,7 +838,9 @@ def build(args) -> None:
         raise SystemExit("--key-name: letters, digits, . _ - only")
     with open(args.language_config, encoding="utf-8") as f:
         cfg = json.load(f)
+    ligs = ligature_glyphs(cfg)
     glyphs = glyph_list(cfg)
+    glyphs += [x for x in ligs if x not in glyphs]
     equivalents = cfg.get("equivalents") or {}
     font = cfg.get("glyph_font")
     tasks = read_jsonl(os.path.join(args.build_dir, "tasks.jsonl"))
@@ -900,7 +940,7 @@ def build(args) -> None:
     sizes = title_sizes([x for c in cands.values() for x in c.values()], snaps) if args.quality_checks and args.twin_checks else None
     twin_drops = Counter()
     chosen = {page: choose(page, pool, pages, glyphs, args.per_glyph, args.seed, font, snaps, CAPS,
-                           (args.min_size, args.max_size), args.mad_k, sizes, twin_drops) for page in sorted(needed)}
+                           (args.min_size, args.max_size), args.mad_k, sizes, twin_drops, ligs) for page in sorted(needed)}
     quality.update(twin_drops)
     if not args.quality_checks:
         picks_by_source = {}

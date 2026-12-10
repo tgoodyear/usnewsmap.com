@@ -84,8 +84,9 @@ const DISPUTE_AT = 7; // answers after which a word that never agreed is closed 
 // at this revision or later: an open tab from before the served font keeps drawing the letters alike, and its answer would
 // otherwise count as a new one once the word is reopened. An answer to a gutter task whose line leans (line.x1) must come
 // from revision 2 or later too: an older page ignores x1 and draws a vertical line, so its answer judges a different line.
+// Revision 3 adds the English rule that joined letters (ct, fi, fl, ff, ſt) are typed as their separate letters.
 // Raise both together when a display change needs the same.
-export const DISPLAY_REVISION = 2;
+export const DISPLAY_REVISION = 3;
 // SQL for "this task needs an up-to-date page" (the conditions above), on a row of `tasks`.
 const NEEDS_CURRENT_PAGE = `(confusable_display = 1 OR (json_extract(body, '$.kind') = 'gutter' AND json_type(body, '$.line.x1') IS NOT NULL))`;
 const enc = new TextEncoder();

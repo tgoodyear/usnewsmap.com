@@ -49,7 +49,7 @@ const counted = new Set(); // words answered on this page, so a changed answer i
 // Sent with every answer. The Worker refuses answers to a word marked confusable_display from a page older than this: an
 // already-open tab has the old stylesheet and font, and would send answers about letters it draws alike (worker.mjs, DISPLAY_REVISION).
 // Revision 2 draws a gutter task's leaning line (line.x1); the Worker refuses answers to such a task from an older page.
-const DISPLAY = 2;
+const DISPLAY = 3;
 const SUGGEST_MAX = 200;
 const NOTE_MAX = 1000;
 
@@ -598,7 +598,8 @@ function showLists(view) {
 function markLetters(panel, t) {
   const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
   for (const el of panel.querySelectorAll(".kg")) {
-    const on = hot.has(el.dataset.g);
+    // a ligature's entry ("ct") is marked when any of its letters is in question
+    const on = hot.has(el.dataset.g) || letters(el.dataset.g).some((l) => hot.has(l));
     el.classList.toggle("disputed", on);
     if (el.dataset.label) el.setAttribute("aria-label", el.dataset.label + (on ? ", a letter in question" : ""));
   }
