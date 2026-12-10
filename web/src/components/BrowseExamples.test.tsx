@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { BrowseExamples } from "./BrowseExamples";
+import { BrowseExamples, BrowseExamplesByLanguage } from "./BrowseExamples";
+import { EXAMPLES, examplePath } from "../examples";
 
 const LINKS = [
   { href: "/examples/wounded-knee", label: "Wounded Knee, 1890" },
@@ -49,5 +50,28 @@ describe("BrowseExamples", () => {
   it("renders nothing for an empty list", () => {
     const { container } = render(<BrowseExamples links={[]} />);
     expect(container.innerHTML).toBe("");
+  });
+
+  it("groups language examples by language, each titled with its English blurb", () => {
+    const krieg = EXAMPLES.find((e) => e.id === "krieg-1870")!;
+    const trieste = EXAMPLES.find((e) => e.id === "trieste-italian-press")!;
+    const links = [
+      { href: examplePath(trieste), label: trieste.title },
+      { href: examplePath(krieg), label: krieg.title },
+      { href: "/examples/whigs", label: "Whig Party" },
+      { href: "/search/cobalt-jubilee", label: "cobalt jubilee" },
+    ];
+    const { container } = render(<BrowseExamplesByLanguage links={links} />);
+    expect(container.querySelector("details")!.open).toBe(false);
+    expect(container.querySelector("summary")!.textContent).toBe("Browse examples by language");
+    container.querySelector("details")!.open = true;
+    expect(screen.getAllByRole("button").map((b) => b.textContent)).toEqual(["German", "Italian"]);
+    const list = (name: string) => container.querySelector<HTMLElement>(`ul[aria-label="${name}"]`)!;
+    expect(list("Examples in German").hidden).toBe(false);
+    expect(list("Examples in Italian").hidden).toBe(true);
+    expect(list("Examples in German").querySelector("a")!.getAttribute("title")).toBe(krieg.blurb);
+    expect(container.querySelectorAll("a")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Italian" }));
+    expect(list("Examples in Italian").hidden).toBe(false);
   });
 });
