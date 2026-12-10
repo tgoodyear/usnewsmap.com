@@ -4,9 +4,11 @@
 # ownership by fetching /<key>.txt from the site, so the key is public and
 # lives in web/public.
 #
-# Submits only when the app just rolled (APP in RG) answers on the sitemap's
-# host and serves the key there. The site is already live, so a problem here
-# is a warning, never a failed deploy. Successful state is stored on the
+# After a deploy, submits only when the app just rolled (APP in RG) answers on
+# the sitemap's host and serves the key there. The scheduled run sets
+# INDEXNOW_SITE_ONLY=1: the site is not served by an Azure app, so it skips
+# the app check and relies on the live key fetch below. The site is already
+# live, so a problem here is a warning, never a failed deploy. Successful state is stored on the
 # indexnow-state branch; INDEXNOW_STATE_FILE is a local snapshot only.
 set -uo pipefail
 skip() {
@@ -18,7 +20,8 @@ if [[ ${GITHUB_EVENT_NAME:-} == pull_request* ]] ||
   echo "IndexNow: not a production main deploy; not submitted"
   exit 0
 fi
-[ -n "${APP:-}" ] && [ -n "${RG:-}" ] || skip "APP and RG must be set"
+site_only=${INDEXNOW_SITE_ONLY:-}
+[ "$site_only" = 1 ] || { [ -n "${APP:-}" ] && [ -n "${RG:-}" ]; } || skip "APP and RG must be set"
 [ -n "${INDEXNOW_STATE_FILE:-}" ] || skip "INDEXNOW_STATE_FILE must be set"
 [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_SHA:-}" ] ||
   skip "GitHub token, repository and commit are required for durable state"
@@ -33,17 +36,11 @@ sitemap_url=$(sed -n 's/^Sitemap: //p' web/public/robots.txt)
 [[ $sitemap_url =~ ^https://([^/]+)/sitemap\.xml$ ]] || skip "robots.txt must name an absolute https sitemap URL"
 host=${BASH_REMATCH[1]}
 
-if ! names=$(az containerapp hostname list -n "$APP" -g "$RG" --query "[].name" -o tsv 2>&1); then
-  skip "could not list the hostnames of $APP: $names"
-fi
-if ! grep -Fqx "$host" <<< "$names"; then
-  # The scheduled run has no rollout to wait for: a wrong APP there means
-  # nothing is ever submitted, so it fails instead of warning.
-  if [ "${INDEXNOW_REQUIRE_HOST:-}" = 1 ]; then
-    echo "::error::IndexNow: $APP does not answer on $host; check USNM_API_APP"
-    exit 1
+if [ "$site_only" != 1 ]; then
+  if ! names=$(az containerapp hostname list -n "$APP" -g "$RG" --query "[].name" -o tsv 2>&1); then
+    skip "could not list the hostnames of $APP: $names"
   fi
-  skip "$APP does not answer on $host"
+  grep -Fqx "$host" <<< "$names" || skip "$APP does not answer on $host"
 fi
 live=$(curl -fsS -H 'DNT: 1' --max-time 20 --retry 3 --retry-delay 5 --retry-all-errors "https://$host/$key.txt") ||
   skip "https://$host/$key.txt could not be fetched"
