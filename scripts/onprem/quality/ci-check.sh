@@ -203,6 +203,10 @@ got=$("$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 
 [ "$(ls "$wf/copy" | tr '\n' ' ')" = "2026-12-08.jsonl 2026-12-09.jsonl " ] || die "copy after 01:00: $(ls "$wf/copy")"
 [[ $got == *'"copied":1,"unchanged":1'* ]] || die "copy report: $got"
 [ "$(stat -c %a "$wf/copy" "$wf/copy/2026-12-08.jsonl" | tr '\n' ' ')" = "750 640 " ] || die "the copy's modes"
+# An identical copy with another mode is written again with 0640.
+chmod 0600 "$wf/copy/2026-12-09.jsonl"
+"$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z > /dev/null
+[ "$(stat -c %a "$wf/copy/2026-12-09.jsonl")" = 640 ] || die "an identical copy kept a wrong mode"
 # A link in the copy is replaced by a file, and the store's file is not touched through it.
 rm "$wf/copy/2026-12-08.jsonl"; ln -s "$wf/store/days/2026-12-08.jsonl" "$wf/copy/2026-12-08.jsonl"
 "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z > /dev/null

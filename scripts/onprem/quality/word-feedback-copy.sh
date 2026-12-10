@@ -44,7 +44,9 @@ for f in "$days"/*.jsonl; do
   [[ $day > $last ]] && continue
   # Only this user writes the copy, so a plain file there is one it wrote. Anything else is
   # replaced: the rename below replaces a link itself, never its target.
-  if [ -f "$dest/$day.jsonl" ] && [ ! -L "$dest/$day.jsonl" ] && cmp -s "$f" "$dest/$day.jsonl"; then
+  # A copy with another mode is written again, not changed in place.
+  if [ -f "$dest/$day.jsonl" ] && [ ! -L "$dest/$day.jsonl" ] && [ "$(stat -c %a "$dest/$day.jsonl")" = 640 ] &&
+    cmp -s "$f" "$dest/$day.jsonl"; then
     same=$((same + 1)); continue
   fi
   tmp=$(mktemp "$dest/.$day.XXXXXX")
