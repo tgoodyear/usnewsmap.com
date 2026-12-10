@@ -1336,13 +1336,13 @@ select {
 .browse-examples summary:focus-visible {
   color: var(--accent);
 }
-.browse-examples__eras {
+.browse-examples__groups {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   margin: 4px 0 16px;
 }
-.browse-examples__eras button {
+.browse-examples__groups button {
   min-height: 28px;
   padding: 2px 8px;
   font: inherit;
@@ -1354,7 +1354,7 @@ select {
   border-radius: 999px;
   cursor: pointer;
 }
-.browse-examples__eras button[aria-pressed="true"] {
+.browse-examples__groups button[aria-pressed="true"] {
   color: var(--accent-ink);
   background: var(--accent);
   border-color: var(--accent);

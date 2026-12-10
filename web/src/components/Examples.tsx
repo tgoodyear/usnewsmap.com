@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { examplePath, examplesShown, type Example } from "../examples";
+import { exampleForPath, examplePath, examplesShown, type Example } from "../examples";
 import { DEFAULTS, type ViewState } from "../state/url";
 
 interface Props {
@@ -27,7 +27,8 @@ export function Examples({ order, clicks, onMore, onPick, searchLinks }: Props) 
     .filter((card) => eligible === null || eligible.has(card.href));
   const linked = new Set(cards.map((card) => card.href));
   const additional = (searchLinks ?? [])
-    .filter(({ href }) => !linked.has(href))
+    // Searches that aren't curated examples; language examples stay out of the cards.
+    .filter(({ href }) => !linked.has(href) && !exampleForPath(href))
     .map(({ href, label }) => ({
       title: label,
       blurb: "Explore matching newspaper pages on the map.",

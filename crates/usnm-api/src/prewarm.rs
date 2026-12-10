@@ -123,6 +123,29 @@ pub fn examples() -> &'static [Example] {
     &EXAMPLES
 }
 
+/// Whether `snap`'s version can search `example` at all. One in Japanese
+/// script can't on a version without the Japanese pages' index: the
+/// handler refuses it, so the warm-up leaves it out.
+pub fn searchable(snap: &Snapshot, example: &Example) -> bool {
+    let Ok(raw) = RawParams::parse(&example.aggregate) else {
+        return true;
+    };
+    snap.refdata.search_request(&raw).map_or(true, |req| {
+        !matches!(
+            snap.refdata.index_set_for_request(&req),
+            Err(ApiError::Unsupported(_))
+        )
+    })
+}
+
+/// The examples [`run`] warms for `snap`'s version, in the file's order.
+pub fn searchable_examples(snap: &Snapshot) -> Vec<&'static Example> {
+    examples()
+        .iter()
+        .filter(|ex| searchable(snap, ex))
+        .collect()
+}
+
 /// Why a warm-up ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -182,7 +205,7 @@ pub struct Report {
     /// coverage cube, which is counted in `queries` too); the ones it didn't
     /// reach count in `skipped`.
     pub from_log: usize,
-    /// The home page's examples.
+    /// The home page's examples this version can search ([`searchable`]).
     pub examples: usize,
     /// Examples whose search is in the in-process cache when the run ends
     /// (an entry the run added can have been evicted since).
@@ -675,7 +698,7 @@ pub async fn run(state: &Arc<AppState>, snap: Arc<Snapshot>, trigger: Trigger) -
         trigger,
         deadline,
         report: Report {
-            examples: examples().len(),
+            examples: searchable_examples(&snap).len(),
             ..Report::default()
         },
     };
@@ -692,6 +715,7 @@ pub async fn run(state: &Arc<AppState>, snap: Arc<Snapshot>, trigger: Trigger) -
                 .map(|r| r.canonical())
         })
         .collect();
+    let runnable: Vec<bool> = examples().iter().map(|ex| searchable(&snap, ex)).collect();
     let left = deadline.saturating_duration_since(Instant::now());
     let ranked = if left.is_zero() {
         Vec::new()
@@ -707,6 +731,7 @@ pub async fn run(state: &Arc<AppState>, snap: Arc<Snapshot>, trigger: Trigger) -
     };
     let mut searches: Vec<Search> = order(&canonical, &ranked)
         .into_iter()
+        .filter(|&i| runnable[i])
         .map(|i| Search {
             label: examples()[i].id.clone(),
             query: examples()[i].aggregate.clone(),
