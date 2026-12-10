@@ -311,8 +311,11 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         runs = tied_runs(tw["chars"], ligatures, equivalents)
         tied = {k + i for k, lig in runs for i in range(len(lig))}
         taken = set()
-        for k, lig in sorted(runs, key=lambda r: (-len(r[1]), r[0])):
-            # the ligature whole, longest first: a printed ffi is one ffi, not also an ff and an fi
+        raw = [unicodedata.normalize("NFC", ch["text"]) for ch in tw["chars"]]
+        exact = lambda r: "".join(raw[r[0]:r[0] + len(r[1])]) == r[1]  # noqa: E731
+        for k, lig in sorted(runs, key=lambda r: (-len(r[1]), not exact(r), r[0])):
+            # the ligature whole, longest first: a printed ffi is one ffi, not also an ff and an fi. Of runs the same
+            # length on one span (ſſ and ſs match alike through ſ = s), the one spelled as the reader read it wins
             span = set(range(k, k + len(lig)))
             if span & taken:
                 continue

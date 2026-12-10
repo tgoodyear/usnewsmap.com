@@ -81,6 +81,39 @@ class Selection(unittest.TestCase):
         got = lk.instances("p", self.loc, self.tess, [], GLYPHS, EQ, 0.5, 90, ligatures=["ſt"])
         self.assertEqual([x["g"] for x in got if x["word"] == 3], ["a"])
 
+    def test_ligature_is_its_own_glyph(self):
+        self.loc[3] = loc_word("act", 50, 40, 1)
+        self.tess[3] = tess_word("act", 50, 40, 1)
+        got = [x for x in lk.instances("p", self.loc, self.tess, [], GLYPHS | {"ct"}, EQ, 0.5, 90, ligatures=["ct"])
+               if x["word"] == 3]
+        self.assertEqual([x["g"] for x in got], ["ct", "a"])
+        c, t = self.tess[3]["chars"][1], self.tess[3]["chars"][2]
+        self.assertEqual(got[0]["box"], [c["box"][0], min(c["box"][1], t["box"][1]), t["box"][2], max(c["box"][3], t["box"][3])])
+        # not listed as a glyph: left out whole, as before
+        got = lk.instances("p", self.loc, self.tess, [], GLYPHS, EQ, 0.5, 90, ligatures=["ct"])
+        self.assertEqual([x["g"] for x in got if x["word"] == 3], ["a"])
+        # a letter in it below --min-conf drops the ligature
+        self.tess[3]["chars"][2]["conf"] = 50.0
+        got = lk.instances("p", self.loc, self.tess, [], GLYPHS | {"ct"}, EQ, 0.5, 90, ligatures=["ct"])
+        self.assertEqual([x["g"] for x in got if x["word"] == 3], ["a"])
+
+    def test_longest_ligature_wins(self):
+        self.loc[3] = loc_word("affi", 50, 40, 1)
+        self.tess[3] = tess_word("affi", 50, 40, 1)
+        got = lk.instances("p", self.loc, self.tess, [], GLYPHS | {"ff", "fi", "ffi"}, EQ, 0.5, 90, ligatures=["ff", "ffi", "fi"])
+        self.assertEqual([x["g"] for x in got if x["word"] == 3], ["ffi", "a"])
+
+    def test_equivalent_ligature_takes_the_spelling_read(self):
+        eq = dict(EQ, **{"ſ": "s"})
+        for word, want in (("aſſ", "ſſ"), ("aſs", "ſs")):
+            self.loc[3] = loc_word(word, 50, 40, 1)
+            self.tess[3] = tess_word(word, 50, 40, 1)
+            got = lk.instances("p", self.loc, self.tess, [], GLYPHS | {"ſs", "ſſ"}, eq, 0.5, 90, ligatures=["ſs", "ſſ"])
+            self.assertEqual([x["g"] for x in got if x["word"] == 3], [want, "a"], word)
+
+    def test_ligature_glyphs(self):
+        self.assertEqual(lk.ligature_glyphs({"glyph_ligatures": ["ß", "ct", "ſt"]}), ["ct", "ſt"])
+
     def test_only_listed_glyphs(self):
         self.assertFalse([x for x in self.found([]) if x["g"] in (".", "H")])
 
@@ -88,6 +121,17 @@ class Selection(unittest.TestCase):
 class Choosing(unittest.TestCase):
     def inst(self, page, g, word):
         return {"g": g, "page": page, "word": word, "char": 0, "box": [0, 0, 5, 5], "band": [0, 5]}
+
+    def test_ligature_without_print_is_left_out(self):
+        pages = {"t1/d1/ed-1/seq-1": {}}
+        pool = {"t1/d1/ed-1/seq-1": {"a": [self.inst("t1/d1/ed-1/seq-1", "a", 1)]}}
+        got = lk.choose("t1/d1/ed-1/seq-1", pool, pages, ["a", "b", "ct"], 3, "s", "Font", no_font=["ct"])
+        self.assertEqual([(e["g"], e["level"]) for e in got], [("a", "page"), ("b", "font")])
+        # with the quality checks on, a ligature whose only crop failed its ink snap is left out too
+        pool["t1/d1/ed-1/seq-1"]["ct"] = [self.inst("t1/d1/ed-1/seq-1", "ct", 2)]
+        snaps = {lk.ikey(pool["t1/d1/ed-1/seq-1"]["ct"][0]): {"ok": False}}
+        got = lk.choose("t1/d1/ed-1/seq-1", pool, pages, ["b", "ct"], 3, "s", "Font", snaps, no_font=["ct"])
+        self.assertEqual([(e["g"], e["level"]) for e in got], [("b", "font")])
 
     def test_levels_in_order(self):
         pages = {"t1/d1/ed-1/seq-1": {}, "t1/d1/ed-1/seq-2": {}, "t1/d2/ed-1/seq-1": {}, "t2/d1/ed-1/seq-1": {}}
