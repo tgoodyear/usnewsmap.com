@@ -81,7 +81,7 @@ pub(super) fn html_page(resp: &reqwest::Response) -> Option<String> {
 
 /// Whether a refusal is a bot challenge, by the headers Cloudflare sends
 /// with one (`cf-mitigated: challenge`) or an HTML body from Cloudflare.
-pub(super) fn challenge(resp: &reqwest::Response) -> Option<String> {
+pub(crate) fn challenge(resp: &reqwest::Response) -> Option<String> {
     let h = resp.headers();
     let get = |k: &str| {
         h.get(k)

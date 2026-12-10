@@ -242,6 +242,32 @@ impl EngineArgs {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve LoC reads to other machines through the host's shared LoC
+    /// budget, with a cache (#2140). `GET /loc?url=<loc.gov URL>[&wait=s]`.
+    LocProxy {
+        /// The shared budget state file every LoC client on the host uses.
+        #[arg(long, env = "USNM_LOC_GLOBAL_PACER")]
+        loc_global_pacer: PathBuf,
+        /// Where answers are kept. 404 and 410 expire after 7 days.
+        #[arg(long, env = "USNM_LOC_PROXY_CACHE")]
+        cache: PathBuf,
+        /// Client address ranges allowed, comma-separated CIDRs.
+        #[arg(
+            long,
+            env = "USNM_LOC_PROXY_ALLOW",
+            value_delimiter = ',',
+            required = true
+        )]
+        allow_net: Vec<usnm_ocr_worker::loc_proxy::Net>,
+        #[arg(long, env = "USNM_LOC_PROXY_LISTEN", default_value = "0.0.0.0:8790")]
+        listen: SocketAddr,
+        /// The longest a caller is held waiting for a slot; callers ask for
+        /// less with `wait=`.
+        #[arg(long, default_value_t = 900)]
+        max_wait_secs: u64,
+        #[arg(long, default_value_t = 512 * 1024 * 1024)]
+        max_bytes: usize,
+    },
     /// Validate production route licences without starting an engine.
     Routes {
         #[command(subcommand)]
@@ -2389,6 +2415,27 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             }
             println!("{}", serde_json::to_string(&g.state()?)?);
             Ok(())
+        }
+        Command::LocProxy {
+            loc_global_pacer,
+            cache,
+            allow_net,
+            listen,
+            max_wait_secs,
+            max_bytes,
+        } => {
+            let opts = usnm_ocr_worker::loc_proxy::ProxyOptions {
+                pacer: std::sync::Arc::new(usnm_ocr_worker::loc::global::GlobalPacer::new(
+                    loc_global_pacer,
+                )),
+                cache,
+                allow: allow_net,
+                max_wait: Duration::from_secs(max_wait_secs),
+                max_bytes,
+                client: usnm_ocr_worker::loc_proxy::ProxyOptions::client()?,
+                allow_http: false,
+            };
+            usnm_ocr_worker::loc_proxy::serve(listen, opts).await
         }
         Command::ServeScans {
             scans,
