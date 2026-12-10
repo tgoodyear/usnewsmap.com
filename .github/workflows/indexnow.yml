@@ -2,7 +2,8 @@ name: indexnow
 
 on:
   schedule:
-    - cron: "43 * * * *"
+    # Twice a day, so one failed run is retried the same day.
+    - cron: "43 5,17 * * *"
   workflow_dispatch:
 
 permissions:
