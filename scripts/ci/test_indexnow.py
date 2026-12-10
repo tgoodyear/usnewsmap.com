@@ -59,6 +59,8 @@ args = sys.argv[1:]
 root = Path(os.environ["STUB_ROOT"])
 name = Path(sys.argv[0]).name
 if name == "az":
+    if os.environ.get("STUB_AZ_FAIL"):
+        sys.exit("az must not be called")
     print("usnewsmap.com")
 elif name == "sleep":
     pass
@@ -317,6 +319,22 @@ else:
         self.env["GITHUB_EVENT_NAME"] = "schedule"
         posts, _ = self.submit(sitemap([f"https://{HOST}/"]))
         self.assertEqual(len(posts), 1)
+
+    def test_site_only_run_submits_without_an_azure_app(self):
+        # The site is not served by an Azure app: the scheduled run must not ask one.
+        self.env["GITHUB_EVENT_NAME"] = "schedule"
+        self.env["INDEXNOW_SITE_ONLY"] = "1"
+        self.env["STUB_AZ_FAIL"] = "1"
+        del self.env["APP"], self.env["RG"]
+        posts, output = self.submit(sitemap([f"https://{HOST}/"]))
+        self.assertEqual(len(posts), 1)
+        self.assertNotIn("::warning::", output)
+
+    def test_deploy_run_still_checks_the_azure_app(self):
+        self.env["STUB_AZ_FAIL"] = "1"
+        posts, output = self.submit(sitemap([f"https://{HOST}/"]))
+        self.assertEqual(posts, [])
+        self.assertIn("could not list the hostnames of production", output)
 
     def test_scheduled_main_skips_a_noncurrent_public_checkpoint(self):
         self.env.update(GITHUB_EVENT_NAME="schedule", STUB_PUBLIC_BUILD_READY_AFTER="2")
