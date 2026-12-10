@@ -47,6 +47,10 @@ class ChangedError(ReadError):
     """The journals changed while the snapshot was read; reading again can succeed."""
 
 
+class GoneError(ChangedError):
+    """A journal was removed while it was read (the archive or retention took its job)."""
+
+
 def safe(root, name):
     if not OBJECT.fullmatch(name) or any(part in (".", "..") for part in name.split("/")):
         raise ReadError("invalid object path")
@@ -130,8 +134,9 @@ def listing(root):
         try:
             info = entry.lstat()
         except FileNotFoundError:
-            # Gone since the directory was listed (the archive removes emptied job directories).
-            raise ChangedError("job directory removed during listing") from None
+            # Gone since the directory was listed (the archive removes emptied job directories):
+            # the job is no longer in the inventory, as a listing a moment later would show.
+            continue
         if not stat.S_ISDIR(info.st_mode):
             raise ReadError("unsafe job directory")
         path = entry / "record.json"
@@ -155,7 +160,7 @@ def read_journal(root, name):
         # Only a journal that is gone changed; an oversized or unsafe one is refused as it is.
         if path.exists() or path.is_symlink():
             raise ReadError("invalid/oversized journal metadata") from None
-        raise ChangedError("journal changed during read") from None
+        raise GoneError("journal changed during read") from None
     record = json.loads(data)
     if record["job"]["id"] != name.split("/")[2]:
         raise ReadError("journal filename/identity mismatch")
@@ -165,18 +170,36 @@ def read_journal(root, name):
 def snapshot_round(root, held):
     """One round over the journals: list them, read each that is new or no longer the file held
     from an earlier round, then list again and check every one is still the file read. Raises
-    ChangedError when anything moved; `held` keeps what was read for the next round."""
+    ChangedError when a journal was added or rewritten; `held` keeps what was read for the next
+    round. A journal removed meanwhile is left out instead: removal is final (the archive or
+    retention took the job), so the snapshot is the inventory as it stands at the second
+    listing. Without this a long archive, which removes a job directory every second or so,
+    failed every tick that read the journals while it ran."""
     names = listing(root)
     for name in set(held) - set(names):
         del held[name]
-    for name in names:
+    for name in list(names):
         if name not in held or current(root / name) != held[name]["identity"]:
-            held[name] = read_journal(root, name)
-    if listing(root) != names:
+            try:
+                held[name] = read_journal(root, name)
+            except GoneError:
+                held.pop(name, None)
+    again = listing(root)
+    if set(again) - set(names):
         raise ChangedError("journal inventory changed during read")
+    names = [name for name in again if name in held]
+    if len(names) != len(again):
+        # Listed again but gone when read: it came back, which only a rewrite does.
+        raise ChangedError("journal changed during read")
+    for name in set(held) - set(names):
+        del held[name]
     for name in names:
-        if current(root / name) != held[name]["identity"]:
+        now = current(root / name)
+        if now is None:
+            del held[name]
+        elif now != held[name]["identity"]:
             raise ChangedError("journal changed during read")
+    names = [name for name in names if name in held]
     journals = {name: {"sha256": held[name]["sha256"], "record": held[name]["record"]} for name in names}
     return json.dumps({"journals": journals}, sort_keys=True, separators=(",", ":"))
 
