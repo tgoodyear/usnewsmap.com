@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { searchQuery } from "./api/client";
 import type { Example } from "./examples";
 import {
+  CARD_EXAMPLES,
   EXAMPLE_ORDER,
   EXAMPLES,
   EXAMPLES_MORE,
@@ -23,9 +24,14 @@ function pairs(query: URLSearchParams | string): string[] {
 }
 
 describe("examples", () => {
+  // The same words in another language's papers (Titanic in Czech and in
+  // Danish papers) are different searches, so the language counts too.
   it("contains at least 200 distinct curated searches", () => {
     expect(EXAMPLES.length).toBeGreaterThanOrEqual(200);
-    const queries = EXAMPLES.map((e) => (e.view.q ?? "").toLowerCase().replaceAll('"', "").replace(/\s+/g, " ").trim());
+    const queries = EXAMPLES.map(
+      (e) =>
+        `${(e.view.q ?? "").toLowerCase().replaceAll('"', "").replace(/\s+/g, " ").trim()}|${(e.view.lang ?? []).join(",")}`,
+    );
     expect(new Set(queries).size).toBe(EXAMPLES.length);
   });
 
@@ -234,16 +240,16 @@ describe("example rotation", () => {
     const order = shuffle(EXAMPLES, random);
     expect(order).toHaveLength(EXAMPLES.length);
     expect(new Set(order.map((e) => e.id))).toEqual(new Set(EXAMPLES.map((e) => e.id)));
-    expect(new Set(EXAMPLE_ORDER)).toEqual(new Set(EXAMPLES));
+    expect(new Set(EXAMPLE_ORDER)).toEqual(new Set(CARD_EXAMPLES));
   });
 
   it("mixes eras, so the first three and every row of three after them span three", () => {
     for (let start = 1; start <= 50; start++) {
       let seed = start;
       const random = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
-      const order = mixByEra(EXAMPLES, random);
-      expect(order).toHaveLength(EXAMPLES.length);
-      expect(new Set(order)).toEqual(new Set(EXAMPLES));
+      const order = mixByEra(CARD_EXAMPLES, random);
+      expect(order).toHaveLength(CARD_EXAMPLES.length);
+      expect(new Set(order)).toEqual(new Set(CARD_EXAMPLES));
       setsOf(order).forEach((set, i) => {
         const eras = set.map((e) => e.era);
         expect(new Set(eras).size, `seed ${start}, set ${i}: ${eras.join(", ")}`).toBe(set.length);
@@ -312,8 +318,8 @@ describe("examples shown", () => {
       if (shown.length === EXAMPLE_ORDER.length) break;
     }
     // Three first, then ten at a time, then whatever remains.
-    expect(clicks).toBe(Math.ceil((EXAMPLES.length - EXAMPLES_SHOWN) / EXAMPLES_MORE));
-    expect(new Set(before)).toEqual(new Set(EXAMPLES));
+    expect(clicks).toBe(Math.ceil((CARD_EXAMPLES.length - EXAMPLES_SHOWN) / EXAMPLES_MORE));
+    expect(new Set(before)).toEqual(new Set(CARD_EXAMPLES));
     // Pressing on past the end changes nothing.
     expect(examplesShown(EXAMPLE_ORDER, clicks + 5)).toEqual(before);
   });

@@ -12,6 +12,7 @@ They sit between the other two kinds of document:
 
 | Date       | Note                                                                                                            | Topic                | Measured on                                                                                        |
 | ---------- | --------------------------------------------------------------------------------------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------- |
+| 2026-12-09 | [Example searches by language](2026-12-09-language-examples.md)                                                 | examples             | `pages-v20261120-1` via the public aggregate API, 2026-12-09                                       |
 | 2026-11-05 | [Reading our OCR by column where Tesseract read across](2026-11-05-column-reading-order.md)                     | ocr                  | 21 synthetic Tesseract 5.5.0 pages and the committed ALTO fixtures; offline, not shipped           |
 | 2026-11-05 | [What the split count costs an uncached search](2026-11-05-split-count-latency.md)                              | indexing, operations | `pages-v20261026-1` via the public API, uncached; synthetic 120,000-page indexes on the dev host   |
 | 2026-11-05 | [The feeder's restart bound and a stale-slot check](2026-11-05-feeder-restart-bound.md)                         | operations           | CT 230's journals and feeder log, 21 October to 5 November; live `show_shmem`, read-only           |

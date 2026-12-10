@@ -6,7 +6,7 @@ import { indexSummary } from "./lib/indexSummary";
 import { alignCube, prefixSums, relative, windowQuantile, windowValues } from "./engine/cube";
 import { EXAMPLE_ORDER } from "./examples";
 import { Examples } from "./components/Examples";
-import { BrowseExamples } from "./components/BrowseExamples";
+import { BrowseExamples, BrowseExamplesByLanguage } from "./components/BrowseExamples";
 import { reportEdgeSearch } from "./edgeSearches";
 import { bucketIndex, bucketLabel, bucketStart, dayNumber } from "./lib/time";
 import { cssColor, cssTimeColor } from "./lib/scale";
@@ -693,6 +693,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
             searchLinks={searchLinks}
           />
           {searchLinks && <BrowseExamples links={searchLinks} />}
+          {searchLinks && <BrowseExamplesByLanguage links={searchLinks} />}
         </main>
       ) : (
         <main

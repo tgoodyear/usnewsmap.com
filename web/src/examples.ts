@@ -104,5 +104,14 @@ export function mixByEra<T extends { era: string }>(
   return turns;
 }
 
+/**
+ * The examples the home page's cards show: those over every language's papers.
+ * Examples limited to one language's papers are listed under "Browse examples
+ * by language" instead; most of those papers are from 1900-1929, and with them
+ * that era would hold more than a third of the cards, too many for every row
+ * of three to span three eras.
+ */
+export const CARD_EXAMPLES: readonly Example[] = EXAMPLES.filter((example) => !example.view.lang?.length);
+
 /** This page load's order: random per visit, the same until the page reloads. */
-export const EXAMPLE_ORDER: readonly Example[] = mixByEra(EXAMPLES, Math.random);
+export const EXAMPLE_ORDER: readonly Example[] = mixByEra(CARD_EXAMPLES, Math.random);

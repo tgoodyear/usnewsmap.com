@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Examples } from "./Examples";
-import { EXAMPLE_ORDER, EXAMPLES, EXAMPLES_MORE, EXAMPLES_SHOWN } from "../examples";
+import { CARD_EXAMPLES, EXAMPLE_ORDER, EXAMPLES, EXAMPLES_MORE, EXAMPLES_SHOWN } from "../examples";
 import { DEFAULTS, parseViewUrl, viewUrl, type ViewState } from "../state/url";
 import { examplePath } from "../examples";
 
@@ -37,13 +37,13 @@ describe("Examples", () => {
       presses++;
       const after = titles();
       expect(after.slice(0, before.length)).toEqual(before);
-      expect(after.length - before.length).toBe(Math.min(10, EXAMPLES.length - before.length));
+      expect(after.length - before.length).toBe(Math.min(10, CARD_EXAMPLES.length - before.length));
     }
-    expect(presses).toBe(Math.ceil((EXAMPLES.length - EXAMPLES_SHOWN) / EXAMPLES_MORE));
+    expect(presses).toBe(Math.ceil((CARD_EXAMPLES.length - EXAMPLES_SHOWN) / EXAMPLES_MORE));
     const all = titles();
-    expect(all).toHaveLength(EXAMPLES.length);
-    expect(new Set(all).size).toBe(EXAMPLES.length);
-    expect(new Set(all)).toEqual(new Set(EXAMPLES.map((e) => e.title)));
+    expect(all).toHaveLength(CARD_EXAMPLES.length);
+    expect(new Set(all).size).toBe(CARD_EXAMPLES.length);
+    expect(new Set(all)).toEqual(new Set(CARD_EXAMPLES.map((e) => e.title)));
   });
 
   it("moves focus to the first card each press adds", () => {
