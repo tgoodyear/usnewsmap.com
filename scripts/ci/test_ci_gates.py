@@ -174,6 +174,13 @@ class Gates(unittest.TestCase):
         self.assertEqual(group(notify), group(scheduled))
         self.assertNotEqual(group(publish), group(scheduled))
 
+    def test_only_the_scheduled_indexnow_run_skips_the_app_check(self):
+        scheduled = (ROOT / ".github/workflows/indexnow.yml").read_text()
+        self.assertIn('INDEXNOW_SITE_ONLY: "1"', scheduled)
+        self.assertNotIn("USNM_API_APP", scheduled)
+        self.assertNotIn("azure/login", scheduled)
+        self.assertNotIn("INDEXNOW_SITE_ONLY", job("indexnow"))
+
     def test_script_shards_install_the_pinned_arm_contract_compiler(self):
         scripts = job("script-tests")
         self.assertLess(scripts.index("run: scripts/ci/install-bicep.sh"),
