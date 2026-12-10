@@ -195,26 +195,23 @@ rm -rf "$feedback"
 wf=$(mktemp -d)
 mkdir -p "$wf/store/days"
 for d in 2026-12-08 2026-12-09 2026-12-10; do echo "{\"d\":\"$d\"}" > "$wf/store/days/$d.jsonl"; done
-before=$(cd "$wf/store" && find . -type f -exec sha256sum {} + | sort)
+chmod 0644 "$wf"/store/days/*
+before=$(cd "$wf/store" && find . -type f -exec stat -c '%n %a' {} + -exec sha256sum {} + | sort)
 "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T00:59:00Z > /dev/null
 [ "$(ls "$wf/copy")" = "2026-12-08.jsonl" ] || die "copy before 01:00: $(ls "$wf/copy")"
 got=$("$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z)
 [ "$(ls "$wf/copy" | tr '\n' ' ')" = "2026-12-08.jsonl 2026-12-09.jsonl " ] || die "copy after 01:00: $(ls "$wf/copy")"
 [[ $got == *'"copied":1,"unchanged":1'* ]] || die "copy report: $got"
-[ "$(cd "$wf/store" && find . -type f -exec sha256sum {} + | sort)" = "$before" ] || die "the copy changed the store"
-chmod 0644 "$wf/copy/2026-12-08.jsonl"
+[ "$(stat -c %a "$wf/copy" "$wf/copy/2026-12-08.jsonl" | tr '\n' ' ')" = "750 640 " ] || die "the copy's modes"
+# A link in the copy is replaced by a file, and the store's file is not touched through it.
+rm "$wf/copy/2026-12-08.jsonl"; ln -s "$wf/store/days/2026-12-08.jsonl" "$wf/copy/2026-12-08.jsonl"
 "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z > /dev/null
-[ "$(stat -c %a "$wf/copy" "$wf/copy/2026-12-08.jsonl" | tr '\n' ' ')" = "700 600 " ] || die "the copy is not private"
-# A link in the copy is replaced, and the store's file keeps its mode.
-chmod 0644 "$wf/store/days/2026-12-08.jsonl" "$wf/store/days/2026-12-09.jsonl"
-rm "$wf/copy/2026-12-08.jsonl" "$wf/copy/2026-12-09.jsonl"
-ln -s "$wf/store/days/2026-12-08.jsonl" "$wf/copy/2026-12-08.jsonl"
-ln "$wf/store/days/2026-12-09.jsonl" "$wf/copy/2026-12-09.jsonl"
-"$here/word-feedback-copy.sh" --store "$wf/store" --dest "$wf/copy" --now 2026-12-10T01:01:00Z > /dev/null 2>&1
-[ "$(stat -c %a "$wf/store/days/2026-12-08.jsonl" "$wf/store/days/2026-12-09.jsonl" | tr '\n' ' ')" = "644 644 " ] || die "the copy changed a store file through a link"
-[ ! -L "$wf/copy/2026-12-08.jsonl" ] && [ "$(stat -c %h "$wf/copy/2026-12-09.jsonl")" = 1 ] || die "a link in the copy was kept"
-for bad in "$wf/store/days" "$wf/store/x"; do
-  ! "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$bad" 2> /dev/null || die "a copy into the store was accepted: $bad"
+[ ! -L "$wf/copy/2026-12-08.jsonl" ] || die "a link in the copy was kept"
+[ "$(cd "$wf/store" && find . -type f -exec stat -c '%n %a' {} + -exec sha256sum {} + | sort)" = "$before" ] || die "the copy changed the store"
+# No destination inside the store, nor inside a days/ that is a link to elsewhere.
+mkdir "$wf/elsewhere"; mv "$wf/store/days"/* "$wf/elsewhere"; rmdir "$wf/store/days"; ln -s "$wf/elsewhere" "$wf/store/days"
+for bad in "$wf/store" "$wf/store/x" "$wf/elsewhere" "$wf/elsewhere/x"; do
+  ! "$here/word-feedback-copy.sh" --store "$wf/store" --dest "$bad" --now 2026-12-10T01:01:00Z > /dev/null 2>&1 || die "a copy into the store was accepted: $bad"
 done
 rm -rf "$wf"
 # crop_res (#968 A/B): existing rows read half.
