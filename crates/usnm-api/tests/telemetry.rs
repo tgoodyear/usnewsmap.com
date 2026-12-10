@@ -586,7 +586,7 @@ async fn warm_up_is_logged_and_measured_and_fills_the_cache() {
         .iter()
         .filter(|(k, _)| k.contains("|coverage|"))
         .count();
-    let n = prewarm::examples().len();
+    let n = report.examples;
     assert!(coverages > 0 && coverages < n, "{coverages} coverage cubes");
     // The first visitor's search is an in-process cache hit.
     let first = &prewarm::examples()[0];

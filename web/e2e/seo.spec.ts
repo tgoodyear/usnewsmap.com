@@ -126,8 +126,8 @@ test("the interactive homepage links every sitemap search after React mounts", a
   if (xml.includes("<lastmod>")) expect(searches.length).toBeGreaterThan(0);
   // Every sitemap search is linked from "Browse examples by era"; the cards
   // show those over every language's papers, and "by language" the others.
-  const byEra = page.getByRole("navigation", { name: "Example searches by era" });
-  const byLanguage = page.getByRole("navigation", { name: "Example searches by language" });
+  const byEra = page.getByRole("navigation", { name: "Example searches by era", includeHidden: true });
+  const byLanguage = page.getByRole("navigation", { name: "Example searches by language", includeHidden: true });
   for (const href of searches) {
     await expect(byEra.locator(`a[href="${href}"]`)).toHaveCount(1);
     const card = page.locator(`ul.examples a.example[href="${href}"]`);
