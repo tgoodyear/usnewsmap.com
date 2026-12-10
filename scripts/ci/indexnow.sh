@@ -36,7 +36,15 @@ host=${BASH_REMATCH[1]}
 if ! names=$(az containerapp hostname list -n "$APP" -g "$RG" --query "[].name" -o tsv 2>&1); then
   skip "could not list the hostnames of $APP: $names"
 fi
-grep -Fqx "$host" <<< "$names" || skip "$APP does not answer on $host"
+if ! grep -Fqx "$host" <<< "$names"; then
+  # The scheduled run has no rollout to wait for: a wrong APP there means
+  # nothing is ever submitted, so it fails instead of warning.
+  if [ "${INDEXNOW_REQUIRE_HOST:-}" = 1 ]; then
+    echo "::error::IndexNow: $APP does not answer on $host; check USNM_API_APP"
+    exit 1
+  fi
+  skip "$APP does not answer on $host"
+fi
 live=$(curl -fsS -H 'DNT: 1' --max-time 20 --retry 3 --retry-delay 5 --retry-all-errors "https://$host/$key.txt") ||
   skip "https://$host/$key.txt could not be fetched"
 [ "$live" = "$key" ] || skip "https://$host/$key.txt does not hold the key"

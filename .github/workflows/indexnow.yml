@@ -38,5 +38,6 @@ jobs:
         env:
           INDEXNOW_STATE_FILE: ${{ runner.temp }}/indexnow/sitemap.sha256
           INDEXNOW_ENVIRONMENT: prod
+          INDEXNOW_REQUIRE_HOST: "1"
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/indexnow.sh
