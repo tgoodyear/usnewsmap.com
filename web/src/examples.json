@@ -2727,12 +2727,12 @@
     }
   },
   {
-    "aggregate": "q=Cook+Nordpolen&mode=phrase&from=1909-09-01&to=1909-12-31&bucket=week&lang=dan",
+    "aggregate": "q=Cook+AND+Nordpolen&from=1909-09-01&to=1909-12-31&bucket=week&lang=dan",
     "blurb": "Frederick Cook claimed the North Pole in 1908 and reached Copenhagen in September 1909.",
     "era": "1900-1929",
     "id": "cook-north-pole-claim-danish",
     "title": "Cook's North Pole claim, 1909",
-    "view": { "bucket": "week", "from": "1909-09-01", "lang": ["dan"], "q": "Cook Nordpolen", "to": "1909-12-31" }
+    "view": { "bucket": "week", "from": "1909-09-01", "lang": ["dan"], "q": "Cook AND Nordpolen", "to": "1909-12-31" }
   },
   {
     "aggregate": "q=%22H.+C.+Andersen%22&from=1905-03-01&to=1905-06-30&bucket=week&lang=dan",
@@ -2951,12 +2951,12 @@
     "view": { "bucket": "week", "from": "1956-01-01", "lang": ["fin"], "q": "Kekkonen", "to": "1956-04-30" }
   },
   {
-    "aggregate": "q=Calumet+lakko&mode=phrase&from=1913-07-01&to=1914-03-31&bucket=week&lang=fin",
+    "aggregate": "q=Calumet+AND+lakko&from=1913-07-01&to=1914-03-31&bucket=week&lang=fin",
     "blurb": "Copper miners in Michigan's Keweenaw Peninsula, many Finnish, struck from July 1913.",
     "era": "1900-1929",
     "id": "copper-country-strike-1913-finnish",
     "title": "Copper Country strike, 1913-14",
-    "view": { "bucket": "week", "from": "1913-07-01", "lang": ["fin"], "q": "Calumet lakko", "to": "1914-03-31" }
+    "view": { "bucket": "week", "from": "1913-07-01", "lang": ["fin"], "q": "Calumet AND lakko", "to": "1914-03-31" }
   },
   {
     "aggregate": "q=%22Paavo+Nurmi%22&from=1920-01-01&to=1932-12-31&bucket=year&lang=fin",
@@ -3517,12 +3517,12 @@
     }
   },
   {
-    "aggregate": "q=Roosevelt+Japan&mode=phrase&from=1905-05-01&to=1905-10-31&bucket=month&lang=ice",
+    "aggregate": "q=Roosevelt+AND+Japan&from=1905-05-01&to=1905-10-31&bucket=month&lang=ice",
     "blurb": "Theodore Roosevelt mediated the Russia-Japan peace signed at Portsmouth in September 1905.",
     "era": "1900-1929",
     "id": "russo-japanese-peace-icelandic",
     "title": "Russo-Japanese peace, 1905",
-    "view": { "bucket": "month", "from": "1905-05-01", "lang": ["ice"], "q": "Roosevelt Japan", "to": "1905-10-31" }
+    "view": { "bucket": "month", "from": "1905-05-01", "lang": ["ice"], "q": "Roosevelt AND Japan", "to": "1905-10-31" }
   },
   {
     "aggregate": "q=rits%C3%ADmi&mode=phrase&from=1905-01-01&to=1906-12-31&bucket=month&lang=ice",
@@ -5095,12 +5095,12 @@
     "view": { "bucket": "week", "from": "1935-03-01", "lang": ["srp"], "q": "Пупин", "to": "1935-06-30" }
   },
   {
-    "aggregate": "q=Andr%C3%A9e+Ballong&mode=phrase&from=1897-06-01&to=1897-12-31&bucket=week&lang=swe",
+    "aggregate": "q=Andr%C3%A9e+AND+Ballong&from=1897-06-01&to=1897-12-31&bucket=week&lang=swe",
     "blurb": "Salomon Andree's expedition left Spitsbergen by balloon for the North Pole in July 1897.",
     "era": "1877-1900",
     "id": "andree-balloon-expedition-swedish",
     "title": "Andree balloon expedition, 1897",
-    "view": { "bucket": "week", "from": "1897-06-01", "lang": ["swe"], "q": "Andrée Ballong", "to": "1897-12-31" }
+    "view": { "bucket": "week", "from": "1897-06-01", "lang": ["swe"], "q": "Andrée AND Ballong", "to": "1897-12-31" }
   },
   {
     "aggregate": "q=%22John+Ericsson%22&from=1889-03-01&to=1889-06-30&bucket=week&lang=swe",

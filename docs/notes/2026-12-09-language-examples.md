@@ -74,6 +74,13 @@ Every example's query must be unique (legacy `/search/<query>` links resolve to 
 | `titanic-swedish`                | `Titanic AND (ångaren OR isberg* OR förlist*)`          |          2 / 1 |
 | `cherokee-syllabary-cherokee`    | `ᏣᎳᎩ AND (ᎠᏂ OR ᎠᎴ OR ᎾᏍᎩ)`                             |         93 / 1 |
 
+| `cook-north-pole-claim-danish` | `Cook AND Nordpolen` | 30 / 2 |
+| `copper-country-strike-1913-finnish` | `Calumet AND lakko` | 17 / 2 |
+| `russo-japanese-peace-icelandic` | `Roosevelt AND Japan` | 6 / 1 |
+| `andree-balloon-expedition-swedish` | `Andrée AND Ballong` | 3 / 1 |
+
+A final replay of every saved aggregate, exactly as the site sends it, found four two-word searches that had been checked as both words anywhere on the page but are sent as an exact phrase, which matched nothing. They were rewritten with an explicit `AND` (the last four rows above). All 305 then return matching pages and places.
+
 Titles and blurbs were then edited to the site's length limits; the ledger below keeps the queries as first verified.
 
 ## Ledger
