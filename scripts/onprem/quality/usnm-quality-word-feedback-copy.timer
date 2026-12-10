@@ -1,0 +1,10 @@
+[Unit]
+Description=usnewsmap word marks: copy closed days, hourly
+
+[Timer]
+OnCalendar=*-*-* *:20:00 UTC
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

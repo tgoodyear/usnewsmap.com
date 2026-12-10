@@ -1,0 +1,15 @@
+[Unit]
+Description=usnewsmap word marks: copy the feedback store's closed days for usnm-quality-feedback-load (#2436)
+
+[Service]
+Type=oneshot
+# Its own user, never root. Its primary group is the one the loader reads the copy through.
+User=usnm-feedback-copy
+Group=usnm-feedback-read
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+EnvironmentFile=/etc/usnm/quality-word-feedback-copy.env
+ExecStart=/opt/usnm-quality-feed/word-feedback-copy.sh --store ${STORE} --dest ${DEST}
+Nice=10
+TimeoutStartSec=15min

@@ -226,6 +226,17 @@ Where each source comes in:
   word_feedback.py --days <feedback copy>/days --alto /srv/curated/ocr-local/alto --dsn "$DSN"
   ```
 
+  **The copy (#2436).** Where the store is, `usnm-quality-word-feedback-copy.timer` runs
+  `word-feedback-copy.sh` hourly. It copies each closed day file into the directory the load
+  unit reads, and never writes to the store or into it. A day closes at 01:00 UTC of the next
+  day, so today's file is never copied. The unit runs as its own user, `usnm-feedback-copy`,
+  never as root (the script refuses root). That user needs read access to the store's `days/`
+  and nothing else there. The copy is 0750 and its files 0640, group `usnm-feedback-read`, so
+  the loader reads it through that group and cannot change it. Install the script in
+  `/opt/usnm-quality-feed/` and the two units in `/etc/systemd/system/`.
+  `/etc/usnm/quality-word-feedback-copy.env` sets `STORE` (the directory that holds `days/`) and
+  `DEST`. Then `systemctl enable --now usnm-quality-word-feedback-copy.timer`.
+
 ## Ranking
 
 `rank.sql` (as `quality_reader`) holds the queries that order pages:
