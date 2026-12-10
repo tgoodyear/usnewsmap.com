@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { BrowseExamples, BrowseExamplesByLanguage } from "./BrowseExamples";
 import { EXAMPLES, examplePath } from "../examples";
+import { languageName } from "../lib/languages";
 
 const LINKS = [
   { href: "/examples/wounded-knee", label: "Wounded Knee, 1890" },
@@ -73,5 +74,11 @@ describe("BrowseExamples", () => {
     expect(container.querySelectorAll("a")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Italian" }));
     expect(list("Examples in Italian").hidden).toBe(false);
+  });
+
+  it("names every example language in English, not by its catalog code", () => {
+    const codes = new Set(EXAMPLES.flatMap((e) => e.view.lang ?? []));
+    for (const code of codes) expect(languageName(code).toLowerCase(), code).not.toBe(code);
+    expect(languageName("nav")).toBe("Navajo");
   });
 });

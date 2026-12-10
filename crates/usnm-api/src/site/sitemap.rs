@@ -364,8 +364,13 @@ async fn generate(
         if !Arc::ptr_eq(&state.snapshot.load_full(), &snap) {
             return Err(backend("snapshot changed during refresh"));
         }
+        // A search this version can't run (Japanese script on a version
+        // without Japanese pages) is left out, like one that finds nothing.
         let preview =
-            super::search_preview_data(state, snap.clone(), &example.aggregate, true).await?;
+            match super::search_preview_data(state, snap.clone(), &example.aggregate, true).await {
+                Err(crate::error::ApiError::Unsupported(_)) => continue,
+                preview => preview?,
+            };
         if preview.total_hits == 0 || preview.sample_hits == 0 {
             continue;
         }

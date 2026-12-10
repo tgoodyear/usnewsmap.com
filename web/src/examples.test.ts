@@ -35,6 +35,13 @@ describe("examples", () => {
     expect(new Set(queries).size).toBe(EXAMPLES.length);
   });
 
+  // Legacy /search/<query> links resolve to one example by their words alone
+  // (EXAMPLE_BY_PATH in state/url.ts), so no two examples may share them.
+  it("have unique legacy search paths", () => {
+    const paths = EXAMPLES.map((e) => searchPath(e.view.q ?? ""));
+    expect(new Set(paths).size).toBe(EXAMPLES.length);
+  });
+
   it("have unique ids and views that survive the URL", () => {
     expect(new Set(EXAMPLES.map((e) => e.id)).size).toBe(EXAMPLES.length);
     for (const ex of EXAMPLES) {

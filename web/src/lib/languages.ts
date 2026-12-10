@@ -56,6 +56,7 @@ const NAMES: Record<string, string> = {
   bul: "Bulgarian",
   alb: "Albanian",
   mus: "Creek",
+  nav: "Navajo",
 };
 
 /**

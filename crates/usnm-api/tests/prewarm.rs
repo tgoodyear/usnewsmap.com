@@ -260,6 +260,20 @@ fn publish_v2(dir: &Path) {
 }
 
 /// A state serving `fixture-v1` from `dir`, with `backend` shared across versions.
+/// The examples the warm-up runs on the fixtures: all but those in Japanese
+/// script, which need the Japanese pages' index the fixtures don't have
+/// (`prewarm::searchable`).
+fn examples() -> Vec<&'static prewarm::Example> {
+    prewarm::examples()
+        .iter()
+        .filter(|ex| {
+            let raw = usnm_core::params::RawParams::parse(&ex.aggregate).unwrap();
+            let q = raw.get("q").unwrap_or_default();
+            !usnm_core::query::parse(q).is_ok_and(|node| usnm_core::query::is_japanese(&node))
+        })
+        .collect()
+}
+
 async fn reloading_state(dir: &Path, cfg: Config, backend: Arc<Counting>) -> AppState {
     let loader = Loader {
         reference: Arc::new(LocalStore::new(dir)),
@@ -305,7 +319,7 @@ async fn load_examples(state: &Arc<AppState>, backend: &Counting, version: &str)
     let mut found = 0;
     let (status, _) = get(state, &format!("/v1/places?v={version}")).await;
     assert_eq!(status, StatusCode::OK);
-    for ex in prewarm::examples() {
+    for ex in examples() {
         let (status, body) = get(
             state,
             &format!("/v1/aggregate?{}&v={version}", ex.aggregate),
@@ -324,7 +338,7 @@ async fn load_examples(state: &Arc<AppState>, backend: &Counting, version: &str)
         coverages.insert(coverage);
     }
     assert!(found > 0, "no example matches the fixtures");
-    let distinct = 1 + prewarm::examples().len() + coverages.len();
+    let distinct = 1 + examples().len() + coverages.len();
     (backend.calls() - before, distinct)
 }
 
@@ -370,7 +384,7 @@ async fn a_new_version_is_warmed_before_it_is_swapped_in() {
     assert_eq!(calls, 0);
     // A request without `v` (a shared link) has the same cache key.
     let before = backend.calls();
-    let ex = &prewarm::examples()[0];
+    let ex = &examples()[0];
     let (status, body) = get(&state, &format!("/v1/aggregate?{}", ex.aggregate)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["index_version"], "fixture-v2");
@@ -407,7 +421,7 @@ async fn the_american_stories_only_count_is_warmed_with_the_aggregate() {
     let (calls, _) = load_examples(&state, &backend, "fixture-v2").await;
     assert_eq!(calls, 0);
     let mut counted = 0;
-    for ex in prewarm::examples() {
+    for ex in examples() {
         let (_, body) = get(
             &state,
             &format!("/v1/aggregate?{}&v=fixture-v2", ex.aggregate),
@@ -446,7 +460,7 @@ async fn a_version_is_warmed_without_american_stories_text_when_switched_off() {
 
     let (calls, _) = load_examples(&state, &backend, "fixture-v2").await;
     assert_eq!(calls, 0);
-    for ex in prewarm::examples() {
+    for ex in examples() {
         let (_, body) = get(
             &state,
             &format!("/v1/aggregate?{}&v=fixture-v2", ex.aggregate),
@@ -460,11 +474,7 @@ async fn a_version_is_warmed_without_american_stories_text_when_switched_off() {
         );
     }
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    assert_eq!(
-        report.examples_warm,
-        prewarm::examples().len(),
-        "{report:?}"
-    );
+    assert_eq!(report.examples_warm, examples().len(), "{report:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -475,13 +485,13 @@ async fn warm_up_reports_what_it_ran() {
     let state = Arc::new(reloading_state(&dir, config(), backend.clone()).await);
     let snap = state.snapshot.load_full();
     let report = prewarm::run(&state, snap.clone(), Trigger::Startup).await;
-    let queries = 1 + 2 * prewarm::examples().len();
+    let queries = 1 + 2 * examples().len();
     assert_eq!(report.queries, queries);
     assert_eq!(report.ok, queries, "{report:?}");
     assert_eq!(visit_examples(&state, &backend, "fixture-v1").await, 0);
 
     // Again: everything is in the in-process cache already.
-    let n = prewarm::examples().len();
+    let n = examples().len();
     assert_eq!(report.examples, n);
     assert_eq!(report.examples_warm, n, "{report:?}");
     assert_eq!(report.computed, n, "{report:?}");
@@ -519,7 +529,7 @@ async fn a_slow_backend_holds_the_swap_for_the_budget_at_most() {
     assert_eq!(report.failed, 0, "{report:?}");
     assert_eq!(
         report.ok + report.timed_out + report.skipped,
-        1 + prewarm::examples().len(),
+        1 + examples().len(),
         "no coverage without its search: {report:?}"
     );
     // Every example was either computed (and timed out) or skipped.
@@ -527,7 +537,7 @@ async fn a_slow_backend_holds_the_swap_for_the_budget_at_most() {
     assert_eq!(report.cached, 0, "{report:?}");
     assert_eq!(
         report.computed + report.skipped,
-        prewarm::examples().len(),
+        examples().len(),
         "{report:?}"
     );
 
@@ -556,7 +566,7 @@ async fn a_searcher_that_is_still_starting_is_retried() {
     let backend = Counting::failing_first(2);
     let state = Arc::new(reloading_state(&dir, config(), backend.clone()).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    let queries = 1 + 2 * prewarm::examples().len();
+    let queries = 1 + 2 * examples().len();
     assert_eq!(report.ok, queries, "{report:?}");
     assert_eq!(report.failed, 0, "{report:?}");
     assert_eq!(visit_examples(&state, &backend, "fixture-v1").await, 0);
@@ -570,7 +580,7 @@ async fn slow_failures_share_one_limit_per_query() {
     let mut cfg = config();
     let limit = Duration::from_millis(350);
     cfg.prewarm_query_timeout = limit;
-    let n = prewarm::examples().len();
+    let n = examples().len();
     // Room for every example to use its whole limit, however many there are.
     cfg.prewarm_startup_budget = limit * n as u32 + Duration::from_secs(5);
     let state = Arc::new(reloading_state(&dir, cfg, backend).await);
@@ -597,9 +607,9 @@ async fn a_rejected_request_is_not_retried() {
     let state = Arc::new(reloading_state(&dir, config(), backend.clone()).await);
     let before = backend.calls();
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    assert_eq!(report.failed, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.failed, examples().len(), "{report:?}");
     // One call per example search: none of them was tried again.
-    assert_eq!(backend.calls() - before, prewarm::examples().len());
+    assert_eq!(backend.calls() - before, examples().len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -610,7 +620,7 @@ async fn a_failing_backend_does_not_block_the_swap() {
     let state = Arc::new(reloading_state(&dir, config(), backend).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     assert_eq!(report.ok, 1, "{report:?}");
-    assert_eq!(report.failed, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.failed, examples().len(), "{report:?}");
 
     publish_v2(&dir);
     assert!(reload_if_changed(&state).await.unwrap());
@@ -688,7 +698,7 @@ async fn ready_at_the_cap_even_if_still_warming() {
     // A visitor asking for that search waits on the warm-up's computation,
     // but only up to the visitor's own limit, then hears it is still
     // computing; the warm-up keeps going.
-    let first = &prewarm::examples()[0];
+    let first = &examples()[0];
     let started = Instant::now();
     let (status, body) = get(&state, &format!("/v1/aggregate?{}", first.aggregate)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
@@ -774,7 +784,7 @@ async fn the_most_frequent_logged_searches_are_warmed_after_the_examples() {
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     assert_eq!(report.from_log, 2, "{report:?}");
     // Places, then a search and its coverage per example and per logged search.
-    let queries = 1 + 2 * prewarm::examples().len() + 2 * 2;
+    let queries = 1 + 2 * examples().len() + 2 * 2;
     assert_eq!(report.queries, queries, "{report:?}");
     assert_eq!(report.ok, queries, "{report:?}");
 
@@ -801,7 +811,7 @@ async fn the_most_frequent_logged_searches_are_warmed_after_the_examples() {
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
     assert_eq!(report.from_log, 2, "{report:?}");
     assert_eq!(report.cached, 0, "{report:?}");
-    assert_eq!(report.computed, prewarm::examples().len() + 2, "{report:?}");
+    assert_eq!(report.computed, examples().len() + 2, "{report:?}");
     assert_eq!(report.ok, queries, "{report:?}");
 
     log.shutdown(Duration::from_secs(5)).await;
@@ -923,7 +933,7 @@ async fn after_a_start_cached_searches_are_read_not_computed() {
             .with_response_store(Arc::new(LocalStore::new(&cache))),
     );
     let report = prewarm::run(&first, first.snapshot.load_full(), Trigger::Startup).await;
-    let n = prewarm::examples().len();
+    let n = examples().len();
     assert_eq!(report.computed, n, "{report:?}");
     let (_, distinct) = load_examples(&first, &earlier, "fixture-v1").await;
     for _ in 0..200 {
@@ -1002,12 +1012,8 @@ async fn a_searcher_restart_bypasses_blob_and_memory_without_losing_cached_respo
         let report =
             prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
         assert_eq!(report.cached, 0, "{report:?}");
-        assert_eq!(report.computed, prewarm::examples().len(), "{report:?}");
-        assert_eq!(
-            report.examples_warm,
-            prewarm::examples().len(),
-            "{report:?}"
-        );
+        assert_eq!(report.computed, examples().len(), "{report:?}");
+        assert_eq!(report.examples_warm, examples().len(), "{report:?}");
         assert_eq!(report.ok, report.queries, "{report:?}");
         assert!(restarted.calls() > before);
         assert_eq!(store.reads.load(Ordering::SeqCst), 0);
@@ -1028,9 +1034,9 @@ async fn a_searcher_restart_bypasses_blob_and_memory_without_losing_cached_respo
         Trigger::SearcherRestart,
     )
     .await;
-    assert_eq!(report.failed, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.failed, examples().len(), "{report:?}");
     assert_eq!(report.cached, 0, "{report:?}");
-    assert_eq!(report.computed, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.computed, examples().len(), "{report:?}");
     assert_eq!(visit_examples(&failing, &rejected, "fixture-v1").await, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1048,7 +1054,7 @@ async fn a_searcher_restart_gives_way_and_stops_at_the_startup_budget() {
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
     assert_eq!(backend.calls(), before, "{report:?}");
     assert_eq!(report.computed, 0, "{report:?}");
-    assert_eq!(report.skipped, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.skipped, examples().len(), "{report:?}");
     // It waited. Not a share of the budget, which the work before the first
     // search can use up on a loaded machine.
     assert!(report.gave_way > Duration::ZERO, "{report:?}");
@@ -1062,7 +1068,7 @@ async fn a_searcher_restart_gives_way_and_stops_at_the_startup_budget() {
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::SearcherRestart).await;
     assert_eq!(report.computed, 1, "{report:?}");
     assert_eq!(report.timed_out, 1, "{report:?}");
-    assert_eq!(report.skipped, prewarm::examples().len() - 1, "{report:?}");
+    assert_eq!(report.skipped, examples().len() - 1, "{report:?}");
     assert!(report.elapsed < Duration::from_secs(20), "{report:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1082,7 +1088,7 @@ async fn the_most_searched_examples_are_warmed_first() {
         chrono::NaiveDate::from_ymd_opt(1770, 1, 1).unwrap(),
         chrono::NaiveDate::from_ymd_opt(1963, 12, 31).unwrap(),
     );
-    let ex = prewarm::examples();
+    let ex = examples();
     let request = |e: &prewarm::Example| {
         SearchRequest::from_raw(
             &RawParams::parse(&e.aggregate).unwrap(),
@@ -1210,7 +1216,7 @@ async fn a_starting_warm_up_gives_way_to_visitors() {
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     assert_eq!(backend.calls(), calls, "no warm-up search: {report:?}");
     assert_eq!(report.computed, 0, "{report:?}");
-    assert_eq!(report.skipped, prewarm::examples().len(), "{report:?}");
+    assert_eq!(report.skipped, examples().len(), "{report:?}");
     // It waited, and the budget ended the wait: the run was not cut short by
     // anything else. Not a share of the budget, which the work before the
     // first search can use up on a loaded machine.
@@ -1224,7 +1230,7 @@ async fn a_starting_warm_up_gives_way_to_visitors() {
     let state = Arc::new(reloading_state(&dir, cfg, quick).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Publish).await;
     assert_eq!(report.gave_way, Duration::ZERO, "{report:?}");
-    assert_eq!(report.examples_warm, prewarm::examples().len());
+    assert_eq!(report.examples_warm, examples().len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1290,13 +1296,13 @@ async fn examples_warm_counts_what_the_cache_still_holds() {
     let backend = Counting::new(Duration::ZERO, false);
     let state = Arc::new(reloading_state(&dir, cfg, backend).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    let n = prewarm::examples().len();
+    let n = examples().len();
     assert_eq!(report.computed, n, "{report:?}");
     assert_eq!(report.skipped, 0, "{report:?}");
 
     let snap = state.snapshot.load_full();
     state.cache.run_pending_tasks().await;
-    let held = prewarm::examples()
+    let held = examples()
         .iter()
         .filter(|e| {
             let raw = RawParams::parse(&e.aggregate).unwrap();
@@ -1320,11 +1326,11 @@ async fn a_searcher_restart_warms_again_while_the_replica_stays_ready() {
     let state = Arc::new(reloading_state(&dir, config(), backend.clone()).await);
 
     let startup = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
-    assert_eq!(startup.examples_warm, prewarm::examples().len());
+    assert_eq!(startup.examples_warm, examples().len());
     let before = backend.calls();
     let rewarm = spawn_searcher_warm_up(state.clone()).expect("a warm-up after the restart");
     assert_eq!(readyz(&state).await, StatusCode::OK);
-    let ex = &prewarm::examples()[0];
+    let ex = &examples()[0];
     let (status, _) = get(
         &state,
         &format!("/v1/aggregate?{}&v=fixture-v1", ex.aggregate),

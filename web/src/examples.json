@@ -2122,7 +2122,7 @@
   },
   {
     "aggregate": "q=%22Panama+canal%22+AND+%28opening+OR+opened+OR+completion%29&from=1913-01-01&to=1914-12-31&bucket=month&lang=cho",
-    "blurb": "The Panama Canal opened to ships in August 1914.",
+    "blurb": "The Panama Canal opened to ships in August 1914, ten years after US work began.",
     "era": "1900-1929",
     "id": "panama-canal-opening-choctaw",
     "title": "Panama Canal opening, 1913-1914",
@@ -2672,7 +2672,7 @@
   },
   {
     "aggregate": "q=%22Christian+IX%22+OR+%22Kristian+IX%22&from=1906-01-01&to=1906-03-31&bucket=week&lang=dan",
-    "blurb": "King Christian IX of Denmark died on 29 January 1906.",
+    "blurb": "King Christian IX of Denmark died on 29 January 1906, after a 42-year reign.",
     "era": "1900-1929",
     "id": "christian-ix-death-1906-danish",
     "title": "Death of Christian IX, 1906",
@@ -2744,7 +2744,7 @@
   },
   {
     "aggregate": "q=Panamakanalen&mode=phrase&from=1904-01-01&to=1914-12-31&bucket=month&lang=dan",
-    "blurb": "The US built the Panama Canal between 1904 and 1914.",
+    "blurb": "The United States built the Panama Canal between 1904 and 1914.",
     "era": "1900-1929",
     "id": "panama-canal-danish",
     "title": "Panama Canal, 1904-1914",
@@ -2944,7 +2944,7 @@
   },
   {
     "aggregate": "q=Kekkonen&mode=phrase&from=1956-01-01&to=1956-04-30&bucket=week&lang=fin",
-    "blurb": "Urho Kekkonen was elected President of Finland in 1956.",
+    "blurb": "Urho Kekkonen was elected President of Finland in February 1956.",
     "era": "1945-1963",
     "id": "kekkonen-elected-1956-finnish",
     "title": "Kekkonen elected president, 1956",
@@ -3810,7 +3810,7 @@
   },
   {
     "aggregate": "q=karas+OR+kar%C4%85+OR+karo&from=1914-07-25&to=1914-09-30&bucket=week&lang=lit",
-    "blurb": "Europe's great powers went to war in July and August 1914.",
+    "blurb": "Europe's great powers went to war with each other in July and August 1914.",
     "era": "1900-1929",
     "id": "outbreak-wwi-lithuanian",
     "title": "Outbreak of World War I, 1914",
@@ -4096,7 +4096,7 @@
   },
   {
     "aggregate": "q=%22War+Bonds%22&from=1943-01-01&to=1945-12-31&bucket=month&lang=nav",
-    "blurb": "US war bond drives financed World War II.",
+    "blurb": "US war bond drives sold bonds to the public to finance World War II.",
     "era": "1929-1945",
     "id": "war-bonds-navajo",
     "title": "War bonds, 1943",
@@ -5170,7 +5170,7 @@
   },
   {
     "aggregate": "q=V%C3%A4rldskriget&mode=phrase&from=1914-07-01&to=1915-06-30&bucket=month&lang=swe",
-    "blurb": "World War I began in Europe in July 1914.",
+    "blurb": "World War I began in Europe in July 1914 and spread across the continent.",
     "era": "1900-1929",
     "id": "world-war-outbreak-swedish",
     "title": "Outbreak of World War, 1914-15",
