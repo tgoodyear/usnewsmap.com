@@ -68,7 +68,7 @@ public_content_identity=$(read_header x-usnm-sitemap-content-identity "$public_h
 # A deployment notification waits for Azure to generate the deployed build's
 # checkpoint, then for the on-prem origin to serve the same page content before
 # acknowledging it. Origin-local lastmod dates are not comparable.
-# The hourly job retries if either bounded wait expires.
+# The scheduled job retries if either bounded wait expires.
 if [ -z "${INDEXNOW_EXPECTED_SITEMAP_URL:-}" ] && [ "$public_build_current" != true ]; then
   skip "public sitemap checkpoint is not current for the serving build"
 fi
