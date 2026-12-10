@@ -598,7 +598,8 @@ function showLists(view) {
 function markLetters(panel, t) {
   const hot = t && !isGutter(t) && !isCover(t) ? disputed(t) : new Set();
   for (const el of panel.querySelectorAll(".kg")) {
-    const on = hot.has(el.dataset.g);
+    // a ligature's entry ("ct") is marked when any of its letters is in question
+    const on = hot.has(el.dataset.g) || letters(el.dataset.g).some((l) => hot.has(l));
     el.classList.toggle("disputed", on);
     if (el.dataset.label) el.setAttribute("aria-label", el.dataset.label + (on ? ", a letter in question" : ""));
   }
