@@ -2065,20 +2065,6 @@
     }
   },
   {
-    "aggregate": "q=Choctaw+AND+McCurtain&from=1902-01-01&to=1902-12-31&bucket=month&lang=cho",
-    "blurb": "Green McCurtain was Principal Chief of the Choctaw Nation from 1902 to 1910.",
-    "era": "1900-1929",
-    "id": "mccurtain-chief-choctaw",
-    "title": "Green McCurtain, 1902",
-    "view": {
-      "bucket": "month",
-      "from": "1902-01-01",
-      "lang": ["cho"],
-      "q": "Choctaw AND McCurtain",
-      "to": "1902-12-31"
-    }
-  },
-  {
     "aggregate": "q=statehood+AND+Oklahoma&from=1906-01-01&to=1907-12-31&bucket=month&lang=cho",
     "blurb": "Oklahoma and Indian Territory became the 46th state on 16 November 1907.",
     "era": "1900-1929",
@@ -2221,14 +2207,6 @@
     }
   },
   {
-    "aggregate": "q=%22George+Guess%22&from=1828-07-01&to=1828-08-31&bucket=week&lang=chr",
-    "blurb": "Sequoyah, also called George Guess, created the syllabary; an 1828 treaty paid him.",
-    "era": "1828-1860",
-    "id": "george-guess-cherokee",
-    "title": "George Guess (Sequoyah), 1828",
-    "view": { "bucket": "week", "from": "1828-07-01", "lang": ["chr"], "q": "\"George Guess\"", "to": "1828-08-31" }
-  },
-  {
     "aggregate": "q=Boudinot+AND+Cherokee&from=1828-01-01&to=1833-12-31&bucket=year&lang=chr",
     "blurb": "Elias Boudinot edited the Cherokee Phoenix from 1828 until he resigned in 1832.",
     "era": "1828-1860",
@@ -2329,20 +2307,6 @@
     }
   },
   {
-    "aggregate": "q=Lafayette+AND+Florida&from=1829-01-01&to=1829-12-31&bucket=month&lang=chr",
-    "blurb": "The Marquis de Lafayette received a US land grant in Florida in 1824.",
-    "era": "1828-1860",
-    "id": "lafayette-cherokee",
-    "title": "Lafayette's Florida land grant",
-    "view": {
-      "bucket": "month",
-      "from": "1829-01-01",
-      "lang": ["chr"],
-      "q": "Lafayette AND Florida",
-      "to": "1829-12-31"
-    }
-  },
-  {
     "aggregate": "q=%22sv%C4%9Btov%C3%A1+v%C3%BDstava%22+OR+%22sv%C4%9Btov%C3%A9+v%C3%BDstavy%22&from=1893-01-01&to=1893-12-31&bucket=month&lang=cze",
     "blurb": "The World's Columbian Exposition opened in Chicago in 1893 with a large Bohemian presence.",
     "era": "1877-1900",
@@ -2383,14 +2347,6 @@
       "q": "Titanic AND (loď OR lodi OR parník*)",
       "to": "1912-05-31"
     }
-  },
-  {
-    "aggregate": "q=Sarajevo+OR+Sarajeva&from=1914-06-20&to=1914-08-31&bucket=week&lang=cze",
-    "blurb": "Archduke Franz Ferdinand was assassinated at Sarajevo on 28 June 1914.",
-    "era": "1900-1929",
-    "id": "sarajevo-1914-czech",
-    "title": "Sarajevo in Czech papers, 1914",
-    "view": { "bucket": "week", "from": "1914-06-20", "lang": ["cze"], "q": "Sarajevo OR Sarajeva", "to": "1914-08-31" }
   },
   {
     "aggregate": "q=%22Mistra+Jana+Husa%22+OR+%22Mistr+Jan+Hus%22+OR+%22Mistra+Husa%22&from=1915-06-01&to=1915-08-31&bucket=week&lang=cze",
@@ -2513,28 +2469,6 @@
     }
   },
   {
-    "aggregate": "q=%22Traverse+des+Sioux%22+OR+Mendota&from=1850-01-01&to=1851-12-31&bucket=month&lang=dak",
-    "blurb": "The 1851 treaties of Traverse des Sioux and Mendota ceded Dakota land in Minnesota.",
-    "era": "1828-1860",
-    "id": "traverse-des-sioux-dakota",
-    "title": "Treaties of 1851, Dakota land",
-    "view": {
-      "bucket": "month",
-      "from": "1850-01-01",
-      "lang": ["dak"],
-      "q": "\"Traverse des Sioux\" OR Mendota",
-      "to": "1851-12-31"
-    }
-  },
-  {
-    "aggregate": "q=treaty&mode=phrase&from=1850-01-01&to=1852-12-31&bucket=month&lang=dak",
-    "blurb": "Treaties of the 1830s to 1850s transferred much of Minnesota from the Dakota to the US.",
-    "era": "1828-1860",
-    "id": "dakota-treaty-promises-dakota",
-    "title": "Dakota treaties, 1850-1852",
-    "view": { "bucket": "month", "from": "1850-01-01", "lang": ["dak"], "q": "treaty", "to": "1852-12-31" }
-  },
-  {
     "aggregate": "q=Minnesota+AND+%28territory+OR+Pembina%29&from=1850-01-01&to=1852-12-31&bucket=month&lang=dak",
     "blurb": "Minnesota Territory was organized in 1849 with St. Paul as its capital.",
     "era": "1828-1860",
@@ -2547,14 +2481,6 @@
       "q": "Minnesota AND (territory OR Pembina)",
       "to": "1852-12-31"
     }
-  },
-  {
-    "aggregate": "q=missionar*&from=1850-01-01&to=1852-12-31&bucket=month&lang=dak",
-    "blurb": "Missionaries wrote Dakota in the Latin alphabet and printed the Dakota Friend from 1850.",
-    "era": "1828-1860",
-    "id": "missionaries-dakota",
-    "title": "Dakota language missionaries",
-    "view": { "bucket": "month", "from": "1850-01-01", "lang": ["dak"], "q": "missionar*", "to": "1852-12-31" }
   },
   {
     "aggregate": "q=%22Red+Cloud%22&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
@@ -2571,14 +2497,6 @@
     "id": "wounded-knee-dakota",
     "title": "Wounded Knee in the Oglala Light",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"Wounded Knee\"", "to": "1920-12-31" }
-  },
-  {
-    "aggregate": "q=%22Buffalo+Bill%22&from=1906-01-01&to=1906-12-31&bucket=month&lang=dak",
-    "blurb": "Buffalo Bill's Wild West show toured Europe in 1905-06 with Lakota performers.",
-    "era": "1900-1929",
-    "id": "buffalo-bill-1906-dakota",
-    "title": "Buffalo Bill's Wild West, 1906",
-    "view": { "bucket": "month", "from": "1906-01-01", "lang": ["dak"], "q": "\"Buffalo Bill\"", "to": "1906-12-31" }
   },
   {
     "aggregate": "q=Carlisle&mode=phrase&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
@@ -2913,34 +2831,12 @@
     }
   },
   {
-    "aggregate": "q=Titanic+AND+%28laiva+OR+j%C3%A4%C3%A4vuori*+OR+haaksirikko%29&from=1912-04-01&to=1912-07-31&bucket=week&lang=fin",
-    "blurb": "The Titanic sank after striking an iceberg on 15 April 1912; about 1,500 died.",
-    "era": "1900-1929",
-    "id": "titanic-finnish",
-    "title": "Titanic in Finnish papers, 1912",
-    "view": {
-      "bucket": "week",
-      "from": "1912-04-01",
-      "lang": ["fin"],
-      "q": "Titanic AND (laiva OR jäävuori* OR haaksirikko)",
-      "to": "1912-07-31"
-    }
-  },
-  {
     "aggregate": "q=Sibelius&mode=phrase&from=1957-09-01&to=1957-12-31&bucket=week&lang=fin",
     "blurb": "The Finnish composer Jean Sibelius died on 20 September 1957.",
     "era": "1945-1963",
     "id": "sibelius-death-1957-finnish",
     "title": "Death of Jean Sibelius, 1957",
     "view": { "bucket": "week", "from": "1957-09-01", "lang": ["fin"], "q": "Sibelius", "to": "1957-12-31" }
-  },
-  {
-    "aggregate": "q=Mannerheim&mode=phrase&from=1951-01-01&to=1951-04-30&bucket=week&lang=fin",
-    "blurb": "Marshal Mannerheim, Finnish commander and former president, died on 27 January 1951.",
-    "era": "1945-1963",
-    "id": "mannerheim-death-1951-finnish",
-    "title": "Mannerheim's death, 1951",
-    "view": { "bucket": "week", "from": "1951-01-01", "lang": ["fin"], "q": "Mannerheim", "to": "1951-04-30" }
   },
   {
     "aggregate": "q=Kekkonen&mode=phrase&from=1956-01-01&to=1956-04-30&bucket=week&lang=fin",
@@ -2965,34 +2861,6 @@
     "id": "paavo-nurmi-finnish",
     "title": "Paavo Nurmi, 1920-1932",
     "view": { "bucket": "year", "from": "1920-01-01", "lang": ["fin"], "q": "\"Paavo Nurmi\"", "to": "1932-12-31" }
-  },
-  {
-    "aggregate": "q=%22Suomen+itsen%C3%A4isyys%22+OR+%22Suomen+itsen%C3%A4isyyden%22&from=1917-11-01&to=1918-03-31&bucket=month&lang=fin",
-    "blurb": "Finland declared independence on 6 December 1917 and won recognition in following weeks.",
-    "era": "1900-1929",
-    "id": "finland-independence-recognition-finnish",
-    "title": "Finland's independence, 1917-18",
-    "view": {
-      "bucket": "month",
-      "from": "1917-11-01",
-      "lang": ["fin"],
-      "q": "\"Suomen itsenäisyys\" OR \"Suomen itsenäisyyden\"",
-      "to": "1918-03-31"
-    }
-  },
-  {
-    "aggregate": "q=Sputnik+AND+%28avaruu*+OR+satelliit*+OR+Ven%C3%A4j%C3%A4n%29&from=1957-10-01&to=1957-12-31&bucket=week&lang=fin",
-    "blurb": "The Soviet Union launched Sputnik 1 on 4 October 1957 and Sputnik 2 on 3 November.",
-    "era": "1945-1963",
-    "id": "sputnik-1957-finnish",
-    "title": "Sputnik launches, 1957",
-    "view": {
-      "bucket": "week",
-      "from": "1957-10-01",
-      "lang": ["fin"],
-      "q": "Sputnik AND (avaruu* OR satelliit* OR Venäjän)",
-      "to": "1957-12-31"
-    }
   },
   {
     "aggregate": "q=%22I.+W.+W.%22+OR+%22I.W.W.%22&from=1916-01-01&to=1920-12-31&bucket=month&lang=fin",
@@ -3159,22 +3027,6 @@
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kuhio", "to": "1918-12-31" }
   },
   {
-    "aggregate": "q=Pele&mode=phrase&from=1856-01-01&to=1860-12-31&bucket=month&lang=haw",
-    "blurb": "Pele is the Hawaiian volcano goddess, said to live in the Kilauea crater on Hawaii island.",
-    "era": "1828-1860",
-    "id": "pele-kilauea-hawaiian",
-    "title": "Pele and Kilauea, 1856-1860",
-    "view": { "bucket": "month", "from": "1856-01-01", "lang": ["haw"], "q": "Pele", "to": "1860-12-31" }
-  },
-  {
-    "aggregate": "q=%22Home+Rule%22&from=1904-01-01&to=1905-12-31&bucket=month&lang=haw",
-    "blurb": "The Home Rule Party, formed in 1900, was a Native Hawaiian party in the new Territory.",
-    "era": "1900-1929",
-    "id": "home-rule-party-hawaiian",
-    "title": "Home Rule Party, 1904-1905",
-    "view": { "bucket": "month", "from": "1904-01-01", "lang": ["haw"], "q": "\"Home Rule\"", "to": "1905-12-31" }
-  },
-  {
     "aggregate": "q=Kalaupapa+OR+lepera&from=1904-01-01&to=1922-12-31&bucket=year&lang=haw",
     "blurb": "Hawaii isolated people with leprosy at Kalaupapa on Molokai from 1866.",
     "era": "1900-1929",
@@ -3199,56 +3051,12 @@
     "view": { "bucket": "month", "from": "1844-01-01", "lang": ["haw"], "q": "kuikahi", "to": "1860-12-31" }
   },
   {
-    "aggregate": "q=Liliuokalani&mode=phrase&from=1908-01-01&to=1910-12-31&bucket=month&lang=haw",
-    "blurb": "Liliuokalani, Hawaii's last reigning monarch, was deposed in 1893; papers discuss payment.",
-    "era": "1900-1929",
-    "id": "liliuokalani-pension-hawaiian",
-    "title": "Liliuokalani, 1908-1910",
-    "view": { "bucket": "month", "from": "1908-01-01", "lang": ["haw"], "q": "Liliuokalani", "to": "1910-12-31" }
-  },
-  {
-    "aggregate": "q=%22Pearl+Harbor%22+AND+%28naval+OR+navy+OR+drydock+OR+dock%29&from=1910-01-01&to=1918-12-31&bucket=month&lang=haw",
-    "blurb": "Pearl Harbor on Oahu was developed as a major US Navy base in the early 1900s.",
-    "era": "1900-1929",
-    "id": "pearl-harbor-base-hawaiian",
-    "title": "Pearl Harbor naval base",
-    "view": {
-      "bucket": "month",
-      "from": "1910-01-01",
-      "lang": ["haw"],
-      "q": "\"Pearl Harbor\" AND (naval OR navy OR drydock OR dock)",
-      "to": "1918-12-31"
-    }
-  },
-  {
-    "aggregate": "q=Liberty+AND+%28loan+OR+bond%29&from=1919-04-01&to=1919-06-30&bucket=week&lang=haw",
-    "blurb": "The Victory Liberty Loan of April-May 1919 was the last US war bond drive of the war.",
-    "era": "1900-1929",
-    "id": "victory-liberty-loan-hawaiian",
-    "title": "Victory Liberty Loan, 1919",
-    "view": {
-      "bucket": "week",
-      "from": "1919-04-01",
-      "lang": ["haw"],
-      "q": "Liberty AND (loan OR bond)",
-      "to": "1919-06-30"
-    }
-  },
-  {
     "aggregate": "q=Kalakaua&mode=phrase&from=1904-01-01&to=1921-12-31&bucket=year&lang=haw",
     "blurb": "David Kalakaua reigned as King of Hawaii from 1874 to 1891.",
     "era": "1900-1929",
     "id": "kalakaua-hawaiian",
     "title": "King Kalakaua, 1904-1921",
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalakaua", "to": "1921-12-31" }
-  },
-  {
-    "aggregate": "q=%D7%91%D7%A0%D7%99+%D7%A6%D7%99%D7%95%D7%9F&mode=phrase&from=1895-01-01&to=1895-12-31&bucket=month&lang=heb",
-    "blurb": "Societies called Sons of Zion supported Jewish settlement in Palestine in the 1890s.",
-    "era": "1877-1900",
-    "id": "zion-society-1895-hebrew",
-    "title": "Zion societies, 1895",
-    "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "בני ציון", "to": "1895-12-31" }
   },
   {
     "aggregate": "q=%D7%A4%D7%A8%D7%90%D7%95%D7%95%D7%99%D7%93%D7%A2%D7%A0%D7%A1&mode=phrase&from=1895-01-01&to=1895-12-31&bucket=month&lang=heb",
@@ -3267,22 +3075,6 @@
     "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "פורים OR פסח", "to": "1895-12-31" }
   },
   {
-    "aggregate": "q=Ma%C4%8Dek&mode=phrase&from=1941-03-01&to=1941-04-30&bucket=week&lang=hrv",
-    "blurb": "Croatian Peasant Party leader Vladko Maček joined the Simović government after the coup.",
-    "era": "1929-1945",
-    "id": "macek-simovic-1941-croatian",
-    "title": "Maček and the March 1941 coup",
-    "view": { "bucket": "week", "from": "1941-03-01", "lang": ["hrv"], "q": "Maček", "to": "1941-04-30" }
-  },
-  {
-    "aggregate": "q=Paveli%C4%87&mode=phrase&from=1941-03-01&to=1941-12-31&bucket=month&lang=hrv",
-    "blurb": "Ante Pavelić headed the Axis-backed Independent State of Croatia from April 1941.",
-    "era": "1929-1945",
-    "id": "pavelic-1941-croatian",
-    "title": "Ante Pavelić, 1941",
-    "view": { "bucket": "month", "from": "1941-03-01", "lang": ["hrv"], "q": "Pavelić", "to": "1941-12-31" }
-  },
-  {
     "aggregate": "q=%22Pearl+Harbor%22+AND+%28Japan*+OR+Amerik*+OR+rata%29&from=1941-12-01&to=1942-03-31&bucket=week&lang=hrv",
     "blurb": "Japan attacked the US naval base at Pearl Harbor on 7 December 1941; Croatian coverage.",
     "era": "1929-1945",
@@ -3294,20 +3086,6 @@
       "lang": ["hrv"],
       "q": "\"Pearl Harbor\" AND (Japan* OR Amerik* OR rata)",
       "to": "1942-03-31"
-    }
-  },
-  {
-    "aggregate": "q=invazija+OR+Normandija&from=1944-06-01&to=1944-08-31&bucket=week&lang=hrv",
-    "blurb": "Allied forces landed in Normandy on 6 June 1944; Croatian-American coverage.",
-    "era": "1929-1945",
-    "id": "normandy-invasion-croatian",
-    "title": "Normandy in Croatian papers",
-    "view": {
-      "bucket": "week",
-      "from": "1944-06-01",
-      "lang": ["hrv"],
-      "q": "invazija OR Normandija",
-      "to": "1944-08-31"
     }
   },
   {
@@ -3338,34 +3116,6 @@
       "lang": ["hrv"],
       "q": "Suez OR Sueski OR Suezki",
       "to": "1956-12-31"
-    }
-  },
-  {
-    "aggregate": "q=Madjarska+OR+Ma%C4%91arskoj+OR+Mad%C5%BEarska+OR+Budimpe%C5%A1ta&from=1956-10-15&to=1957-01-31&bucket=week&lang=hrv",
-    "blurb": "Soviet forces crushed the Hungarian uprising in November 1956; Croatian-American coverage.",
-    "era": "1945-1963",
-    "id": "hungarian-revolution-croatian",
-    "title": "Hungary 1956 in Croatian papers",
-    "view": {
-      "bucket": "week",
-      "from": "1956-10-15",
-      "lang": ["hrv"],
-      "q": "Madjarska OR Mađarskoj OR Madžarska OR Budimpešta",
-      "to": "1957-01-31"
-    }
-  },
-  {
-    "aggregate": "q=Sputnik+AND+%28Zemlji+OR+mjesec+OR+umjetni*%29&from=1957-09-01&to=1958-03-31&bucket=month&lang=hrv",
-    "blurb": "The Soviet Union launched Sputnik 1, the first artificial satellite, on 4 October 1957.",
-    "era": "1945-1963",
-    "id": "sputnik-croatian",
-    "title": "Sputnik in Croatian papers, 1957",
-    "view": {
-      "bucket": "month",
-      "from": "1957-09-01",
-      "lang": ["hrv"],
-      "q": "Sputnik AND (Zemlji OR mjesec OR umjetni*)",
-      "to": "1958-03-31"
     }
   },
   {
@@ -3405,14 +3155,6 @@
       "q": "Rothermere OR Rothermeret",
       "to": "1928-12-31"
     }
-  },
-  {
-    "aggregate": "q=Lindbergh&mode=phrase&from=1927-05-01&to=1927-07-31&bucket=week&lang=hun",
-    "blurb": "Charles Lindbergh made the first solo nonstop transatlantic flight in May 1927.",
-    "era": "1900-1929",
-    "id": "lindbergh-hungarian",
-    "title": "Lindbergh in Hungarian papers",
-    "view": { "bucket": "week", "from": "1927-05-01", "lang": ["hun"], "q": "Lindbergh", "to": "1927-07-31" }
   },
   {
     "aggregate": "q=G%C3%B6mb%C3%B6s+OR+G%C3%B6mb%C3%B6st&from=1932-01-01&to=1936-12-31&bucket=month&lang=hun",
@@ -3503,72 +3245,12 @@
     "view": { "bucket": "month", "from": "1952-01-01", "lang": ["hun"], "q": "Kossuth", "to": "1952-12-31" }
   },
   {
-    "aggregate": "q=eldgos+OR+Martinique+OR+Soufriere&from=1902-04-01&to=1902-07-31&bucket=month&lang=ice",
-    "blurb": "Mont Pelee on Martinique erupted on 8 May 1902 and destroyed the town of Saint-Pierre.",
-    "era": "1900-1929",
-    "id": "mont-pelee-eruption-icelandic",
-    "title": "Martinique eruption, 1902",
-    "view": {
-      "bucket": "month",
-      "from": "1902-04-01",
-      "lang": ["ice"],
-      "q": "eldgos OR Martinique OR Soufriere",
-      "to": "1902-07-31"
-    }
-  },
-  {
     "aggregate": "q=Roosevelt+AND+Japan&from=1905-05-01&to=1905-10-31&bucket=month&lang=ice",
     "blurb": "Theodore Roosevelt mediated the Russia-Japan peace signed at Portsmouth in September 1905.",
     "era": "1900-1929",
     "id": "russo-japanese-peace-icelandic",
     "title": "Russo-Japanese peace, 1905",
     "view": { "bucket": "month", "from": "1905-05-01", "lang": ["ice"], "q": "Roosevelt AND Japan", "to": "1905-10-31" }
-  },
-  {
-    "aggregate": "q=rits%C3%ADmi&mode=phrase&from=1905-01-01&to=1906-12-31&bucket=month&lang=ice",
-    "blurb": "A cable was planned to land on Iceland's east coast, linking it to Europe by 1906.",
-    "era": "1900-1929",
-    "id": "iceland-telegraph-1905-icelandic",
-    "title": "Iceland telegraph cable, 1905",
-    "view": { "bucket": "month", "from": "1905-01-01", "lang": ["ice"], "q": "ritsími", "to": "1906-12-31" }
-  },
-  {
-    "aggregate": "q=Fri%C3%B0rik+konungur&mode=phrase&from=1907-06-01&to=1907-09-30&bucket=week&lang=ice",
-    "blurb": "King Frederik VIII of Denmark visited Iceland in summer 1907 with parliamentarians.",
-    "era": "1900-1929",
-    "id": "king-frederik-viii-iceland-visit-icelandic",
-    "title": "Frederik VIII in Iceland, 1907",
-    "view": { "bucket": "week", "from": "1907-06-01", "lang": ["ice"], "q": "Friðrik konungur", "to": "1907-09-30" }
-  },
-  {
-    "aggregate": "q=%22Hannes+Hafstein%22&from=1902-01-01&to=1908-12-31&bucket=year&lang=ice",
-    "blurb": "Hannes Hafstein became the first Icelandic minister under the 1904 home rule arrangement.",
-    "era": "1900-1929",
-    "id": "hannes-hafstein-icelandic",
-    "title": "Hannes Hafstein, 1902-1904",
-    "view": { "bucket": "year", "from": "1902-01-01", "lang": ["ice"], "q": "\"Hannes Hafstein\"", "to": "1908-12-31" }
-  },
-  {
-    "aggregate": "q=Valt%C3%BDr+OR+Valtyr&from=1903-01-01&to=1903-12-31&bucket=month&lang=ice",
-    "blurb": "Iceland elected a new Althing in 1903, with Valtyr Gudmundsson among the candidates.",
-    "era": "1900-1929",
-    "id": "icelandic-election-1903-icelandic",
-    "title": "Althing elections, 1903",
-    "view": { "bucket": "month", "from": "1903-01-01", "lang": ["ice"], "q": "Valtýr OR Valtyr", "to": "1903-12-31" }
-  },
-  {
-    "aggregate": "q=jar%C3%B0skj%C3%A1lfti+OR+jar%C3%B0skj%C3%A1lftinn+OR+jar%C3%B0skj%C3%A1lftar&from=1906-04-01&to=1906-09-30&bucket=month&lang=ice",
-    "blurb": "The earthquake and fires of 18 April 1906 destroyed much of San Francisco.",
-    "era": "1900-1929",
-    "id": "san-francisco-earthquake-icelandic",
-    "title": "San Francisco quake, Icelandic",
-    "view": {
-      "bucket": "month",
-      "from": "1906-04-01",
-      "lang": ["ice"],
-      "q": "jarðskjálfti OR jarðskjálftinn OR jarðskjálftar",
-      "to": "1906-09-30"
-    }
   },
   {
     "aggregate": "q=Vestur-%C3%8Dslendingar+OR+Vestur-Islendingar&from=1902-01-01&to=1908-12-31&bucket=year&lang=ice",
@@ -3949,20 +3631,6 @@
     }
   },
   {
-    "aggregate": "q=%22%C5%A0iaur%C4%97s+Atlanto%22+OR+%22Atlanto+sutartis%22+OR+%22Atlanto+paktas%22&from=1949-04-01&to=1949-05-31&bucket=week&lang=lit",
-    "blurb": "The North Atlantic Treaty was signed in Washington on 4 April 1949.",
-    "era": "1945-1963",
-    "id": "nato-treaty-lithuanian",
-    "title": "North Atlantic Treaty, 1949",
-    "view": {
-      "bucket": "week",
-      "from": "1949-04-01",
-      "lang": ["lit"],
-      "q": "\"Šiaurės Atlanto\" OR \"Atlanto sutartis\" OR \"Atlanto paktas\"",
-      "to": "1949-05-31"
-    }
-  },
-  {
     "aggregate": "q=Kor%C4%97ja+OR+Kor%C4%97joje+OR+Kor%C4%97jos&from=1950-06-20&to=1950-09-30&bucket=week&lang=lit",
     "blurb": "North Korea invaded South Korea on 25 June 1950 and US forces intervened; Lithuanian view.",
     "era": "1945-1963",
@@ -3977,80 +3645,6 @@
     }
   },
   {
-    "aggregate": "q=Centennial+AND+Exhibition&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The Centennial Exhibition opened in Philadelphia on 10 May 1876 for the US centennial.",
-    "era": "1865-1877",
-    "id": "centennial-exhibition-creek",
-    "title": "Centennial Exhibition, May 1876",
-    "view": {
-      "bucket": "week",
-      "from": "1876-05-01",
-      "lang": ["mus"],
-      "q": "Centennial AND Exhibition",
-      "to": "1876-06-30"
-    }
-  },
-  {
-    "aggregate": "q=%22Black+Hills%22+OR+Custer&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The US pressed to acquire the Black Hills in 1875-76, leading to the Great Sioux War.",
-    "era": "1865-1877",
-    "id": "black-hills-creek",
-    "title": "Black Hills and Custer, 1876",
-    "view": {
-      "bucket": "week",
-      "from": "1876-05-01",
-      "lang": ["mus"],
-      "q": "\"Black Hills\" OR Custer",
-      "to": "1876-06-30"
-    }
-  },
-  {
-    "aggregate": "q=Sioux+AND+%22Indian+Territory%22&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "In 1876 officials discussed moving Sioux bands to Indian Territory, in present Oklahoma.",
-    "era": "1865-1877",
-    "id": "sioux-indian-territory-creek",
-    "title": "Sioux and Indian Territory, 1876",
-    "view": {
-      "bucket": "week",
-      "from": "1876-05-01",
-      "lang": ["mus"],
-      "q": "Sioux AND \"Indian Territory\"",
-      "to": "1876-06-30"
-    }
-  },
-  {
-    "aggregate": "q=Burlingame&mode=phrase&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The 1868 Burlingame Treaty allowed Chinese immigration; protests led to exclusion in 1882.",
-    "era": "1865-1877",
-    "id": "burlingame-treaty-creek",
-    "title": "Burlingame Treaty, 1876",
-    "view": { "bucket": "week", "from": "1876-05-01", "lang": ["mus"], "q": "Burlingame", "to": "1876-06-30" }
-  },
-  {
-    "aggregate": "q=Choctaw+AND+election&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The Choctaw Nation chose its Principal Chief by general election in 1876.",
-    "era": "1865-1877",
-    "id": "choctaw-election-creek",
-    "title": "Choctaw Nation election, 1876",
-    "view": { "bucket": "week", "from": "1876-05-01", "lang": ["mus"], "q": "Choctaw AND election", "to": "1876-06-30" }
-  },
-  {
-    "aggregate": "q=Stockbridge&mode=phrase&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The Stockbridge-Munsee, a Wisconsin community, asked about Indian Territory land in 1876.",
-    "era": "1865-1877",
-    "id": "stockbridge-indians-creek",
-    "title": "Stockbridge Indians, 1876",
-    "view": { "bucket": "week", "from": "1876-05-01", "lang": ["mus"], "q": "Stockbridge", "to": "1876-06-30" }
-  },
-  {
-    "aggregate": "q=%22Union+Agency%22&from=1876-05-01&to=1876-06-30&bucket=week&lang=mus",
-    "blurb": "The Union Agency at Muskogee, opened in 1874, oversaw the Five Civilized Tribes.",
-    "era": "1865-1877",
-    "id": "union-agency-creek",
-    "title": "Union Agency, Muskogee",
-    "view": { "bucket": "week", "from": "1876-05-01", "lang": ["mus"], "q": "\"Union Agency\"", "to": "1876-06-30" }
-  },
-  {
     "aggregate": "q=%22Navajo-Hopi%22+OR+%22Navajo+Hopi%22&from=1950-01-01&to=1950-12-31&bucket=month&lang=nav",
     "blurb": "The 1950 Navajo-Hopi Rehabilitation Act funded a ten-year development program.",
     "era": "1945-1963",
@@ -4063,14 +3657,6 @@
       "q": "\"Navajo-Hopi\" OR \"Navajo Hopi\"",
       "to": "1950-12-31"
     }
-  },
-  {
-    "aggregate": "q=blizzard&mode=phrase&from=1949-01-01&to=1949-12-31&bucket=month&lang=nav",
-    "blurb": "Severe blizzards in early 1949 required large federal relief on the Navajo Reservation.",
-    "era": "1945-1963",
-    "id": "blizzards-1949-navajo",
-    "title": "Winter blizzards, 1949",
-    "view": { "bucket": "month", "from": "1949-01-01", "lang": ["nav"], "q": "blizzard", "to": "1949-12-31" }
   },
   {
     "aggregate": "q=%22Long+Walk%22+OR+Bosque&from=1953-01-01&to=1953-12-31&bucket=month&lang=nav",
@@ -4095,28 +3681,6 @@
     "view": { "bucket": "year", "from": "1947-01-01", "lang": ["nav"], "q": "uranium", "to": "1957-12-31" }
   },
   {
-    "aggregate": "q=%22War+Bonds%22&from=1943-01-01&to=1945-12-31&bucket=month&lang=nav",
-    "blurb": "US war bond drives sold bonds to the public to finance World War II.",
-    "era": "1929-1945",
-    "id": "war-bonds-navajo",
-    "title": "War bonds, 1943",
-    "view": { "bucket": "month", "from": "1943-01-01", "lang": ["nav"], "q": "\"War Bonds\"", "to": "1945-12-31" }
-  },
-  {
-    "aggregate": "q=%22war+work%22+OR+%22war+jobs%22&from=1943-01-01&to=1944-12-31&bucket=month&lang=nav",
-    "blurb": "During World War II many Navajos left the reservation for defense and railroad jobs.",
-    "era": "1929-1945",
-    "id": "war-work-navajo",
-    "title": "Navajos leave for war work, 1943",
-    "view": {
-      "bucket": "month",
-      "from": "1943-01-01",
-      "lang": ["nav"],
-      "q": "\"war work\" OR \"war jobs\"",
-      "to": "1944-12-31"
-    }
-  },
-  {
     "aggregate": "q=tuberculosis+OR+polio&from=1947-01-01&to=1957-12-31&bucket=year&lang=nav",
     "blurb": "Tuberculosis was a leading cause of illness among Navajos in the 1940s and 1950s.",
     "era": "1945-1963",
@@ -4129,14 +3693,6 @@
       "q": "tuberculosis OR polio",
       "to": "1957-12-31"
     }
-  },
-  {
-    "aggregate": "q=oil+AND+lease&from=1953-01-01&to=1953-12-31&bucket=month&lang=nav",
-    "blurb": "The Navajo Nation leased reservation land for oil and gas, earning royalties in the 1950s.",
-    "era": "1945-1963",
-    "id": "oil-lease-navajo",
-    "title": "Oil and gas leases, 1953",
-    "view": { "bucket": "month", "from": "1953-01-01", "lang": ["nav"], "q": "oil AND lease", "to": "1953-12-31" }
   },
   {
     "aggregate": "q=Korea+AND+%28war+OR+soldier*%29&from=1950-06-01&to=1953-12-31&bucket=month&lang=nav",
@@ -4197,14 +3753,6 @@
     "id": "amundsen-south-pole-norwegian",
     "title": "Amundsen at the South Pole",
     "view": { "bucket": "week", "from": "1911-12-01", "lang": ["nor"], "q": "Sydpolen", "to": "1912-06-30" }
-  },
-  {
-    "aggregate": "q=Nansen+Fram&mode=phrase&from=1893-06-01&to=1897-06-30&bucket=month&lang=nor",
-    "blurb": "Fridtjof Nansen drifted in the ice aboard the Fram from 1893 to 1896.",
-    "era": "1877-1900",
-    "id": "nansen-fram-expedition-norwegian",
-    "title": "Nansen's Fram expedition",
-    "view": { "bucket": "month", "from": "1893-06-01", "lang": ["nor"], "q": "Nansen Fram", "to": "1897-06-30" }
   },
   {
     "aggregate": "q=Titanic+AND+%28dampskib*+OR+isfjell*+OR+forlis*%29&from=1912-04-01&to=1912-07-31&bucket=week&lang=nor",
@@ -4397,20 +3945,6 @@
     }
   },
   {
-    "aggregate": "q=%22Bela+Kun%22+OR+%22B%C3%A9la+Kun%22&from=1919-04-01&to=1919-08-31&bucket=month&lang=rum",
-    "blurb": "Romanian troops entered Budapest in August 1919 and ended Béla Kun's Soviet Republic.",
-    "era": "1900-1929",
-    "id": "bela-kun-romanian",
-    "title": "Béla Kun and Romania, 1919",
-    "view": {
-      "bucket": "month",
-      "from": "1919-04-01",
-      "lang": ["rum"],
-      "q": "\"Bela Kun\" OR \"Béla Kun\"",
-      "to": "1919-08-31"
-    }
-  },
-  {
     "aggregate": "q=Basarabia&mode=phrase&from=1920-04-01&to=1920-12-31&bucket=month&lang=rum",
     "blurb": "Bessarabia joined Romania in 1918; the Paris powers recognized the union in October 1920.",
     "era": "1900-1929",
@@ -4455,14 +3989,6 @@
     }
   },
   {
-    "aggregate": "q=Stalingrad&mode=phrase&from=1943-01-01&to=1943-03-31&bucket=week&lang=rum",
-    "blurb": "Soviet forces encircled the German Sixth Army at Stalingrad; it fell in February 1943.",
-    "era": "1929-1945",
-    "id": "stalingrad-romanian",
-    "title": "Stalingrad in Romanian papers",
-    "view": { "bucket": "week", "from": "1943-01-01", "lang": ["rum"], "q": "Stalingrad", "to": "1943-03-31" }
-  },
-  {
     "aggregate": "q=Coreea&mode=phrase&from=1950-06-20&to=1950-12-31&bucket=month&lang=rum",
     "blurb": "North Korea invaded South Korea on 25 June 1950 and US forces intervened.",
     "era": "1945-1963",
@@ -4477,14 +4003,6 @@
     "id": "eisenhower-election-romanian",
     "title": "Eisenhower elected, 1952",
     "view": { "bucket": "week", "from": "1952-09-01", "lang": ["rum"], "q": "Eisenhower", "to": "1952-11-30" }
-  },
-  {
-    "aggregate": "q=Suez&mode=phrase&from=1956-07-20&to=1956-12-31&bucket=month&lang=rum",
-    "blurb": "Egypt nationalized the Suez Canal in July 1956, then Britain, France and Israel attacked.",
-    "era": "1945-1963",
-    "id": "suez-crisis-romanian",
-    "title": "Suez Crisis in Romanian papers",
-    "view": { "bucket": "month", "from": "1956-07-20", "lang": ["rum"], "q": "Suez", "to": "1956-12-31" }
   },
   {
     "aggregate": "q=Ungaria+OR+Budapesta&from=1956-10-15&to=1957-01-31&bucket=week&lang=rum",
@@ -4785,20 +4303,6 @@
     "view": { "bucket": "month", "from": "1930-01-01", "lang": ["slo"], "q": "Hitler OR Hitlera", "to": "1936-12-31" }
   },
   {
-    "aggregate": "q=Titanic+AND+%28ladja+OR+ledeno*+OR+potonil*%29&from=1912-04-10&to=1912-06-15&bucket=week&lang=slv",
-    "blurb": "The liner Titanic struck an iceberg and sank on 15 April 1912.",
-    "era": "1900-1929",
-    "id": "titanic-slovenian",
-    "title": "Titanic sinks, 1912",
-    "view": {
-      "bucket": "week",
-      "from": "1912-04-10",
-      "lang": ["slv"],
-      "q": "Titanic AND (ladja OR ledeno* OR potonil*)",
-      "to": "1912-06-15"
-    }
-  },
-  {
     "aggregate": "q=Calumet+OR+Calumetu&from=1913-07-15&to=1914-05-01&bucket=month&lang=slv",
     "blurb": "Michigan copper miners struck from July 1913; 73 died in the Italian Hall disaster.",
     "era": "1900-1929",
@@ -4837,22 +4341,6 @@
     "id": "spanish-influenza-slovenian",
     "title": "Spanish influenza, 1918",
     "view": { "bucket": "week", "from": "1918-09-01", "lang": ["slv"], "q": "influenca", "to": "1918-12-31" }
-  },
-  {
-    "aggregate": "q=plebiscit&mode=phrase&from=1920-09-01&to=1920-11-30&bucket=week&lang=slv",
-    "blurb": "A plebiscite in October 1920 decided that southern Carinthia would stay in Austria.",
-    "era": "1900-1929",
-    "id": "carinthian-plebiscite-slovenian",
-    "title": "Carinthian plebiscite, 1920",
-    "view": { "bucket": "week", "from": "1920-09-01", "lang": ["slv"], "q": "plebiscit", "to": "1920-11-30" }
-  },
-  {
-    "aggregate": "q=Rapallo&mode=phrase&from=1920-10-01&to=1920-12-31&bucket=week&lang=slv",
-    "blurb": "Italy and Yugoslavia signed the Treaty of Rapallo on 12 November 1920.",
-    "era": "1900-1929",
-    "id": "treaty-of-rapallo-slovenian",
-    "title": "Treaty of Rapallo, 1920",
-    "view": { "bucket": "week", "from": "1920-10-01", "lang": ["slv"], "q": "Rapallo", "to": "1920-12-31" }
   },
   {
     "aggregate": "q=%22predsednik+Roosevelt%22+OR+%22predsednika+Roosevelta%22+OR+%22predsednikom+Rooseveltom%22&from=1945-04-12&to=1945-05-15&bucket=week&lang=slv",
@@ -5063,14 +4551,6 @@
     "view": { "bucket": "week", "from": "1946-03-01", "lang": ["srp"], "q": "Михаиловић", "to": "1946-08-31" }
   },
   {
-    "aggregate": "q=%D0%98%D0%BD%D1%84%D0%BE%D1%80%D0%BC%D0%B1%D0%B8%D1%80%D0%BE&mode=phrase&from=1948-06-01&to=1948-12-31&bucket=month&lang=srp",
-    "blurb": "The Cominform expelled Yugoslavia in June 1948 after the Tito-Stalin break.",
-    "era": "1945-1963",
-    "id": "cominform-split-serbian",
-    "title": "Tito-Stalin split, 1948",
-    "view": { "bucket": "month", "from": "1948-06-01", "lang": ["srp"], "q": "Информбиро", "to": "1948-12-31" }
-  },
-  {
     "aggregate": "q=%D0%A2%D1%80%D1%81%D1%82&mode=phrase&from=1953-01-01&to=1954-12-31&bucket=month&lang=srp",
     "blurb": "Italy and Yugoslavia contested Trieste until the October 1954 London memorandum.",
     "era": "1945-1963",
@@ -5093,14 +4573,6 @@
     "id": "pupin-death-serbian",
     "title": "Mihajlo Pupin dies, 1935",
     "view": { "bucket": "week", "from": "1935-03-01", "lang": ["srp"], "q": "Пупин", "to": "1935-06-30" }
-  },
-  {
-    "aggregate": "q=Andr%C3%A9e+AND+Ballong&from=1897-06-01&to=1897-12-31&bucket=week&lang=swe",
-    "blurb": "Salomon Andree's expedition left Spitsbergen by balloon for the North Pole in July 1897.",
-    "era": "1877-1900",
-    "id": "andree-balloon-expedition-swedish",
-    "title": "Andree balloon expedition, 1897",
-    "view": { "bucket": "week", "from": "1897-06-01", "lang": ["swe"], "q": "Andrée AND Ballong", "to": "1897-12-31" }
   },
   {
     "aggregate": "q=%22John+Ericsson%22&from=1889-03-01&to=1889-06-30&bucket=week&lang=swe",
@@ -5144,78 +4616,6 @@
       "lang": ["swe"],
       "q": "Storstrejken OR Storstrejk",
       "to": "1909-10-31"
-    }
-  },
-  {
-    "aggregate": "q=Linn%C3%A9&mode=phrase&from=1907-05-01&to=1907-06-30&bucket=week&lang=swe",
-    "blurb": "Swedes and Swedish Americans marked 200 years since the birth of Carl Linnaeus in 1707.",
-    "era": "1900-1929",
-    "id": "linnaeus-bicentennial-swedish",
-    "title": "Linnaeus bicentennial, 1907",
-    "view": { "bucket": "week", "from": "1907-05-01", "lang": ["swe"], "q": "Linné", "to": "1907-06-30" }
-  },
-  {
-    "aggregate": "q=Titanic+AND+%28%C3%A5ngaren+OR+isberg*+OR+f%C3%B6rlist*%29&from=1912-04-01&to=1912-07-31&bucket=week&lang=swe",
-    "blurb": "The Titanic sank after hitting an iceberg on 15 April 1912; about 1,500 people died.",
-    "era": "1900-1929",
-    "id": "titanic-swedish",
-    "title": "Titanic in Swedish papers, 1912",
-    "view": {
-      "bucket": "week",
-      "from": "1912-04-01",
-      "lang": ["swe"],
-      "q": "Titanic AND (ångaren OR isberg* OR förlist*)",
-      "to": "1912-07-31"
-    }
-  },
-  {
-    "aggregate": "q=V%C3%A4rldskriget&mode=phrase&from=1914-07-01&to=1915-06-30&bucket=month&lang=swe",
-    "blurb": "World War I began in Europe in July 1914 and spread across the continent.",
-    "era": "1900-1929",
-    "id": "world-war-outbreak-swedish",
-    "title": "Outbreak of World War, 1914-15",
-    "view": { "bucket": "month", "from": "1914-07-01", "lang": ["swe"], "q": "Världskriget", "to": "1915-06-30" }
-  },
-  {
-    "aggregate": "q=%22San+Francisco%22+jordb%C3%A4fning+OR+jordb%C3%A4fningen&from=1906-04-15&to=1906-06-30&bucket=week&lang=swe",
-    "blurb": "The earthquake and fires of 18 April 1906 destroyed much of San Francisco; Swedish press.",
-    "era": "1900-1929",
-    "id": "san-francisco-earthquake-swedish",
-    "title": "San Francisco quake in Swedish",
-    "view": {
-      "bucket": "week",
-      "from": "1906-04-15",
-      "lang": ["swe"],
-      "q": "\"San Francisco\" jordbäfning OR jordbäfningen",
-      "to": "1906-06-30"
-    }
-  },
-  {
-    "aggregate": "q=Olympiska+OR+Olympiska+spelen&from=1912-06-01&to=1912-08-31&bucket=week&lang=swe",
-    "blurb": "The 1912 Summer Olympics were held in Stockholm from May to July.",
-    "era": "1900-1929",
-    "id": "stockholm-olympics-1912-swedish",
-    "title": "Stockholm Olympic Games, 1912",
-    "view": {
-      "bucket": "week",
-      "from": "1912-06-01",
-      "lang": ["swe"],
-      "q": "Olympiska OR Olympiska spelen",
-      "to": "1912-08-31"
-    }
-  },
-  {
-    "aggregate": "q=%22spanska+kriget%22+OR+Kuba&from=1898-04-01&to=1898-09-30&bucket=week&lang=swe",
-    "blurb": "The United States went to war with Spain over Cuba in April 1898.",
-    "era": "1877-1900",
-    "id": "spanish-american-war-swedish",
-    "title": "Spanish-American War, Cuba 1898",
-    "view": {
-      "bucket": "week",
-      "from": "1898-04-01",
-      "lang": ["swe"],
-      "q": "\"spanska kriget\" OR Kuba",
-      "to": "1898-09-30"
     }
   },
   {
@@ -5269,14 +4669,6 @@
     "id": "balfour-declaration-yiddish",
     "title": "Balfour Declaration, 1917",
     "view": { "bucket": "week", "from": "1917-11-01", "lang": ["yid"], "q": "דעקלאראציע OR באלפור", "to": "1918-01-31" }
-  },
-  {
-    "aggregate": "q=%D7%90%D7%9C%D7%A2%D7%A0%D7%91%D7%99&mode=phrase&from=1917-11-01&to=1918-03-31&bucket=week&lang=yid",
-    "blurb": "British General Allenby captured Jerusalem from Ottoman forces in December 1917.",
-    "era": "1900-1929",
-    "id": "allenby-jerusalem-yiddish",
-    "title": "Allenby and Jerusalem, 1917",
-    "view": { "bucket": "week", "from": "1917-11-01", "lang": ["yid"], "q": "אלענבי", "to": "1918-03-31" }
   },
   {
     "aggregate": "q=%D7%A7%D7%A2%D7%A8%D7%A2%D7%A0%D7%A1%D7%A7%D7%99&mode=phrase&from=1917-03-01&to=1917-11-30&bucket=month&lang=yid",
