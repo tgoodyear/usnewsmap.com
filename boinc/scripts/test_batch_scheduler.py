@@ -887,6 +887,11 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
         self.assertEqual(self.fake.rows[0]["stage"], "reserved")
         self.assertNotIn("archived_run", self.fake.rows[0])
+        # Settled, so its claim isn't renewed: a copy of its message back after the lease is
+        # deleted by the claim step, not claimed again by another plan.
+        self.assertEqual(batch.settled_messages([self.fake.rows[0]]), {})
+        self.assertEqual(batch.settled_messages([{**self.fake.rows[0], "archived_run": "0581"}]),
+                         {page.replace("/", "_"): {batch.queue_message_sha256(self.fake.rows[0]["job"]["message"])}})
 
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]

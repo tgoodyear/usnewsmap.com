@@ -3786,7 +3786,9 @@ def claimed_messages(claims, sibling_claims=None):
 
 def settled_messages(records, claimed=None):
     """Doc id -> the queue message sha256s of journals, of any plan, settled for good with a
-    result: published, or kept by a held scope (#835). Such a message, back after its lease, is
+    result: published, kept by a held scope (#835), or a reserved first attempt the history
+    archive holds published (`archived_run`, whose claim renew_held no longer renews). Such a
+    message, back after its lease, is
     the same message that job ran: the claim step deletes it (held-pages list) rather than claim
     it again and pass it over as settled elsewhere. A failed, pending or in-flight job's message
     is never listed.
@@ -3800,7 +3802,8 @@ def settled_messages(records, claimed=None):
     claimed = claimed or {}
     found = {}
     for record in records:
-        if not (record.get("stage") == "published" or kept_by_policy(record)):
+        if not (record.get("stage") == "published" or kept_by_policy(record)
+                or bool(record.get("archived_run"))):
             continue
         message = (record.get("job") or {}).get("message")
         page = message.get("page") if isinstance(message, dict) else None
