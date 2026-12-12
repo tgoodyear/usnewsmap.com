@@ -8,12 +8,13 @@ The reference data that places a newspaper title on the map: a US gazetteer buil
 | `overrides/places.json`        | Corrected coordinates, precision or name for a place                                                                                                                    | by hand                                        |
 | `overrides/place-aliases.json` | Misspelled and renamed towns, so their titles share a place with the town's other titles                                                                                | by hand                                        |
 | `overrides/title-places.json`  | The city of a title whose LoC record lists several places                                                                                                               | by hand                                        |
+| `overrides/title-languages.json` | The languages of a title whose LoC record lists the wrong ones | by hand |
 | `overrides/titles.json`        | A title whose pages ship under an LCCN with no record on loc.gov, mapped to the LCCN of another LoC record for the same title                                           | by hand                                        |
 | `overrides/README.md`          | The audit trail every override entry carries and the format of each file                                                                                                |                                                |
 
 ## What reads it
 
-- `usnm-ingest` embeds all five data files with `include_str!` (`crates/usnm-ingest/src/places.rs` for the gazetteer, aliases and title places; `titles.rs` for the place and title overrides). The `geocode` and `titles-sync` subcommands use them. `crates/usnm-ingest/src/audit.rs` checks the audit fields.
+- `usnm-ingest` embeds all six data files with `include_str!` (`crates/usnm-ingest/src/places.rs` for the gazetteer, aliases and title places; `titles.rs` for the place, title and title-language overrides). The `geocode` and `titles-sync` subcommands use them. `crates/usnm-ingest/src/audit.rs` checks the audit fields.
 - `docker/Dockerfile.ingest` copies this directory into the build (`COPY catalog ./catalog`).
 - `scripts/ci/changes.sh` counts a change under `catalog/` as a Rust change, so the Rust job runs. `cargo test -p usnm-ingest` parses each override file into a struct that rejects unknown fields, checks the audit fields and requires the sorted order ([development guide](../docs/guides/development.md#json-data-files)).
 
