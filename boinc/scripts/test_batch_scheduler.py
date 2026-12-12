@@ -828,6 +828,104 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(any(action[0] == "submit" and job_id in str(action) for action in self.fake.actions))
         self.assertEqual(self.fake.rows[0]["stage"], "reserved")
 
+    def test_a_page_requested_again_under_the_job_id_of_an_archived_published_run_is_not_submitted(self):
+        # The history archive takes a published page's journals and spools but leaves BOINC its
+        # workunit. The same page queued again with the same batch, language, reason and score is
+        # exported under the same first-attempt id, at reserved, with no bridge journal left.
+        job_id = "0" * 63 + "1"
+        page = self.config["pages"][0]["page"]
+        self.fake.rows = [record(page, 1)]
+        self.fake.extra_existing = {job_id}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        archive = Path(tmp.name)
+        run = archive / "batches" / "0581"
+        journal = run / "handoff" / "dispatch" / "jobs" / job_id / "record.json"
+        journal.parent.mkdir(parents=True)
+        (run / "receipts").mkdir()
+        (run / "manifest.json").write_text(json.dumps({"plan": "batch-test", "pages": 1}))
+        digest = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+
+        def write(stage="published", dispatch=True, bridge=True):
+            journal.write_text(json.dumps(record(page, 1, stage)))
+            for name, complete in (("dispatch.json", dispatch), ("bridge.json", bridge)):
+                (run / "receipts" / name).write_text(json.dumps({"complete": complete, "manifest_sha256": digest}))
+
+        def tick(archive_dir):
+            return batch.tick(self.config, self.state, self.fake, lambda: None, NOW, archive_dir=archive_dir)
+
+        # Without the archive's word, or with a batch it can't vouch for, the tick stops as before.
+        write()
+        for case, archive_dir, setup in (
+                ("no --archive-dir", None, write),
+                ("archive without the job", archive / "elsewhere", write),
+                ("dispatch receipt incomplete", archive, lambda: write(dispatch=False)),
+                ("bridge receipt incomplete", archive, lambda: write(bridge=False)),
+                ("archived run not published", archive, lambda: write(stage="failed")),
+                ("workunit still pending", archive, write),
+                ("bridge journal kept", archive, write)):
+            with self.subTest(case=case):
+                setup()
+                self.fake.extra_pending = {job_id} if case == "workunit still pending" else set()
+                self.fake.jobs = {job_id: {"stage": "reserved", "spool": None}} if case == "bridge journal kept" else {}
+                with self.assertRaisesRegex(ValueError, f"SQL/journal mismatch for job {job_id}"):
+                    tick(archive_dir)
+                self.assertEqual(self.fake.actions, [])
+        self.fake.extra_pending, self.fake.jobs = set(), {}
+        self.assertIsNone(batch.archived_published_run(archive, "not-an-id"))
+        write()
+        self.assertEqual(batch.archived_published_run(archive, job_id), "0581")
+        # With it, the job is settled: never submitted, its page not exported again, each tick.
+        for _ in range(2):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                tick(archive)
+            events = [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+            self.assertEqual([e["pages"] for e in events if e.get("event") == "boinc_batch_archived_run"],
+                             [[{"page": page, "job": job_id, "batch": "0581"}]])
+        self.assertFalse([a for a in self.fake.actions if a[0] == "submit" and a[1] == job_id], self.fake.actions)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
+        self.assertEqual(self.fake.rows[0]["stage"], "reserved")
+        self.assertNotIn("archived_run", self.fake.rows[0])
+        self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+        # Once proven it stays settled when the finished workunit row is purged, and is dropped
+        # from the state once its journal is no longer reserved.
+        self.fake.extra_existing = set()
+        with contextlib.redirect_stderr(io.StringIO()):
+            tick(archive)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "submit" and a[1] == job_id], self.fake.actions)
+        self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+        self.fake.rows[0]["stage"] = "published"
+        with contextlib.redirect_stderr(io.StringIO()):
+            tick(archive)
+        self.assertNotIn("archived_runs", self.state)
+        self.fake.rows[0]["stage"] = "reserved"
+        self.fake.extra_existing = {job_id}
+        # Another plan's journal of the same kind is settled too: the global backlog counts every
+        # plan's unsettled journals, and this one is no work.
+        other = record("sn87654321/1900-01-01/ed-1/seq-1", 99)
+        other["plan"] = "batch-other"
+        other_id = other["job"]["id"]
+        other_journal = run / "handoff" / "dispatch" / "jobs" / other_id / "record.json"
+        other_journal.parent.mkdir(parents=True)
+        base_fake, base_state = copy.deepcopy(self.fake), copy.deepcopy(self.state)
+        base_fake.rows.append(other)
+        base_fake.extra_existing = {job_id, other_id}
+        pending = {}
+        for archived in (False, True):
+            if archived:
+                other_journal.write_text(json.dumps({**other, "stage": "published"}))
+            fake, state = copy.deepcopy(base_fake), copy.deepcopy(base_state)
+            with contextlib.redirect_stderr(io.StringIO()):
+                pending[archived] = batch.tick(self.config, state, fake, lambda: None, NOW,
+                                               archive_dir=archive)["global_pending"]
+        self.assertEqual(pending[False] - pending[True], 1, pending)
+        # Settled, so its claim isn't renewed: a copy of its message back after the lease is
+        # deleted by the claim step, not claimed again by another plan.
+        self.assertEqual(batch.settled_messages([self.fake.rows[0]]), {})
+        self.assertEqual(batch.settled_messages([{**self.fake.rows[0], "archived_run": "0581"}]),
+                         {page.replace("/", "_"): {batch.queue_message_sha256(self.fake.rows[0]["job"]["message"])}})
+
     def test_foreign_assimilated_backlog_blocks_recovered_submissions(self):
         own = [record(self.config["pages"][0]["page"], 1), record(self.config["pages"][1]["page"], 2)]
         foreign = [record("foreign/page-1", 10), record("foreign/page-2", 11)]
@@ -2441,6 +2539,38 @@ class NativePlanTests(unittest.TestCase):
     def results_in(self):
         for job in self.fake.jobs.values():
             job["spool"] = "/project/usnmocr/results/0"
+
+    def test_a_native_job_exported_again_under_an_archived_published_runs_id_is_settled(self):
+        # As in SchedulerTests, on a native plan: the tick goes on, sends the job to no host, and
+        # the plan isn't paused for it.
+        self.config["native_hosts"] = [13]
+        self.tick()
+        row = self.fake.rows[0]
+        job_id, page = row["job"]["id"], row["job"]["message"]["page"]
+        self.assertIn(job_id, [unit[0] for unit in self.native_submissions()])
+        # Published, archived (journals and spools gone, BOINC's workunit kept), exported again.
+        del self.fake.jobs[job_id]
+        self.fake.extra_existing = {job_id}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        run = Path(tmp.name) / "batches" / "0001"
+        journal = run / "handoff" / "dispatch" / "jobs" / job_id / "record.json"
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({**row, "stage": "published"}))
+        (run / "receipts").mkdir()
+        (run / "manifest.json").write_text("{}")
+        digest = hashlib.sha256(b"{}").hexdigest()
+        for name in ("dispatch.json", "bridge.json"):
+            (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+        with self.assertRaisesRegex(ValueError, f"SQL/journal mismatch for job {job_id}"):
+            self.tick()
+        before = len(self.native_submissions())
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.tick(archive_dir=Path(tmp.name))
+        self.assertNotIn(job_id, [unit[0] for unit in self.native_submissions()[before:]])
+        self.assertEqual(row["stage"], "reserved")
+        self.assertFalse(self.state.get("native_paused"), self.state.get("native_paused"))
+        self.assertIn("selected", event)
 
     def test_an_empty_host_list_sends_nothing(self):
         self.config["native_hosts"] = []

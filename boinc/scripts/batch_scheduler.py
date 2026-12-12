@@ -3786,7 +3786,9 @@ def claimed_messages(claims, sibling_claims=None):
 
 def settled_messages(records, claimed=None):
     """Doc id -> the queue message sha256s of journals, of any plan, settled for good with a
-    result: published, or kept by a held scope (#835). Such a message, back after its lease, is
+    result: published, kept by a held scope (#835), or a reserved first attempt the history
+    archive holds published (`archived_run`, whose claim renew_held no longer renews). Such a
+    message, back after its lease, is
     the same message that job ran: the claim step deletes it (held-pages list) rather than claim
     it again and pass it over as settled elsewhere. A failed, pending or in-flight job's message
     is never listed.
@@ -3800,7 +3802,8 @@ def settled_messages(records, claimed=None):
     claimed = claimed or {}
     found = {}
     for record in records:
-        if not (record.get("stage") == "published" or kept_by_policy(record)):
+        if not (record.get("stage") == "published" or kept_by_policy(record)
+                or bool(record.get("archived_run"))):
             continue
         message = (record.get("job") or {}).get("message")
         page = message.get("page") if isinstance(message, dict) else None
@@ -3871,10 +3874,47 @@ def rebuilt_failed_first_attempt(record, remote):
             and bool(remote.get("spool")))
 
 
+def archived_published_run(archive, job_id):
+    """The archive batch that holds a published run of `job_id`, or None (#2340 follow-up).
+
+    The history archive (archive_history.py, held-archive.sh) takes a published page's journal
+    and spool out of the hand-off, and its bridge journal and spool out of the BOINC host. It
+    has no db step, so BOINC keeps the finished workunit `usnm_<id>`. When the queue gives the
+    same page again with the same batch, language, reason and score, the plan's export builds
+    the same first-attempt id and writes a new journal for it at `reserved`. BOINC already has
+    that workunit, so the job can't be submitted, and nothing is left on the server to collect.
+
+    A batch counts only when `archive` is given (--archive-dir), its dispatch and bridge
+    receipts are both complete for the batch's manifest, and the archived journal is the
+    same job at `published`. Anything else, or any error reading them, is None, and the tick
+    stops on the mismatch as before."""
+    if archive is None or not ID.fullmatch(job_id):
+        return None
+    try:
+        for path in sorted(archive.glob(f"batches/[0-9]*/handoff/dispatch/jobs/{job_id}/record.json")):
+            batch = path.parents[4]
+            if path.is_symlink() or path.stat().st_size > 131072:  # read_journal_cache's journal limit
+                continue
+            record = json.loads(path.read_text())
+            if not (isinstance(record, dict) and record.get("stage") == "published"
+                    and isinstance(record.get("job"), dict) and record["job"].get("id") == job_id):
+                continue
+            manifest = hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest()
+            receipts = [json.loads((batch / "receipts" / name).read_text())
+                        for name in ("dispatch.json", "bridge.json")]
+            if all(isinstance(receipt, dict) and receipt.get("complete") is True
+                   and receipt.get("manifest_sha256") == manifest for receipt in receipts):
+                return batch.name
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def settled(record):
-    """Nothing more for the controller to do with this job: published, failed for good, or kept
-    by a held trust scope."""
-    return record["stage"] in ("published", "failed") or kept_by_policy(record)
+    """Nothing more for the controller to do with this job: published, failed for good, kept
+    by a held trust scope, or a run the archive holds published (archived_published_run)."""
+    return (record["stage"] in ("published", "failed") or kept_by_policy(record)
+            or bool(record.get("archived_run")))
 
 
 def retained_backlog(config, records, owned, selected, pending_jobs, passed=()):
@@ -5417,7 +5457,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
          gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
          sibling_live=None, sibling_claimed=None,
-         journal_high=None, journal_low=None, global_hard_cap=None):
+         journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
     while it is held, after reading every plan's journals, claims (`refresh_sibling_claims`) and
@@ -5568,6 +5608,27 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             entry.get("job") == record["job"]["id"] and entry.get("message") == message
             for entry in sibling_archived.get(page, []))
     elsewhere_held = set()
+    # A first attempt exported again under the id of a run the history archive holds published
+    # (archived_published_run): BOINC keeps its finished workunit, so it is never submitted, and
+    # the server has nothing of it to collect. Settled like elsewhere_held; the journal is not
+    # changed. Another plan's too: the global backlog counts every plan's unsettled journals.
+    # Once proven, the job is kept in state["archived_runs"] (job -> batch) while its journal
+    # is reserved, so a later purge of the workunit row doesn't make it new work again.
+    archived_runs = {}
+    proven = state.get("archived_runs") if isinstance(state.get("archived_runs"), dict) else {}
+
+    def archived_run(record):
+        job_id = record["job"]["id"]
+        if (archive_dir is None or record.get("stage") != "reserved" or record.get("retry")
+                or record.get("held") or job_id in pending_jobs or job_id in server):
+            return None
+        if isinstance(proven.get(job_id), str):
+            return proven[job_id]
+        if job_id not in existing_jobs:
+            return None
+        if job_id not in archived_runs:
+            archived_runs[job_id] = archived_published_run(archive_dir, job_id)
+        return archived_runs[job_id]
 
     def read_records():
         found = transport.records()
@@ -5576,6 +5637,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     and not record.get("held") and archived_elsewhere(record)):
                 record["held"] = "archived as held by another plan with the same worker"
                 elsewhere_held.add(record["job"]["id"])
+            batch = archived_run(record)
+            if batch is not None:
+                record["archived_run"] = batch
+        if archive_dir is not None:
+            keep = {record["job"]["id"]: record["archived_run"] for record in found
+                    if record.get("archived_run")}
+            if keep:
+                state["archived_runs"] = keep
+            else:
+                state.pop("archived_runs", None)
+            proven.clear()
+            proven.update(keep)
         return found
 
     records = read_records()
@@ -5670,6 +5743,18 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 server.get(job_id, {}).get("stage") == "submitted" or
                 rebuilt_failed_first_attempt(record, server.get(job_id)),
                 f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
+    archived = sorted((page, record["job"]["id"], record["archived_run"]) for page, record in owned.items()
+                      if record.get("archived_run"))
+    if archived:
+        try:
+            print(json.dumps({
+                "event": "boinc_batch_archived_run", "schema_version": 1, "plan": config["plan"],
+                "pages": [{"page": page, "job": job_id, "batch": batch} for page, job_id, batch in archived],
+                "message": "exported again under the job id of a run the history archive holds published: "
+                           "BOINC keeps its workunit, so it is settled and never submitted"},
+                sort_keys=True), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
     rebuilt = sorted((page, record["job"]["id"]) for page, record in owned.items()
                      if rebuilt_failed_first_attempt(record, server.get(record["job"]["id"])))
     if rebuilt:
@@ -6307,7 +6392,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # over, and submit_limit bounds the ones assigned (#1780), so a prefix of such jobs
             # can't hold back the rest tick after tick.
             if not record.get("retry") and record["stage"] == "reserved" and \
-                    not kept_by_policy(record) and \
+                    not settled(record) and \
                     server.get(job_id, {}).get("stage") in (None, "reserved") and \
                     (native or len(to_submit) < submit_limit):
                 if not native:
@@ -6864,6 +6949,10 @@ def run_main(argv=None):
                         help="another plan's state directory, read only: pages it archived as held "
                              "(archived_held) are kept hidden here and their jobs settled as held, "
                              "as for this plan's own (needed when the plans share a worker); repeat")
+    parser.add_argument("--archive-dir", type=Path, metavar="DIR",
+                        help="the history archive held-archive.sh writes, read only: a reserved first attempt "
+                             "whose job id BOINC already has, with no bridge journal, is settled and never "
+                             "submitted when a complete batch there holds that job published")
     parser.add_argument("--claim-language", action="append", default=[], metavar="LANG",
                         help="claim pages in this source language too, beside the configuration's "
                              "claim_languages, without changing the allocation digest; repeat for more. "
@@ -7087,6 +7176,8 @@ def run_main(argv=None):
                 ssh_reads=args.ssh_reads, plan_scope=args.plan_scope,
             )
             tick_kwargs = {"drain": args.drain, "dead_letter_failed": args.dead_letter_failed}
+            if args.archive_dir is not None:
+                tick_kwargs["archive_dir"] = args.archive_dir
             if config.get("app") == NATIVE_APP_NAME and NATIVE_SPOT_KEY in config:
                 tick_kwargs["pair_log"] = PairStore(args.state_dir / NATIVE_SPOT_PAIR_LOG).append
                 tick_kwargs["resolution_log"] = PairStore(args.state_dir / NATIVE_SPOT_RESOLUTION_LOG,
