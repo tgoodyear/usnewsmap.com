@@ -231,6 +231,9 @@ def snapshot_round(root, held, plan=None, tolerate=False):
         if not foreign(held[name]["record"], plan):
             raise ChangedError("journal changed during read")
         tolerated.add(name)
+    if any(current(root / name) is not None for name in again if name not in held):
+        # Gone when read but there again now: its plan is unknown, so it is not left out.
+        raise ChangedError("journal changed during read")
     names = [name for name in again if name in held]
     for name in set(held) - set(names):
         del held[name]

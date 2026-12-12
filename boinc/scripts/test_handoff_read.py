@@ -277,6 +277,37 @@ class HelperTests(unittest.TestCase):
                     read.read_journals(self.root, budget=10, sleep=sleep, clock=clock, plan="native-feed-6")
                 self.assertGreater(sum(sleeps), 9)
 
+    def test_a_journal_gone_when_read_but_back_after_is_never_left_out(self):
+        # In a tolerating round, a journal added after the first listing is gone when read and
+        # back before the check: its plan is unknown, so the round fails rather than omit it.
+        own = "e" * 64
+        journal(self.root, JOB, {"job": {"id": JOB}, "plan": "native-feed-6"})
+        real_listing, real_read, listings = read.listing, read.read_journal, []
+
+        def listing(root):
+            names = real_listing(root)
+            listings.append(1)
+            if len(listings) == 1:
+                journal(self.root, own, {"job": {"id": own}, "plan": "native-feed-6"})
+            return names
+
+        def blinks(root, name):
+            path = root / name
+            if path.parent.name != own:
+                return real_read(root, name)
+            aside = path.with_name("aside")
+            os.replace(path, aside)
+            try:
+                return real_read(root, name)
+            finally:
+                os.replace(aside, path)
+
+        with patch.object(read, "listing", listing), patch.object(read, "read_journal", blinks), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.snapshot_round(self.root, {}, "native-feed-6", True)
+        out = json.loads(read.read_journals(self.root, plan="native-feed-6"))
+        self.assertEqual(sorted(out["journals"]), sorted(f"dispatch/jobs/{job}/record.json" for job in (JOB, own)))
+
     def test_a_snapshot_that_settles_reports_nothing_tolerated(self):
         _, rounds, _, patches, sleep, clock = self.busy_collect("native-feed-6", ["main"], "main", rounds_moving=2)
         with patches[0], patches[1]:
