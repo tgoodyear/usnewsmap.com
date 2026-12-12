@@ -8,9 +8,9 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use usnm_ingest::release::Release;
 
-use crate::common::{start_writer, 
+use crate::common::{
     curate, env, fixture_pages, fixtures, listed, loc_fixture, quick_merges, raw_run, read_jsonl,
-    sha256_file, write_archive, Page,
+    sha256_file, start_writer, write_archive, Page,
 };
 
 /// Pages that ship in two batches are indexed and counted once (04 §4.7).

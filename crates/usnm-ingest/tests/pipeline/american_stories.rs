@@ -12,10 +12,10 @@ use usnm_ingest::release::{Published, Release};
 use usnm_ingest::sink::JsonlSink;
 use usnm_store::ObjectStore;
 
-use crate::common::{start_writer, 
+use crate::common::{
     by_id, curate, curate_early_and_late, env, fixture_pages, fixtures, listed, loc_fixture,
-    put_american_stories, put_overlay_part, quick_merges, read_jsonl, sha256_file, write_archive,
-    Env, JaRow, Page,
+    put_american_stories, put_overlay_part, quick_merges, read_jsonl, sha256_file, start_writer,
+    write_archive, Env, JaRow, Page,
 };
 
 /// A fixture index as it is, American Stories' text included (05 §5.5.4).

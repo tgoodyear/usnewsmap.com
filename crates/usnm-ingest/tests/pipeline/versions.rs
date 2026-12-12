@@ -12,9 +12,9 @@ use usnm_ingest::sink::JsonlSink;
 use usnm_ingest::source;
 use usnm_store::ObjectStore;
 
-use crate::common::{start_writer, 
+use crate::common::{
     by_id, env, fixture_pages, listed, loc_fixture, put_globe, quick_merges, raw_run, read_jsonl,
-    write_archive, Env, Page,
+    start_writer, write_archive, Env, Page,
 };
 
 #[tokio::test]

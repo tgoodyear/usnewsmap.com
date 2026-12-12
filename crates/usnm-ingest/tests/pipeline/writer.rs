@@ -8,9 +8,9 @@ use serde_json::Value;
 use usnm_ingest::release::Release;
 use usnm_ingest::source;
 
-use crate::common::{start_writer, 
+use crate::common::{
     curate, env, fixture_pages, fixtures, listed, loc_fixture, over_decades, quick_merges,
-    read_jsonl, write_archive, Page,
+    read_jsonl, start_writer, write_archive, Page,
 };
 
 #[test]

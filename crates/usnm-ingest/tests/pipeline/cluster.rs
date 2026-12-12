@@ -216,10 +216,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     assert!(ready, "{found:?}\n{}", logs());
     assert_eq!(found.len(), 2);
     assert!(found[0].runs("metastore") && found[1].runs("indexer"));
-    assert_eq!(
-        found[1].rest_url,
-        Some(format!("http://127.0.0.1:{port1}"))
-    );
+    assert_eq!(found[1].rest_url, Some(format!("http://127.0.0.1:{port1}")));
 
     let mut spec = load::Spec::new(root, "sample-2ix", &indexes);
     spec.split_docs = 20;

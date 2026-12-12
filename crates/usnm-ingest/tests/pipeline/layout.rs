@@ -10,9 +10,9 @@ use usnm_ingest::release::{Published, Release};
 use usnm_ingest::sink::JsonlSink;
 use usnm_ingest::source;
 
-use crate::common::{start_writer, 
+use crate::common::{
     curate, env, fixture_pages, listed, loc_fixture, over_decades, put_overlay_part, quick_merges,
-    read_jsonl, sha256_file, write_archive, Env, JaRow, Page,
+    read_jsonl, sha256_file, start_writer, write_archive, Env, JaRow, Page,
 };
 
 impl Env {

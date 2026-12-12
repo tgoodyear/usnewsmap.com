@@ -63,7 +63,9 @@ pub(crate) async fn start_writer(
             .await
         {
             Ok(node) => return node,
-            Err(e) if format!("{e:#}").contains("Address already in use") => last = format!("{e:#}"),
+            Err(e) if format!("{e:#}").contains("Address already in use") => {
+                last = format!("{e:#}")
+            }
             Err(e) => panic!("{e:#}"),
         }
     }

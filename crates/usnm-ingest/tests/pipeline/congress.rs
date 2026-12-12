@@ -8,9 +8,9 @@ use serde_json::Value;
 use usnm_ingest::release::Release;
 use usnm_store::ObjectStore;
 
-use crate::common::{start_writer, 
-    curate, env, fixture_pages, fixtures, listed, put_globe, quick_merges, raw_run, write_archive,
-    Env, Page,
+use crate::common::{
+    curate, env, fixture_pages, fixtures, listed, put_globe, quick_merges, raw_run, start_writer,
+    write_archive, Env, Page,
 };
 
 /// Serial Set pages curated from the recorded GovInfo responses (#229

@@ -12,10 +12,10 @@ use usnm_ingest::release::Release;
 use usnm_ingest::sink::JsonlSink;
 use usnm_store::{LocalStore, ObjectStore};
 
-use crate::common::{start_writer, 
+use crate::common::{
     curate, env, fixture_pages, garble, listed, local_row, over_decades, prose,
-    put_american_stories, put_overlay_part, quick_merges, raw_run, write_archive, Env, JaRow, Page,
-    JA_LATIN,
+    put_american_stories, put_overlay_part, quick_merges, raw_run, start_writer, write_archive,
+    Env, JaRow, Page, JA_LATIN,
 };
 
 thread_local! {
