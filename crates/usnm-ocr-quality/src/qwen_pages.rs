@@ -154,7 +154,11 @@ pub fn bundle_doc<'c>(job: &Job, crop: &'c Crop) -> anyhow::Result<Option<&'c st
 
 /// Decodes bundle page `doc` from `blob` (a bundle's pages end to end). It holds no state, so a
 /// caller that shares pages between threads can decode outside its own locks.
-pub fn decode_bundle_page(job: &Job, blob: &[u8], doc: &str) -> anyhow::Result<image::DynamicImage> {
+pub fn decode_bundle_page(
+    job: &Job,
+    blob: &[u8],
+    doc: &str,
+) -> anyhow::Result<image::DynamicImage> {
     let bp = job
         .pages
         .iter()
@@ -289,7 +293,10 @@ mod tests {
         assert_eq!(page.dimensions(), (64, 48));
         assert_eq!(pages.decoded(), None, "the shared pages are not touched");
         let err = decode_bundle_page(&job, &blob, "page_three").unwrap_err();
-        assert!(format!("{err:#}").contains("page_three not found"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("page_three not found"),
+            "{err:#}"
+        );
         assert!(pages.single_page().is_err(), "a bundle has no single page");
     }
 
