@@ -365,7 +365,7 @@ class Reading(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
-    def fixture(self, d, task, alto_ids=False):
+    def fixture(self, d, task, alto_ids=False, words=("To", "Tas"), wordlist=None):
         """A one-page set in d: two printed lines, 'To' (line 0) and 'Tas' (line 1); returns (pages, hocr, build dir, cfg)."""
         from PIL import Image, ImageDraw
         im = Image.new("RGB", (200, 100), "white")
@@ -375,10 +375,10 @@ class Build(unittest.TestCase):
         im.save(os.path.join(d, "p.png"))
         line = lambda n: f"<TextLine ID='P1_TL0000{n}'>" if alto_ids else "<TextLine>"
         alto = ("<alto><Layout><Page WIDTH='200' HEIGHT='100'><PrintSpace><TextBlock>"
-                + line(1) + "<String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
-                + line(2) + "<String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(1) + f"<String CONTENT='{words[0]}' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(2) + f"<String CONTENT='{words[1]}' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
                 "</TextBlock></PrintSpace></Page></Layout></alto>")
-        open(os.path.join(d, "p.xml"), "w").write(alto)
+        open(os.path.join(d, "p.xml"), "w", encoding="utf-8").write(alto)
         hocr = os.path.join(d, "hocr")
         os.makedirs(hocr)
         line2 = ("<span class='ocr_line' title='bbox 10 60 120 80'><span class='ocrx_word' title='bbox 10 60 40 80'>"
@@ -397,8 +397,8 @@ class Build(unittest.TestCase):
         json.dump({"glyphs": ["T", "o", "a"], "glyph_font": "IM Fell English"}, open(cfg, "w"))
         return pages, hocr, bd, cfg
 
-    def build(self, d, task, *extra, alto_ids=False):
-        pages, hocr, bd, cfg = self.fixture(d, task, alto_ids)
+    def build(self, d, task, *extra, alto_ids=False, words=("To", "Tas")):
+        pages, hocr, bd, cfg = self.fixture(d, task, alto_ids, words)
         out = os.path.join(d, "set-key")
         lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", out, "--language-config", cfg,
                  "--min-conf", "90", "--jobs", "1", *extra])
@@ -421,6 +421,19 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             got = self.glyph_levels(self.build(d, task, "--line-from-id", alto_ids=True))
             self.assertEqual((got["T"], got["a"]), ("page", "font"))
+
+    def test_a_cherokee_reading_read_with_na_still_holds_its_line(self):
+        # the set was built reading LoC's ᏀᏍᎩᎢ as ᎾᏍᎩᎢ (chr_na.py); the ALTO still has ᏀᏍᎩᎢ
+        task = {"id": "c/x_P1_TL00002~0", "lang": "chr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "ref", "b": "ᎾᏍᎩᎢ", "a_is": "reference", "b_is": "loc"}
+        with tempfile.TemporaryDirectory() as d:
+            words = os.path.join(d, "words.txt")
+            open(words, "w", encoding="utf-8").write("ᎾᏍᎩᎢ\n")
+            self.build(d, task, "--line-from-id", "--wordlist", words, alto_ids=True, words=("To", "ᏀᏍᎩᎢ"))
+        with tempfile.TemporaryDirectory() as d:
+            words = os.path.join(d, "words.txt")
+            open(words, "w", encoding="utf-8").write("ᎾᏍᎩᎢ\n")
+            with self.assertRaises(SystemExit):  # the wrong line still stops
+                self.build(d, dict(task, id="c/x_P1_TL00001~0"), "--line-from-id", "--wordlist", words, alto_ids=True, words=("To", "ᏀᏍᎩᎢ"))
 
     def test_a_line_set_without_the_flag_or_on_the_wrong_line_stops(self):
         task = {"id": "s/x_l1~0", "lang": "sr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "Tas", "b": "Tes", "a_is": "loc", "b_is": "tesseract"}
@@ -465,6 +478,41 @@ class Build(unittest.TestCase):
             open(os.path.join(bd, "tasks.jsonl"), "w").write(json.dumps(task) + "\n")
             with self.assertRaises(SystemExit):
                 lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", os.path.join(d, "x"), "--language-config", cfg])
+
+
+class WordInitialNa(unittest.TestCase):
+    """Cherokee: both readers read a G-shaped Ꮎ as Ꮐ, and the key labels that crop Ꮎ (chr_na.py)."""
+
+    def test_first_letter_of_a_corrected_word_is_labelled_na(self):
+        import chr_na
+        known = frozenset({"ᎾᏍᎩ"})
+        loc = [loc_word("ᏀᏍᎩ", 0, 0, 0), loc_word("ᏀᏍᎨ", 50, 0, 0), loc_word("ᎾᏍᎩ", 100, 0, 0)]
+        tess = [tess_word("ᏀᏍᎩ", 0, 0, 0), tess_word("ᏀᏍᎨ", 50, 0, 0), tess_word("ᎾᏍᎩ", 100, 0, 0)]
+        glyphs = set("ᎾᏀᏍᎩᎨ")
+        got = lambda relabel: sorted((x["word"], x["char"], x["g"]) for x in lk.instances(  # noqa: E731
+            "p", loc, tess, [], glyphs, {}, 0.5, 90, relabel=relabel))
+        plain = got(None)
+        self.assertIn((0, 0, "Ꮐ"), plain)
+        fixed = got(lambda w: chr_na.fix_word(w, known))
+        self.assertIn((0, 0, "Ꮎ"), fixed)  # ᏀᏍᎩ is ᎾᏍᎩ: its first letter shows under Ꮎ
+        self.assertIn((1, 0, "Ꮐ"), fixed)  # ᏀᏍᎨ is no Ꮎ word: left as read
+        self.assertEqual([x for x in fixed if x[:2] != (0, 0)], [x for x in plain if x[:2] != (0, 0)])
+
+    def test_the_rule_reads_the_printed_run_not_the_normalised_word(self):
+        import chr_na
+        known = frozenset({"ᎾᏍᎩ"})
+        words = ["Ꮐ-ᏍᎩ", "ᏀᏍᎩ-ᎠᎴ", "ᎠᎴ-ᏀᏍᎩ", "1(ᏀᏍᎩ"]
+        loc = [loc_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
+        tess = [tess_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
+        glyphs = set("ᎾᏀᏍᎩᎠᎴ")
+        got = sorted((x["word"], x["char"], x["g"]) for x in lk.instances(
+            "p", loc, tess, [], glyphs, {}, 0.5, 90, relabel=lambda w: chr_na.fix_word(w, known)))
+        self.assertIn((0, 0, "Ꮐ"), got)  # fix_text leaves Ꮐ-ᏍᎩ as it is, and so does the key
+        self.assertIn((1, 0, "Ꮎ"), got)  # fix_text reads ᏀᏍᎩ-ᎠᎴ as ᎾᏍᎩ-ᎠᎴ
+        self.assertIn((2, 3, "Ꮎ"), got)  # and a later run: ᎠᎴ-ᏀᏍᎩ as ᎠᎴ-ᎾᏍᎩ
+        self.assertIn((3, 2, "Ꮎ"), got)  # and after a figure and bracket: 1(ᏀᏍᎩ as 1(ᎾᏍᎩ
+        self.assertNotIn((2, 3, "Ꮐ"), got)
+        self.assertEqual(chr_na.fix_text("Ꮐ-ᏍᎩ ᏀᏍᎩ-ᎠᎴ", known), "Ꮐ-ᏍᎩ ᎾᏍᎩ-ᎠᎴ")
 
 
 if __name__ == "__main__":

@@ -257,5 +257,105 @@ class Build(unittest.TestCase):
                 self.assertEqual(json.load(f), {"name": "Cherokee", "examples": {"Ꭰ": ["chr/x/examples/13a0_0.png"]}})
 
 
+class WordInitialNa(unittest.TestCase):
+    """chr_na.py at build time: both readings get the word-initial Ꮎ, and a pair it makes the same is not built."""
+
+    def run_build(self, d, lang, line, wordlist, *extra):
+        for name, body in (("lines.jsonl", json.dumps(line, ensure_ascii=False) + "\n"), ("cfg.json", json.dumps({"name": "Cherokee"})),
+                           ("words.txt", "\n".join(wordlist) + "\n")):
+            with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                f.write(body)
+        out = os.path.join(d, "out-" + lang)
+        p = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "build_tasks.py"), "--lines", os.path.join(d, "lines.jsonl"),
+                            "--images", d, "--lang", lang, "--set", "t1", "--a-is", "loc", "--b-is", "chr_phoenix",
+                            "--language-config", os.path.join(d, "cfg.json"), "--wordlist", os.path.join(d, "words.txt"), "--out-dir", out, *extra],
+                           check=True, capture_output=True, text=True)
+        with open(os.path.join(out, "tasks.jsonl"), encoding="utf-8") as f:
+            tasks = [json.loads(x) for x in f]
+        log = os.path.join(out, "chr-na.jsonl")
+        with open(log, encoding="utf-8") if os.path.exists(log) else open(os.devnull) as f:
+            return tasks, [json.loads(x) for x in f], p.stdout
+
+    def test_readings_get_na_and_equal_pairs_are_left_out(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as d:
+            Image.new("L", (300, 40), 255).save(os.path.join(d, "l1.png"))
+            texts = ["ᏀᏍᎩ", "ᏩᏍᎩᏂ", "ᎠᎴ"]
+            line = {"id": "p1_l1", "image": "l1.png", "page": "sn1/1828-03-06/ed-1/seq-3", "a": " ".join(texts),
+                    "a_words": [{"text": t, "box": [10 + 90 * i, 5, 80, 30]} for i, t in enumerate(texts)],
+                    "b": "ᎾᏍᎩ ᏩᏍᎩᎢ ᎠᎴ", "words": [0, 1]}
+            words = ["ᎾᏍᎩ", "ᎾᏍᎩᏂ"]
+            for lang in ("chr-lines", "chr-rare", "chr"):
+                tasks, log, stdout = self.run_build(d, lang, line, words)
+                # word 0: LoC's ᏀᏍᎩ is ᎾᏍᎩ, as the re-read has it, so no task; word 1: a is corrected, b is not a known word
+                self.assertEqual([(t["id"], t["a"], t["b"]) for t in tasks], [(f"{lang}/t1/p1_l1~1", "ᎾᏍᎩᏂ", "ᏩᏍᎩᎢ")])
+                self.assertEqual(log, [
+                    {"id": f"{lang}/t1/p1_l1~0", "a": "ᎾᏍᎩ", "b": "ᎾᏍᎩ", "a_read": "ᏀᏍᎩ", "b_read": "ᎾᏍᎩ", "built": False},
+                    {"id": f"{lang}/t1/p1_l1~1", "a": "ᎾᏍᎩᏂ", "b": "ᏩᏍᎩᎢ", "a_read": "ᏩᏍᎩᏂ", "b_read": "ᏩᏍᎩᎢ", "built": True}])
+                self.assertIn("2 words read with a word-initial Ꮎ (chr_na.py), 1 of them left out", stdout)
+            # aligned rather than by position, the same
+            tasks, log, _ = self.run_build(d, "chr-lines", {k: v for k, v in line.items() if k != "words"}, words)
+            self.assertEqual([(t["a"], t["b"]) for t in tasks], [("ᎾᏍᎩᏂ", "ᏩᏍᎩᎢ")])
+            self.assertEqual([x["built"] for x in log], [False, True])
+            # other languages are left as read
+            tasks, log, stdout = self.run_build(d, "yi", line, words)
+            self.assertEqual([(t["a"], t["b"]) for t in tasks], [("ᏀᏍᎩ", "ᎾᏍᎩ"), ("ᏩᏍᎩᏂ", "ᏩᏍᎩᎢ")])
+            self.assertNotIn("chr_na", stdout)
+
+    def one_word(self, d, a, b):
+        from PIL import Image
+        Image.new("L", (100, 40), 255).save(os.path.join(d, "l1.png"))
+        return {"id": "p1_l1", "image": "l1.png", "page": "sn1/1828-03-06/ed-1/seq-3", "a": a,
+                "a_words": [{"text": a, "box": [10, 5, 80, 30]}], "b": b}
+
+    def test_a_pair_the_rule_makes_alike_enough_is_logged_as_read(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as d:
+            # as read, ᏀᏍᎩ and ᎾᏍᎨ are too unlike to pair; read ᎾᏍᎩ, they pair, and the log keeps both readings
+            tasks, log, _ = self.run_build(d, "chr-lines", self.one_word(d, "ᏀᏍᎩ", "ᎾᏍᎨ"), ["ᎾᏍᎩ"])
+            self.assertEqual([(t["a"], t["b"]) for t in tasks], [("ᎾᏍᎩ", "ᎾᏍᎨ")])
+            self.assertEqual(log, [{"id": "chr-lines/t1/p1_l1~0", "a": "ᎾᏍᎩ", "b": "ᎾᏍᎨ", "a_read": "ᏀᏍᎩ", "b_read": "ᎾᏍᎨ", "built": True}])
+
+    def test_built_is_false_for_a_pair_left_out_after_the_rule(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow not installed")
+        with tempfile.TemporaryDirectory() as d:
+            line = self.one_word(d, "ᏀᏍᎩ,", "ᎾᏍᎩ.")
+            # read ᎾᏍᎩ, the pair differs only in punctuation: --skip-punctuation-only builds no task, and the log says so
+            tasks, log, _ = self.run_build(d, "chr-lines", line, ["ᎾᏍᎩ"], "--skip-punctuation-only")
+            self.assertEqual((tasks, [x["built"] for x in log]), ([], [False]))
+            tasks, log, _ = self.run_build(d, "chr-lines", line, ["ᎾᏍᎩ"])
+            self.assertEqual(([(t["a"], t["b"]) for t in tasks], [x["built"] for x in log]), ([("ᎾᏍᎩ,", "ᎾᏍᎩ.")], [True]))
+
+    def test_from_tap_data(self):
+        import base64
+        png = "data:image/png;base64," + base64.b64encode(bytes.fromhex(
+            "89504e470d0a1a0a0000000d4948445200000001000000010800000000"
+            "3a7e9b550000000a4944415478da63f80f00010101001a0d0a2c0000000049454e44ae426082")).decode()
+        with tempfile.TemporaryDirectory() as d:
+            dec = lambda i, a, b: {"id": f"p_TL1~{i}", "word": png, "box": [0, 0, 1, 1], "a": a, "b": b, "a_diff": [0], "b_diff": [0]}  # noqa: E731
+            data = {"lines": [{"crop": "p_TL1.png", "line": png, "page": "sn1/1828-03-06/ed-1/seq-3",
+                               "decisions": [dec(0, "ᎾᏍᎩ", "ᏀᏍᎩ"), dec(1, "ᎾᏍᎩᏂ", "ᏀᏍᎩᎢ")]}], "examples": {}}
+            for name, body in (("data.json", json.dumps(data, ensure_ascii=False)), ("cfg.json", json.dumps({"name": "Cherokee", "title": "Cherokee Phoenix"})),
+                               ("words.txt", "ᎾᏍᎩ\nᎾᏍᎩᏂ\nᎾᏍᎩᎢ\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(body)
+            out = os.path.join(d, "out")
+            p = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(__file__), "from_tap_data.py"), "--data", os.path.join(d, "data.json"),
+                                "--lang", "chr", "--set", "t1", "--language-config", os.path.join(d, "cfg.json"), "--out-dir", out,
+                                "--no-lookalikes", "--wordlist", os.path.join(d, "words.txt")], check=True, capture_output=True, text=True)
+            with open(os.path.join(out, "tasks.jsonl"), encoding="utf-8") as f:
+                tasks = [json.loads(x) for x in f]
+            self.assertEqual([(t["id"], t["a"], t["b"], t["a_diff"], t["b_diff"]) for t in tasks], [("chr/t1/p_TL1~1", "ᎾᏍᎩᏂ", "ᎾᏍᎩᎢ", [3], [3])])
+            self.assertIn("2 words read with a word-initial Ꮎ (chr_na.py), 1 of them left out", p.stdout)
+
 if __name__ == "__main__":
     unittest.main()

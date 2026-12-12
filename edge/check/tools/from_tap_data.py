@@ -11,6 +11,9 @@ into the next printed line shows two lines. With --clip-band (#2122's rule, line
 scan (--scans) to its printed line, taken from its TextLine's word boxes in LoC's ALTO (--loc-alto), when that makes the
 picture more than --clip-shrink shorter; those tasks get new word clip keys (--clip-suffix), since served clips are cached
 as immutable. Ids, readings and the other pictures are unchanged.
+
+For a Cherokee set both readings get the Phoenix's word-initial Ꮎ first (chr_na.py, with --wordlist), as build_tasks.py
+does: a word whose readings are then the same makes no task, and OUT_DIR/chr-na.jsonl lists the words the rule changed.
 """
 import argparse
 import base64
@@ -23,6 +26,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script directory off the path
+import chr_na  # noqa: E402
 import line_clip  # noqa: E402
 
 SYL = re.compile("[\u13a0-\u13f5]")
@@ -94,6 +98,7 @@ def main() -> None:
     ap.add_argument("--scans", help="the page scans the tap data was cut from: <lccn>_<yyyy-mm-dd>_ed-N_seq-N.jpg")
     ap.add_argument("--clip-shrink", type=float, default=line_clip.SHRINK)
     ap.add_argument("--clip-suffix", default="_b", help="added to the word clip key of a cut task")
+    ap.add_argument("--wordlist", help="the attested Cherokee vocabulary for chr_na.py (default: the repository's chr-attested.txt)")
     a = ap.parse_args()
     if a.clip_band and not (a.loc_alto and a.scans):
         ap.error("--clip-band needs --loc-alto and --scans")
@@ -113,12 +118,24 @@ def main() -> None:
     prefix = f"{a.lang}/{a.set}"
     rel = lambda p: os.path.relpath(p, root)
 
-    n = 0
+    known = chr_na.load(a.wordlist) if chr_na.applies(a.lang) else None
+    n = na_same = 0
+    na_log = []
     with open(os.path.join(a.out_dir, "tasks.jsonl"), "w", encoding="utf-8") as out:
         for line in data["lines"]:
             stem = line["crop"].rsplit(".", 1)[0]
             line_key = rel(save(line["line"], os.path.join(root, prefix, "lines", stem)))
             for d in line["decisions"]:
+                if known is not None:
+                    fa, fb = chr_na.fix_text(d["a"], known), chr_na.fix_text(d["b"], known)
+                    if (fa, fb) != (d["a"], d["b"]):
+                        na_log.append({"id": f"{prefix}/{d['id']}", "a": fa, "b": fb, "a_read": d["a"], "b_read": d["b"], "built": fa != fb})
+                        if fa == fb:
+                            na_same += 1
+                            continue
+                        from build_tasks import letter_diff
+                        d = dict(d, a=fa, b=fb)
+                        d["a_diff"], d["b_diff"] = letter_diff(fa, fb, {})
                 word_path = os.path.join(root, prefix, "words", d["id"].replace("~", "_w"))
                 cut = clipped_word(d, line["page"], alto, a.scans, a.clip_shrink) if a.clip_band else None
                 if cut is None:
@@ -154,6 +171,10 @@ def main() -> None:
     language = {k: v for k, v in cfg.items() if k not in ("drop_examples", "min_examples")}
     language["examples"] = examples
     json.dump(language, open(os.path.join(a.out_dir, "language.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    if known is not None:
+        with open(os.path.join(a.out_dir, "chr-na.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in na_log)
+        print(f"{len(na_log)} words read with a word-initial Ꮎ (chr_na.py), {na_same} of them left out: the readings were then the same")
     print(f"{n} tasks, {len(examples)} letters with examples, {flagged} with look-alike letters, {marked} differing only in marks")
     if a.clip_band:
         print(f"{clipped} word pictures cut to their printed line (new keys ending {a.clip_suffix})")

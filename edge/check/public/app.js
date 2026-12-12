@@ -515,8 +515,12 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
     const got = pics.get(g), crops = got ? (pick(got.page).length ? pick(got.page) : pick(got.other)) : [];
     const el = document.createElement("span"); el.className = "kg"; el.dataset.g = g; el.setAttribute("role", "group");
     const l = document.createElement("span"); l.className = "kl"; l.lang = lang; l.textContent = g; l.setAttribute("aria-hidden", "true"); el.appendChild(l);
+    // `key_notes`: a short caption under a letter whose print here a judge wouldn't expect (the Phoenix's G-shaped Ꮎ).
+    const note = fontCfg && fontCfg.key_notes && typeof fontCfg.key_notes[g] === "string" ? fontCfg.key_notes[g] : "";
+    const noted = (s) => (note ? `${s}; ${note}` : s);
+    if (note) { const n = document.createElement("span"); n.className = "kn"; n.dir = "auto"; n.textContent = note; n.setAttribute("aria-hidden", "true"); el.appendChild(n); }
     if (!crops.length) {
-      el.dataset.label = font ? `${g}, drawn in a period typeface; no clean print of it here yet` : `${g}; no clean print of it here yet`;
+      el.dataset.label = noted(font ? `${g}, drawn in a period typeface; no clean print of it here yet` : `${g}; no clean print of it here yet`);
       el.setAttribute("aria-label", el.dataset.label);
       el.title = font ? `${g}: a period typeface (no clean print of it here yet)` : `${g}: no clean print of it here yet`;
       if (font) {
@@ -527,7 +531,7 @@ function letterLists(panel, maps, { pairsCfg, fontCfg, where }) {
     }
     // A key names where its page's pictures came from; a guide merges the paper's pages, so it says "this paper".
     const level = where === "this page" ? KEY_LEVELS[crops[0].level] || where : where;
-    el.dataset.label = `${g}, as printed, from ${level}`; el.setAttribute("aria-label", el.dataset.label); el.title = `${g}: printed, from ${level}`;
+    el.dataset.label = noted(`${g}, as printed, from ${level}`); el.setAttribute("aria-label", el.dataset.label); el.title = `${g}: printed, from ${level}`;
     for (const { m, scale, c: [x, y, w] } of crops) {
       const im = document.createElement("span"); im.className = "kc"; im.setAttribute("aria-hidden", "true");
       Object.assign(im.style, { width: w * scale + "px", backgroundImage: `url("/clips/${m.sprite}")`, backgroundPosition: `${-x * scale}px ${-y * scale}px`, backgroundSize: `${(m.w || 0) * scale}px auto` });
