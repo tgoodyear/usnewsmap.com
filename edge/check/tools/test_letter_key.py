@@ -501,7 +501,7 @@ class WordInitialNa(unittest.TestCase):
     def test_the_rule_reads_the_printed_run_not_the_normalised_word(self):
         import chr_na
         known = frozenset({"ᎾᏍᎩ"})
-        words = ["Ꮐ-ᏍᎩ", "ᏀᏍᎩ-ᎠᎴ"]
+        words = ["Ꮐ-ᏍᎩ", "ᏀᏍᎩ-ᎠᎴ", "ᎠᎴ-ᏀᏍᎩ", "1(ᏀᏍᎩ"]
         loc = [loc_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
         tess = [tess_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
         glyphs = set("ᎾᏀᏍᎩᎠᎴ")
@@ -509,6 +509,9 @@ class WordInitialNa(unittest.TestCase):
             "p", loc, tess, [], glyphs, {}, 0.5, 90, relabel=lambda w: chr_na.fix_word(w, known)))
         self.assertIn((0, 0, "Ꮐ"), got)  # fix_text leaves Ꮐ-ᏍᎩ as it is, and so does the key
         self.assertIn((1, 0, "Ꮎ"), got)  # fix_text reads ᏀᏍᎩ-ᎠᎴ as ᎾᏍᎩ-ᎠᎴ
+        self.assertIn((2, 3, "Ꮎ"), got)  # and a later run: ᎠᎴ-ᏀᏍᎩ as ᎠᎴ-ᎾᏍᎩ
+        self.assertIn((3, 2, "Ꮎ"), got)  # and after a figure and bracket: 1(ᏀᏍᎩ as 1(ᎾᏍᎩ
+        self.assertNotIn((2, 3, "Ꮐ"), got)
         self.assertEqual(chr_na.fix_text("Ꮐ-ᏍᎩ ᏀᏍᎩ-ᎠᎴ", known), "Ꮐ-ᏍᎩ ᎾᏍᎩ-ᎠᎴ")
 
 

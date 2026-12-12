@@ -315,16 +315,16 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         runs = tied_runs(tw["chars"], ligatures, equivalents)
         tied = {k + i for k, lig in runs for i in range(len(lig))}
         taken = set()
-        first = next((c for c, ch in enumerate(tw["chars"]) if normalise(ch["text"], equivalents)), None)
         raw = [unicodedata.normalize("NFC", ch["text"]) for ch in tw["chars"]]
-        fixed = None
-        if relabel and first is not None:
-            # the rule reads the run of syllabary letters as printed from the first letter, as the task builders do
-            # (chr_na.fix_text): normalise() would join Ꮐ-ᏍᎩ into one word and lose the end of the run in ᏀᏍᎩ-ᎠᎴ
-            run = chr_na.WORD.match("".join(raw[first:]))
-            fixed = relabel(run.group(0)) if run else None
-        if not fixed:
-            first = None
+        na_at = {}  # hOCR char index: its new label
+        if relabel:
+            # the rule reads each run of syllabary letters as printed, as the task builders do (chr_na.fix_text):
+            # normalise() would join Ꮐ-ᏍᎩ into one word, and ᎠᎴ-ᏀᏍᎩ or 1(ᏀᏍᎩ hold a run past the first letter
+            owner = [c for c, t in enumerate(raw) for _ in t]
+            for run in chr_na.WORD.finditer("".join(raw)):
+                fixed = relabel(run.group(0))
+                if fixed:
+                    na_at[owner[run.start()]] = fixed[0]
         exact = lambda r: "".join(raw[r[0]:r[0] + len(r[1])]) == r[1]  # noqa: E731
         for k, lig in sorted(runs, key=lambda r: (-len(r[1]), not exact(r), r[0])):
             # the ligature whole, longest first: a printed ffi is one ffi, not also an ff and an fi. Of runs the same
@@ -347,7 +347,7 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         for c, ch in enumerate(tw["chars"]):
             if c in tied:
                 continue
-            g = fixed[0] if c == first else unicodedata.normalize("NFC", ch["text"])
+            g = na_at.get(c) or unicodedata.normalize("NFC", ch["text"])
             x0, y0, x1, y1 = ch["box"]
             if g not in glyphs or ch["conf"] < min_conf or x1 - x0 < 2 or y1 - y0 < 3:
                 continue
