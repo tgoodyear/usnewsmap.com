@@ -10,7 +10,7 @@ use usnm_ingest::release::Release;
 
 use crate::common::{
     curate, env, fixture_pages, fixtures, listed, loc_fixture, quick_merges, raw_run, read_jsonl,
-    sha256_file, write_archive, Page,
+    sha256_file, start_writer, write_archive, Page,
 };
 
 /// Pages that ship in two batches are indexed and counted once (04 §4.7).
@@ -218,7 +218,7 @@ async fn quickwit_searches_hide_the_copies_a_delta_could_not_drop() {
     use usnm_core::params::Filters;
     use usnm_core::query::parse;
     use usnm_core::time::{BucketSpec, BucketUnit};
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     use usnm_search::quickwit::QuickwitBackend;
     use usnm_search::{HitsQuery, IndexSet, SearchBackend};
 
@@ -236,9 +236,7 @@ async fn quickwit_searches_hide_the_copies_a_delta_could_not_drop() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7393, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let mut published = Vec::new();
     for (day, batch) in [
         (1, archive("batch_fx_early_ver01", &early)),

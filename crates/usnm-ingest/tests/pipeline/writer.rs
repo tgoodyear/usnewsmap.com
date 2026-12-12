@@ -10,35 +10,8 @@ use usnm_ingest::source;
 
 use crate::common::{
     curate, env, fixture_pages, fixtures, listed, loc_fixture, over_decades, quick_merges,
-    read_jsonl, write_archive, Page,
+    read_jsonl, start_writer, write_archive, Page,
 };
-
-fn writer_port() -> anyhow::Result<u16> {
-    use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
-
-    // Quickwit needs REST and adjacent gRPC ports, plus UDP gossip on REST's
-    // port. The external process cannot inherit these sockets.
-    for _ in 0..64 {
-        let rest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = rest.local_addr()?.port();
-        let Some(grpc_port) = port.checked_add(1) else {
-            continue;
-        };
-        let _grpc = match TcpListener::bind((Ipv4Addr::LOCALHOST, grpc_port)) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let _gossip = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(socket) => socket,
-            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e.into()),
-        };
-        return Ok(port);
-    }
-    anyhow::bail!("no available ephemeral REST/gRPC/gossip port pair after 64 probes")
-}
 
 #[test]
 fn independent_writer_test_processes_can_share_a_host() {
@@ -81,7 +54,7 @@ async fn releases_into_a_quickwit_writer_node() {
         eprintln!("QUICKWIT_BIN not set; skipping");
         return;
     };
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     let e = env().await;
     let pages = fixture_pages();
     let split = NaiveDate::from_ymd_opt(1897, 7, 1).unwrap();
@@ -95,9 +68,7 @@ async fn releases_into_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, writer_port().unwrap(), &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
 
     let mut published = Vec::new();
     for (day, name, path) in [
@@ -262,7 +233,7 @@ async fn writer_merges_small_splits(local_wal_root: Option<&Path>) {
         return;
     };
     use usnm_ingest::merges::{self, Node};
-    use usnm_ingest::sink::{QuickwitNode, INDEX_TEMPLATE};
+    use usnm_ingest::sink::INDEX_TEMPLATE;
     let dir = tempfile::tempdir().unwrap();
     let qw = dir.path().join("qw");
     std::fs::create_dir_all(&qw).unwrap();
@@ -271,9 +242,7 @@ async fn writer_merges_small_splits(local_wal_root: Option<&Path>) {
     std::fs::write(qw.join("qwdata/wal/stale"), b"x").unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, writer_port().unwrap(), &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     assert!(!qw.join("qwdata/wal/stale").exists());
 
     let http = reqwest::Client::new();
@@ -394,15 +363,13 @@ async fn a_writer_seals_an_index_that_received_no_documents() {
         eprintln!("QUICKWIT_BIN not set; skipping");
         return;
     };
-    use usnm_ingest::sink::{IndexSink, QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::{IndexSink, QuickwitSink};
     let dir = tempfile::tempdir().unwrap();
     let qw = dir.path().join("qw");
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, writer_port().unwrap(), &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let id = "pages-delta-20261022-1";
     let mut sink = QuickwitSink::new(&node.url, &root)
         .unwrap()
@@ -466,15 +433,13 @@ fn a_v1_writer_merges_by_restarting_and_holds_each_page_once() {
 async fn v1_writer_merges_by_restarting(local: &Path) {
     let bin = std::env::var_os("QUICKWIT_BIN").unwrap();
     use usnm_ingest::merges::{self, Node};
-    use usnm_ingest::sink::{IngestApi, QuickwitNode, QuickwitSink, INDEX_TEMPLATE};
+    use usnm_ingest::sink::{IngestApi, QuickwitSink, INDEX_TEMPLATE};
     let e = env().await;
     let qw = e.root.join("qw");
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, writer_port().unwrap(), &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let http = reqwest::Client::new();
     let n = Node {
         http: &http,

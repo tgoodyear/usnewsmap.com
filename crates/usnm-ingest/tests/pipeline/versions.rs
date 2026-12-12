@@ -14,7 +14,7 @@ use usnm_store::ObjectStore;
 
 use crate::common::{
     by_id, env, fixture_pages, listed, loc_fixture, put_globe, quick_merges, raw_run, read_jsonl,
-    write_archive, Env, Page,
+    start_writer, write_archive, Env, Page,
 };
 
 #[tokio::test]
@@ -261,7 +261,7 @@ async fn prune_deletes_what_no_kept_version_names_from_a_writer_node() {
     };
     use usnm_ingest::prune;
     use usnm_ingest::release::{lock_writer, unlock_writer};
-    use usnm_ingest::sink::{IndexSink, MainLayout, QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::{IndexSink, MainLayout, QuickwitSink};
     let e = env().await;
     let pages = fixture_pages();
     let split = NaiveDate::from_ymd_opt(1897, 7, 1).unwrap();
@@ -275,9 +275,7 @@ async fn prune_deletes_what_no_kept_version_names_from_a_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7409, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
 
     // A base, a delta on it, then two full bases.
     for (day, full, batch) in [

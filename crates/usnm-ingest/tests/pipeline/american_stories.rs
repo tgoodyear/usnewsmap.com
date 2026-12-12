@@ -14,8 +14,8 @@ use usnm_store::ObjectStore;
 
 use crate::common::{
     by_id, curate, curate_early_and_late, env, fixture_pages, fixtures, listed, loc_fixture,
-    put_american_stories, put_overlay_part, quick_merges, read_jsonl, sha256_file, write_archive,
-    Env, JaRow, Page,
+    put_american_stories, put_overlay_part, quick_merges, read_jsonl, sha256_file, start_writer,
+    write_archive, Env, JaRow, Page,
 };
 
 /// A fixture index as it is, American Stories' text included (05 §5.5.4).
@@ -599,7 +599,7 @@ async fn releases_american_stories_into_a_quickwit_writer_node() {
         eprintln!("QUICKWIT_BIN not set; skipping");
         return;
     };
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     let e = env().await;
     let (early, late, ..) = curate_early_and_late(&e).await;
     put_american_stories(&e).await;
@@ -607,9 +607,7 @@ async fn releases_american_stories_into_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7401, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let mut published = Vec::new();
     for (day, list) in [(1, early), (8, late)] {
         curate(&e, list).await;
@@ -700,7 +698,7 @@ async fn releases_one_text_field_into_a_quickwit_writer_node() {
         eprintln!("QUICKWIT_BIN not set; skipping");
         return;
     };
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     let e = env().await;
     let (early, late, ..) = curate_early_and_late(&e).await;
     put_american_stories(&e).await;
@@ -708,9 +706,7 @@ async fn releases_one_text_field_into_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7405, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let mut published = Vec::new();
     for (day, full, list) in [(1, true, early), (8, false, late)] {
         curate(&e, list).await;

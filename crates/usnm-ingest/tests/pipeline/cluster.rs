@@ -11,7 +11,7 @@ use usnm_store::{LocalStore, ObjectStore};
 
 use crate::common::{
     curate, curate_early_and_late, env, fixture_pages, listed, put_american_stories, read_jsonl,
-    sha256_file, write_archive, Page,
+    sha256_file, write_archive, writer_port, Page,
 };
 
 /// The search cluster's sample (#239, `usnm_ingest::cluster::sample`) at
@@ -185,28 +185,63 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
             .spawn()
             .unwrap()
     };
-    std::fs::create_dir_all(&qw).unwrap();
     std::fs::create_dir_all(&log_dir).unwrap();
-    let _n0 = start(
-        "qw-0",
-        "metastore,control_plane,janitor,indexer,searcher",
-        7580,
-    );
-    let mut n1 = start("qw-1", "indexer,searcher", 7590);
-    let root = "http://127.0.0.1:7580";
     let http = reqwest::Client::new();
     let logs = || {
         ["qw-0", "qw-1"]
             .map(|n| std::fs::read_to_string(log_dir.join(format!("{n}.log"))).unwrap_or_default())
             .join("\n----\n")
     };
-    let (found, ready) = members::wait_ready(&http, root, 2, Duration::from_secs(120))
-        .await
-        .unwrap_or_else(|err| panic!("{err:#}\n{}", logs()));
-    assert!(ready, "{found:?}\n{}", logs());
+    let in_use = || logs().matches("Address already in use").count();
+    // Free ports, not fixed ones, so two runs on one host don't collide
+    // (#2375). Each node takes its REST port and the next one. A port can
+    // still be taken between the probe and Quickwit's bind, and that node
+    // then exits: both start again on new ports with fresh state, up to
+    // three times.
+    let mut attempt = 0;
+    let (port0, port1, _n0, mut n1, found) = loop {
+        attempt += 1;
+        // The node state, not the logs: they may be in this directory too.
+        for state in ["registry", "meta", "indexes", "qw-0", "qw-1"].map(|d| qw.join(d)) {
+            if state.is_dir() {
+                std::fs::remove_dir_all(&state).unwrap();
+            } else if state.exists() {
+                std::fs::remove_file(&state).unwrap();
+            }
+        }
+        std::fs::create_dir_all(&qw).unwrap();
+        let port0 = writer_port().unwrap();
+        let port1 = loop {
+            let p = writer_port().unwrap();
+            if p.abs_diff(port0) > 1 {
+                break p;
+            }
+        };
+        let seen = in_use();
+        let mut n0 = start(
+            "qw-0",
+            "metastore,control_plane,janitor,indexer,searcher",
+            port0,
+        );
+        let mut n1 = start("qw-1", "indexer,searcher", port1);
+        let root = format!("http://127.0.0.1:{port0}");
+        let waited = members::wait_ready(&http, &root, 2, Duration::from_secs(120)).await;
+        let ready = matches!(waited, Ok((_, true)));
+        let exited = n0.try_wait().unwrap().is_some() || n1.try_wait().unwrap().is_some();
+        if !ready && exited && in_use() > seen && attempt < 3 {
+            n0.kill().await.unwrap();
+            n1.kill().await.unwrap();
+            continue;
+        }
+        let (found, ready) = waited.unwrap_or_else(|err| panic!("{err:#}\n{}", logs()));
+        assert!(ready, "{found:?}\n{}", logs());
+        break (port0, port1, n0, n1, found);
+    };
+    let root_url = format!("http://127.0.0.1:{port0}");
+    let root = root_url.as_str();
     assert_eq!(found.len(), 2);
     assert!(found[0].runs("metastore") && found[1].runs("indexer"));
-    assert_eq!(found[1].rest_url.as_deref(), Some("http://127.0.0.1:7590"));
+    assert_eq!(found[1].rest_url, Some(format!("http://127.0.0.1:{port1}")));
 
     let mut spec = load::Spec::new(root, "sample-2ix", &indexes);
     spec.split_docs = 20;
@@ -287,7 +322,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     // again, joins through node 0, and serves leaf searches.
     let before = found[1].generation;
     n1.kill().await.unwrap();
-    let _n1 = start("qw-1", "indexer,searcher", 7590);
+    let _n1 = start("qw-1", "indexer,searcher", port1);
     let mut rejoined = false;
     for _ in 0..120 {
         if let Ok(m) = members::members(&http, root).await {

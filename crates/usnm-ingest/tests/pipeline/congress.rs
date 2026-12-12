@@ -9,8 +9,8 @@ use usnm_ingest::release::Release;
 use usnm_store::ObjectStore;
 
 use crate::common::{
-    curate, env, fixture_pages, fixtures, listed, put_globe, quick_merges, raw_run, write_archive,
-    Env, Page,
+    curate, env, fixture_pages, fixtures, listed, put_globe, quick_merges, raw_run, start_writer,
+    write_archive, Env, Page,
 };
 
 /// Serial Set pages curated from the recorded GovInfo responses (#229
@@ -396,7 +396,7 @@ async fn congress_pages_are_indexed_in_a_quickwit_writer_node() {
         eprintln!("QUICKWIT_BIN not set; skipping");
         return;
     };
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     let e = env().await;
     let pages = fixture_pages();
     let all: Vec<&Page> = pages.iter().collect();
@@ -410,9 +410,7 @@ async fn congress_pages_are_indexed_in_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7421, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let r = Release {
         congress: true,
         congress_manual: false,
