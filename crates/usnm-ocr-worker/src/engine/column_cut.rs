@@ -445,8 +445,29 @@ fn shift(v: &str, dx: u32) -> anyhow::Result<String> {
 /// right: the first strip's description and page, as wide as the page
 /// (`width`), holding every strip's content in strip order, each `HPOS`
 /// moved by its strip's `x0` and every element ID unique.
-pub fn merge_alto(strips: &[(u32, Vec<u8>)], width: u32) -> anyhow::Result<Vec<u8>> {
+///
+/// `limits` are for the whole page: each strip's ALTO is checked against
+/// what earlier strips left of them (bytes and elements) before any of it
+/// is parsed into events, and the merged page is written up to
+/// `limits.max_bytes`.
+pub fn merge_alto(
+    strips: &[(u32, Vec<u8>)],
+    width: u32,
+    limits: &usnm_alto::Limits,
+) -> anyhow::Result<Vec<u8>> {
     ensure!(!strips.is_empty(), "no strips");
+    let (mut bytes, mut elements) = (0usize, 0usize);
+    for (k, (_, alto)) in strips.iter().enumerate() {
+        let left = usnm_alto::Limits {
+            max_bytes: limits.max_bytes.saturating_sub(bytes),
+            max_elements: limits.max_elements.saturating_sub(elements),
+            ..*limits
+        };
+        let page = usnm_alto::check(alto, &left)
+            .with_context(|| format!("strip {k}'s ALTO, with what's left of the page's limits"))?;
+        bytes += alto.len();
+        elements += page.elements;
+    }
     let texts = strips
         .iter()
         .map(|(_, alto)| std::str::from_utf8(alto).context("a strip's ALTO isn't UTF-8"))
@@ -458,7 +479,10 @@ pub fn merge_alto(strips: &[(u32, Vec<u8>)], width: u32) -> anyhow::Result<Vec<u
     let mut ids = Ids::default();
     ids.reserve(&parts[0].head);
     ids.reserve(&parts[0].tail);
-    let mut w = quick_xml::Writer::new(Vec::new());
+    let mut w = quick_xml::Writer::new(Capped {
+        buf: Vec::new(),
+        max: limits.max_bytes,
+    });
     for ev in &parts[0].head {
         match ev {
             Event::Start(e) if is(e, "Page") || is(e, "PrintSpace") => {
@@ -483,13 +507,36 @@ pub fn merge_alto(strips: &[(u32, Vec<u8>)], width: u32) -> anyhow::Result<Vec<u
     for ev in &parts[0].tail {
         w.write_event(ev.borrow())?;
     }
-    Ok(w.into_inner())
+    Ok(w.into_inner().buf)
+}
+
+/// A byte buffer that refuses to grow past `max`.
+struct Capped {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl std::io::Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(b.len()) > self.max {
+            return Err(std::io::Error::other(format!(
+                "the merged ALTO is over {} bytes",
+                self.max
+            )));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use usnm_alto::ParseOptions;
+    use usnm_alto::{Limits, ParseOptions};
 
     #[test]
     fn otsu_splits_two_levels() {
@@ -711,7 +758,7 @@ mod tests {
     fn merged_alto_moves_each_strip_and_keeps_ids_unique() {
         let a = strip_alto(300, &[(10, "one"), (60, "two")]);
         let b = strip_alto(200, &[(5, "three"), (55, "four")]);
-        let merged = merge_alto(&[(0, a.clone()), (300, b)], 500).unwrap();
+        let merged = merge_alto(&[(0, a.clone()), (300, b)], 500, &Limits::default()).unwrap();
         let page = usnm_alto::parse(&merged, &ParseOptions::default()).unwrap();
         assert_eq!(page.width, 500.0);
         assert_eq!(page.height, 400.0);
@@ -755,7 +802,7 @@ mod tests {
     #[test]
     fn one_strip_merges_to_the_same_page() {
         let a = strip_alto(300, &[(10, "one"), (60, "two")]);
-        let merged = merge_alto(&[(0, a.clone())], 300).unwrap();
+        let merged = merge_alto(&[(0, a.clone())], 300, &Limits::default()).unwrap();
         let opts = ParseOptions::default();
         assert_eq!(
             usnm_alto::parse(&merged, &opts).unwrap(),
@@ -767,8 +814,41 @@ mod tests {
     #[test]
     fn a_strip_without_a_print_space_is_refused() {
         let bad = b"<alto><Layout><Page WIDTH=\"1\" HEIGHT=\"1\"/></Layout></alto>".to_vec();
-        assert!(merge_alto(&[(0, bad)], 1).is_err());
-        assert!(merge_alto(&[], 1).is_err());
+        assert!(merge_alto(&[(0, bad)], 1, &Limits::default()).is_err());
+        assert!(merge_alto(&[], 1, &Limits::default()).is_err());
+    }
+
+    #[test]
+    fn the_page_limits_hold_for_all_the_strips_together() {
+        let a = strip_alto(300, &[(10, "one"), (60, "two")]);
+        let b = strip_alto(200, &[(5, "three"), (55, "four")]);
+        let strips = [(0, a.clone()), (300, b.clone())];
+        let page = usnm_alto::check(&a, &Limits::default()).unwrap();
+        // Each strip fits alone; the two together don't.
+        let bytes = Limits {
+            max_bytes: a.len().max(b.len()) + 10,
+            ..Limits::default()
+        };
+        assert!(merge_alto(&strips, 500, &bytes).is_err());
+        let elements = Limits {
+            max_elements: page.elements + 1,
+            ..Limits::default()
+        };
+        assert!(merge_alto(&strips, 500, &elements).is_err());
+        // The merged page is written up to the byte limit, no further.
+        let tight = Limits {
+            max_bytes: a.len() + b.len(),
+            ..Limits::default()
+        };
+        let merged = merge_alto(&strips, 500, &tight).unwrap();
+        assert!(merged.len() <= tight.max_bytes);
+        let mut w = quick_xml::Writer::new(Capped {
+            buf: Vec::new(),
+            max: 4,
+        });
+        assert!(w
+            .write_event(Event::Text(quick_xml::events::BytesText::new("five!")))
+            .is_err());
     }
 
     #[test]
