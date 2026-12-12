@@ -120,6 +120,12 @@ The 7-day p50 is 62 s and the p90 552 s, but both mostly describe the days befor
 
 Without the field (an older collector, the flag left out, the source down) nothing waits. No other check does: `controller_tick` still fires on a failed archive that left the controller without a good tick, and `controller_cap` on journals the archive didn't clear.
 
+On 23 Nov 2026 `usnm_ocr` had no unsent work for hours while an archive kept `usnm-boinc-priority-controller@main.timer` stopped and main's ticks ended in `collection_backlog` (#2118). Each of those cases now alerts:
+
+- Main's timer stopped while a run lasts: `usnm_ocr_no_work` waits at most until the newest workunit is `ARCHIVE_WORKUNIT_MAX_AGE_S` old, as above.
+- Main's timer still stopped after the run ends: fifteen minutes after the end, main's overdue tick is no longer a pause while another plan's timer runs, so the controller source reports `no_recent_controller_tick` and `collection` fires three evaluations later. `usnm_ocr_no_work` fires one hold after the end. With every controller timer stopped the collector reads a deploy (`controller_timers_stopped`) and only `usnm_ocr_no_work` fires. `test_an_archive_that_leaves_mains_timer_off_alerts` in `boinc/scripts/test_feed_collect.py` runs this case through the collector and the evaluator.
+- Main's ticks succeed but publish nothing (`collection_backlog`): `usnm_ocr_no_work` fires after an hour with pages queued, and `controller_progress` (opt-in) after two.
+
 The supply model loads app versions as the feeder does: the version installed on a host stands for its platform and plan class, so a host whose only installed version is older than the one published still counts, for the version the scheduler would send it.
 
 The source units have a 75-second start timeout, the evaluator 90 seconds, both with 256 MiB of memory. The command reader kills its whole process group on timeout, overflow, failure and success, but killing a local Podman CLI doesn't cancel an exec or query already running in the container.

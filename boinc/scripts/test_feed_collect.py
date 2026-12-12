@@ -1400,6 +1400,76 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual((facts.get("archive_runs"), "tick" in facts), (expected, False))
             self.assertIn("controller", facts["errors"])
 
+    def test_an_archive_that_leaves_mains_timer_off_alerts(self):
+        # #2118: on 23 Nov 2026 usnm_ocr sat at 0 unsent while an archive kept main's timer stopped.
+        # Here the timer stays stopped after the run. The run's 15 minutes of grace over, main's overdue
+        # tick is no pause while another plan's timer still runs: no_recent_controller_tick.
+        main = "usnm-boinc-priority-controller@main.service"
+        timers = {"usnm-boinc-priority-controller@main.timer": "inactive",
+                  "usnm-boinc-priority-controller@native-feed-3.timer": "active"}
+        tick = {"__REALTIME_TIMESTAMP": str((NOW - 3600) * 1000000), "_SYSTEMD_UNIT": main,
+                "MESSAGE": json.dumps({"event": "boinc_batch_tick", "timings": {"tick_seconds": 2}})}
+
+        def systemd(archive_end):
+            def run(argv, **_):
+                if argv[0] == "journalctl":
+                    return json.dumps(tick).encode()
+                if argv[1] == "list-units":
+                    return "".join(f"{n} loaded x y d\n" for n in timers if "*.timer" in argv[-1]).encode()
+                if argv[2] in timers:
+                    return f"LoadState=loaded\nActiveState={timers[argv[2]]}\n".encode()
+                start, end = (100000000, 120000000) if argv[2] == main else (1000000000, archive_end)
+                sub = "start" if argv[2] == self.ARCHIVE and not archive_end else "dead"
+                return (f"LoadState=loaded\nSubState={sub}\nResult=success\nExecMainStartTimestampMonotonic={start}\n"
+                        f"ExecMainExitTimestampMonotonic={end}\n").encode()
+            return run
+
+        for archive_end, paused in ((0, True), (4200000000, True), (4000000000, False)):
+            with self.subTest(archive_end=archive_end), \
+                    patch.object(C, "run", side_effect=systemd(archive_end)), \
+                    patch.object(C.time, "time", return_value=NOW), \
+                    patch.object(C.time, "clock_gettime", return_value=5000), \
+                    patch.object(C, "MAINTENANCE_MARKER", Path("/nonexistent/marker")):
+                if paused:
+                    self.assertEqual(C.controller(main, (self.ARCHIVE,))["paused_by"], self.ARCHIVE)
+                else:
+                    with self.assertRaises(C.NoRecentTick):
+                        C.controller(main, (self.ARCHIVE,))
+
+        # The monitor, once a minute: the newest usnm_ocr workunit came as the run began, with pages
+        # still queued. While the run lasts and for 15 minutes after, the controller source reports the
+        # pause; from then, no recent tick. Both carry the run.
+        latest, start, end = NOW, NOW + 60, NOW + 1200
+        state, fired = {}, {}
+        for at in range(latest, latest + F.ARCHIVE_WORKUNIT_MAX_AGE_S + 60, 60):
+            docs = CollectionTests.documents(self)
+            for doc in docs.values():
+                doc["observed_at"] = at
+            docs["/server"]["last_workunits"]["usnm_ocr"] = latest
+            runs = [[start, None if at < end else end]] if at >= start else []
+            if at < end + 900:
+                docs["/controller"] = {"schema_version": 1, "source": "controller", "observed_at": at,
+                                       "tick": {"ok": None, "seconds": 0, "finished_at": at,
+                                                "paused_by": self.ARCHIVE}, "archive_runs": runs}
+            else:
+                docs["/controller"] = {"schema_version": 1, "source": "controller", "observed_at": at,
+                                       "error": C.NO_RECENT_TICK, "archive_runs": runs}
+            with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                    patch.object(C.time, "time", return_value=at):
+                facts = C.collect({"server": "/server", "controller": "/controller", "backlog": "/backlog",
+                                   "clients": ["/own"]})
+            document, state = F.evaluate(facts, json.loads(json.dumps(state)), at, 10000 + at - NOW, "boot", "cfg")
+            checks = {check["code"]: check for check in document["checks"]}
+            if at < end + 900:
+                self.assertEqual([c for c in checks.values() if c["state"] in ("unknown", "firing")], [])
+            for code, check in checks.items():
+                if check["state"] == "firing":
+                    fired.setdefault(code, at)
+        # The missing tick three evaluations after the grace ends; the missing work one hold after the
+        # run, well before the newest workunit is ARCHIVE_WORKUNIT_MAX_AGE_S old.
+        self.assertEqual(fired, {"collection": end + 900 + F.COLLECTION_HOLD_S,
+                                 "usnm_ocr_no_work": end + F.NO_WORK_HOLD_S})
+
     def test_a_maintenance_unit_must_be_another_service(self):
         for maintenance in (("usnm-boinc-priority-controller.service",), ("bad unit",), ("x.timer",)):
             with self.subTest(maintenance=maintenance), self.assertRaisesRegex(ValueError, "invalid unit"):
