@@ -887,6 +887,20 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
         self.assertEqual(self.fake.rows[0]["stage"], "reserved")
         self.assertNotIn("archived_run", self.fake.rows[0])
+        self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+        # Once proven it stays settled when the finished workunit row is purged, and is dropped
+        # from the state once its journal is no longer reserved.
+        self.fake.extra_existing = set()
+        with contextlib.redirect_stderr(io.StringIO()):
+            tick(archive)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "submit" and a[1] == job_id], self.fake.actions)
+        self.assertEqual(self.state["archived_runs"], {job_id: "0581"})
+        self.fake.rows[0]["stage"] = "published"
+        with contextlib.redirect_stderr(io.StringIO()):
+            tick(archive)
+        self.assertNotIn("archived_runs", self.state)
+        self.fake.rows[0]["stage"] = "reserved"
+        self.fake.extra_existing = {job_id}
         # Another plan's journal of the same kind is settled too: the global backlog counts every
         # plan's unsettled journals, and this one is no work.
         other = record("sn87654321/1900-01-01/ed-1/seq-1", 99)

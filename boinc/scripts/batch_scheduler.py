@@ -5610,15 +5610,21 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     elsewhere_held = set()
     # A first attempt exported again under the id of a run the history archive holds published
     # (archived_published_run): BOINC keeps its finished workunit, so it is never submitted, and
-    # the server has nothing of it to collect. Settled, in memory only, like elsewhere_held.
-    # Another plan's too: the global backlog counts every plan's unsettled journals.
+    # the server has nothing of it to collect. Settled like elsewhere_held; the journal is not
+    # changed. Another plan's too: the global backlog counts every plan's unsettled journals.
+    # Once proven, the job is kept in state["archived_runs"] (job -> batch) while its journal
+    # is reserved, so a later purge of the workunit row doesn't make it new work again.
     archived_runs = {}
+    proven = state.get("archived_runs") if isinstance(state.get("archived_runs"), dict) else {}
 
     def archived_run(record):
         job_id = record["job"]["id"]
-        if (archive_dir is None or record.get("stage") != "reserved"
-                or record.get("retry") or record.get("held") or job_id not in existing_jobs
-                or job_id in pending_jobs or job_id in server):
+        if (archive_dir is None or record.get("stage") != "reserved" or record.get("retry")
+                or record.get("held") or job_id in pending_jobs or job_id in server):
+            return None
+        if isinstance(proven.get(job_id), str):
+            return proven[job_id]
+        if job_id not in existing_jobs:
             return None
         if job_id not in archived_runs:
             archived_runs[job_id] = archived_published_run(archive_dir, job_id)
@@ -5634,6 +5640,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             batch = archived_run(record)
             if batch is not None:
                 record["archived_run"] = batch
+        if archive_dir is not None:
+            keep = {record["job"]["id"]: record["archived_run"] for record in found
+                    if record.get("archived_run")}
+            if keep:
+                state["archived_runs"] = keep
+            else:
+                state.pop("archived_runs", None)
+            proven.clear()
+            proven.update(keep)
         return found
 
     records = read_records()
