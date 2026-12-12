@@ -22,7 +22,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -373,7 +373,7 @@ struct Shared<'a, 'b> {
     pages: &'a usnm_ocr_quality::qwen_pages::QwenPages,
     /// `page.jpg` as read, a bundle's pages end to end.
     page_bytes: &'a [u8],
-    feed: Mutex<Feed>,
+    feed: Feed,
     llama: Mutex<&'b mut Llama>,
     launch: Mutex<&'b mut Launch<'a>>,
     /// Counts server starts; a request that began under an older count was in flight when the
@@ -391,20 +391,119 @@ struct Shared<'a, 'b> {
     readings_bytes: AtomicUsize,
 }
 
-/// A bundle page decoded once, by the first reader that needs it, outside the feed lock. A
-/// failed decode is kept as its message, so every region of that page fails the same way.
-type PageCell = Arc<OnceLock<Result<Arc<image::DynamicImage>, String>>>;
+/// The most bundle pages decoded at once (#2005). The feed keeps the page it is on, and readers
+/// may still be cutting from the page before it. A reader that would decode a third waits until
+/// one of the others is freed. One would not be enough: the page the feed keeps can hold the only
+/// place while a reader still needs an earlier page, and nothing would free it.
+const MAX_DECODED_PAGES: usize = 2;
 
-/// What the feed lock guards: the regions left and the bundle page they are being cut from. The
-/// lock is held only to take the next region. Decoding the page and cutting and encoding the
-/// region happen outside it, so one reader's JPEG decode or PNG encode does not hold up the
-/// others (#2005).
+/// Counts the decoded bundle pages alive, up to [`MAX_DECODED_PAGES`].
+#[derive(Default)]
+struct LivePages {
+    n: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl LivePages {
+    /// Waits for a place and takes it until the returned [`LivePage`] is dropped.
+    fn take(self: &Arc<Self>) -> LivePage {
+        let mut n = self.n.lock().unwrap();
+        while *n >= MAX_DECODED_PAGES {
+            n = self.freed.wait(n).unwrap();
+        }
+        *n += 1;
+        LivePage(Arc::clone(self))
+    }
+}
+
+/// One place among [`MAX_DECODED_PAGES`], given back when dropped.
+struct LivePage(Arc<LivePages>);
+
+impl Drop for LivePage {
+    fn drop(&mut self) {
+        *self.0.n.lock().unwrap() -= 1;
+        self.0.freed.notify_all();
+    }
+}
+
+struct DecodedPage {
+    image: image::DynamicImage,
+    _place: LivePage,
+}
+
+/// A bundle page decoded once, by the first reader that needs it, outside the feed lock. A
+/// failed decode is kept as its message, so every region of that page fails the same way. The
+/// decoded page is freed when the last holder of its cell lets go.
+type PageCell = Arc<OnceLock<Result<DecodedPage, String>>>;
+
+/// Hands out the regions in order. Its lock is held only to take the next region and note which
+/// bundle page it is on. Decoding the page and cutting and encoding the region happen outside it,
+/// so one reader's JPEG decode or PNG encode does not hold up the others (#2005).
 struct Feed {
+    queue: Mutex<FeedQueue>,
+    live: Arc<LivePages>,
+}
+
+struct FeedQueue {
     pending: VecDeque<usize>,
     /// The bundle page being read, by doc id. Moving to the next page replaces it here, and the
-    /// previous page is freed once the readers still cutting from it are done, so for that short
-    /// time two decoded pages can be in memory.
+    /// previous page is freed once the readers still cutting from it are done.
     page: Option<(String, PageCell)>,
+}
+
+impl Feed {
+    fn new(pending: VecDeque<usize>) -> Self {
+        Self {
+            queue: Mutex::new(FeedQueue {
+                pending,
+                page: None,
+            }),
+            live: Arc::default(),
+        }
+    }
+
+    /// The next region, and for a bundle (`doc_of` gives its page's doc id) that page's doc id
+    /// and cell. `None` once no region is left.
+    #[allow(clippy::type_complexity)]
+    fn take(
+        &self,
+        doc_of: impl FnOnce(usize) -> anyhow::Result<Option<String>>,
+    ) -> Option<(usize, anyhow::Result<Option<(String, PageCell)>>)> {
+        let mut q = self.queue.lock().unwrap();
+        let idx = q.pending.pop_front()?;
+        let page = doc_of(idx).map(|doc| {
+            doc.map(|doc| {
+                if q.page.as_ref().is_none_or(|(d, _)| *d != doc) {
+                    q.page = Some((doc.clone(), PageCell::default()));
+                }
+                let cell = q.page.as_ref().map(|(_, c)| Arc::clone(c));
+                (doc, cell.expect("set above"))
+            })
+        });
+        Some((idx, page))
+    }
+
+    /// The page in `cell`, decoded by `decode` if no reader has done so yet. Call it without the
+    /// feed lock: it may wait for a reader to free a page.
+    fn decoded<'c>(
+        &self,
+        cell: &'c PageCell,
+        decode: impl FnOnce() -> anyhow::Result<image::DynamicImage>,
+    ) -> anyhow::Result<&'c image::DynamicImage> {
+        let page = cell.get_or_init(|| {
+            let place = self.live.take();
+            decode()
+                .map(|image| DecodedPage {
+                    image,
+                    _place: place,
+                })
+                .map_err(|e| format!("{e:#}"))
+        });
+        match page {
+            Ok(p) => Ok(&p.image),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
 }
 
 /// Region indexes in the order to read them: longest LoC text first, so the last ones to finish
@@ -446,33 +545,18 @@ impl Shared<'_, '_> {
     }
 
     fn next(&self) -> Option<(usize, anyhow::Result<Vec<u8>>)> {
-        let (idx, page) = {
-            let mut f = self.feed.lock().unwrap();
-            let idx = f.pending.pop_front()?;
-            let page = bundle_doc(self.job, &self.job.crops[idx]).map(|doc| {
-                doc.map(|doc| {
-                    if f.page.as_ref().is_none_or(|(d, _)| d != doc) {
-                        f.page = Some((doc.to_owned(), PageCell::default()));
-                    }
-                    f.page.clone().expect("set above")
-                })
-            });
-            (idx, page)
-        };
+        let (idx, page) = self
+            .feed
+            .take(|i| Ok(bundle_doc(self.job, &self.job.crops[i])?.map(str::to_owned)))?;
         let crop = &self.job.crops[idx];
         let png = page.and_then(|page| match page {
             None => crate::crop_png(self.pages.single_page()?, crop),
-            Some((doc, cell)) => {
-                let decoded = cell.get_or_init(|| {
+            Some((doc, cell)) => crate::crop_png(
+                self.feed.decoded(&cell, || {
                     decode_bundle_page(self.job, self.page_bytes, &doc)
-                        .map(Arc::new)
-                        .map_err(|e| format!("{e:#}"))
-                });
-                match decoded {
-                    Ok(img) => crate::crop_png(img, crop),
-                    Err(e) => Err(anyhow::anyhow!("{e}")),
-                }
-            }
+                })?,
+                crop,
+            ),
         });
         Some((idx, png))
     }
@@ -803,10 +887,7 @@ pub(crate) fn read_regions<'a>(
         per_slot_ctx: run.per_slot_ctx,
         pages,
         page_bytes,
-        feed: Mutex::new(Feed {
-            pending,
-            page: None,
-        }),
+        feed: Feed::new(pending),
         llama: Mutex::new(llama),
         launch: Mutex::new(launch),
         generation: AtomicU64::new(0),
@@ -942,6 +1023,118 @@ mod tests {
         // Unknown memory is one slot; the ceiling is 8.
         assert_eq!(slots_for(None, 10_000, 1000), 1);
         assert_eq!(slots_for(Some(1 << 20), 10_000, 1), 8);
+    }
+
+    /// A feed over regions on pages `docs` (one region each, in order), and the doc id of each.
+    fn bundle_feed(docs: &[&str]) -> (Feed, Vec<String>) {
+        let docs: Vec<String> = docs.iter().map(|d| d.to_string()).collect();
+        (Feed::new((0..docs.len()).collect()), docs)
+    }
+
+    fn take_page(feed: &Feed, docs: &[String]) -> (String, PageCell) {
+        let (i, page) = feed.take(|i| Ok(Some(docs[i].clone()))).unwrap();
+        let (doc, cell) = page.unwrap().unwrap();
+        assert_eq!(doc, docs[i]);
+        (doc, cell)
+    }
+
+    fn live(feed: &Feed) -> usize {
+        *feed.live.n.lock().unwrap()
+    }
+
+    #[test]
+    fn readers_decode_each_bundle_page_once() {
+        let order = ["a", "a", "a", "a", "b", "b", "b", "c", "c", "c", "c", "c"];
+        let (feed, docs) = bundle_feed(&order);
+        let decodes = Mutex::new(BTreeMap::<String, u32>::new());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    while let Some((i, page)) = feed.take(|i| Ok(Some(docs[i].clone()))) {
+                        let (doc, cell) = page.unwrap().unwrap();
+                        assert_eq!(doc, docs[i]);
+                        let img = feed
+                            .decoded(&cell, || {
+                                *decodes.lock().unwrap().entry(doc.clone()).or_default() += 1;
+                                Ok(image::DynamicImage::new_luma8(4, 4))
+                            })
+                            .unwrap();
+                        assert_eq!((img.width(), img.height()), (4, 4));
+                        assert!(live(&feed) <= MAX_DECODED_PAGES);
+                    }
+                });
+            }
+        });
+        let decodes = decodes.into_inner().unwrap();
+        assert_eq!(
+            decodes.into_iter().collect::<Vec<_>>(),
+            [("a".into(), 1), ("b".into(), 1), ("c".into(), 1)]
+        );
+        // Only the page the feed is on is still decoded.
+        assert_eq!(live(&feed), 1);
+        drop(feed.queue.lock().unwrap().page.take());
+        assert_eq!(live(&feed), 0);
+    }
+
+    #[test]
+    fn a_third_decoded_page_waits_for_an_earlier_one_to_be_freed() {
+        // A resumed bundle: one region left on each page, so every reader is on another page.
+        let (feed, docs) = bundle_feed(&["a", "b", "c"]);
+        let one = || Ok(image::DynamicImage::new_luma8(2, 2));
+        let (_, a) = take_page(&feed, &docs);
+        feed.decoded(&a, one).unwrap();
+        let (_, b) = take_page(&feed, &docs);
+        feed.decoded(&b, one).unwrap();
+        // Page a is now held only by its reader, which is still cutting, and b by the feed and
+        // its reader.
+        assert_eq!(live(&feed), 2);
+        let (_, c) = take_page(&feed, &docs);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                feed.decoded(&c, one).unwrap();
+                done_tx.send(()).unwrap();
+            });
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a third page must wait"
+            );
+            assert_eq!(live(&feed), 2);
+            drop(a);
+            done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        assert_eq!(live(&feed), 2);
+        drop(b);
+        assert_eq!(live(&feed), 1, "c, kept by the feed");
+    }
+
+    #[test]
+    fn a_failed_page_decode_fails_each_of_its_regions_once_decoded() {
+        let (feed, docs) = bundle_feed(&["a", "a", "b"]);
+        let calls = AtomicUsize::new(0);
+        let bad = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("truncated JPEG")
+        };
+        let (_, first) = take_page(&feed, &docs);
+        let (_, second) = take_page(&feed, &docs);
+        let e1 = feed.decoded(&first, bad).unwrap_err();
+        let e2 = feed.decoded(&second, bad).unwrap_err();
+        assert_eq!(format!("{e1:#}"), "truncated JPEG");
+        assert_eq!(format!("{e2:#}"), "truncated JPEG");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "decoded once for both regions"
+        );
+        assert_eq!(live(&feed), 0, "a failed decode keeps no place");
+        let (doc, b) = take_page(&feed, &docs);
+        assert_eq!(doc, "b");
+        feed.decoded(&b, || Ok(image::DynamicImage::new_luma8(1, 1)))
+            .unwrap();
+        assert!(feed.take(|_| Ok(None)).is_none());
     }
 
     #[test]
