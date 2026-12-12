@@ -6,7 +6,7 @@ besides its own data directory:
 | Copy                               | Where                                              | How far behind  | Kept                               |
 | ---------------------------------- | -------------------------------------------------- | --------------- | ---------------------------------- |
 | Nightly Proxmox snapshot of CT 230 | the backup server on pve-big                       | up to a day     | as the backup job keeps it         |
-| Live replica                       | CT 237 on pve-big ([db-replica.md](db-replica.md)) | seconds         | current only                       |
+| Live replica                       | CT 237 ([db-replica.md](db-replica.md))           | seconds         | current only                       |
 | Dump and binlogs                   | R2 bucket `usnm-boinc-db-backup` (off site)        | about 5 minutes | 30 nightly dumps, binlogs to match |
 
 The replica protects against losing CT 230 or pve, and the R2 copy against losing the house.
@@ -133,9 +133,9 @@ Use this when CT 230's data is lost and the replica can't be promoted. Promoting
 
 ## Monthly drill
 
-`restore-drill.sh` runs on pve-big from `usnm-boinc-db-restore-drill.timer` (the 3rd of each
-month, 14:40 UTC). It makes scratch CT 9237, installs podman and the pinned rclone there, runs
-`restore.sh` with the reader key, compares each table's row count with the live replica (CT 237),
+`restore-drill.sh` runs on the Proxmox node that holds the replica CT, from
+`usnm-boinc-db-restore-drill.timer` (the 3rd of each month, 14:40 UTC). It makes scratch CT 9237,
+installs podman and the pinned rclone there, runs `restore.sh` with the reader key, compares each table's row count with the live replica (CT 237),
 and destroys the CT. The replica runs a few minutes ahead of the newest shipped binlog, so a
 table passes within 500 rows or 2%, whichever is larger. It logs one `boinc_db_restore_drill`
 line with `"pass"`; a failed drill fails the unit.
@@ -145,7 +145,9 @@ the replica CT. The feed monitor alerts on it (`db_drill`), and on the newest du
 R2 (`db_dump`, `db_binlog`); see
 [boundaries-and-monitoring.md](boundaries-and-monitoring.md#optional-checks).
 
-Install on pve-big, from a checkout of reviewed main:
+The drill runs `pct exec` and `pct push` on the replica CT, which work only on the node that
+holds it. Install on that node, and move the timer, the scripts and the reader key with the
+replica if it ever moves to another node. From a checkout of reviewed main:
 
 ```sh
 install -d -m 755 /usr/local/lib/usnm-db-backup-drill
