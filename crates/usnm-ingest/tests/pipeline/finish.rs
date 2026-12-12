@@ -12,7 +12,7 @@ use usnm_ingest::release::Release;
 use usnm_ingest::sink::JsonlSink;
 use usnm_store::{LocalStore, ObjectStore};
 
-use crate::common::{
+use crate::common::{start_writer, 
     curate, env, fixture_pages, garble, listed, local_row, over_decades, prose,
     put_american_stories, put_overlay_part, quick_merges, raw_run, write_archive, Env, JaRow, Page,
     JA_LATIN,
@@ -723,7 +723,7 @@ async fn a_release_whose_merge_wait_ran_out_is_finished_on_a_real_writer() {
     use usnm_ingest::activity::Reporter;
     use usnm_ingest::finish::{check_titles, AsOf, Resume};
     use usnm_ingest::merges::Node;
-    use usnm_ingest::sink::{IndexSink, IngestApi, QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::{IndexSink, IngestApi, QuickwitSink};
 
     let whole = env().await;
     move_titles(&whole).await;
@@ -775,22 +775,20 @@ async fn a_release_whose_merge_wait_ran_out_is_finished_on_a_real_writer() {
         page_language: true,
         ..e.releaser(22, true)
     };
-    let writer = |e: &Env, port| {
+    let writer = |e: &Env| {
         let qw = e.root.join("qw");
         std::fs::create_dir_all(&qw).unwrap();
         let meta = format!("file://{}/meta", qw.display());
         let root = format!("file://{}/indexes", qw.display());
         let bin = bin.clone();
         async move {
-            let node = QuickwitNode::start(Path::new(&bin), &qw, port, &meta, &root)
-                .await
-                .unwrap();
+            let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
             (node, root)
         }
     };
 
     // The whole run.
-    let (node, root) = writer(&whole, 7461).await;
+    let (node, root) = writer(&whole).await;
     let mut sink = QuickwitSink::new(&node.url, &root)
         .unwrap()
         .watching(&node)
@@ -801,7 +799,7 @@ async fn a_release_whose_merge_wait_ran_out_is_finished_on_a_real_writer() {
 
     // The run whose merge wait runs out, logged as the release logs.
     let log = e.root.join("release.log");
-    let (node, root) = writer(&e, 7465).await;
+    let (node, root) = writer(&e).await;
     let err = {
         let _log = log_to(&log);
         let mut sink = QuickwitSink::new(&node.url, &root)
@@ -838,7 +836,7 @@ async fn a_release_whose_merge_wait_ran_out_is_finished_on_a_real_writer() {
     std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
 
     // The finish, on a new writer over the same data.
-    let (node, root) = writer(&e, 7465).await;
+    let (node, root) = writer(&e).await;
     let resume = Resume::load(&e.state, e.reference.as_ref(), &version, &log)
         .await
         .unwrap();

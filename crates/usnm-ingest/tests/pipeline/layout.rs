@@ -10,7 +10,7 @@ use usnm_ingest::release::{Published, Release};
 use usnm_ingest::sink::JsonlSink;
 use usnm_ingest::source;
 
-use crate::common::{
+use crate::common::{start_writer, 
     curate, env, fixture_pages, listed, loc_fixture, over_decades, put_overlay_part, quick_merges,
     read_jsonl, sha256_file, write_archive, Env, JaRow, Page,
 };
@@ -552,7 +552,7 @@ async fn releases_page_languages_into_a_quickwit_writer_node() {
         return;
     };
     use usnm_core::page_language::{detect, page_languages, set_key};
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     let e = env().await;
     let pages = fixture_pages();
     let split = NaiveDate::from_ymd_opt(1897, 7, 1).unwrap();
@@ -566,9 +566,7 @@ async fn releases_page_languages_into_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7412, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let mut published = Vec::new();
     for (day, full, batch) in [
         (1, true, archive("batch_fx_early_ver01", &early)),
@@ -665,7 +663,7 @@ async fn releases_a_base_laid_out_by_decade_into_a_quickwit_writer_node() {
     use usnm_core::params::Filters;
     use usnm_core::query::parse;
     use usnm_core::time::{BucketSpec, BucketUnit};
-    use usnm_ingest::sink::{QuickwitNode, QuickwitSink};
+    use usnm_ingest::sink::QuickwitSink;
     use usnm_search::quickwit::QuickwitBackend;
     use usnm_search::{IndexSet, SearchBackend};
 
@@ -683,9 +681,7 @@ async fn releases_a_base_laid_out_by_decade_into_a_quickwit_writer_node() {
     std::fs::create_dir_all(&qw).unwrap();
     let meta = format!("file://{}/meta", qw.display());
     let root = format!("file://{}/indexes", qw.display());
-    let node = QuickwitNode::start(Path::new(&bin), &qw, 7403, &meta, &root)
-        .await
-        .unwrap();
+    let node = start_writer(Path::new(&bin), &qw, &meta, &root).await;
     let mut published = Vec::new();
     for (day, full, batch) in [
         (1, true, archive("batch_fx_early_ver01", &early)),

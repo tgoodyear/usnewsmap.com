@@ -17,6 +17,59 @@ use usnm_ingest::state::State;
 use usnm_ingest::worker::Worker;
 use usnm_store::{LocalStore, ObjectStore};
 
+/// A REST port for a writer node whose gRPC port (the next one) and UDP
+/// gossip port (the same one) are free too. Fixed ports would collide when
+/// two test runs share a host, as CI runners in one container do (#2375).
+pub(crate) fn writer_port() -> anyhow::Result<u16> {
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+    // Quickwit needs REST and adjacent gRPC ports, plus UDP gossip on REST's
+    // port. The external process cannot inherit these sockets.
+    for _ in 0..64 {
+        let rest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = rest.local_addr()?.port();
+        let Some(grpc_port) = port.checked_add(1) else {
+            continue;
+        };
+        let _grpc = match TcpListener::bind((Ipv4Addr::LOCALHOST, grpc_port)) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let _gossip = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(socket) => socket,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+            Err(e) => return Err(e.into()),
+        };
+        return Ok(port);
+    }
+    anyhow::bail!("no available ephemeral REST/gRPC/gossip port pair after 64 probes")
+}
+
+/// Start a writer node on a free port. The port is probed and then released
+/// before Quickwit binds it, so another process can take it in between: a
+/// start that fails because a port is in use tries again on a new port.
+pub(crate) async fn start_writer(
+    bin: &Path,
+    work_dir: &Path,
+    metastore: &str,
+    index_root: &str,
+) -> usnm_ingest::sink::QuickwitNode {
+    let mut last = String::new();
+    for _ in 0..3 {
+        let port = writer_port().unwrap();
+        match usnm_ingest::sink::QuickwitNode::start(bin, work_dir, port, metastore, index_root)
+            .await
+        {
+            Ok(node) => return node,
+            Err(e) if format!("{e:#}").contains("Address already in use") => last = format!("{e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+    panic!("no writer node started after 3 ports were taken: {last}")
+}
+
 pub(crate) fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data")
 }

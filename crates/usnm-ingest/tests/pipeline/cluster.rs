@@ -11,7 +11,7 @@ use usnm_store::{LocalStore, ObjectStore};
 
 use crate::common::{
     curate, curate_early_and_late, env, fixture_pages, listed, put_american_stories, read_jsonl,
-    sha256_file, write_archive, Page,
+    sha256_file, write_archive, writer_port, Page,
 };
 
 /// The search cluster's sample (#239, `usnm_ingest::cluster::sample`) at
@@ -187,13 +187,23 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     };
     std::fs::create_dir_all(&qw).unwrap();
     std::fs::create_dir_all(&log_dir).unwrap();
+    // Free ports, not fixed ones, so two runs on one host don't collide
+    // (#2375). Each node takes its REST port and the next one.
+    let port0 = writer_port().unwrap();
+    let port1 = loop {
+        let p = writer_port().unwrap();
+        if p.abs_diff(port0) > 1 {
+            break p;
+        }
+    };
     let _n0 = start(
         "qw-0",
         "metastore,control_plane,janitor,indexer,searcher",
-        7580,
+        port0,
     );
-    let mut n1 = start("qw-1", "indexer,searcher", 7590);
-    let root = "http://127.0.0.1:7580";
+    let mut n1 = start("qw-1", "indexer,searcher", port1);
+    let root_url = format!("http://127.0.0.1:{port0}");
+    let root = root_url.as_str();
     let http = reqwest::Client::new();
     let logs = || {
         ["qw-0", "qw-1"]
@@ -206,7 +216,10 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     assert!(ready, "{found:?}\n{}", logs());
     assert_eq!(found.len(), 2);
     assert!(found[0].runs("metastore") && found[1].runs("indexer"));
-    assert_eq!(found[1].rest_url.as_deref(), Some("http://127.0.0.1:7590"));
+    assert_eq!(
+        found[1].rest_url,
+        Some(format!("http://127.0.0.1:{port1}"))
+    );
 
     let mut spec = load::Spec::new(root, "sample-2ix", &indexes);
     spec.split_docs = 20;
@@ -287,7 +300,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     // again, joins through node 0, and serves leaf searches.
     let before = found[1].generation;
     n1.kill().await.unwrap();
-    let _n1 = start("qw-1", "indexer,searcher", 7590);
+    let _n1 = start("qw-1", "indexer,searcher", port1);
     let mut rejoined = false;
     for _ in 0..120 {
         if let Ok(m) = members::members(&http, root).await {
