@@ -365,7 +365,7 @@ class Reading(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
-    def fixture(self, d, task, alto_ids=False):
+    def fixture(self, d, task, alto_ids=False, words=("To", "Tas"), wordlist=None):
         """A one-page set in d: two printed lines, 'To' (line 0) and 'Tas' (line 1); returns (pages, hocr, build dir, cfg)."""
         from PIL import Image, ImageDraw
         im = Image.new("RGB", (200, 100), "white")
@@ -375,10 +375,10 @@ class Build(unittest.TestCase):
         im.save(os.path.join(d, "p.png"))
         line = lambda n: f"<TextLine ID='P1_TL0000{n}'>" if alto_ids else "<TextLine>"
         alto = ("<alto><Layout><Page WIDTH='200' HEIGHT='100'><PrintSpace><TextBlock>"
-                + line(1) + "<String CONTENT='To' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
-                + line(2) + "<String CONTENT='Tas' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(1) + f"<String CONTENT='{words[0]}' HPOS='10' VPOS='10' WIDTH='30' HEIGHT='20'/></TextLine>"
+                + line(2) + f"<String CONTENT='{words[1]}' HPOS='10' VPOS='60' WIDTH='30' HEIGHT='20'/></TextLine>"
                 "</TextBlock></PrintSpace></Page></Layout></alto>")
-        open(os.path.join(d, "p.xml"), "w").write(alto)
+        open(os.path.join(d, "p.xml"), "w", encoding="utf-8").write(alto)
         hocr = os.path.join(d, "hocr")
         os.makedirs(hocr)
         line2 = ("<span class='ocr_line' title='bbox 10 60 120 80'><span class='ocrx_word' title='bbox 10 60 40 80'>"
@@ -397,8 +397,8 @@ class Build(unittest.TestCase):
         json.dump({"glyphs": ["T", "o", "a"], "glyph_font": "IM Fell English"}, open(cfg, "w"))
         return pages, hocr, bd, cfg
 
-    def build(self, d, task, *extra, alto_ids=False):
-        pages, hocr, bd, cfg = self.fixture(d, task, alto_ids)
+    def build(self, d, task, *extra, alto_ids=False, words=("To", "Tas")):
+        pages, hocr, bd, cfg = self.fixture(d, task, alto_ids, words)
         out = os.path.join(d, "set-key")
         lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", out, "--language-config", cfg,
                  "--min-conf", "90", "--jobs", "1", *extra])
@@ -421,6 +421,19 @@ class Build(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             got = self.glyph_levels(self.build(d, task, "--line-from-id", alto_ids=True))
             self.assertEqual((got["T"], got["a"]), ("page", "font"))
+
+    def test_a_cherokee_reading_read_with_na_still_holds_its_line(self):
+        # the set was built reading LoC's ᏀᏍᎩᎢ as ᎾᏍᎩᎢ (chr_na.py); the ALTO still has ᏀᏍᎩᎢ
+        task = {"id": "c/x_P1_TL00002~0", "lang": "chr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "ref", "b": "ᎾᏍᎩᎢ", "a_is": "reference", "b_is": "loc"}
+        with tempfile.TemporaryDirectory() as d:
+            words = os.path.join(d, "words.txt")
+            open(words, "w", encoding="utf-8").write("ᎾᏍᎩᎢ\n")
+            self.build(d, task, "--line-from-id", "--wordlist", words, alto_ids=True, words=("To", "ᏀᏍᎩᎢ"))
+        with tempfile.TemporaryDirectory() as d:
+            words = os.path.join(d, "words.txt")
+            open(words, "w", encoding="utf-8").write("ᎾᏍᎩᎢ\n")
+            with self.assertRaises(SystemExit):  # the wrong line still stops
+                self.build(d, dict(task, id="c/x_P1_TL00001~0"), "--line-from-id", "--wordlist", words, alto_ids=True, words=("To", "ᏀᏍᎩᎢ"))
 
     def test_a_line_set_without_the_flag_or_on_the_wrong_line_stops(self):
         task = {"id": "s/x_l1~0", "lang": "sr", "set": "s1", "page": "t/d/ed-1/seq-1", "a": "Tas", "b": "Tes", "a_is": "loc", "b_is": "tesseract"}

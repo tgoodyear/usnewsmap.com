@@ -853,9 +853,12 @@ def build(args) -> None:
     font = cfg.get("glyph_font")
     tasks = read_jsonl(os.path.join(args.build_dir, "tasks.jsonl"))
     relabel = None
+    read_as = lambda t: t  # noqa: E731
     if tasks and chr_na.applies(tasks[0]["lang"]):
         known = chr_na.load(args.wordlist)
         relabel = lambda w: chr_na.fix_word(w, known)  # noqa: E731
+        # the task's LoC reading was built with the Ꮎ rule, so the ALTO line is read with it too before they're compared
+        read_as = lambda t: chr_na.fix_text(t, known)  # noqa: E731
     if os.path.abspath(args.out_dir) == os.path.abspath(args.build_dir):
         raise SystemExit("--out-dir must be a new folder next to the build dir")
     if os.path.exists(args.out_dir):
@@ -910,7 +913,8 @@ def build(args) -> None:
                 n = line_ids.index(n)
             on_line = [k for k, w in enumerate(loc) if w["line"] == n]
             # The line must hold the task's LoC word (when it has one), or the numbering differs and the key could show it.
-            if loc_text is not None and not line_holds(loc_text, [loc[k]["text"] for k in on_line], equivalents, part_of_word=by_id):
+            if loc_text is not None and not line_holds(read_as(loc_text), [read_as(loc[k]["text"]) for k in on_line], equivalents,
+                                                       part_of_word=by_id):
                 raise SystemExit(f"{tid}: ALTO line {n} doesn't hold its LoC reading {loc_text!r}; is it the ALTO the set was built from?")
             if not on_line:
                 raise SystemExit(f"{tid}: ALTO line {n} has no words; is it the ALTO the set was built from?")

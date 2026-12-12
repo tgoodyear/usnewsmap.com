@@ -157,16 +157,19 @@ def best_pairs(a_words: list, b_words: list, equivalents: dict, min_similarity: 
     return out
 
 
-def pair_words(a_words: list, b_words: list, equivalents: dict, min_similarity: float, same_count: bool = False) -> tuple:
+def pair_words(a_words: list, b_words: list, equivalents: dict, min_similarity: float, same_count: bool = False,
+               every: bool = False) -> tuple:
     """([(index in a, b's word)], left out): the words of a that pair with a word of b and differ from it,
     and how many other words of a differ but have no partner alike enough. With `same_count`, a stretch of differing
-    words that has more words in one reading than in the other gives no pairs: one reading joined or split words there."""
+    words that has more words in one reading than in the other gives no pairs: one reading joined or split words there.
+    With `every`, the pairs are (index in a, index in b) and include the words that are the same."""
     fa = [fold(w, equivalents) for w in a_words]
     fb = [fold(w, equivalents) for w in b_words]
     sm = difflib.SequenceMatcher(None, fa, fb, autojunk=False)
     out, left = [], 0
     for op, i1, i2, j1, j2 in sm.get_opcodes():
         if op == "equal":
+            out.extend((i1 + t, j1 + t) for t in range(i2 - i1) if every)
             continue
         if same_count and i2 - i1 != j2 - j1:
             left += i2 - i1
@@ -175,7 +178,7 @@ def pair_words(a_words: list, b_words: list, equivalents: dict, min_similarity: 
         # only words in this unmatched span count as neighbours: a word that matched exactly isn't part of a split
         pairs = [(i, j) for i, j in pairs if not split_or_joined(fa[i1:i2], fb[j1:j2], i - i1, j - j1)]
         left += (i2 - i1) - len(pairs)
-        out.extend((i, b_words[j]) for i, j in pairs if fa[i] != fb[j])
+        out.extend((i, j) if every else (i, b_words[j]) for i, j in pairs if every or fa[i] != fb[j])
     return out, left
 
 
@@ -316,16 +319,13 @@ def main() -> None:
                 every = pairs
                 if a.same_word_count:
                     pairs, left = pair_words(a_words, b_words, equivalents, a.min_similarity, True)
-                # the word pairs as OCR read them, to find the ones the Ꮎ rule changed or made the same
-                as_read = pair_words(*read, equivalents, a.min_similarity)[0] if known is not None else []
-            if known is not None:
-                built = {k for k, _ in pairs}
-                for k, rb in as_read:
-                    ra, fa, fb = read[0][k], a_words[k], chr_na.fix_text(rb, known)
-                    if ra == rb or (ra == fa and rb == fb):
-                        continue
-                    na_same += fa == fb
-                    na_log.append({"id": f"{prefix}/{ln['id']}~{k}", "a": fa, "b": fb, "a_read": ra, "b_read": rb, "built": k in built})
+                # the word pairs as OCR read them, to find the ones the Ꮎ rule changed or made the same, and the pairs as
+                # the rule reads them (with b's word as OCR read it), which it can make alike enough to pair
+                as_read = []
+                if known is not None:
+                    as_read = dict(pair_words(*read, equivalents, a.min_similarity)[0])
+                    as_read.update((i, read[1][j]) for i, j in pair_words(a_words, b_words, equivalents, a.min_similarity, every=True)[0])
+                    as_read = sorted(as_read.items())
 
             def offered(found: list) -> list:
                 return [(k, wb) for k, wb in found
@@ -338,6 +338,14 @@ def main() -> None:
             stray += sum(stray_at(a_words[k]) or stray_at(wb) for k, wb in pairs)
             unpaired += left + len(pairs) - len(kept)
             pairs = kept
+            if known is not None:
+                built = {k for k, _ in pairs}
+                for k, rb in as_read:
+                    ra, fa, fb = read[0][k], a_words[k], chr_na.fix_text(rb, known)
+                    if ra == rb or (ra == fa and rb == fb):
+                        continue
+                    na_same += fa == fb
+                    na_log.append({"id": f"{prefix}/{ln['id']}~{k}", "a": fa, "b": fb, "a_read": ra, "b_read": rb, "built": k in built})
             if not pairs:
                 continue
             img = Image.open(os.path.join(a.images, ln["image"])).convert("L")
