@@ -28,7 +28,8 @@
 //!   100 km from the state's only gazetteer town of the name); the US gazetteer; the
 //!   median of LoC's `latlong` on records that list several cities (one
 //!   point for all of them, so a last resort); else the state's centroid
-//!   (precision `state`).
+//!   (precision `state`). A title's languages are its record's, unless
+//!   `catalog/overrides/title-languages.json` corrects them.
 //!
 //! Ordinals and place ids are stable: records already in the catalog keep
 //! them, new ones get the next free number, and nothing is ever removed
@@ -44,12 +45,14 @@ use usnm_store::ObjectStore;
 use crate::catalog::{Place, Title, PLACES, TITLES};
 
 mod geocode;
+mod languages;
 mod sync;
 
 pub use geocode::{
     build, geocode, place_overrides, GeocodeReport, PlaceOverride, CITY_SUFFIX_KM, DISAGREE_KM,
     FAR_KM,
 };
+pub use languages::{title_languages, TitleLanguages};
 pub use sync::{
     parse_item, record_lccns, sync, title_records, Pacing, SyncReport, TitleOverride,
     LOC_BLOCK_PAUSE, LOC_INTERVAL,
@@ -70,6 +73,11 @@ pub const PLACE_OVERRIDES: &str = include_str!("../../../catalog/overrides/place
 /// kept in git (`catalog/overrides/titles.json`) and compiled in like the
 /// place overrides.
 pub const TITLE_OVERRIDES: &str = include_str!("../../../catalog/overrides/titles.json");
+/// Titles whose LoC record lists the wrong languages, `[{added, languages,
+/// lccn, reason, ref, source}]` sorted by LCCN (with the audit fields of
+/// [`crate::audit`]), kept in git (`catalog/overrides/title-languages.json`,
+/// #2443) and compiled in like the place overrides.
+pub const TITLE_LANGUAGES: &str = include_str!("../../../catalog/overrides/title-languages.json");
 
 /// What `geocode` uses from a LoC title record.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

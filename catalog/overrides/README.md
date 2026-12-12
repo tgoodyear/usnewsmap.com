@@ -125,6 +125,34 @@ The change reaches the pages with the next full release, as any change to a
 published title's place does; incremental releases keep a published title in
 its one place until then.
 
+## Title languages
+
+`title-languages.json` gives the languages of a title whose LoC record lists
+the wrong ones, as MARC codes the catalog stores (`yid`, `eng`), in the order
+the record would list them. `geocode` gives the title these instead of its
+record's. Its pages are indexed, filtered and counted under them, except in
+a release with `--page-language`: there each page with text gets the
+languages detected from its words, chosen among the title's and English, so a
+page detected as English only is filtered and counted under English, not
+Yiddish. Entries must use an LCCN in the catalog's form (up to three lowercase
+letters, then eight or ten digits), sorted by `lccn`, with keys in
+alphabetical order:
+
+```json
+[
+  { "added": "2026-12-12", "languages": ["yid", "eng"], "lccn": "sn92063918", "reason": "What the record lists, what the text is.", "ref": 2443, "source": "Where that comes from." }
+]
+```
+
+Each code must be one of `usnm_core::names::LANGUAGES`, given once. `source`
+names what shows the text's languages: LoC's page records, a related title's
+record, a count of the text, a published history. `history` items can hold
+`languages`.
+
+The change reaches the catalog at the next `geocode`, and the pages with the
+next full release: incremental releases keep a published title's languages
+until then.
+
 ## Title overrides
 
 `titles.json` is for a title whose pages ship under an LCCN that has no

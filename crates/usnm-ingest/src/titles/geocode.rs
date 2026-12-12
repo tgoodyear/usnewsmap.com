@@ -499,6 +499,7 @@ pub fn build(
     geo: &Geo,
 ) -> anyhow::Result<(Catalog, GeocodeReport)> {
     let mut report = GeocodeReport::default();
+    let title_languages = super::languages::compiled()?;
     let derived: Vec<Derived> = raw
         .values()
         .flat_map(|r| {
@@ -935,7 +936,8 @@ pub fn build(
                 extra.insert("last_year".into(), Value::from(y));
             }
         }
-        // Two of LoC's names can be one language (navaho, navajo): one code each.
+        // Two of LoC's names can be one language (navaho, navajo): one code
+        // each.
         let mut languages: Vec<String> = Vec::new();
         for code in d.raw.languages.iter().map(|l| language_code(l)) {
             if !languages.contains(&code) {
@@ -971,6 +973,15 @@ pub fn build(
                     },
                 );
             }
+        }
+    }
+    // A title whose record lists the wrong languages takes those of
+    // catalog/overrides/title-languages.json instead (#2443). This runs on
+    // every title in the catalog, so one kept without a fresh record in the
+    // cache is corrected too.
+    for (lccn, codes) in title_languages {
+        if let Some(t) = by_lccn.get_mut(lccn) {
+            t.languages = codes.clone();
         }
     }
     let referenced: HashSet<&str> = by_lccn.values().map(|t| t.place_id.as_str()).collect();
@@ -1251,6 +1262,33 @@ mod tests {
         let r = BTreeMap::from([(t.lccn.clone(), t)]);
         let (c, _) = build(&r, vec![], vec![], &[], geo()).unwrap();
         assert_eq!(c.title("sn92024097").unwrap().languages, ["nav", "eng"]);
+    }
+
+    #[test]
+    fn a_title_languages_override_replaces_the_records_languages() {
+        // The Rhode Island Israelite's record lists Hebrew and English; its
+        // text is Yiddish with some English (#2443).
+        let mut t = raw(
+            "sn92063918",
+            "Rhode Island Israelite (Providence, R.I.) 1894-1895",
+            &["providence"],
+            &["rhode island"],
+            Some([41.82, -71.41]),
+        );
+        t.languages = vec!["hebrew".into(), "english".into()];
+        let r = BTreeMap::from([(t.lccn.clone(), t)]);
+        let (c, _) = build(&r, vec![], vec![], &[], geo()).unwrap();
+        let first = c.title("sn92063918").unwrap().clone();
+        assert_eq!(first.languages, ["yid", "eng"]);
+        // A title already in the catalog under the record's languages takes
+        // the override's on the next build too.
+        let mut stale = first;
+        stale.languages = vec!["heb".into(), "eng".into()];
+        let (c, _) = build(&r, vec![stale.clone()], c.places.clone(), &[], geo()).unwrap();
+        assert_eq!(c.title("sn92063918").unwrap().languages, ["yid", "eng"]);
+        // So does one whose record is missing from the cache.
+        let (c, _) = build(&BTreeMap::new(), vec![stale], c.places.clone(), &[], geo()).unwrap();
+        assert_eq!(c.title("sn92063918").unwrap().languages, ["yid", "eng"]);
     }
 
     #[test]
