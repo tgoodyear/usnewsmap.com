@@ -213,10 +213,8 @@ def read_journals(root, budget=SNAPSHOT_BUDGET, attempts=None, pause=SNAPSHOT_PA
                 raise
             if attempt >= SNAPSHOT_ATTEMPTS and left <= 0:
                 raise
-            wait = min(pause * attempt, SNAPSHOT_PAUSE_MAX)
-            if attempt >= SNAPSHOT_ATTEMPTS:
-                wait = min(wait, left)
-            sleep(wait)
+            # The minimum rounds run even with the budget spent, but without a pause past it.
+            sleep(max(0.0, min(pause * attempt, SNAPSHOT_PAUSE_MAX, left)))
 
 
 def main(argv=None):

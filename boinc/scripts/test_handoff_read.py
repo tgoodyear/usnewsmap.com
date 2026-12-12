@@ -196,7 +196,16 @@ class HelperTests(unittest.TestCase):
         with patch.object(read, "read_with_stat", never_settles), \
                 self.assertRaisesRegex(read.ChangedError, "changed during read"):
             read.read_journals(self.root, budget=0, sleep=sleep, clock=lambda: now[0])
-        self.assertEqual(len(sleeps), read.SNAPSHOT_ATTEMPTS - 1)
+        self.assertEqual(sleeps, [0.0] * (read.SNAPSHOT_ATTEMPTS - 1))
+
+        # A slow first round that spends the budget cuts the pauses after it to nothing too.
+        sleeps.clear()
+        now[0] = 0.0
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=0.75, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(sleeps[0], 0.0)
+        self.assertEqual(sleeps, [0.0] * (read.SNAPSHOT_ATTEMPTS - 1))
 
     def test_settle_secs_is_bounded_and_reaches_the_read(self):
         journal(self.root)
