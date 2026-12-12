@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use usnm_core::ocr_engine::Digest;
 pub use usnm_ocr_contract::routing::{EngineKind, EngineRoute};
 
+mod column_cut;
 mod sandbox;
 mod tesseract;
 
@@ -900,6 +901,7 @@ mod tests {
             dpi: 300,
             threads: 2,
             timeout: Duration::from_secs(120),
+            column_cut: false,
         };
         assert_eq!(
             tess.execution_config(),
@@ -921,6 +923,107 @@ mod tests {
         assert_eq!(config["limits"]["memory_mib"], Limits::default().memory_mib);
         assert_eq!(config["runtime"], "podman");
         assert!(!config.to_string().contains("private-"));
+        // The column cut shows only when it's on.
+        assert!(config.get("column_cut").is_none());
+        assert_eq!(
+            tess.with_column_cut(true).execution_config()["column_cut"],
+            true
+        );
+    }
+
+    /// With the column cut on, Tesseract reads each strip with the page's
+    /// own arguments, and the strips make one page in page pixels; off, the
+    /// page is read whole as before.
+    #[tokio::test]
+    async fn the_column_cut_reads_each_strip_and_merges_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        // Two columns of text-like ink, the gutter between them near x 500
+        // (and a grey pixel to put the threshold above the ink).
+        let page = image::GrayImage::from_fn(1000, 1000, |x, y| {
+            let column = (60..480).contains(&x) || (520..940).contains(&x);
+            let ink = column && (y % 20) < 10 && (x % 7) < 4;
+            image::Luma([if (x, y) == (0, 0) {
+                1
+            } else if ink {
+                0
+            } else {
+                255
+            }])
+        });
+        let image = dir.path().join("scan.png");
+        page.save(&image).unwrap();
+        // Writes its output base name as the page's one word, at x 60.
+        let log = dir.path().join("args");
+        let script = dir.path().join("tesseract");
+        usnm_test_support::write_executable(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$@" >> '{}'
+printf '%s text\n\f' "$2" > "$2.txt"
+cat > "$2.xml" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><MeasurementUnit>pixel</MeasurementUnit></Description><Layout><Page ID="page_0" WIDTH="500" HEIGHT="1000"><PrintSpace HPOS="0" VPOS="0" WIDTH="500" HEIGHT="1000"><TextBlock ID="block_0" HPOS="60" VPOS="0" WIDTH="400" HEIGHT="20"><TextLine ID="line_0" HPOS="60" VPOS="0" WIDTH="400" HEIGHT="20"><String ID="string_0" HPOS="60" VPOS="0" WIDTH="400" HEIGHT="20" CONTENT="$2"/></TextLine></TextBlock></PrintSpace></Page></Layout></alto>
+EOF
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        let t = Tesseract {
+            catalog: usnm_ocr_route::ENGINES.clone(),
+            runner: Runner::Host(script),
+            sandbox: None,
+            version: "5.5.0".into(),
+            installed: ["eng".to_owned()].into(),
+            psm: 3,
+            dpi: 300,
+            threads: 1,
+            timeout: Duration::from_secs(30),
+            column_cut: false,
+        };
+        let options = |o: &EngineOutput| -> serde_json::Value {
+            serde_json::from_str(&o.read.options_json).unwrap()
+        };
+        let whole = t.ocr(&image, "eng", &work).await.unwrap();
+        assert_eq!(whole.text, "page text\n\x0c");
+        assert_eq!(options(&whole), serde_json::json!({"dpi": 300, "psm": 3}));
+
+        let cut = t
+            .with_column_cut(true)
+            .ocr(&image, "eng", &work)
+            .await
+            .unwrap();
+        assert_eq!(cut.text, "strip-0 text\n\nstrip-1 text\n\x0c");
+        assert_eq!(cut.engine, whole.engine);
+        assert_eq!(
+            options(&cut),
+            serde_json::json!({"column_cut": "501", "dpi": 300, "psm": 3})
+        );
+        let merged = usnm_alto::parse(&cut.alto, &usnm_alto::ParseOptions::default()).unwrap();
+        assert_eq!((merged.width, merged.height), (1000.0, 1000.0));
+        let words: Vec<(f64, &str)> = merged
+            .blocks
+            .iter()
+            .flat_map(|b| &b.lines)
+            .flat_map(|l| &l.words)
+            .map(|w| (w.rect.x0, w.text.as_str()))
+            .collect();
+        assert_eq!(words, [(60.0, "strip-0"), (561.0, "strip-1")]);
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "input.png page -l eng --psm 3 --dpi 300 txt alto",
+                "strip-0.png strip-0 -l eng --psm 3 --dpi 300 txt alto",
+                "strip-1.png strip-1 -l eng --psm 3 --dpi 300 txt alto",
+            ]
+        );
+        // The strips' images don't stay in the scratch directory.
+        assert!(!work.join("strip-0.png").exists());
+        assert!(!work.join("strip-1.png").exists());
     }
 
     #[test]
@@ -944,6 +1047,7 @@ mod tests {
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1200),
+            column_cut: false,
         };
         assert!(!tess.can_read("jpn"));
         assert!(tess.engine_for("jpn").is_none());
@@ -1023,6 +1127,7 @@ mod tests {
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(600),
+            column_cut: false,
         };
         assert_eq!(tesseract.models(), ["deu", "eng", "frak2021"]);
         let routes = tesseract.routes();
@@ -1168,6 +1273,7 @@ candidates = [{engine="tesseract-5.5", profile="eng"}]
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1),
+            column_cut: false,
         };
         let tag = t.tag("frak2021").unwrap().to_string();
         let want = models_digest(MODELS_LOCK, "frak2021").unwrap();
@@ -1205,6 +1311,7 @@ candidates = [{engine="tesseract-5.5", profile="eng"}]
             dpi: 300,
             threads: 1,
             timeout: Duration::from_secs(1),
+            column_cut: false,
         };
         let scratch_error = |r: Result<EngineOutput, EngineError>| match r {
             Err(EngineError::Failed(e)) => {
