@@ -85,7 +85,7 @@ use crate::telemetry::Metrics;
 
 mod batch_route;
 pub mod bucket;
-mod fetch;
+pub(crate) mod fetch;
 pub mod global;
 pub mod mirror;
 mod pacer;

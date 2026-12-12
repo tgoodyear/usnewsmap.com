@@ -359,6 +359,25 @@ impl GlobalPacer {
         self.locked(|s| s.reserve(now_ms(), not_before_ms, normal, slow))
     }
 
+    /// Reserve the next slot only if it comes by `deadline_ms`, checked under
+    /// the same lock as the reservation. `Ok(Ok((at, generation)))` when
+    /// reserved; `Ok(Err(free_at))` when the next slot is later, with no slot
+    /// taken.
+    pub fn reserve_by(&self, deadline_ms: u64) -> std::io::Result<Result<(u64, u64), u64>> {
+        let (normal, slow) = (self.normal, self.slow);
+        self.locked(|s| {
+            let now = now_ms();
+            let free_at = s.next_ms.max(now).max(s.hold_until_ms);
+            // A slot free now is never refused, so a deadline the clock
+            // has just passed (no wait at all) still takes an idle budget.
+            if free_at > deadline_ms && free_at > now {
+                Err(free_at)
+            } else {
+                Ok(s.reserve(now, 0, normal, slow))
+            }
+        })
+    }
+
     #[cfg(test)]
     fn reserve(&self) -> std::io::Result<u64> {
         self.reserve_at(0).map(|(at, _)| at)
