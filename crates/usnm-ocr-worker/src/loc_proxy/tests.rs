@@ -173,7 +173,7 @@ async fn other_hosts_are_refused() {
 
 #[test]
 fn nets_match_their_range() {
-    let n: Net = "10.20.0.0/16".parse().unwrap();
-    assert!(n.contains(&"10.20.3.4".parse().unwrap()));
-    assert!(!n.contains(&"10.21.0.1".parse().unwrap()));
+    let n: Net = "198.51.0.0/16".parse().unwrap();
+    assert!(n.contains(&"198.51.100.4".parse().unwrap()));
+    assert!(!n.contains(&"198.52.0.1".parse().unwrap()));
 }
