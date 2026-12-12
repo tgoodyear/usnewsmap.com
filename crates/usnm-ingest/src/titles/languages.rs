@@ -160,7 +160,10 @@ mod tests {
         // Not an LCCN, a digit short, a letter too many, upper case.
         for lccn in ["not an lccn", "sn9206391", "snab92063918", "SN92063918"] {
             let err = one(entry(lccn, r#"["eng"]"#)).unwrap_err();
-            assert!(format!("{err:#}").contains("not a valid LCCN"), "{lccn}: {err:#}");
+            assert!(
+                format!("{err:#}").contains("not a valid LCCN"),
+                "{lccn}: {err:#}"
+            );
         }
         for lccn in ["46032385", "sn2001063133"] {
             assert!(one(entry(lccn, r#"["eng"]"#)).is_ok(), "{lccn}");
