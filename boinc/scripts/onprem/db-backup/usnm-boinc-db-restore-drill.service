@@ -1,5 +1,6 @@
-# The monthly restore drill (restore-drill.sh) on pve-big: restores the newest R2 dump and its
-# binlogs into a scratch CT, compares row counts with the replica, and destroys the CT.
+# The monthly restore drill (restore-drill.sh) on the replica CT's node: restores the newest
+# R2 dump and its binlogs into a scratch CT, compares row counts with the replica, and destroys
+# the CT.
 # docs/boinc/server/db-backup.md installs it.
 [Unit]
 Description=usnewsmap BOINC MySQL: monthly restore drill from R2

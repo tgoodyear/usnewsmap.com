@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The monthly restore drill for the BOINC MySQL backups (docs/boinc/server/db-backup.md). Run as
-# root on a Proxmox host (pve-big), by usnm-boinc-db-restore-drill.timer or by hand:
+# root on the Proxmox node that holds the replica CT (--compare-ct), by
+# usnm-boinc-db-restore-drill.timer or by hand:
 #
 #   restore-drill.sh --r2-env FILE [--ctid 9237] [--storage local-lvm] [--bridge vmbr0]
 #     [--template local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst]
