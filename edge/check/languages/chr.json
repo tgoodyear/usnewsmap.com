@@ -131,6 +131,9 @@
     ]
   ],
   "intro": "These words come from the Cherokee Phoenix (1828–1834), often called the first Native American newspaper, printed in Sequoyah's syllabary. The small pictures under a highlighted letter show how this paper printed it.",
+  "key_notes": {
+    "Ꮎ": "this paper prints it G-shaped at the start of a word"
+  },
   "labels": {
     "Ꭰ": "a",
     "Ꭱ": "e",

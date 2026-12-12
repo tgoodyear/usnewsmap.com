@@ -28,7 +28,9 @@ An instance (one printed letter) qualifies only when
     guess. Each ligature of two or more letters is instead its own glyph, labelled with its letters ("ct"): the letters'
     boxes joined, held to the same checks and levels as a single letter, and left out of the key (never drawn in the
     typeface) when no print of it passes;
-  * its label is in the language's `glyphs` list (else `labels`, else `examples`).
+  * its label is in the language's `glyphs` list (else `labels`, else `examples`). For the Cherokee sets (chr_na.py) the
+    first letter of an agreed word that the word-initial Ꮎ rule changes (both readers read ᏀᏍᎩ, the vocabulary has ᎾᏍᎩ)
+    is labelled Ꮎ, not the letter read, since that is the G-shaped Ꮎ this paper prints at the start of a word.
 Among the qualifying instances of a glyph at a level, the first --per-glyph by sha256(seed:glyph:page:word:char) are taken.
 
 Then the quality checks (off with --no-quality-checks). Up to 20 candidates per glyph from the page and 10 from each
@@ -87,6 +89,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # `python3 -I` leaves the script directory off the path
+import chr_na  # noqa: E402
 import en_pick  # noqa: E402
 
 LEVELS = ("page", "issue", "title", "font")
@@ -296,8 +299,9 @@ def ligature_glyphs(cfg: dict) -> list:
 
 
 def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set, equivalents: dict,
-              min_iou: float, min_conf: float, band: tuple = (0.75, 1.35), ligatures=()) -> list:
-    """The page's qualifying printed letters: {g, page, word, char, box, line_box, conf}."""
+              min_iou: float, min_conf: float, band: tuple = (0.75, 1.35), ligatures=(), relabel=None) -> list:
+    """The page's qualifying printed letters: {g, page, word, char, box, line_box, conf}. `relabel(word)`, when given,
+    is the agreed word as it should be read (chr_na.fix_word) or None: a changed first letter takes the new label."""
     alto_x, tess_x = excluded_lines(loc, tess, task_words)
     body = body_lines(tess, band)
     out = []
@@ -311,6 +315,10 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         runs = tied_runs(tw["chars"], ligatures, equivalents)
         tied = {k + i for k, lig in runs for i in range(len(lig))}
         taken = set()
+        fixed = relabel(b) if relabel else None
+        first = next((c for c, ch in enumerate(tw["chars"]) if normalise(ch["text"], equivalents)), None)
+        if not fixed or first is None or normalise(tw["chars"][first]["text"], equivalents) != b[0]:
+            first = None
         raw = [unicodedata.normalize("NFC", ch["text"]) for ch in tw["chars"]]
         exact = lambda r: "".join(raw[r[0]:r[0] + len(r[1])]) == r[1]  # noqa: E731
         for k, lig in sorted(runs, key=lambda r: (-len(r[1]), not exact(r), r[0])):
@@ -334,7 +342,7 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         for c, ch in enumerate(tw["chars"]):
             if c in tied:
                 continue
-            g = unicodedata.normalize("NFC", ch["text"])
+            g = fixed[0] if c == first else unicodedata.normalize("NFC", ch["text"])
             x0, y0, x1, y1 = ch["box"]
             if g not in glyphs or ch["conf"] < min_conf or x1 - x0 < 2 or y1 - y0 < 3:
                 continue
@@ -844,6 +852,10 @@ def build(args) -> None:
     equivalents = cfg.get("equivalents") or {}
     font = cfg.get("glyph_font")
     tasks = read_jsonl(os.path.join(args.build_dir, "tasks.jsonl"))
+    relabel = None
+    if tasks and chr_na.applies(tasks[0]["lang"]):
+        known = chr_na.load(args.wordlist)
+        relabel = lambda w: chr_na.fix_word(w, known)  # noqa: E731
     if os.path.abspath(args.out_dir) == os.path.abspath(args.build_dir):
         raise SystemExit("--out-dir must be a new folder next to the build dir")
     if os.path.exists(args.out_dir):
@@ -907,7 +919,8 @@ def build(args) -> None:
         if bad:
             raise SystemExit(f"{page}: task words {bad} are not in its ALTO ({len(loc)} words); is it the ALTO the set was built from?")
         found = instances(page, loc, tess, task_words.get(page, []), gset, equivalents, args.min_iou, args.min_conf,
-                          (args.min_line_height, args.max_line_height), cfg.get("glyph_ligatures") or ())
+                          (args.min_line_height, args.max_line_height), cfg.get("glyph_ligatures") or (), relabel)
+        stats["relabelled_na"] += sum(x["g"] == chr_na.NA and tess[x["word"]]["chars"][x["char"]]["text"] != chr_na.NA for x in found)
         by = {}
         for x in found:
             by.setdefault(x["g"], []).append(x)
@@ -1025,6 +1038,7 @@ def main(argv=None) -> None:
                     help="build: a task without private.loc_word names its LoC line in its id (<doc>_l<line>~<word>, the line-based "
                          "sets); its line is left out, and the build stops unless that line holds the task's LoC reading")
     ap.add_argument("--font-only", action="store_true", help="draw every glyph in the language's glyph_font, with no crops")
+    ap.add_argument("--wordlist", help="build, Cherokee sets: the attested vocabulary for chr_na.py (default: the repository's chr-attested.txt)")
     ap.add_argument("--seed", default="letter-key")
     ap.add_argument("--per-glyph", type=int, default=3)
     ap.add_argument("--min-conf", type=float, default=90.0)

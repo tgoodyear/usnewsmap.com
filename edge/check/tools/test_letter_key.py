@@ -467,5 +467,24 @@ class Build(unittest.TestCase):
                 lk.main(["--pages", pages, "--hocr-dir", hocr, "--build-dir", bd, "--out-dir", os.path.join(d, "x"), "--language-config", cfg])
 
 
+class WordInitialNa(unittest.TestCase):
+    """Cherokee: both readers read a G-shaped Ꮎ as Ꮐ, and the key labels that crop Ꮎ (chr_na.py)."""
+
+    def test_first_letter_of_a_corrected_word_is_labelled_na(self):
+        import chr_na
+        known = frozenset({"ᎾᏍᎩ"})
+        loc = [loc_word("ᏀᏍᎩ", 0, 0, 0), loc_word("ᏀᏍᎨ", 50, 0, 0), loc_word("ᎾᏍᎩ", 100, 0, 0)]
+        tess = [tess_word("ᏀᏍᎩ", 0, 0, 0), tess_word("ᏀᏍᎨ", 50, 0, 0), tess_word("ᎾᏍᎩ", 100, 0, 0)]
+        glyphs = set("ᎾᏀᏍᎩᎨ")
+        got = lambda relabel: sorted((x["word"], x["char"], x["g"]) for x in lk.instances(  # noqa: E731
+            "p", loc, tess, [], glyphs, {}, 0.5, 90, relabel=relabel))
+        plain = got(None)
+        self.assertIn((0, 0, "Ꮐ"), plain)
+        fixed = got(lambda w: chr_na.fix_word(w, known))
+        self.assertIn((0, 0, "Ꮎ"), fixed)  # ᏀᏍᎩ is ᎾᏍᎩ: its first letter shows under Ꮎ
+        self.assertIn((1, 0, "Ꮐ"), fixed)  # ᏀᏍᎨ is no Ꮎ word: left as read
+        self.assertEqual([x for x in fixed if x[:2] != (0, 0)], [x for x in plain if x[:2] != (0, 0)])
+
+
 if __name__ == "__main__":
     unittest.main()

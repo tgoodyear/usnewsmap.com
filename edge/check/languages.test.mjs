@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 
 const dir = new URL("./languages/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "title", "unit"]);
+const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "title", "unit"]);
 // The period typefaces public/style.css bundles for letter keys, and public/app.js accepts in a key (KEY_FONTS there).
 const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English", "Noto Sans Cherokee"];
 const strings = (obj) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === "string" && v);
@@ -26,7 +26,11 @@ for (const file of files) {
     assert.ok(!("examples" in cfg), "examples are built by from_tap_data.py, not written here");
     for (const key of ["name", "title", "intro"]) assert.ok(typeof cfg[key] === "string" && cfg[key].trim(), `${key} is required`);
     if ("dir" in cfg) assert.equal(cfg.dir, "rtl");
-    for (const key of ["notes", "equivalents", "labels", "marks"]) if (key in cfg) assert.ok(strings(cfg[key]), `${key} maps letters to text`);
+    for (const key of ["notes", "key_notes", "equivalents", "labels", "marks"]) if (key in cfg) assert.ok(strings(cfg[key]), `${key} maps letters to text`);
+    // a key note is a short caption under one letter of the letter key and guide: plain text, no em dash
+    for (const [g, note] of Object.entries(cfg.key_notes || {})) {
+      assert.ok(note.length <= 60 && !note.includes("\u2014"), `the key note of ${g} is short, with no em dash`);
+    }
     // a mark is one combining character, named by a short plain word or two
     for (const [mark, name] of Object.entries(cfg.marks || {})) {
       assert.equal(mark.length, 1, `marks key ${JSON.stringify(mark)} is one character`);
@@ -100,7 +104,7 @@ for (const file of files) {
     const sorted = (v) => (v && typeof v === "object" && !Array.isArray(v)
       ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v);
     assert.deepEqual(Object.keys(cfg), Object.keys(sorted(cfg)), "top-level keys are sorted");
-    for (const key of ["notes", "equivalents", "labels", "marks"]) if (key in cfg) assert.deepEqual(Object.keys(cfg[key]), Object.keys(cfg[key]).slice().sort(), `${key} keys are sorted`);
+    for (const key of ["notes", "key_notes", "equivalents", "labels", "marks"]) if (key in cfg) assert.deepEqual(Object.keys(cfg[key]), Object.keys(cfg[key]).slice().sort(), `${key} keys are sorted`);
   });
 }
 
@@ -142,4 +146,12 @@ test("the three Cherokee files carry the same letter names, one for each syllaba
   for (const [letter, name] of Object.entries(chr)) assert.match(name, /^[a-z]{1,3}$/, `the name of ${letter} is a syllable`);
   assert.equal(new Set(Object.values(chr)).size, 86, "no two letters share a name");
   // tools/test_cherokee_labels.py checks the names against the Unicode character names
+});
+
+test("the three Cherokee files caption Ꮎ in the letter key as G-shaped at the start of a word, and the page shows key_notes", () => {
+  const notes = ["chr", "chr-lines", "chr-rare"].map((c) => JSON.parse(readFileSync(new URL(`${c}.json`, dir), "utf8")).key_notes);
+  for (const n of notes) assert.deepEqual(n, notes[0]);
+  assert.match(notes[0]["Ꮎ"], /G-shaped at the start of a word/);
+  const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
+  assert.match(app, /fontCfg\.key_notes\[g\]/, "letterLists reads key_notes for each letter");
 });

@@ -18,6 +18,11 @@ with no letter in common (specks, picture texture).
 A line row with `"merged_line": true` is left out and counted: the line tools (phoenix_lines.py, yiddish_lines.py,
 serbian_lines.py) already drop merged lines (merged_lines.py, #1978), so this only guards a hand-made lines file.
 
+For the Cherokee sets (chr, chr-lines, chr-rare) both readings first get the Phoenix's word-initial Ꮎ (chr_na.py, with
+--wordlist): a word OCR read with Ꮐ, Ꮹ, Ꮳ or Ᏻ first that is not in the vocabulary, and is a vocabulary word with Ꮎ first,
+is read with Ꮎ. A word whose readings are then the same makes no task; the summary counts those, and OUT_DIR/chr-na.jsonl
+lists every word the rule changed, with the readings as OCR gave them (`a_read`, `b_read`) and whether it was built.
+
 A line's own `a_is` and `b_is` replace --a-is and --b-is, for sets whose readings come from different sources.
 
 A word clip is the line image's full height. With --clip-band (the Cherokee sets, #2122's rule in line_clip.py) a clip whose
@@ -65,6 +70,7 @@ import sys
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # `python3 -I` leaves the script directory off the path
+import chr_na  # noqa: E402
 import line_clip  # noqa: E402
 BUILD_ONLY = ("drop_examples", "glyph_ligatures", "glyphs", "min_examples")
 BIDI_CONTROLS = dict.fromkeys(map(ord, "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"))
@@ -258,6 +264,8 @@ def main() -> None:
     ap.add_argument("--clip-gap-max", type=float, default=line_clip.GAP_MAX,
                     help="widen at most this many median word heights past the word's box on a side")
     ap.add_argument("--clip-gap-suffix", default="_g", help="added to the word clip key of a widened clip")
+    ap.add_argument("--wordlist", help="the attested Cherokee vocabulary for chr_na.py (default: the repository's "
+                    "ocr/ja-ocr/wordlists/chr-attested.txt); read only for the Cherokee sets")
     ap.add_argument("--same-word-count", action="store_true", help="leave out a differing pair when the stretch of differing "
                     "words it is in has more words in one reading than in the other (one reading joined or split words there); "
                     "for control sets, whose reference must be the right answer for the crop shown")
@@ -277,7 +285,9 @@ def main() -> None:
     os.makedirs(os.path.join(root, prefix, "lines"), exist_ok=True)
     os.makedirs(os.path.join(root, prefix, "words"), exist_ok=True)
 
-    lines = tasks = unpaired = merged = clipped = widened = stray = uneven = 0
+    lines = tasks = unpaired = merged = clipped = widened = stray = uneven = na_same = 0
+    known = chr_na.load(a.wordlist) if chr_na.applies(a.lang) else None
+    na_log = []
     with open(a.lines, encoding="utf-8") as src, open(os.path.join(a.out_dir, "tasks.jsonl"), "w", encoding="utf-8") as out:
         for raw in src:
             if not raw.strip():
@@ -289,6 +299,10 @@ def main() -> None:
             lines += 1
             a_words = [clean(w["text"]) for w in ln["a_words"]]
             b_words = clean(ln["b"]).split()
+            read = (a_words, b_words)
+            if known is not None:
+                a_words = [chr_na.fix_text(w, known) for w in read[0]]
+                b_words = [chr_na.fix_text(w, known) for w in read[1]]
             if "words" in ln:
                 # The line says which words differ (the Cherokee sets build a and b from one word list, changing
                 # only those), so pair them by position: aligning would re-pair repeated words and shift the ids.
@@ -296,11 +310,22 @@ def main() -> None:
                     raise SystemExit(f"{ln['id']}: `words` needs readings of equal length")
                 pairs = every = [(k, b_words[k]) for k in ln["words"] if a_words[k] != b_words[k]]
                 left = 0
+                as_read = [(k, read[1][k]) for k in ln["words"]]
             else:
                 pairs, left = pair_words(a_words, b_words, equivalents, a.min_similarity)
                 every = pairs
                 if a.same_word_count:
                     pairs, left = pair_words(a_words, b_words, equivalents, a.min_similarity, True)
+                # the word pairs as OCR read them, to find the ones the Ꮎ rule changed or made the same
+                as_read = pair_words(*read, equivalents, a.min_similarity)[0] if known is not None else []
+            if known is not None:
+                built = {k for k, _ in pairs}
+                for k, rb in as_read:
+                    ra, fa, fb = read[0][k], a_words[k], chr_na.fix_text(rb, known)
+                    if ra == rb or (ra == fa and rb == fb):
+                        continue
+                    na_same += fa == fb
+                    na_log.append({"id": f"{prefix}/{ln['id']}~{k}", "a": fa, "b": fb, "a_read": ra, "b_read": rb, "built": k in built})
 
             def offered(found: list) -> list:
                 return [(k, wb) for k, wb in found
@@ -368,6 +393,10 @@ def main() -> None:
     with open(os.path.join(a.out_dir, "language.json"), "w", encoding="utf-8") as f:
         json.dump(language, f, ensure_ascii=False, indent=1)
     print(f"{lines} lines, {tasks} tasks, {unpaired} words of reading a left out (no partner alike enough, or no letters)")
+    if known is not None:
+        with open(os.path.join(a.out_dir, "chr-na.jsonl"), "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in na_log)
+        print(f"{len(na_log)} words read with a word-initial Ꮎ (chr_na.py), {na_same} of them left out: the readings were then the same")
     if stray:
         print(f"{stray} of them with an @ touching a letter in a reading (plainly wrong, never offered)")
     if merged:

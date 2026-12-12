@@ -126,6 +126,9 @@
     ]
   ],
   "intro": "These lines come from the Cherokee Phoenix (1828–1834), printed in Sequoyah's syllabary. Two machine readings disagree on one word in each line: the Library of Congress's OCR and a reader we trained on this paper's type. Your answers tell us whether the new reader is better. The small pictures under a highlighted letter show how this paper printed it.",
+  "key_notes": {
+    "Ꮎ": "this paper prints it G-shaped at the start of a word"
+  },
   "labels": {
     "Ꭰ": "a",
     "Ꭱ": "e",
