@@ -5611,11 +5611,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # A first attempt exported again under the id of a run the history archive holds published
     # (archived_published_run): BOINC keeps its finished workunit, so it is never submitted, and
     # the server has nothing of it to collect. Settled, in memory only, like elsewhere_held.
+    # Another plan's too: the global backlog counts every plan's unsettled journals.
     archived_runs = {}
 
     def archived_run(record):
         job_id = record["job"]["id"]
-        if (archive_dir is None or record.get("plan") != config["plan"] or record.get("stage") != "reserved"
+        if (archive_dir is None or record.get("stage") != "reserved"
                 or record.get("retry") or record.get("held") or job_id not in existing_jobs
                 or job_id in pending_jobs or job_id in server):
             return None

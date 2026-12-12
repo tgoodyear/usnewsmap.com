@@ -887,6 +887,25 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[1]], self.fake.actions)
         self.assertEqual(self.fake.rows[0]["stage"], "reserved")
         self.assertNotIn("archived_run", self.fake.rows[0])
+        # Another plan's journal of the same kind is settled too: the global backlog counts every
+        # plan's unsettled journals, and this one is no work.
+        other = record("sn87654321/1900-01-01/ed-1/seq-1", 99)
+        other["plan"] = "batch-other"
+        other_id = other["job"]["id"]
+        other_journal = run / "handoff" / "dispatch" / "jobs" / other_id / "record.json"
+        other_journal.parent.mkdir(parents=True)
+        base_fake, base_state = copy.deepcopy(self.fake), copy.deepcopy(self.state)
+        base_fake.rows.append(other)
+        base_fake.extra_existing = {job_id, other_id}
+        pending = {}
+        for archived in (False, True):
+            if archived:
+                other_journal.write_text(json.dumps({**other, "stage": "published"}))
+            fake, state = copy.deepcopy(base_fake), copy.deepcopy(base_state)
+            with contextlib.redirect_stderr(io.StringIO()):
+                pending[archived] = batch.tick(self.config, state, fake, lambda: None, NOW,
+                                               archive_dir=archive)["global_pending"]
+        self.assertEqual(pending[False] - pending[True], 1, pending)
         # Settled, so its claim isn't renewed: a copy of its message back after the lease is
         # deleted by the claim step, not claimed again by another plan.
         self.assertEqual(batch.settled_messages([self.fake.rows[0]]), {})
