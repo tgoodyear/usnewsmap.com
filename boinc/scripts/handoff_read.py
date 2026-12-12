@@ -3,7 +3,7 @@
 host. onprem-step.sh runs these for `--target handoff --step read-object|read-journals`.
 
     handoff_read.py --root DIR read-object --object scheduler/inventory.json [--optional]
-    handoff_read.py --root DIR [--max-journals N] [--settle-secs S] read-journals
+    handoff_read.py --root DIR [--max-journals N] [--settle-secs S] [--plan NAME] read-journals
 
 read-object prints the JSON document (at most 16 MiB), or `null` when --optional and it is absent.
 --max-journals (10,000 by default, at most 150,000) is the most journals read-journals reads; a
@@ -14,6 +14,10 @@ dispatch/jobs/<64 hex>/record.json, listed and checked again after reading. A ro
 changed reads again only the journals that are new or no longer the file read before, round after
 round for up to --settle-secs (60 by default, and never fewer than 6 rounds), then refused, so
 thousands of journals settle while other plans' collects rewrite a few.
+--plan names the plan that reads (PLAN_SCOPE): from the SNAPSHOT_ATTEMPTS-th round on, a journal
+of another named plan that is added or rewritten during the round is taken as it was read, and
+the output then carries "tolerated": <count>. A journal of the reading plan, or of no plan, must
+still be quiet.
 """
 
 import argparse
@@ -43,6 +47,14 @@ SNAPSHOT_BUDGET = 60.0
 SNAPSHOT_BUDGET_CEILING = 600.0
 SNAPSHOT_PAUSE = 0.25
 SNAPSHOT_PAUSE_MAX = 2.0
+# From this round on, a read for a plan takes other plans' moving journals as they were read
+# (--plan). One plan's long collect (2,666 s on 12 Dec 2026, catching up after an outage) rewrote
+# journals through the whole 60 s budget, and every other plan's read failed. The controller's
+# REST read has tolerated the same since #2051: a plan's own journals change only in its own
+# tick, and under the admission lock no other plan claims, exports or submits, so another plan's
+# journal taken as it stood a moment ago can only keep a cap fuller than it is.
+TOLERATE_FROM = SNAPSHOT_ATTEMPTS
+PLAN = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 OBJECT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
 JOB = re.compile(r"[0-9a-f]{64}")
 
@@ -175,14 +187,24 @@ def read_journal(root, name):
     return {"identity": identity(info), "sha256": hashlib.sha256(data).hexdigest(), "record": record}
 
 
-def snapshot_round(root, held):
+def foreign(record, plan):
+    """Whether a journal belongs to another named plan than `plan`; one with no plan never does."""
+    owner = record.get("plan") if isinstance(record, dict) else None
+    return plan is not None and isinstance(owner, str) and PLAN.fullmatch(owner) is not None and owner != plan
+
+
+def snapshot_round(root, held, plan=None, tolerate=False):
     """One round over the journals: list them, read each that is new or no longer the file held
     from an earlier round, then list again and check every one is still the file read. Raises
     ChangedError when a journal was added or rewritten; `held` keeps what was read for the next
     round. A journal removed meanwhile is left out instead: removal is final (the archive or
     retention took the job), so the snapshot is the inventory as it stands at the second
     listing. Without this a long archive, which removes a job directory every second or so,
-    failed every tick that read the journals while it ran."""
+    failed every tick that read the journals while it ran.
+
+    With `tolerate` (and a `plan`), a journal of another plan added or rewritten during the round
+    is taken as it was read, each one whole and checked against its name, instead of failing the
+    round; one of `plan` or of no plan still raises ChangedError."""
     names = listing(root)
     for name in set(held) - set(names):
         del held[name]
@@ -193,12 +215,26 @@ def snapshot_round(root, held):
             except GoneError:
                 held.pop(name, None)
     again = listing(root)
-    if set(again) - set(names):
+    tolerated = set()
+    if set(again) - set(names) and not tolerate:
         raise ChangedError("journal inventory changed during read")
-    names = [name for name in again if name in held]
-    if len(names) != len(again):
-        # Listed again but gone when read: it came back, which only a rewrite does.
+    # Added since the first listing, or listed again but gone when read: it came back, which
+    # only a rewrite does.
+    missing = [name for name in again if name not in held]
+    if missing and not tolerate:
         raise ChangedError("journal changed during read")
+    for name in missing:
+        try:
+            held[name] = read_journal(root, name)
+        except GoneError:
+            continue
+        if not foreign(held[name]["record"], plan):
+            raise ChangedError("journal changed during read")
+        tolerated.add(name)
+    if any(current(root / name) is not None for name in again if name not in held):
+        # Gone when read but there again now: its plan is unknown, so it is not left out.
+        raise ChangedError("journal changed during read")
+    names = [name for name in again if name in held]
     for name in set(held) - set(names):
         del held[name]
     for name in names:
@@ -206,14 +242,19 @@ def snapshot_round(root, held):
         if now is None:
             del held[name]
         elif now != held[name]["identity"]:
-            raise ChangedError("journal changed during read")
+            if not (tolerate and foreign(held[name]["record"], plan)):
+                raise ChangedError("journal changed during read")
+            tolerated.add(name)
     names = [name for name in names if name in held]
     journals = {name: {"sha256": held[name]["sha256"], "record": held[name]["record"]} for name in names}
-    return json.dumps({"journals": journals}, sort_keys=True, separators=(",", ":"))
+    out = {"journals": journals}
+    if tolerated:
+        out["tolerated"] = len(tolerated & set(names))
+    return json.dumps(out, sort_keys=True, separators=(",", ":"))
 
 
 def read_journals(root, budget=SNAPSHOT_BUDGET, attempts=None, pause=SNAPSHOT_PAUSE,
-                  sleep=time.sleep, clock=time.monotonic):
+                  sleep=time.sleep, clock=time.monotonic, plan=None):
     """snapshot_round, again while a journal changed during the read; any other failure is
     raised at once. Rounds go on while fewer than SNAPSHOT_ATTEMPTS have run or `budget` seconds
     have not passed since the first began, and stop at `attempts` rounds when that is given; the
@@ -222,14 +263,15 @@ def read_journals(root, budget=SNAPSHOT_BUDGET, attempts=None, pause=SNAPSHOT_PA
     round is not read again, so a later round costs a listing and a stat of each journal, and
     only the few another plan rewrote meanwhile are read. Every round checks the whole set, so a
     snapshot is returned only when one round found every journal still the file it read and the
-    inventory unchanged."""
+    inventory unchanged, except that with a `plan`, rounds from TOLERATE_FROM on take another
+    plan's added or rewritten journals as they were read (snapshot_round)."""
     held = {}
     deadline = clock() + budget
     attempt = 0
     while True:
         attempt += 1
         try:
-            return snapshot_round(root, held)
+            return snapshot_round(root, held, plan, plan is not None and attempt >= TOLERATE_FROM)
         except ChangedError:
             left = deadline - clock()
             if attempts is not None and attempt >= attempts:
@@ -250,6 +292,9 @@ def main(argv=None):
                         help=f"read-journals: read again while journals move for up to S seconds "
                              f"(default {SNAPSHOT_BUDGET:g}, at most {SNAPSHOT_BUDGET_CEILING:g}; "
                              f"at least {SNAPSHOT_ATTEMPTS} rounds in any case)")
+    parser.add_argument("--plan", default=None, metavar="NAME",
+                        help="read-journals: the reading plan; other plans' moving journals are "
+                             "taken as read once the first rounds have not settled")
     sub = parser.add_subparsers(dest="command", required=True)
     one = sub.add_parser("read-object")
     one.add_argument("--object", required=True)
@@ -262,6 +307,9 @@ def main(argv=None):
     if not 0 <= args.settle_secs <= SNAPSHOT_BUDGET_CEILING:
         print(f"error: --settle-secs is 0 to {SNAPSHOT_BUDGET_CEILING:g}", file=sys.stderr)
         return 1
+    if args.plan is not None and not PLAN.fullmatch(args.plan):
+        print("error: --plan is a plan name: lower-case letters, digits and dashes", file=sys.stderr)
+        return 1
     default = MAX_JOBS
     if args.max_journals is not None:
         MAX_JOBS = args.max_journals
@@ -272,7 +320,7 @@ def main(argv=None):
         if args.command == "read-object":
             print(read_object(args.root, args.object, args.optional))
         else:
-            print(read_journals(args.root, budget=args.settle_secs))
+            print(read_journals(args.root, budget=args.settle_secs, plan=args.plan))
     except (ReadError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
