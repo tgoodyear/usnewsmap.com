@@ -244,7 +244,7 @@ if [ "$TARGET" = handoff ] || [ "$TARGET" = bridge ]; then
   if [ -n "$PLAN_SCOPE" ]; then
     case $TARGET:$STEP in
       handoff:claim | handoff:renew | handoff:release | handoff:dead-letter | handoff:collect | handoff:export | \
-        handoff:archive-delete | handoff:archive-write | bridge:spool-out | bridge:batch-inventory | bridge:submit-remote | bridge:native-spot | \
+        handoff:read-journals | handoff:archive-delete | handoff:archive-write | bridge:spool-out | bridge:batch-inventory | bridge:submit-remote | bridge:native-spot | \
         bridge:container-spot) ;;
       *) die "--step $STEP takes no PLAN_SCOPE" ;;
     esac
@@ -326,8 +326,11 @@ if [ "$TARGET" = handoff ]; then
       done
       [ -f "$READ_TOOL" ] || die "no $READ_TOOL: install handoff_read.py beside this script"
       [ -d "$HANDOFF_LOCK_ROOT" ] && [ ! -L "$HANDOFF_LOCK_ROOT" ] || die "no local hand-off root $HANDOFF_LOCK_ROOT"
-      $WHAT_IF && { echo "would run $READ_TOOL $STEP on $HANDOFF_LOCK_ROOT"; exit 0; }
-      exec python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" ${max_args[@]+"${max_args[@]}"} "$STEP" ${read_args[@]+"${read_args[@]}"} ;;
+      $WHAT_IF && { echo "would run $READ_TOOL $STEP on $HANDOFF_LOCK_ROOT${PLAN_SCOPE:+ for plan $PLAN_SCOPE}"; exit 0; }
+      # A plan's read (PLAN_SCOPE, read-journals only) takes other plans' moving journals as read
+      # once the first rounds do not settle (handoff_read.py --plan).
+      exec python3 "$READ_TOOL" --root "$HANDOFF_LOCK_ROOT" ${max_args[@]+"${max_args[@]}"} \
+        ${PLAN_SCOPE:+--plan "$PLAN_SCOPE"} "$STEP" ${read_args[@]+"${read_args[@]}"} ;;
   esac
 fi
 

@@ -867,8 +867,11 @@ MAX_STEP_LOCK_WAIT_SECS = 1200
 # scope (onprem-step.sh PLAN_SCOPE). Its hand-off steps, spool-out and batch-inventory then share
 # the host's hand-off lock with other plans' and take one of the plan's own; batch-inventory, renew,
 # native-spot and container-spot write their report under scheduler/plans/<plan>/.
+# read-journals carries the plan so the host's read can take other plans' moving journals as
+# read (handoff_read.py --plan), as the REST read does (#2051); the host's onprem-step.sh and
+# handoff_read.py must accept PLAN_SCOPE for it before a controller that sends it is rolled.
 SCOPED_STEPS = frozenset({("handoff", step) for step in ("claim", "renew", "release", "dead-letter", "collect",
-                                                         "export")}
+                                                         "export", "read-journals")}
                          | {("bridge", step) for step in ("spool-out", "batch-inventory", "submit-remote",
                                                           "native-spot", "container-spot")})
 PLAN_SCOPE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
@@ -1905,7 +1908,13 @@ class Transport:
 
     def journal_inventory(self):
         if self.ssh_reads:
-            self._ssh_journals = json.loads(self.step("handoff", "read-journals"))["journals"]
+            read = json.loads(self.step("handoff", "read-journals"))
+            self._ssh_journals = read["journals"]
+            if read.get("tolerated"):
+                # The host took other plans' moving journals as read (handoff_read.py --plan).
+                print(json.dumps({"event": "boinc_journal_settle_tolerated", "plan": self.config.get("plan"),
+                                  "moved": read["tolerated"], "source": "host"}, sort_keys=True),
+                      file=sys.stderr, flush=True)
             require(isinstance(self._ssh_journals, dict) and len(self._ssh_journals) <= MAX_JOBS,
                     "dispatch inventory limit; reconcile drained journals")
             return {name: item["sha256"] for name, item in self._ssh_journals.items()}
