@@ -140,7 +140,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(sorted(out), [f"dispatch/jobs/{job}/record.json" for job in (JOB, late)])
         self.assertEqual(len(sleeps), 1)
 
-    def test_a_job_directory_removed_while_listing_is_a_change(self):
+    def test_a_job_directory_removed_while_listing_is_left_out_without_a_retry(self):
         journal(self.root)
         gone = "d" * 64
         journal(self.root, gone)
@@ -158,7 +158,7 @@ class HelperTests(unittest.TestCase):
         with patch.object(pathlib.Path, "iterdir", removing):
             out = json.loads(read.read_journals(self.root, sleep=sleeps.append))["journals"]
         self.assertEqual(sorted(out), [f"dispatch/jobs/{JOB}/record.json"])
-        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(len(sleeps), 0)
 
     def test_failures_in_a_later_round_other_than_a_vanished_journal_are_not_retried(self):
         journal(self.root)
@@ -190,11 +190,46 @@ class HelperTests(unittest.TestCase):
                 (self.root / name).unlink(missing_ok=True)
             return found
 
-        with patch.object(read, "read_with_stat", vanishes), \
-                self.assertRaisesRegex(read.ReadError, "changed during read"):
-            read.read_journals(self.root, attempts=1, sleep=sleeps.append)
-        out = json.loads(read.read_journals(self.root, sleep=sleeps.append))["journals"]
+        # A journal removed while it is read is left out in the same round: removal is final.
+        with patch.object(read, "read_with_stat", vanishes):
+            out = json.loads(read.read_journals(self.root, attempts=1, sleep=sleeps.append))["journals"]
         self.assertEqual(sorted(out), [f"dispatch/jobs/{'b' * 64}/record.json"])
+        self.assertEqual(sleeps, [])
+
+    def test_a_long_run_of_removals_settles_while_a_rewrite_still_retries(self):
+        jobs = [c * 64 for c in "abcdef"]
+        for job in jobs:
+            journal(self.root, job)
+        real, reads = read.read_with_stat, []
+
+        def archiving(path, limit):
+            # The archive removes the next job directory during every read, as it did for the
+            # whole of a 107,000-journal run.
+            found = real(path, limit)
+            reads.append(path.parent.name)
+            for job in jobs[len(reads):]:
+                if (self.root / f"dispatch/jobs/{job}").exists():
+                    shutil.rmtree(self.root / f"dispatch/jobs/{job}")
+                    break
+            return found
+
+        sleeps = []
+        with patch.object(read, "read_with_stat", archiving):
+            out = json.loads(read.read_journals(self.root, attempts=1, sleep=sleeps.append))["journals"]
+        self.assertTrue(out)
+        for name in out:
+            self.assertTrue((self.root / name).exists())
+        self.assertEqual(sleeps, [])
+
+        def rewriting(path, limit):
+            found = real(path, limit)
+            rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "n": len(reads)})
+            reads.append(path.parent.name)
+            return found
+
+        with patch.object(read, "read_with_stat", rewriting), \
+                self.assertRaisesRegex(read.ReadError, "changed during read"):
+            read.read_journals(self.root, attempts=2, sleep=sleeps.append)
 
     def test_inventory_past_the_cap_is_refused_on_every_round(self):
         for job in ("a" * 64, "b" * 64, "c" * 64):
