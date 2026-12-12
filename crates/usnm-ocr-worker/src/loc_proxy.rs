@@ -131,6 +131,7 @@ pub struct CallerCounts {
 struct Shared {
     opts: ProxyOptions,
     counts: Mutex<BTreeMap<String, CallerCounts>>,
+    inflight: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// What a cached answer keeps besides its body.
@@ -155,6 +156,7 @@ pub fn router(opts: ProxyOptions) -> Router {
     let shared = Arc::new(Shared {
         opts,
         counts: Mutex::new(BTreeMap::new()),
+        inflight: Mutex::default(),
     });
     Router::new()
         .route("/loc", get(get_loc))
@@ -281,36 +283,35 @@ impl Shared {
             .or_default());
     }
 
-    /// Wait for a slot; None (and no slot taken) when the budget is slowed or
-    /// the wait would pass `max_wait`, with the seconds to tell the caller.
-    async fn slot(&self, max_wait: Duration) -> Result<(), (u64, String)> {
+    /// Wait for a slot that comes by `deadline_ms`. The deadline check and the
+    /// reservation happen under the pacer's one lock, so a refusal takes no
+    /// slot and no other client can push the reserved slot past the deadline.
+    /// A slowed budget is not a refusal: slots come at the slow rate, as for
+    /// every other client sharing the budget. On refusal, the seconds to tell
+    /// the caller.
+    async fn slot(&self, deadline_ms: u64) -> Result<(), (u64, String)> {
         let pacer = &self.opts.pacer;
         loop {
-            let state = pacer
-                .state()
-                .map_err(|e| (60, format!("the LoC budget can't be read: {e}")))?;
-            let now = now_ms();
-            if let Ok(Some(s)) = pacer.slowed() {
-                let secs = s
-                    .slowed
-                    .until_ms
-                    .map_or(3600, |u| u.saturating_sub(now) / 1000);
-                return Err((secs, s.to_string()));
-            }
-            let free_at = state.next_ms.max(state.hold_until_ms).max(now);
-            let wait = free_at - now;
-            if wait > max_wait.as_millis() as u64 {
-                return Err((
-                    wait / 1000 + 1,
-                    format!(
-                        "the LoC budget's next slot is {}s away; ask again later",
-                        wait / 1000
-                    ),
-                ));
-            }
-            let (at, generation) = pacer
-                .reserve_at(now)
-                .map_err(|e| (60, format!("the LoC budget can't be reached: {e}")))?;
+            let (at, generation) = match pacer
+                .reserve_by(deadline_ms)
+                .map_err(|e| (60, format!("the LoC budget can't be reached: {e}")))?
+            {
+                Ok(slot) => slot,
+                Err(free_at) => {
+                    let wait = free_at.saturating_sub(now_ms());
+                    let slowed = match pacer.slowed() {
+                        Ok(Some(s)) => format!(" ({s})"),
+                        _ => String::new(),
+                    };
+                    return Err((
+                        wait / 1000 + 1,
+                        format!(
+                            "the LoC budget's next slot is {}s away{slowed}; ask again later",
+                            wait / 1000
+                        ),
+                    ));
+                }
+            };
             let wait = at.saturating_sub(now_ms());
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
@@ -320,10 +321,60 @@ impl Shared {
             }
         }
     }
+
+    /// The per-URL lock that lets one request fetch a URL while others for
+    /// the same URL wait and then read the cache.
+    fn inflight(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .lock()
+            .unwrap()
+            .entry(key.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn done(&self, key: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        let mut map = self.inflight.lock().unwrap();
+        // This handle and the map's: nobody else waits on it.
+        if Arc::strong_count(lock) <= 2 {
+            map.remove(key);
+        }
+    }
 }
 
-async fn get_stats(State(shared): State<Arc<Shared>>) -> Json<BTreeMap<String, CallerCounts>> {
-    Json(shared.counts.lock().unwrap().clone())
+fn allowed(opts: &ProxyOptions, peer: &SocketAddr) -> bool {
+    let ip = peer.ip().to_canonical();
+    opts.allow.iter().any(|n| n.contains(&ip))
+}
+
+async fn get_stats(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response {
+    if !allowed(&shared.opts, &peer) {
+        return plain(StatusCode::FORBIDDEN, "not an allowed client\n".into());
+    }
+    Json(shared.counts.lock().unwrap().clone()).into_response()
+}
+
+/// Whether LoC refused this answer: a Cloudflare challenge header on any
+/// status, or a Cloudflare HTML page on a refusal status. An ordinary HTML
+/// page (a 200 or a 404) is passed on, not taken as a push-back.
+fn pushed_back(resp: &reqwest::Response) -> Option<String> {
+    let status = resp.status().as_u16();
+    let challenged = resp
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("challenge"));
+    let refusal = matches!(status, 403 | 429 | 503);
+    if challenged || (refusal && crate::loc::fetch::challenge(resp).is_some()) {
+        Some(format!("HTTP {status} (challenge page)"))
+    } else if matches!(status, 403 | 429) {
+        Some(format!("HTTP {status}"))
+    } else {
+        None
+    }
 }
 
 async fn get_loc(
@@ -333,7 +384,7 @@ async fn get_loc(
     Query(ask): Query<Ask>,
 ) -> Response {
     let opts = &shared.opts;
-    if !opts.allow.iter().any(|n| n.contains(&peer.ip())) {
+    if !allowed(opts, &peer) {
         return plain(StatusCode::FORBIDDEN, "not an allowed client\n".into());
     }
     let caller = caller_of(&headers, &peer);
@@ -353,33 +404,66 @@ async fn get_loc(
     let url_text = url.to_string();
     let key = key_of(&url_text);
 
-    if let Some((meta, body)) = read_cached(&opts.cache, &key) {
-        shared.count(&caller, |c| c.cache_hits += 1);
-        tracing::info!(
-            caller,
-            url = url_text,
-            status = meta.status,
-            bytes = body.len(),
-            cache = "hit",
-            "loc proxy"
-        );
-        return answer(&meta, body, "hit");
+    if let Some(r) = cache_hit(&shared, &caller, &url_text, &key) {
+        return r;
     }
 
     let started = now_ms();
-    if let Err((secs, why)) = shared
-        .slot(
-            ask.wait
-                .map_or(opts.max_wait, |w| Duration::from_secs(w).min(opts.max_wait)),
-        )
-        .await
-    {
-        shared.count(&caller, |c| c.refused += 1);
+    let max_wait = ask
+        .wait
+        .map_or(opts.max_wait, |w| Duration::from_secs(w).min(opts.max_wait));
+    let deadline = started + u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX);
+    // One fetch per URL at a time; the others wait for it and read the cache.
+    let lock = shared.inflight(&key);
+    let guard = tokio::time::timeout(max_wait, lock.lock()).await;
+    let resp = match guard {
+        Ok(_guard) => match cache_hit(&shared, &caller, &url_text, &key) {
+            Some(r) => r,
+            None => fetch(&shared, &caller, url, &url_text, &key, deadline, started).await,
+        },
+        Err(_) => {
+            shared.count(&caller, |c| c.refused += 1);
+            retry_after(
+                60,
+                "another request for this URL is still waiting on LoC; ask again later\n".into(),
+            )
+        }
+    };
+    shared.done(&key, &lock);
+    resp
+}
+
+fn cache_hit(shared: &Shared, caller: &str, url_text: &str, key: &str) -> Option<Response> {
+    let (meta, body) = read_cached(&shared.opts.cache, key)?;
+    shared.count(caller, |c| c.cache_hits += 1);
+    tracing::info!(
+        caller,
+        url = url_text,
+        status = meta.status,
+        bytes = body.len(),
+        cache = "hit",
+        "loc proxy"
+    );
+    Some(answer(&meta, body, "hit"))
+}
+
+async fn fetch(
+    shared: &Shared,
+    caller: &str,
+    url: reqwest::Url,
+    url_text: &str,
+    key: &str,
+    deadline: u64,
+    started: u64,
+) -> Response {
+    let opts = &shared.opts;
+    if let Err((secs, why)) = shared.slot(deadline).await {
+        shared.count(caller, |c| c.refused += 1);
         tracing::warn!(caller, url = url_text, why, "loc proxy refused");
         return retry_after(secs, format!("{why}\n"));
     }
-    shared.count(&caller, |c| c.upstream += 1);
-    let resp = match opts.client.get(url.clone()).send().await {
+    shared.count(caller, |c| c.upstream += 1);
+    let resp = match opts.client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(caller, url = url_text, error = %e, "loc proxy upstream failed");
@@ -387,23 +471,13 @@ async fn get_loc(
         }
     };
     let status = resp.status();
-    let challenged = crate::loc::fetch::challenge(&resp);
-    if challenged.is_some() || matches!(status.as_u16(), 403 | 429) {
-        let why = format!(
-            "HTTP {}{}",
-            status.as_u16(),
-            if challenged.is_some() {
-                " (challenge page)"
-            } else {
-                ""
-            }
-        );
+    if let Some(why) = pushed_back(&resp) {
         opts.pacer.hold(PUSH_BACK_HOLD);
         opts.pacer.slow_down(&why);
         tracing::error!(caller, url = url_text, why, "LoC pushed back at the proxy");
         return retry_after(
             3600,
-            format!("LoC pushed back ({why}); the budget is slowed\n"),
+            format!("LoC pushed back ({why}); the budget is held and slowed\n"),
         );
     }
     let header_text = |k: header::HeaderName| {
@@ -413,32 +487,27 @@ async fn get_loc(
             .map(str::to_owned)
     };
     let meta = Meta {
-        url: url_text.clone(),
+        url: url_text.to_owned(),
         status: status.as_u16(),
         content_type: header_text(header::CONTENT_TYPE),
         location: header_text(header::LOCATION),
         fetched_ms: now_ms(),
     };
-    if resp
-        .content_length()
-        .is_some_and(|n| n > opts.max_bytes as u64)
-    {
-        return plain(StatusCode::BAD_GATEWAY, "the answer is too large\n".into());
-    }
-    let body = match resp.bytes().await {
-        Ok(b) if b.len() <= opts.max_bytes => b.to_vec(),
-        Ok(_) => return plain(StatusCode::BAD_GATEWAY, "the answer is too large\n".into()),
+    // Stops reading once the cap is passed, with or without a Content-Length.
+    let body = match crate::loc::read_limited(resp, opts.max_bytes).await {
+        Ok(b) => b.to_vec(),
         Err(e) => {
+            tracing::warn!(caller, url = url_text, error = %e, "loc proxy answer refused");
             return plain(
                 StatusCode::BAD_GATEWAY,
-                format!("LoC's answer broke off: {e}\n"),
-            )
+                format!("LoC's answer can't be passed on: {e}\n"),
+            );
         }
     };
     let cacheable =
         status.is_success() || status.is_redirection() || matches!(status.as_u16(), 404 | 410);
     if cacheable {
-        if let Err(e) = write_cached(&opts.cache, &key, &meta, &body) {
+        if let Err(e) = write_cached(&opts.cache, key, &meta, &body) {
             tracing::warn!(error = %e, "can't cache a LoC answer");
         }
     }
