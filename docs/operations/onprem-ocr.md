@@ -34,6 +34,23 @@ usnm-ocr-worker column-text --alto /private/stored-alto/ --language deu \
 
 `--alto` is a file or a directory of `*.xml` (any case); each page goes to `<stem>.txt` in `--out`, with one JSON line reporting `changed` and the gutters, lines and blocks cut. Stored ALTO is in pixels; engine ALTO in `inch1200` or `mm10` also needs the scans' `--dpi`. With the worker's language and engine, a page without such a gutter comes out as the worker wrote it. Words fused across a gutter stay whole on their centre's side. The command reads only local files and changes no ALTO, and its output is not accepted for publication until #926's cohort check.
 
+### Column cut before the read
+
+`--column-cut` (with `--engine tesseract`, off by default) changes what Tesseract reads rather than repairing its output. The worker decodes the scan to grey, finds the gutters and cuts the page into full-height column strips, then runs Tesseract on each strip with the page's own arguments (`--psm`, `--dpi`, models). The strips' ALTO is merged into one page: every `HPOS` moves right by its strip's left edge, the page keeps the scan's full size, the blocks come strip by strip from left to right, element IDs are renumbered to stay unique, and the first strip's description is kept. The text is the strips' texts in the same order. The page timeout covers all the strips together.
+
+```sh
+usnm-ocr-worker ocr-file --image /private/page.jp2 --language eng \
+  --out /private/cut/ --column-cut
+```
+
+The cut, on the grey scan: Otsu threshold (ink is below it); printed vertical rules taken out of the ink (the ink dilated 3 px either side, then any vertical run at least 3% of the page height); the mean ink of each pixel column over rows 10% to 90% of the height, smoothed with a 9 px box; a gutter is a run of columns below half the median at least 0.4% of the page width wide that touches neither edge, cut at its centre; a strip narrower than 5% of the page width joins its narrower neighbour. A page with no gutter is read whole, as without the flag. The read's options (`options_json`, and the stored ALTO's processing settings) record `column_cut` as the cut positions in pixels, `none`, or `not decoded` when the worker could not decode the scan and read it whole.
+
+How it differs from `column-text` above (#925): that command works on ALTO already stored and only reorders and splits lines by geometry, so words Tesseract fused across a gutter stay fused. The cut runs before recognition, so Tesseract never sees a gutter to read across. `usnm_alto::split_columns` is unchanged. The flag is worker-local: it is not part of the BOINC job or engine contract, so job hashes and host trust do not change, and a worker started without it reads exactly as before.
+
+Evidence so far is a dev prototype, not a corpus result. On 40 held-out pages already flagged for cross-column lines (20 from one dense title, 20 pooled from 11 others, Tesseract 5.5.0 `--psm 3 --dpi 300`, English), the median share of lines overlapping another line on the same row fell by 42 and 38 points, the cut read fewer such lines on 20 of 20 and 17 of 20 pages, and real words (alphabetic, 3 letters or more) came to 107% and 103% of the whole-page read. Pages were chosen for high overlap, so this says nothing about pages without the problem. The worker's cuts match the prototype's on 39 of the 40 scans; the other differs by one pixel at one cut because the two JP2 decoders differ by one grey level on some pixels.
+
+Re-reading flagged pages of the corpus with the cut is a separate operational step: it needs the maintainer's go, and this flag alone queues nothing.
+
 ## Rebuilding the dashboard data-flow observer and catalog
 
 The observer/catalog scripts and their five units install separately from the dashboard binary. Pick a reviewed full commit SHA and stage an immutable Git archive:

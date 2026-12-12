@@ -104,6 +104,10 @@ struct EngineArgs {
     /// Give up on a page after this long.
     #[arg(long, env = "USNM_OCR_PAGE_TIMEOUT_SECS", default_value_t = 600)]
     page_timeout_secs: u64,
+    /// With --engine tesseract: cut each page into column strips at its
+    /// gutters, read each strip, and merge them into one page. Off by default.
+    #[arg(long)]
+    column_cut: bool,
     /// With --engine contract: the adapter's image, `<name>@sha256:<digest>`
     /// or `sha256:<id>`, run through --podman-url with --scratch-dir.
     #[arg(long, env = "USNM_OCR_ENGINE_IMAGE", conflicts_with = "engine_command")]
@@ -186,6 +190,7 @@ impl EngineArgs {
         };
         match self.engine {
             EngineName::Contract => {
+                anyhow::ensure!(!self.column_cut, "--column-cut needs --engine tesseract");
                 let e = ContractEngine::start_with_catalog(self.contract_options(node)?, catalog)
                     .await?;
                 Ok(Arc::new(e))
@@ -227,7 +232,8 @@ impl EngineArgs {
                     },
                     catalog,
                 )
-                .await?;
+                .await?
+                .with_column_cut(self.column_cut);
                 tracing::info!(
                     version = t.version(),
                     runner = ?t.runner(),

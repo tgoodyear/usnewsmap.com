@@ -4086,6 +4086,7 @@ dependencies = [
  "bzip2",
  "chrono",
  "clap",
+ "hayro-jpeg2000",
  "httpdate",
  "image",
  "md-5",
