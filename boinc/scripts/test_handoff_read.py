@@ -120,6 +120,102 @@ class HelperTests(unittest.TestCase):
             read.read_journals(self.root, attempts=3, sleep=sleeps.append)
         self.assertEqual(len(sleeps), 2)
 
+    def test_a_writer_that_keeps_moving_a_few_journals_settles_within_the_budget(self):
+        # Other plans' collects rewrite a few journals in each of more rounds than the old fixed
+        # six; the read goes on round after round, reading again only those, until one round
+        # finds every journal still the file it read.
+        jobs = [f"{n:064x}" for n in range(20)]
+        for job in jobs:
+            journal(self.root, job)
+        hot = jobs[:3]
+        real_round, real_read = read.snapshot_round, read.read_with_stat
+        rounds, reads, now, sleeps = [], [], [0.0], []
+
+        def moving_round(root, held):
+            rounds.append(1)
+            return real_round(root, held)
+
+        def moving_read(path, limit):
+            found = real_read(path, limit)
+            reads.append(path.parent.name)
+            if len(rounds) <= 10 and path.parent.name in hot:
+                # A collect rewrites this one after it was read, before the round's check.
+                rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "round": len(rounds)})
+            return found
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        with patch.object(read, "snapshot_round", moving_round), \
+                patch.object(read, "read_with_stat", moving_read):
+            out = json.loads(read.read_journals(self.root, sleep=sleep, clock=lambda: now[0]))["journals"]
+        self.assertEqual(len(rounds), 11)
+        self.assertEqual(len(sleeps), 10)
+        self.assertLessEqual(max(sleeps), read.SNAPSHOT_PAUSE_MAX)
+        self.assertLess(sum(sleeps), read.SNAPSHOT_BUDGET)
+        # Every journal returned is the file on disk now, and the inventory is all of them.
+        self.assertEqual(sorted(out), sorted(f"dispatch/jobs/{job}/record.json" for job in jobs))
+        for name, item in out.items():
+            data = (self.root / name).read_bytes()
+            self.assertEqual(item["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(item["record"], json.loads(data))
+        # The quiet journals were read once; only the ones that moved were read again.
+        for job in jobs[3:]:
+            self.assertEqual(reads.count(job), 1)
+        self.assertEqual(len(reads), len(jobs) + len(hot) * 10)
+
+    def test_a_writer_that_never_stops_is_refused_once_the_budget_is_spent(self):
+        for job in ("a" * 64, "b" * 64):
+            journal(self.root, job)
+        real, rounds, now, sleeps = read.read_with_stat, [], [0.0], []
+
+        def never_settles(path, limit):
+            found = real(path, limit)
+            rounds.append(1)
+            rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "n": len(rounds)})
+            now[0] += 0.5  # a slow round: the clock moves while journals are read, not only in pauses
+            return found
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=20, sleep=sleep, clock=lambda: now[0])
+        self.assertGreaterEqual(len(sleeps), read.SNAPSHOT_ATTEMPTS)
+        self.assertLessEqual(max(sleeps), read.SNAPSHOT_PAUSE_MAX)
+        # The last pause stops at the deadline, and the round after it is the last.
+        self.assertGreaterEqual(now[0], 20)
+        self.assertLess(now[0], 20 + read.SNAPSHOT_PAUSE_MAX + 2 * 0.5)
+
+        # A budget spent before the first round ends still gets the minimum rounds.
+        sleeps.clear()
+        now[0] = 0.0
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=0, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(len(sleeps), read.SNAPSHOT_ATTEMPTS - 1)
+
+    def test_settle_secs_is_bounded_and_reaches_the_read(self):
+        journal(self.root)
+        self.root.chmod(0o700)
+        budgets = []
+        real = read.read_journals
+
+        def spy(root, budget=read.SNAPSHOT_BUDGET, **kwargs):
+            budgets.append(budget)
+            return real(root, budget=budget, **kwargs)
+
+        with patch.object(read, "read_journals", spy), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(read.main(["--root", str(self.root), "read-journals"]), 0)
+            self.assertEqual(read.main(["--root", str(self.root), "--settle-secs", "5", "read-journals"]), 0)
+        self.assertEqual(budgets, [read.SNAPSHOT_BUDGET, 5.0])
+        for bad in ("-1", "nan", str(read.SNAPSHOT_BUDGET_CEILING + 1)):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(read.main(["--root", str(self.root), "--settle-secs", bad, "read-journals"]), 1)
+
     def test_journals_that_come_and_go_between_rounds_settle(self):
         journal(self.root)
         gone, late = "b" * 64, "c" * 64
