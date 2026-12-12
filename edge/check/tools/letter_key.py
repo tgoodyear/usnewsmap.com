@@ -315,11 +315,16 @@ def instances(page_id: str, loc: list, tess: list, task_words: list, glyphs: set
         runs = tied_runs(tw["chars"], ligatures, equivalents)
         tied = {k + i for k, lig in runs for i in range(len(lig))}
         taken = set()
-        fixed = relabel(b) if relabel else None
         first = next((c for c, ch in enumerate(tw["chars"]) if normalise(ch["text"], equivalents)), None)
-        if not fixed or first is None or normalise(tw["chars"][first]["text"], equivalents) != b[0]:
-            first = None
         raw = [unicodedata.normalize("NFC", ch["text"]) for ch in tw["chars"]]
+        fixed = None
+        if relabel and first is not None:
+            # the rule reads the run of syllabary letters as printed from the first letter, as the task builders do
+            # (chr_na.fix_text): normalise() would join Ꮐ-ᏍᎩ into one word and lose the end of the run in ᏀᏍᎩ-ᎠᎴ
+            run = chr_na.WORD.match("".join(raw[first:]))
+            fixed = relabel(run.group(0)) if run else None
+        if not fixed:
+            first = None
         exact = lambda r: "".join(raw[r[0]:r[0] + len(r[1])]) == r[1]  # noqa: E731
         for k, lig in sorted(runs, key=lambda r: (-len(r[1]), not exact(r), r[0])):
             # the ligature whole, longest first: a printed ffi is one ffi, not also an ff and an fi. Of runs the same

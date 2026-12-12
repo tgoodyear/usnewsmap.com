@@ -498,6 +498,19 @@ class WordInitialNa(unittest.TestCase):
         self.assertIn((1, 0, "Ꮐ"), fixed)  # ᏀᏍᎨ is no Ꮎ word: left as read
         self.assertEqual([x for x in fixed if x[:2] != (0, 0)], [x for x in plain if x[:2] != (0, 0)])
 
+    def test_the_rule_reads_the_printed_run_not_the_normalised_word(self):
+        import chr_na
+        known = frozenset({"ᎾᏍᎩ"})
+        words = ["Ꮐ-ᏍᎩ", "ᏀᏍᎩ-ᎠᎴ"]
+        loc = [loc_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
+        tess = [tess_word(w, 60 * i, 0, 0) for i, w in enumerate(words)]
+        glyphs = set("ᎾᏀᏍᎩᎠᎴ")
+        got = sorted((x["word"], x["char"], x["g"]) for x in lk.instances(
+            "p", loc, tess, [], glyphs, {}, 0.5, 90, relabel=lambda w: chr_na.fix_word(w, known)))
+        self.assertIn((0, 0, "Ꮐ"), got)  # fix_text leaves Ꮐ-ᏍᎩ as it is, and so does the key
+        self.assertIn((1, 0, "Ꮎ"), got)  # fix_text reads ᏀᏍᎩ-ᎠᎴ as ᎾᏍᎩ-ᎠᎴ
+        self.assertEqual(chr_na.fix_text("Ꮐ-ᏍᎩ ᏀᏍᎩ-ᎠᎴ", known), "Ꮐ-ᏍᎩ ᎾᏍᎩ-ᎠᎴ")
+
 
 if __name__ == "__main__":
     unittest.main()
