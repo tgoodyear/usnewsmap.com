@@ -1,7 +1,10 @@
 //! Title languages corrected by hand (`catalog/overrides/title-languages.json`,
 //! #2443): a title whose LoC record lists the wrong languages takes the
-//! entry's instead, so its pages are indexed, filtered and counted under
-//! the right ones.
+//! entry's instead. Its pages are indexed, filtered and counted under them,
+//! except in a release with `--page-language`, where a page with text gets
+//! the languages detected from its words, chosen among the title's and
+//! English (05 §5.5.8): a page detected as English only is filtered and
+//! counted under English alone.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -69,6 +72,15 @@ fn language_list(v: &Value) -> bool {
     })
 }
 
+/// An LCCN as the catalog keys it: up to three lowercase letters, then eight
+/// or ten digits (`sn92063918`, `sn2001063133`). An ID in another form would
+/// match no catalog title, and `geocode` would skip its entry without a word.
+fn lccn_form(lccn: &str) -> bool {
+    let letters = lccn.bytes().take_while(u8::is_ascii_lowercase).count();
+    let digits = &lccn.as_bytes()[letters..];
+    letters <= 3 && matches!(digits.len(), 8 | 10) && digits.iter().all(u8::is_ascii_digit)
+}
+
 /// The title languages in `json` (in the form of [`TITLE_LANGUAGES`]), by
 /// LCCN, each checked: an audit trail ([`crate::audit`]), a valid LCCN
 /// given once, in ascending order, and at least one known language code,
@@ -80,7 +92,11 @@ pub fn title_languages(json: &str) -> anyhow::Result<BTreeMap<String, Vec<String
     let mut last: Option<&str> = None;
     for e in &entries {
         let at = || format!("{FILE}: `{}`", e.lccn);
-        anyhow::ensure!(valid_lccn(&e.lccn), "{}: not a valid LCCN", at());
+        anyhow::ensure!(
+            valid_lccn(&e.lccn) && lccn_form(&e.lccn),
+            "{}: not a valid LCCN",
+            at()
+        );
         anyhow::ensure!(
             last.is_none_or(|l| l < e.lccn.as_str()),
             "{}: out of order or given twice (entries are sorted by lccn)",
@@ -141,7 +157,14 @@ mod tests {
             let err = one(entry("sn92063918", bad)).unwrap_err();
             assert!(format!("{err:#}").contains("`languages`"), "{bad}: {err:#}");
         }
-        assert!(one(entry("not an lccn", r#"["eng"]"#)).is_err());
+        // Not an LCCN, a digit short, a letter too many, upper case.
+        for lccn in ["not an lccn", "sn9206391", "snab92063918", "SN92063918"] {
+            let err = one(entry(lccn, r#"["eng"]"#)).unwrap_err();
+            assert!(format!("{err:#}").contains("not a valid LCCN"), "{lccn}: {err:#}");
+        }
+        for lccn in ["46032385", "sn2001063133"] {
+            assert!(one(entry(lccn, r#"["eng"]"#)).is_ok(), "{lccn}");
+        }
         // Out of order, and given twice.
         for pair in [["sn92063919", "sn92063918"], ["sn92063918", "sn92063918"]] {
             let json = format!(

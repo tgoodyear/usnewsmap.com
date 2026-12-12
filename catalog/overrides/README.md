@@ -130,8 +130,13 @@ its one place until then.
 `title-languages.json` gives the languages of a title whose LoC record lists
 the wrong ones, as MARC codes the catalog stores (`yid`, `eng`), in the order
 the record would list them. `geocode` gives the title these instead of its
-record's, so its pages are indexed, filtered and counted under them. Entries
-are sorted by `lccn`, with keys in alphabetical order:
+record's. Its pages are indexed, filtered and counted under them, except in
+a release with `--page-language`: there each page with text gets the
+languages detected from its words, chosen among the title's and English, so a
+page detected as English only is filtered and counted under English, not
+Yiddish. Entries must use an LCCN in the catalog's form (up to three lowercase
+letters, then eight or ten digits), sorted by `lccn`, with keys in
+alphabetical order:
 
 ```json
 [
