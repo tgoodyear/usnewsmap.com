@@ -937,20 +937,13 @@ pub fn build(
             }
         }
         // Two of LoC's names can be one language (navaho, navajo): one code
-        // each. A title whose record lists the wrong languages takes those
-        // of catalog/overrides/title-languages.json instead (#2443).
-        let languages = match title_languages.get(&d.raw.lccn) {
-            Some(codes) => codes.clone(),
-            None => {
-                let mut languages: Vec<String> = Vec::new();
-                for code in d.raw.languages.iter().map(|l| language_code(l)) {
-                    if !languages.contains(&code) {
-                        languages.push(code);
-                    }
-                }
-                languages
+        // each.
+        let mut languages: Vec<String> = Vec::new();
+        for code in d.raw.languages.iter().map(|l| language_code(l)) {
+            if !languages.contains(&code) {
+                languages.push(code);
             }
-        };
+        }
         match by_lccn.get_mut(&d.raw.lccn) {
             Some(t) => {
                 t.name = d.name.clone();
@@ -980,6 +973,15 @@ pub fn build(
                     },
                 );
             }
+        }
+    }
+    // A title whose record lists the wrong languages takes those of
+    // catalog/overrides/title-languages.json instead (#2443). This runs on
+    // every title in the catalog, so one kept without a fresh record in the
+    // cache is corrected too.
+    for (lccn, codes) in title_languages {
+        if let Some(t) = by_lccn.get_mut(lccn) {
+            t.languages = codes.clone();
         }
     }
     let referenced: HashSet<&str> = by_lccn.values().map(|t| t.place_id.as_str()).collect();
@@ -1282,7 +1284,10 @@ mod tests {
         // the override's on the next build too.
         let mut stale = first;
         stale.languages = vec!["heb".into(), "eng".into()];
-        let (c, _) = build(&r, vec![stale], c.places.clone(), &[], geo()).unwrap();
+        let (c, _) = build(&r, vec![stale.clone()], c.places.clone(), &[], geo()).unwrap();
+        assert_eq!(c.title("sn92063918").unwrap().languages, ["yid", "eng"]);
+        // So does one whose record is missing from the cache.
+        let (c, _) = build(&BTreeMap::new(), vec![stale], c.places.clone(), &[], geo()).unwrap();
         assert_eq!(c.title("sn92063918").unwrap().languages, ["yid", "eng"]);
     }
 
