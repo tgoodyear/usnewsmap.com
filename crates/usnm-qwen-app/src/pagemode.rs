@@ -22,11 +22,12 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 use usnm_ocr_contract::qwen::{image_min_tokens, loop_guard, Crop, Job, Reading, MAX_PAGE_SLOTS};
+use usnm_ocr_quality::qwen_pages::{bundle_doc, decode_bundle_page};
 use usnm_ocr_quality::slot::{write_atomic, BoincControl, Diag, FRACTION_FILE};
 
 /// Share of free GPU memory left unused.
@@ -368,7 +369,11 @@ struct Shared<'a, 'b> {
     control: &'a BoincControl,
     gpu: &'a crate::gpu::GpuState,
     per_slot_ctx: u32,
-    feed: Mutex<Feed<'a>>,
+    /// The decoded single page, if the unit has one.
+    pages: &'a usnm_ocr_quality::qwen_pages::QwenPages,
+    /// `page.jpg` as read, a bundle's pages end to end.
+    page_bytes: &'a [u8],
+    feed: Mutex<Feed>,
     llama: Mutex<&'b mut Llama>,
     launch: Mutex<&'b mut Launch<'a>>,
     /// Counts server starts; a request that began under an older count was in flight when the
@@ -386,10 +391,20 @@ struct Shared<'a, 'b> {
     readings_bytes: AtomicUsize,
 }
 
-struct Feed<'a> {
+/// A bundle page decoded once, by the first reader that needs it, outside the feed lock. A
+/// failed decode is kept as its message, so every region of that page fails the same way.
+type PageCell = Arc<OnceLock<Result<Arc<image::DynamicImage>, String>>>;
+
+/// What the feed lock guards: the regions left and the bundle page they are being cut from. The
+/// lock is held only to take the next region. Decoding the page and cutting and encoding the
+/// region happen outside it, so one reader's JPEG decode or PNG encode does not hold up the
+/// others (#2005).
+struct Feed {
     pending: VecDeque<usize>,
-    pages: &'a mut usnm_ocr_quality::qwen_pages::QwenPages,
-    page_bytes: &'a [u8],
+    /// The bundle page being read, by doc id. Moving to the next page replaces it here, and the
+    /// previous page is freed once the readers still cutting from it are done, so for that short
+    /// time two decoded pages can be in memory.
+    page: Option<(String, PageCell)>,
 }
 
 /// Region indexes in the order to read them: longest LoC text first, so the last ones to finish
@@ -431,15 +446,34 @@ impl Shared<'_, '_> {
     }
 
     fn next(&self) -> Option<(usize, anyhow::Result<Vec<u8>>)> {
-        let mut f = self.feed.lock().unwrap();
-        let idx = f.pending.pop_front()?;
+        let (idx, page) = {
+            let mut f = self.feed.lock().unwrap();
+            let idx = f.pending.pop_front()?;
+            let page = bundle_doc(self.job, &self.job.crops[idx]).map(|doc| {
+                doc.map(|doc| {
+                    if f.page.as_ref().is_none_or(|(d, _)| d != doc) {
+                        f.page = Some((doc.to_owned(), PageCell::default()));
+                    }
+                    f.page.clone().expect("set above")
+                })
+            });
+            (idx, page)
+        };
         let crop = &self.job.crops[idx];
-        let Feed {
-            pages, page_bytes, ..
-        } = &mut *f;
-        let png = pages
-            .page_for(self.job, page_bytes, crop)
-            .and_then(|page| crate::crop_png(page, crop));
+        let png = page.and_then(|page| match page {
+            None => crate::crop_png(self.pages.single_page()?, crop),
+            Some((doc, cell)) => {
+                let decoded = cell.get_or_init(|| {
+                    decode_bundle_page(self.job, self.page_bytes, &doc)
+                        .map(Arc::new)
+                        .map_err(|e| format!("{e:#}"))
+                });
+                match decoded {
+                    Ok(img) => crate::crop_png(img, crop),
+                    Err(e) => Err(anyhow::anyhow!("{e}")),
+                }
+            }
+        });
         Some((idx, png))
     }
 
@@ -743,7 +777,7 @@ pub(crate) struct PageRun<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_regions<'a>(
     run: &PageRun<'a>,
-    pages: &'a mut usnm_ocr_quality::qwen_pages::QwenPages,
+    pages: &'a usnm_ocr_quality::qwen_pages::QwenPages,
     page_bytes: &'a [u8],
     llama: &mut Llama,
     launch: &mut Launch<'a>,
@@ -767,10 +801,11 @@ pub(crate) fn read_regions<'a>(
         control: run.control,
         gpu: run.gpu,
         per_slot_ctx: run.per_slot_ctx,
+        pages,
+        page_bytes,
         feed: Mutex::new(Feed {
             pending,
-            pages,
-            page_bytes,
+            page: None,
         }),
         llama: Mutex::new(llama),
         launch: Mutex::new(launch),
