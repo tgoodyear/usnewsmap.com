@@ -120,6 +120,237 @@ class HelperTests(unittest.TestCase):
             read.read_journals(self.root, attempts=3, sleep=sleeps.append)
         self.assertEqual(len(sleeps), 2)
 
+    def test_a_writer_that_keeps_moving_a_few_journals_settles_within_the_budget(self):
+        # Other plans' collects rewrite a few journals in each of more rounds than the old fixed
+        # six; the read goes on round after round, reading again only those, until one round
+        # finds every journal still the file it read.
+        jobs = [f"{n:064x}" for n in range(20)]
+        for job in jobs:
+            journal(self.root, job)
+        hot = jobs[:3]
+        real_round, real_read = read.snapshot_round, read.read_with_stat
+        rounds, reads, now, sleeps = [], [], [0.0], []
+
+        def moving_round(root, held, *args):
+            rounds.append(1)
+            return real_round(root, held, *args)
+
+        def moving_read(path, limit):
+            found = real_read(path, limit)
+            reads.append(path.parent.name)
+            if len(rounds) <= 10 and path.parent.name in hot:
+                # A collect rewrites this one after it was read, before the round's check.
+                rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "round": len(rounds)})
+            return found
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        with patch.object(read, "snapshot_round", moving_round), \
+                patch.object(read, "read_with_stat", moving_read):
+            out = json.loads(read.read_journals(self.root, sleep=sleep, clock=lambda: now[0]))["journals"]
+        self.assertEqual(len(rounds), 11)
+        self.assertEqual(len(sleeps), 10)
+        self.assertLessEqual(max(sleeps), read.SNAPSHOT_PAUSE_MAX)
+        self.assertLess(sum(sleeps), read.SNAPSHOT_BUDGET)
+        # Every journal returned is the file on disk now, and the inventory is all of them.
+        self.assertEqual(sorted(out), sorted(f"dispatch/jobs/{job}/record.json" for job in jobs))
+        for name, item in out.items():
+            data = (self.root / name).read_bytes()
+            self.assertEqual(item["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual(item["record"], json.loads(data))
+        # The quiet journals were read once; only the ones that moved were read again.
+        for job in jobs[3:]:
+            self.assertEqual(reads.count(job), 1)
+        self.assertEqual(len(reads), len(jobs) + len(hot) * 10)
+
+    def test_a_writer_that_never_stops_is_refused_once_the_budget_is_spent(self):
+        for job in ("a" * 64, "b" * 64):
+            journal(self.root, job)
+        real, rounds, now, sleeps = read.read_with_stat, [], [0.0], []
+
+        def never_settles(path, limit):
+            found = real(path, limit)
+            rounds.append(1)
+            rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "n": len(rounds)})
+            now[0] += 0.5  # a slow round: the clock moves while journals are read, not only in pauses
+            return found
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=20, sleep=sleep, clock=lambda: now[0])
+        self.assertGreaterEqual(len(sleeps), read.SNAPSHOT_ATTEMPTS)
+        self.assertLessEqual(max(sleeps), read.SNAPSHOT_PAUSE_MAX)
+        # The last pause stops at the deadline, and the round after it is the last.
+        self.assertGreaterEqual(now[0], 20)
+        self.assertLess(now[0], 20 + read.SNAPSHOT_PAUSE_MAX + 2 * 0.5)
+
+        # A budget spent before the first round ends still gets the minimum rounds.
+        sleeps.clear()
+        now[0] = 0.0
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=0, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(sleeps, [0.0] * (read.SNAPSHOT_ATTEMPTS - 1))
+
+        # A slow first round that spends the budget cuts the pauses after it to nothing too.
+        sleeps.clear()
+        now[0] = 0.0
+        with patch.object(read, "read_with_stat", never_settles), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=0.75, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual(sleeps[0], 0.0)
+        self.assertEqual(sleeps, [0.0] * (read.SNAPSHOT_ATTEMPTS - 1))
+
+    def busy_collect(self, own, others, moving_plan, rounds_moving=None, add=None):
+        """Journals of `own` and `others` (None: no plan); a collect of `moving_plan` rewrites
+        its journals after each is read, in every round (or the first `rounds_moving`), and `add`
+        creates a journal of that plan during the reads of the first round that tolerates."""
+        jobs = {}
+        for plan, count in ((own, 3), *((other, 3) for other in others)):
+            for _ in range(count):
+                job = f"{len(jobs):064x}"
+                jobs[job] = plan
+                journal(self.root, job, {"job": {"id": job}, "plan": plan})
+        real_round, real_read = read.snapshot_round, read.read_with_stat
+        rounds, now, sleeps = [], [0.0], []
+
+        def counted(root, held, *args):
+            rounds.append(1)
+            return real_round(root, held, *args)
+
+        def collecting(path, limit):
+            found = real_read(path, limit)
+            job = path.parent.name
+            if jobs.get(job) == moving_plan and (rounds_moving is None or len(rounds) <= rounds_moving):
+                rewrite(self.root, job, {"job": {"id": job}, "plan": moving_plan, "round": len(rounds)})
+            if add and len(rounds) == read.TOLERATE_FROM and not (self.root / f"dispatch/jobs/{add}").exists():
+                journal(self.root, add, {"job": {"id": add}, "plan": moving_plan})
+            return found
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        patches = (patch.object(read, "snapshot_round", counted), patch.object(read, "read_with_stat", collecting))
+        return jobs, rounds, sleeps, patches, sleep, (lambda: now[0])
+
+    def test_a_plans_read_takes_another_plans_busy_collect_as_read(self):
+        # Another plan's collect rewrites its journals in every round for longer than the budget
+        # (12 Dec 2026: 2,666 s). A plan's read settles after the minimum rounds, each journal
+        # whole and the file read; without --plan it still fails.
+        late = "f" * 64
+        jobs, rounds, sleeps, patches, sleep, clock = self.busy_collect("native-feed-6", ["main"], "main", add=late)
+        with patches[0], patches[1], self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.read_journals(self.root, budget=10, sleep=sleep, clock=clock)
+        self.assertGreater(sum(sleeps), 9)
+        shutil.rmtree(self.root / f"dispatch/jobs/{late}")
+        rounds.clear()
+        sleeps.clear()
+        with patches[0], patches[1]:
+            out = json.loads(read.read_journals(self.root, budget=10, sleep=sleep, clock=clock,
+                                                plan="native-feed-6"))
+        self.assertEqual(len(rounds), read.TOLERATE_FROM)
+        self.assertLess(sum(sleeps), 10)
+        self.assertEqual(sorted(out["journals"]),
+                         sorted(f"dispatch/jobs/{job}/record.json" for job in [*jobs, late]))
+        self.assertEqual(out["tolerated"], 4)
+        for name, item in out["journals"].items():
+            record = item["record"]
+            self.assertEqual(record["job"]["id"], name.split("/")[2])
+            self.assertEqual(item["sha256"], hashlib.sha256(json.dumps(record).encode()).hexdigest())
+            if record["plan"] == "native-feed-6":
+                # The reading plan's journals are the files on disk now.
+                self.assertEqual(item["sha256"], hashlib.sha256((self.root / name).read_bytes()).hexdigest())
+
+    def test_a_plans_own_moving_journal_or_one_with_no_plan_still_fails_the_read(self):
+        for moving in ("native-feed-6", None):
+            with self.subTest(moving=moving):
+                shutil.rmtree(self.root / "dispatch", ignore_errors=True)
+                _, _, sleeps, patches, sleep, clock = self.busy_collect("native-feed-6", ["main", None], moving)
+                with patches[0], patches[1], self.assertRaisesRegex(read.ChangedError, "changed during read"):
+                    read.read_journals(self.root, budget=10, sleep=sleep, clock=clock, plan="native-feed-6")
+                self.assertGreater(sum(sleeps), 9)
+
+    def test_a_journal_gone_when_read_but_back_after_is_never_left_out(self):
+        # In a tolerating round, a journal added after the first listing is gone when read and
+        # back before the check: its plan is unknown, so the round fails rather than omit it.
+        own = "e" * 64
+        journal(self.root, JOB, {"job": {"id": JOB}, "plan": "native-feed-6"})
+        real_listing, real_read, listings = read.listing, read.read_journal, []
+
+        def listing(root):
+            names = real_listing(root)
+            listings.append(1)
+            if len(listings) == 1:
+                journal(self.root, own, {"job": {"id": own}, "plan": "native-feed-6"})
+            return names
+
+        def blinks(root, name):
+            path = root / name
+            if path.parent.name != own:
+                return real_read(root, name)
+            aside = path.with_name("aside")
+            os.replace(path, aside)
+            try:
+                return real_read(root, name)
+            finally:
+                os.replace(aside, path)
+
+        with patch.object(read, "listing", listing), patch.object(read, "read_journal", blinks), \
+                self.assertRaisesRegex(read.ChangedError, "changed during read"):
+            read.snapshot_round(self.root, {}, "native-feed-6", True)
+        out = json.loads(read.read_journals(self.root, plan="native-feed-6"))
+        self.assertEqual(sorted(out["journals"]), sorted(f"dispatch/jobs/{job}/record.json" for job in (JOB, own)))
+
+    def test_a_snapshot_that_settles_reports_nothing_tolerated(self):
+        _, rounds, _, patches, sleep, clock = self.busy_collect("native-feed-6", ["main"], "main", rounds_moving=2)
+        with patches[0], patches[1]:
+            out = json.loads(read.read_journals(self.root, sleep=sleep, clock=clock, plan="native-feed-6"))
+        self.assertEqual(len(rounds), 3)
+        self.assertNotIn("tolerated", out)
+
+    def test_plan_is_checked_and_reaches_the_read(self):
+        journal(self.root)
+        self.root.chmod(0o700)
+        plans = []
+        real = read.read_journals
+
+        def spy(root, **kwargs):
+            plans.append(kwargs.get("plan"))
+            return real(root, **kwargs)
+
+        with patch.object(read, "read_journals", spy), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(read.main(["--root", str(self.root), "read-journals"]), 0)
+            self.assertEqual(read.main(["--root", str(self.root), "--plan", "native-feed-6", "read-journals"]), 0)
+        self.assertEqual(plans, [None, "native-feed-6"])
+        for bad in ("", "Native_6", "../x", "-a", "a" * 64):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(read.main(["--root", str(self.root), f"--plan={bad}", "read-journals"]), 1)
+
+    def test_settle_secs_is_bounded_and_reaches_the_read(self):
+        journal(self.root)
+        self.root.chmod(0o700)
+        budgets = []
+        real = read.read_journals
+
+        def spy(root, budget=read.SNAPSHOT_BUDGET, **kwargs):
+            budgets.append(budget)
+            return real(root, budget=budget, **kwargs)
+
+        with patch.object(read, "read_journals", spy), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(read.main(["--root", str(self.root), "read-journals"]), 0)
+            self.assertEqual(read.main(["--root", str(self.root), "--settle-secs", "5", "read-journals"]), 0)
+        self.assertEqual(budgets, [read.SNAPSHOT_BUDGET, 5.0])
+        for bad in ("-1", "nan", str(read.SNAPSHOT_BUDGET_CEILING + 1)):
+            with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(read.main(["--root", str(self.root), "--settle-secs", bad, "read-journals"]), 1)
+
     def test_journals_that_come_and_go_between_rounds_settle(self):
         journal(self.root)
         gone, late = "b" * 64, "c" * 64
@@ -140,7 +371,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(sorted(out), [f"dispatch/jobs/{job}/record.json" for job in (JOB, late)])
         self.assertEqual(len(sleeps), 1)
 
-    def test_a_job_directory_removed_while_listing_is_a_change(self):
+    def test_a_job_directory_removed_while_listing_is_left_out_without_a_retry(self):
         journal(self.root)
         gone = "d" * 64
         journal(self.root, gone)
@@ -158,7 +389,7 @@ class HelperTests(unittest.TestCase):
         with patch.object(pathlib.Path, "iterdir", removing):
             out = json.loads(read.read_journals(self.root, sleep=sleeps.append))["journals"]
         self.assertEqual(sorted(out), [f"dispatch/jobs/{JOB}/record.json"])
-        self.assertEqual(len(sleeps), 1)
+        self.assertEqual(len(sleeps), 0)
 
     def test_failures_in_a_later_round_other_than_a_vanished_journal_are_not_retried(self):
         journal(self.root)
@@ -190,11 +421,46 @@ class HelperTests(unittest.TestCase):
                 (self.root / name).unlink(missing_ok=True)
             return found
 
-        with patch.object(read, "read_with_stat", vanishes), \
-                self.assertRaisesRegex(read.ReadError, "changed during read"):
-            read.read_journals(self.root, attempts=1, sleep=sleeps.append)
-        out = json.loads(read.read_journals(self.root, sleep=sleeps.append))["journals"]
+        # A journal removed while it is read is left out in the same round: removal is final.
+        with patch.object(read, "read_with_stat", vanishes):
+            out = json.loads(read.read_journals(self.root, attempts=1, sleep=sleeps.append))["journals"]
         self.assertEqual(sorted(out), [f"dispatch/jobs/{'b' * 64}/record.json"])
+        self.assertEqual(sleeps, [])
+
+    def test_a_long_run_of_removals_settles_while_a_rewrite_still_retries(self):
+        jobs = [c * 64 for c in "abcdef"]
+        for job in jobs:
+            journal(self.root, job)
+        real, reads = read.read_with_stat, []
+
+        def archiving(path, limit):
+            # The archive removes the next job directory during every read, as it did for the
+            # whole of a 107,000-journal run.
+            found = real(path, limit)
+            reads.append(path.parent.name)
+            for job in jobs[len(reads):]:
+                if (self.root / f"dispatch/jobs/{job}").exists():
+                    shutil.rmtree(self.root / f"dispatch/jobs/{job}")
+                    break
+            return found
+
+        sleeps = []
+        with patch.object(read, "read_with_stat", archiving):
+            out = json.loads(read.read_journals(self.root, attempts=1, sleep=sleeps.append))["journals"]
+        self.assertTrue(out)
+        for name in out:
+            self.assertTrue((self.root / name).exists())
+        self.assertEqual(sleeps, [])
+
+        def rewriting(path, limit):
+            found = real(path, limit)
+            rewrite(self.root, path.parent.name, {"job": {"id": path.parent.name}, "n": len(reads)})
+            reads.append(path.parent.name)
+            return found
+
+        with patch.object(read, "read_with_stat", rewriting), \
+                self.assertRaisesRegex(read.ReadError, "changed during read"):
+            read.read_journals(self.root, attempts=2, sleep=sleeps.append)
 
     def test_inventory_past_the_cap_is_refused_on_every_round(self):
         for job in ("a" * 64, "b" * 64, "c" * 64):
@@ -308,6 +574,21 @@ class StepTests(unittest.TestCase):
         self.assertNotEqual(self.step("read-object", "OBJECT=../x").returncode, 0)
 
 
+    def test_read_journals_takes_the_plans_scope_and_read_object_does_not(self):
+        journal(self.state)
+        done = self.step("read-journals", "PLAN_SCOPE=native-feed-6")
+        self.assertEqual((done.returncode, len(json.loads(done.stdout)["journals"])), (0, 1), done.stderr)
+        env = {"PATH": os.environ["PATH"], "USNM_BOINC_CONF": str(self.root),
+               "USNM_BOINC_STEP_RUN": str(self.root), "USNM_BOINC_HANDOFF_ROOT": str(self.state)}
+        shown = subprocess.run(["bash", str(SCRIPT), "--env", "prod", "--target", "handoff", "--step", "read-journals",
+                                "--wait-mins", "1", "--what-if", "--var", "PLAN_SCOPE=native-feed-6"],
+                               env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("for plan native-feed-6", shown.stdout, shown.stderr)
+        done = self.step("read-object", "OBJECT=x.json", "PLAN_SCOPE=native-feed-6")
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("takes no PLAN_SCOPE", done.stderr)
+        self.assertNotEqual(self.step("read-journals", "PLAN_SCOPE=Native_6").returncode, 0)
+
     def test_read_steps_take_the_controllers_journal_cap(self):
         for job in ("a" * 64, "b" * 64):
             journal(self.state, job)
@@ -372,6 +653,25 @@ class ControllerTests(unittest.TestCase):
         self.assertIn("OBJECT_OPTIONAL=1", calls[-1])
         self.assertFalse(any(v.startswith("EXPECTED_HANDOFF_URL") for argv in calls for v in argv))
         self.assertEqual(transport.handoff_url, "/handoff-state")
+
+    def test_a_plans_read_sends_its_scope_and_logs_what_the_host_tolerated(self):
+        transport = self.transport(plan_scope=True)
+        argv, _, _ = transport._step_argv("handoff", "read-journals", {})
+        self.assertIn("PLAN_SCOPE=q", argv)
+        argv, _, _ = transport._step_argv("handoff", "read-object", {"OBJECT": "x.json"})
+        self.assertFalse(any(v.startswith("PLAN_SCOPE=") for v in argv))
+        name = f"dispatch/jobs/{JOB}/record.json"
+        record = {"job": {"id": JOB}, "plan": "other"}
+        for tolerated, logged in ((2, True), (None, False)):
+            out = {"journals": {name: {"sha256": "f" * 64, "record": record}}}
+            if tolerated:
+                out["tolerated"] = tolerated
+            err = io.StringIO()
+            with patch.object(transport, "run", return_value=json.dumps(out)), contextlib.redirect_stderr(err):
+                self.assertEqual(transport.records(), [record])
+            events = [json.loads(line) for line in err.getvalue().splitlines() if line.startswith("{")]
+            self.assertEqual(events, [{"event": "boinc_journal_settle_tolerated", "plan": "q", "moved": 2,
+                                       "source": "host"}] if logged else [])
 
 
 if __name__ == "__main__":
