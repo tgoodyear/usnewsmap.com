@@ -73,6 +73,7 @@ async fn upstream(hits: Arc<AtomicUsize>) -> u16 {
 
 struct Rig {
     app: Router,
+    shared: Arc<Shared>,
     pacer: Arc<GlobalPacer>,
     hits: Arc<AtomicUsize>,
     port: u16,
@@ -102,14 +103,25 @@ async fn rig(gap_ms: u64, max_wait: Duration) -> Rig {
         client,
         allow_http: true,
     };
-    let app = router(opts).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+    let (shared, app) = app_for(opts);
     Rig {
         app,
+        shared,
         pacer,
         hits,
         port,
         _dir: dir,
     }
+}
+
+fn app_for(opts: ProxyOptions) -> (Arc<Shared>, Router) {
+    let shared = Arc::new(Shared {
+        opts,
+        counts: Mutex::new(BTreeMap::new()),
+        inflight: Mutex::default(),
+    });
+    let app = routes(shared.clone()).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9))));
+    (shared, app)
 }
 
 impl Rig {
@@ -240,6 +252,44 @@ async fn requests_for_one_url_share_one_fetch() {
     caches.sort();
     assert_eq!(caches, ["hit", "miss"]);
     assert_eq!(r.hits.load(Ordering::SeqCst), 1);
+    assert!(
+        r.shared.inflight.lock().unwrap().is_empty(),
+        "no per-URL lock is left behind"
+    );
+}
+
+#[tokio::test]
+async fn many_requests_for_one_url_leave_no_lock_behind() {
+    let r = rig(10, Duration::from_secs(5)).await;
+    let g = || r.get("/slow", "");
+    let (a, b, c, d, e, f) = tokio::join!(g(), g(), g(), g(), g(), g());
+    assert!([a, b, c, d, e, f].iter().all(|x| x.0 == StatusCode::OK));
+    assert_eq!(r.hits.load(Ordering::SeqCst), 1);
+    assert!(r.shared.inflight.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn no_wait_takes_an_idle_budget() {
+    let r = rig(10, Duration::from_secs(5)).await;
+    let (s, h, b) = r.get("/ok.jp2", "&wait=0").await;
+    assert_eq!((s, b.as_str()), (StatusCode::OK, "JP2BYTES"));
+    assert_eq!(h["x-usnm-cache"], "miss");
+    assert_eq!(r.hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_cached_answer_over_a_smaller_cap_is_not_served() {
+    let r = rig(10, Duration::from_secs(5)).await;
+    assert_eq!(r.get("/ok.jp2", "").await.0, StatusCode::OK);
+    // The same cache under a cap below the 8-byte body.
+    let mut opts = r.shared.opts.clone();
+    opts.max_bytes = 4;
+    let (_, app) = app_for(opts);
+    let small = Rig { app, ..r };
+    let (s, _, b) = small.get("/ok.jp2", "").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    assert!(b.contains("over the 4-byte cap"), "{b}");
+    assert_eq!(small.hits.load(Ordering::SeqCst), 1, "not fetched again");
 }
 
 /// An upstream that sends a chunked body with no `Content-Length`, far

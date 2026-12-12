@@ -31,14 +31,15 @@ the pacer file.
   `wait` seconds (default and cap: `--max-wait-secs`, 900). If the slot is
   further away, the proxy answers 503 with `Retry-After` and takes no slot.
   The check and the reservation happen under the pacer file's lock.
-  `wait=0` fails fast.
+  `wait=0` takes a slot that is free now and otherwise fails fast.
 - While the budget is slowed, slots come at the slow rate, as for every
   other client of the pacer file. While a hold is in force, no slot comes
   before it ends.
 - Requests for the same URL at the same time share one upstream fetch; the
   others wait for it and read the cache.
 - Answers are read up to `--max-bytes`, with or without a
-  `Content-Length`; a longer one gets 502 and isn't cached.
+  `Content-Length`; a longer one gets 502 and isn't cached. A cached answer
+  over the cap the proxy now runs with (kept under a larger one) also gets 502.
 - A challenge (a `cf-mitigated: challenge` header, or a Cloudflare HTML
   page with status 403, 429 or 503), 403 or 429 from LoC puts a one-hour hold on the budget
   and slows it for 24 hours, for every client sharing it.

@@ -95,7 +95,7 @@ pub fn loc_host(host: &str) -> bool {
     h == "loc.gov" || h.ends_with(".loc.gov")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ProxyOptions {
     pub pacer: Arc<GlobalPacer>,
     pub cache: PathBuf,
@@ -153,11 +153,14 @@ pub struct Ask {
 }
 
 pub fn router(opts: ProxyOptions) -> Router {
-    let shared = Arc::new(Shared {
+    routes(Arc::new(Shared {
         opts,
         counts: Mutex::new(BTreeMap::new()),
         inflight: Mutex::default(),
-    });
+    }))
+}
+
+fn routes(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/loc", get(get_loc))
         .route("/loc/stats", get(get_stats))
@@ -225,7 +228,11 @@ fn paths(cache: &Path, key: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-fn read_cached(cache: &Path, key: &str) -> Option<(Meta, Vec<u8>)> {
+/// A cached answer, or `Err(size)` when its body is over `max_bytes` (kept
+/// under a larger cap than the one running now).
+type Cached = (Meta, Result<Vec<u8>, u64>);
+
+fn read_cached(cache: &Path, key: &str, max_bytes: usize) -> Option<Cached> {
     let (m, b) = paths(cache, key);
     let meta: Meta = serde_json::from_slice(&std::fs::read(m).ok()?).ok()?;
     if matches!(meta.status, 404 | 410)
@@ -233,8 +240,22 @@ fn read_cached(cache: &Path, key: &str) -> Option<(Meta, Vec<u8>)> {
     {
         return None;
     }
-    let body = std::fs::read(b).ok()?;
-    Some((meta, body))
+    let file = std::fs::File::open(b).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size > max_bytes as u64 {
+        return Some((meta, Err(size)));
+    }
+    let mut body = Vec::with_capacity(size as usize);
+    // One byte past the cap, so a file that grew since the stat is caught.
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, max_bytes as u64 + 1),
+        &mut body,
+    )
+    .ok()?;
+    if body.len() > max_bytes {
+        return Some((meta, Err(body.len() as u64)));
+    }
+    Some((meta, Ok(body)))
 }
 
 /// Body first, then the meta, each through a temporary file and a rename,
@@ -292,15 +313,16 @@ impl Shared {
     async fn slot(&self, deadline_ms: u64) -> Result<(), (u64, String)> {
         let pacer = &self.opts.pacer;
         loop {
-            let (at, generation) = match pacer
-                .reserve_by(deadline_ms)
-                .map_err(|e| (60, format!("the LoC budget can't be reached: {e}")))?
-            {
+            let reserved = blocking(pacer, move |p| p.reserve_by(deadline_ms))
+                .await
+                .and_then(|r| r)
+                .map_err(|e| (60, format!("the LoC budget can't be reached: {e}")))?;
+            let (at, generation) = match reserved {
                 Ok(slot) => slot,
                 Err(free_at) => {
                     let wait = free_at.saturating_sub(now_ms());
-                    let slowed = match pacer.slowed() {
-                        Ok(Some(s)) => format!(" ({s})"),
+                    let slowed = match blocking(pacer, |p| p.slowed()).await {
+                        Ok(Ok(Some(s))) => format!(" ({s})"),
                         _ => String::new(),
                     };
                     return Err((
@@ -316,7 +338,10 @@ impl Shared {
             if wait > 0 {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
-            if pacer.is_still_good(generation) {
+            if blocking(pacer, move |p| p.is_still_good(generation))
+                .await
+                .unwrap_or(false)
+            {
                 return Ok(());
             }
         }
@@ -333,13 +358,28 @@ impl Shared {
             .clone()
     }
 
-    fn done(&self, key: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+    /// Give back this request's handle and, when only the map's is left,
+    /// remove the entry. Both under the map lock, so two requests finishing
+    /// together can't each see the other's handle and leave the entry behind.
+    fn done(&self, key: &str, lock: Arc<tokio::sync::Mutex<()>>) {
         let mut map = self.inflight.lock().unwrap();
-        // This handle and the map's: nobody else waits on it.
-        if Arc::strong_count(lock) <= 2 {
+        drop(lock);
+        if map.get(key).is_some_and(|l| Arc::strong_count(l) == 1) {
             map.remove(key);
         }
     }
+}
+
+/// Run a pacer call (file lock, fsync) on the blocking pool, off the
+/// runtime's workers.
+async fn blocking<T: Send + 'static>(
+    pacer: &Arc<GlobalPacer>,
+    f: impl FnOnce(&GlobalPacer) -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let p = Arc::clone(pacer);
+    tokio::task::spawn_blocking(move || f(&p))
+        .await
+        .map_err(std::io::Error::other)
 }
 
 fn allowed(opts: &ProxyOptions, peer: &SocketAddr) -> bool {
@@ -415,8 +455,8 @@ async fn get_loc(
     let deadline = started + u64::try_from(max_wait.as_millis()).unwrap_or(u64::MAX);
     // One fetch per URL at a time; the others wait for it and read the cache.
     let lock = shared.inflight(&key);
-    let guard = tokio::time::timeout(max_wait, lock.lock()).await;
-    let resp = match guard {
+    // The guard lives only for the match, so the handle is free for done().
+    let resp = match tokio::time::timeout(max_wait, lock.lock()).await {
         Ok(_guard) => match cache_hit(&shared, &caller, &url_text, &key) {
             Some(r) => r,
             None => fetch(&shared, &caller, url, &url_text, &key, deadline, started).await,
@@ -429,12 +469,29 @@ async fn get_loc(
             )
         }
     };
-    shared.done(&key, &lock);
+    shared.done(&key, lock);
     resp
 }
 
 fn cache_hit(shared: &Shared, caller: &str, url_text: &str, key: &str) -> Option<Response> {
-    let (meta, body) = read_cached(&shared.opts.cache, key)?;
+    let max_bytes = shared.opts.max_bytes;
+    let (meta, body) = read_cached(&shared.opts.cache, key, max_bytes)?;
+    let body = match body {
+        Ok(body) => body,
+        Err(size) => {
+            tracing::warn!(
+                caller,
+                url = url_text,
+                size,
+                max_bytes,
+                "cached answer over the cap"
+            );
+            return Some(plain(
+                StatusCode::BAD_GATEWAY,
+                format!("the cached answer is {size} bytes, over the {max_bytes}-byte cap\n"),
+            ));
+        }
+    };
     shared.count(caller, |c| c.cache_hits += 1);
     tracing::info!(
         caller,
@@ -472,8 +529,15 @@ async fn fetch(
     };
     let status = resp.status();
     if let Some(why) = pushed_back(&resp) {
-        opts.pacer.hold(PUSH_BACK_HOLD);
-        opts.pacer.slow_down(&why);
+        let reason = why.clone();
+        if let Err(e) = blocking(&opts.pacer, move |p| {
+            p.hold(PUSH_BACK_HOLD);
+            p.slow_down(&reason);
+        })
+        .await
+        {
+            tracing::error!(error = %e, "the push-back hold could not be set");
+        }
         tracing::error!(caller, url = url_text, why, "LoC pushed back at the proxy");
         return retry_after(
             3600,

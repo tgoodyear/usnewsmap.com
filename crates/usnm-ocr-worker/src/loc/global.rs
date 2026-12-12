@@ -368,7 +368,9 @@ impl GlobalPacer {
         self.locked(|s| {
             let now = now_ms();
             let free_at = s.next_ms.max(now).max(s.hold_until_ms);
-            if free_at > deadline_ms {
+            // A slot free now is never refused, so a deadline the clock
+            // has just passed (no wait at all) still takes an idle budget.
+            if free_at > deadline_ms && free_at > now {
                 Err(free_at)
             } else {
                 Ok(s.reserve(now, 0, normal, slow))
