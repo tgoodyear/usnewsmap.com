@@ -3059,20 +3059,20 @@
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalakaua", "to": "1921-12-31" }
   },
   {
-    "aggregate": "q=%D7%A4%D7%A8%D7%90%D7%95%D7%95%D7%99%D7%93%D7%A2%D7%A0%D7%A1&mode=phrase&from=1895-01-01&to=1895-12-31&bucket=month&lang=heb",
+    "aggregate": "q=%D7%A4%D7%A8%D7%90%D7%95%D7%95%D7%99%D7%93%D7%A2%D7%A0%D7%A1&mode=phrase&from=1895-01-01&to=1895-12-31&bucket=month&lang=yid",
     "blurb": "Rhode Island Israelite served Providence and nearby New England Jewish communities.",
     "era": "1877-1900",
     "id": "providence-community-1895-hebrew",
     "title": "Providence Jewish community",
-    "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "פראווידענס", "to": "1895-12-31" }
+    "view": { "bucket": "month", "from": "1895-01-01", "lang": ["yid"], "q": "פראווידענס", "to": "1895-12-31" }
   },
   {
-    "aggregate": "q=%D7%A4%D7%95%D7%A8%D7%99%D7%9D+OR+%D7%A4%D7%A1%D7%97&from=1895-01-01&to=1895-12-31&bucket=month&lang=heb",
+    "aggregate": "q=%D7%A4%D7%95%D7%A8%D7%99%D7%9D+OR+%D7%A4%D7%A1%D7%97&from=1895-01-01&to=1895-12-31&bucket=month&lang=yid",
     "blurb": "American Jewish communities observed Passover and Purim with services, plays and socials.",
     "era": "1877-1900",
     "id": "jewish-holidays-1895-hebrew",
     "title": "Passover and Purim, 1895",
-    "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "פורים OR פסח", "to": "1895-12-31" }
+    "view": { "bucket": "month", "from": "1895-01-01", "lang": ["yid"], "q": "פורים OR פסח", "to": "1895-12-31" }
   },
   {
     "aggregate": "q=%22Pearl+Harbor%22+AND+%28Japan*+OR+Amerik*+OR+rata%29&from=1941-12-01&to=1942-03-31&bucket=week&lang=hrv",
