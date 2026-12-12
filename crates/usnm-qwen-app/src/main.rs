@@ -835,7 +835,7 @@ fn run_crops(
 
     let mut page_slots = None;
     if l.job.page_mode.is_some() {
-        let (job, pages, page_bytes) = (&l.job, &mut l.pages, l.page_bytes.as_slice());
+        let (job, pages, page_bytes) = (&l.job, &l.pages, l.page_bytes.as_slice());
         let run = pagemode::PageRun {
             work,
             job,

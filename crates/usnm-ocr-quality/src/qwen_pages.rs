@@ -72,30 +72,23 @@ impl QwenPages {
         blob: &[u8],
         crop: &Crop,
     ) -> anyhow::Result<&image::DynamicImage> {
-        ensure!(job.precut.is_none(), "a pre-cut unit carries no page");
-        if job.pages.is_empty() {
-            return self
-                .current
-                .as_ref()
-                .map(|(_, page)| page)
-                .context("missing decoded page");
-        }
-        let (doc, _) = crop
-            .id
-            .split_once(':')
-            .context("bundle crop id missing doc_id prefix")?;
+        let Some(doc) = bundle_doc(job, crop)? else {
+            return self.single_page();
+        };
         if self.current.as_ref().is_none_or(|(d, _)| d != doc) {
             self.current = None;
-            let bp = job
-                .pages
-                .iter()
-                .find(|p| p.doc_id == doc)
-                .with_context(|| format!("bundle page {doc} not found"))?;
-            let slice = bp.input.extract(blob, "page")?;
-            let page = image::load_from_memory(slice)
-                .with_context(|| format!("decoding page.jpg for {doc}"))?;
+            let page = decode_bundle_page(job, blob, doc)?;
             self.current = Some((doc.to_owned(), page));
         }
+        self.current
+            .as_ref()
+            .map(|(_, page)| page)
+            .context("missing decoded page")
+    }
+
+    /// The page of a single-page unit, decoded by [`QwenPages::open`]. Needs no `&mut`, so
+    /// readers on several threads can cut from it at once.
+    pub fn single_page(&self) -> anyhow::Result<&image::DynamicImage> {
         self.current
             .as_ref()
             .map(|(_, page)| page)
@@ -143,6 +136,36 @@ impl QwenPages {
     pub fn decoded(&self) -> Option<&str> {
         self.current.as_ref().map(|(d, _)| d.as_str())
     }
+}
+
+/// The doc id of the bundle page `crop` is cut from (its id is `<doc_id>:<crop id>`), or
+/// `None` for a single-page unit. A pre-cut unit carries no page and is refused.
+pub fn bundle_doc<'c>(job: &Job, crop: &'c Crop) -> anyhow::Result<Option<&'c str>> {
+    ensure!(job.precut.is_none(), "a pre-cut unit carries no page");
+    if job.pages.is_empty() {
+        return Ok(None);
+    }
+    let (doc, _) = crop
+        .id
+        .split_once(':')
+        .context("bundle crop id missing doc_id prefix")?;
+    Ok(Some(doc))
+}
+
+/// Decodes bundle page `doc` from `blob` (a bundle's pages end to end). It holds no state, so a
+/// caller that shares pages between threads can decode outside its own locks.
+pub fn decode_bundle_page(
+    job: &Job,
+    blob: &[u8],
+    doc: &str,
+) -> anyhow::Result<image::DynamicImage> {
+    let bp = job
+        .pages
+        .iter()
+        .find(|p| p.doc_id == doc)
+        .with_context(|| format!("bundle page {doc} not found"))?;
+    let slice = bp.input.extract(blob, "page")?;
+    image::load_from_memory(slice).with_context(|| format!("decoding page.jpg for {doc}"))
 }
 
 fn check_snippet_size(c: &Crop, (w, h): (u32, u32)) -> anyhow::Result<()> {
@@ -259,6 +282,25 @@ mod tests {
     }
 
     #[test]
+    fn bundle_pages_decode_without_the_cache() {
+        let (job, blob) = bundle(&[
+            ("page_one", jpeg(40, 30, 10), [0, 0, 20, 10]),
+            ("page_two", jpeg(64, 48, 200), [0, 0, 64, 48]),
+        ]);
+        let pages = QwenPages::open(&job, &blob).unwrap();
+        assert_eq!(bundle_doc(&job, &job.crops[1]).unwrap(), Some("page_two"));
+        let page = decode_bundle_page(&job, &blob, "page_two").unwrap();
+        assert_eq!(page.dimensions(), (64, 48));
+        assert_eq!(pages.decoded(), None, "the shared pages are not touched");
+        let err = decode_bundle_page(&job, &blob, "page_three").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("page_three not found"),
+            "{err:#}"
+        );
+        assert!(pages.single_page().is_err(), "a bundle has no single page");
+    }
+
+    #[test]
     fn bundle_crop_outside_its_page_fails_before_decoding() {
         let (job, blob) = bundle(&[
             ("page_one", jpeg(40, 30, 10), [0, 0, 20, 10]),
@@ -279,6 +321,8 @@ mod tests {
         assert_eq!(pages.decoded(), Some("page_one"));
         let p = pages.page_for(&job, &page, &job.crops[0]).unwrap();
         assert_eq!(p.dimensions(), (40, 30));
+        assert_eq!(bundle_doc(&job, &job.crops[0]).unwrap(), None);
+        assert_eq!(pages.single_page().unwrap().dimensions(), (40, 30));
 
         job.crops = vec![crop("c01", [0, 0, 41, 10])];
         assert!(QwenPages::open(&job, &page).is_err());
