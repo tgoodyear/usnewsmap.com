@@ -2480,7 +2480,7 @@ class Transport:
         return summary
 
     @timed("retire-settled")
-    def retire_settled(self, claims, confirm, rereads=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=()):
         """Retire settled claims (stale-claim design, 13 Dec 2026), at most STEP_IDS: `claims`
         are (doc id, message sha256, job id). One hand-off retire-settled step, a dry run unless
         `confirm`; returns its summary, which lists each claim as retirable, retired or
@@ -2488,12 +2488,22 @@ class Transport:
         newer message sha256, its claimed_at, job id), are newer messages for those pages: each
         one whose page is retired in the step and whose claim is still that message (sha256 and
         claimed_at) gets the ledger outcome already_imported and its message deleted; the
-        summary's `rereads` lists each with `done` or `why`. A failed step raises."""
-        require(0 < len(claims) <= STEP_IDS, "retire-settled takes 1 to STEP_IDS claims a step")
+        summary's `rereads` lists each with `done` or `why`. `settled` (confirm only), in the
+        same form, are claims a journal of their page settled for good (settle_claims): each
+        one the step finds so (the job published, or a first attempt; the ledger's latest
+        outcome for the page an import) gets already_imported and its message deleted; the
+        summary's `settled_claims` lists each. A failed step raises."""
+        require(0 < len(claims) + len(settled) and len(claims) <= STEP_IDS,
+                "retire-settled takes 1 to STEP_IDS claims a step")
         require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
+        require(len(settled) <= STEP_IDS and (confirm or not settled), "settled claims are settled only when confirmed")
         nonce = uuid.uuid4().hex
-        variables = {"HANDOFF_RETIRE": ",".join(f"{doc}:{message}:{job}" for doc, message, job in claims),
-                     "RETIRE_NONCE": nonce}
+        variables = {"RETIRE_NONCE": nonce}
+        if claims:
+            variables["HANDOFF_RETIRE"] = ",".join(f"{doc}:{message}:{job}" for doc, message, job in claims)
+        if settled:
+            variables["HANDOFF_SETTLED"] = ",".join(f"{doc}:{message}:{claimed_at}:{job}"
+                                                    for doc, message, claimed_at, job in settled)
         if confirm:
             variables["RETIRE_CONFIRM"] = "1"
         if rereads:
@@ -2767,8 +2777,8 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     plan. Given a dict as `conflicts` (a queue-fed tick, #1685), such a page is left out of the
     result instead: `conflicts[page]` names the other plans and holds this plan's own current
     journal for it, or None, and says whether it is `settled_elsewhere`: this plan has no
-    journal of the page, and every other plan's journal of it is published or kept by a held
-    scope. That page's work is done and owned there: a held page's queue message comes back
+    journal of the page, and every other plan's journal of it is published, kept by a held
+    scope or an archived run (`archived_run`); `settled_by` then names one of those jobs. That page's work is done and owned there: a held page's queue message comes back
     after its lease and a live plan claims it again, which is no fault (10 Nov). The plan's own
     journals of that page are checked all the same.
 
@@ -2838,9 +2848,15 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
                                            for record in others), key=lambda item: (item["plan"], item["job"]))
             continue
         own = owned.pop(page, None)
-        done = all(record["stage"] == "published" or kept_by_policy(record) for record in others)
+        # An archived run (`archived_run`, marked on every plan's journals when the tick reads
+        # the history archive) is as done as a published one: its run is published there.
+        done = all(record["stage"] == "published" or kept_by_policy(record) or bool(record.get("archived_run"))
+                   for record in others)
         conflicts[page] = {"plans": sorted({str(record["plan"])[:64] for record in others}), "own": own,
                            "settled_elsewhere": own is None and done}
+        if own is None and done:
+            # The job whose journal settles this plan's claim of the page (settle_claims).
+            conflicts[page]["settled_by"] = min(record["job"]["id"] for record in others)
     return owned
 
 
@@ -3253,6 +3269,85 @@ class QueueFeed:
                       file=sys.stderr, flush=True)
             except (OSError, ValueError):
                 pass
+
+    def settle_claims(self, journals, conflicts, now):
+        """A claim whose page's work is done for good has its message deleted rather than left
+        to lapse, so the queue never hands it to another plan, which would then hold a page
+        this plan's journal is for (a disputed ownership conflict). Two cases: this plan's own
+        journal of the page is an archived run (`archived_run`: renew_held stops renewing it,
+        and nothing collects it, so nothing else deletes its message), or the page is
+        `settled_elsewhere` (another plan's journal of it is published, kept by a held scope or
+        an archived run, and this plan has none). With retire_settled `confirm`, up to STEP_IDS
+        a tick, one retire-settled step checks each claim is still that message (sha256 and
+        claimed_at) and the ledger's latest outcome for the page is an import, records
+        already_imported and deletes the message. An own archived run's claim is kept, marked
+        `lease_lost` (why `settled_claim`), as its journal still needs it; a claim settled
+        elsewhere is dropped, so a newer message of the page is claimed afresh. A dry run only
+        logs the claims; a claim the step refused is rechecked after RETIRE_RECHECK_SECS, and a
+        failed step is logged and the tick goes on."""
+        mode = self.retire_mode()
+        if mode == "off":
+            return
+        due = []
+        for page, claim in sorted(self.claims.items()):
+            if (claim.get("release") or "lease_lost" in claim or "retired" in claim
+                    or "source_truncated" in claim or not isinstance(claim.get("message"), str)
+                    or not ID.fullmatch(claim["message"]) or not isinstance(claim.get("claimed_at"), str)
+                    or (type(claim.get("settle_checked_at")) is int
+                        and now < claim["settle_checked_at"] + RETIRE_RECHECK_SECS)):
+                continue
+            own, entry = journals.get(page), conflicts.get(page)
+            if own is not None and own.get("archived_run"):
+                due.append((page, own["job"]["id"], True))
+            elif own is None and entry and entry.get("settled_elsewhere") and not entry.get("stood_down") \
+                    and entry.get("settled_by"):
+                due.append((page, entry["settled_by"], False))
+        due = due[:STEP_IDS]
+        if not due:
+            return
+        counts, entries = {}, []
+        try:
+            if mode == "confirm":
+                summary = self.transport.retire_settled(
+                    [], True, settled=[(self.claims[page]["doc_id"], self.claims[page]["message"],
+                                        self.claims[page]["claimed_at"], job) for page, job, _ in due])
+                listed = summary.get("settled_claims")
+                require(isinstance(listed, list), "invalid retire-settled summary")
+                by_claim = {(self.claims[page]["doc_id"], self.claims[page]["message"],
+                             self.claims[page]["claimed_at"], job): (page, own) for page, job, own in due}
+                for entry in listed:
+                    key = (entry.get("doc_id"), entry.get("message_sha256"), entry.get("claimed_at"),
+                           entry.get("job")) if isinstance(entry, dict) else None
+                    require(key in by_claim, "invalid retire-settled summary")
+                    page, own = by_claim.pop(key)
+                    done = entry.get("done")
+                    counts[done or "refused"] = counts.get(done or "refused", 0) + 1
+                    entries.append({"page": page, "job": key[3], "own": own, "done": done, "why": entry.get("why")})
+                    if done in ("deleted", "lease_lost"):
+                        if own:
+                            self.claims[page]["lease_lost"] = {"at": int(now), "why": "settled_claim"}
+                            self.claims[page]["settled_claim"] = key[3]
+                        else:
+                            del self.claims[page]
+                    else:
+                        self.claims[page]["settle_checked_at"] = int(now)
+                self.persist()
+            else:
+                entries = [{"page": page, "job": job, "own": own} for page, job, own in due]
+        except (RuntimeError, ValueError, OSError) as error:
+            try:
+                print(json.dumps({"event": "boinc_batch_settle_claims_failed", "schema_version": 1,
+                                  "pages": len(due), "error": str(error)[:500]}, sort_keys=True),
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
+            return
+        try:
+            print(json.dumps({"event": "boinc_batch_settle_claims", "schema_version": 1,
+                              "confirm": mode == "confirm", "asked": len(due), "counts": counts,
+                              "pages": entries}, sort_keys=True), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
 
     def leased(self, item, now):
         """The lease fields a claim keeps (#2146), from claim pull's summary entry: its
@@ -6035,6 +6130,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         journals = {**{page: c["own"] for page, c in conflicts.items() if c["own"] is not None}, **owned}
         feed.renew_held(journals, now)
         feed.retire_sweep(journals, now)
+        feed.settle_claims(journals, conflicts, now)
         # A lease renewal just found lost stands its page down before any submit or export.
         owned = own(records)
     held_results(state, held_jobs, now)

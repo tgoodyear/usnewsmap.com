@@ -77,7 +77,12 @@
 #                         HANDOFF_REREAD (RETIRE_CONFIRM=1 and QUEUE_URL only), settles each
 #                         re-read of a page retired in the same run: checks the claim is that
 #                         message (sha256 and claimed_at), records the ledger outcome
-#                         already_imported, then deletes the message. Writes
+#                         already_imported, then deletes the message. HANDOFF_SETTLED (same
+#                         form and conditions; HANDOFF_RETIRE may then be unset) settles claims
+#                         whose page's work is done for good by the named job (published, or a
+#                         reserved first attempt the controller found published in the history
+#                         archive) once the ledger's latest outcome for the page is an import:
+#                         outcome already_imported, message deleted, claim ended. Writes
 #                         scheduler/retire-settled.json, or
 #                         scheduler/plans/<plan>/retire-settled.json with the runner's BATCH_SCOPE
 #   HANDOFF_STEP=dead-letter JOB_IDS=<id>[,<id>...]
@@ -574,8 +579,9 @@ case "${HANDOFF_STEP:-}" in
   retire-settled)
     # Settled claims retired (stale-claim design, 13 Dec 2026): a dry run unless RETIRE_CONFIRM=1.
     [[ ${RETIRE_NONCE:-} =~ ^[A-Za-z0-9]{8,64}$ ]] || fail "RETIRE_NONCE is 8 to 64 letters or digits"
-    [ -n "${HANDOFF_RETIRE:-}" ] || fail "HANDOFF_RETIRE names the claims to retire"
-    IFS=, read -r -a retire_claims <<< "$HANDOFF_RETIRE"
+    [ -n "${HANDOFF_RETIRE:-}${HANDOFF_SETTLED:-}" ] || fail "HANDOFF_RETIRE or HANDOFF_SETTLED names the claims"
+    retire_claims=()
+    [ -z "${HANDOFF_RETIRE:-}" ] || IFS=, read -r -a retire_claims <<< "$HANDOFF_RETIRE"
     [ "${#retire_claims[@]}" -le 100 ] || fail "HANDOFF_RETIRE is at most 100 claims"
     retire_args=()
     for c in "${retire_claims[@]}"; do
@@ -588,10 +594,24 @@ case "${HANDOFF_STEP:-}" in
       "") ;;
       *) fail "RETIRE_CONFIRM is 1 or unset" ;;
     esac
-    if [ -n "${HANDOFF_REREAD:-}" ]; then
+    # Claims settled for good by a journal of their page (published, or an archived run):
+    # their already_imported outcome goes in the ledger and their messages are deleted.
+    if [ -n "${HANDOFF_SETTLED:-}" ]; then
+      [ "${RETIRE_CONFIRM:-}" = 1 ] || fail "HANDOFF_SETTLED needs RETIRE_CONFIRM=1"
+      [ -n "${QUEUE_URL:-}" ] || fail "HANDOFF_SETTLED needs QUEUE_URL"
+      IFS=, read -r -a retire_settled <<< "$HANDOFF_SETTLED"
+      [ "${#retire_settled[@]}" -le 100 ] || fail "HANDOFF_SETTLED is at most 100 claims"
+      for r in "${retire_settled[@]}"; do
+        [[ $r =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z:[0-9a-f]{64}$ ]] ||
+          fail "HANDOFF_SETTLED is <doc_id>:<message sha256>:<claimed_at>:<job id>[,...]"
+        retire_args+=(--settled "$r")
+      done
+    fi
+    if [ -n "${HANDOFF_REREAD:-}${HANDOFF_SETTLED:-}" ]; then
       [ "${RETIRE_CONFIRM:-}" = 1 ] || fail "HANDOFF_REREAD needs RETIRE_CONFIRM=1"
-      [ -n "${QUEUE_URL:-}" ] || fail "HANDOFF_REREAD needs QUEUE_URL"
-      IFS=, read -r -a retire_rereads <<< "$HANDOFF_REREAD"
+      [ -n "${QUEUE_URL:-}" ] || fail "HANDOFF_REREAD and HANDOFF_SETTLED need QUEUE_URL"
+      retire_rereads=()
+      [ -z "${HANDOFF_REREAD:-}" ] || IFS=, read -r -a retire_rereads <<< "$HANDOFF_REREAD"
       [ "${#retire_rereads[@]}" -le 100 ] || fail "HANDOFF_REREAD is at most 100 re-reads"
       for r in "${retire_rereads[@]}"; do
         [[ $r =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z:[0-9a-f]{64}$ ]] ||

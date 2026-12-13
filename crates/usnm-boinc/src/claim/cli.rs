@@ -175,7 +175,7 @@ pub enum ClaimCommands {
         #[arg(
             long = "claim",
             value_name = "DOC_ID:MESSAGE_SHA256:JOB",
-            required = true
+            required_unless_present = "settled"
         )]
         claims: Vec<String>,
         /// Write the receipts.
@@ -186,7 +186,15 @@ pub enum ClaimCommands {
         /// in the ledger and its message is deleted. Repeat, up to 100.
         #[arg(long = "reread", value_name = "DOC_ID:MESSAGE_SHA256:CLAIMED_AT:JOB")]
         rereads: Vec<String>,
-        /// The queue, to delete the re-reads' messages; required with --reread.
+        /// A claim settled for good by a journal of its page (with --confirm only), as
+        /// `<doc id>:<message sha256>:<claimed_at>:<job id>`: the job is published, or a first
+        /// attempt the controller found published in the history archive, and the ledger's
+        /// latest outcome for the page is an import. Its `already_imported` outcome goes in the
+        /// ledger and its message is deleted. Repeat, up to 100.
+        #[arg(long = "settled", value_name = "DOC_ID:MESSAGE_SHA256:CLAIMED_AT:JOB")]
+        settled: Vec<String>,
+        /// The queue, to delete the re-reads' and settled claims' messages; required with
+        /// --reread or --settled.
         #[arg(long)]
         queue_url: Option<String>,
         /// Where the summary goes.
@@ -565,6 +573,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             claims,
             confirm,
             rereads,
+            settled,
             queue_url,
             summary,
             nonce,
@@ -589,6 +598,18 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 .iter()
                 .map(|c| parse_reread(c))
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                settled.len() <= 100,
+                "settle at most 100 settled claims a run"
+            );
+            anyhow::ensure!(
+                settled.is_empty() || (confirm && queue_url.is_some()),
+                "--settled needs --confirm and --queue-url"
+            );
+            let settled = settled
+                .iter()
+                .map(|c| parse_reread(c))
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let handoff = usnm_store::open(&handoff_url)?;
             let curated = usnm_store::open(&curated_url)?;
             let queue = queue_url
@@ -598,15 +619,15 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             // With re-reads, the ocr-sync lock (as enqueue, seed and claim pull take it) from
             // before the ledger is read until the outcomes are written, so no reservation is
             // made in between.
-            let locked = if rereads.is_empty() {
+            let locked = if rereads.is_empty() && settled.is_empty() {
                 None
             } else {
                 let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
                     usnm_state::docs::open_endpoint(&endpoint)?
                 } else {
-                    Arc::new(FileDocs::open(
-                        state_file.context("--reread needs --cosmos or --state-file")?,
-                    )?)
+                    Arc::new(FileDocs::open(state_file.context(
+                        "--reread and --settled need --cosmos or --state-file",
+                    )?)?)
                 };
                 let state = State::new(docs);
                 let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
@@ -624,6 +645,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                         queue.as_deref(),
                         Some(curated.as_ref()),
                         &rereads,
+                        &settled,
                         locked.as_ref().map(|(_, held)| held),
                     )
                     .await,

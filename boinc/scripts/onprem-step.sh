@@ -120,8 +120,9 @@ HANDOFF_RELEASE_VARS=" HANDOFF_DOCS "
 # Renewing held claims' leases (#2146): the claims, the lease and the summary's nonce.
 HANDOFF_RENEW_VARS=" HANDOFF_RENEW CLAIM_LEASE_HOURS RENEW_NONCE "
 # Retiring settled claims (stale-claim design, 13 Dec 2026): the claims, the nonce and the
-# confirmation (a dry run without RETIRE_CONFIRM), and the re-reads to settle with it.
-HANDOFF_RETIRE_VARS=" HANDOFF_RETIRE RETIRE_NONCE RETIRE_CONFIRM HANDOFF_REREAD "
+# confirmation (a dry run without RETIRE_CONFIRM), the re-reads to settle with it, and the
+# claims a journal of their page settled for good (an archived run's, or another plan's).
+HANDOFF_RETIRE_VARS=" HANDOFF_RETIRE RETIRE_NONCE RETIRE_CONFIRM HANDOFF_REREAD HANDOFF_SETTLED "
 HANDOFF_DEAD_LETTER_VARS=" JOB_IDS SOURCE_TRUNCATED_DOCS "
 # An operator's settlement of a page claimed again after its dead letter (#1417), as root on the
 # host only: never the controller's key.

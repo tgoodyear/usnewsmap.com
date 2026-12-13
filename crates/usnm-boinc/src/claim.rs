@@ -1558,6 +1558,108 @@ pub async fn settle_reread(
     ledger: &Ledger,
     held: Option<&usnm_ocr_local::boinc::Held>,
 ) -> anyhow::Result<Reread> {
+    settle_imported(
+        handoff,
+        queue,
+        curated,
+        (doc_id, message_sha256, claimed_at, job),
+        run,
+        ledger,
+        held,
+        ("retired", "reread_settled"),
+    )
+    .await
+}
+
+/// Why `job`'s journal can't settle the claim of `doc_id` for good, if it can't: the journal is
+/// the page's and either published, or a first attempt still `reserved` that the controller
+/// found published in the history archive (an archived run, which the archive took out of the
+/// hand-off, so only the reserved journal of its export again is left here). The archive is
+/// on-prem and out of this step's reach: for a reserved journal the controller vouches for it,
+/// and the ledger's import of the page (checked in [`settle_settled`]) is what this step proves.
+pub fn settles(record: &crate::Record, doc_id: &str) -> anyhow::Result<()> {
+    let job = &record.job.id;
+    ensure!(
+        record.job.message.key()?.doc_id() == doc_id,
+        "job {job} is not {doc_id}'s"
+    );
+    ensure!(
+        record.stage == crate::Stage::Published
+            || (record.stage == crate::Stage::Reserved && record.job.retry_of.is_none()),
+        "job {job} is neither published nor a first attempt the archive holds published"
+    );
+    Ok(())
+}
+
+/// Settle a claim whose page's work is done for good (an archived run of this plan's, or a
+/// journal of another plan's: published or archived): the page's latest ledger outcome must be
+/// an import (`imported`, or `already_imported`, which follows one), `job`'s journal must pass
+/// [`settles`], and the claim must be this claim and the page's latest reservation, as
+/// [`settle_reread`] checks. Then, as for a re-read, its `already_imported` outcome goes in the
+/// ledger and its message is deleted, so the lease never lapses for another plan to claim it.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_settled(
+    handoff: &dyn ObjectStore,
+    queue: &dyn Queue,
+    curated: &dyn ObjectStore,
+    doc_id: &str,
+    message_sha256: &str,
+    claimed_at: &str,
+    job: &str,
+    run: &str,
+    ledger: &Ledger,
+    held: Option<&usnm_ocr_local::boinc::Held>,
+) -> anyhow::Result<Reread> {
+    ensure!(
+        job.len() == 64 && job.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid job id"
+    );
+    let bytes = handoff
+        .get(&format!("dispatch/jobs/{job}/record.json"))
+        .await?
+        .with_context(|| format!("no journal for job {job}"))?;
+    let record: crate::Record = serde_json::from_slice(&bytes)?;
+    record.job.validate()?;
+    ensure!(
+        record.job.id == job,
+        "job {job}'s journal names another job"
+    );
+    settles(&record, doc_id)?;
+    let outcome = ledger
+        .outcomes
+        .get(doc_id)
+        .with_context(|| format!("the ledger has no outcome for {doc_id}"))?;
+    ensure!(
+        outcome.outcome == usnm_ocr_local::ledger::IMPORTED
+            || outcome.outcome == usnm_ocr_local::ledger::ALREADY_IMPORTED,
+        "the ledger's latest outcome for {doc_id} is not an import"
+    );
+    settle_imported(
+        handoff,
+        queue,
+        curated,
+        (doc_id, message_sha256, claimed_at, job),
+        run,
+        ledger,
+        held,
+        ("settled", "settled_claim"),
+    )
+    .await
+}
+
+/// The common end of [`settle_reread`] and [`settle_settled`]: `source` names the outcome's
+/// source (`<source>:<job>`) and `ended` the claim's end.
+#[allow(clippy::too_many_arguments)]
+async fn settle_imported(
+    handoff: &dyn ObjectStore,
+    queue: &dyn Queue,
+    curated: &dyn ObjectStore,
+    (doc_id, message_sha256, claimed_at, job): (&str, &str, &str, &str),
+    run: &str,
+    ledger: &Ledger,
+    held: Option<&usnm_ocr_local::boinc::Held>,
+    (source, ended): (&str, &str),
+) -> anyhow::Result<Reread> {
     let Some(mut claim) = load(handoff, doc_id).await? else {
         bail!("no claim for {doc_id}");
     };
@@ -1598,7 +1700,7 @@ pub async fn settle_reread(
             outcome: usnm_ocr_local::ledger::ALREADY_IMPORTED.into(),
             cause: None,
             kind: None,
-            source: format!("retired:{job}"),
+            source: format!("{source}:{job}"),
             at: now,
             run: run.to_string(),
             message_sha256: Some(message_sha256.to_string()),
@@ -1612,7 +1714,7 @@ pub async fn settle_reread(
         Err(e) if e.downcast_ref::<LeaseLost>().is_some() => Reread::LeaseLost,
         Err(e) => return Err(e),
     };
-    claim.ended = Some("reread_settled".into());
+    claim.ended = Some(ended.into());
     save(handoff, doc_id, &claim).await?;
     Ok(done)
 }
@@ -1631,6 +1733,7 @@ pub async fn retire_all(
     queue: Option<&dyn Queue>,
     curated: Option<&dyn ObjectStore>,
     rereads: &[(&str, &str, &str, &str)],
+    settled: &[(&str, &str, &str, &str)],
     held: Option<&usnm_ocr_local::boinc::Held>,
 ) -> serde_json::Value {
     let (mut done, mut refused) = (Vec::new(), Vec::new());
@@ -1695,9 +1798,49 @@ pub async fn retire_all(
         }
         settled_rereads.push(entry);
     }
+    // Claims settled for good by a journal of the page (with `confirm` only): each with
+    // `done` (deleted or lease_lost) or `why` not.
+    let mut settled_claims = Vec::new();
+    for &(doc_id, message_sha256, claimed_at, job) in settled {
+        let mut entry = serde_json::json!({"doc_id": doc_id, "message_sha256": message_sha256,
+                                           "claimed_at": claimed_at, "job": job});
+        let result = match (queue, curated) {
+            _ if !confirm => Err(anyhow::anyhow!(
+                "settled claims are settled only when confirmed"
+            )),
+            (Some(queue), Some(curated)) => {
+                settle_settled(
+                    handoff,
+                    queue,
+                    curated,
+                    doc_id,
+                    message_sha256,
+                    claimed_at,
+                    job,
+                    nonce,
+                    ledger,
+                    held,
+                )
+                .await
+            }
+            _ => Err(anyhow::anyhow!("no queue to settle it on")),
+        };
+        match result {
+            Ok(how) => entry["done"] = how.word().into(),
+            Err(e) => {
+                entry["why"] = format!("{e:#}")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+                    .into()
+            }
+        }
+        settled_claims.push(entry);
+    }
     serde_json::json!({
         "schema_version": 1,
         "nonce": nonce,
+        "settled_claims": settled_claims,
         "created_at": Utc::now().timestamp(),
         "confirm": confirm,
         "rereads": settled_rereads,

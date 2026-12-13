@@ -4018,6 +4018,55 @@ class QueueModeTests(unittest.TestCase):
                 self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
                 self.assertIn(page, self.state["claims"])
 
+    def test_another_plans_archived_run_is_settled_elsewhere_and_this_plans_claim_settled(self):
+        # 13 Dec: native-feed-9's journal of page 1 is a reserved re-export of a run the history
+        # archive holds published. Its message lapsed to this plan: settled elsewhere, not a
+        # disputed conflict, once the tick reads the archive; and this plan's claim is settled.
+        page = message(1)["page"]
+        other = self.foreign(1, "reserved", plan="native-feed-9")
+        other_id = other["job"]["id"]
+        self.assertEqual(batch.owned_records(
+            {**self.config, "pages": [{"page": page, "batch": "test_batch"}]},
+            [{**other, "archived_run": "0581"}], conflicts=(found := {})), {})
+        self.assertEqual((found[page]["settled_elsewhere"], found[page]["settled_by"]), (True, other_id))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        archive = Path(tmp.name)
+        run = archive / "batches" / "0581"
+        journal = run / "handoff" / "dispatch" / "jobs" / other_id / "record.json"
+        journal.parent.mkdir(parents=True)
+        (run / "receipts").mkdir()
+        journal.write_text(json.dumps({**other, "stage": "published"}))
+        (run / "manifest.json").write_text(json.dumps({"plan": "native-feed-9", "pages": 1}))
+        digest = hashlib.sha256((run / "manifest.json").read_bytes()).hexdigest()
+        for name in ("dispatch.json", "bridge.json"):
+            (run / "receipts" / name).write_text(json.dumps({"complete": True, "manifest_sha256": digest}))
+        for archive_dir in (None, archive):
+            with self.subTest(archive_dir=archive_dir):
+                self.setUp()
+                self.fake = RetireFake([leased(1, NOW - 60, NOW + 3600)] +
+                                       [message(number) for number in range(2, 8)])
+                self.config["retire_settled"] = "confirm"
+                self.fake.rows = [copy.deepcopy(other)]
+                self.fake.extra_existing = {other_id}
+                with contextlib.redirect_stderr(io.StringIO()):
+                    event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                                       archive_dir=archive_dir)
+                if archive_dir is None:
+                    # Without the archive's word it can't be told from an unsubmitted one.
+                    self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (1, 0))
+                    self.assertEqual(self.fake.settled, [])
+                    self.assertIn(page, self.state["claims"])
+                    continue
+                self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (0, 1))
+                # The page is claimed during the tick; the next tick settles that claim.
+                with contextlib.redirect_stderr(io.StringIO()):
+                    batch.tick(self.config, self.state, self.fake, lambda: None, NOW + 60,
+                               archive_dir=archive_dir)
+                self.assertEqual([entry[3] for entry in self.fake.settled[0]], [other_id])
+                self.assertNotIn(page, self.state["claims"])
+                self.assertFalse([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
+
     def test_a_conflict_over_failed_or_unsettled_work_still_alerts(self):
         page = message(1)["page"]
         for stage in ("failed", "submitted"):
@@ -5126,13 +5175,18 @@ class RetireFake(QueueFake):
         self.rereads = []
         self.refuse = set()
         self.reread_refuse = set()
+        self.settled = []
+        self.settle_refuse = set()
         self.fail = None
 
-    def retire_settled(self, claims, confirm, rereads=()):
+    def retire_settled(self, claims, confirm, rereads=(), settled=()):
         self.actions.append(("retire-settled", len(claims), confirm))
-        self.retirements.append((list(claims), confirm))
+        if claims:
+            self.retirements.append((list(claims), confirm))
         if rereads:
             self.rereads.append(list(rereads))
+        if settled:
+            self.settled.append(list(settled))
         if self.fail:
             raise self.fail
         done = "retired" if confirm else "retirable"
@@ -5146,7 +5200,11 @@ class RetireFake(QueueFake):
                              **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
                                 and (doc, sha) not in self.reread_refuse
                                 else {"why": "the claim for it is another claim"})}
-                            for doc, sha, at, job in rereads]}
+                            for doc, sha, at, job in rereads],
+                "settled_claims": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
+                                    **({"why": "the ledger has no outcome"} if doc in self.settle_refuse
+                                       else {"done": "deleted"})}
+                                   for doc, sha, at, job in settled]}
 
 
 class RetireSettledTests(unittest.TestCase):
@@ -5279,6 +5337,79 @@ class RetireSettledTests(unittest.TestCase):
         self.fake.fail = RuntimeError("step failed")
         feed.retire_sweep(self.journals, NOW)
         self.assertNotIn("retired", self.state["claims"][self.page])
+
+    def archived(self):
+        return {**record(self.page, 1, "reserved"), "archived_run": "0581"}
+
+    def test_an_archived_runs_claim_has_its_message_deleted_not_left_to_lapse(self):
+        # The source of the 13 Dec conflicts: an own journal settled as an archived run stops
+        # renewing; its claim's message must be deleted, not left for another plan to claim.
+        feed = self.feed("confirm")
+        feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
+        journals = {self.page: self.archived()}
+        feed.retire_sweep(journals, NOW)
+        self.assertEqual(self.fake.retirements, [])  # not published: retire_sweep leaves it
+        feed.settle_claims(journals, {}, NOW)
+        self.assertEqual(self.fake.settled, [[(message(1)["doc_id"], message(1)["message_sha256"],
+                                               iso(NOW - 60), "1".zfill(64))]])
+        claim = self.state["claims"][self.page]
+        self.assertEqual((claim["settled_claim"], claim["lease_lost"]["why"]), ("1".zfill(64), "settled_claim"))
+        # Done: never asked again, and never renewed.
+        feed.settle_claims(journals, {}, NOW + batch.RETIRE_RECHECK_SECS)
+        self.assertEqual(len(self.fake.settled), 1)
+
+    def test_a_claim_settled_elsewhere_has_its_message_deleted_and_is_dropped(self):
+        feed = self.feed("confirm")
+        feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
+        conflicts = {self.page: {"plans": ["native-feed-9"], "own": None, "settled_elsewhere": True,
+                                 "settled_by": "9".zfill(64)}}
+        feed.settle_claims({}, conflicts, NOW)
+        self.assertEqual(self.fake.settled[-1][0][3], "9".zfill(64))
+        self.assertNotIn(self.page, self.state["claims"])
+
+    def test_settling_a_claim_needs_confirm_and_a_settled_journal(self):
+        conflicts = {self.page: {"plans": ["x"], "own": None, "settled_elsewhere": True, "settled_by": "9" * 64}}
+        for mode in (None, "dry-run"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                feed = self.feed(mode)
+                feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
+                feed.settle_claims({self.page: self.archived()}, {}, NOW)
+                feed.settle_claims({}, conflicts, NOW)
+                self.assertEqual(self.fake.settled, [])
+                self.assertNotIn("lease_lost", self.state["claims"][self.page])
+        self.setUp()
+        feed = self.feed("confirm")
+        feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
+        # A disputed conflict, a stood-down page, or an own journal not archived: not asked.
+        for journals, entry in (({}, {**conflicts[self.page], "settled_elsewhere": False}),
+                                ({}, {**conflicts[self.page], "stood_down": True}),
+                                ({self.page: record(self.page, 1, "reserved")}, None)):
+            feed.settle_claims(journals, {self.page: entry} if entry else {}, NOW)
+        self.assertEqual(self.fake.settled, [])
+        # A claim recorded without claimed_at can't be checked as that claim: not asked.
+        self.setUp()
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.settle_claims({self.page: self.archived()}, {}, NOW)
+        self.assertEqual(self.fake.settled, [])
+
+    def test_a_refused_or_failed_settlement_keeps_the_claim_and_is_rechecked_later(self):
+        feed = self.feed("confirm")
+        feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
+        journals = {self.page: self.archived()}
+        self.fake.settle_refuse = {message(1)["doc_id"]}
+        feed.settle_claims(journals, {}, NOW)
+        self.assertNotIn("lease_lost", self.state["claims"][self.page])
+        feed.settle_claims(journals, {}, NOW + 60)
+        self.assertEqual(len(self.fake.settled), 1)
+        self.fake.settle_refuse, self.fake.fail = set(), RuntimeError("step failed")
+        with contextlib.redirect_stderr(io.StringIO()):
+            feed.settle_claims(journals, {}, NOW + batch.RETIRE_RECHECK_SECS)
+        self.assertNotIn("lease_lost", self.state["claims"][self.page])
+        self.fake.fail = None
+        feed.settle_claims(journals, {}, NOW + batch.RETIRE_RECHECK_SECS)
+        self.assertIn("lease_lost", self.state["claims"][self.page])
 
     def test_the_config_mode_is_checked(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent.resolve()) as tmp:

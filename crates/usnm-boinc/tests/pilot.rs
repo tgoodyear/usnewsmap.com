@@ -4203,6 +4203,7 @@ mod queue_feed {
             None,
             None,
             &[],
+            &[],
             None,
         )
         .await;
@@ -4229,6 +4230,7 @@ mod queue_feed {
                     Some(q),
                     Some(curated),
                     &[(DOC, newer_ref.as_str(), at.as_str(), id)],
+                    &[],
                     None,
                 )
                 .await
@@ -4246,6 +4248,7 @@ mod queue_feed {
             Some(q),
             Some(curated),
             &[(DOC, newer_sha.as_str(), newer.claimed_at.as_str(), id)],
+            &[],
             None,
         )
         .await;
@@ -4300,6 +4303,96 @@ mod queue_feed {
             .as_str()
             .unwrap()
             .contains("ended"));
+    }
+
+    #[tokio::test]
+    async fn a_claim_settled_by_an_archived_run_is_settled_and_its_message_deleted() {
+        // The page was imported at 1 s and queued again at 2 s; the job's journal here is the
+        // reserved one of its export again (the archive took the published one away).
+        let (f, mut record, _) = settled(1, Some(2)).await;
+        let id = record.job.id.clone();
+        let put = |record: &usnm_boinc::Record| {
+            let (handoff, bytes) = (f.handoff.clone(), serde_json::to_vec(record).unwrap());
+            let path = format!("dispatch/jobs/{id}/record.json");
+            async move { handoff.put(&path, bytes, "application/json").await.unwrap() }
+        };
+        let newer = handoff_claim(&f).await;
+        let newer_sha = usnm_ocr_contract::boinc::sha256(newer.text.as_bytes());
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let q = f.fx.stores.queue.as_ref();
+        let curated = f.fx.stores.curated.as_ref();
+        let settle = |confirm: bool, ledger: ledger::Ledger| {
+            let (handoff, sha, at, id) = (
+                f.handoff.clone(),
+                newer_sha.clone(),
+                newer.claimed_at.clone(),
+                id.clone(),
+            );
+            async move {
+                claim::retire_all(
+                    handoff.as_ref(),
+                    &ledger,
+                    &[],
+                    confirm,
+                    "s1",
+                    Some(q),
+                    Some(curated),
+                    &[],
+                    &[(DOC, sha.as_str(), at.as_str(), id.as_str())],
+                    None,
+                )
+                .await
+            }
+        };
+        // Refused: not confirmed, a failed journal, or no import in the ledger.
+        let dry = settle(false, ledger.clone()).await;
+        assert!(dry["settled_claims"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("confirmed"));
+        record.stage = Stage::Failed;
+        put(&record).await;
+        let failed = settle(true, ledger.clone()).await;
+        assert!(
+            failed["settled_claims"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("neither"),
+            "{failed}"
+        );
+        record.stage = Stage::Reserved;
+        put(&record).await;
+        let none = settle(true, ledger::Ledger::default()).await;
+        assert!(
+            none["settled_claims"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("no outcome"),
+            "{none}"
+        );
+        assert_eq!(handoff_claim(&f).await, newer);
+        let queued = q.approximate_count(BULK).await.unwrap();
+        // A reserved first attempt of an imported page: settled, its message deleted.
+        let body = settle(true, ledger.clone()).await;
+        assert_eq!(body["settled_claims"][0]["done"], "deleted", "{body}");
+        assert_eq!(
+            handoff_claim(&f).await.ended.as_deref(),
+            Some("settled_claim")
+        );
+        let after = ledger::load(curated).await.unwrap();
+        let outcome = after.outcomes.get(DOC).unwrap();
+        assert_eq!(outcome.outcome, ledger::ALREADY_IMPORTED);
+        assert_eq!(outcome.source, format!("settled:{id}"));
+        assert!(q.approximate_count(BULK).await.unwrap() < queued);
+        // Ended now: settling it again is refused.
+        let again = settle(true, after).await;
+        assert!(
+            again["settled_claims"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("ended"),
+            "{again}"
+        );
     }
 
     #[tokio::test]
@@ -4359,6 +4452,7 @@ mod queue_feed {
             "n2",
             None,
             None,
+            &[],
             &[],
             None,
         )

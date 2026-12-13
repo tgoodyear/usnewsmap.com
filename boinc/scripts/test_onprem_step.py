@@ -848,6 +848,9 @@ class OnpremStep(unittest.TestCase):
         self.assertIn("HANDOFF_STEP=retire-settled", lines)
         self.assertIn("HANDOFF_REREAD=" + reread, lines)
         self.assertIn("BATCH_SCOPE=queue-feed-13", lines)
+        done = self.run_step(ssh=step + " --var HANDOFF_SETTLED=" + reread + " --what-if")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("HANDOFF_SETTLED=" + reread, [line.strip() for line in done.stdout.splitlines()])
         for extra in (" --var BATCH_SCOPE=other", " --var HANDOFF_RENEW=a_b", " --var LOCK_HOLDER=x"):
             with self.subTest(extra=extra):
                 done = self.run_step(ssh=step + extra + " --what-if")

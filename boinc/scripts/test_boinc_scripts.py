@@ -1740,6 +1740,29 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, bad)
         self.assertEqual(self.calls(), [])
 
+    def test_handoff_retire_settled_settles_settled_claims_only_when_confirmed_with_a_queue(self):
+        # A claim settled for good by a journal of its page (an archived run, or another plan's
+        # published one): no HANDOFF_RETIRE needed; the step checks the ledger and deletes it.
+        self.stub(self.RETIRE_STUB)
+        sha, job = "a" * 64, "b" * 64
+        entry = f"sn1_1900-01-01_ed-1_seq-1:{sha}:2026-12-13T10:00:00.123456Z:{job}"
+        queue = "https://x.queue.core.windows.net"
+        base = dict(RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_SETTLED=entry, QUEUE_URL=queue)
+        r = self.handoff("retire-settled", **base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertIn(f"--settled {entry}", calls[0])
+        self.assertIn(f"--queue-url {queue}", calls[0])
+        self.assertNotIn("--claim ", calls[0])
+        os.remove(self.log)
+        for bad in (dict(RETIRE_CONFIRM=""), dict(QUEUE_URL=""), dict(HANDOFF_SETTLED=""),
+                    dict(HANDOFF_SETTLED=f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"),
+                    dict(HANDOFF_SETTLED=f"../x:{sha}:2026-12-13T10:00:00Z:{job}"),
+                    dict(HANDOFF_SETTLED=",".join([entry] * 101))):
+            r = self.handoff("retire-settled", **{**base, **bad})
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertEqual(self.calls(), [])
+
     def test_handoff_retire_settled_refuses_bad_settings(self):
         sha, job = "a" * 64, "b" * 64
         base = dict(RETIRE_NONCE="abcdefgh12", HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}")
