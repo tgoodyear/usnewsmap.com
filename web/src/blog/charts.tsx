@@ -3,7 +3,7 @@
  * follow light and dark mode. Each is one series: the caption names it, every
  * bar carries its value as text, and nothing depends on color alone.
  */
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 export type Datum = { label: string; value: number; note?: string };
 
@@ -31,12 +31,14 @@ export function Columns({ title, data, format, children }: ChartProps) {
       <ol className="blog-columns" style={{ gridTemplateColumns: `repeat(${data.length}, minmax(0, 1fr))` }}>
         {data.map((d) => (
           <li key={d.label} title={d.note}>
-            <span className="blog-columns__value">{write(d.value, format)}</span>
-            <span
-              className="blog-columns__bar"
-              style={{ height: `${Math.max((d.value / max) * 100, 0.5)}%` }}
-              aria-hidden="true"
-            />
+            <span className="blog-columns__plot">
+              <span className="blog-columns__value">{write(d.value, format)}</span>
+              <span
+                className="blog-columns__bar"
+                style={{ "--share": Math.max(d.value / max, 0.005) } as CSSProperties}
+                aria-hidden="true"
+              />
+            </span>
             <span className="blog-columns__label">{d.label}</span>
           </li>
         ))}

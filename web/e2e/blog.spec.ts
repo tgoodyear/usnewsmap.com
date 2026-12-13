@@ -19,7 +19,26 @@ test("the blog lists its posts and opens one with its charts", async ({ page }) 
     .locator(".blog-columns__bar")
     .evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().height));
   expect(heights).toHaveLength(5);
-  expect(heights[2]!).toBeGreaterThan(heights[0]! * 5);
+  // Heights are in proportion to the values: 2.75M against 23.7M, and 6.56M between them.
+  expect(heights[0]! / heights[2]!).toBeCloseTo(2747479 / 23722885, 1);
+  expect(heights[1]! / heights[2]!).toBeCloseTo(6557925 / 23722885, 1);
+  const weekly = await page
+    .locator("figure", { hasText: "Tasks returned successfully" })
+    .locator(".blog-columns__bar")
+    .evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().height));
+  expect(weekly[2]! / weekly[1]!).toBeCloseTo(11481 / 15661, 1);
+  // Each level bar sits in its own row, under or beside its label.
+  const rows = await page
+    .locator("figure", { hasText: "Share of characters read wrong" })
+    .locator("li")
+    .evaluateAll((items) =>
+      items.map((item) => {
+        const label = item.querySelector(".blog-bars__label")!.getBoundingClientRect();
+        const track = item.querySelector(".blog-bars__track")!.getBoundingClientRect();
+        return track.top - label.top;
+      }),
+    );
+  for (const gap of rows) expect(Math.abs(gap)).toBeLessThan(60);
   const accessibility = await new AxeBuilder({ page }).analyze();
   expect(accessibility.violations).toEqual([]);
 });

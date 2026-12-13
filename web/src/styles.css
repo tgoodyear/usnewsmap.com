@@ -2305,20 +2305,28 @@ details.status-error > summary {
   list-style: none;
   margin: 0;
   padding: 0;
-  height: 220px;
 }
 .blog-columns li {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
   align-items: center;
   min-width: 0;
-  height: 100%;
+}
+/* The bars' shared scale: a bar's height is its share of the tallest value,
+   of the plot's height less the line its own value is written on. */
+.blog-columns__plot {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  width: 100%;
+  height: 180px;
 }
 .blog-columns__value {
   font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
-  margin-bottom: 4px;
+  line-height: 20px;
+  height: 20px;
 }
 .blog-columns__bar {
   width: 100%;
@@ -2326,8 +2334,7 @@ details.status-error > summary {
   background: var(--accent);
   border-radius: 4px 4px 0 0;
   flex: 0 0 auto;
-  /* The bars share the height left under the tallest value label. */
-  max-height: calc(100% - 4.4em);
+  height: calc(var(--share) * (100% - 20px));
 }
 .blog-columns__label {
   border-top: 1px solid var(--line);
@@ -2336,7 +2343,6 @@ details.status-error > summary {
   color: var(--muted);
   font-size: 0.8rem;
   padding-top: 4px;
-  height: 2.6em;
   line-height: 1.2;
 }
 .blog-bars {
@@ -2391,13 +2397,19 @@ details.status-error > summary {
   font-variant-numeric: tabular-nums;
 }
 @media (max-width: 480px) {
+  /* Each bar under its own label and value. */
   .blog-bars {
+    display: block;
+  }
+  .blog-bars li {
+    display: grid;
     grid-template-columns: 1fr max-content;
+    gap: 2px 10px;
+    margin-bottom: 10px;
   }
   .blog-bars__track {
     grid-column: 1 / -1;
-    grid-row: auto;
-    order: 1;
+    grid-row: 2;
   }
 }
 /* Links inside a post's sentences and lists are underlined, not marked by color alone. */
