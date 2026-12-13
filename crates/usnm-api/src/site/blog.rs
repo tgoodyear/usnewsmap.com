@@ -14,7 +14,9 @@ const POSTS_JSON: &str = include_str!("../../../../web/src/blog/posts.json");
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Post {
-    /// The day it was published, `YYYY-MM-DD`.
+    /// The day it was published, `YYYY-MM-DD`. The web app shows it; here only
+    /// the tests read it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) date: String,
     pub(super) description: String,
     pub(super) slug: String,
