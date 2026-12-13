@@ -6,4 +6,4 @@
 #
 # An empty value means not pinned yet: the build then installs from the snapshot, as the
 # Containerfile's default does.
-NATIVE_BASE=
+NATIVE_BASE=ghcr.io/tgoodyear/usnm-tesseract-base@sha256:7a085027377759f3c53fc56e4820a0778a47be1489d16a369e02f858e3b920b5

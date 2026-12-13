@@ -7,4 +7,4 @@
 #
 # An empty value means not pinned yet: the build then installs from the snapshot, as the
 # Containerfile's default does.
-QWEN_BASE=
+QWEN_BASE=ghcr.io/tgoodyear/usnm-tesseract-base@sha256:fb962ba8719bb7898df9976ff4215f8d41ecd5a2a6e1f342ed87a05d3a068e5d

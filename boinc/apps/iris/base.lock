@@ -7,5 +7,5 @@
 #
 # An empty value means not pinned yet: the build then installs from the snapshot, as the
 # Containerfile's defaults do. Both are pinned or neither.
-IRIS_TOOLS_BASE=
-IRIS_BASE=
+IRIS_TOOLS_BASE=ghcr.io/tgoodyear/usnm-tesseract-base@sha256:7b770dc22e868a499d63ac92d2dd7b5ebbc94750424db3f2fefb60e53536c634
+IRIS_BASE=ghcr.io/tgoodyear/usnm-tesseract-base@sha256:7a525c23fa14b2f45f0f886fbad9da0cf2b4710622afb22977265b21e7c97ea5
