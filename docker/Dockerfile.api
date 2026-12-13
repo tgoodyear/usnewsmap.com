@@ -28,6 +28,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The home page's example searches, which the API warms (include_str!).
 COPY web/src/examples.json ./web/src/examples.json
+# The blog's posts, for their paths and page heads (include_str!).
+COPY web/src/blog/posts.json ./web/src/blog/posts.json
 # The share-image timeout/error fallback is embedded in the API.
 COPY web/public/og-image.png ./web/public/og-image.png
 # The reconstructed build records of early index versions, for /v1/versions (include_str!).

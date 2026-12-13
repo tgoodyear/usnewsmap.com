@@ -5,7 +5,8 @@
 //!   image build wrote next to each one.
 //! - Paths that look like app routes (no file extension, not under
 //!   `/assets/`) get `index.html`, so client-side routes survive a reload.
-//!   The app's own pages (`/`, `/datasets`, `/privacy`, `/credits`) are 200; any other
+//!   The app's own pages (`/`, `/datasets`, `/privacy`, `/credits`, `/blog` and its
+//!   posts) are 200; any other
 //!   such path gets the same shell with a 404, and the app shows a not-found
 //!   page. Missing files are a plain 404, which no cache may keep
 //!   (`no-store`): it can be a gap in a deploy. Each page gets its own title,
@@ -37,6 +38,7 @@ use tower_http::services::ServeDir;
 use crate::error::ApiError;
 use crate::AppState;
 
+mod blog;
 mod examples;
 mod head;
 pub(crate) mod sitemap;
@@ -181,6 +183,8 @@ fn is_app_page(path: &str) -> bool {
     examples::for_path(path).is_some()
         || search_query(path).is_some()
         || page_doc_id(path)
+        || blog::is_index(path)
+        || blog::for_path(path).is_some()
         || matches!(
             path.trim_end_matches('/'),
             "" | "/datasets" | "/privacy" | "/credits" | "/index.html"
@@ -1276,6 +1280,10 @@ mod tests {
             "/privacy/",
             "/credits",
             "/credits/",
+            "/blog",
+            "/blog/",
+            "/blog/2026-12-13-weekly-update",
+            "/blog/2026-12-13-weekly-update/",
             "/index.html",
             "/index.html/",
             "/search/gold",
@@ -1299,6 +1307,9 @@ mod tests {
             "/datasets/x",
             "/status/x",
             "/privacy/x",
+            "/blog/no-such-post",
+            "/blog/2026-12-13-weekly-update/x",
+            "/blogs",
             "/index.html/x",
             "/favicon.svg/",
             "/page",

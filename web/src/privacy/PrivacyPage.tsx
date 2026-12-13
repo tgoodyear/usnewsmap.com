@@ -19,7 +19,7 @@ export default function PrivacyPage() {
       </header>
       <main className="privacy">
         <h1>Privacy</h1>
-        <p className="privacy-updated">Last updated 9 December 2026.</p>
+        <p className="privacy-updated">Last updated 13 December 2026.</p>
         <p>
           US News Map has no accounts and sets no cookies. It shows no ads and runs no analytics or tracking scripts
           from other companies. Your browser's ordinary cache keeps copies of the site's files, as it does for any
@@ -38,8 +38,8 @@ export default function PrivacyPage() {
         <p>When you open a page on this site, your browser sends the site's server a short page-view record with:</p>
         <ul>
           <li>
-            the page's name and title (search, dataset details, privacy, OCR credits or page not found), never your
-            search;
+            the page's name and title (search, dataset details, privacy, OCR credits, blog or page not found), never
+            your search or which blog post you read;
           </li>
           <li>
             the site that linked you here, cut down to its domain (for example https://www.google.com), or "direct" if
@@ -209,7 +209,8 @@ export default function PrivacyPage() {
         </p>
       </main>
       <footer className="credits">
-        <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/credits">OCR credits</a>
+        <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/credits">OCR credits</a> ·{" "}
+        <a href="/blog">Blog</a>
       </footer>
     </div>
   );

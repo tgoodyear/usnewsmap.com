@@ -4,6 +4,7 @@ import { QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-qu
 import { App } from "./App";
 import { isRetryable, VersionChangedError } from "./api/client";
 import { NotFound } from "./components/NotFound";
+import { postForPath } from "./blog/posts";
 import { trackPageView } from "./pageview";
 import { DATASETS_PATH, docIdForPath, OLD_DATASETS_PATH, pageFor } from "./route";
 import "./styles.css";
@@ -12,12 +13,13 @@ import { enhanceSearchLanding } from "./searchLanding";
 import { syncRelatedSearches } from "./relatedSearches";
 import type { Meta } from "./api/types";
 
-// The dataset details, privacy and credits pages load only when visited.
+// The dataset details, privacy, credits and blog pages load only when visited.
 // The API serves index.html for app paths, so all work as direct links;
 // other paths get it with a 404, and the
 // not-found page.
 const DatasetsPage = lazy(() => import("./status/StatusPage"));
 const CreditsPage = lazy(() => import("./credits/CreditsPage"));
+const BlogPage = lazy(() => import("./blog/BlogPage"));
 const PrivacyPage = lazy(() => import("./privacy/PrivacyPage"));
 const PageViewPage = lazy(() => import("./pageview/PageViewPage"));
 const searchNavigation = document.getElementById("common-searches");
@@ -74,6 +76,10 @@ function mount() {
         ) : page === "privacy" ? (
           <Suspense fallback={<p role="status">Loading…</p>}>
             <PrivacyPage />
+          </Suspense>
+        ) : page === "blog" ? (
+          <Suspense fallback={<p role="status">Loading…</p>}>
+            <BlogPage post={postForPath(window.location.pathname)} />
           </Suspense>
         ) : page === "page" ? (
           <Suspense fallback={<p role="status">Loading…</p>}>

@@ -1,0 +1,113 @@
+//! The blog's pages: `/blog`, and `/blog/<slug>` for each post in
+//! `web/src/blog/posts.json`, the list the web app renders from
+//! (`web/src/blog/posts.ts`). A post's text is in the app; here are only its
+//! path, title and description, for the status code and the page's head.
+
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+
+const POSTS_JSON: &str = include_str!("../../../../web/src/blog/posts.json");
+
+/// One entry of the posts file. Unknown fields are an error, so this
+/// module's tests fail on an entry the web app's `Post` wouldn't have.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Post {
+    /// The day it was published, `YYYY-MM-DD`.
+    pub(super) date: String,
+    pub(super) description: String,
+    pub(super) slug: String,
+    pub(super) title: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Posts {
+    posts: Vec<Post>,
+}
+
+static POSTS: LazyLock<Vec<Post>> = LazyLock::new(|| {
+    serde_json::from_str::<Posts>(POSTS_JSON)
+        .map(|file| file.posts)
+        .unwrap_or_else(|e| {
+            // Checked by this module's tests; never block serving over it.
+            tracing::error!(error = %e, "web/src/blog/posts.json is unreadable; the blog has no posts");
+            Vec::new()
+        })
+});
+
+/// Whether `path` is the list of posts, with or without a trailing slash.
+pub(super) fn is_index(path: &str) -> bool {
+    path.trim_end_matches('/') == "/blog"
+}
+
+/// The post at `/blog/<slug>`, with or without a trailing slash.
+pub(super) fn for_path(path: &str) -> Option<&'static Post> {
+    let slug = path.strip_prefix("/blog/")?;
+    let slug = slug.strip_suffix('/').unwrap_or(slug);
+    POSTS.iter().find(|post| post.slug == slug)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_posts_file_parses_and_names_each_post_once() {
+        let file: Posts = serde_json::from_str(POSTS_JSON)
+            .unwrap_or_else(|e| panic!("web/src/blog/posts.json: {e}"));
+        assert!(!file.posts.is_empty());
+        let mut slugs = std::collections::BTreeSet::new();
+        for post in &file.posts {
+            assert!(slugs.insert(&post.slug), "{} is listed twice", post.slug);
+            assert!(
+                chrono::NaiveDate::parse_from_str(&post.date, "%Y-%m-%d").is_ok(),
+                "{}",
+                post.date
+            );
+            // The slug starts with the date and is one plain path segment.
+            assert!(post.slug.starts_with(&post.date), "{}", post.slug);
+            assert!(
+                post.slug
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{}",
+                post.slug
+            );
+            // With " · US News Map" the title stays within a search result's.
+            assert!(
+                (16..=46).contains(&post.title.chars().count()),
+                "{}",
+                post.title
+            );
+            assert!(
+                (110..=160).contains(&post.description.chars().count()),
+                "{}",
+                post.description
+            );
+        }
+    }
+
+    #[test]
+    fn posts_are_found_by_path() {
+        let post = &POSTS[0];
+        for path in [
+            format!("/blog/{}", post.slug),
+            format!("/blog/{}/", post.slug),
+        ] {
+            assert_eq!(for_path(&path).map(|p| &p.slug), Some(&post.slug));
+        }
+        for path in [
+            "/blog",
+            "/blog/",
+            "/blog/no-such-post",
+            "/blog//",
+            "/blogs",
+        ] {
+            assert!(for_path(path).is_none(), "{path}");
+        }
+        assert!(is_index("/blog") && is_index("/blog/"));
+        assert!(!is_index("/blog/x") && !is_index("/blogs"));
+    }
+}

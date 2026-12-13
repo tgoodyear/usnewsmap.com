@@ -135,7 +135,8 @@ export default function CreditsPage() {
         ))}
       </main>
       <footer className="credits">
-        <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a>
+        <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> ·{" "}
+        <a href="/blog">Blog</a>
       </footer>
     </div>
   );

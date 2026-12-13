@@ -1,0 +1,65 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import BlogPage from "./BlogPage";
+import manifest from "./posts.json";
+import { longDate, postForPath, postPath, POSTS } from "./posts";
+
+const texts = import.meta.glob("./posts/*.mdx", { query: "?raw", import: "default", eager: true });
+
+describe("the blog's posts", () => {
+  it("each have a text file, a dated slug and a head within a search result's limits", () => {
+    expect(Object.keys(texts).sort()).toEqual(POSTS.map((post) => `./posts/${post.slug}.mdx`).sort());
+    for (const post of manifest.posts) {
+      // The API reads the same file and refuses any other field (site/blog.rs).
+      expect(Object.keys(post)).toEqual(["date", "description", "slug", "title"]);
+      expect(post.slug).toMatch(/^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/);
+      expect(post.slug.startsWith(post.date)).toBe(true);
+      expect(`${post.title} · US News Map`.length).toBeLessThanOrEqual(60);
+      expect(post.description.length).toBeGreaterThanOrEqual(110);
+      expect(post.description.length).toBeLessThanOrEqual(160);
+    }
+  });
+
+  it("are found by path and listed newest first", () => {
+    const post = POSTS[0]!;
+    expect(postForPath(postPath(post))).toBe(post);
+    expect(postForPath(`${postPath(post)}/`)).toBe(post);
+    expect(postForPath("/blog")).toBeNull();
+    expect(postForPath("/blog/no-such-post")).toBeNull();
+    expect(POSTS.map((p) => p.date)).toEqual(
+      POSTS.map((p) => p.date)
+        .sort()
+        .reverse(),
+    );
+    expect(longDate("2026-12-13")).toBe("13 December 2026");
+  });
+
+  it("use no em dash, as the rest of the site's text", () => {
+    for (const text of Object.values(texts)) expect(text).not.toContain("—");
+  });
+});
+
+describe("BlogPage", () => {
+  afterEach(cleanup);
+
+  it("lists every post with a link and its date", () => {
+    render(<BlogPage post={null} />);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Blog");
+    expect(document.title).toBe("Blog: weekly search and OCR updates · US News Map");
+    for (const post of POSTS) {
+      expect(screen.getByRole("link", { name: post.title })).toHaveProperty("pathname", postPath(post));
+      expect(screen.getByText(longDate(post.date))).toBeTruthy();
+    }
+  });
+
+  it("shows a post under its title, with its charts' values as text", async () => {
+    const post = postForPath("/blog/2026-12-13-weekly-update")!;
+    render(<BlogPage post={post} />);
+    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(post.title);
+    expect(document.title).toBe(`${post.title} · US News Map`);
+    expect(await screen.findByRole("heading", { level: 2, name: "Volunteer computing" })).toBeTruthy();
+    expect(screen.getByText("Pages searchable, by index version")).toBeTruthy();
+    expect(screen.getAllByText("23.8M")).toHaveLength(2);
+    expect(screen.getByText("4.62%")).toBeTruthy();
+  });
+});

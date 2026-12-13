@@ -1,6 +1,7 @@
 /// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import mdx from "@mdx-js/rollup";
 import { parse } from "smol-toml";
 import { pageFingerprint } from "./sitemap";
 import { fileURLToPath } from "node:url";
@@ -12,6 +13,8 @@ const api = process.env.USNM_API_ORIGIN ?? "http://127.0.0.1:8080";
 
 export default defineConfig({
   plugins: [
+    // Blog posts (src/blog/posts/*.mdx): Markdown that can use the chart components.
+    { enforce: "pre", ...mdx() },
     react(),
     {
       name: "ocr-credit-catalog",

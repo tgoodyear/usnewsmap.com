@@ -35,6 +35,12 @@ const CREDITS: (&str, &str) = (
      with the author, source and licence of each.",
 );
 
+const BLOG: (&str, &str) = (
+    "Blog: weekly search and OCR updates · US News Map",
+    "Weekly updates from US News Map on reading newspaper scans again, the volunteers' computers \
+     that do it, and what each change did to what a search finds.",
+);
+
 const NEWSPAPERS: &str = "American newspapers from the Library of Congress";
 const MAPPED: &str = "mapped by where and when each page was printed";
 
@@ -83,6 +89,15 @@ pub(super) fn for_page(path: &str, query: &str) -> Option<Head> {
         "/datasets" => return Some(Head::fixed(DATASETS)),
         "/credits" => return Some(Head::fixed(CREDITS)),
         _ => {}
+    }
+    if super::blog::is_index(path) {
+        return Some(Head::fixed(BLOG));
+    }
+    if let Some(post) = super::blog::for_path(path) {
+        return Some(Head {
+            title: format!("{} · US News Map", post.title),
+            description: post.description.clone(),
+        });
     }
     if let Some(example) = routes::for_path(path) {
         let query = routes::view_query(example, query);
@@ -481,6 +496,7 @@ mod tests {
             PRIVACY,
             DATASETS,
             CREDITS,
+            BLOG,
         ];
         for (title, description) in fixed {
             assert!(title.contains("US News Map"), "{title}");

@@ -1017,7 +1017,8 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
         <button type="button" className="link-button" aria-haspopup="dialog" onClick={openAbout}>
           About
         </button>{" "}
-        · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>
+        · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>{" "}
+        · <a href="/blog">Blog</a>
       </footer>
     </div>
   );

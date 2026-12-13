@@ -1,0 +1,114 @@
+import { Bars, Columns, Figures } from "../charts";
+
+This is the first of a weekly series. Each post will say what changed that week in three areas: reading the newspaper scans again (OCR), the volunteers' computers that do much of that reading, and the tests that decide which readings are good enough to search. Each will also say what the change did to what a search finds.
+
+This first post sets the starting point: where the index stands today compared with the first one, how volunteer computing works here, and four tests now running. All figures are as of 13 December 2026.
+
+## The index, from the first version to now
+
+The first search index went up on the evening of 28 September (US Eastern) with 2.75 million pages. By the next morning it held 6.56 million pages from 1,217 newspapers. On 3 October it reached the whole of the Library of Congress's Chronicling America collection as it then stood, 23.7 million pages. It has been rebuilt in full five times since, most recently on 22 November.
+
+<Figures
+  items={[
+    { label: "Pages searchable", value: "23,766,187" },
+    { label: "Newspapers", value: "4,691" },
+    { label: "Places of publication", value: "1,609" },
+    { label: "Languages", value: "29" },
+  ]}
+/>
+
+<Columns
+  title="Pages searchable, by index version"
+  format="millions"
+  data={[
+    { label: "28 Sep", value: 2747479 },
+    { label: "29 Sep", value: 6557925 },
+    { label: "3 Oct", value: 23722885 },
+    { label: "7 Oct", value: 23765561 },
+    { label: "22 Nov", value: 23766187 },
+  ]}
+>
+  Five of the twelve published versions. Source: <a href="/datasets">dataset details</a>, which lists every version.
+</Columns>
+
+The page count has been flat since October. What changed since then is the text behind those pages and how a search uses it:
+
+- **A second reading of most pages.** A search reads the Library of Congress's text and, on 15.2 million pages, the text of American Stories (Dell et al. 2023), a separate machine reading of the same scans. A match in either one counts. 4,608 pages can be found only through the second.
+- **Japanese-language newspapers.** 12,382 pages are searched in a reading we made with NDLOCR-Lite, from Japan's National Diet Library. These are pages whose text was missing or poorly read.
+- **Replacement text on 7,351 other pages.** Missing or garbled text hides matches. We read selected scans again with Tesseract and use the new text only after it passes quality checks. The [OCR credits](/credits) page names each engine and model.
+- **A view of each page.** Since 17 November each page has a view that sets its text out where the words sit on the scan. There you can mark a word as read right or wrong.
+- **Example searches that allow for misreadings.** This week 225 of the example searches gained misspellings that people had judged to be real mentions. The Dred Scott example now also finds "Dred seott", and the Mexican War example finds "mcxican war" and "mexicau war".
+
+## Volunteer computing
+
+Reading pages again at this scale takes a lot of computing, so the work is shared out through [BOINC](https://boinc.berkeley.edu/), the software behind many volunteer science projects. A computer that joins downloads a small batch of scans, reads them while it would otherwise be idle, and sends back the text. Nothing returned goes into search until it has passed the same checks as any other reading.
+
+The project is at [boinc.usnewsmap.com](https://boinc.usnewsmap.com/) and has been running since mid-October. It is still a small pilot:
+
+<Figures
+  items={[
+    { label: "Computers joined", value: "22" },
+    { label: "Reported in the last 7 days", value: "10" },
+    { label: "Accounts", value: "8" },
+  ]}
+/>
+
+Most of those computers are the project's own. Of the 21 that have returned work, 13 run Linux, 6 Windows and 2 macOS.
+
+<Columns
+  title="Tasks returned successfully, by week"
+  data={[
+    { label: "16 Nov", value: 3586 },
+    { label: "23 Nov", value: 15661 },
+    { label: "30 Nov", value: 11481 },
+    { label: "7 Dec", value: 13230 },
+  ]}
+>
+  Weeks start on Monday. A task is usually a batch of about ten pages. The server deletes old task records, so earlier
+  weeks are left out. Source: the project database, 13 December.
+</Columns>
+
+There are three kinds of task. Most are OCR: read a batch of pages with Tesseract. A second kind scores a reading without knowing the right answer, which helps choose between two readings of a page. A third runs on graphics cards and reads small crops for the comparison tests described below; its output is not searched.
+
+On the server side this week, a page that volunteers have already read is no longer sent out a second time when a later job asks for it, and the time a computer is given now scales with the number of pages it holds.
+
+To join, create an account at [boinc.usnewsmap.com](https://boinc.usnewsmap.com/) and add the project in BOINC Manager. The [volunteer guide](https://github.com/tgoodyear/usnewsmap.com/tree/main/docs/boinc/volunteer) has steps for Linux, macOS and Windows. Work goes out in small batches during the pilot, so a joined computer can sit idle for a while.
+
+## Tests now running
+
+A new reading is tested before it replaces anything. These four are the ones to watch.
+
+### A German Fraktur model
+
+Much of the German-language press in the collection is set in Fraktur. We fine-tuned Tesseract on public German transcriptions (Chronicling Germany, Reichsanzeiger-GT, and sets from the Neue Zürcher Zeitung and the Austrian National Library). On 115 pages from 18 newspapers, held out from training, the share of characters read wrong fell by more than half, and the new model was better on all 18.
+
+<Bars
+  title="Characters read wrong on 115 held-out German pages"
+  format="percent"
+  data={[
+    { label: "Stock model", note: "(frak2021)", value: 10.21 },
+    { label: "Fine-tuned", value: 4.62 },
+    { label: "Fine-tuned,", note: "synthetic lines added", value: 4.96 },
+  ]}
+>
+  Lower is better. Adding synthetic lines to the training data made the model worse, so that version was dropped.
+  Source: <a href="https://github.com/tgoodyear/usnewsmap.com/issues/2127">issue 2127</a>, 24 November.
+</Bars>
+
+Those pages are from European newspapers. The model is not used in search. Volunteers are now comparing its readings with the current ones on German pages printed in the United States, in 370 tasks that close on 19 January 2027.
+
+### People checking words
+
+At [check.usnewsmap.com](https://check.usnewsmap.com/) anyone can look at a small crop of a page and say which reading of it is right. The rules for counting the answers are fixed before a test opens. The first test closed on 7 December with 541 answers counted and met both of its rules ([issue 1915](https://github.com/tgoodyear/usnewsmap.com/issues/1915)). An English test is open until 19 January 2027 and an Italian and Polish one until 22 February 2027.
+
+### Cutting columns apart before reading
+
+When a page is read whole, lines from neighbouring columns sometimes run together, which breaks phrases a search would otherwise find. A change merged on 13 December splits the page image at the gaps between columns first. It is built and tested but switched off, and no page in search has been read this way yet.
+
+### A change we did not make
+
+We tried a different way of turning faint scans into black and white before reading them (Sauvola binarisation). It found more real words on faint pages, and it added wrong words almost as fast. Production was left alone ([issue 2393](https://github.com/tgoodyear/usnewsmap.com/issues/2393)).
+
+## Next week
+
+The next post will give the same figures again with a week's change, and results from any test that closes.

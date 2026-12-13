@@ -1,8 +1,8 @@
 /**
  * The page for a path. `/`, `/search/<query>` and known `/examples/<id>` are search, `/datasets`
- * the dataset details, `/privacy` the privacy notice, `/credits` the OCR credits, `/page/<doc_id>` one
- * page redrawn in its scan layout (#2026), and anything else not
- * found. The API answers the same paths with 200 and the rest with 404
+ * the dataset details, `/privacy` the privacy notice, `/credits` the OCR credits, `/blog` the blog and
+ * `/blog/<slug>` one of its posts (`blog/posts.json`), `/page/<doc_id>` one page redrawn in its scan
+ * layout (#2026), and anything else not found. The API answers the same paths with 200 and the rest with 404
  * (`is_app_page` in crates/usnm-api/src/site.rs). `/index.html` is the home
  * page's file, which the API serves with a 200, with or without a trailing
  * slash. `/status`, the dataset details' old path, is redirected to
@@ -10,9 +10,10 @@
  * server that doesn't redirect (the dev server). The page names are also the
  * routes `/v1/beacon` accepts (`ROUTES` in crates/usnm-api/src/routes/beacon.rs).
  */
+import { BLOG_PATH, postForPath } from "./blog/posts";
 import { exampleForPath } from "./examples";
 
-export type Page = "search" | "datasets" | "privacy" | "credits" | "page" | "not-found";
+export type Page = "search" | "datasets" | "privacy" | "credits" | "blog" | "page" | "not-found";
 
 /** The dataset details page's path, and its old one (#294). */
 export const DATASETS_PATH = "/datasets";
@@ -96,6 +97,7 @@ export function pagePath(docId: string): string {
 export function pageFor(pathname: string): Page {
   if (exampleForPath(pathname) || queryForPath(pathname) !== null) return "search";
   if (docIdForPath(pathname) !== null) return "page";
+  if (postForPath(pathname)) return "blog";
   switch (pathname.replace(/\/+$/, "")) {
     case "":
     case "/index.html":
@@ -107,6 +109,8 @@ export function pageFor(pathname: string): Page {
       return "credits";
     case "/privacy":
       return "privacy";
+    case BLOG_PATH:
+      return "blog";
     default:
       return "not-found";
   }
@@ -118,6 +122,7 @@ export const TITLES: Record<Page, string> = {
   datasets: "Dataset details and index status · US News Map",
   privacy: "Privacy and data handling · US News Map",
   credits: "OCR engine and model credits · US News Map",
+  blog: "Blog: weekly search and OCR updates · US News Map",
   page: "Newspaper page · US News Map",
   "not-found": "Page not found · US News Map",
 };
