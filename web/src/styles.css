@@ -2296,6 +2296,9 @@ details.status-error > summary {
   font-size: 0.85rem;
   margin: 12px 0 0;
 }
+.blog-chart__source p {
+  margin: 0;
+}
 .blog-columns {
   display: grid;
   gap: 6px;
@@ -2396,4 +2399,9 @@ details.status-error > summary {
     grid-row: auto;
     order: 1;
   }
+}
+/* Links inside a post's sentences and lists are underlined, not marked by colour alone. */
+.blog-post a,
+.blog-list a {
+  text-decoration: underline;
 }

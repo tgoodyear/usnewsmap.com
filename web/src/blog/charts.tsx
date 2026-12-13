@@ -41,7 +41,7 @@ export function Columns({ title, data, format, children }: ChartProps) {
           </li>
         ))}
       </ol>
-      {children && <p className="blog-chart__source">{children}</p>}
+      {children && <div className="blog-chart__source">{children}</div>}
     </figure>
   );
 }
@@ -66,7 +66,7 @@ export function Bars({ title, data, format, children }: ChartProps) {
           </li>
         ))}
       </ul>
-      {children && <p className="blog-chart__source">{children}</p>}
+      {children && <div className="blog-chart__source">{children}</div>}
     </figure>
   );
 }

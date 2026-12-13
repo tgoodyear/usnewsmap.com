@@ -60,7 +60,7 @@ export default function BlogPage({ post }: { post: Post | null }) {
           <h1>Blog</h1>
           <p>
             A weekly account of the work behind the search: reading the scans again, the volunteers&apos; computers that
-            do it, and what each change did to what a search finds.
+            do much of it, and what each change did to what a search finds.
           </p>
           <ul className="blog-list">
             {POSTS.map((entry) => (

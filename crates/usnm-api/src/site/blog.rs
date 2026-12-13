@@ -98,13 +98,7 @@ mod tests {
         ] {
             assert_eq!(for_path(&path).map(|p| &p.slug), Some(&post.slug));
         }
-        for path in [
-            "/blog",
-            "/blog/",
-            "/blog/no-such-post",
-            "/blog//",
-            "/blogs",
-        ] {
+        for path in ["/blog", "/blog/", "/blog/no-such-post", "/blog//", "/blogs"] {
             assert!(for_path(path).is_none(), "{path}");
         }
         assert!(is_index("/blog") && is_index("/blog/"));
