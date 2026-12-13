@@ -5122,8 +5122,12 @@ class RetireFake(QueueFake):
     def __init__(self, waiting):
         super().__init__(waiting)
         self.retirements = []
+        self.released = []
         self.refuse = set()
         self.fail = None
+
+    def release(self, doc_ids):
+        self.released.append(("release", list(doc_ids)))
 
     def retire_settled(self, claims, confirm):
         self.actions.append(("retire-settled", len(claims), confirm))
@@ -5182,18 +5186,20 @@ class RetireSettledTests(unittest.TestCase):
         feed.retire_sweep(self.journals, NOW + batch.RETIRE_RECHECK_SECS)
         self.assertEqual(len(self.fake.retirements), 2)
 
-    def test_a_confirmed_retirement_takes_the_newer_message_as_new_work(self):
+    def assert_settled_reread(self):
+        # The plan keeps its claim and journal; the newer message is listed and released.
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+        self.assertEqual(self.state["settled_rereads"][message(1)["doc_id"]]["messages"], ["e" * 64])
+        self.assertIn("e" * 64, batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+                      .held_pages()[message(1)["doc_id"]])
+        self.assertIn(("release", [message(1)["doc_id"]]), self.fake.released)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export"])
+
+    def test_a_confirmed_retirement_settles_the_newer_message_as_done(self):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
         feed.record([self.newer()], 1, self.journals, now=NOW)
-        claim = self.state["claims"][self.page]
-        self.assertEqual(claim["message"], "e" * 64)
-        self.assertEqual(self.state["retired_claims"]["1".zfill(64)],
-                         {"page": self.page, "message": message(1)["message_sha256"], "newer": "e" * 64, "at": NOW})
-        # owned_records passes the retired journal over, so the page is exported again.
-        self.assertTrue(batch.retired_record(self.journals[self.page], self.state["retired_claims"]))
-        self.assertFalse(batch.retired_record(record(self.page, 1, "submitted"), self.state["retired_claims"]))
-        self.assertFalse(batch.retired_record(record(self.page, 2, "published"), self.state["retired_claims"]))
+        self.assert_settled_reread()
 
     def test_the_sweep_retires_ahead_so_a_newer_message_needs_no_step(self):
         feed = self.feed("confirm")
@@ -5204,7 +5210,17 @@ class RetireSettledTests(unittest.TestCase):
         self.assertEqual(len(self.fake.retirements), 1)
         feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(len(self.fake.retirements), 1)
-        self.assertEqual(self.state["claims"][self.page]["message"], "e" * 64)
+        self.assert_settled_reread()
+
+    def test_a_retired_claim_in_dry_run_mode_is_asked_again_and_stays_a_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        feed = self.feed("dry-run")
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.retirements[-1][1], False)
+        self.assertNotIn("settled_rereads", self.state)
 
     def test_a_refused_retirement_stays_a_conflict(self):
         feed = self.feed("confirm")

@@ -2740,17 +2740,7 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
-def retired_record(record, retired):
-    """Whether `record` is a published journal whose claim was retired (QueueFeed.retire_claims):
-    the state's `retired_claims` names its job for its page. Its page's newer message is new
-    work, so the journal no longer stands for the page."""
-    entry = (retired or {}).get(record["job"]["id"])
-    return (isinstance(entry, dict) and record["stage"] == "published"
-            and entry.get("page") == record["job"]["message"]["page"])
-
-
-def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
-                  retired=None):
+def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
     dead-lettered root give way to the root an operator's deadline retry exported.
@@ -2767,9 +2757,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
     passes is an abandoned reservation this plan supersedes (`abandoned_reservation`), so a page
     whose every other journal passes it is no conflict and stays this plan's. `superseded`, a
-    dict, gets page -> [{"plan", "job"}] of the journals superseded. `retired` (the state's
-    `retired_claims`) names this plan's published journals whose claims were retired: they are
-    passed over, so the page's newer claim is exported as new work."""
+    dict, gets page -> [{"plan", "job"}] of the journals superseded."""
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
     by_page = {}
@@ -2779,8 +2767,6 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
                 "invalid dispatch journal")
         job = record["job"]
         page = job["message"]["page"]
-        if record["plan"] == config["plan"] and retired_record(record, retired):
-            continue
         if record["plan"] != config["plan"]:
             if page in wanted:
                 require(conflicts is not None,
@@ -3002,6 +2988,10 @@ class QueueFeed:
                 pages.setdefault(page.replace("/", "_"), set()).add(message)
         for doc, messages in self.settled_messages.items():
             pages.setdefault(doc, set()).update(messages)
+        for doc, entry in (self.state.get("settled_rereads") or {}).items():
+            for message in entry.get("messages", []) if isinstance(entry, dict) else []:
+                if isinstance(message, str) and ID.fullmatch(message):
+                    pages.setdefault(doc, set()).add(message)
         return {doc: sorted(messages) for doc, messages in sorted(pages.items())}
 
     def publish_settled(self):
@@ -3121,11 +3111,15 @@ class QueueFeed:
             except (RuntimeError, ValueError, OSError) as error:
                 errors.append(error)
                 retired = set()
+            rereads = [(page, claim) for page, claim in settled if page in retired]
             for page, claim in settled:
-                if page in retired:
-                    self.take_newer(page, claim, owned[page], now)
-                else:
+                if page not in retired:
                     conflict = True
+            if rereads:
+                try:
+                    self.settle_rereads(rereads, owned, now)
+                except (RuntimeError, ValueError, OSError) as error:
+                    errors.append(error)
         self.persist()
         if errors:
             raise_transport_errors(errors)
@@ -3181,19 +3175,30 @@ class QueueFeed:
             pass
         return retired
 
-    def take_newer(self, page, claim, record, now):
-        """The page's retired claim gives way to the newer one (stale-claim design): the newer
-        message is new work. Its scan is pushed again, and its job exported as a new one; the
-        published journal is passed over from now on (`retired_claims`, owned_records)."""
-        old = self.claims[page]
-        self.claims[page] = claim
-        self.state.setdefault("retired_claims", {})[record["job"]["id"]] = {
-            "page": page, "message": old["message"], "newer": claim["message"], "at": int(now)}
+    def settle_rereads(self, rereads, owned, now):
+        """A newer message for a page whose claim is retired (the maintainer's decision, 13 Dec
+        2026): the page was imported, so the re-read is done already. No job is made: the plan
+        keeps its claim and journal, the newer message goes on the held-pages list
+        (`settled_rereads`), and its claim is released, so the claim step deletes the message
+        when it comes round again."""
+        mine = self.state.setdefault("settled_rereads", {})
+        for page, claim in rereads:
+            entry = mine.setdefault(claim["doc_id"], {"page": page, "messages": [], "job": owned[page]["job"]["id"]})
+            if claim["message"] not in entry["messages"]:
+                entry["messages"].append(claim["message"])
+            entry["at"] = int(now)
+        self.persist()
+        # Listed first, so the claim step deletes the message rather than handing it to a plan.
+        publish = getattr(self.transport, "publish_held", None)
+        if publish is not None:
+            publish(self.held_pages())
+        self.transport.release([claim["doc_id"] for _, claim in rereads])
         try:
-            print(json.dumps({"event": "boinc_batch_claim_retired", "schema_version": 1, "page": page,
-                              "job": record["job"]["id"], "message_sha256": old["message"],
-                              "newer_message_sha256": claim["message"]}, sort_keys=True),
-                  file=sys.stderr, flush=True)
+            print(json.dumps({"event": "boinc_batch_reread_settled", "schema_version": 1,
+                              "pages": [{"page": page, "job": owned[page]["job"]["id"],
+                                         "message_sha256": self.claims[page]["message"],
+                                         "newer_message_sha256": claim["message"]} for page, claim in rereads]},
+                             sort_keys=True), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
 
@@ -5702,8 +5707,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         passed = {} if feed else None
         fresh_jobs = fresh.get("jobs") if isinstance(fresh.get("jobs"), dict) else server
         fresh_owned = owned_records(config, fresh_records, state.get("deadline_retries"), passed,
-                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None,
-                                    retired=state.get("retired_claims"))
+                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None)
         stand_down(fresh_owned, passed, state, fresh_jobs)
         in_flight = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])
         uncollected, missing = retained_backlog(config, fresh_records, fresh_owned, selected, fresh_pending,
@@ -5851,8 +5855,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         found = {} if feed else None
         taken = {}
         owned = owned_records(config, records, state.get("deadline_retries"), found,
-                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken,
-                              state.get("retired_claims"))
+                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken)
         down = stand_down(owned, found, state, server)
         conflicts.clear()
         conflicts.update(found or {})
@@ -6118,8 +6121,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # what a later summary adds beyond the pages collect already reported.
             conflicting = {} if feed else None
             mine = owned_records(config, found, state.get("deadline_retries"), conflicting,
-                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None,
-                                 retired=state.get("retired_claims"))
+                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None)
             stand_down(mine, conflicting, state, server)
             total = sum(record["stage"] == "published" for record in mine.values()) + sum(
                 bool(conflict["own"]) and conflict["own"]["stage"] == "published"
