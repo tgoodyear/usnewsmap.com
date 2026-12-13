@@ -38,8 +38,12 @@ describe("examples", () => {
   // Legacy /search/<query> links resolve to one example by their words alone
   // (EXAMPLE_BY_PATH in state/url.ts), so no two examples may share them.
   it("have unique legacy search paths", () => {
-    const paths = EXAMPLES.map((e) => searchPath(e.view.q ?? ""));
-    expect(new Set(paths).size).toBe(EXAMPLES.length);
+    const paths = EXAMPLES.flatMap((e) =>
+      [e.view.q ?? "", ...(e.legacyQ ? [e.legacyQ] : [])].map((q) => searchPath(q)),
+    );
+    expect(new Set(paths).size).toBe(paths.length);
+    // A legacy query is only kept while it differs from the example's query.
+    for (const e of EXAMPLES) if (e.legacyQ) expect(searchPath(e.legacyQ)).not.toBe(searchPath(e.view.q ?? ""));
   });
 
   it("have unique ids and views that survive the URL", () => {
@@ -105,11 +109,12 @@ describe("examples", () => {
 // and the API reads too (crates/usnm-api/src/prewarm.rs, which rejects
 // unknown fields). Typed as a record of `Example`'s keys, so adding a field
 // to the interface without listing it here fails to compile.
-const FIELDS: Record<keyof Example, "string" | "view"> = {
+const FIELDS: Record<keyof Example, "string" | "string?" | "view"> = {
   aggregate: "string",
   blurb: "string",
   era: "string",
   id: "string",
+  legacyQ: "string?",
   title: "string",
   view: "view",
 };
@@ -136,11 +141,11 @@ function shapeProblems(entry: unknown): string[] {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return ["not an object"];
   const out: string[] = [];
   const e = entry as Record<string, unknown>;
-  for (const k of Object.keys(FIELDS)) if (!(k in e)) out.push(`missing ${k}`);
+  for (const [k, kind] of Object.entries(FIELDS)) if (kind !== "string?" && !(k in e)) out.push(`missing ${k}`);
   for (const [k, v] of Object.entries(e)) {
     const kind = FIELDS[k as keyof Example];
     if (!kind) out.push(`unknown field ${k}`);
-    else if (kind === "string" && typeof v !== "string") out.push(`${k} is not a string`);
+    else if (kind !== "view" && typeof v !== "string") out.push(`${k} is not a string`);
     else if (kind === "view") {
       if (typeof v !== "object" || v === null || Array.isArray(v)) {
         out.push("view is not an object");

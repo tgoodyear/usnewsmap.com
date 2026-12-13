@@ -851,7 +851,7 @@ async fn legacy_searches_redirect_and_curated_results_render_without_javascript(
     assert!(body.contains("matching newspaper pages"));
     assert!(body.contains("1896-07-18"), "{body}");
     assert!(
-        body.contains("Fixture City B (New York area), NY has the most hits (42 pages)"),
+        body.contains("Fixture City B (New York area), NY has the most hits (43 pages)"),
         "{body}"
     );
     assert!(body.contains("cross of gold"), "{body}");
@@ -915,10 +915,12 @@ async fn legacy_searches_redirect_and_curated_results_render_without_javascript(
             get_site(&s, &format!("/examples/cross-of-gold?{query}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(
-            "<title>Newspaper coverage of &quot;cross of gold&quot; · US News Map</title>"
+            "<title>Newspaper coverage of &quot;cross of gold&quot; OR… · US News Map</title>"
         ));
-        assert!(body.contains("<h1>Newspaper coverage of &quot;cross of gold&quot;</h1>"));
-        assert!(body.contains("<p>Search results for &quot;cross of gold&quot;"));
+        assert!(body.contains("<h1>Newspaper coverage of &quot;cross of gold&quot; OR…</h1>"));
+        assert!(body.contains(
+            "<p>Search results for &quot;cross of gold&quot; OR &quot;cros of gold&quot; OR…"
+        ));
         assert!(!body.contains("<h1>Cross of Gold, 1896, in American newspapers</h1>"));
     }
     let resp = app(s.clone())

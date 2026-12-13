@@ -265,7 +265,9 @@ test("JavaScript browsers skip the static view before the bundle loads and show 
   await expect(page.getByTestId("map")).toHaveAttribute("data-basemap-ready", "true");
   await expect(page.getByTestId("map")).toHaveAttribute("data-overlay-ready", "true");
   await expect(page.getByRole("main")).toHaveCount(1);
-  await expect(page.getByRole("searchbox", { name: "Word or phrase" })).toHaveValue('"cross of gold"');
+  await expect(page.getByRole("searchbox", { name: "Word or phrase" })).toHaveValue(
+    '"cross of gold" OR "cros of gold" OR "croas of gold" OR "cross of goid"',
+  );
   expect(imageRequests).toEqual([]);
 });
 
@@ -459,13 +461,17 @@ test.describe("what the API tells crawlers", () => {
     });
     await page.goto(path);
     for (let load = 0; load < 2; load++) {
-      await expect(page.getByRole("searchbox", { name: "Word or phrase" })).toHaveValue('"cross of gold"');
+      await expect(page.getByRole("searchbox", { name: "Word or phrase" })).toHaveValue(
+        '"cross of gold" OR "cros of gold" OR "croas of gold" OR "cross of goid"',
+      );
       await expect(page).toHaveURL(/\/examples\/cross-of-gold(?:\?|$)/);
       await expect(page).toHaveTitle("Cross of Gold, 1896, in American newspapers · US News Map");
       await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", `${SITE}${path}`);
       await expect.poll(() => searches.length).toBeGreaterThan(0);
       for (const url of searches) {
-        expect(url.searchParams.get("q")).toBe('"cross of gold"');
+        expect(url.searchParams.get("q")).toBe(
+          '"cross of gold" OR "cros of gold" OR "croas of gold" OR "cross of goid"',
+        );
         expect(url.searchParams.get("from")).toBe("1896-06-01");
         expect(url.searchParams.get("to")).toBe("1896-12-31");
         expect(url.searchParams.get("bucket")).toBe("week");

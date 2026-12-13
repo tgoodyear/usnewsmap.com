@@ -18,6 +18,11 @@ export interface Example {
    * to mix the examples shown together, so a set spans several eras.
    */
   era: string;
+  /**
+   * The query before OCR misreadings were added to `view.q`, if it changed.
+   * Old `/search/...` links made from it keep the example's title.
+   */
+  legacyQ?: string;
 }
 
 // Preset searches (F-30). Each was checked against the real corpus for enough

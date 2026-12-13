@@ -276,8 +276,12 @@ const TITLE_LIMIT = 60;
 /** The view's fields that change which pages a search finds. */
 const FILTERS = ["source", "mode", "near", "from", "to", "state", "lang", "lccn", "series"] as const;
 
-/** The example searches by canonical path. */
-const EXAMPLE_BY_PATH = new Map(EXAMPLES.map((example) => [searchPath(example.view.q ?? ""), example]));
+/** The example searches by canonical path, and by the path of the query before OCR misreadings were added. */
+const EXAMPLE_BY_PATH = new Map(
+  EXAMPLES.flatMap((example) =>
+    [example.view.q ?? "", ...(example.legacyQ ? [example.legacyQ] : [])].map((q) => [searchPath(q), example] as const),
+  ),
+);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 

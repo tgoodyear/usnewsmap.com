@@ -108,6 +108,10 @@ pub struct Example {
     pub view: serde_json::Map<String, serde_json::Value>,
     /// The span of years the example belongs to, such as "1860-1877".
     pub era: String,
+    /// The query before OCR misreadings were added to `view.q`, if it
+    /// changed. Old `/search/...` links made from it keep the example's title.
+    #[serde(default, rename = "legacyQ")]
+    pub legacy_q: Option<String>,
 }
 
 static EXAMPLES: LazyLock<Vec<Example>> = LazyLock::new(|| {

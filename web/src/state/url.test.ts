@@ -30,7 +30,11 @@ describe("view URL", () => {
     document.head.append(canonical);
     const { result, unmount } = renderHook(() => useView());
     expect(window.location.pathname + window.location.search).toBe(path);
-    expect(result.current[0]).toMatchObject({ q: "Whig OR Whigs", from: "1834-01-01", to: "1856-12-31" });
+    expect(result.current[0]).toMatchObject({
+      q: "Whig OR vvhig OR wliig OR Whigs",
+      from: "1834-01-01",
+      to: "1856-12-31",
+    });
     expect(canonical.href).toBe(`https://usnewsmap.com${path}`);
     act(() => result.current[1]({ z: 4, c: [-90, 40] }));
     expect(window.location.pathname).toBe(path);
@@ -41,7 +45,7 @@ describe("view URL", () => {
       window.history.replaceState(null, "", path);
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
-    expect(result.current[0].q).toBe("Whig OR Whigs");
+    expect(result.current[0].q).toBe("Whig OR vvhig OR wliig OR Whigs");
     expect(canonical.href).toBe(`https://usnewsmap.com${path}`);
     unmount();
     canonical.remove();
@@ -59,7 +63,7 @@ describe("view URL", () => {
     window.history.replaceState(null, "", "/examples/cross-of-gold?from=&to=");
     const { result, unmount } = renderHook(() => useView());
     expect(result.current[0]).toMatchObject({ from: "", to: "" });
-    expect(document.title).toBe('Newspaper coverage of "cross of gold" · US News Map');
+    expect(document.title).toBe('Newspaper coverage of "cross of gold" OR… · US News Map');
     unmount();
     window.history.replaceState(null, "", "/");
   });

@@ -76,7 +76,7 @@ mod tests {
         let query = view_query(example, "q=wrong&from=1840-01-01&tab=table");
         let params: std::collections::BTreeMap<_, _> =
             form_urlencoded::parse(query.as_bytes()).collect();
-        assert_eq!(params["q"], "Whig OR Whigs");
+        assert_eq!(params["q"], "Whig OR vvhig OR wliig OR Whigs");
         assert_eq!(params["from"], "1840-01-01");
         assert_eq!(params["to"], "1856-12-31");
         assert_eq!(params["tab"], "table");

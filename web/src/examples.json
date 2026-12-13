@@ -1,11 +1,12 @@
 [
   {
-    "aggregate": "q=%28Whig+OR+vvhig+OR+wliig%29+OR+Whigs&from=1834-01-01&to=1856-12-31&bucket=month",
+    "aggregate": "q=Whig+OR+vvhig+OR+wliig+OR+Whigs&from=1834-01-01&to=1856-12-31&bucket=month",
     "blurb": "The party formed against Andrew Jackson in 1834 and split apart in the 1850s.",
     "era": "1828-1860",
     "id": "whigs",
+    "legacyQ": "Whig OR Whigs",
     "title": "Whig Party",
-    "view": { "bucket": "month", "from": "1834-01-01", "q": "(Whig OR vvhig OR wliig) OR Whigs", "to": "1856-12-31" }
+    "view": { "bucket": "month", "from": "1834-01-01", "q": "Whig OR vvhig OR wliig OR Whigs", "to": "1856-12-31" }
   },
   {
     "aggregate": "q=abolitionist*&from=1830-01-01&to=1860-12-31&bucket=month",
@@ -16,80 +17,87 @@
     "view": { "bucket": "month", "from": "1830-01-01", "q": "abolitionist*", "to": "1860-12-31" }
   },
   {
-    "aggregate": "q=%28%22Mexican+war%22+OR+%22mcxican+war%22+OR+%22mexicau+war%22+OR+%22mexiean+war%22+OR+%22moxican+war%22%29&from=1846-01-01&to=1849-12-31&bucket=month",
+    "aggregate": "q=%22Mexican+war%22+OR+%22mcxican+war%22+OR+%22mexicau+war%22+OR+%22mexiean+war%22&from=1846-01-01&to=1849-12-31&bucket=month",
     "blurb": "The war of 1846 to 1848, which ended with Mexico ceding the Southwest.",
     "era": "1828-1860",
     "id": "mexican-war",
+    "legacyQ": "\"Mexican war\"",
     "title": "Mexican-American War",
-    "view": { "bucket": "month", "from": "1846-01-01", "q": "(\"Mexican war\" OR \"mcxican war\" OR \"mexicau war\" OR \"mexiean war\" OR \"moxican war\")", "to": "1849-12-31" }
+    "view": { "bucket": "month", "from": "1846-01-01", "q": "\"Mexican war\" OR \"mcxican war\" OR \"mexicau war\" OR \"mexiean war\"", "to": "1849-12-31" }
   },
   {
-    "aggregate": "q=%28%22fugitive+slave%22+OR+%22fugitive+alave%22+OR+%22fugilive+slave%22+OR+%22fugitivo+slave%22%29+OR+%22fugitive+slaves%22&from=1850-01-01&to=1861-12-31&bucket=month",
+    "aggregate": "q=%22fugitive+slave%22+OR+%22fugitive+alave%22+OR+%22fugilive+slave%22+OR+%22fugitive+slaves%22&from=1850-01-01&to=1861-12-31&bucket=month",
     "blurb": "The 1850 law, part of the Compromise of 1850, and the cases it brought.",
     "era": "1828-1860",
     "id": "fugitive-slave",
+    "legacyQ": "\"fugitive slave\" OR \"fugitive slaves\"",
     "title": "Fugitive Slave Act",
     "view": {
       "bucket": "month",
       "from": "1850-01-01",
-      "q": "(\"fugitive slave\" OR \"fugitive alave\" OR \"fugilive slave\" OR \"fugitivo slave\") OR \"fugitive slaves\"",
+      "q": "\"fugitive slave\" OR \"fugitive alave\" OR \"fugilive slave\" OR \"fugitive slaves\"",
       "to": "1861-12-31"
     }
   },
   {
-    "aggregate": "q=%28%28%22know+nothing%22+OR+%22kuow+nothing%22%29+AND+%28party+OR+parly%29%29+OR+%22know+nothings%22+OR+%22American+party%22&from=1853-01-01&to=1858-12-31&bucket=month",
+    "aggregate": "q=%28%22know+nothing%22+AND+%28party+OR+parly%29%29+OR+%22know+nothings%22+OR+%22American+party%22&from=1853-01-01&to=1858-12-31&bucket=month",
     "blurb": "The nativist American Party, strongest in the mid-1850s.",
     "era": "1828-1860",
     "id": "know-nothing",
+    "legacyQ": "(\"know nothing\" AND party) OR \"know nothings\" OR \"American party\"",
     "title": "Know-Nothings",
     "view": {
       "bucket": "month",
       "from": "1853-01-01",
-      "q": "((\"know nothing\" OR \"kuow nothing\") AND (party OR parly)) OR \"know nothings\" OR \"American party\"",
+      "q": "(\"know nothing\" AND (party OR parly)) OR \"know nothings\" OR \"American party\"",
       "to": "1858-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Kansas+Nebraska%22+OR+%22kansaa+Nebraska%22+OR+%22Kansas+nebraaka%22+OR+%22Kansas+nobraska%22%29+OR+%22Kansas+and+Nebraska%22+OR+%28%22Nebraska+bill%22+OR+%22Nebraska+bil%22%29&from=1853-01-01&to=1858-12-31&bucket=month",
+    "aggregate": "q=%22Kansas+Nebraska%22+OR+%22kansaa+Nebraska%22+OR+%22Kansas+and+Nebraska%22+OR+%22Nebraska+bill%22&from=1853-01-01&to=1858-12-31&bucket=month",
     "blurb": "The 1854 law that let settlers in Kansas and Nebraska decide on slavery.",
     "era": "1828-1860",
     "id": "kansas-nebraska",
+    "legacyQ": "\"Kansas Nebraska\" OR \"Kansas and Nebraska\" OR \"Nebraska bill\"",
     "title": "Kansas-Nebraska Act",
     "view": {
       "bucket": "month",
       "from": "1853-01-01",
-      "q": "(\"Kansas Nebraska\" OR \"kansaa Nebraska\" OR \"Kansas nebraaka\" OR \"Kansas nobraska\") OR \"Kansas and Nebraska\" OR (\"Nebraska bill\" OR \"Nebraska bil\")",
+      "q": "\"Kansas Nebraska\" OR \"kansaa Nebraska\" OR \"Kansas and Nebraska\" OR \"Nebraska bill\"",
       "to": "1858-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Dred+Scott%22+OR+%22drad+Scott%22+OR+%22Dred+scolt%22+OR+%22Dred+seott%22%29+OR+%22Drcd+Scott%22&from=1856-01-01&to=1861-12-31&bucket=month",
+    "aggregate": "q=%22Dred+Scott%22+OR+%22drad+Scott%22+OR+%22Dred+scolt%22+OR+%22Drcd+Scott%22&from=1856-01-01&to=1861-12-31&bucket=month",
     "blurb": "The 1857 Supreme Court ruling on Black citizenship and slavery in the territories.",
     "era": "1828-1860",
     "id": "dred-scott",
+    "legacyQ": "\"Dred Scott\" OR \"Drcd Scott\"",
     "title": "Dred Scott",
-    "view": { "bucket": "month", "from": "1856-01-01", "q": "(\"Dred Scott\" OR \"drad Scott\" OR \"Dred scolt\" OR \"Dred seott\") OR \"Drcd Scott\"", "to": "1861-12-31" }
+    "view": { "bucket": "month", "from": "1856-01-01", "q": "\"Dred Scott\" OR \"drad Scott\" OR \"Dred scolt\" OR \"Drcd Scott\"", "to": "1861-12-31" }
   },
   {
-    "aggregate": "q=%28%22John+Brown%22+OR+%22John+browu%22+OR+%22John+hrown%22+OR+%22johu+Brown%22%29+AND+%28%22Harpers+Ferry%22+OR+%22Harper%27s+Ferry%22%29&from=1859-09-01&to=1860-03-31&bucket=week",
+    "aggregate": "q=%28%22John+Brown%22+OR+%22John+hrown%22+OR+%22John+browu%22%29+AND+%28%22Harpers+Ferry%22+OR+%22Harper%27s+Ferry%22%29&from=1859-09-01&to=1860-03-31&bucket=week",
     "blurb": "John Brown's raid in October 1859 and his execution that December.",
     "era": "1828-1860",
     "id": "john-brown",
+    "legacyQ": "\"John Brown\" AND (\"Harpers Ferry\" OR \"Harper's Ferry\")",
     "title": "Harpers Ferry, 1859",
     "view": {
       "bucket": "week",
       "from": "1859-09-01",
-      "q": "(\"John Brown\" OR \"John browu\" OR \"John hrown\" OR \"johu Brown\") AND (\"Harpers Ferry\" OR \"Harper's Ferry\")",
+      "q": "(\"John Brown\" OR \"John hrown\" OR \"John browu\") AND (\"Harpers Ferry\" OR \"Harper's Ferry\")",
       "to": "1860-03-31"
     }
   },
   {
-    "aggregate": "q=%28cholera+OR+cliolera+OR+eholera%29&mode=phrase&from=1830-01-01&to=1856-12-31&bucket=month",
+    "aggregate": "q=cholera+OR+eholera+OR+cliolera&from=1830-01-01&to=1856-12-31&bucket=month",
     "blurb": "Epidemic reports and cholera remedies around the outbreaks of 1832, 1849, and 1854.",
     "era": "1828-1860",
     "id": "cholera",
+    "legacyQ": "cholera",
     "title": "Cholera",
-    "view": { "bucket": "month", "from": "1830-01-01", "q": "(cholera OR cliolera OR eholera)", "to": "1856-12-31" }
+    "view": { "bucket": "month", "from": "1830-01-01", "q": "cholera OR eholera OR cliolera", "to": "1856-12-31" }
   },
   {
     "aggregate": "q=Mormon*&from=1838-01-01&to=1858-12-31&bucket=month",
@@ -100,15 +108,16 @@
     "view": { "bucket": "month", "from": "1838-01-01", "q": "Mormon*", "to": "1858-12-31" }
   },
   {
-    "aggregate": "q=%28sucre~ocr+OR+sncre+OR+sucrc+OR+sucro+OR+ucre%29&from=1840-01-01&to=1860-12-31&bucket=month&lang=fre",
+    "aggregate": "q=sucre~ocr+OR+ucre+OR+sncre+OR+sucrc&from=1840-01-01&to=1860-12-31&bucket=month&lang=fre",
     "blurb": "Sucre, French for sugar, in Louisiana's French and bilingual papers.",
     "era": "1828-1860",
     "id": "sucre-louisiana-french",
+    "legacyQ": "sucre~ocr",
     "title": "Sucre in French papers",
-    "view": { "bucket": "month", "from": "1840-01-01", "lang": ["fre"], "q": "(sucre~ocr OR sncre OR sucrc OR sucro OR ucre)", "to": "1860-12-31" }
+    "view": { "bucket": "month", "from": "1840-01-01", "lang": ["fre"], "q": "sucre~ocr OR ucre OR sncre OR sucrc", "to": "1860-12-31" }
   },
   {
-    "aggregate": "q=%28California+OR+cnlifornia%29+AND+%28%22gold+diggings%22+OR+%22gold+region%22+OR+%22gold+mines%22+OR+%28%22gold+mine%22+OR+%22gold+miae%22%29%29&from=1848-01-01&to=1850-12-31&bucket=week",
+    "aggregate": "q=California+AND+%28%22gold+diggings%22+OR+%22gold+region%22+OR+%22gold+mines%22+OR+%22gold+mine%22%29&from=1848-01-01&to=1850-12-31&bucket=week",
     "blurb": "News of gold in California and the rush of 1849 that followed.",
     "era": "1828-1860",
     "id": "california-gold-rush",
@@ -116,26 +125,27 @@
     "view": {
       "bucket": "week",
       "from": "1848-01-01",
-      "q": "(California OR cnlifornia) AND (\"gold diggings\" OR \"gold region\" OR \"gold mines\" OR (\"gold mine\" OR \"gold miae\"))",
+      "q": "California AND (\"gold diggings\" OR \"gold region\" OR \"gold mines\" OR \"gold mine\")",
       "to": "1850-12-31"
     }
   },
   {
-    "aggregate": "q=%28Sklaverei~ocr+OR+skiaverei+OR+solaverei%29+OR+%28Sclaverei~ocr+OR+sclavcrei+OR+sclaverci+OR+sclaverel%29+OR+%28Selaverei~ocr+OR+selaverel%29&from=1850-01-01&to=1860-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Sklaverei~ocr+OR+Sclaverei~ocr+OR+sclaverel+OR+Selaverei~ocr&from=1850-01-01&to=1860-12-31&bucket=month&lang=ger",
     "blurb": "Sklaverei, German for slavery, in German-language papers from Baltimore to Minnesota.",
     "era": "1828-1860",
     "id": "sklaverei-german",
+    "legacyQ": "Sklaverei~ocr OR Sclaverei~ocr OR Selaverei~ocr",
     "title": "Sklaverei in German papers",
     "view": {
       "bucket": "month",
       "from": "1850-01-01",
       "lang": ["ger"],
-      "q": "(Sklaverei~ocr OR skiaverei OR solaverei) OR (Sclaverei~ocr OR sclavcrei OR sclaverci OR sclaverel) OR (Selaverei~ocr OR selaverel)",
+      "q": "Sklaverei~ocr OR Sclaverei~ocr OR sclaverel OR Selaverei~ocr",
       "to": "1860-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Uncle+Tom%27s+Cabin%22+OR+%22Uncle+Tom%27s+cabiu%22+OR+%22Uncle+Tom%27s+cabln%22+OR+%22unclc+Tom%27s+Cabin%22+OR+%22unclo+Tom%27s+Cabin%22%29+OR+%22Unele+Tom%27s+Cabin%22+OR+%22Uucle+Tom%27s+Cabin%22&from=1851-06-01&to=1855-12-31&bucket=month",
+    "aggregate": "q=%22Uncle+Tom%27s+Cabin%22+OR+%22Unele+Tom%27s+Cabin%22+OR+%22Uucle+Tom%27s+Cabin%22&from=1851-06-01&to=1855-12-31&bucket=month",
     "blurb": "Harriet Beecher Stowe's antislavery novel, published as a book in 1852.",
     "era": "1828-1860",
     "id": "uncle-toms-cabin",
@@ -143,49 +153,54 @@
     "view": {
       "bucket": "month",
       "from": "1851-06-01",
-      "q": "(\"Uncle Tom's Cabin\" OR \"Uncle Tom's cabiu\" OR \"Uncle Tom's cabln\" OR \"unclc Tom's Cabin\" OR \"unclo Tom's Cabin\") OR \"Unele Tom's Cabin\" OR \"Uucle Tom's Cabin\"",
+      "q": "\"Uncle Tom's Cabin\" OR \"Unele Tom's Cabin\" OR \"Uucle Tom's Cabin\"",
       "to": "1855-12-31"
     }
   },
   {
-    "aggregate": "q=%28secession+OR+ecession+OR+socession%29&mode=phrase&from=1860-07-01&to=1861-06-30&bucket=week",
+    "aggregate": "q=secession+OR+ecession+OR+socession&from=1860-07-01&to=1861-06-30&bucket=week",
     "blurb": "Southern states left the Union between December 1860 and June 1861.",
     "era": "1860-1865",
     "id": "secession",
+    "legacyQ": "secession",
     "title": "Secession, 1860-1861",
-    "view": { "bucket": "week", "from": "1860-07-01", "q": "(secession OR ecession OR socession)", "to": "1861-06-30" }
+    "view": { "bucket": "week", "from": "1860-07-01", "q": "secession OR ecession OR socession", "to": "1861-06-30" }
   },
   {
-    "aggregate": "q=%28%22Fort+Sumter%22+OR+%22fori+Sumter%22+OR+%22ort+Sumter%22%29&from=1860-12-01&to=1861-06-30&bucket=week",
+    "aggregate": "q=%22Fort+Sumter%22+OR+%22ort+Sumter%22+OR+%22fori+Sumter%22&from=1860-12-01&to=1861-06-30&bucket=week",
     "blurb": "The siege and bombardment of the Charleston fort that opened the Civil War.",
     "era": "1860-1865",
     "id": "fort-sumter",
+    "legacyQ": "\"Fort Sumter\"",
     "title": "Fort Sumter, 1861",
-    "view": { "bucket": "week", "from": "1860-12-01", "q": "(\"Fort Sumter\" OR \"fori Sumter\" OR \"ort Sumter\")", "to": "1861-06-30" }
+    "view": { "bucket": "week", "from": "1860-12-01", "q": "\"Fort Sumter\" OR \"ort Sumter\" OR \"fori Sumter\"", "to": "1861-06-30" }
   },
   {
-    "aggregate": "q=%28%22Bull+Run%22+OR+%22bnll+Run%22%29+OR+%28Manassas+OR+manasfas%29&from=1861-07-01&to=1862-12-31&bucket=week",
+    "aggregate": "q=%22Bull+Run%22+OR+%22bnll+Run%22+OR+Manassas+OR+manasfas&from=1861-07-01&to=1862-12-31&bucket=week",
     "blurb": "Both Union defeats near Manassas, Virginia, in July 1861 and August 1862.",
     "era": "1860-1865",
     "id": "bull-run",
+    "legacyQ": "\"Bull Run\" OR Manassas",
     "title": "Bull Run, 1861-1862",
-    "view": { "bucket": "week", "from": "1861-07-01", "q": "(\"Bull Run\" OR \"bnll Run\") OR (Manassas OR manasfas)", "to": "1862-12-31" }
+    "view": { "bucket": "week", "from": "1861-07-01", "q": "\"Bull Run\" OR \"bnll Run\" OR Manassas OR manasfas", "to": "1862-12-31" }
   },
   {
-    "aggregate": "q=%28Antietam~ocr+OR+antletam+OR+autietam%29+OR+Sharpsburg~ocr&from=1862-09-01&to=1863-03-31&bucket=week",
+    "aggregate": "q=Antietam~ocr+OR+autietam+OR+antletam+OR+Sharpsburg~ocr&from=1862-09-01&to=1863-03-31&bucket=week",
     "blurb": "September 17, 1862, in Maryland: the bloodiest single day of the war.",
     "era": "1860-1865",
     "id": "antietam",
+    "legacyQ": "Antietam~ocr OR Sharpsburg~ocr",
     "title": "Antietam, 1862",
-    "view": { "bucket": "week", "from": "1862-09-01", "q": "(Antietam~ocr OR antletam OR autietam) OR Sharpsburg~ocr", "to": "1863-03-31" }
+    "view": { "bucket": "week", "from": "1862-09-01", "q": "Antietam~ocr OR autietam OR antletam OR Sharpsburg~ocr", "to": "1863-03-31" }
   },
   {
-    "aggregate": "q=%28Gettysburg+OR+gettyaburg%29&mode=phrase&from=1863-01-01&to=1863-12-31&bucket=week",
+    "aggregate": "q=Gettysburg+OR+gettyaburg&from=1863-01-01&to=1863-12-31&bucket=week",
     "blurb": "The battle in July 1863, and Lincoln's address at the cemetery in November.",
     "era": "1860-1865",
     "id": "gettysburg",
+    "legacyQ": "Gettysburg",
     "title": "Gettysburg, 1863",
-    "view": { "bucket": "week", "from": "1863-01-01", "q": "(Gettysburg OR gettyaburg)", "to": "1863-12-31" }
+    "view": { "bucket": "week", "from": "1863-01-01", "q": "Gettysburg OR gettyaburg", "to": "1863-12-31" }
   },
   {
     "aggregate": "q=%22emancipation+proclamation%22&from=1862-09-01&to=1863-12-31&bucket=week",
@@ -196,20 +211,22 @@
     "view": { "bucket": "week", "from": "1862-09-01", "q": "\"emancipation proclamation\"", "to": "1863-12-31" }
   },
   {
-    "aggregate": "q=%28Andersonville~ocr+OR+andersonvilie+OR+andersonvillo+OR+andersonvllle+OR+andorsonville%29&from=1864-01-01&to=1866-06-30&bucket=month",
+    "aggregate": "q=Andersonville~ocr+OR+andersonvllle+OR+andersonvilie+OR+andersonvillo&from=1864-01-01&to=1866-06-30&bucket=month",
     "blurb": "The Confederate prison camp in Georgia, and its commandant's trial in 1865.",
     "era": "1860-1865",
     "id": "andersonville",
+    "legacyQ": "Andersonville~ocr",
     "title": "Andersonville prison",
-    "view": { "bucket": "month", "from": "1864-01-01", "q": "(Andersonville~ocr OR andersonvilie OR andersonvillo OR andersonvllle OR andorsonville)", "to": "1866-06-30" }
+    "view": { "bucket": "month", "from": "1864-01-01", "q": "Andersonville~ocr OR andersonvllle OR andersonvilie OR andersonvillo", "to": "1866-06-30" }
   },
   {
-    "aggregate": "q=%28%22Wilkes+Booth%22+OR+%22wilke+Booth%22+OR+%22wilkea+Booth%22%29&from=1865-04-01&to=1865-12-31&bucket=week",
+    "aggregate": "q=%22Wilkes+Booth%22+OR+%22wilke+Booth%22+OR+%22wilkea+Booth%22&from=1865-04-01&to=1865-12-31&bucket=week",
     "blurb": "John Wilkes Booth shot Lincoln on April 14, 1865, and was killed 12 days later.",
     "era": "1860-1865",
     "id": "wilkes-booth",
+    "legacyQ": "\"Wilkes Booth\"",
     "title": "Lincoln assassinated, 1865",
-    "view": { "bucket": "week", "from": "1865-04-01", "q": "(\"Wilkes Booth\" OR \"wilke Booth\" OR \"wilkea Booth\")", "to": "1865-12-31" }
+    "view": { "bucket": "week", "from": "1865-04-01", "q": "\"Wilkes Booth\" OR \"wilke Booth\" OR \"wilkea Booth\"", "to": "1865-12-31" }
   },
   {
     "aggregate": "q=conf%C3%A9d%C3%A9r%C3%A9s&mode=phrase&from=1861-01-01&to=1865-12-31&bucket=month&lang=fre",
@@ -220,12 +237,13 @@
     "view": { "bucket": "month", "from": "1861-01-01", "lang": ["fre"], "q": "confédérés", "to": "1865-12-31" }
   },
   {
-    "aggregate": "q=%28Rebellen+OR+rcbellen+OR+rebcllen+OR+rebelien+OR+rebelleu%29&mode=phrase&from=1861-01-01&to=1865-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Rebellen+OR+rebelleu+OR+rcbellen+OR+rebcllen&from=1861-01-01&to=1865-12-31&bucket=month&lang=ger",
     "blurb": "Rebellen, German for rebels, in German-language papers during the Civil War.",
     "era": "1860-1865",
     "id": "rebellen-german",
+    "legacyQ": "Rebellen",
     "title": "Rebellen in German papers",
-    "view": { "bucket": "month", "from": "1861-01-01", "lang": ["ger"], "q": "(Rebellen OR rcbellen OR rebcllen OR rebelien OR rebelleu)", "to": "1865-12-31" }
+    "view": { "bucket": "month", "from": "1861-01-01", "lang": ["ger"], "q": "Rebellen OR rebelleu OR rcbellen OR rebcllen", "to": "1865-12-31" }
   },
   {
     "aggregate": "q=%22contraband+of+war%22+OR+contrabands&from=1861-05-01&to=1865-12-31&bucket=month",
@@ -240,6 +258,7 @@
     "blurb": "The first battle between ironclad warships, fought at Hampton Roads in March 1862.",
     "era": "1860-1865",
     "id": "monitor-merrimac",
+    "legacyQ": "Monitor~ocr AND (Merrimac~ocr OR Merrimack~ocr)",
     "title": "Monitor and Virginia, 1862",
     "view": {
       "bucket": "week",
@@ -257,20 +276,22 @@
     "view": { "bucket": "month", "from": "1862-06-01", "q": "copperhead*", "to": "1865-06-30" }
   },
   {
-    "aggregate": "q=%28Vicksburg~ocr+OR+vicksbnrg%29&from=1862-06-01&to=1863-12-31&bucket=week",
+    "aggregate": "q=Vicksburg~ocr+OR+vicksbnrg&from=1862-06-01&to=1863-12-31&bucket=week",
     "blurb": "The Union campaign and siege that took the Mississippi River city in July 1863.",
     "era": "1860-1865",
     "id": "vicksburg",
+    "legacyQ": "Vicksburg~ocr",
     "title": "Vicksburg, 1863",
-    "view": { "bucket": "week", "from": "1862-06-01", "q": "(Vicksburg~ocr OR vicksbnrg)", "to": "1863-12-31" }
+    "view": { "bucket": "week", "from": "1862-06-01", "q": "Vicksburg~ocr OR vicksbnrg", "to": "1863-12-31" }
   },
   {
-    "aggregate": "q=%28%22pacific+railroad%22+OR+%22pacifie+railroad%22+OR+%22pacific+railrond%22%29&from=1860-01-01&to=1872-12-31&bucket=month",
+    "aggregate": "q=%22pacific+railroad%22+OR+%22pacifie+railroad%22+OR+%22pacific+railrond%22&from=1860-01-01&to=1872-12-31&bucket=month",
     "blurb": "The first transcontinental line, joined at Promontory Summit in May 1869.",
     "era": "1865-1877",
     "id": "pacific-railroad",
+    "legacyQ": "\"pacific railroad\"",
     "title": "Pacific Railroad",
-    "view": { "bucket": "month", "from": "1860-01-01", "q": "(\"pacific railroad\" OR \"pacifie railroad\" OR \"pacific railrond\")", "to": "1872-12-31" }
+    "view": { "bucket": "month", "from": "1860-01-01", "q": "\"pacific railroad\" OR \"pacifie railroad\" OR \"pacific railrond\"", "to": "1872-12-31" }
   },
   {
     "aggregate": "q=greenback*&from=1862-01-01&to=1890-12-31&bucket=month",
@@ -281,15 +302,16 @@
     "view": { "bucket": "month", "from": "1862-01-01", "q": "greenback*", "to": "1890-12-31" }
   },
   {
-    "aggregate": "q=%28%22Ku+Klux%22+OR+%22Ku+klax%22%29+OR+%28%22Ku+Kiux%22+OR+%22Ku+kiax%22%29+OR+%22Ku+Klnx%22&from=1868-01-01&to=1872-12-31&bucket=month",
+    "aggregate": "q=%22Ku+Klux%22+OR+%22Ku+Kiux%22+OR+%22Ku+kiax%22+OR+%22Ku+Klnx%22&from=1868-01-01&to=1872-12-31&bucket=month",
     "blurb": "Reports of Klan violence in the South, and the federal law against it in April 1871.",
     "era": "1865-1877",
     "id": "ku-klux-1870s",
+    "legacyQ": "\"Ku Klux\" OR \"Ku Kiux\" OR \"Ku Klnx\"",
     "title": "Ku Klux Klan Act, 1871",
     "view": {
       "bucket": "month",
       "from": "1868-01-01",
-      "q": "(\"Ku Klux\" OR \"Ku klax\") OR (\"Ku Kiux\" OR \"Ku kiax\") OR \"Ku Klnx\"",
+      "q": "\"Ku Klux\" OR \"Ku Kiux\" OR \"Ku kiax\" OR \"Ku Klnx\"",
       "to": "1872-12-31"
     }
   },
@@ -315,60 +337,66 @@
     "view": { "bucket": "week", "from": "1876-01-01", "q": "Custer", "to": "1877-06-30" }
   },
   {
-    "aggregate": "q=%28%22electoral+commission%22+OR+%22electoral+commision%22+OR+%22electoral+commisslon%22+OR+%22eleetoral+commission%22+OR+%22eloctoral+commission%22%29&from=1876-11-01&to=1877-04-30&bucket=week",
+    "aggregate": "q=%22electoral+commission%22+OR+%22electoral+commision%22+OR+%22electoral+commisslon%22+OR+%22eleetoral+commission%22&from=1876-11-01&to=1877-04-30&bucket=week",
     "blurb": "Congress set up a commission to settle the Hayes-Tilden contest in early 1877.",
     "era": "1865-1877",
     "id": "election-1876",
+    "legacyQ": "\"electoral commission\"",
     "title": "Disputed election, 1876",
-    "view": { "bucket": "week", "from": "1876-11-01", "q": "(\"electoral commission\" OR \"electoral commision\" OR \"electoral commisslon\" OR \"eleetoral commission\" OR \"eloctoral commission\")", "to": "1877-04-30" }
+    "view": { "bucket": "week", "from": "1876-11-01", "q": "\"electoral commission\" OR \"electoral commision\" OR \"electoral commisslon\" OR \"eleetoral commission\"", "to": "1877-04-30" }
   },
   {
-    "aggregate": "q=%28%22Freedmen%27s+Bureau%22+OR+%22freedmens+Bureau%22%29+OR+%22Freedmen+Bureau%22&from=1865-01-01&to=1872-12-31&bucket=month",
+    "aggregate": "q=%22Freedmen%27s+Bureau%22+OR+%22freedmens+Bureau%22+OR+%22Freedmen+Bureau%22&from=1865-01-01&to=1872-12-31&bucket=month",
     "blurb": "The federal agency aided formerly enslaved people with education, relief, and legal help.",
     "era": "1865-1877",
     "id": "freedmens-bureau",
+    "legacyQ": "\"Freedmen's Bureau\" OR \"Freedmen Bureau\"",
     "title": "Freedmen's Bureau",
     "view": {
       "bucket": "month",
       "from": "1865-01-01",
-      "q": "(\"Freedmen's Bureau\" OR \"freedmens Bureau\") OR \"Freedmen Bureau\"",
+      "q": "\"Freedmen's Bureau\" OR \"freedmens Bureau\" OR \"Freedmen Bureau\"",
       "to": "1872-12-31"
     }
   },
   {
-    "aggregate": "q=%28impeachment+OR+impeachmcnt+OR+impeachmont%29&mode=phrase&from=1867-06-01&to=1868-08-31&bucket=week",
+    "aggregate": "q=impeachment+OR+impeachmcnt+OR+impeachmont&from=1867-06-01&to=1868-08-31&bucket=week",
     "blurb": "Andrew Johnson's impeachment in February 1868 and his acquittal by one vote in May.",
     "era": "1865-1877",
     "id": "johnson-impeachment",
+    "legacyQ": "impeachment",
     "title": "Johnson impeachment, 1868",
-    "view": { "bucket": "week", "from": "1867-06-01", "q": "(impeachment OR impeachmcnt OR impeachmont)", "to": "1868-08-31" }
+    "view": { "bucket": "week", "from": "1867-06-01", "q": "impeachment OR impeachmcnt OR impeachmont", "to": "1868-08-31" }
   },
   {
-    "aggregate": "q=%28%22Fifteenth+Amendment%22+OR+%22Fifteenth+ameudment%22%29+OR+%2215th+Amendment%22&from=1869-01-01&to=1870-12-31&bucket=week",
+    "aggregate": "q=%22Fifteenth+Amendment%22+OR+%22Fifteenth+ameudment%22+OR+%2215th+Amendment%22&from=1869-01-01&to=1870-12-31&bucket=week",
     "blurb": "The amendment barring denial of the vote by race, ratified in February 1870.",
     "era": "1865-1877",
     "id": "fifteenth-amendment",
+    "legacyQ": "\"Fifteenth Amendment\" OR \"15th Amendment\"",
     "title": "Fifteenth Amendment, 1870",
     "view": {
       "bucket": "week",
       "from": "1869-01-01",
-      "q": "(\"Fifteenth Amendment\" OR \"Fifteenth ameudment\") OR \"15th Amendment\"",
+      "q": "\"Fifteenth Amendment\" OR \"Fifteenth ameudment\" OR \"15th Amendment\"",
       "to": "1870-12-31"
     }
   },
   {
-    "aggregate": "q=%28Krieg+OR+krleg+OR+krteg%29&mode=phrase&from=1870-01-01&to=1871-12-31&bucket=week&lang=ger",
+    "aggregate": "q=Krieg+OR+krleg+OR+krteg&from=1870-01-01&to=1871-12-31&bucket=week&lang=ger",
     "blurb": "Krieg, German for war, in German-language papers as the Franco-Prussian War began.",
     "era": "1865-1877",
     "id": "krieg-1870",
+    "legacyQ": "Krieg",
     "title": "Krieg in German papers, 1870",
-    "view": { "bucket": "week", "from": "1870-01-01", "lang": ["ger"], "q": "(Krieg OR krleg OR krteg)", "to": "1871-12-31" }
+    "view": { "bucket": "week", "from": "1870-01-01", "lang": ["ger"], "q": "Krieg OR krleg OR krteg", "to": "1871-12-31" }
   },
   {
     "aggregate": "q=%28Chicago+OR+chieago%29+AND+%28%22great+fire%22+OR+%28conflagration+OR+confiagration%29%29&from=1871-09-01&to=1872-06-30&bucket=week",
     "blurb": "The October 1871 fire that burned much of Chicago, and the relief and rebuilding.",
     "era": "1865-1877",
     "id": "chicago-fire",
+    "legacyQ": "Chicago AND (\"great fire\" OR conflagration)",
     "title": "Chicago fire, 1871",
     "view": {
       "bucket": "week",
@@ -378,16 +406,17 @@
     }
   },
   {
-    "aggregate": "q=%28Kulturkampf~ocr+OR+eulturkampf+OR+kulturkamps%29+OR+%28Culturkampf~ocr+OR+cullurkampf+OR+culturkamps%29&from=1871-01-01&to=1887-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Kulturkampf~ocr+OR+eulturkampf+OR+Culturkampf~ocr+OR+culturkamps&from=1871-01-01&to=1887-12-31&bucket=month&lang=ger",
     "blurb": "Kulturkampf, Bismarck's struggle with the Catholic Church, in German-language papers.",
     "era": "1865-1877",
     "id": "kulturkampf",
+    "legacyQ": "Kulturkampf~ocr OR Culturkampf~ocr",
     "title": "Kulturkampf in German papers",
     "view": {
       "bucket": "month",
       "from": "1871-01-01",
       "lang": ["ger"],
-      "q": "(Kulturkampf~ocr OR eulturkampf OR kulturkamps) OR (Culturkampf~ocr OR cullurkampf OR culturkamps)",
+      "q": "Kulturkampf~ocr OR eulturkampf OR Culturkampf~ocr OR culturkamps",
       "to": "1887-12-31"
     }
   },
@@ -396,6 +425,7 @@
     "blurb": "Jay Cooke & Company failed in September 1873, setting off a financial panic.",
     "era": "1865-1877",
     "id": "panic-of-1873",
+    "legacyQ": "\"Jay Cooke\" AND (panic OR failure OR suspension)",
     "title": "Panic of 1873",
     "view": {
       "bucket": "week",
@@ -405,20 +435,22 @@
     }
   },
   {
-    "aggregate": "q=%28%22Centennial+Exhibition%22+OR+%22ceutennial+Exhibition%22%29&from=1875-01-01&to=1877-06-30&bucket=week",
+    "aggregate": "q=%22Centennial+Exhibition%22+OR+%22ceutennial+Exhibition%22&from=1875-01-01&to=1877-06-30&bucket=week",
     "blurb": "The Philadelphia world's fair that opened in May 1876 to mark 100 years of independence.",
     "era": "1865-1877",
     "id": "centennial-exhibition",
+    "legacyQ": "\"Centennial Exhibition\"",
     "title": "Centennial Exhibition, 1876",
-    "view": { "bucket": "week", "from": "1875-01-01", "q": "(\"Centennial Exhibition\" OR \"ceutennial Exhibition\")", "to": "1877-06-30" }
+    "view": { "bucket": "week", "from": "1875-01-01", "q": "\"Centennial Exhibition\" OR \"ceutennial Exhibition\"", "to": "1877-06-30" }
   },
   {
-    "aggregate": "q=%28%22cross+of+gold%22+OR+%22croas+of+gold%22+OR+%22cros+of+gold%22+OR+%22cross+of+goid%22%29&from=1896-06-01&to=1896-12-31&bucket=week",
+    "aggregate": "q=%22cross+of+gold%22+OR+%22cros+of+gold%22+OR+%22croas+of+gold%22+OR+%22cross+of+goid%22&from=1896-06-01&to=1896-12-31&bucket=week",
     "blurb": "Compare newspaper coverage of Bryan's July 1896 speech defending free silver.",
     "era": "1877-1900",
     "id": "cross-of-gold",
+    "legacyQ": "\"cross of gold\"",
     "title": "Cross of Gold, 1896",
-    "view": { "bucket": "week", "from": "1896-06-01", "q": "(\"cross of gold\" OR \"croas of gold\" OR \"cros of gold\" OR \"cross of goid\")", "to": "1896-12-31" }
+    "view": { "bucket": "week", "from": "1896-06-01", "q": "\"cross of gold\" OR \"cros of gold\" OR \"croas of gold\" OR \"cross of goid\"", "to": "1896-12-31" }
   },
   {
     "aggregate": "q=populist*&from=1890-01-01&to=1900-12-31&bucket=month",
@@ -429,105 +461,116 @@
     "view": { "bucket": "month", "from": "1890-01-01", "q": "populist*", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=%28%22standard+oil%22+OR+%22staudard+oil%22+OR+%22tandard+oil%22%29&from=1880-01-01&to=1915-12-31&bucket=month",
+    "aggregate": "q=%22standard+oil%22+OR+%22tandard+oil%22+OR+%22staudard+oil%22&from=1880-01-01&to=1915-12-31&bucket=month",
     "blurb": "Rockefeller's oil trust, which the Supreme Court broke up in 1911.",
     "era": "1877-1900",
     "id": "standard-oil",
+    "legacyQ": "\"standard oil\"",
     "title": "Standard Oil",
-    "view": { "bucket": "month", "from": "1880-01-01", "q": "(\"standard oil\" OR \"staudard oil\" OR \"tandard oil\")", "to": "1915-12-31" }
+    "view": { "bucket": "month", "from": "1880-01-01", "q": "\"standard oil\" OR \"tandard oil\" OR \"staudard oil\"", "to": "1915-12-31" }
   },
   {
-    "aggregate": "q=%28%22civil+service+reform%22+OR+%22civil+ervice+reform%22+OR+%22oivil+service+reform%22+OR+%22civil+service+roform%22+OR+%22civil+servico+reform%22%29&from=1870-01-01&to=1898-12-31&bucket=month",
+    "aggregate": "q=%22civil+service+reform%22+OR+%22civil+ervice+reform%22+OR+%22oivil+service+reform%22+OR+%22civil+service+roform%22&from=1870-01-01&to=1898-12-31&bucket=month",
     "blurb": "The push to end the spoils system; the Pendleton Act passed in January 1883.",
     "era": "1877-1900",
     "id": "civil-service-reform",
+    "legacyQ": "\"civil service reform\"",
     "title": "Civil service reform",
-    "view": { "bucket": "month", "from": "1870-01-01", "q": "(\"civil service reform\" OR \"civil ervice reform\" OR \"oivil service reform\" OR \"civil service roform\" OR \"civil servico reform\")", "to": "1898-12-31" }
+    "view": { "bucket": "month", "from": "1870-01-01", "q": "\"civil service reform\" OR \"civil ervice reform\" OR \"oivil service reform\" OR \"civil service roform\"", "to": "1898-12-31" }
   },
   {
-    "aggregate": "q=%28Haymarket~ocr+OR+haymarkct+OR+haymarkot+OR+hayrnarket%29+AND+%28Chicago~ocr+OR+anarchist%2A%29&from=1886-04-01&to=1887-12-31&bucket=week",
+    "aggregate": "q=%28Haymarket~ocr+OR+haymarkot+OR+haymarkct%29+AND+%28Chicago~ocr+OR+anarchist%2A%29&from=1886-04-01&to=1887-12-31&bucket=week",
     "blurb": "A bomb at a Chicago labor rally in May 1886, and the executions in November 1887.",
     "era": "1877-1900",
     "id": "haymarket",
+    "legacyQ": "Haymarket~ocr AND (Chicago~ocr OR anarchist*)",
     "title": "Haymarket, 1886",
     "view": {
       "bucket": "week",
       "from": "1886-04-01",
-      "q": "(Haymarket~ocr OR haymarkct OR haymarkot OR hayrnarket) AND (Chicago~ocr OR anarchist*)",
+      "q": "(Haymarket~ocr OR haymarkot OR haymarkct) AND (Chicago~ocr OR anarchist*)",
       "to": "1887-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22pullman+strike%22+OR+%22pullmau+strike%22+OR+%22pullmnn+strike%22%29&from=1894-05-01&to=1894-12-31&bucket=week",
+    "aggregate": "q=%22pullman+strike%22+OR+%22pullmnn+strike%22+OR+%22pullmau+strike%22&from=1894-05-01&to=1894-12-31&bucket=week",
     "blurb": "The 1894 railroad strike, and the federal troops sent to Chicago in July.",
     "era": "1877-1900",
     "id": "pullman-strike",
+    "legacyQ": "\"pullman strike\"",
     "title": "Pullman strike, 1894",
-    "view": { "bucket": "week", "from": "1894-05-01", "q": "(\"pullman strike\" OR \"pullmau strike\" OR \"pullmnn strike\")", "to": "1894-12-31" }
+    "view": { "bucket": "week", "from": "1894-05-01", "q": "\"pullman strike\" OR \"pullmnn strike\" OR \"pullmau strike\"", "to": "1894-12-31" }
   },
   {
-    "aggregate": "q=%28%22Chinese+exclusion%22+OR+%22chineso+exclusion%22+OR+%22Chinese+excluion%22+OR+%22Chinese+oxclusion%22%29&from=1880-01-01&to=1905-12-31&bucket=month",
+    "aggregate": "q=%22Chinese+exclusion%22+OR+%22chineso+exclusion%22+OR+%22Chinese+excluion%22+OR+%22Chinese+oxclusion%22&from=1880-01-01&to=1905-12-31&bucket=month",
     "blurb": "The 1882 law barring Chinese laborers, renewed in 1892 and made permanent in 1902.",
     "era": "1877-1900",
     "id": "chinese-exclusion",
+    "legacyQ": "\"Chinese exclusion\"",
     "title": "Chinese Exclusion Act",
-    "view": { "bucket": "month", "from": "1880-01-01", "q": "(\"Chinese exclusion\" OR \"chineso exclusion\" OR \"Chinese excluion\" OR \"Chinese oxclusion\")", "to": "1905-12-31" }
+    "view": { "bucket": "month", "from": "1880-01-01", "q": "\"Chinese exclusion\" OR \"chineso exclusion\" OR \"Chinese excluion\" OR \"Chinese oxclusion\"", "to": "1905-12-31" }
   },
   {
-    "aggregate": "q=%28%22Jim+Crow%22+OR+%22Jim+crcw%22+OR+%22Jim+erow%22%29+AND+%28law+OR+laws+OR+segregat%2A%29&from=1880-01-01&to=1963-12-31&bucket=year",
+    "aggregate": "q=%28%22Jim+Crow%22+OR+%22Jim+erow%22%29+AND+%28law+OR+laws+OR+segregat%2A%29&from=1880-01-01&to=1963-12-31&bucket=year",
     "blurb": "Laws enforced racial segregation, especially in the South, including separate rail cars.",
     "era": "1877-1900",
     "id": "jim-crow",
+    "legacyQ": "\"Jim Crow\" AND (law OR laws OR segregat*)",
     "title": "Jim Crow laws",
     "view": {
       "bucket": "year",
       "from": "1880-01-01",
-      "q": "(\"Jim Crow\" OR \"Jim crcw\" OR \"Jim erow\") AND (law OR laws OR segregat*)",
+      "q": "(\"Jim Crow\" OR \"Jim erow\") AND (law OR laws OR segregat*)",
       "to": "1963-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22battleship+Maine%22+OR+%22battleship+maiue%22%29+OR+%22battle+ship+Maine%22&from=1898-01-01&to=1898-12-31&bucket=week",
+    "aggregate": "q=%22battleship+Maine%22+OR+%22battleship+maiue%22+OR+%22battle+ship+Maine%22&from=1898-01-01&to=1898-12-31&bucket=week",
     "blurb": "The battleship blew up in Havana harbor in February 1898; war followed in April.",
     "era": "1877-1900",
     "id": "battleship-maine",
+    "legacyQ": "\"battleship Maine\" OR \"battle ship Maine\"",
     "title": "USS Maine, 1898",
     "view": {
       "bucket": "week",
       "from": "1898-01-01",
-      "q": "(\"battleship Maine\" OR \"battleship maiue\") OR \"battle ship Maine\"",
+      "q": "\"battleship Maine\" OR \"battleship maiue\" OR \"battle ship Maine\"",
       "to": "1898-12-31"
     }
   },
   {
-    "aggregate": "q=%28Temperenzler+OR+tempercnzler+OR+temperenzier+OR+temperenzlcr+OR+tempereuzler%29&mode=phrase&from=1877-01-01&to=1900-12-31&bucket=month&lang=ger",
+    "aggregate": "q=Temperenzler+OR+temperenzier+OR+tempereuzler+OR+tempercnzler&from=1877-01-01&to=1900-12-31&bucket=month&lang=ger",
     "blurb": "Temperenzler, German for temperance advocates, in German-language papers, 1877 to 1900.",
     "era": "1877-1900",
     "id": "temperenzler",
+    "legacyQ": "Temperenzler",
     "title": "Temperenzler in German papers",
-    "view": { "bucket": "month", "from": "1877-01-01", "lang": ["ger"], "q": "(Temperenzler OR tempercnzler OR temperenzier OR temperenzlcr OR tempereuzler)", "to": "1900-12-31" }
+    "view": { "bucket": "month", "from": "1877-01-01", "lang": ["ger"], "q": "Temperenzler OR temperenzier OR tempereuzler OR tempercnzler", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=%28Guiteau~ocr+OR+guitcau+OR+guitean+OR+gulteau%29&from=1881-06-01&to=1882-08-31&bucket=week",
+    "aggregate": "q=Guiteau~ocr+OR+guitcau+OR+guitean+OR+gulteau&from=1881-06-01&to=1882-08-31&bucket=week",
     "blurb": "Charles Guiteau, who shot President Garfield in July 1881, from his trial to his hanging.",
     "era": "1877-1900",
     "id": "guiteau-trial",
+    "legacyQ": "Guiteau~ocr",
     "title": "Guiteau trial, 1881-1882",
-    "view": { "bucket": "week", "from": "1881-06-01", "q": "(Guiteau~ocr OR guitcau OR guitean OR gulteau)", "to": "1882-08-31" }
+    "view": { "bucket": "week", "from": "1881-06-01", "q": "Guiteau~ocr OR guitcau OR guitean OR gulteau", "to": "1882-08-31" }
   },
   {
-    "aggregate": "q=%28%22Johnstown+flood%22+OR+%22Johnstown+floed%22+OR+%22johnatown+flood%22+OR+%22Johnstown+tlood%22%29&from=1889-05-01&to=1890-06-30&bucket=week",
+    "aggregate": "q=%22Johnstown+flood%22+OR+%22Johnstown+tlood%22+OR+%22Johnstown+floed%22+OR+%22johnatown+flood%22&from=1889-05-01&to=1890-06-30&bucket=week",
     "blurb": "The South Fork dam failure of May 31, 1889, that destroyed Johnstown, Pennsylvania.",
     "era": "1877-1900",
     "id": "johnstown-flood",
+    "legacyQ": "\"Johnstown flood\"",
     "title": "Johnstown flood, 1889",
-    "view": { "bucket": "week", "from": "1889-05-01", "q": "(\"Johnstown flood\" OR \"Johnstown floed\" OR \"johnatown flood\" OR \"Johnstown tlood\")", "to": "1890-06-30" }
+    "view": { "bucket": "week", "from": "1889-05-01", "q": "\"Johnstown flood\" OR \"Johnstown tlood\" OR \"Johnstown floed\" OR \"johnatown flood\"", "to": "1890-06-30" }
   },
   {
     "aggregate": "q=%28%22Wounded+Knee%22+AND+%28Sioux+OR+sionx+OR+sloux%29%29+OR+%22ghost+dance%22&from=1890-06-01&to=1891-06-30&bucket=week",
     "blurb": "The Ghost Dance and the Army's killing of Lakota people at Wounded Knee in December 1890.",
     "era": "1877-1900",
     "id": "wounded-knee",
+    "legacyQ": "(\"Wounded Knee\" AND Sioux) OR \"ghost dance\"",
     "title": "Wounded Knee, 1890",
     "view": {
       "bucket": "week",
@@ -537,68 +580,75 @@
     }
   },
   {
-    "aggregate": "q=%28Weltausstellung~ocr+OR+weltansstellung+OR+weltausftellung%29&from=1892-01-01&to=1894-06-30&bucket=week&lang=ger",
+    "aggregate": "q=Weltausstellung~ocr+OR+weltansstellung+OR+weltausftellung&from=1892-01-01&to=1894-06-30&bucket=week&lang=ger",
     "blurb": "Weltausstellung, German for world's fair, in German papers around the 1893 Chicago fair.",
     "era": "1877-1900",
     "id": "weltausstellung-1893",
+    "legacyQ": "Weltausstellung~ocr",
     "title": "Weltausstellung in German papers",
-    "view": { "bucket": "week", "from": "1892-01-01", "lang": ["ger"], "q": "(Weltausstellung~ocr OR weltansstellung OR weltausftellung)", "to": "1894-06-30" }
+    "view": { "bucket": "week", "from": "1892-01-01", "lang": ["ger"], "q": "Weltausstellung~ocr OR weltansstellung OR weltausftellung", "to": "1894-06-30" }
   },
   {
-    "aggregate": "q=%28Coxey+OR+coxcy+OR+coxy+OR+eoxey%29&mode=phrase&from=1894-01-01&to=1894-12-31&bucket=week",
+    "aggregate": "q=Coxey+OR+coxcy+OR+coxy+OR+eoxey&from=1894-01-01&to=1894-12-31&bucket=week",
     "blurb": "Jacob Coxey's march of unemployed men from Ohio to Washington in the spring of 1894.",
     "era": "1877-1900",
     "id": "coxeys-army",
+    "legacyQ": "Coxey",
     "title": "Coxey's Army, 1894",
-    "view": { "bucket": "week", "from": "1894-01-01", "q": "(Coxey OR coxcy OR coxy OR eoxey)", "to": "1894-12-31" }
+    "view": { "bucket": "week", "from": "1894-01-01", "q": "Coxey OR coxcy OR coxy OR eoxey", "to": "1894-12-31" }
   },
   {
-    "aggregate": "q=%28Aguinaldo~ocr+OR+aguinnldo+OR+aguiualdo+OR+agulnaldo%29&from=1898-01-01&to=1903-12-31&bucket=month",
+    "aggregate": "q=Aguinaldo~ocr+OR+agulnaldo+OR+aguiualdo+OR+aguinnldo&from=1898-01-01&to=1903-12-31&bucket=month",
     "blurb": "Emilio Aguinaldo led Filipino forces against the US from 1899 until his capture in 1901.",
     "era": "1900-1929",
     "id": "aguinaldo",
+    "legacyQ": "Aguinaldo~ocr",
     "title": "Philippine-American War",
-    "view": { "bucket": "month", "from": "1898-01-01", "q": "(Aguinaldo~ocr OR aguinnldo OR aguiualdo OR agulnaldo)", "to": "1903-12-31" }
+    "view": { "bucket": "month", "from": "1898-01-01", "q": "Aguinaldo~ocr OR agulnaldo OR aguiualdo OR aguinnldo", "to": "1903-12-31" }
   },
   {
-    "aggregate": "q=%28%22pure+food+law%22+OR+%22pure+ood+law%22+OR+%22pur+food+law%22+OR+%22puro+food+law%22%29~3+OR+%22pure+food+bill%22~3+OR+%22pure+food+act%22~3&from=1898-01-01&to=1912-12-31&bucket=month",
+    "aggregate": "q=%22pure+food+law%22~3+OR+%22pure+ood+law%22~3+OR+%22pure+food+bill%22~3+OR+%22pure+food+act%22~3&from=1898-01-01&to=1912-12-31&bucket=month",
     "blurb": "The campaign that led to the Pure Food and Drug Act of 1906.",
     "era": "1900-1929",
     "id": "pure-food",
+    "legacyQ": "\"pure food law\"~3 OR \"pure food bill\"~3 OR \"pure food act\"~3",
     "title": "Pure food",
     "view": {
       "bucket": "month",
       "from": "1898-01-01",
-      "q": "(\"pure food law\" OR \"pure ood law\" OR \"pur food law\" OR \"puro food law\")~3 OR \"pure food bill\"~3 OR \"pure food act\"~3",
+      "q": "\"pure food law\"~3 OR \"pure ood law\"~3 OR \"pure food bill\"~3 OR \"pure food act\"~3",
       "to": "1912-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22woman+suffrage%22+OR+%22woman+auffrage%22+OR+%22woman+suffrago%22+OR+%22womau+suffrage%22%29&from=1869-01-01&to=1925-12-31&bucket=month",
+    "aggregate": "q=%22woman+suffrage%22+OR+%22woman+suffrago%22+OR+%22womau+suffrage%22+OR+%22woman+auffrage%22&from=1869-01-01&to=1925-12-31&bucket=month",
     "blurb": "The campaign for women's votes, up to the Nineteenth Amendment in 1920.",
     "era": "1900-1929",
     "id": "woman-suffrage",
+    "legacyQ": "\"woman suffrage\"",
     "title": "Woman suffrage",
-    "view": { "bucket": "month", "from": "1869-01-01", "q": "(\"woman suffrage\" OR \"woman auffrage\" OR \"woman suffrago\" OR \"womau suffrage\")", "to": "1925-12-31" }
+    "view": { "bucket": "month", "from": "1869-01-01", "q": "\"woman suffrage\" OR \"woman suffrago\" OR \"womau suffrage\" OR \"woman auffrage\"", "to": "1925-12-31" }
   },
   {
-    "aggregate": "q=%28%22federal+reserve%22+OR+%22fedoral+reserve%22+OR+%22federal+reaerve%22+OR+%22federal+reservo%22+OR+%22federal+roserve%22%29&from=1912-01-01&to=1916-12-31&bucket=month",
+    "aggregate": "q=%22federal+reserve%22+OR+%22federal+reservo%22+OR+%22fedoral+reserve%22+OR+%22federal+reaerve%22&from=1912-01-01&to=1916-12-31&bucket=month",
     "blurb": "Created by Congress in December 1913; its banks opened in November 1914.",
     "era": "1900-1929",
     "id": "federal-reserve",
+    "legacyQ": "\"federal reserve\"",
     "title": "Federal Reserve",
-    "view": { "bucket": "month", "from": "1912-01-01", "q": "(\"federal reserve\" OR \"fedoral reserve\" OR \"federal reaerve\" OR \"federal reservo\" OR \"federal roserve\")", "to": "1916-12-31" }
+    "view": { "bucket": "month", "from": "1912-01-01", "q": "\"federal reserve\" OR \"federal reservo\" OR \"fedoral reserve\" OR \"federal reaerve\"", "to": "1916-12-31" }
   },
   {
-    "aggregate": "q=%28Lusitania~ocr+OR+lusltania%29&from=1915-01-01&to=1916-12-31&bucket=week",
+    "aggregate": "q=Lusitania~ocr+OR+lusltania&from=1915-01-01&to=1916-12-31&bucket=week",
     "blurb": "A German submarine sank the British liner off Ireland in May 1915.",
     "era": "1900-1929",
     "id": "lusitania",
+    "legacyQ": "Lusitania~ocr",
     "title": "Lusitania, 1915",
-    "view": { "bucket": "week", "from": "1915-01-01", "q": "(Lusitania~ocr OR lusltania)", "to": "1916-12-31" }
+    "view": { "bucket": "week", "from": "1915-01-01", "q": "Lusitania~ocr OR lusltania", "to": "1916-12-31" }
   },
   {
-    "aggregate": "q=%28%22Wilson+fourteen+points%22+OR+%22Wilson+fourteen+pointa%22+OR+%22Wilson+fourteen+pointe%22%29~5+OR+%28%22fourteen+points+peace%22+OR+%22fourteen+points+peaco%22%29~10+OR+%22Wilson+14+points+peace%22~10&from=1918-01-01&to=1920-12-31&bucket=month",
+    "aggregate": "q=%22Wilson+fourteen+points%22%7E5+OR+%22fourteen+points+peace%22%7E10+OR+%22Wilson+14+points+peace%22%7E10&from=1918-01-01&to=1920-12-31&bucket=month",
     "blurb": "Wilson's January 1918 peace plan, and the Paris peace talks of 1919.",
     "era": "1900-1929",
     "id": "fourteen-points",
@@ -606,73 +656,78 @@
     "view": {
       "bucket": "month",
       "from": "1918-01-01",
-      "q": "(\"Wilson fourteen points\" OR \"Wilson fourteen pointa\" OR \"Wilson fourteen pointe\")~5 OR (\"fourteen points peace\" OR \"fourteen points peaco\")~10 OR \"Wilson 14 points peace\"~10",
+      "q": "\"Wilson fourteen points\"~5 OR \"fourteen points peace\"~10 OR \"Wilson 14 points peace\"~10",
       "to": "1920-12-31"
     }
   },
   {
-    "aggregate": "q=%28Bolshevism~ocr+OR+boishevism+OR+bolhevism+OR+bolshcvism+OR+bolshevlsm%29&from=1918-01-01&to=1921-12-31&bucket=month",
+    "aggregate": "q=Bolshevism~ocr+OR+bolshevlsm+OR+boishevism+OR+bolhevism&from=1918-01-01&to=1921-12-31&bucket=month",
     "blurb": "Fear of Bolshevism after the Russian Revolution, at its height in 1919 and 1920.",
     "era": "1900-1929",
     "id": "bolshevism",
+    "legacyQ": "Bolshevism~ocr",
     "title": "Red Scare, 1919",
-    "view": { "bucket": "month", "from": "1918-01-01", "q": "(Bolshevism~ocr OR boishevism OR bolhevism OR bolshcvism OR bolshevlsm)", "to": "1921-12-31" }
+    "view": { "bucket": "month", "from": "1918-01-01", "q": "Bolshevism~ocr OR bolshevlsm OR boishevism OR bolhevism", "to": "1921-12-31" }
   },
   {
-    "aggregate": "q=%28%22Volstead+act%22+OR+%22volatead+act%22+OR+%22voltead+act%22%29~2+OR+%22Volstead+law%22~2+OR+%22loi+Volstead%22~2&from=1919-01-01&to=1934-12-31&bucket=month",
+    "aggregate": "q=%22Volstead+act%22~2+OR+%22voltead+act%22~2+OR+%22Volstead+law%22~2+OR+%22loi+Volstead%22~2&from=1919-01-01&to=1934-12-31&bucket=month",
     "blurb": "The law that enforced Prohibition from 1920 until repeal in 1933.",
     "era": "1900-1929",
     "id": "volstead",
+    "legacyQ": "\"Volstead act\"~2 OR \"Volstead law\"~2 OR \"loi Volstead\"~2",
     "title": "Volstead Act",
     "view": {
       "bucket": "month",
       "from": "1919-01-01",
-      "q": "(\"Volstead act\" OR \"volatead act\" OR \"voltead act\")~2 OR \"Volstead law\"~2 OR \"loi Volstead\"~2",
+      "q": "\"Volstead act\"~2 OR \"voltead act\"~2 OR \"Volstead law\"~2 OR \"loi Volstead\"~2",
       "to": "1934-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Scopes+trial%22+OR+%22scopea+trial%22+OR+%22seopes+trial%22+OR+%22Scopes+trlal%22%29~5+OR+%22Scopes+evolution%22~5&from=1925-03-01&to=1925-12-31&bucket=week",
+    "aggregate": "q=%22Scopes+trial%22~5+OR+%22seopes+trial%22~5+OR+%22scopea+trial%22~5+OR+%22Scopes+evolution%22~5&from=1925-03-01&to=1925-12-31&bucket=week",
     "blurb": "The July 1925 trial of a Tennessee teacher charged with teaching evolution.",
     "era": "1900-1929",
     "id": "scopes",
+    "legacyQ": "\"Scopes trial\"~5 OR \"Scopes evolution\"~5",
     "title": "Scopes trial, 1925",
     "view": {
       "bucket": "week",
       "from": "1925-03-01",
-      "q": "(\"Scopes trial\" OR \"scopea trial\" OR \"seopes trial\" OR \"Scopes trlal\")~5 OR \"Scopes evolution\"~5",
+      "q": "\"Scopes trial\"~5 OR \"seopes trial\"~5 OR \"scopea trial\"~5 OR \"Scopes evolution\"~5",
       "to": "1925-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22San+Francisco+earthquake%22+OR+%22San+Francisco+enrthquake%22+OR+%22San+franeisco+earthquake%22%29~5+OR+%28%22San+Francisco+fire%22+OR+%22San+Francisco+firo%22%29~5&from=1906-04-18&to=1906-12-31&bucket=week",
+    "aggregate": "q=%22San+Francisco+earthquake%22~5+OR+%22San+Francisco+enrthquake%22~5+OR+%22San+Francisco+fire%22~5+OR+%22San+Francisco+firo%22~5&from=1906-04-18&to=1906-12-31&bucket=week",
     "blurb": "The April 18 earthquake and fire that destroyed much of San Francisco.",
     "era": "1900-1929",
     "id": "san-francisco-earthquake",
+    "legacyQ": "\"San Francisco earthquake\"~5 OR \"San Francisco fire\"~5",
     "title": "San Francisco earthquake, 1906",
     "view": {
       "bucket": "week",
       "from": "1906-04-18",
-      "q": "(\"San Francisco earthquake\" OR \"San Francisco enrthquake\" OR \"San franeisco earthquake\")~5 OR (\"San Francisco fire\" OR \"San Francisco firo\")~5",
+      "q": "\"San Francisco earthquake\"~5 OR \"San Francisco enrthquake\"~5 OR \"San Francisco fire\"~5 OR \"San Francisco firo\"~5",
       "to": "1906-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Venustiano+Carranza%22+OR+%22venustlano+Carranza%22+OR+%22vonustiano+Carranza%22%29+OR+%22presidente+Carranza%22~2+OR+%22general+Carranza%22~2&from=1911-01-01&to=1921-12-31&bucket=month&lang=spa",
+    "aggregate": "q=%22Venustiano+Carranza%22+OR+%22vonustiano+Carranza%22+OR+%22presidente+Carranza%22~2+OR+%22general+Carranza%22~2&from=1911-01-01&to=1921-12-31&bucket=month&lang=spa",
     "blurb": "Mexico's Venustiano Carranza in Spanish papers, from his 1913 revolt to his 1920 death.",
     "era": "1900-1929",
     "id": "carranza-spanish-press",
+    "legacyQ": "\"Venustiano Carranza\" OR \"presidente Carranza\"~2 OR \"general Carranza\"~2",
     "title": "Carranza in Spanish papers",
     "view": {
       "bucket": "month",
       "from": "1911-01-01",
       "lang": ["spa"],
-      "q": "(\"Venustiano Carranza\" OR \"venustlano Carranza\" OR \"vonustiano Carranza\") OR \"presidente Carranza\"~2 OR \"general Carranza\"~2",
+      "q": "\"Venustiano Carranza\" OR \"vonustiano Carranza\" OR \"presidente Carranza\"~2 OR \"general Carranza\"~2",
       "to": "1921-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22liner+Titanic%22+OR+%22liner+titanie%22%29~3+OR+%22Titanic+iceberg%22~10+OR+%28%22Titanic+disaster%22+OR+%22Titanic+diaster%22%29~3+OR+%22S+S+Titanic%22&from=1912-01-01&to=1912-12-31&bucket=week",
+    "aggregate": "q=%22liner+Titanic%22%7E3+OR+%22Titanic+iceberg%22%7E10+OR+%22Titanic+disaster%22%7E3+OR+%22S+S+Titanic%22&from=1912-01-01&to=1912-12-31&bucket=week",
     "blurb": "The White Star liner that sank on its maiden voyage in April 1912.",
     "era": "1900-1929",
     "id": "titanic-1912",
@@ -680,17 +735,18 @@
     "view": {
       "bucket": "week",
       "from": "1912-01-01",
-      "q": "(\"liner Titanic\" OR \"liner titanie\")~3 OR \"Titanic iceberg\"~10 OR (\"Titanic disaster\" OR \"Titanic diaster\")~3 OR \"S S Titanic\"",
+      "q": "\"liner Titanic\"~3 OR \"Titanic iceberg\"~10 OR \"Titanic disaster\"~3 OR \"S S Titanic\"",
       "to": "1912-12-31"
     }
   },
   {
-    "aggregate": "q=%28Trieste+OR+trieate+OR+trleste%29&mode=phrase&from=1912-01-01&to=1921-12-31&bucket=month&lang=ita",
+    "aggregate": "q=Trieste+OR+trleste+OR+trieate&from=1912-01-01&to=1921-12-31&bucket=month&lang=ita",
     "blurb": "Trieste, the Austrian port Italy sought in the First World War, in Italian papers.",
     "era": "1900-1929",
     "id": "trieste-italian-press",
+    "legacyQ": "Trieste",
     "title": "Trieste in Italian papers",
-    "view": { "bucket": "month", "from": "1912-01-01", "lang": ["ita"], "q": "(Trieste OR trieate OR trleste)", "to": "1921-12-31" }
+    "view": { "bucket": "month", "from": "1912-01-01", "lang": ["ita"], "q": "Trieste OR trleste OR trieate", "to": "1921-12-31" }
   },
   {
     "aggregate": "q=niepodleg*&from=1914-01-01&to=1921-12-31&bucket=month&lang=pol",
@@ -701,108 +757,120 @@
     "view": { "bucket": "month", "from": "1914-01-01", "lang": ["pol"], "q": "niepodleg*", "to": "1921-12-31" }
   },
   {
-    "aggregate": "q=%28influenza+OR+infiuenza%29+OR+%28grippe+OR+gripp%29&from=1918-01-01&to=1920-12-31&bucket=week",
+    "aggregate": "q=influenza+OR+infiuenza+OR+grippe+OR+gripp&from=1918-01-01&to=1920-12-31&bucket=week",
     "blurb": "The pandemic brought repeated influenza waves; newspapers also called the illness grippe.",
     "era": "1900-1929",
     "id": "spanish-influenza-1918",
+    "legacyQ": "influenza OR grippe",
     "title": "Influenza pandemic, 1918-1920",
-    "view": { "bucket": "week", "from": "1918-01-01", "q": "(influenza OR infiuenza) OR (grippe OR gripp)", "to": "1920-12-31" }
+    "view": { "bucket": "week", "from": "1918-01-01", "q": "influenza OR infiuenza OR grippe OR gripp", "to": "1920-12-31" }
   },
   {
-    "aggregate": "q=%28%22bank+holiday%22+OR+%22bonk+holiday%22%29&from=1932-10-01&to=1933-06-30&bucket=week",
+    "aggregate": "q=%22bank+holiday%22+OR+%22bonk+holiday%22&from=1932-10-01&to=1933-06-30&bucket=week",
     "blurb": "Roosevelt closed the nation's banks in March 1933, days after taking office.",
     "era": "1929-1945",
     "id": "bank-holiday",
+    "legacyQ": "\"bank holiday\"",
     "title": "Bank holiday, 1933",
-    "view": { "bucket": "week", "from": "1932-10-01", "q": "(\"bank holiday\" OR \"bonk holiday\")", "to": "1933-06-30" }
+    "view": { "bucket": "week", "from": "1932-10-01", "q": "\"bank holiday\" OR \"bonk holiday\"", "to": "1933-06-30" }
   },
   {
-    "aggregate": "q=%28%22new+deal%22+OR+%22new+daal%22+OR+%22new+deai%22+OR+%22new+denl%22%29&from=1932-01-01&to=1945-12-31&bucket=month",
+    "aggregate": "q=%22new+deal%22+OR+%22new+daal%22+OR+%22new+denl%22+OR+%22new+deai%22&from=1932-01-01&to=1945-12-31&bucket=month",
     "blurb": "Roosevelt's 1932 campaign phrase, and his programs through World War II.",
     "era": "1929-1945",
     "id": "new-deal",
+    "legacyQ": "\"new deal\"",
     "title": "New Deal",
-    "view": { "bucket": "month", "from": "1932-01-01", "q": "(\"new deal\" OR \"new daal\" OR \"new deai\" OR \"new denl\")", "to": "1945-12-31" }
+    "view": { "bucket": "month", "from": "1932-01-01", "q": "\"new deal\" OR \"new daal\" OR \"new denl\" OR \"new deai\"", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=%28%22social+security%22+OR+%22social+seeurity%22+OR+%22soclal+security%22%29&from=1934-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22social+security%22+OR+%22social+seeurity%22+OR+%22soclal+security%22&from=1934-01-01&to=1963-12-31&bucket=month",
     "blurb": "The 1935 law, first monthly checks in 1940, and the program's expansion through 1963.",
     "era": "1929-1945",
     "id": "social-security",
+    "legacyQ": "\"social security\"",
     "title": "Social Security",
-    "view": { "bucket": "month", "from": "1934-01-01", "q": "(\"social security\" OR \"social seeurity\" OR \"soclal security\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1934-01-01", "q": "\"social security\" OR \"social seeurity\" OR \"soclal security\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%22civilian+conservation+corps%22+OR+%22civillan+conservation+corps%22+OR+%22civilian+conservatlon+corps%22+OR+%22civilian+conservation+corpe%22+OR+%22civilian+eonservation+corps%22%29&from=1933-01-01&to=1942-12-31&bucket=month",
+    "aggregate": "q=%22civilian+conservation+corps%22+OR+%22civillan+conservation+corps%22+OR+%22civilian+conservatlon+corps%22+OR+%22civilian+conservation+corpe%22&from=1933-01-01&to=1942-12-31&bucket=month",
     "blurb": "The New Deal work program for young men, 1933 to 1942.",
     "era": "1929-1945",
     "id": "ccc",
+    "legacyQ": "\"civilian conservation corps\"",
     "title": "Civilian Conservation Corps",
-    "view": { "bucket": "month", "from": "1933-01-01", "q": "(\"civilian conservation corps\" OR \"civillan conservation corps\" OR \"civilian conservatlon corps\" OR \"civilian conservation corpe\" OR \"civilian eonservation corps\")", "to": "1942-12-31" }
+    "view": { "bucket": "month", "from": "1933-01-01", "q": "\"civilian conservation corps\" OR \"civillan conservation corps\" OR \"civilian conservatlon corps\" OR \"civilian conservation corpe\"", "to": "1942-12-31" }
   },
   {
-    "aggregate": "q=%28%22lend+lease%22+OR+%22iend+lease%22+OR+%22lend+leaso%22+OR+%22lond+lease%22%29&from=1940-06-01&to=1945-12-31&bucket=month",
+    "aggregate": "q=%22lend+lease%22+OR+%22lond+lease%22+OR+%22iend+lease%22+OR+%22lend+leaso%22&from=1940-06-01&to=1945-12-31&bucket=month",
     "blurb": "The March 1941 law that sent war supplies to Britain and other allies.",
     "era": "1929-1945",
     "id": "lend-lease",
+    "legacyQ": "\"lend lease\"",
     "title": "Lend-Lease",
-    "view": { "bucket": "month", "from": "1940-06-01", "q": "(\"lend lease\" OR \"iend lease\" OR \"lend leaso\" OR \"lond lease\")", "to": "1945-12-31" }
+    "view": { "bucket": "month", "from": "1940-06-01", "q": "\"lend lease\" OR \"lond lease\" OR \"iend lease\" OR \"lend leaso\"", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=%28%22pearl+harbor%22+OR+%22pearl+harber%22+OR+%22peari+harbor%22%29&from=1940-01-01&to=1946-12-31&bucket=month",
+    "aggregate": "q=%22pearl+harbor%22+OR+%22pearl+harber%22+OR+%22peari+harbor%22&from=1940-01-01&to=1946-12-31&bucket=month",
     "blurb": "Before and after the Japanese attack of December 7, 1941.",
     "era": "1929-1945",
     "id": "pearl-harbor",
+    "legacyQ": "\"pearl harbor\"",
     "title": "Pearl Harbor",
-    "view": { "bucket": "month", "from": "1940-01-01", "q": "(\"pearl harbor\" OR \"pearl harber\" OR \"peari harbor\")", "to": "1946-12-31" }
+    "view": { "bucket": "month", "from": "1940-01-01", "q": "\"pearl harbor\" OR \"pearl harber\" OR \"peari harbor\"", "to": "1946-12-31" }
   },
   {
-    "aggregate": "q=%28rationing+OR+ralioning+OR+rationlng+OR+ratloning%29&mode=phrase&from=1941-06-01&to=1947-12-31&bucket=month",
+    "aggregate": "q=rationing+OR+ralioning+OR+rationlng+OR+ratloning&from=1941-06-01&to=1947-12-31&bucket=month",
     "blurb": "World War II rationing and its aftermath, including U.S. sugar restrictions until 1947.",
     "era": "1929-1945",
     "id": "rationing",
+    "legacyQ": "rationing",
     "title": "Wartime rationing",
-    "view": { "bucket": "month", "from": "1941-06-01", "q": "(rationing OR ralioning OR rationlng OR ratloning)", "to": "1947-12-31" }
+    "view": { "bucket": "month", "from": "1941-06-01", "q": "rationing OR ralioning OR rationlng OR ratloning", "to": "1947-12-31" }
   },
   {
-    "aggregate": "q=%28%22relocation+center%22+OR+%22relocation+conter%22+OR+%22relocatlon+center%22+OR+%22rolocation+center%22%29+OR+%28%22relocation+centers%22+OR+%22relocation+centors%22%29&from=1942-01-01&to=1946-06-30&bucket=month",
+    "aggregate": "q=%22relocation+center%22+OR+%22rolocation+center%22+OR+%22relocation+centers%22+OR+%22relocation+centors%22&from=1942-01-01&to=1946-06-30&bucket=month",
     "blurb": "Japanese Americans forced into War Relocation Authority camps during World War II.",
     "era": "1929-1945",
     "id": "relocation-centers",
+    "legacyQ": "\"relocation center\" OR \"relocation centers\"",
     "title": "Japanese American incarceration",
     "view": {
       "bucket": "month",
       "from": "1942-01-01",
-      "q": "(\"relocation center\" OR \"relocation conter\" OR \"relocatlon center\" OR \"rolocation center\") OR (\"relocation centers\" OR \"relocation centors\")",
+      "q": "\"relocation center\" OR \"rolocation center\" OR \"relocation centers\" OR \"relocation centors\"",
       "to": "1946-06-30"
     }
   },
   {
-    "aggregate": "q=%28Huey+OR+hucy%29+Long&mode=phrase&from=1928-01-01&to=1936-12-31&bucket=month",
+    "aggregate": "q=%22Huey+Long%22+OR+%22hucy+Long%22&from=1928-01-01&to=1936-12-31&bucket=month",
     "blurb": "The Louisiana governor and senator, assassinated in Baton Rouge in September 1935.",
     "era": "1929-1945",
     "id": "huey-long",
+    "legacyQ": "Huey Long",
     "title": "Huey Long",
-    "view": { "bucket": "month", "from": "1928-01-01", "q": "(Huey OR hucy) Long", "to": "1936-12-31" }
+    "view": { "bucket": "month", "from": "1928-01-01", "q": "\"Huey Long\" OR \"hucy Long\"", "to": "1936-12-31" }
   },
   {
-    "aggregate": "q=%28repatriados+OR+repatriado+OR+repatrlados%29&mode=phrase&from=1929-01-01&to=1939-12-31&bucket=month&lang=spa",
+    "aggregate": "q=repatriados+OR+repatriado+OR+repatrlados&from=1929-01-01&to=1939-12-31&bucket=month&lang=spa",
     "blurb": "Spanish-language coverage of repatriation and forced removals of Mexican-origin families.",
     "era": "1929-1945",
     "id": "repatriados",
+    "legacyQ": "repatriados",
     "title": "Repatriados in Spanish papers",
-    "view": { "bucket": "month", "from": "1929-01-01", "lang": ["spa"], "q": "(repatriados OR repatriado OR repatrlados)", "to": "1939-12-31" }
+    "view": { "bucket": "month", "from": "1929-01-01", "lang": ["spa"], "q": "repatriados OR repatriado OR repatrlados", "to": "1939-12-31" }
   },
   {
-    "aggregate": "q=%28%22Works+Progress+Administration%22+OR+%22Works+progres+Administration%22%29+OR+%28%22Work+Projects+Administration%22+OR+%22Work+projecta+Administration%22+OR+%22werk+Projects+Administration%22%29&from=1934-01-01&to=1943-12-31&bucket=month",
+    "aggregate": "q=%22Works+Progress+Administration%22+OR+%22Works+progres+Administration%22+OR+%22Work+Projects+Administration%22+OR+%22Work+projecta+Administration%22&from=1934-01-01&to=1943-12-31&bucket=month",
     "blurb": "The New Deal jobs agency, renamed Work Projects Administration in 1939.",
     "era": "1929-1945",
     "id": "works-progress-administration",
+    "legacyQ": "\"Works Progress Administration\" OR \"Work Projects Administration\"",
     "title": "Works Progress Administration",
     "view": {
       "bucket": "month",
       "from": "1934-01-01",
-      "q": "(\"Works Progress Administration\" OR \"Works progres Administration\") OR (\"Work Projects Administration\" OR \"Work projecta Administration\" OR \"werk Projects Administration\")",
+      "q": "\"Works Progress Administration\" OR \"Works progres Administration\" OR \"Work Projects Administration\" OR \"Work projecta Administration\"",
       "to": "1943-12-31"
     }
   },
@@ -811,6 +879,7 @@
     "blurb": "Spanish-language reporting on Spain's civil war, with its lead-up and aftermath.",
     "era": "1929-1945",
     "id": "guerra-civil-spain",
+    "legacyQ": "\"guerra civil\" AND (España OR española)",
     "title": "Guerra civil in Spanish papers",
     "view": {
       "bucket": "month",
@@ -842,68 +911,75 @@
     "view": { "bucket": "week", "from": "1945-01-01", "q": "\"V-E Day\" OR \"VE Day\"", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=%28%22atomic+bomb%22+OR+%22atomie+bomb%22+OR+%22atomio+bomb%22+OR+%22atomic+homb%22%29&from=1944-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22atomic+bomb%22+OR+%22atomie+bomb%22+OR+%22atomio+bomb%22+OR+%22atomic+homb%22&from=1944-01-01&to=1963-12-31&bucket=month",
     "blurb": "From the 1945 bombings of Hiroshima and Nagasaki to weapons tests and their aftermath.",
     "era": "1945-1963",
     "id": "atomic-bomb",
+    "legacyQ": "\"atomic bomb\"",
     "title": "Atomic bomb",
-    "view": { "bucket": "month", "from": "1944-01-01", "q": "(\"atomic bomb\" OR \"atomie bomb\" OR \"atomio bomb\" OR \"atomic homb\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1944-01-01", "q": "\"atomic bomb\" OR \"atomie bomb\" OR \"atomio bomb\" OR \"atomic homb\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%22Marshall+plan%22+OR+%22marhall+plan%22+OR+%22Marshall+pian%22+OR+%22Marshall+plun%22%29&from=1947-01-01&to=1952-12-31&bucket=month",
+    "aggregate": "q=%22Marshall+plan%22+OR+%22Marshall+pian%22+OR+%22marhall+plan%22+OR+%22Marshall+plun%22&from=1947-01-01&to=1952-12-31&bucket=month",
     "blurb": "The aid program to rebuild Western Europe, passed by Congress in 1948.",
     "era": "1945-1963",
     "id": "marshall-plan",
+    "legacyQ": "\"Marshall plan\"",
     "title": "Marshall Plan",
-    "view": { "bucket": "month", "from": "1947-01-01", "q": "(\"Marshall plan\" OR \"marhall plan\" OR \"Marshall pian\" OR \"Marshall plun\")", "to": "1952-12-31" }
+    "view": { "bucket": "month", "from": "1947-01-01", "q": "\"Marshall plan\" OR \"Marshall pian\" OR \"marhall plan\" OR \"Marshall plun\"", "to": "1952-12-31" }
   },
   {
-    "aggregate": "q=%28%22iron+curtain%22+OR+%22lron+curtain%22%29&from=1946-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22iron+curtain%22+OR+%22lron+curtain%22&from=1946-01-01&to=1963-12-31&bucket=month",
     "blurb": "Churchill popularized this image of Europe's political divide in his March 1946 speech.",
     "era": "1945-1963",
     "id": "iron-curtain",
+    "legacyQ": "\"iron curtain\"",
     "title": "Iron Curtain",
-    "view": { "bucket": "month", "from": "1946-01-01", "q": "(\"iron curtain\" OR \"lron curtain\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1946-01-01", "q": "\"iron curtain\" OR \"lron curtain\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%28Korea+OR+korca%29+OR+%28Korean+OR+korcan%29%29+AND+%28%28war+OR+war%29+OR+armistice%29&from=1945-01-01&to=1956-12-31&bucket=month",
+    "aggregate": "q=%28%28Korea+OR+korca%29+OR+Korean%29+AND+%28war+OR+armistice%29&from=1945-01-01&to=1956-12-31&bucket=month",
     "blurb": "The 1950-1953 fighting, with reporting on Korea's division and the armistice aftermath.",
     "era": "1945-1963",
     "id": "korea",
+    "legacyQ": "(Korea OR Korean) AND (war OR armistice)",
     "title": "Korean War",
     "view": {
       "bucket": "month",
       "from": "1945-01-01",
-      "q": "((Korea OR korca) OR (Korean OR korcan)) AND ((war OR war) OR armistice)",
+      "q": "((Korea OR korca) OR Korean) AND (war OR armistice)",
       "to": "1956-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Senator+McCarthy%22+OR+%22Senator+mecarthy%22+OR+%22Senator+mocarthy%22%29+OR+%22Joseph+McCarthy%22+OR+%28McCarthyism+OR+mccarthylsm+OR+mecarthyism%29&from=1950-01-01&to=1957-12-31&bucket=month",
+    "aggregate": "q=%22Senator+McCarthy%22+OR+%22Senator+mecarthy%22+OR+%22Joseph+McCarthy%22+OR+McCarthyism&from=1950-01-01&to=1957-12-31&bucket=month",
     "blurb": "Joseph McCarthy's anti-Communist investigations, his 1954 censure, and the aftermath.",
     "era": "1945-1963",
     "id": "mccarthy",
+    "legacyQ": "\"Senator McCarthy\" OR \"Joseph McCarthy\" OR McCarthyism",
     "title": "McCarthyism",
     "view": {
       "bucket": "month",
       "from": "1950-01-01",
-      "q": "(\"Senator McCarthy\" OR \"Senator mecarthy\" OR \"Senator mocarthy\") OR \"Joseph McCarthy\" OR (McCarthyism OR mccarthylsm OR mecarthyism)",
+      "q": "\"Senator McCarthy\" OR \"Senator mecarthy\" OR \"Joseph McCarthy\" OR McCarthyism",
       "to": "1957-12-31"
     }
   },
   {
-    "aggregate": "q=%28Sputnik+OR+sputnlk%29&mode=phrase&from=1957-07-01&to=1958-12-31&bucket=week",
+    "aggregate": "q=Sputnik+OR+sputnlk&from=1957-07-01&to=1958-12-31&bucket=week",
     "blurb": "The Soviet Union launched the first satellite in October 1957.",
     "era": "1945-1963",
     "id": "sputnik",
+    "legacyQ": "Sputnik",
     "title": "Sputnik, 1957",
-    "view": { "bucket": "week", "from": "1957-07-01", "q": "(Sputnik OR sputnlk)", "to": "1958-12-31" }
+    "view": { "bucket": "week", "from": "1957-07-01", "q": "Sputnik OR sputnlk", "to": "1958-12-31" }
   },
   {
     "aggregate": "q=%28%22Little+Rock%22+OR+%22Little+reck%22%29+AND+%28school%2A+OR+integrat%2A+OR+segregat%2A%29&from=1957-08-01&to=1958-06-30&bucket=week",
     "blurb": "Federal troops escorted nine Black students into Central High in September 1957.",
     "era": "1945-1963",
     "id": "little-rock",
+    "legacyQ": "\"Little Rock\" AND (school* OR integrat* OR segregat*)",
     "title": "Little Rock, 1957",
     "view": {
       "bucket": "week",
@@ -913,68 +989,75 @@
     }
   },
   {
-    "aggregate": "q=%28%22civil+rights%22+OR+%22civi+rights%22+OR+%22eivil+rights%22%29&from=1945-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22civil+rights%22+OR+%22civi+rights%22+OR+%22eivil+rights%22&from=1945-01-01&to=1963-12-31&bucket=month",
     "blurb": "The phrase civil rights, from 1945 through the March on Washington in August 1963.",
     "era": "1945-1963",
     "id": "civil-rights",
+    "legacyQ": "\"civil rights\"",
     "title": "Civil rights",
-    "view": { "bucket": "month", "from": "1945-01-01", "q": "(\"civil rights\" OR \"civi rights\" OR \"eivil rights\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1945-01-01", "q": "\"civil rights\" OR \"civi rights\" OR \"eivil rights\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28statehood+OR+statchood+OR+stateliood+OR+statohood+OR+tatehood%29+AND+%28Alaska+OR+Hawaii%29&from=1945-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%28statehood+OR+statchood+OR+stateliood%29+AND+%28Alaska+OR+Hawaii%29&from=1945-01-01&to=1963-12-31&bucket=month",
     "blurb": "Campaigns for Alaska and Hawaii culminated in statehood for both in 1959.",
     "era": "1945-1963",
     "id": "alaska-hawaii-statehood",
+    "legacyQ": "statehood AND (Alaska OR Hawaii)",
     "title": "Alaska and Hawaii statehood",
-    "view": { "bucket": "month", "from": "1945-01-01", "q": "(statehood OR statchood OR stateliood OR statohood OR tatehood) AND (Alaska OR Hawaii)", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1945-01-01", "q": "(statehood OR statchood OR stateliood) AND (Alaska OR Hawaii)", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%22juvenile+delinquency%22+OR+%22juvenile+delinqueney%22+OR+%22juveniie+delinquency%22%29&from=1945-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22juvenile+delinquency%22+OR+%22juvenile+delinqueney%22+OR+%22juveniie+delinquency%22&from=1945-01-01&to=1963-12-31&bucket=month",
     "blurb": "Postwar debates over youth crime led to Senate investigations of comics and media.",
     "era": "1945-1963",
     "id": "juvenile-delinquency",
+    "legacyQ": "\"juvenile delinquency\"",
     "title": "Juvenile delinquency",
-    "view": { "bucket": "month", "from": "1945-01-01", "q": "(\"juvenile delinquency\" OR \"juvenile delinqueney\" OR \"juveniie delinquency\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1945-01-01", "q": "\"juvenile delinquency\" OR \"juvenile delinqueney\" OR \"juveniie delinquency\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28television+OR+tclevision+OR+telcvision+OR+televlsion%29&mode=phrase&from=1945-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=television+OR+televlsion+OR+tclevision+OR+telcvision&from=1945-01-01&to=1963-12-31&bucket=month",
     "blurb": "Television spread through postwar homes, transforming entertainment and advertising.",
     "era": "1945-1963",
     "id": "television",
+    "legacyQ": "television",
     "title": "Television",
-    "view": { "bucket": "month", "from": "1945-01-01", "q": "(television OR tclevision OR telcvision OR televlsion)", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1945-01-01", "q": "television OR televlsion OR tclevision OR telcvision", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%22United+Nations%22+OR+%22United+natione%22+OR+%22unitd+Nations%22+OR+%22uuited+Nations%22%29&from=1945-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22United+Nations%22+OR+%22United+natione%22+OR+%22unitd+Nations%22+OR+%22uuited+Nations%22&from=1945-01-01&to=1963-12-31&bucket=month",
     "blurb": "The world body, from its founding conference in San Francisco in 1945.",
     "era": "1945-1963",
     "id": "united-nations",
+    "legacyQ": "\"United Nations\"",
     "title": "United Nations",
-    "view": { "bucket": "month", "from": "1945-01-01", "q": "(\"United Nations\" OR \"United natione\" OR \"unitd Nations\" OR \"uuited Nations\")", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1945-01-01", "q": "\"United Nations\" OR \"United natione\" OR \"unitd Nations\" OR \"uuited Nations\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=%28%22flying+saucer%22+OR+%22flving+saucer%22+OR+%22flylng+saucer%22+OR+%22flying+saucera%22%29+OR+%22flying+saucers%22&from=1947-01-01&to=1957-12-31&bucket=month",
+    "aggregate": "q=%22flying+saucer%22+OR+%22flying+saucera%22+OR+%22flving+saucer%22+OR+%22flying+saucers%22&from=1947-01-01&to=1957-12-31&bucket=month",
     "blurb": "Saucer reports began in mid-1947, with a second wave in the summer of 1952.",
     "era": "1945-1963",
     "id": "flying-saucers",
+    "legacyQ": "\"flying saucer\" OR \"flying saucers\"",
     "title": "Flying saucers",
     "view": {
       "bucket": "month",
       "from": "1947-01-01",
-      "q": "(\"flying saucer\" OR \"flving saucer\" OR \"flylng saucer\" OR \"flying saucera\") OR \"flying saucers\"",
+      "q": "\"flying saucer\" OR \"flying saucera\" OR \"flving saucer\" OR \"flying saucers\"",
       "to": "1957-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Salk+vaccine%22+OR+%22alk+vaccine%22+OR+%22saik+vaccine%22%29+OR+%22polio+vaccine%22&from=1953-01-01&to=1957-12-31&bucket=month",
+    "aggregate": "q=%22Salk+vaccine%22+OR+%22alk+vaccine%22+OR+%22saik+vaccine%22+OR+%22polio+vaccine%22&from=1953-01-01&to=1957-12-31&bucket=month",
     "blurb": "Jonas Salk's vaccine was declared safe and effective in April 1955.",
     "era": "1945-1963",
     "id": "polio-vaccine",
+    "legacyQ": "\"Salk vaccine\" OR \"polio vaccine\"",
     "title": "Polio vaccine, 1955",
     "view": {
       "bucket": "month",
       "from": "1953-01-01",
-      "q": "(\"Salk vaccine\" OR \"alk vaccine\" OR \"saik vaccine\") OR \"polio vaccine\"",
+      "q": "\"Salk vaccine\" OR \"alk vaccine\" OR \"saik vaccine\" OR \"polio vaccine\"",
       "to": "1957-12-31"
     }
   },
@@ -987,54 +1070,58 @@
     "view": { "bucket": "month", "from": "1839-01-01", "q": "daguerreotyp*", "to": "1841-12-31" }
   },
   {
-    "aggregate": "q=%28%22reaping+machine%22+OR+%22reaping+mnchine%22%29+OR+%22reaping+machines%22&from=1851-01-01&to=1853-12-31&bucket=month",
+    "aggregate": "q=%22reaping+machine%22+OR+%22reaping+mnchine%22+OR+%22reaping+machines%22&from=1851-01-01&to=1853-12-31&bucket=month",
     "blurb": "Harvesting machinery drew attention as inventors competed to mechanize farm work.",
     "era": "1828-1860",
     "id": "mechanical-reaper",
+    "legacyQ": "\"reaping machine\" OR \"reaping machines\"",
     "title": "Mechanical reapers",
     "view": {
       "bucket": "month",
       "from": "1851-01-01",
-      "q": "(\"reaping machine\" OR \"reaping mnchine\") OR \"reaping machines\"",
+      "q": "\"reaping machine\" OR \"reaping mnchine\" OR \"reaping machines\"",
       "to": "1853-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22sewing+machine%22+OR+%22sewing+machino%22%29+OR+%22sewing+machines%22&from=1845-01-01&to=1856-12-31&bucket=month",
+    "aggregate": "q=%22sewing+machine%22+OR+%22sewing+machino%22+OR+%22sewing+machines%22&from=1845-01-01&to=1856-12-31&bucket=month",
     "blurb": "Inventors and manufacturers promoted machines that changed garment production.",
     "era": "1828-1860",
     "id": "sewing-machine",
+    "legacyQ": "\"sewing machine\" OR \"sewing machines\"",
     "title": "Sewing machines",
     "view": {
       "bucket": "month",
       "from": "1845-01-01",
-      "q": "(\"sewing machine\" OR \"sewing machino\") OR \"sewing machines\"",
+      "q": "\"sewing machine\" OR \"sewing machino\" OR \"sewing machines\"",
       "to": "1856-12-31"
     }
   },
   {
-    "aggregate": "q=%28Goodyear+OR+goodycar%29+AND+%28rubber+OR+rnbber+OR+rubbar+OR+rubbcr%29&from=1844-01-01&to=1847-12-31&bucket=month",
+    "aggregate": "q=%28Goodyear+OR+goodycar%29+AND+%28rubber+OR+rubbcr+OR+rnbber%29&from=1844-01-01&to=1847-12-31&bucket=month",
     "blurb": "Goodyear's rubber treatment opened new uses for a once temperature-sensitive material.",
     "era": "1828-1860",
     "id": "vulcanized-rubber",
+    "legacyQ": "Goodyear AND rubber",
     "title": "Vulcanized rubber",
-    "view": { "bucket": "month", "from": "1844-01-01", "q": "(Goodyear OR goodycar) AND (rubber OR rnbber OR rubbar OR rubbcr)", "to": "1847-12-31" }
+    "view": { "bucket": "month", "from": "1844-01-01", "q": "(Goodyear OR goodycar) AND (rubber OR rubbcr OR rnbber)", "to": "1847-12-31" }
   },
   {
-    "aggregate": "q=%28%22electric+telegraph%22+OR+%22electric+tolegraph%22%29+OR+%28%22magnetic+telegraph%22+OR+%22magnctic+telegraph%22+OR+%22magnetie+telegraph%22+OR+%22maguetic+telegraph%22%29&from=1843-01-01&to=1846-12-31&bucket=month",
+    "aggregate": "q=%22electric+telegraph%22+OR+%22magnetic+telegraph%22+OR+%22magnetie+telegraph%22+OR+%22magnctic+telegraph%22&from=1843-01-01&to=1846-12-31&bucket=month",
     "blurb": "Morse's Washington-to-Baltimore line helped launch rapid long-distance communication.",
     "era": "1828-1860",
     "id": "electric-telegraph",
+    "legacyQ": "\"electric telegraph\" OR \"magnetic telegraph\"",
     "title": "Electric telegraph",
     "view": {
       "bucket": "month",
       "from": "1843-01-01",
-      "q": "(\"electric telegraph\" OR \"electric tolegraph\") OR (\"magnetic telegraph\" OR \"magnctic telegraph\" OR \"magnetie telegraph\" OR \"maguetic telegraph\")",
+      "q": "\"electric telegraph\" OR \"magnetic telegraph\" OR \"magnetie telegraph\" OR \"magnctic telegraph\"",
       "to": "1846-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22insane+asylum%22+OR+%22insane+aylum%22%29+OR+%22insane+asylums%22+OR+%22lunatic+asylum%22+OR+%22lunatic+asylums%22&from=1841-01-01&to=1845-12-31&bucket=month",
+    "aggregate": "q=%22insane+asylum%22+OR+%22insane+asylums%22+OR+%22lunatic+asylum%22+OR+%22lunatic+asylums%22&from=1841-01-01&to=1845-12-31&bucket=month",
     "blurb": "Institutions and reform campaigns shaped how newspapers discussed mental illness.",
     "era": "1828-1860",
     "id": "asylum-reform",
@@ -1042,7 +1129,7 @@
     "view": {
       "bucket": "month",
       "from": "1841-01-01",
-      "q": "(\"insane asylum\" OR \"insane aylum\") OR \"insane asylums\" OR \"lunatic asylum\" OR \"lunatic asylums\"",
+      "q": "\"insane asylum\" OR \"insane asylums\" OR \"lunatic asylum\" OR \"lunatic asylums\"",
       "to": "1845-12-31"
     }
   },
@@ -1060,7 +1147,7 @@
     }
   },
   {
-    "aggregate": "q=%28%22Bloomer+costume%22+OR+%22bioomer+costume%22+OR+%22bloomcr+costume%22%29+OR+%22Bloomer+costumes%22+OR+%22Bloomer+dress%22+OR+%22Bloomer+dresses%22&from=1851-01-01&to=1853-12-31&bucket=month",
+    "aggregate": "q=%22Bloomer+costume%22+OR+%22Bloomer+costumes%22+OR+%22Bloomer+dress%22+OR+%22Bloomer+dresses%22&from=1851-01-01&to=1853-12-31&bucket=month",
     "blurb": "Amelia Bloomer helped popularize a shorter dress worn over loose trousers.",
     "era": "1828-1860",
     "id": "bloomer-dress",
@@ -1068,7 +1155,7 @@
     "view": {
       "bucket": "month",
       "from": "1851-01-01",
-      "q": "(\"Bloomer costume\" OR \"bioomer costume\" OR \"bloomcr costume\") OR \"Bloomer costumes\" OR \"Bloomer dress\" OR \"Bloomer dresses\"",
+      "q": "\"Bloomer costume\" OR \"Bloomer costumes\" OR \"Bloomer dress\" OR \"Bloomer dresses\"",
       "to": "1853-12-31"
     }
   },
@@ -1077,6 +1164,7 @@
     "blurb": "The 1859 publication introduced natural selection to a widening reading public.",
     "era": "1828-1860",
     "id": "darwin-origin",
+    "legacyQ": "Darwin AND \"Origin of Species\"",
     "title": "Darwin's Origin of Species",
     "view": { "bucket": "month", "from": "1859-01-01", "q": "(Darwin OR darwia OR durwin) AND \"Origin of Species\"", "to": "1860-12-31" }
   },
@@ -1097,44 +1185,48 @@
     "view": { "bucket": "month", "from": "1841-01-01", "q": "Brook Farm", "to": "1847-12-31" }
   },
   {
-    "aggregate": "q=%22Chang+and+Eng%22+OR+%28%22Siamese+twins%22+OR+%22siamose+twins%22+OR+%22Siamese+twius%22%29&from=1829-01-01&to=1832-12-31&bucket=month",
+    "aggregate": "q=%22Chang+and+Eng%22+OR+%22Siamese+twins%22+OR+%22siamose+twins%22+OR+%22Siamese+twius%22&from=1829-01-01&to=1832-12-31&bucket=month",
     "blurb": "The conjoined brothers toured the United States as celebrated public performers.",
     "era": "1828-1860",
     "id": "chang-and-eng",
+    "legacyQ": "\"Chang and Eng\" OR \"Siamese twins\"",
     "title": "Chang and Eng",
     "view": {
       "bucket": "month",
       "from": "1829-01-01",
-      "q": "\"Chang and Eng\" OR (\"Siamese twins\" OR \"siamose twins\" OR \"Siamese twius\")",
+      "q": "\"Chang and Eng\" OR \"Siamese twins\" OR \"siamose twins\" OR \"Siamese twius\"",
       "to": "1832-12-31"
     }
   },
   {
-    "aggregate": "q=%28menagerie+OR+menageric+OR+meuagerie%29+OR+menageries&from=1840-01-01&to=1842-12-31&bucket=month",
+    "aggregate": "q=menagerie+OR+menageric+OR+meuagerie+OR+menageries&from=1840-01-01&to=1842-12-31&bucket=month",
     "blurb": "Traveling animal exhibitions and circuses advertised entertainment across the country.",
     "era": "1828-1860",
     "id": "circus-menageries",
+    "legacyQ": "menagerie OR menageries",
     "title": "Traveling menageries",
-    "view": { "bucket": "month", "from": "1840-01-01", "q": "(menagerie OR menageric OR meuagerie) OR menageries", "to": "1842-12-31" }
+    "view": { "bucket": "month", "from": "1840-01-01", "q": "menagerie OR menageric OR meuagerie OR menageries", "to": "1842-12-31" }
   },
   {
-    "aggregate": "q=%28balloon+OR+balloou+OR+bnlloon%29+corps&mode=phrase&from=1861-01-01&to=1863-12-31&bucket=month",
+    "aggregate": "q=%22balloon+corps%22+OR+%22balloou+corps%22+OR+%22bnlloon+corps%22&from=1861-01-01&to=1863-12-31&bucket=month",
     "blurb": "Aerial reconnaissance offered Union officers a new view of Confederate positions.",
     "era": "1860-1865",
     "id": "civil-war-ballooning",
+    "legacyQ": "balloon corps",
     "title": "Civil War balloons",
-    "view": { "bucket": "month", "from": "1861-01-01", "q": "(balloon OR balloou OR bnlloon) corps", "to": "1863-12-31" }
+    "view": { "bucket": "month", "from": "1861-01-01", "q": "\"balloon corps\" OR \"balloou corps\" OR \"bnlloon corps\"", "to": "1863-12-31" }
   },
   {
-    "aggregate": "q=%28%22blockade+runner%22+OR+%22biockade+runner%22+OR+%22blockado+runner%22+OR+%22blockade+runuer%22%29+OR+%22blockade+runners%22+OR+%22blockade+running%22&from=1861-04-01&to=1865-06-30&bucket=month",
+    "aggregate": "q=%22blockade+runner%22+OR+%22blockade+runuer%22+OR+%22blockade+runners%22+OR+%22blockade+running%22&from=1861-04-01&to=1865-06-30&bucket=month",
     "blurb": "Fast vessels tried to carry goods through the Union blockade of Southern ports.",
     "era": "1860-1865",
     "id": "blockade-runners",
+    "legacyQ": "\"blockade runner\" OR \"blockade runners\" OR \"blockade running\"",
     "title": "Blockade runners",
     "view": {
       "bucket": "month",
       "from": "1861-04-01",
-      "q": "(\"blockade runner\" OR \"biockade runner\" OR \"blockado runner\" OR \"blockade runuer\") OR \"blockade runners\" OR \"blockade running\"",
+      "q": "\"blockade runner\" OR \"blockade runuer\" OR \"blockade runners\" OR \"blockade running\"",
       "to": "1865-06-30"
     }
   },
@@ -1151,24 +1243,27 @@
     "blurb": "The Mississippi steamboat exploded in April 1865 while carrying returning prisoners.",
     "era": "1860-1865",
     "id": "sultana-disaster",
+    "legacyQ": "Sultana AND explosion",
     "title": "Sultana steamboat disaster",
     "view": { "bucket": "week", "from": "1865-04-27", "q": "(Sultana OR suitana) AND (explosion OR exploaion)", "to": "1865-07-31" }
   },
   {
-    "aggregate": "q=%28%22Belle+Boyd%22+OR+%22Belle+beyd%22+OR+%22Belle+bovd%22%29+OR+%22Bell+Boyd%22&from=1862-01-01&to=1865-12-31&bucket=month",
+    "aggregate": "q=%22Belle+Boyd%22+OR+%22Belle+beyd%22+OR+%22Belle+bovd%22+OR+%22Bell+Boyd%22&from=1862-01-01&to=1865-12-31&bucket=month",
     "blurb": "The Confederate spy became a subject of wartime reports, arrests, and celebrity.",
     "era": "1860-1865",
     "id": "belle-boyd",
+    "legacyQ": "\"Belle Boyd\" OR \"Bell Boyd\"",
     "title": "Belle Boyd",
-    "view": { "bucket": "month", "from": "1862-01-01", "q": "(\"Belle Boyd\" OR \"Belle beyd\" OR \"Belle bovd\") OR \"Bell Boyd\"", "to": "1865-12-31" }
+    "view": { "bucket": "month", "from": "1862-01-01", "q": "\"Belle Boyd\" OR \"Belle beyd\" OR \"Belle bovd\" OR \"Bell Boyd\"", "to": "1865-12-31" }
   },
   {
-    "aggregate": "q=%28sanitary+OR+anitary%29+commission&mode=phrase&from=1861-01-01&to=1865-12-31&bucket=month",
+    "aggregate": "q=%22sanitary+commission%22+OR+%22anitary+commission%22&from=1861-01-01&to=1865-12-31&bucket=month",
     "blurb": "Civilian organizers raised supplies and improved care for Union soldiers.",
     "era": "1860-1865",
     "id": "sanitary-commission",
+    "legacyQ": "sanitary commission",
     "title": "Sanitary Commission",
-    "view": { "bucket": "month", "from": "1861-01-01", "q": "(sanitary OR anitary) commission", "to": "1865-12-31" }
+    "view": { "bucket": "month", "from": "1861-01-01", "q": "\"sanitary commission\" OR \"anitary commission\"", "to": "1865-12-31" }
   },
   {
     "aggregate": "q=Edwin+Booth&mode=phrase&from=1863-01-01&to=1864-12-31&bucket=month",
@@ -1226,38 +1321,41 @@
     }
   },
   {
-    "aggregate": "q=%22Sand+Creek%22+AND+%28massacre+OR+battle+OR+%28Chivington+OR+cliivington+OR+ehivington%29%29&from=1864-11-29&to=1865-12-31&bucket=month",
+    "aggregate": "q=%22Sand+Creek%22+AND+%28massacre+OR+battle+OR+%28Chivington+OR+ehivington%29%29&from=1864-11-29&to=1865-12-31&bucket=month",
     "blurb": "U.S. troops attacked a Cheyenne and Arapaho encampment in Colorado in November 1864.",
     "era": "1860-1865",
     "id": "sand-creek",
+    "legacyQ": "\"Sand Creek\" AND (massacre OR battle OR Chivington)",
     "title": "Sand Creek massacre",
     "view": {
       "bucket": "month",
       "from": "1864-11-29",
-      "q": "\"Sand Creek\" AND (massacre OR battle OR (Chivington OR cliivington OR ehivington))",
+      "q": "\"Sand Creek\" AND (massacre OR battle OR (Chivington OR ehivington))",
       "to": "1865-12-31"
     }
   },
   {
-    "aggregate": "q=%22Yosemite+valley%22+OR+%28%22Yo+Semite+valley%22+OR+%22Yo+emite+valley%22+OR+%22Yo+semlte+valley%22%29&from=1864-01-01&to=1865-12-31&bucket=month",
+    "aggregate": "q=%22Yosemite+valley%22+OR+%22Yo+Semite+valley%22+OR+%22Yo+semlte+valley%22+OR+%22Yo+emite+valley%22&from=1864-01-01&to=1865-12-31&bucket=month",
     "blurb": "The 1864 federal grant protected Yosemite Valley and the Mariposa Grove.",
     "era": "1860-1865",
     "id": "yosemite-grant",
+    "legacyQ": "\"Yosemite valley\" OR \"Yo Semite valley\"",
     "title": "Yosemite Grant",
     "view": {
       "bucket": "month",
       "from": "1864-01-01",
-      "q": "\"Yosemite valley\" OR (\"Yo Semite valley\" OR \"Yo emite valley\" OR \"Yo semlte valley\")",
+      "q": "\"Yosemite valley\" OR \"Yo Semite valley\" OR \"Yo semlte valley\" OR \"Yo emite valley\"",
       "to": "1865-12-31"
     }
   },
   {
-    "aggregate": "q=%28Russian+OR+russiau%29+America&mode=phrase&from=1867-01-01&to=1868-12-31&bucket=month",
+    "aggregate": "q=%22Russian+America%22+OR+%22russiau+America%22&from=1867-01-01&to=1868-12-31&bucket=month",
     "blurb": "The United States purchased Alaska from Russia in 1867.",
     "era": "1865-1877",
     "id": "alaska-purchase",
+    "legacyQ": "Russian America",
     "title": "Alaska Purchase",
-    "view": { "bucket": "month", "from": "1867-01-01", "q": "(Russian OR russiau) America", "to": "1868-12-31" }
+    "view": { "bucket": "month", "from": "1867-01-01", "q": "\"Russian America\" OR \"russiau America\"", "to": "1868-12-31" }
   },
   {
     "aggregate": "q=Fenian*+AND+Canada&from=1866-01-01&to=1871-12-31&bucket=month",
@@ -1272,6 +1370,7 @@
     "blurb": "A December 1876 theater fire killed hundreds in Brooklyn.",
     "era": "1865-1877",
     "id": "brooklyn-theater-fire",
+    "legacyQ": "Brooklyn AND (\"theatre fire\" OR \"theater fire\")",
     "title": "Brooklyn Theater fire",
     "view": {
       "bucket": "week",
@@ -1281,15 +1380,16 @@
     }
   },
   {
-    "aggregate": "q=%28%22Yellowstone+park%22+OR+%22yellowstono+park%22+OR+%22yellowtone+park%22%29+OR+%22Yellowstone+national+park%22&from=1872-01-01&to=1873-12-31&bucket=month",
+    "aggregate": "q=%22Yellowstone+park%22+OR+%22yellowstono+park%22+OR+%22yellowtone+park%22+OR+%22Yellowstone+national+park%22&from=1872-01-01&to=1873-12-31&bucket=month",
     "blurb": "Congress established Yellowstone as a national park in March 1872.",
     "era": "1865-1877",
     "id": "yellowstone-park",
+    "legacyQ": "\"Yellowstone park\" OR \"Yellowstone national park\"",
     "title": "Yellowstone National Park",
     "view": {
       "bucket": "month",
       "from": "1872-01-01",
-      "q": "(\"Yellowstone park\" OR \"yellowstono park\" OR \"yellowtone park\") OR \"Yellowstone national park\"",
+      "q": "\"Yellowstone park\" OR \"yellowstono park\" OR \"yellowtone park\" OR \"Yellowstone national park\"",
       "to": "1873-12-31"
     }
   },
@@ -1302,18 +1402,20 @@
     "view": { "bucket": "month", "from": "1868-01-01", "q": "(Navajo* OR Navaho*) AND treaty", "to": "1869-12-31" }
   },
   {
-    "aggregate": "q=%28telephone+OR+tclephone+OR+telcphone+OR+telepbone+OR+telephono+OR+telephoue+OR+teleplione%29&mode=phrase&from=1876-01-01&to=1877-12-31&bucket=month",
+    "aggregate": "q=telephone+OR+telephoue+OR+tclephone+OR+telcphone&from=1876-01-01&to=1877-12-31&bucket=month",
     "blurb": "Bell's patent and public demonstrations brought voice transmission to wider notice.",
     "era": "1865-1877",
     "id": "telephone-invention",
+    "legacyQ": "telephone",
     "title": "The telephone's debut",
-    "view": { "bucket": "month", "from": "1876-01-01", "q": "(telephone OR tclephone OR telcphone OR telepbone OR telephono OR telephoue OR teleplione)", "to": "1877-12-31" }
+    "view": { "bucket": "month", "from": "1876-01-01", "q": "telephone OR telephoue OR tclephone OR telcphone", "to": "1877-12-31" }
   },
   {
     "aggregate": "q=%22Red+Stockings%22+AND+Cincinnati+AND+%28baseball+OR+%28%22base+ball%22+OR+%22baso+ball%22%29%29&from=1869-01-01&to=1870-12-31&bucket=month",
     "blurb": "Cincinnati's openly professional baseball club toured and won national attention.",
     "era": "1865-1877",
     "id": "red-stockings",
+    "legacyQ": "\"Red Stockings\" AND Cincinnati AND (baseball OR \"base ball\")",
     "title": "Cincinnati Red Stockings",
     "view": {
       "bucket": "month",
@@ -1336,20 +1438,21 @@
     }
   },
   {
-    "aggregate": "q=%28%22East+river+bridge%22+OR+%22East+river+bridg%22+OR+%22East+river+bridgo%22%29+OR+%28%22Brooklyn+bridge%22+OR+%22hrooklyn+bridge%22%29&from=1869-01-01&to=1883-12-31&bucket=month",
+    "aggregate": "q=%22East+river+bridge%22+OR+%22East+river+bridg%22+OR+%22East+river+bridgo%22+OR+%22Brooklyn+bridge%22&from=1869-01-01&to=1883-12-31&bucket=month",
     "blurb": "Construction of the East River crossing linked Brooklyn and New York in 1883.",
     "era": "1865-1877",
     "id": "brooklyn-bridge-building",
+    "legacyQ": "\"East river bridge\" OR \"Brooklyn bridge\"",
     "title": "Building the Brooklyn Bridge",
     "view": {
       "bucket": "month",
       "from": "1869-01-01",
-      "q": "(\"East river bridge\" OR \"East river bridg\" OR \"East river bridgo\") OR (\"Brooklyn bridge\" OR \"hrooklyn bridge\")",
+      "q": "\"East river bridge\" OR \"East river bridg\" OR \"East river bridgo\" OR \"Brooklyn bridge\"",
       "to": "1883-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Molly+Maguire%22+OR+%22Molly+maguirc%22+OR+%22Molly+magulre%22+OR+%22Molly+mnguire%22%29+OR+%22Molly+Maguires%22+OR+%28%22Mollie+Maguire%22+OR+%22moilie+Maguire%22+OR+%22mollio+Maguire%22%29+OR+%22Mollie+Maguires%22&from=1875-01-01&to=1879-12-31&bucket=month",
+    "aggregate": "q=%22Molly+Maguire%22+OR+%22Molly+Maguires%22+OR+%22Mollie+Maguire%22+OR+%22Mollie+Maguires%22&from=1875-01-01&to=1879-12-31&bucket=month",
     "blurb": "Trials in Pennsylvania's coal region intertwined labor conflict and anti-Irish prejudice.",
     "era": "1865-1877",
     "id": "molly-maguires",
@@ -1357,36 +1460,39 @@
     "view": {
       "bucket": "month",
       "from": "1875-01-01",
-      "q": "(\"Molly Maguire\" OR \"Molly maguirc\" OR \"Molly magulre\" OR \"Molly mnguire\") OR \"Molly Maguires\" OR (\"Mollie Maguire\" OR \"moilie Maguire\" OR \"mollio Maguire\") OR \"Mollie Maguires\"",
+      "q": "\"Molly Maguire\" OR \"Molly Maguires\" OR \"Mollie Maguire\" OR \"Mollie Maguires\"",
       "to": "1879-12-31"
     }
   },
   {
-    "aggregate": "q=%28grasshoppers+OR+grashoppers%29&mode=phrase&from=1874-01-01&to=1875-12-31&bucket=month",
+    "aggregate": "q=grasshoppers+OR+grashoppers&from=1874-01-01&to=1875-12-31&bucket=month",
     "blurb": "Swarms devastated crops and livelihoods across the Great Plains.",
     "era": "1865-1877",
     "id": "grasshopper-plague",
+    "legacyQ": "grasshoppers",
     "title": "Great Plains grasshopper plague",
-    "view": { "bucket": "month", "from": "1874-01-01", "q": "(grasshoppers OR grashoppers)", "to": "1875-12-31" }
+    "view": { "bucket": "month", "from": "1874-01-01", "q": "grasshoppers OR grashoppers", "to": "1875-12-31" }
   },
   {
-    "aggregate": "q=%28Challenger+OR+challcnger+OR+challeuger+OR+challonger%29+expedition&mode=phrase&from=1872-01-01&to=1876-12-31&bucket=month",
+    "aggregate": "q=%22Challenger+expedition%22+OR+%22challeuger+expedition%22+OR+%22challcnger+expedition%22+OR+%22challonger+expedition%22&from=1872-01-01&to=1876-12-31&bucket=month",
     "blurb": "A British scientific voyage surveyed ocean depths and marine life around the world.",
     "era": "1865-1877",
     "id": "challenger-expedition",
+    "legacyQ": "Challenger expedition",
     "title": "Challenger ocean expedition",
-    "view": { "bucket": "month", "from": "1872-01-01", "q": "(Challenger OR challcnger OR challeuger OR challonger) expedition", "to": "1876-12-31" }
+    "view": { "bucket": "month", "from": "1872-01-01", "q": "\"Challenger expedition\" OR \"challeuger expedition\" OR \"challcnger expedition\" OR \"challonger expedition\"", "to": "1876-12-31" }
   },
   {
-    "aggregate": "q=%28%22Suez+canal%22+OR+%22Suez+eanal%22%29+OR+%22Sucz+canal%22+OR+%22Snez+canal%22&from=1869-01-01&to=1870-12-31&bucket=month",
+    "aggregate": "q=%22Suez+canal%22+OR+%22Suez+eanal%22+OR+%22Sucz+canal%22+OR+%22Snez+canal%22&from=1869-01-01&to=1870-12-31&bucket=month",
     "blurb": "The canal opened in 1869, linking Mediterranean and Red Sea shipping routes.",
     "era": "1865-1877",
     "id": "suez-canal-opening",
+    "legacyQ": "\"Suez canal\" OR \"Sucz canal\" OR \"Snez canal\"",
     "title": "Suez Canal opens",
     "view": {
       "bucket": "month",
       "from": "1869-01-01",
-      "q": "(\"Suez canal\" OR \"Suez eanal\") OR \"Sucz canal\" OR \"Snez canal\"",
+      "q": "\"Suez canal\" OR \"Suez eanal\" OR \"Sucz canal\" OR \"Snez canal\"",
       "to": "1870-12-31"
     }
   },
@@ -1399,12 +1505,13 @@
     "view": { "bucket": "month", "from": "1885-01-01", "q": "bicycl*", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=%28roller+OR+rolier+OR+rollor%29+skating&mode=phrase&from=1884-01-01&to=1886-12-31&bucket=month",
+    "aggregate": "q=%22roller+skating%22+OR+%22rolier+skating%22+OR+%22rollor+skating%22&from=1884-01-01&to=1886-12-31&bucket=month",
     "blurb": "Rinks and skating parties became a fashionable recreation in towns and cities.",
     "era": "1877-1900",
     "id": "roller-skating",
+    "legacyQ": "roller skating",
     "title": "Roller skating craze",
-    "view": { "bucket": "month", "from": "1884-01-01", "q": "(roller OR rolier OR rollor) skating", "to": "1886-12-31" }
+    "view": { "bucket": "month", "from": "1884-01-01", "q": "\"roller skating\" OR \"rolier skating\" OR \"rollor skating\"", "to": "1886-12-31" }
   },
   {
     "aggregate": "q=%22Rock+Springs%22+AND+Chinese&from=1885-09-02&to=1885-12-31&bucket=week",
@@ -1419,6 +1526,7 @@
     "blurb": "The 1887 allotment law broke up collectively held Indigenous reservation lands.",
     "era": "1877-1900",
     "id": "dawes-allotment",
+    "legacyQ": "Dawes AND allotment",
     "title": "Dawes Act and allotment",
     "view": { "bucket": "month", "from": "1887-01-01", "q": "(Dawes OR dawcs OR dawos) AND allotment", "to": "1888-12-31" }
   },
@@ -1427,6 +1535,7 @@
     "blurb": "Wells's 1890s journalism challenged lynching and its justifications in the press.",
     "era": "1877-1900",
     "id": "ida-wells",
+    "legacyQ": "(\"Ida B Wells\" OR \"Ida Wells\") AND lynch*",
     "title": "Ida B. Wells's journalism",
     "view": {
       "bucket": "month",
@@ -1436,49 +1545,53 @@
     }
   },
   {
-    "aggregate": "q=%28%22Black+Patti%22+OR+%22blck+Patti%22%29+OR+%22Sissieretta+Jones%22+OR+%28%22Black+Pattl%22+OR+%22Black+pnttl%22%29&from=1887-01-01&to=1915-12-31&bucket=year",
+    "aggregate": "q=%22Black+Patti%22+OR+%22blck+Patti%22+OR+%22Sissieretta+Jones%22+OR+%22Black+Pattl%22&from=1887-01-01&to=1915-12-31&bucket=year",
     "blurb": "Newspapers called the acclaimed Black soprano 'Black Patti' as she toured widely.",
     "era": "1877-1900",
     "id": "sissieretta-jones",
+    "legacyQ": "\"Black Patti\" OR \"Sissieretta Jones\" OR \"Black Pattl\"",
     "title": "Sissieretta Jones sings",
     "view": {
       "bucket": "year",
       "from": "1887-01-01",
-      "q": "(\"Black Patti\" OR \"blck Patti\") OR \"Sissieretta Jones\" OR (\"Black Pattl\" OR \"Black pnttl\")",
+      "q": "\"Black Patti\" OR \"blck Patti\" OR \"Sissieretta Jones\" OR \"Black Pattl\"",
       "to": "1915-12-31"
     }
   },
   {
-    "aggregate": "q=%28ragtime+OR+ragtimo+OR+ragtlme%29+OR+%22rag+time%22&from=1893-01-01&to=1921-12-31&bucket=year",
+    "aggregate": "q=ragtime+OR+ragtimo+OR+ragtlme+OR+%22rag+time%22&from=1893-01-01&to=1921-12-31&bucket=year",
     "blurb": "Syncopated music moved through sheet music, performances, and debates about taste.",
     "era": "1877-1900",
     "id": "ragtime",
+    "legacyQ": "ragtime OR \"rag time\"",
     "title": "Ragtime music",
-    "view": { "bucket": "year", "from": "1893-01-01", "q": "(ragtime OR ragtimo OR ragtlme) OR \"rag time\"", "to": "1921-12-31" }
+    "view": { "bucket": "year", "from": "1893-01-01", "q": "ragtime OR ragtimo OR ragtlme OR \"rag time\"", "to": "1921-12-31" }
   },
   {
-    "aggregate": "q=%28%22passenger+pigeon%22+OR+%22passengor+pigeon%22%29+OR+%22passenger+pigeons%22&from=1877-01-01&to=1900-12-31&bucket=year",
+    "aggregate": "q=%22passenger+pigeon%22+OR+%22passengor+pigeon%22+OR+%22passenger+pigeons%22&from=1877-01-01&to=1900-12-31&bucket=year",
     "blurb": "Market hunting and shrinking flocks drew attention to a once abundant North American bird.",
     "era": "1877-1900",
     "id": "passenger-pigeons",
+    "legacyQ": "\"passenger pigeon\" OR \"passenger pigeons\"",
     "title": "Passenger pigeons decline",
     "view": {
       "bucket": "year",
       "from": "1877-01-01",
-      "q": "(\"passenger pigeon\" OR \"passengor pigeon\") OR \"passenger pigeons\"",
+      "q": "\"passenger pigeon\" OR \"passengor pigeon\" OR \"passenger pigeons\"",
       "to": "1900-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22Bartholdi+statue%22+OR+%22Bartholdi+atatue%22%29+OR+%22Bartholdl+statue%22&from=1885-01-01&to=1886-12-31&bucket=month",
+    "aggregate": "q=%22Bartholdi+statue%22+OR+%22Bartholdi+atatue%22+OR+%22Bartholdl+statue%22&from=1885-01-01&to=1886-12-31&bucket=month",
     "blurb": "Fundraising and construction culminated in the statue's New York dedication in 1886.",
     "era": "1877-1900",
     "id": "statue-liberty",
+    "legacyQ": "\"Bartholdi statue\" OR \"Bartholdl statue\"",
     "title": "Statue of Liberty dedication",
     "view": {
       "bucket": "month",
       "from": "1885-01-01",
-      "q": "(\"Bartholdi statue\" OR \"Bartholdi atatue\") OR \"Bartholdl statue\"",
+      "q": "\"Bartholdi statue\" OR \"Bartholdi atatue\" OR \"Bartholdl statue\"",
       "to": "1886-12-31"
     }
   },
@@ -1487,16 +1600,18 @@
     "blurb": "The reporter's round-the-world journey turned newspaper readers into travel spectators.",
     "era": "1877-1900",
     "id": "nellie-bly",
+    "legacyQ": "\"Nellie Bly\" AND world",
     "title": "Nellie Bly circles the globe",
     "view": { "bucket": "week", "from": "1889-11-01", "q": "(\"Nellie Bly\" OR \"nellio Bly\") AND world", "to": "1890-02-28" }
   },
   {
-    "aggregate": "q=%28Homestead+OR+homestcad+OR+homostead%29+strike&mode=phrase&from=1892-01-01&to=1893-12-31&bucket=month",
+    "aggregate": "q=%22Homestead+strike%22+OR+%22homestcad+strike%22+OR+%22homostead+strike%22&from=1892-01-01&to=1893-12-31&bucket=month",
     "blurb": "A Pennsylvania steel dispute led to a deadly confrontation with Pinkerton guards.",
     "era": "1877-1900",
     "id": "homestead-strike",
+    "legacyQ": "Homestead strike",
     "title": "Homestead steel strike",
-    "view": { "bucket": "month", "from": "1892-01-01", "q": "(Homestead OR homestcad OR homostead) strike", "to": "1893-12-31" }
+    "view": { "bucket": "month", "from": "1892-01-01", "q": "\"Homestead strike\" OR \"homestcad strike\" OR \"homostead strike\"", "to": "1893-12-31" }
   },
   {
     "aggregate": "q=X+rays&mode=phrase&from=1896-01-01&to=1897-12-31&bucket=month",
@@ -1507,7 +1622,7 @@
     "view": { "bucket": "month", "from": "1896-01-01", "q": "X rays", "to": "1897-12-31" }
   },
   {
-    "aggregate": "q=%28%22Nikola+Tesla%22+OR+%22Nikola+teala%22+OR+%22Nikola+tesia%22+OR+%22Nikola+tosla%22%29+OR+%22Nicola+Tesla%22+OR+%22Tesla+electrical%22~10+OR+%22Tesla+coil%22~5&from=1888-01-01&to=1900-12-31&bucket=month",
+    "aggregate": "q=%22Nikola+Tesla%22+OR+%22Nicola+Tesla%22+OR+%22Tesla+electrical%22%7E10+OR+%22Tesla+coil%22%7E5&from=1888-01-01&to=1900-12-31&bucket=month",
     "blurb": "Tesla's alternating-current inventions and 1890s electrical experiments drew notice.",
     "era": "1877-1900",
     "id": "nikola-tesla",
@@ -1515,7 +1630,7 @@
     "view": {
       "bucket": "month",
       "from": "1888-01-01",
-      "q": "(\"Nikola Tesla\" OR \"Nikola teala\" OR \"Nikola tesia\" OR \"Nikola tosla\") OR \"Nicola Tesla\" OR \"Tesla electrical\"~10 OR \"Tesla coil\"~5",
+      "q": "\"Nikola Tesla\" OR \"Nicola Tesla\" OR \"Tesla electrical\"~10 OR \"Tesla coil\"~5",
       "to": "1900-12-31"
     }
   },
@@ -1537,6 +1652,7 @@
     "blurb": "Carnegie's gifts helped communities across the United States build public libraries.",
     "era": "1877-1900",
     "id": "carnegie-libraries",
+    "legacyQ": "Carnegie AND librar*",
     "title": "Carnegie libraries",
     "view": { "bucket": "year", "from": "1886-01-01", "q": "(Carnegie OR caruegie) AND librar*", "to": "1919-12-31" }
   },
@@ -1549,28 +1665,31 @@
     "view": { "bucket": "month", "from": "1900-01-01", "q": "electric automobile", "to": "1902-12-31" }
   },
   {
-    "aggregate": "q=%28Marconi+OR+marcoui+OR+mareoni%29&mode=phrase&from=1901-01-01&to=1903-12-31&bucket=month",
+    "aggregate": "q=Marconi+OR+marcoui+OR+mareoni&from=1901-01-01&to=1903-12-31&bucket=month",
     "blurb": "Transatlantic experiments promised communication without undersea telegraph cables.",
     "era": "1900-1929",
     "id": "wireless-marconi",
+    "legacyQ": "Marconi",
     "title": "Marconi's wireless",
-    "view": { "bucket": "month", "from": "1901-01-01", "q": "(Marconi OR marcoui OR mareoni)", "to": "1903-12-31" }
+    "view": { "bucket": "month", "from": "1901-01-01", "q": "Marconi OR marcoui OR mareoni", "to": "1903-12-31" }
   },
   {
-    "aggregate": "q=%28radium+OR+radinm+OR+radiurn%29&mode=phrase&from=1898-01-01&to=1905-12-31&bucket=month",
+    "aggregate": "q=radium+OR+radinm+OR+radiurn&from=1898-01-01&to=1905-12-31&bucket=month",
     "blurb": "The Curies' 1898 discovery spurred scientific excitement and speculative medical claims.",
     "era": "1900-1929",
     "id": "radium-discovery",
+    "legacyQ": "radium",
     "title": "Radium and radioactivity",
-    "view": { "bucket": "month", "from": "1898-01-01", "q": "(radium OR radinm OR radiurn)", "to": "1905-12-31" }
+    "view": { "bucket": "month", "from": "1898-01-01", "q": "radium OR radinm OR radiurn", "to": "1905-12-31" }
   },
   {
-    "aggregate": "q=Halley%2A+AND+%28comet+OR+cemet+OR+eomet%29&from=1909-01-01&to=1910-12-31&bucket=month",
+    "aggregate": "q=Halley%2A+AND+%28comet+OR+eomet+OR+cemet%29&from=1909-01-01&to=1910-12-31&bucket=month",
     "blurb": "The comet's 1910 return inspired observations, publicity, and public anxiety.",
     "era": "1900-1929",
     "id": "halleys-comet",
+    "legacyQ": "Halley* AND comet",
     "title": "Halley's comet returns",
-    "view": { "bucket": "month", "from": "1909-01-01", "q": "Halley* AND (comet OR cemet OR eomet)", "to": "1910-12-31" }
+    "view": { "bucket": "month", "from": "1909-01-01", "q": "Halley* AND (comet OR eomet OR cemet)", "to": "1910-12-31" }
   },
   {
     "aggregate": "q=Mount+Wilson&mode=phrase&from=1904-01-01&to=1906-12-31&bucket=month",
@@ -1581,15 +1700,16 @@
     "view": { "bucket": "month", "from": "1904-01-01", "q": "Mount Wilson", "to": "1906-12-31" }
   },
   {
-    "aggregate": "q=%22prevention+of+tuberculosis%22+OR+%22tuberculosis+prevention%22+OR+%28%22white+plague%22+OR+%22white+piague%22+OR+%22whie+plague%22+OR+%22whito+plague%22%29&from=1904-01-01&to=1909-12-31&bucket=month",
+    "aggregate": "q=%22prevention+of+tuberculosis%22+OR+%22tuberculosis+prevention%22+OR+%22white+plague%22+OR+%22white+piague%22&from=1904-01-01&to=1909-12-31&bucket=month",
     "blurb": "Early national campaigns promoted prevention, sanatorium care, and tuberculosis education.",
     "era": "1900-1929",
     "id": "tuberculosis-campaign",
+    "legacyQ": "\"prevention of tuberculosis\" OR \"tuberculosis prevention\" OR \"white plague\"",
     "title": "Campaigns against tuberculosis",
     "view": {
       "bucket": "month",
       "from": "1904-01-01",
-      "q": "\"prevention of tuberculosis\" OR \"tuberculosis prevention\" OR (\"white plague\" OR \"white piague\" OR \"whie plague\" OR \"whito plague\")",
+      "q": "\"prevention of tuberculosis\" OR \"tuberculosis prevention\" OR \"white plague\" OR \"white piague\"",
       "to": "1909-12-31"
     }
   },
@@ -1598,6 +1718,7 @@
     "blurb": "Mary Mallon's forced isolation, release in 1910, and renewed quarantine in 1915.",
     "era": "1900-1929",
     "id": "typhoid-mary",
+    "legacyQ": "(\"Mary Mallon\" OR \"Mary Ilverson\") AND typhoid",
     "title": "Mary Mallon and typhoid",
     "view": {
       "bucket": "month",
@@ -1607,15 +1728,16 @@
     }
   },
   {
-    "aggregate": "q=%28%22Major+Taylor+bicycle%22+OR+%22mnjor+Taylor+bicycle%22+OR+%22Major+tayler+bicycle%22%29~15+OR+%22Major+Taylor+cyclist%22~10+OR+%22Major+Taylor+cycling%22~10&from=1895-01-01&to=1910-12-31&bucket=month",
+    "aggregate": "q=%22Major+Taylor+bicycle%22~15+OR+%22mnjor+Taylor+bicycle%22~15+OR+%22Major+Taylor+cyclist%22~10+OR+%22Major+Taylor+cycling%22~10&from=1895-01-01&to=1910-12-31&bucket=month",
     "blurb": "The Black cycling champion raced internationally despite exclusion and discrimination.",
     "era": "1900-1929",
     "id": "major-taylor",
+    "legacyQ": "\"Major Taylor bicycle\"~15 OR \"Major Taylor cyclist\"~10 OR \"Major Taylor cycling\"~10",
     "title": "Major Taylor's cycling",
     "view": {
       "bucket": "month",
       "from": "1895-01-01",
-      "q": "(\"Major Taylor bicycle\" OR \"mnjor Taylor bicycle\" OR \"Major tayler bicycle\")~15 OR \"Major Taylor cyclist\"~10 OR \"Major Taylor cycling\"~10",
+      "q": "\"Major Taylor bicycle\"~15 OR \"mnjor Taylor bicycle\"~15 OR \"Major Taylor cyclist\"~10 OR \"Major Taylor cycling\"~10",
       "to": "1910-12-31"
     }
   },
@@ -1632,11 +1754,12 @@
     "blurb": "Licensed in France in 1921, Coleman became a pioneering Black air-show pilot in the US.",
     "era": "1900-1929",
     "id": "bessie-coleman",
+    "legacyQ": "\"Bessie Coleman\" AND aviat*",
     "title": "Bessie Coleman flies",
     "view": { "bucket": "month", "from": "1920-01-01", "q": "(\"Bessie Coleman\" OR \"bessio Coleman\") AND aviat*", "to": "1926-12-31" }
   },
   {
-    "aggregate": "q=%28%22Tulsa+riot%22+OR+%22Tulsa+riol%22%29+OR+%28%22Tulsa+race+riot%22+OR+%22Tulsa+raco+riot%22%29+OR+%22Tulsa+race+riots%22+OR+%22Tulsa+race+war%22&from=1921-01-01&to=1921-12-31&bucket=month",
+    "aggregate": "q=%22Tulsa+riot%22+OR+%22Tulsa+race+riot%22+OR+%22Tulsa+race+riots%22+OR+%22Tulsa+race+war%22&from=1921-01-01&to=1921-12-31&bucket=month",
     "blurb": "White mobs destroyed Greenwood in 1921; the query follows contemporary press wording.",
     "era": "1900-1929",
     "id": "tulsa-massacre",
@@ -1644,20 +1767,21 @@
     "view": {
       "bucket": "month",
       "from": "1921-01-01",
-      "q": "(\"Tulsa riot\" OR \"Tulsa riol\") OR (\"Tulsa race riot\" OR \"Tulsa raco riot\") OR \"Tulsa race riots\" OR \"Tulsa race war\"",
+      "q": "\"Tulsa riot\" OR \"Tulsa race riot\" OR \"Tulsa race riots\" OR \"Tulsa race war\"",
       "to": "1921-12-31"
     }
   },
   {
-    "aggregate": "q=Brotherhood+of+%28Sleeping+OR+sieeping%29+Car+%28Porters+OR+portrs%29&mode=phrase&from=1925-01-01&to=1937-12-31&bucket=month",
+    "aggregate": "q=%22Brotherhood+of+Sleeping+Car+Porters%22+OR+%22Brotherhood+of+Sleeping+Car+portrs%22&from=1925-01-01&to=1937-12-31&bucket=month",
     "blurb": "Founded in 1925 by Black railroad workers, the union won a Pullman contract in 1937.",
     "era": "1900-1929",
     "id": "sleeping-car-porters",
+    "legacyQ": "Brotherhood of Sleeping Car Porters",
     "title": "Sleeping car porters organize",
-    "view": { "bucket": "month", "from": "1925-01-01", "q": "Brotherhood of (Sleeping OR sieeping) Car (Porters OR portrs)", "to": "1937-12-31" }
+    "view": { "bucket": "month", "from": "1925-01-01", "q": "\"Brotherhood of Sleeping Car Porters\" OR \"Brotherhood of Sleeping Car portrs\"", "to": "1937-12-31" }
   },
   {
-    "aggregate": "q=%28%22Triangle+fire%22+OR+%22Triangle+ftre%22+OR+%22trianglo+fire%22%29+OR+%22Triangle+shirtwaist%22+OR+%28%22Triangle+waist%22+OR+%22Triangle+waiat%22%29+OR+%22Triangle+shirt+waist%22&from=1911-01-01&to=1911-12-31&bucket=month",
+    "aggregate": "q=%22Triangle+fire%22+OR+%22Triangle+shirtwaist%22+OR+%22Triangle+waist%22+OR+%22Triangle+shirt+waist%22&from=1911-01-01&to=1911-12-31&bucket=month",
     "blurb": "The New York garment factory fire killed 146 workers and intensified safety campaigns.",
     "era": "1900-1929",
     "id": "triangle-fire",
@@ -1665,57 +1789,63 @@
     "view": {
       "bucket": "month",
       "from": "1911-01-01",
-      "q": "(\"Triangle fire\" OR \"Triangle ftre\" OR \"trianglo fire\") OR \"Triangle shirtwaist\" OR (\"Triangle waist\" OR \"Triangle waiat\") OR \"Triangle shirt waist\"",
+      "q": "\"Triangle fire\" OR \"Triangle shirtwaist\" OR \"Triangle waist\" OR \"Triangle shirt waist\"",
       "to": "1911-12-31"
     }
   },
   {
-    "aggregate": "q=Panama+%28canal+OR+canai%29&mode=phrase&from=1914-01-01&to=1914-12-31&bucket=month",
+    "aggregate": "q=%22Panama+canal%22+OR+%22Panama+canai%22&from=1914-01-01&to=1914-12-31&bucket=month",
     "blurb": "The canal opened to shipping in August 1914 after a vast and deadly construction effort.",
     "era": "1900-1929",
     "id": "panama-canal",
+    "legacyQ": "Panama canal",
     "title": "Panama Canal opens",
-    "view": { "bucket": "month", "from": "1914-01-01", "q": "Panama (canal OR canai)", "to": "1914-12-31" }
+    "view": { "bucket": "month", "from": "1914-01-01", "q": "\"Panama canal\" OR \"Panama canai\"", "to": "1914-12-31" }
   },
   {
-    "aggregate": "q=%28%22dust+storm%22+OR+%22dust+atorm%22+OR+%22dus+storm%22+OR+%22dut+storm%22%29+OR+%22dust+storms%22&from=1931-01-01&to=1939-12-31&bucket=month",
+    "aggregate": "q=%22dust+storm%22+OR+%22dust+atorm%22+OR+%22dus+storm%22+OR+%22dust+storms%22&from=1931-01-01&to=1939-12-31&bucket=month",
     "blurb": "Drought and soil erosion sent immense dust storms across the Great Plains.",
     "era": "1929-1945",
     "id": "dust-bowl",
+    "legacyQ": "\"dust storm\" OR \"dust storms\"",
     "title": "Dust Bowl storms",
-    "view": { "bucket": "month", "from": "1931-01-01", "q": "(\"dust storm\" OR \"dust atorm\" OR \"dus storm\" OR \"dut storm\") OR \"dust storms\"", "to": "1939-12-31" }
+    "view": { "bucket": "month", "from": "1931-01-01", "q": "\"dust storm\" OR \"dust atorm\" OR \"dus storm\" OR \"dust storms\"", "to": "1939-12-31" }
   },
   {
-    "aggregate": "q=%28Amelia+OR+ameha+OR+amella%29+%28Earhart+OR+arhart+OR+earbart%29&mode=phrase&from=1932-05-01&to=1932-07-31&bucket=month",
+    "aggregate": "q=%22Amelia+Earhart%22+OR+%22ameha+Earhart%22+OR+%22amella+Earhart%22+OR+%22Amelia+arhart%22&from=1932-05-01&to=1932-07-31&bucket=month",
     "blurb": "Earhart became the first woman to fly solo across the Atlantic in May 1932.",
     "era": "1929-1945",
     "id": "earhart-atlantic",
+    "legacyQ": "Amelia Earhart",
     "title": "Amelia Earhart's Atlantic flight",
-    "view": { "bucket": "month", "from": "1932-05-01", "q": "(Amelia OR ameha OR amella) (Earhart OR arhart OR earbart)", "to": "1932-07-31" }
+    "view": { "bucket": "month", "from": "1932-05-01", "q": "\"Amelia Earhart\" OR \"ameha Earhart\" OR \"amella Earhart\" OR \"Amelia arhart\"", "to": "1932-07-31" }
   },
   {
     "aggregate": "q=%28Tuskegee+OR+tuskcgee%29+AND+%22fighter+pilots%22&from=1943-01-01&to=1945-12-31&bucket=month",
     "blurb": "Black military pilots flew combat missions while the armed forces remained segregated.",
     "era": "1929-1945",
     "id": "tuskegee-airmen",
+    "legacyQ": "Tuskegee AND \"fighter pilots\"",
     "title": "Tuskegee airmen",
     "view": { "bucket": "month", "from": "1943-01-01", "q": "(Tuskegee OR tuskcgee) AND \"fighter pilots\"", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=%28Lindbergh+OR+llndbergh%29+%28baby+OR+babv+OR+haby%29&mode=phrase&from=1932-01-01&to=1936-12-31&bucket=month",
+    "aggregate": "q=%22Lindbergh+baby%22+OR+%22llndbergh+baby%22+OR+%22Lindbergh+babv%22+OR+%22Lindbergh+haby%22&from=1932-01-01&to=1936-12-31&bucket=month",
     "blurb": "The 1932 kidnapping and the investigation and trial that followed gripped newspapers.",
     "era": "1929-1945",
     "id": "lindbergh-kidnapping",
+    "legacyQ": "Lindbergh baby",
     "title": "Lindbergh kidnapping",
-    "view": { "bucket": "month", "from": "1932-01-01", "q": "(Lindbergh OR llndbergh) (baby OR babv OR haby)", "to": "1936-12-31" }
+    "view": { "bucket": "month", "from": "1932-01-01", "q": "\"Lindbergh baby\" OR \"llndbergh baby\" OR \"Lindbergh babv\" OR \"Lindbergh haby\"", "to": "1936-12-31" }
   },
   {
-    "aggregate": "q=%28Scottsboro+OR+cottsboro+OR+scottboro+OR+seottsboro%29&mode=phrase&from=1931-01-01&to=1937-12-31&bucket=month",
+    "aggregate": "q=Scottsboro+OR+seottsboro+OR+scottboro+OR+cottsboro&from=1931-01-01&to=1937-12-31&bucket=month",
     "blurb": "Nine Black youths faced Alabama prosecutions that exposed racism in the justice system.",
     "era": "1929-1945",
     "id": "scottsboro",
+    "legacyQ": "Scottsboro",
     "title": "Scottsboro defendants",
-    "view": { "bucket": "month", "from": "1931-01-01", "q": "(Scottsboro OR cottsboro OR scottboro OR seottsboro)", "to": "1937-12-31" }
+    "view": { "bucket": "month", "from": "1931-01-01", "q": "Scottsboro OR seottsboro OR scottboro OR cottsboro", "to": "1937-12-31" }
   },
   {
     "aggregate": "q=Bonneville+dam&mode=phrase&from=1933-01-01&to=1939-12-31&bucket=month",
@@ -1734,105 +1864,117 @@
     "view": { "bucket": "month", "from": "1937-01-01", "q": "Golden Gate bridge", "to": "1937-12-31" }
   },
   {
-    "aggregate": "q=%28Boulder+OR+bouider%29+dam&mode=phrase&from=1935-01-01&to=1936-12-31&bucket=month",
+    "aggregate": "q=%22Boulder+dam%22+OR+%22bouider+dam%22&from=1935-01-01&to=1936-12-31&bucket=month",
     "blurb": "The Colorado River dam's dedication celebrated a major federal engineering project.",
     "era": "1929-1945",
     "id": "boulder-dam",
+    "legacyQ": "Boulder dam",
     "title": "Boulder Dam dedication",
-    "view": { "bucket": "month", "from": "1935-01-01", "q": "(Boulder OR bouider) dam", "to": "1936-12-31" }
+    "view": { "bucket": "month", "from": "1935-01-01", "q": "\"Boulder dam\" OR \"bouider dam\"", "to": "1936-12-31" }
   },
   {
-    "aggregate": "q=%28Jesse+OR+jcsse%29+%28Owens+OR+owena%29&mode=phrase&from=1936-07-01&to=1936-09-30&bucket=month",
+    "aggregate": "q=%22Jesse+Owens%22+OR+%22jcsse+Owens%22+OR+%22Jesse+owena%22&from=1936-07-01&to=1936-09-30&bucket=month",
     "blurb": "Owens won four gold medals at the Berlin Olympics under Nazi rule.",
     "era": "1929-1945",
     "id": "jesse-owens",
+    "legacyQ": "Jesse Owens",
     "title": "Jesse Owens in Berlin",
-    "view": { "bucket": "month", "from": "1936-07-01", "q": "(Jesse OR jcsse) (Owens OR owena)", "to": "1936-09-30" }
+    "view": { "bucket": "month", "from": "1936-07-01", "q": "\"Jesse Owens\" OR \"jcsse Owens\" OR \"Jesse owena\"", "to": "1936-09-30" }
   },
   {
-    "aggregate": "q=%28Marian+OR+mrian%29+Anderson&mode=phrase&from=1939-01-01&to=1939-05-31&bucket=month",
+    "aggregate": "q=%22Marian+Anderson%22+OR+%22mrian+Anderson%22&from=1939-01-01&to=1939-05-31&bucket=month",
     "blurb": "Denied a concert hall because of race, Anderson sang at the Lincoln Memorial.",
     "era": "1929-1945",
     "id": "marian-anderson",
+    "legacyQ": "Marian Anderson",
     "title": "Marian Anderson at the memorial",
-    "view": { "bucket": "month", "from": "1939-01-01", "q": "(Marian OR mrian) Anderson", "to": "1939-05-31" }
+    "view": { "bucket": "month", "from": "1939-01-01", "q": "\"Marian Anderson\" OR \"mrian Anderson\"", "to": "1939-05-31" }
   },
   {
-    "aggregate": "q=%28penicillin+OR+penieillin%29&mode=phrase&from=1941-01-01&to=1945-12-31&bucket=month",
+    "aggregate": "q=penicillin+OR+penieillin&from=1941-01-01&to=1945-12-31&bucket=month",
     "blurb": "Wartime production expanded access to a life-saving antibiotic.",
     "era": "1929-1945",
     "id": "penicillin",
+    "legacyQ": "penicillin",
     "title": "Penicillin reaches patients",
-    "view": { "bucket": "month", "from": "1941-01-01", "q": "(penicillin OR penieillin)", "to": "1945-12-31" }
+    "view": { "bucket": "month", "from": "1941-01-01", "q": "penicillin OR penieillin", "to": "1945-12-31" }
   },
   {
     "aggregate": "q=%28braceros+OR+bracero%29+AND+mexic%2A&from=1942-01-01&to=1945-12-31&bucket=month",
     "blurb": "A wartime agreement recruited Mexican workers for U.S. farms and railroads.",
     "era": "1929-1945",
     "id": "bracero-workers",
+    "legacyQ": "braceros AND mexic*",
     "title": "Bracero workers",
     "view": { "bucket": "month", "from": "1942-01-01", "q": "(braceros OR bracero) AND mexic*", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=%28%22victory+garden%22+OR+%22vietory+garden%22%29+OR+%22victory+gardens%22&from=1942-01-01&to=1945-12-31&bucket=month",
+    "aggregate": "q=%22victory+garden%22+OR+%22vietory+garden%22+OR+%22victory+gardens%22&from=1942-01-01&to=1945-12-31&bucket=month",
     "blurb": "Families and communities grew food as part of the wartime home-front effort.",
     "era": "1929-1945",
     "id": "victory-gardens",
+    "legacyQ": "\"victory garden\" OR \"victory gardens\"",
     "title": "Victory gardens",
     "view": {
       "bucket": "month",
       "from": "1942-01-01",
-      "q": "(\"victory garden\" OR \"vietory garden\") OR \"victory gardens\"",
+      "q": "\"victory garden\" OR \"vietory garden\" OR \"victory gardens\"",
       "to": "1945-12-31"
     }
   },
   {
-    "aggregate": "q=%28Jackie+OR+jackle%29+Robinson&mode=phrase&from=1947-01-01&to=1947-12-31&bucket=month",
+    "aggregate": "q=%22Jackie+Robinson%22+OR+%22jackle+Robinson%22&from=1947-01-01&to=1947-12-31&bucket=month",
     "blurb": "Robinson broke modern Major League Baseball's color barrier with Brooklyn in 1947.",
     "era": "1945-1963",
     "id": "jackie-robinson",
+    "legacyQ": "Jackie Robinson",
     "title": "Jackie Robinson's Dodgers debut",
-    "view": { "bucket": "month", "from": "1947-01-01", "q": "(Jackie OR jackle) Robinson", "to": "1947-12-31" }
+    "view": { "bucket": "month", "from": "1947-01-01", "q": "\"Jackie Robinson\" OR \"jackle Robinson\"", "to": "1947-12-31" }
   },
   {
-    "aggregate": "q=Ralph+%28Bunche+OR+bnnche+OR+buncbe+OR+bunchc+OR+bunclie+OR+bunehe%29&mode=phrase&from=1950-01-01&to=1951-12-31&bucket=month",
+    "aggregate": "q=%22Ralph+Bunche%22+OR+%22Ralph+bunchc%22+OR+%22Ralph+bunehe%22+OR+%22Ralph+bnnche%22&from=1950-01-01&to=1951-12-31&bucket=month",
     "blurb": "The diplomat became the first African American awarded the Nobel Peace Prize.",
     "era": "1945-1963",
     "id": "ralph-bunche",
+    "legacyQ": "Ralph Bunche",
     "title": "Ralph Bunche's peace prize",
-    "view": { "bucket": "month", "from": "1950-01-01", "q": "Ralph (Bunche OR bnnche OR buncbe OR bunchc OR bunclie OR bunehe)", "to": "1951-12-31" }
+    "view": { "bucket": "month", "from": "1950-01-01", "q": "\"Ralph Bunche\" OR \"Ralph bunchc\" OR \"Ralph bunehe\" OR \"Ralph bnnche\"", "to": "1951-12-31" }
   },
   {
-    "aggregate": "q=%28Maria+OR+marla%29+%28Tallchief+OR+tailchief+OR+tallchlef+OR+tallehief%29&mode=phrase&from=1942-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22Maria+Tallchief%22+OR+%22Maria+tallehief%22+OR+%22Maria+tailchief%22+OR+%22Maria+tallchlef%22&from=1942-01-01&to=1963-12-31&bucket=month",
     "blurb": "The Osage ballerina became a leading figure in American ballet.",
     "era": "1945-1963",
     "id": "maria-tallchief",
+    "legacyQ": "Maria Tallchief",
     "title": "Maria Tallchief's ballet career",
-    "view": { "bucket": "month", "from": "1942-01-01", "q": "(Maria OR marla) (Tallchief OR tailchief OR tallchlef OR tallehief)", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1942-01-01", "q": "\"Maria Tallchief\" OR \"Maria tallehief\" OR \"Maria tailchief\" OR \"Maria tallchlef\"", "to": "1963-12-31" }
   },
   {
-    "aggregate": "q=Eartha+%28Kitt+OR+kltt%29&mode=phrase&from=1952-01-01&to=1955-12-31&bucket=month",
+    "aggregate": "q=%22Eartha+Kitt%22+OR+%22Eartha+kltt%22&from=1952-01-01&to=1955-12-31&bucket=month",
     "blurb": "Her 1952 Broadway breakthrough and hit recordings made Kitt an international star.",
     "era": "1945-1963",
     "id": "eartha-kitt",
+    "legacyQ": "Eartha Kitt",
     "title": "Eartha Kitt's breakthrough",
-    "view": { "bucket": "month", "from": "1952-01-01", "q": "Eartha (Kitt OR kltt)", "to": "1955-12-31" }
+    "view": { "bucket": "month", "from": "1952-01-01", "q": "\"Eartha Kitt\" OR \"Eartha kltt\"", "to": "1955-12-31" }
   },
   {
-    "aggregate": "q=Roberto+%28Clemente+OR+clemento%29&mode=phrase&from=1955-01-01&to=1957-12-31&bucket=month",
+    "aggregate": "q=%22Roberto+Clemente%22+OR+%22Roberto+clemento%22&from=1955-01-01&to=1957-12-31&bucket=month",
     "blurb": "The Puerto Rican outfielder began his Pittsburgh Pirates career in 1955.",
     "era": "1945-1963",
     "id": "roberto-clemente",
+    "legacyQ": "Roberto Clemente",
     "title": "Clemente's early Pirates years",
-    "view": { "bucket": "month", "from": "1955-01-01", "q": "Roberto (Clemente OR clemento)", "to": "1957-12-31" }
+    "view": { "bucket": "month", "from": "1955-01-01", "q": "\"Roberto Clemente\" OR \"Roberto clemento\"", "to": "1957-12-31" }
   },
   {
-    "aggregate": "q=%28Anna+OR+anua+OR+auna%29+May+Wong&mode=phrase&from=1924-01-01&to=1941-12-31&bucket=year",
+    "aggregate": "q=%22Anna+May+Wong%22+OR+%22anua+May+Wong%22+OR+%22auna+May+Wong%22&from=1924-01-01&to=1941-12-31&bucket=year",
     "blurb": "The Chinese American actress worked in silent films and Hollywood features from the 1920s.",
     "era": "1929-1945",
     "id": "anna-may-wong",
+    "legacyQ": "Anna May Wong",
     "title": "Anna May Wong in film",
-    "view": { "bucket": "year", "from": "1924-01-01", "q": "(Anna OR anua OR auna) May Wong", "to": "1941-12-31" }
+    "view": { "bucket": "year", "from": "1924-01-01", "q": "\"Anna May Wong\" OR \"anua May Wong\" OR \"auna May Wong\"", "to": "1941-12-31" }
   },
   {
     "aggregate": "q=Everest&mode=phrase&from=1953-03-01&to=1953-08-31&bucket=month",
@@ -1851,23 +1993,25 @@
     "view": { "bucket": "month", "from": "1958-01-01", "q": "Antarctic AND treaty", "to": "1962-12-31" }
   },
   {
-    "aggregate": "q=International+%28Geophysical+OR+gcophysical+OR+geophysicai%29+%28Year+OR+yaar%29&mode=phrase&from=1957-01-01&to=1958-12-31&bucket=month",
+    "aggregate": "q=%22International+Geophysical+Year%22+OR+%22International+geophysicai+Year%22+OR+%22International+gcophysical+Year%22+OR+%22International+Geophysical+yaar%22&from=1957-01-01&to=1958-12-31&bucket=month",
     "blurb": "Scientists coordinated observations of Earth, oceans, atmosphere, and space.",
     "era": "1945-1963",
     "id": "geophysical-year",
+    "legacyQ": "International Geophysical Year",
     "title": "International Geophysical Year",
-    "view": { "bucket": "month", "from": "1957-01-01", "q": "International (Geophysical OR gcophysical OR geophysicai) (Year OR yaar)", "to": "1958-12-31" }
+    "view": { "bucket": "month", "from": "1957-01-01", "q": "\"International Geophysical Year\" OR \"International geophysicai Year\" OR \"International gcophysical Year\" OR \"International Geophysical yaar\"", "to": "1958-12-31" }
   },
   {
-    "aggregate": "q=%28%22interstate+highway%22+OR+%22interstate+highwy%22+OR+%22interatate+highway%22+OR+%22lnterstate+highway%22%29+OR+%22interstate+highways%22&from=1954-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22interstate+highway%22+OR+%22interstate+highwy%22+OR+%22interatate+highway%22+OR+%22interstate+highways%22&from=1954-01-01&to=1963-12-31&bucket=month",
     "blurb": "The 1956 highway law launched a vast expansion of controlled-access roads.",
     "era": "1945-1963",
     "id": "interstate-highways",
+    "legacyQ": "\"interstate highway\" OR \"interstate highways\"",
     "title": "Interstate highway program",
     "view": {
       "bucket": "month",
       "from": "1954-01-01",
-      "q": "(\"interstate highway\" OR \"interstate highwy\" OR \"interatate highway\" OR \"lnterstate highway\") OR \"interstate highways\"",
+      "q": "\"interstate highway\" OR \"interstate highwy\" OR \"interatate highway\" OR \"interstate highways\"",
       "to": "1963-12-31"
     }
   },
@@ -1876,37 +2020,41 @@
     "blurb": "The first nuclear-powered submarine demonstrated a new form of marine propulsion.",
     "era": "1945-1963",
     "id": "nautilus-submarine",
+    "legacyQ": "Nautilus AND submarine",
     "title": "Nautilus nuclear submarine",
     "view": { "bucket": "month", "from": "1952-01-01", "q": "(Nautilus OR nautilu OR nautilue) AND (submarine OR submarino)", "to": "1958-12-31" }
   },
   {
-    "aggregate": "q=%28%22transistor+radio%22+OR+%22transistor+rodio%22+OR+%22transitor+radio%22%29+OR+%22transistor+radios%22&from=1954-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=%22transistor+radio%22+OR+%22transitor+radio%22+OR+%22transistor+rodio%22+OR+%22transistor+radios%22&from=1954-01-01&to=1963-12-31&bucket=month",
     "blurb": "Pocket-sized transistor radios spread after the first commercial sets appeared in 1954.",
     "era": "1945-1963",
     "id": "transistor-radio",
+    "legacyQ": "\"transistor radio\" OR \"transistor radios\"",
     "title": "Pocket transistor radios",
     "view": {
       "bucket": "month",
       "from": "1954-01-01",
-      "q": "(\"transistor radio\" OR \"transistor rodio\" OR \"transitor radio\") OR \"transistor radios\"",
+      "q": "\"transistor radio\" OR \"transitor radio\" OR \"transistor rodio\" OR \"transistor radios\"",
       "to": "1963-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22hula+hoop%22+OR+%22bula+hoop%22+OR+%22huia+hoop%22+OR+%22hul+hoop%22%29+OR+%22hula+hoops%22&from=1958-01-01&to=1959-12-31&bucket=month",
+    "aggregate": "q=%22hula+hoop%22+OR+%22bula+hoop%22+OR+%22huia+hoop%22+OR+%22hula+hoops%22&from=1958-01-01&to=1959-12-31&bucket=month",
     "blurb": "A plastic toy became a nationwide fad in playgrounds, stores, and newspaper features.",
     "era": "1945-1963",
     "id": "hula-hoop",
+    "legacyQ": "\"hula hoop\" OR \"hula hoops\"",
     "title": "Hula hoop craze",
-    "view": { "bucket": "month", "from": "1958-01-01", "q": "(\"hula hoop\" OR \"bula hoop\" OR \"huia hoop\" OR \"hul hoop\") OR \"hula hoops\"", "to": "1959-12-31" }
+    "view": { "bucket": "month", "from": "1958-01-01", "q": "\"hula hoop\" OR \"bula hoop\" OR \"huia hoop\" OR \"hula hoops\"", "to": "1959-12-31" }
   },
   {
-    "aggregate": "q=%28Telstar+OR+teistar+OR+telatar%29&mode=phrase&from=1962-01-01&to=1963-12-31&bucket=month",
+    "aggregate": "q=Telstar+OR+teistar+OR+telatar&from=1962-01-01&to=1963-12-31&bucket=month",
     "blurb": "The communications satellite relayed transatlantic television signals in 1962.",
     "era": "1945-1963",
     "id": "telstar-satellite",
+    "legacyQ": "Telstar",
     "title": "Telstar relays television",
-    "view": { "bucket": "month", "from": "1962-01-01", "q": "(Telstar OR teistar OR telatar)", "to": "1963-12-31" }
+    "view": { "bucket": "month", "from": "1962-01-01", "q": "Telstar OR teistar OR telatar", "to": "1963-12-31" }
   },
   {
     "aggregate": "q=Lafayette&mode=phrase&from=1824-06-01&to=1825-12-31&bucket=month",
@@ -1917,18 +2065,20 @@
     "view": { "bucket": "month", "from": "1824-06-01", "q": "Lafayette", "to": "1825-12-31" }
   },
   {
-    "aggregate": "q=%28stamp+OR+ftamp+OR+slamp+OR+stmp%29+act&mode=phrase&from=1765-01-01&to=1766-12-31&bucket=month",
+    "aggregate": "q=%22stamp+act%22+OR+%22ftamp+act%22+OR+%22slamp+act%22+OR+%22stmp+act%22&from=1765-01-01&to=1766-12-31&bucket=month",
     "blurb": "The 1765 tax on printed materials provoked colonial resistance and was repealed in 1766.",
     "era": "1751-1828",
     "id": "stamp-act",
+    "legacyQ": "stamp act",
     "title": "Stamp Act protests",
-    "view": { "bucket": "month", "from": "1765-01-01", "q": "(stamp OR ftamp OR slamp OR stmp) act", "to": "1766-12-31" }
+    "view": { "bucket": "month", "from": "1765-01-01", "q": "\"stamp act\" OR \"ftamp act\" OR \"slamp act\" OR \"stmp act\"", "to": "1766-12-31" }
   },
   {
     "aggregate": "q=%28tea+OR+tca%29+AND+%28Boston+OR+bofton+OR+boslon%29&from=1773-11-01&to=1774-12-31&bucket=month",
     "blurb": "Colonists destroyed East India Company tea in Boston Harbor in December 1773.",
     "era": "1751-1828",
     "id": "boston-tea-party",
+    "legacyQ": "tea AND Boston",
     "title": "Boston Tea Party",
     "view": {
       "bucket": "month",
@@ -1959,12 +2109,13 @@
     "view": { "bucket": "month", "from": "1825-01-01", "q": "Erie canal", "to": "1826-12-31" }
   },
   {
-    "aggregate": "q=%28%22maple+sugar%22+OR+%22mapl+sugar%22+OR+%22maplc+sugar%22+OR+%22maplo+sugar%22%29&from=1850-01-01&to=1860-12-31&bucket=month",
+    "aggregate": "q=%22maple+sugar%22+OR+%22mapl+sugar%22+OR+%22maplc+sugar%22+OR+%22maplo+sugar%22&from=1850-01-01&to=1860-12-31&bucket=month",
     "blurb": "Relative rate highlights regional newspaper attention to maple sugar in the 1850s.",
     "era": "1828-1860",
     "id": "maple-sugar-relative",
+    "legacyQ": "\"maple sugar\"",
     "title": "Maple sugar: Relative rate",
-    "view": { "bucket": "month", "from": "1850-01-01", "q": "(\"maple sugar\" OR \"mapl sugar\" OR \"maplc sugar\" OR \"maplo sugar\")", "to": "1860-12-31", "norm": "skew" }
+    "view": { "bucket": "month", "from": "1850-01-01", "q": "\"maple sugar\" OR \"mapl sugar\" OR \"maplc sugar\" OR \"maplo sugar\"", "to": "1860-12-31", "norm": "skew" }
   },
   {
     "aggregate": "q=%22boll+weevil%22+OR+%22boil+weevil%22&from=1892-01-01&to=1925-12-31&bucket=year",
@@ -1981,35 +2132,37 @@
     }
   },
   {
-    "aggregate": "q=%28%22anthracite+strike%22+OR+%22anthracito+strike%22+OR+%22anthracite+atrike%22+OR+%22authracite+strike%22+OR+%22anthracite+striko%22%29~5&from=1902-01-01&to=1903-06-30&bucket=month",
+    "aggregate": "q=%22anthracite+strike%22~5+OR+%22anthracito+strike%22~5+OR+%22anthracite+atrike%22~5+OR+%22authracite+strike%22~5&from=1902-01-01&to=1903-06-30&bucket=month",
     "blurb": "Relative rate compares coverage of the 1902 coal strike and its arbitration.",
     "era": "1900-1929",
     "id": "anthracite-strike-relative",
+    "legacyQ": "\"anthracite strike\"~5",
     "title": "Coal strike: Relative rate",
     "view": {
       "bucket": "month",
       "from": "1902-01-01",
-      "q": "(\"anthracite strike\" OR \"anthracito strike\" OR \"anthracite atrike\" OR \"authracite strike\" OR \"anthracite striko\")~5",
+      "q": "\"anthracite strike\"~5 OR \"anthracito strike\"~5 OR \"anthracite atrike\"~5 OR \"authracite strike\"~5",
       "to": "1903-06-30",
       "norm": "skew"
     }
   },
   {
-    "aggregate": "q=%28reclamation+OR+reciamation+OR+redamation+OR+reelamation%29+AND+%28irrigation+OR+irrigatlon%29&from=1900-01-01&to=1910-12-31&bucket=year",
+    "aggregate": "q=%28reclamation+OR+reciamation+OR+reelamation%29+AND+%28irrigation+OR+irrigatlon%29&from=1900-01-01&to=1910-12-31&bucket=year",
     "blurb": "States compares coverage per 1,000 pages around the 1902 reclamation law and its projects.",
     "era": "1900-1929",
     "id": "reclamation-states",
+    "legacyQ": "reclamation AND irrigation",
     "title": "Reclamation by state",
     "view": {
       "bucket": "year",
       "from": "1900-01-01",
-      "q": "(reclamation OR reciamation OR redamation OR reelamation) AND (irrigation OR irrigatlon)",
+      "q": "(reclamation OR reciamation OR reelamation) AND (irrigation OR irrigatlon)",
       "to": "1910-12-31",
       "layer": "states"
     }
   },
   {
-    "aggregate": "q=%28%22Mississippi+flood%22+OR+%22Mississippi+lood%22%29~5+OR+%22Mississippi+floods%22~5+OR+%22Mississippi+levee%22~5+OR+%22Mississippi+levees%22~5&from=1926-08-01&to=1928-12-31&bucket=month",
+    "aggregate": "q=%22Mississippi+flood%22%7E5+OR+%22Mississippi+floods%22%7E5+OR+%22Mississippi+levee%22%7E5+OR+%22Mississippi+levees%22%7E5&from=1926-08-01&to=1928-12-31&bucket=month",
     "blurb": "States compares newspaper attention to the 1927 flood and recovery, not flood extent.",
     "era": "1900-1929",
     "id": "mississippi-flood-states",
@@ -2017,21 +2170,22 @@
     "view": {
       "bucket": "month",
       "from": "1926-08-01",
-      "q": "(\"Mississippi flood\" OR \"Mississippi lood\")~5 OR \"Mississippi floods\"~5 OR \"Mississippi levee\"~5 OR \"Mississippi levees\"~5",
+      "q": "\"Mississippi flood\"~5 OR \"Mississippi floods\"~5 OR \"Mississippi levee\"~5 OR \"Mississippi levees\"~5",
       "to": "1928-12-31",
       "layer": "states"
     }
   },
   {
-    "aggregate": "q=%28%22Tennessee+Valley+Authority%22+OR+%22Tennessee+valiey+Authority%22+OR+%22Tennessee+vally+Authority%22%29+OR+%22TVA+power%22~5&from=1933-01-01&to=1940-12-31&bucket=month",
+    "aggregate": "q=%22Tennessee+Valley+Authority%22+OR+%22Tennessee+valiey+Authority%22+OR+%22Tennessee+vally+Authority%22+OR+%22TVA+power%22~5&from=1933-01-01&to=1940-12-31&bucket=month",
     "blurb": "States compares pages about the TVA's early dams and public power per 1,000 published.",
     "era": "1929-1945",
     "id": "tva-states",
+    "legacyQ": "\"Tennessee Valley Authority\" OR \"TVA power\"~5",
     "title": "Tennessee Valley by state",
     "view": {
       "bucket": "month",
       "from": "1933-01-01",
-      "q": "(\"Tennessee Valley Authority\" OR \"Tennessee valiey Authority\" OR \"Tennessee vally Authority\") OR \"TVA power\"~5",
+      "q": "\"Tennessee Valley Authority\" OR \"Tennessee valiey Authority\" OR \"Tennessee vally Authority\" OR \"TVA power\"~5",
       "to": "1940-12-31",
       "layer": "states"
     }
@@ -2255,6 +2409,7 @@
     "blurb": "In 1831 the Supreme Court declined to hear the Cherokee suit against Georgia.",
     "era": "1828-1860",
     "id": "cherokee-nation-v-georgia-cherokee",
+    "legacyQ": "\"Supreme Court\" AND Georgia AND Cherokee",
     "title": "Cherokee Nation v. Georgia, 1831",
     "view": {
       "bucket": "month",
@@ -2265,7 +2420,7 @@
     }
   },
   {
-    "aggregate": "q=%22Indian+removal%22+OR+%22removal+of+the+Indians%22+OR+%28%22removal+of+the+Cherokees%22+OR+%22removal+of+the+cherokeos%22%29&from=1828-01-01&to=1833-12-31&bucket=year&lang=chr",
+    "aggregate": "q=%22Indian+removal%22+OR+%22removal+of+the+Indians%22+OR+%22removal+of+the+Cherokees%22&from=1828-01-01&to=1833-12-31&bucket=year&lang=chr",
     "blurb": "The 1830 Indian Removal Act authorized moving southeastern tribes west of the Mississippi.",
     "era": "1828-1860",
     "id": "removal-act-cherokee",
@@ -2274,21 +2429,22 @@
       "bucket": "year",
       "from": "1828-01-01",
       "lang": ["chr"],
-      "q": "\"Indian removal\" OR \"removal of the Indians\" OR (\"removal of the Cherokees\" OR \"removal of the cherokeos\")",
+      "q": "\"Indian removal\" OR \"removal of the Indians\" OR \"removal of the Cherokees\"",
       "to": "1833-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22gold+region%22+OR+%22gotd+region%22%29+OR+%22gold+mines%22+OR+%22gold+mine%22&from=1829-01-01&to=1833-12-31&bucket=year&lang=chr",
+    "aggregate": "q=%22gold+region%22+OR+%22gotd+region%22+OR+%22gold+mines%22+OR+%22gold+mine%22&from=1829-01-01&to=1833-12-31&bucket=year&lang=chr",
     "blurb": "Gold found in north Georgia in 1828-29 drew prospectors onto Cherokee land.",
     "era": "1828-1860",
     "id": "georgia-gold-cherokee",
+    "legacyQ": "\"gold region\" OR \"gold mines\" OR \"gold mine\"",
     "title": "Gold in Georgia",
     "view": {
       "bucket": "year",
       "from": "1829-01-01",
       "lang": ["chr"],
-      "q": "(\"gold region\" OR \"gotd region\") OR \"gold mines\" OR \"gold mine\"",
+      "q": "\"gold region\" OR \"gotd region\" OR \"gold mines\" OR \"gold mine\"",
       "to": "1833-12-31"
     }
   },
@@ -2377,16 +2533,17 @@
     }
   },
   {
-    "aggregate": "q=%28legie+OR+legio%29+OR+legi%C3%AD+OR+legion%C3%A1%C5%99i&from=1917-01-01&to=1920-12-31&bucket=month&lang=cze",
+    "aggregate": "q=legie+OR+legio+OR+legi%C3%AD+OR+legion%C3%A1%C5%99i&from=1917-01-01&to=1920-12-31&bucket=month&lang=cze",
     "blurb": "Czech and Slovak volunteers formed legions that fought for the Allies and independence.",
     "era": "1900-1929",
     "id": "czechoslovak-legions-czech",
+    "legacyQ": "legie OR legií OR legionáři",
     "title": "Czechoslovak Legions, 1917-20",
     "view": {
       "bucket": "month",
       "from": "1917-01-01",
       "lang": ["cze"],
-      "q": "(legie OR legio) OR legií OR legionáři",
+      "q": "legie OR legio OR legií OR legionáři",
       "to": "1920-12-31"
     }
   },
@@ -2405,30 +2562,32 @@
     }
   },
   {
-    "aggregate": "q=%28%C5%A0tef%C3%A1nik+OR+stefanikn%29+OR+%C5%A0tef%C3%A1nika&from=1919-04-01&to=1919-06-30&bucket=week&lang=cze",
+    "aggregate": "q=%C5%A0tef%C3%A1nik+OR+stefanikn+OR+%C5%A0tef%C3%A1nika&from=1919-04-01&to=1919-06-30&bucket=week&lang=cze",
     "blurb": "General Milan Stefanik, Czechoslovak war minister, died in a plane crash in May 1919.",
     "era": "1900-1929",
     "id": "stefanik-1919-czech",
+    "legacyQ": "Štefánik OR Štefánika",
     "title": "Milan Stefanik, 1919",
     "view": {
       "bucket": "week",
       "from": "1919-04-01",
       "lang": ["cze"],
-      "q": "(Štefánik OR stefanikn) OR Štefánika",
+      "q": "Štefánik OR stefanikn OR Štefánika",
       "to": "1919-06-30"
     }
   },
   {
-    "aggregate": "q=%28prohibice+OR+probibice+OR+prohibiee+OR+prohibiei%29+OR+prohibici&from=1919-01-01&to=1933-12-31&bucket=month&lang=cze",
+    "aggregate": "q=prohibice+OR+prohibiee+OR+probibice+OR+prohibici&from=1919-01-01&to=1933-12-31&bucket=month&lang=cze",
     "blurb": "The Eighteenth Amendment banned alcohol in the US from 1920 until repeal in 1933.",
     "era": "1900-1929",
     "id": "prohibition-czech",
+    "legacyQ": "prohibice OR prohibici",
     "title": "Prohibition in Czech papers",
     "view": {
       "bucket": "month",
       "from": "1919-01-01",
       "lang": ["cze"],
-      "q": "(prohibice OR probibice OR prohibiee OR prohibiei) OR prohibici",
+      "q": "prohibice OR prohibiee OR probibice OR prohibici",
       "to": "1933-12-31"
     }
   },
@@ -2483,20 +2642,22 @@
     }
   },
   {
-    "aggregate": "q=%28%22Red+Cloud%22+OR+%22Red+oloud%22%29&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
+    "aggregate": "q=%22Red+Cloud%22+OR+%22Red+oloud%22&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
     "blurb": "Red Cloud, an Oglala Lakota chief, fought the US in 1866-68 and died in 1909.",
     "era": "1900-1929",
     "id": "red-cloud-dakota",
+    "legacyQ": "\"Red Cloud\"",
     "title": "Red Cloud",
-    "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "(\"Red Cloud\" OR \"Red oloud\")", "to": "1920-12-31" }
+    "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"Red Cloud\" OR \"Red oloud\"", "to": "1920-12-31" }
   },
   {
-    "aggregate": "q=%28%22Wounded+Knee%22+OR+%22wouuded+Knee%22%29&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
+    "aggregate": "q=%22Wounded+Knee%22+OR+%22wouuded+Knee%22&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
     "blurb": "US troops killed at least 250 Lakota at Wounded Knee Creek on 29 December 1890.",
     "era": "1900-1929",
     "id": "wounded-knee-dakota",
+    "legacyQ": "\"Wounded Knee\"",
     "title": "Wounded Knee in the Oglala Light",
-    "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "(\"Wounded Knee\" OR \"wouuded Knee\")", "to": "1920-12-31" }
+    "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"Wounded Knee\" OR \"wouuded Knee\"", "to": "1920-12-31" }
   },
   {
     "aggregate": "q=Carlisle&mode=phrase&from=1905-01-01&to=1920-12-31&bucket=year&lang=dak",
@@ -2575,16 +2736,17 @@
     "view": { "bucket": "month", "from": "1890-01-01", "lang": ["dan"], "q": "\"Jacob Riis\"", "to": "1914-12-31" }
   },
   {
-    "aggregate": "q=%28Genforeningen+OR+genforeningeu%29+OR+S%C3%B8nderjylland&from=1920-01-01&to=1920-12-31&bucket=week&lang=dan",
+    "aggregate": "q=Genforeningen+OR+genforeningeu+OR+S%C3%B8nderjylland&from=1920-01-01&to=1920-12-31&bucket=week&lang=dan",
     "blurb": "Plebiscites in 1920 returned northern Schleswig to Denmark after 1864.",
     "era": "1900-1929",
     "id": "schleswig-reunification-1920-danish",
+    "legacyQ": "Genforeningen OR Sønderjylland",
     "title": "Northern Schleswig, 1920",
     "view": {
       "bucket": "week",
       "from": "1920-01-01",
       "lang": ["dan"],
-      "q": "(Genforeningen OR genforeningeu) OR Sønderjylland",
+      "q": "Genforeningen OR genforeningeu OR Sønderjylland",
       "to": "1920-12-31"
     }
   },
@@ -2653,42 +2815,46 @@
     "view": { "bucket": "week", "from": "1909-09-01", "lang": ["dan"], "q": "Cook AND Nordpolen", "to": "1909-12-31" }
   },
   {
-    "aggregate": "q=%28%22H.+C.+Andersen%22+OR+%22H.+C.+anderfen%22%29&from=1905-03-01&to=1905-06-30&bucket=week&lang=dan",
+    "aggregate": "q=%22H.+C.+Andersen%22+OR+%22H.+C.+anderfen%22&from=1905-03-01&to=1905-06-30&bucket=week&lang=dan",
     "blurb": "Danes and Danish Americans marked 100 years since Andersen's birth on 2 April 1805.",
     "era": "1900-1929",
     "id": "hc-andersen-centennial-danish",
+    "legacyQ": "\"H. C. Andersen\"",
     "title": "Andersen centennial, 1905",
-    "view": { "bucket": "week", "from": "1905-03-01", "lang": ["dan"], "q": "(\"H. C. Andersen\" OR \"H. C. anderfen\")", "to": "1905-06-30" }
+    "view": { "bucket": "week", "from": "1905-03-01", "lang": ["dan"], "q": "\"H. C. Andersen\" OR \"H. C. anderfen\"", "to": "1905-06-30" }
   },
   {
-    "aggregate": "q=%28Panamakanalen+OR+panamakaualen%29&mode=phrase&from=1904-01-01&to=1914-12-31&bucket=month&lang=dan",
+    "aggregate": "q=Panamakanalen+OR+panamakaualen&from=1904-01-01&to=1914-12-31&bucket=month&lang=dan",
     "blurb": "The United States built the Panama Canal between 1904 and 1914.",
     "era": "1900-1929",
     "id": "panama-canal-danish",
+    "legacyQ": "Panamakanalen",
     "title": "Panama Canal, 1904-1914",
-    "view": { "bucket": "month", "from": "1904-01-01", "lang": ["dan"], "q": "(Panamakanalen OR panamakaualen)", "to": "1914-12-31" }
+    "view": { "bucket": "month", "from": "1904-01-01", "lang": ["dan"], "q": "Panamakanalen OR panamakaualen", "to": "1914-12-31" }
   },
   {
-    "aggregate": "q=%28Sumter+OR+eumter+OR+sumtcr+OR+sumtor%29+AND+%28Anderson+OR+%28Beauregard+OR+beanregard%29+OR+bombardment%29&from=1861-04-10&to=1861-05-15&bucket=week&lang=eng",
+    "aggregate": "q=%28Sumter+OR+sumtcr%29+AND+%28Anderson+OR+Beauregard+OR+bombardment%29&from=1861-04-10&to=1861-05-15&bucket=week&lang=eng",
     "blurb": "Confederate forces bombarded Fort Sumter in Charleston harbor on April 12, 1861.",
     "era": "1860-1865",
     "id": "fort-sumter-1861",
+    "legacyQ": "Sumter AND (Anderson OR Beauregard OR bombardment)",
     "title": "Fort Sumter in English papers",
     "view": {
       "bucket": "week",
       "from": "1861-04-10",
       "lang": ["eng"],
-      "q": "(Sumter OR eumter OR sumtcr OR sumtor) AND (Anderson OR (Beauregard OR beanregard) OR bombardment)",
+      "q": "(Sumter OR sumtcr) AND (Anderson OR Beauregard OR bombardment)",
       "to": "1861-05-15"
     }
   },
   {
-    "aggregate": "q=%28%22Dred+Scott%22+OR+%22drcd+Scott%22%29&from=1857-03-01&to=1857-05-31&bucket=week&lang=eng",
+    "aggregate": "q=%22Dred+Scott%22+OR+%22drcd+Scott%22&from=1857-03-01&to=1857-05-31&bucket=week&lang=eng",
     "blurb": "In March 1857 the Supreme Court ruled Black Americans could not be citizens.",
     "era": "1828-1860",
     "id": "dred-scott-decision-1857",
+    "legacyQ": "\"Dred Scott\"",
     "title": "Dred Scott decision, 1857",
-    "view": { "bucket": "week", "from": "1857-03-01", "lang": ["eng"], "q": "(\"Dred Scott\" OR \"drcd Scott\")", "to": "1857-05-31" }
+    "view": { "bucket": "week", "from": "1857-03-01", "lang": ["eng"], "q": "\"Dred Scott\" OR \"drcd Scott\"", "to": "1857-05-31" }
   },
   {
     "aggregate": "q=Emancipation+AND+Proclamation+AND+%28Lincoln+OR+slaves%29&from=1862-09-20&to=1863-01-31&bucket=week&lang=eng",
@@ -2709,6 +2875,7 @@
     "blurb": "President Lincoln was shot at Ford's Theatre on April 14, 1865, and died the next morning.",
     "era": "1860-1865",
     "id": "lincoln-assassination-1865",
+    "legacyQ": "Lincoln AND assassination",
     "title": "Lincoln assassination, 1865",
     "view": {
       "bucket": "week",
@@ -2719,16 +2886,17 @@
     }
   },
   {
-    "aggregate": "q=%22Little+Bighorn%22+OR+%28%22Custer+massacre%22+OR+%22custor+massacre%22+OR+%22Custer+massacro%22%29+OR+%28%22Custer%27s+last%22+OR+%22custers+last%22%29&from=1876-06-25&to=1876-08-31&bucket=week&lang=eng",
+    "aggregate": "q=%22Little+Bighorn%22+OR+%22Custer+massacre%22+OR+%22Custer%27s+last%22+OR+%22custers+last%22&from=1876-06-25&to=1876-08-31&bucket=week&lang=eng",
     "blurb": "Lakota and Cheyenne warriors defeated Custer's Seventh Cavalry on June 25, 1876.",
     "era": "1865-1877",
     "id": "little-bighorn-1876",
+    "legacyQ": "\"Little Bighorn\" OR \"Custer massacre\" OR \"Custer's last\"",
     "title": "Little Bighorn in English papers",
     "view": {
       "bucket": "week",
       "from": "1876-06-25",
       "lang": ["eng"],
-      "q": "\"Little Bighorn\" OR (\"Custer massacre\" OR \"custor massacre\" OR \"Custer massacro\") OR (\"Custer's last\" OR \"custers last\")",
+      "q": "\"Little Bighorn\" OR \"Custer massacre\" OR \"Custer's last\" OR \"custers last\"",
       "to": "1876-08-31"
     }
   },
@@ -2747,16 +2915,17 @@
     }
   },
   {
-    "aggregate": "q=%28Lindbergh+OR+iindbergh+OR+llndbergh%29+AND+%28%28Paris+OR+parls%29+OR+%28Atlantic+OR+atlantie%29%29&from=1927-05-19&to=1927-06-30&bucket=week&lang=eng",
+    "aggregate": "q=%28Lindbergh+OR+iindbergh%29+AND+%28Paris+OR+%28Atlantic+OR+atlantie%29%29&from=1927-05-19&to=1927-06-30&bucket=week&lang=eng",
     "blurb": "Charles Lindbergh flew solo nonstop from New York to Paris on May 20-21, 1927.",
     "era": "1900-1929",
     "id": "lindbergh-paris-flight-1927",
+    "legacyQ": "Lindbergh AND (Paris OR Atlantic)",
     "title": "Lindbergh's Paris flight, 1927",
     "view": {
       "bucket": "week",
       "from": "1927-05-19",
       "lang": ["eng"],
-      "q": "(Lindbergh OR iindbergh OR llndbergh) AND ((Paris OR parls) OR (Atlantic OR atlantie))",
+      "q": "(Lindbergh OR iindbergh) AND (Paris OR (Atlantic OR atlantie))",
       "to": "1927-06-30"
     }
   },
@@ -2779,6 +2948,7 @@
     "blurb": "The airship Hindenburg burned landing at Lakehurst, New Jersey, on May 6, 1937; 36 died.",
     "era": "1929-1945",
     "id": "hindenburg-disaster-1937",
+    "legacyQ": "Hindenburg AND (Lakehurst OR zeppelin OR airship)",
     "title": "Hindenburg disaster, 1937",
     "view": {
       "bucket": "week",
@@ -2851,6 +3021,7 @@
     "blurb": "Copper miners in Michigan's Keweenaw Peninsula, many Finnish, struck from July 1913.",
     "era": "1900-1929",
     "id": "copper-country-strike-1913-finnish",
+    "legacyQ": "Calumet AND lakko",
     "title": "Copper Country strike, 1913-14",
     "view": { "bucket": "week", "from": "1913-07-01", "lang": ["fin"], "q": "(Calumet OR ealumet) AND lakko", "to": "1914-03-31" }
   },
@@ -2877,18 +3048,20 @@
     }
   },
   {
-    "aggregate": "q=%28Kieltolaki+OR+kioltolaki%29&mode=phrase&from=1919-01-01&to=1932-12-31&bucket=year&lang=fin",
+    "aggregate": "q=Kieltolaki+OR+kioltolaki&from=1919-01-01&to=1932-12-31&bucket=year&lang=fin",
     "blurb": "The 18th Amendment banned alcohol sales in the US from 1920 until repeal in 1933.",
     "era": "1900-1929",
     "id": "prohibition-amendment-finnish",
+    "legacyQ": "Kieltolaki",
     "title": "US Prohibition, 1919-1932",
-    "view": { "bucket": "year", "from": "1919-01-01", "lang": ["fin"], "q": "(Kieltolaki OR kioltolaki)", "to": "1932-12-31" }
+    "view": { "bucket": "year", "from": "1919-01-01", "lang": ["fin"], "q": "Kieltolaki OR kioltolaki", "to": "1932-12-31" }
   },
   {
     "aggregate": "q=%28Maximilien+OR+maximilieu%29+AND+Mexique&from=1862-01-01&to=1867-12-31&bucket=month&lang=fre",
     "blurb": "The French-backed Emperor Maximilian ruled Mexico from 1864 until his execution in 1867.",
     "era": "1860-1865",
     "id": "maximilian-mexico-french",
+    "legacyQ": "Maximilien AND Mexique",
     "title": "Maximilian and Mexico, 1862-1867",
     "view": {
       "bucket": "month",
@@ -2899,32 +3072,35 @@
     }
   },
   {
-    "aggregate": "q=%28Dreyfus+OR+dreyfu%29&mode=phrase&from=1898-02-01&to=1898-12-31&bucket=month&lang=fre",
+    "aggregate": "q=Dreyfus+OR+dreyfu&from=1898-02-01&to=1898-12-31&bucket=month&lang=fre",
     "blurb": "The Dreyfus Affair divided France over Captain Dreyfus's wrongful treason conviction.",
     "era": "1877-1900",
     "id": "dreyfus-affair-french",
+    "legacyQ": "Dreyfus",
     "title": "Dreyfus Affair, 1898",
-    "view": { "bucket": "month", "from": "1898-02-01", "lang": ["fre"], "q": "(Dreyfus OR dreyfu)", "to": "1898-12-31" }
+    "view": { "bucket": "month", "from": "1898-02-01", "lang": ["fre"], "q": "Dreyfus OR dreyfu", "to": "1898-12-31" }
   },
   {
-    "aggregate": "q=%28Verdun+OR+vordun%29&mode=phrase&from=1916-02-01&to=1916-12-31&bucket=month&lang=fre",
+    "aggregate": "q=Verdun+OR+vordun&from=1916-02-01&to=1916-12-31&bucket=month&lang=fre",
     "blurb": "The ten-month 1916 battle of Verdun was among the costliest of the First World War.",
     "era": "1900-1929",
     "id": "verdun-french",
+    "legacyQ": "Verdun",
     "title": "Battle of Verdun, 1916",
-    "view": { "bucket": "month", "from": "1916-02-01", "lang": ["fre"], "q": "(Verdun OR vordun)", "to": "1916-12-31" }
+    "view": { "bucket": "month", "from": "1916-02-01", "lang": ["fre"], "q": "Verdun OR vordun", "to": "1916-12-31" }
   },
   {
-    "aggregate": "q=%28Prussiens+OR+prnssiens+OR+prussien%29+OR+prussienne+OR+prussiennes&from=1870-07-01&to=1871-02-28&bucket=month&lang=fre",
+    "aggregate": "q=Prussiens+OR+prussien+OR+prussienne+OR+prussiennes&from=1870-07-01&to=1871-02-28&bucket=month&lang=fre",
     "blurb": "The 1870-1871 war between France and Prussia ended the Second Empire.",
     "era": "1865-1877",
     "id": "franco-prussian-war-french",
+    "legacyQ": "Prussiens OR prussienne OR prussiennes",
     "title": "Franco-Prussian War, 1870-1871",
     "view": {
       "bucket": "month",
       "from": "1870-07-01",
       "lang": ["fre"],
-      "q": "(Prussiens OR prnssiens OR prussien) OR prussienne OR prussiennes",
+      "q": "Prussiens OR prussien OR prussienne OR prussiennes",
       "to": "1871-02-28"
     }
   },
@@ -2951,70 +3127,77 @@
     }
   },
   {
-    "aggregate": "q=%28P%C3%A9tain+OR+petaln%29&mode=phrase&from=1940-05-01&to=1940-12-31&bucket=week&lang=fre",
+    "aggregate": "q=P%C3%A9tain+OR+petaln&from=1940-05-01&to=1940-12-31&bucket=week&lang=fre",
     "blurb": "Marshal Pétain became head of the French State after France's defeat in June 1940.",
     "era": "1929-1945",
     "id": "petain-1940-french",
+    "legacyQ": "Pétain",
     "title": "Pétain in 1940",
-    "view": { "bucket": "week", "from": "1940-05-01", "lang": ["fre"], "q": "(Pétain OR petaln)", "to": "1940-12-31" }
+    "view": { "bucket": "week", "from": "1940-05-01", "lang": ["fre"], "q": "Pétain OR petaln", "to": "1940-12-31" }
   },
   {
-    "aggregate": "q=%28Franco+OR+frauco%29-Am%C3%A9ricains+OR+franco-am%C3%A9ricain+OR+%22Franco-Am%C3%A9ricain%22&from=1900-01-01&to=1940-12-31&bucket=year&lang=fre",
+    "aggregate": "q=Franco-Am%C3%A9ricains+OR+frauco-Am%C3%A9ricains+OR+franco-am%C3%A9ricain+OR+%22Franco-Am%C3%A9ricain%22&from=1900-01-01&to=1940-12-31&bucket=year&lang=fre",
     "blurb": "French-Canadian immigrants in New England mill towns had their own French-language press.",
     "era": "1900-1929",
     "id": "franco-americains-french",
+    "legacyQ": "Franco-Américains OR franco-américain OR \"Franco-Américain\"",
     "title": "Franco-Américains, 1900-1940",
     "view": {
       "bucket": "year",
       "from": "1900-01-01",
       "lang": ["fre"],
-      "q": "(Franco OR frauco)-Américains OR franco-américain OR \"Franco-Américain\"",
+      "q": "Franco-Américains OR frauco-Américains OR franco-américain OR \"Franco-Américain\"",
       "to": "1940-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22General+Sigel%22+OR+%22geueral+Sigel%22+OR+%22General+sigei%22%29&from=1861-06-01&to=1865-12-31&bucket=month&lang=ger",
+    "aggregate": "q=%22General+Sigel%22+OR+%22General+sigei%22+OR+%22geueral+Sigel%22&from=1861-06-01&to=1865-12-31&bucket=month&lang=ger",
     "blurb": "German-born 1848 revolutionary Franz Sigel led Union troops; a hero to German Americans.",
     "era": "1860-1865",
     "id": "general-sigel-german",
+    "legacyQ": "\"General Sigel\"",
     "title": "General Sigel, 1861",
-    "view": { "bucket": "month", "from": "1861-06-01", "lang": ["ger"], "q": "(\"General Sigel\" OR \"geueral Sigel\" OR \"General sigei\")", "to": "1865-12-31" }
+    "view": { "bucket": "month", "from": "1861-06-01", "lang": ["ger"], "q": "\"General Sigel\" OR \"General sigei\" OR \"geueral Sigel\"", "to": "1865-12-31" }
   },
   {
-    "aggregate": "q=%28Bismarck+OR+biemarck+OR+bismarek+OR+bisrnarck%29&mode=phrase&from=1862-01-01&to=1898-12-31&bucket=year&lang=ger",
+    "aggregate": "q=Bismarck+OR+bismarek+OR+biemarck+OR+bisrnarck&from=1862-01-01&to=1898-12-31&bucket=year&lang=ger",
     "blurb": "Otto von Bismarck was Prussian minister-president from 1862 and chancellor 1871-1890.",
     "era": "1877-1900",
     "id": "bismarck-german",
+    "legacyQ": "Bismarck",
     "title": "Bismarck, 1862-1890",
-    "view": { "bucket": "year", "from": "1862-01-01", "lang": ["ger"], "q": "(Bismarck OR biemarck OR bismarek OR bisrnarck)", "to": "1898-12-31" }
+    "view": { "bucket": "year", "from": "1862-01-01", "lang": ["ger"], "q": "Bismarck OR bismarek OR biemarck OR bisrnarck", "to": "1898-12-31" }
   },
   {
-    "aggregate": "q=%28Turnverein+OR+tnrnverein+OR+turnvereiu+OR+turnvorein+OR+turuverein%29&mode=phrase&from=1850-01-01&to=1900-12-31&bucket=year&lang=ger",
+    "aggregate": "q=Turnverein+OR+turnvereiu+OR+turuverein+OR+tnrnverein&from=1850-01-01&to=1900-12-31&bucket=year&lang=ger",
     "blurb": "German American Turner societies combined gymnastics, politics and social life.",
     "era": "1877-1900",
     "id": "turnverein-german",
+    "legacyQ": "Turnverein",
     "title": "Turnverein societies, 1850",
-    "view": { "bucket": "year", "from": "1850-01-01", "lang": ["ger"], "q": "(Turnverein OR tnrnverein OR turnvereiu OR turnvorein OR turuverein)", "to": "1900-12-31" }
+    "view": { "bucket": "year", "from": "1850-01-01", "lang": ["ger"], "q": "Turnverein OR turnvereiu OR turuverein OR tnrnverein", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=%28Achtundvierziger~ocr+OR+achtundvicrziger+OR+achtuudvierziger%29&from=1848-01-01&to=1900-12-31&bucket=year&lang=ger",
+    "aggregate": "q=Achtundvierziger~ocr+OR+achtuudvierziger+OR+achtundvicrziger+OR+achtnndvierziger&from=1848-01-01&to=1900-12-31&bucket=year&lang=ger",
     "blurb": "Forty-Eighters were German liberals who emigrated after the failed revolutions of 1848-49.",
     "era": "1877-1900",
     "id": "achtundvierziger-german",
+    "legacyQ": "Achtundvierziger~ocr",
     "title": "Forty-Eighters, 1848-49",
-    "view": { "bucket": "year", "from": "1848-01-01", "lang": ["ger"], "q": "(Achtundvierziger~ocr OR achtundvicrziger OR achtuudvierziger)", "to": "1900-12-31" }
+    "view": { "bucket": "year", "from": "1848-01-01", "lang": ["ger"], "q": "Achtundvierziger~ocr OR achtuudvierziger OR achtundvicrziger OR achtnndvierziger", "to": "1900-12-31" }
   },
   {
-    "aggregate": "q=%28Lusitania+OR+lnsitania+OR+lufitania+OR+lusitauia%29+AND+%28versenkt+OR+Untergang+OR+Torpedo%2A%29&from=1915-05-07&to=1915-06-15&bucket=week&lang=ger",
+    "aggregate": "q=%28Lusitania+OR+lufitania%29+AND+%28versenkt+OR+Untergang+OR+Torpedo%2A%29&from=1915-05-07&to=1915-06-15&bucket=week&lang=ger",
     "blurb": "A German submarine sank the Lusitania on May 7, 1915; 1,198 died, including 128 Americans.",
     "era": "1900-1929",
     "id": "lusitania-german-1915",
+    "legacyQ": "Lusitania AND (versenkt OR Untergang OR Torpedo*)",
     "title": "Lusitania in German papers, 1915",
     "view": {
       "bucket": "week",
       "from": "1915-05-07",
       "lang": ["ger"],
-      "q": "(Lusitania OR lnsitania OR lufitania OR lusitauia) AND (versenkt OR Untergang OR Torpedo*)",
+      "q": "(Lusitania OR lufitania) AND (versenkt OR Untergang OR Torpedo*)",
       "to": "1915-06-15"
     }
   },
@@ -3027,20 +3210,22 @@
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kuhio", "to": "1918-12-31" }
   },
   {
-    "aggregate": "q=Kalaupapa+OR+%28lepera+OR+lepern%29&from=1904-01-01&to=1922-12-31&bucket=year&lang=haw",
+    "aggregate": "q=Kalaupapa+OR+lepera+OR+lepern&from=1904-01-01&to=1922-12-31&bucket=year&lang=haw",
     "blurb": "Hawaii isolated people with leprosy at Kalaupapa on Molokai from 1866.",
     "era": "1900-1929",
     "id": "kalaupapa-leprosy-hawaiian",
+    "legacyQ": "Kalaupapa OR lepera",
     "title": "Kalaupapa settlement, 1904-1922",
-    "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalaupapa OR (lepera OR lepern)", "to": "1922-12-31" }
+    "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalaupapa OR lepera OR lepern", "to": "1922-12-31" }
   },
   {
-    "aggregate": "q=%28Teritori+OR+tcritori+OR+teritorl%29+AND+Hawaii&from=1904-01-01&to=1922-12-31&bucket=year&lang=haw",
+    "aggregate": "q=%28Teritori+OR+teritorl+OR+tcritori%29+AND+Hawaii&from=1904-01-01&to=1922-12-31&bucket=year&lang=haw",
     "blurb": "Hawaii became a US territory under the 1900 Organic Act, with an elected legislature.",
     "era": "1900-1929",
     "id": "territory-of-hawaii-hawaiian",
+    "legacyQ": "Teritori AND Hawaii",
     "title": "Territory of Hawaii, 1904-1922",
-    "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "(Teritori OR tcritori OR teritorl) AND Hawaii", "to": "1922-12-31" }
+    "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "(Teritori OR teritorl OR tcritori) AND Hawaii", "to": "1922-12-31" }
   },
   {
     "aggregate": "q=kuikahi&mode=phrase&from=1844-01-01&to=1860-12-31&bucket=month&lang=haw",
@@ -3253,16 +3438,17 @@
     "view": { "bucket": "month", "from": "1905-05-01", "lang": ["ice"], "q": "Roosevelt AND Japan", "to": "1905-10-31" }
   },
   {
-    "aggregate": "q=%28Vestur+OR+vestnr%29-%28%C3%8Dslendingar+OR+lslendingar%29+OR+Vestur-%28Islendingar+OR+islendiugar%29&from=1902-01-01&to=1908-12-31&bucket=year&lang=ice",
+    "aggregate": "q=Vestur-%C3%8Dslendingar+OR+Vestur-lslendingar+OR+Vestur-Islendingar+OR+Vestur-islendiugar&from=1902-01-01&to=1908-12-31&bucket=year&lang=ice",
     "blurb": "Icelandic emigrants settled in North Dakota, Minnesota and Manitoba from the 1870s.",
     "era": "1900-1929",
     "id": "western-icelanders-icelandic",
+    "legacyQ": "Vestur-Íslendingar OR Vestur-Islendingar",
     "title": "Western Icelanders, 1902-1908",
     "view": {
       "bucket": "year",
       "from": "1902-01-01",
       "lang": ["ice"],
-      "q": "(Vestur OR vestnr)-(Íslendingar OR lslendingar) OR Vestur-(Islendingar OR islendiugar)",
+      "q": "Vestur-Íslendingar OR Vestur-lslendingar OR Vestur-Islendingar OR Vestur-islendiugar",
       "to": "1908-12-31"
     }
   },
@@ -3283,38 +3469,41 @@
     "view": { "bucket": "month", "from": "1902-01-01", "lang": ["ice"], "q": "Panama", "to": "1904-12-31" }
   },
   {
-    "aggregate": "q=%28Tripoli+OR+trlpoli%29&mode=phrase&from=1911-09-01&to=1912-12-31&bucket=month&lang=ita",
+    "aggregate": "q=Tripoli+OR+trlpoli&from=1911-09-01&to=1912-12-31&bucket=month&lang=ita",
     "blurb": "Italy invaded Ottoman Tripolitania and Cyrenaica in 1911 and annexed them the next year.",
     "era": "1900-1929",
     "id": "italo-turkish-war-italian",
+    "legacyQ": "Tripoli",
     "title": "Italo-Turkish War, 1911-1912",
-    "view": { "bucket": "month", "from": "1911-09-01", "lang": ["ita"], "q": "(Tripoli OR trlpoli)", "to": "1912-12-31" }
+    "view": { "bucket": "month", "from": "1911-09-01", "lang": ["ita"], "q": "Tripoli OR trlpoli", "to": "1912-12-31" }
   },
   {
-    "aggregate": "q=%28Etiopia+OR+tiopia%29+OR+Abissinia&from=1935-09-01&to=1936-07-31&bucket=month&lang=ita",
+    "aggregate": "q=Etiopia+OR+tiopia+OR+Abissinia&from=1935-09-01&to=1936-07-31&bucket=month&lang=ita",
     "blurb": "Italy invaded Ethiopia in October 1935 and proclaimed its empire in 1936.",
     "era": "1929-1945",
     "id": "ethiopia-invasion-italian",
+    "legacyQ": "Etiopia OR Abissinia",
     "title": "Invasion of Ethiopia, 1935-36",
     "view": {
       "bucket": "month",
       "from": "1935-09-01",
       "lang": ["ita"],
-      "q": "(Etiopia OR tiopia) OR Abissinia",
+      "q": "Etiopia OR tiopia OR Abissinia",
       "to": "1936-07-31"
     }
   },
   {
-    "aggregate": "q=%28%22Sacco+e+Vanzetti%22+OR+%22acco+e+Vanzetti%22%29+OR+%22Sacco-Vanzetti%22&from=1927-04-01&to=1927-09-30&bucket=week&lang=ita",
+    "aggregate": "q=%22Sacco+e+Vanzetti%22+OR+%22acco+e+Vanzetti%22+OR+%22Sacco-Vanzetti%22&from=1927-04-01&to=1927-09-30&bucket=week&lang=ita",
     "blurb": "Anarchists Sacco and Vanzetti, both Italian, were executed in Massachusetts in 1927.",
     "era": "1900-1929",
     "id": "sacco-vanzetti-italian",
+    "legacyQ": "\"Sacco e Vanzetti\" OR \"Sacco-Vanzetti\"",
     "title": "Sacco and Vanzetti, 1927",
     "view": {
       "bucket": "week",
       "from": "1927-04-01",
       "lang": ["ita"],
-      "q": "(\"Sacco e Vanzetti\" OR \"acco e Vanzetti\") OR \"Sacco-Vanzetti\"",
+      "q": "\"Sacco e Vanzetti\" OR \"acco e Vanzetti\" OR \"Sacco-Vanzetti\"",
       "to": "1927-09-30"
     }
   },
@@ -3491,30 +3680,32 @@
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "帰米", "to": "1945-12-31" }
   },
   {
-    "aggregate": "q=karas+OR+%28kar%C4%85+OR+kare%29+OR+karo&from=1914-07-25&to=1914-09-30&bucket=week&lang=lit",
+    "aggregate": "q=karas+OR+kar%C4%85+OR+kare+OR+karo&from=1914-07-25&to=1914-09-30&bucket=week&lang=lit",
     "blurb": "Europe's great powers went to war with each other in July and August 1914.",
     "era": "1900-1929",
     "id": "outbreak-wwi-lithuanian",
+    "legacyQ": "karas OR karą OR karo",
     "title": "Outbreak of World War I, 1914",
     "view": {
       "bucket": "week",
       "from": "1914-07-25",
       "lang": ["lit"],
-      "q": "karas OR (karą OR kare) OR karo",
+      "q": "karas OR karą OR kare OR karo",
       "to": "1914-09-30"
     }
   },
   {
-    "aggregate": "q=%22Rusijos+revoliucija%22+OR+%22Rusijos+revoliucij%C4%85%22+OR+%28%22Rusijos+revoliucijos%22+OR+%22Rusijos+revoliucijo%22%29&from=1917-03-01&to=1917-06-30&bucket=week&lang=lit",
+    "aggregate": "q=%22Rusijos+revoliucija%22+OR+%22Rusijos+revoliucij%C4%85%22+OR+%22Rusijos+revoliucijos%22+OR+%22Rusijos+revoliucijo%22&from=1917-03-01&to=1917-06-30&bucket=week&lang=lit",
     "blurb": "Tsar Nicholas II abdicated in March 1917 and a provisional government took over.",
     "era": "1900-1929",
     "id": "russian-revolution-lithuanian",
+    "legacyQ": "\"Rusijos revoliucija\" OR \"Rusijos revoliuciją\" OR \"Rusijos revoliucijos\"",
     "title": "Russian Revolution, 1917",
     "view": {
       "bucket": "week",
       "from": "1917-03-01",
       "lang": ["lit"],
-      "q": "\"Rusijos revoliucija\" OR \"Rusijos revoliuciją\" OR (\"Rusijos revoliucijos\" OR \"Rusijos revoliucijo\")",
+      "q": "\"Rusijos revoliucija\" OR \"Rusijos revoliuciją\" OR \"Rusijos revoliucijos\" OR \"Rusijos revoliucijo\"",
       "to": "1917-06-30"
     }
   },
@@ -3659,16 +3850,17 @@
     }
   },
   {
-    "aggregate": "q=%22Long+Walk%22+OR+%28Bosque+OR+boque%29&from=1953-01-01&to=1953-12-31&bucket=month&lang=nav",
+    "aggregate": "q=%22Long+Walk%22+OR+Bosque+OR+boque&from=1953-01-01&to=1953-12-31&bucket=month&lang=nav",
     "blurb": "In 1863-66 the US Army forced thousands of Navajo to Bosque Redondo, New Mexico.",
     "era": "1945-1963",
     "id": "long-walk-navajo",
+    "legacyQ": "\"Long Walk\" OR Bosque",
     "title": "Long Walk, Bosque Redondo",
     "view": {
       "bucket": "month",
       "from": "1953-01-01",
       "lang": ["nav"],
-      "q": "\"Long Walk\" OR (Bosque OR boque)",
+      "q": "\"Long Walk\" OR Bosque OR boque",
       "to": "1953-12-31"
     }
   },
@@ -3725,24 +3917,26 @@
     "view": { "bucket": "month", "from": "1946-01-01", "lang": ["nav"], "q": "veterans", "to": "1948-12-31" }
   },
   {
-    "aggregate": "q=%28%22Window+Rock%22+OR+%22Window+reck%22%29&from=1943-01-01&to=1957-12-31&bucket=year&lang=nav",
+    "aggregate": "q=%22Window+Rock%22+OR+%22Window+reck%22&from=1943-01-01&to=1957-12-31&bucket=year&lang=nav",
     "blurb": "Window Rock, Arizona, has been the Navajo Nation capital since 1936.",
     "era": "1945-1963",
     "id": "window-rock-navajo",
+    "legacyQ": "\"Window Rock\"",
     "title": "Window Rock, Arizona",
-    "view": { "bucket": "year", "from": "1943-01-01", "lang": ["nav"], "q": "(\"Window Rock\" OR \"Window reck\")", "to": "1957-12-31" }
+    "view": { "bucket": "year", "from": "1943-01-01", "lang": ["nav"], "q": "\"Window Rock\" OR \"Window reck\"", "to": "1957-12-31" }
   },
   {
-    "aggregate": "q=%28Folkeafstemningen+OR+folkeafstemuingen+OR+folkeafstomningen+OR+folkoafstemningen%29+OR+Karlstad&from=1905-06-01&to=1905-12-31&bucket=week&lang=nor",
+    "aggregate": "q=Folkeafstemningen+OR+folkeafstemuingen+OR+folkeafstomningen+OR+Karlstad&from=1905-06-01&to=1905-12-31&bucket=week&lang=nor",
     "blurb": "Norwegians voted in August 1905 to end the union with Sweden.",
     "era": "1900-1929",
     "id": "norway-union-dissolution-1905-norwegian",
+    "legacyQ": "Folkeafstemningen OR Karlstad",
     "title": "Norway leaves the union, 1905",
     "view": {
       "bucket": "week",
       "from": "1905-06-01",
       "lang": ["nor"],
-      "q": "(Folkeafstemningen OR folkeafstemuingen OR folkeafstomningen OR folkoafstemningen) OR Karlstad",
+      "q": "Folkeafstemningen OR folkeafstemuingen OR folkeafstomningen OR Karlstad",
       "to": "1905-12-31"
     }
   },
@@ -3759,6 +3953,7 @@
     "blurb": "The liner Titanic sank after striking an iceberg on 15 April 1912; about 1,500 died.",
     "era": "1900-1929",
     "id": "titanic-norwegian",
+    "legacyQ": "Titanic AND (dampskib* OR isfjell* OR forlis*)",
     "title": "Titanic in Norwegian papers",
     "view": {
       "bucket": "week",
@@ -3769,12 +3964,13 @@
     }
   },
   {
-    "aggregate": "q=%28%22Syttende+Mai%22+OR+%22eyttende+Mai%22+OR+%22yttende+Mai%22%29&from=1890-01-01&to=1920-12-31&bucket=year&lang=nor",
+    "aggregate": "q=%22Syttende+Mai%22+OR+%22eyttende+Mai%22+OR+%22yttende+Mai%22&from=1890-01-01&to=1920-12-31&bucket=year&lang=nor",
     "blurb": "Norwegians mark 17 May as Constitution Day, recalling the 1814 constitution at Eidsvoll.",
     "era": "1900-1929",
     "id": "syttende-mai-norwegian",
+    "legacyQ": "\"Syttende Mai\"",
     "title": "Syttende Mai, 1890-1920",
-    "view": { "bucket": "year", "from": "1890-01-01", "lang": ["nor"], "q": "(\"Syttende Mai\" OR \"eyttende Mai\" OR \"yttende Mai\")", "to": "1920-12-31" }
+    "view": { "bucket": "year", "from": "1890-01-01", "lang": ["nor"], "q": "\"Syttende Mai\" OR \"eyttende Mai\" OR \"yttende Mai\"", "to": "1920-12-31" }
   },
   {
     "aggregate": "q=Runesten+OR+Kensington&from=1898-10-01&to=1899-12-31&bucket=week&lang=nor",
@@ -3807,54 +4003,58 @@
     "view": { "bucket": "week", "from": "1910-04-01", "lang": ["nor"], "q": "Bjørnson", "to": "1910-07-31" }
   },
   {
-    "aggregate": "q=%28%22Knute+Nelson%22+OR+%22knut+Nelson%22%29+OR+%22Knud+Nelson%22&from=1895-01-01&to=1895-04-30&bucket=week&lang=nor",
+    "aggregate": "q=%22Knute+Nelson%22+OR+%22knut+Nelson%22+OR+%22Knud+Nelson%22&from=1895-01-01&to=1895-04-30&bucket=week&lang=nor",
     "blurb": "Norwegian-born Knute Nelson of Minnesota was elected to the US Senate in January 1895.",
     "era": "1877-1900",
     "id": "knute-nelson-senate-1895-norwegian",
+    "legacyQ": "\"Knute Nelson\" OR \"Knud Nelson\"",
     "title": "Knute Nelson in the Senate, 1895",
     "view": {
       "bucket": "week",
       "from": "1895-01-01",
       "lang": ["nor"],
-      "q": "(\"Knute Nelson\" OR \"knut Nelson\") OR \"Knud Nelson\"",
+      "q": "\"Knute Nelson\" OR \"knut Nelson\" OR \"Knud Nelson\"",
       "to": "1895-04-30"
     }
   },
   {
-    "aggregate": "q=%28Hundredaarsfesten+OR+hnndredaarsfesten+OR+hundredaarssesten%29+OR+Grundlovsjubil%C3%A6et&from=1914-04-01&to=1914-06-30&bucket=week&lang=nor",
+    "aggregate": "q=Hundredaarsfesten+OR+hundredaarssesten+OR+hnndredaarsfesten+OR+Grundlovsjubil%C3%A6et&from=1914-04-01&to=1914-06-30&bucket=week&lang=nor",
     "blurb": "Norway marked 100 years since the 1814 constitution; Norwegian Americans sent delegates.",
     "era": "1900-1929",
     "id": "norway-centennial-1914-norwegian",
+    "legacyQ": "Hundredaarsfesten OR Grundlovsjubilæet",
     "title": "Constitution centennial, 1914",
     "view": {
       "bucket": "week",
       "from": "1914-04-01",
       "lang": ["nor"],
-      "q": "(Hundredaarsfesten OR hnndredaarsfesten OR hundredaarssesten) OR Grundlovsjubilæet",
+      "q": "Hundredaarsfesten OR hundredaarssesten OR hnndredaarsfesten OR Grundlovsjubilæet",
       "to": "1914-06-30"
     }
   },
   {
-    "aggregate": "q=%28%22San+Francisco%22+OR+%22San+franeisco%22%29+OR+Jordskj%C3%A6lv&from=1906-04-15&to=1906-06-30&bucket=week&lang=nor",
+    "aggregate": "q=%22San+Francisco%22+OR+%22San+franeisco%22+OR+Jordskj%C3%A6lv&from=1906-04-15&to=1906-06-30&bucket=week&lang=nor",
     "blurb": "Earthquake and fires on 18 April 1906 destroyed much of San Francisco; about 3,000 died.",
     "era": "1900-1929",
     "id": "san-francisco-earthquake-norwegian",
+    "legacyQ": "\"San Francisco\" OR Jordskjælv",
     "title": "San Francisco quake, Norwegian",
     "view": {
       "bucket": "week",
       "from": "1906-04-15",
       "lang": ["nor"],
-      "q": "(\"San Francisco\" OR \"San franeisco\") OR Jordskjælv",
+      "q": "\"San Francisco\" OR \"San franeisco\" OR Jordskjælv",
       "to": "1906-06-30"
     }
   },
   {
-    "aggregate": "q=%28Paderewski+OR+paderowski%29&mode=phrase&from=1917-01-01&to=1919-12-31&bucket=month&lang=pol",
+    "aggregate": "q=Paderewski+OR+paderowski&from=1917-01-01&to=1919-12-31&bucket=month&lang=pol",
     "blurb": "Pianist Ignacy Paderewski rallied support for Polish independence and was premier in 1919.",
     "era": "1900-1929",
     "id": "paderewski-polish",
+    "legacyQ": "Paderewski",
     "title": "Paderewski, 1917-1919",
-    "view": { "bucket": "month", "from": "1917-01-01", "lang": ["pol"], "q": "(Paderewski OR paderowski)", "to": "1919-12-31" }
+    "view": { "bucket": "month", "from": "1917-01-01", "lang": ["pol"], "q": "Paderewski OR paderowski", "to": "1919-12-31" }
   },
   {
     "aggregate": "q=Pi%C5%82sudski&mode=phrase&from=1918-01-01&to=1921-12-31&bucket=month&lang=pol",
@@ -3865,12 +4065,13 @@
     "view": { "bucket": "month", "from": "1918-01-01", "lang": ["pol"], "q": "Piłsudski", "to": "1921-12-31" }
   },
   {
-    "aggregate": "q=%28Lattimer+OR+lattimcr%29&mode=phrase&from=1897-08-01&to=1898-03-31&bucket=week&lang=pol",
+    "aggregate": "q=Lattimer+OR+lattimcr&from=1897-08-01&to=1898-03-31&bucket=week&lang=pol",
     "blurb": "In September 1897 a sheriff's posse shot striking, mostly Polish and Slovak, miners.",
     "era": "1877-1900",
     "id": "lattimer-massacre-polish",
+    "legacyQ": "Lattimer",
     "title": "Lattimer Massacre, 1897",
-    "view": { "bucket": "week", "from": "1897-08-01", "lang": ["pol"], "q": "(Lattimer OR lattimcr)", "to": "1898-03-31" }
+    "view": { "bucket": "week", "from": "1897-08-01", "lang": ["pol"], "q": "Lattimer OR lattimcr", "to": "1898-03-31" }
   },
   {
     "aggregate": "q=Grunwald&mode=phrase&from=1910-05-01&to=1910-09-30&bucket=week&lang=pol",
@@ -3881,7 +4082,7 @@
     "view": { "bucket": "week", "from": "1910-05-01", "lang": ["pol"], "q": "Grunwald", "to": "1910-09-30" }
   },
   {
-    "aggregate": "q=%28%22Armia+Hallera%22+OR+%22Armia+hailera%22%29+OR+%22armii+Hallera%22+OR+%22armja+Hallera%22+OR+%22armi%C4%99+Hallera%22&from=1918-10-01&to=1919-12-31&bucket=month&lang=pol",
+    "aggregate": "q=%22Armia+Hallera%22+OR+%22armii+Hallera%22+OR+%22armja+Hallera%22+OR+%22armi%C4%99+Hallera%22&from=1918-10-01&to=1919-12-31&bucket=month&lang=pol",
     "blurb": "Haller's army, formed in France partly of American Poles, fought in Poland in 1919.",
     "era": "1900-1929",
     "id": "haller-army-polish",
@@ -3890,7 +4091,7 @@
       "bucket": "month",
       "from": "1918-10-01",
       "lang": ["pol"],
-      "q": "(\"Armia Hallera\" OR \"Armia hailera\") OR \"armii Hallera\" OR \"armja Hallera\" OR \"armię Hallera\"",
+      "q": "\"Armia Hallera\" OR \"armii Hallera\" OR \"armja Hallera\" OR \"armię Hallera\"",
       "to": "1919-12-31"
     }
   },
@@ -3899,6 +4100,7 @@
     "blurb": "A League of Nations-supervised plebiscite in March 1921 decided Upper Silesia's partition.",
     "era": "1900-1929",
     "id": "upper-silesia-plebiscite-polish",
+    "legacyQ": "plebiscyt AND Śląsk*",
     "title": "Upper Silesia plebiscite, 1921",
     "view": { "bucket": "week", "from": "1921-01-01", "lang": ["pol"], "q": "(plebiscyt OR piebiscyt OR plebiacyt OR plobiscyt) AND Śląsk*", "to": "1921-06-30" }
   },
@@ -3917,16 +4119,17 @@
     }
   },
   {
-    "aggregate": "q=%28%22Zwi%C4%85zek+Narodowy+Polski%22+OR+%22Zwi%C4%85zek+Narodowy+polaki%22%29&from=1880-01-01&to=1900-12-31&bucket=month&lang=pol",
+    "aggregate": "q=%22Zwi%C4%85zek+Narodowy+Polski%22+OR+%22Zwi%C4%85zek+Narodowy+polaki%22&from=1880-01-01&to=1900-12-31&bucket=month&lang=pol",
     "blurb": "Founded in Philadelphia in 1880, it became the largest Polish fraternal group in the US.",
     "era": "1877-1900",
     "id": "polish-national-alliance-polish",
+    "legacyQ": "\"Związek Narodowy Polski\"",
     "title": "Polish National Alliance",
     "view": {
       "bucket": "month",
       "from": "1880-01-01",
       "lang": ["pol"],
-      "q": "(\"Związek Narodowy Polski\" OR \"Związek Narodowy polaki\")",
+      "q": "\"Związek Narodowy Polski\" OR \"Związek Narodowy polaki\"",
       "to": "1900-12-31"
     }
   },
@@ -3935,6 +4138,7 @@
     "blurb": "In 1920 Poland and Soviet Russia fought over Ukraine and the eastern border.",
     "era": "1900-1929",
     "id": "polish-soviet-war-polish",
+    "legacyQ": "bolszewicy AND (Warszawa OR Warszawy)",
     "title": "Polish-Soviet War, 1920",
     "view": {
       "bucket": "week",
@@ -3967,12 +4171,13 @@
     }
   },
   {
-    "aggregate": "q=%28Antonescu+OR+antoncscu+OR+antoneacu%29&mode=phrase&from=1942-01-01&to=1944-12-31&bucket=year&lang=rum",
+    "aggregate": "q=Antonescu+OR+antoncscu+OR+antoneacu&from=1942-01-01&to=1944-12-31&bucket=year&lang=rum",
     "blurb": "Marshal Ion Antonescu led Romania as conducător and Axis ally from 1940 to August 1944.",
     "era": "1929-1945",
     "id": "antonescu-romanian",
+    "legacyQ": "Antonescu",
     "title": "Ion Antonescu, 1942-1944",
-    "view": { "bucket": "year", "from": "1942-01-01", "lang": ["rum"], "q": "(Antonescu OR antoncscu OR antoneacu)", "to": "1944-12-31" }
+    "view": { "bucket": "year", "from": "1942-01-01", "lang": ["rum"], "q": "Antonescu OR antoncscu OR antoneacu", "to": "1944-12-31" }
   },
   {
     "aggregate": "q=Pearl+Harbor+OR+Pearl-Harbor&from=1942-01-01&to=1942-12-31&bucket=month&lang=rum",
@@ -4245,30 +4450,32 @@
     }
   },
   {
-    "aggregate": "q=prohib%C3%ADcia+OR+prohib%C3%ADciu+OR+%28prohibicia+OR+prohibieia%29&from=1920-01-01&to=1933-12-31&bucket=month&lang=slo",
+    "aggregate": "q=prohib%C3%ADcia+OR+prohib%C3%ADciu+OR+prohibicia+OR+prohibieia&from=1920-01-01&to=1933-12-31&bucket=month&lang=slo",
     "blurb": "The Eighteenth Amendment banned alcohol from 1920 until repeal in 1933; Slovak coverage.",
     "era": "1900-1929",
     "id": "prohibition-slovak",
+    "legacyQ": "prohibícia OR prohibíciu OR prohibicia",
     "title": "Prohibition in Slovak papers",
     "view": {
       "bucket": "month",
       "from": "1920-01-01",
       "lang": ["slo"],
-      "q": "prohibícia OR prohibíciu OR (prohibicia OR prohibieia)",
+      "q": "prohibícia OR prohibíciu OR prohibicia OR prohibieia",
       "to": "1933-12-31"
     }
   },
   {
-    "aggregate": "q=%28Mussolini+OR+musolini%29+OR+Mussoliniho&from=1922-01-01&to=1936-12-31&bucket=month&lang=slo",
+    "aggregate": "q=Mussolini+OR+musolini+OR+Mussoliniho&from=1922-01-01&to=1936-12-31&bucket=month&lang=slo",
     "blurb": "Mussolini became Italy's Fascist prime minister in October 1922 and ruled as dictator.",
     "era": "1900-1929",
     "id": "mussolini-slovak",
+    "legacyQ": "Mussolini OR Mussoliniho",
     "title": "Mussolini, 1922-36",
     "view": {
       "bucket": "month",
       "from": "1922-01-01",
       "lang": ["slo"],
-      "q": "(Mussolini OR musolini) OR Mussoliniho",
+      "q": "Mussolini OR musolini OR Mussoliniho",
       "to": "1936-12-31"
     }
   },
@@ -4303,20 +4510,22 @@
     "view": { "bucket": "month", "from": "1930-01-01", "lang": ["slo"], "q": "Hitler OR Hitlera", "to": "1936-12-31" }
   },
   {
-    "aggregate": "q=%28Calumet+OR+calumot+OR+calumt+OR+ealumet%29+OR+%28Calumetu+OR+calumctu%29&from=1913-07-15&to=1914-05-01&bucket=month&lang=slv",
+    "aggregate": "q=Calumet+OR+calumot+OR+Calumetu+OR+calumctu&from=1913-07-15&to=1914-05-01&bucket=month&lang=slv",
     "blurb": "Michigan copper miners struck from July 1913; 73 died in the Italian Hall disaster.",
     "era": "1900-1929",
     "id": "calumet-strike-slovenian",
+    "legacyQ": "Calumet OR Calumetu",
     "title": "Calumet copper strike, 1913-14",
-    "view": { "bucket": "month", "from": "1913-07-15", "lang": ["slv"], "q": "(Calumet OR calumot OR calumt OR ealumet) OR (Calumetu OR calumctu)", "to": "1914-05-01" }
+    "view": { "bucket": "month", "from": "1913-07-15", "lang": ["slv"], "q": "Calumet OR calumot OR Calumetu OR calumctu", "to": "1914-05-01" }
   },
   {
-    "aggregate": "q=%28Ludlow+OR+lndlow%29+OR+%28Colorado+OR+colorade%29&from=1913-09-01&to=1914-06-30&bucket=month&lang=slv",
+    "aggregate": "q=Ludlow+OR+lndlow+OR+Colorado+OR+colorade&from=1913-09-01&to=1914-06-30&bucket=month&lang=slv",
     "blurb": "Colorado coal miners struck in September 1913; the Ludlow massacre followed in April 1914.",
     "era": "1900-1929",
     "id": "colorado-coal-strike-slovenian",
+    "legacyQ": "Ludlow OR Colorado",
     "title": "Colorado coal strike, 1913-1914",
-    "view": { "bucket": "month", "from": "1913-09-01", "lang": ["slv"], "q": "(Ludlow OR lndlow) OR (Colorado OR colorade)", "to": "1914-06-30" }
+    "view": { "bucket": "month", "from": "1913-09-01", "lang": ["slv"], "q": "Ludlow OR lndlow OR Colorado OR colorade", "to": "1914-06-30" }
   },
   {
     "aggregate": "q=Sarajevo&mode=phrase&from=1914-06-20&to=1914-08-31&bucket=week&lang=slv",
@@ -4335,12 +4544,13 @@
     "view": { "bucket": "week", "from": "1917-05-01", "lang": ["slv"], "q": "Krfska OR Krf", "to": "1917-08-31" }
   },
   {
-    "aggregate": "q=%28influenca+OR+influenea%29&mode=phrase&from=1918-09-01&to=1918-12-31&bucket=week&lang=slv",
+    "aggregate": "q=influenca+OR+influenea&from=1918-09-01&to=1918-12-31&bucket=week&lang=slv",
     "blurb": "The 1918 influenza pandemic killed an estimated 675,000 Americans.",
     "era": "1900-1929",
     "id": "spanish-influenza-slovenian",
+    "legacyQ": "influenca",
     "title": "Spanish influenza, 1918",
-    "view": { "bucket": "week", "from": "1918-09-01", "lang": ["slv"], "q": "(influenca OR influenea)", "to": "1918-12-31" }
+    "view": { "bucket": "week", "from": "1918-09-01", "lang": ["slv"], "q": "influenca OR influenea", "to": "1918-12-31" }
   },
   {
     "aggregate": "q=%22predsednik+Roosevelt%22+OR+%22predsednika+Roosevelta%22+OR+%22predsednikom+Rooseveltom%22&from=1945-04-12&to=1945-05-15&bucket=week&lang=slv",
@@ -4393,20 +4603,22 @@
     "view": { "bucket": "month", "from": "1895-01-01", "lang": ["spa"], "q": "\"José Martí\"", "to": "1898-12-31" }
   },
   {
-    "aggregate": "q=%28%22Canal+de+Panam%C3%A1%22+OR+%22caual+de+Panam%C3%A1%22%29&from=1903-01-01&to=1914-12-31&bucket=month&lang=spa",
+    "aggregate": "q=%22Canal+de+Panam%C3%A1%22+OR+%22caual+de+Panam%C3%A1%22&from=1903-01-01&to=1914-12-31&bucket=month&lang=spa",
     "blurb": "The US built the Panama Canal from 1904 and opened it to ships in August 1914.",
     "era": "1900-1929",
     "id": "canal-de-panama-spanish",
+    "legacyQ": "\"Canal de Panamá\"",
     "title": "Canal de Panamá",
-    "view": { "bucket": "month", "from": "1903-01-01", "lang": ["spa"], "q": "(\"Canal de Panamá\" OR \"caual de Panamá\")", "to": "1914-12-31" }
+    "view": { "bucket": "month", "from": "1903-01-01", "lang": ["spa"], "q": "\"Canal de Panamá\" OR \"caual de Panamá\"", "to": "1914-12-31" }
   },
   {
-    "aggregate": "q=%28%22Porfirio+D%C3%ADaz%22+OR+%22prfirio+D%C3%ADaz%22%29&from=1910-01-01&to=1911-12-31&bucket=month&lang=spa",
+    "aggregate": "q=%22Porfirio+D%C3%ADaz%22+OR+%22prfirio+D%C3%ADaz%22&from=1910-01-01&to=1911-12-31&bucket=month&lang=spa",
     "blurb": "Porfirio Díaz, Mexico's president since 1876, resigned in May 1911 as revolution spread.",
     "era": "1900-1929",
     "id": "porfirio-diaz-1910-spanish",
+    "legacyQ": "\"Porfirio Díaz\"",
     "title": "Porfirio Díaz, 1910-11",
-    "view": { "bucket": "month", "from": "1910-01-01", "lang": ["spa"], "q": "(\"Porfirio Díaz\" OR \"prfirio Díaz\")", "to": "1911-12-31" }
+    "view": { "bucket": "month", "from": "1910-01-01", "lang": ["spa"], "q": "\"Porfirio Díaz\" OR \"prfirio Díaz\"", "to": "1911-12-31" }
   },
   {
     "aggregate": "q=%22Francisco+Madero%22+OR+%22Francisco+I.+Madero%22&from=1910-01-01&to=1913-12-31&bucket=month&lang=spa",
@@ -4423,12 +4635,13 @@
     }
   },
   {
-    "aggregate": "q=Zapata+AND+%28Morelos+OR+moreios+OR+morelo+OR+morolos%29&from=1911-01-01&to=1919-12-31&bucket=year&lang=spa",
+    "aggregate": "q=Zapata+AND+%28Morelos+OR+morolos+OR+moreios+OR+morelo%29&from=1911-01-01&to=1919-12-31&bucket=year&lang=spa",
     "blurb": "Emiliano Zapata led the peasant revolt in Morelos until he was killed in April 1919.",
     "era": "1900-1929",
     "id": "zapata-morelos-spanish",
+    "legacyQ": "Zapata AND Morelos",
     "title": "Zapata in Morelos, 1911-1919",
-    "view": { "bucket": "year", "from": "1911-01-01", "lang": ["spa"], "q": "Zapata AND (Morelos OR moreios OR morelo OR morolos)", "to": "1919-12-31" }
+    "view": { "bucket": "year", "from": "1911-01-01", "lang": ["spa"], "q": "Zapata AND (Morelos OR morolos OR moreios OR morelo)", "to": "1919-12-31" }
   },
   {
     "aggregate": "q=%22Pancho+Villa%22&from=1916-03-01&to=1916-07-31&bucket=week&lang=spa",
@@ -4439,16 +4652,17 @@
     "view": { "bucket": "week", "from": "1916-03-01", "lang": ["spa"], "q": "\"Pancho Villa\"", "to": "1916-07-31" }
   },
   {
-    "aggregate": "q=%28%22Segunda+Guerra+Mundial%22+OR+%22sogunda+Guerra+Mundial%22%29&from=1939-01-01&to=1945-12-31&bucket=month&lang=spa",
+    "aggregate": "q=%22Segunda+Guerra+Mundial%22+OR+%22sogunda+Guerra+Mundial%22&from=1939-01-01&to=1945-12-31&bucket=month&lang=spa",
     "blurb": "World War II, 1939-1945, as reported in Spanish-language newspapers in the US.",
     "era": "1929-1945",
     "id": "segunda-guerra-mundial-spanish",
+    "legacyQ": "\"Segunda Guerra Mundial\"",
     "title": "Segunda Guerra Mundial",
     "view": {
       "bucket": "month",
       "from": "1939-01-01",
       "lang": ["spa"],
-      "q": "(\"Segunda Guerra Mundial\" OR \"sogunda Guerra Mundial\")",
+      "q": "\"Segunda Guerra Mundial\" OR \"sogunda Guerra Mundial\"",
       "to": "1945-12-31"
     }
   },
@@ -4467,40 +4681,43 @@
     }
   },
   {
-    "aggregate": "q=%28%D0%A1%D0%BE%D0%BB%D1%83%D0%BD%D1%81%D0%BA%D0%B8+OR+%D1%81%D0%BE%D0%BB%D1%83%D0%BD%D1%81%D0%BA%D0%BF%29+%D1%84%D1%80%D0%BE%D0%BD%D1%82+OR+%28%D0%A1%D0%BE%D0%BB%D1%83%D0%BD+OR+%D1%81%D0%BE%D0%BB%D1%83%D0%B8+OR+%D1%81%D0%BE%D0%BB%D1%83%D0%BF%29&from=1916-01-01&to=1918-12-31&bucket=month&lang=srp",
+    "aggregate": "q=%D0%A1%D0%BE%D0%BB%D1%83%D0%BD%D1%81%D0%BA%D0%B8+%D1%84%D1%80%D0%BE%D0%BD%D1%82+OR+%D0%A1%D0%BE%D0%BB%D1%83%D0%BD+OR+%D1%81%D0%BE%D0%BB%D1%83%D0%BF+OR+%D1%81%D0%BE%D0%BB%D1%83%D0%B8&from=1916-01-01&to=1918-12-31&bucket=month&lang=srp",
     "blurb": "Serbian forces regrouped on the Allied Macedonian (Salonika) front after the 1915 retreat.",
     "era": "1900-1929",
     "id": "salonika-front-serbian",
+    "legacyQ": "Солунски фронт OR Солун",
     "title": "Salonika front, 1916-1918",
     "view": {
       "bucket": "month",
       "from": "1916-01-01",
       "lang": ["srp"],
-      "q": "(Солунски OR солунскп) фронт OR (Солун OR солуи OR солуп)",
+      "q": "Солунски фронт OR Солун OR солуп OR солуи",
       "to": "1918-12-31"
     }
   },
   {
-    "aggregate": "q=%28%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D0%A1%D0%BB%D0%BE%D0%B2%D0%B5%D0%BD%D0%B0%D1%86%D0%B0%22+OR+%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D1%81%D0%BB%D0%BE%D0%B2%D0%B5%D0%B8%D0%B0%D1%86%D0%B0%22+OR+%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D1%81%D0%BB%D0%BE%D0%B2%D0%B5%D0%BF%D0%B0%D1%86%D0%B0%22%29&from=1918-09-01&to=1919-06-30&bucket=month&lang=srp",
+    "aggregate": "q=%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D0%A1%D0%BB%D0%BE%D0%B2%D0%B5%D0%BD%D0%B0%D1%86%D0%B0%22+OR+%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D1%81%D0%BB%D0%BE%D0%B2%D0%B5%D0%BF%D0%B0%D1%86%D0%B0%22+OR+%22%D0%A1%D1%80%D0%B1%D0%B0%2C+%D0%A5%D1%80%D0%B2%D0%B0%D1%82%D0%B0+%D0%B8+%D1%81%D0%BB%D0%BE%D0%B2%D0%B5%D0%B8%D0%B0%D1%86%D0%B0%22&from=1918-09-01&to=1919-06-30&bucket=month&lang=srp",
     "blurb": "The Kingdom of Serbs, Croats and Slovenes was proclaimed on 1 December 1918.",
     "era": "1900-1929",
     "id": "kingdom-sch-1918-serbian",
+    "legacyQ": "\"Срба, Хрвата и Словенаца\"",
     "title": "Kingdom of Serbs, Croats, Sloven",
     "view": {
       "bucket": "month",
       "from": "1918-09-01",
       "lang": ["srp"],
-      "q": "(\"Срба, Хрвата и Словенаца\" OR \"Срба, Хрвата и словеиаца\" OR \"Срба, Хрвата и словепаца\")",
+      "q": "\"Срба, Хрвата и Словенаца\" OR \"Срба, Хрвата и словепаца\" OR \"Срба, Хрвата и словеиаца\"",
       "to": "1919-06-30"
     }
   },
   {
-    "aggregate": "q=%28%D0%A0%D0%B0%D0%B4%D0%B8%D1%9B+OR+%D1%80%D0%B0%D0%B4%D0%BD%D1%9B%29&mode=phrase&from=1928-06-01&to=1928-09-30&bucket=week&lang=srp",
+    "aggregate": "q=%D0%A0%D0%B0%D0%B4%D0%B8%D1%9B+OR+%D1%80%D0%B0%D0%B4%D0%BD%D1%9B&from=1928-06-01&to=1928-09-30&bucket=week&lang=srp",
     "blurb": "Croatian leader Stjepan Radić was shot in the Belgrade parliament in June 1928.",
     "era": "1900-1929",
     "id": "radic-shooting-serbian",
+    "legacyQ": "Радић",
     "title": "Stjepan Radić shot, 1928",
-    "view": { "bucket": "week", "from": "1928-06-01", "lang": ["srp"], "q": "(Радић OR раднћ)", "to": "1928-09-30" }
+    "view": { "bucket": "week", "from": "1928-06-01", "lang": ["srp"], "q": "Радић OR раднћ", "to": "1928-09-30" }
   },
   {
     "aggregate": "q=%D0%9C%D0%B0%D1%80%D1%81%D0%B5%D1%98&mode=phrase&from=1934-09-01&to=1935-03-31&bucket=week&lang=srp",
@@ -4511,68 +4728,76 @@
     "view": { "bucket": "week", "from": "1934-09-01", "lang": ["srp"], "q": "Марсеј", "to": "1935-03-31" }
   },
   {
-    "aggregate": "q=%28%D0%A1%D0%B8%D0%BC%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D1%81%D0%B8%D0%BC%D0%BE%D0%B2%D0%BD%D1%9B+OR+%D1%81%D0%BD%D0%BC%D0%BE%D0%B2%D0%B8%D1%9B%29&mode=phrase&from=1941-03-01&to=1941-05-31&bucket=week&lang=srp",
+    "aggregate": "q=%D0%A1%D0%B8%D0%BC%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D1%81%D0%B8%D0%BC%D0%BE%D0%B2%D0%BD%D1%9B+OR+%D1%81%D0%BD%D0%BC%D0%BE%D0%B2%D0%B8%D1%9B&from=1941-03-01&to=1941-05-31&bucket=week&lang=srp",
     "blurb": "General Dušan Simović's officers overthrew the regency after Yugoslavia joined the Axis.",
     "era": "1929-1945",
     "id": "simovic-coup-serbian",
+    "legacyQ": "Симовић",
     "title": "Yugoslav coup, March 1941",
-    "view": { "bucket": "week", "from": "1941-03-01", "lang": ["srp"], "q": "(Симовић OR симовнћ OR снмовић)", "to": "1941-05-31" }
+    "view": { "bucket": "week", "from": "1941-03-01", "lang": ["srp"], "q": "Симовић OR симовнћ OR снмовић", "to": "1941-05-31" }
   },
   {
-    "aggregate": "q=%28%D0%9F%D0%B5%D1%80%D0%BB+OR+%D0%BF%D1%81%D1%80%D0%BB%29+%D0%A5%D0%B0%D1%80%D0%B1%D0%BE%D1%80&mode=phrase&from=1941-12-01&to=1942-02-28&bucket=week&lang=srp",
+    "aggregate": "q=%22%D0%9F%D0%B5%D1%80%D0%BB+%D0%A5%D0%B0%D1%80%D0%B1%D0%BE%D1%80%22+OR+%22%D0%BF%D1%81%D1%80%D0%BB+%D0%A5%D0%B0%D1%80%D0%B1%D0%BE%D1%80%22&from=1941-12-01&to=1942-02-28&bucket=week&lang=srp",
     "blurb": "Japan attacked the US naval base at Pearl Harbor on 7 December 1941; Serbian coverage.",
     "era": "1929-1945",
     "id": "pearl-harbor-serbian",
+    "legacyQ": "Перл Харбор",
     "title": "Pearl Harbor, 1941",
-    "view": { "bucket": "week", "from": "1941-12-01", "lang": ["srp"], "q": "(Перл OR псрл) Харбор", "to": "1942-02-28" }
+    "view": { "bucket": "week", "from": "1941-12-01", "lang": ["srp"], "q": "\"Перл Харбор\" OR \"псрл Харбор\"", "to": "1942-02-28" }
   },
   {
-    "aggregate": "q=%D0%94%D1%80%D0%B0%D0%B6%D0%B0+%28%D0%9C%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%B8%D1%85%D0%B0%D0%BD%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%BD%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B%29&mode=phrase&from=1941-01-01&to=1942-12-31&bucket=month&lang=srp",
+    "aggregate": "q=%22%D0%94%D1%80%D0%B0%D0%B6%D0%B0+%D0%9C%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B%22+OR+%22%D0%94%D1%80%D0%B0%D0%B6%D0%B0+%D0%BC%D0%B8%D1%85%D0%B0%D0%BD%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B%22+OR+%22%D0%94%D1%80%D0%B0%D0%B6%D0%B0+%D0%BC%D0%BD%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B%22&from=1941-01-01&to=1942-12-31&bucket=month&lang=srp",
     "blurb": "Colonel Draža Mihailović led the Chetnik resistance in occupied Yugoslavia from 1941.",
     "era": "1929-1945",
     "id": "mihailovic-chetniks-1941-serbian",
+    "legacyQ": "Дража Михаиловић",
     "title": "Draža Mihailović, 1941-1942",
-    "view": { "bucket": "month", "from": "1941-01-01", "lang": ["srp"], "q": "Дража (Михаиловић OR миханловић OR мнхаиловић)", "to": "1942-12-31" }
+    "view": { "bucket": "month", "from": "1941-01-01", "lang": ["srp"], "q": "\"Дража Михаиловић\" OR \"Дража миханловић\" OR \"Дража мнхаиловић\"", "to": "1942-12-31" }
   },
   {
-    "aggregate": "q=%28%D0%A2%D0%B8%D1%82%D0%BE+OR+%D1%82%D0%BD%D1%82%D0%BE+OR+%D1%82%D0%BF%D1%82%D0%BE%29&mode=phrase&from=1943-01-01&to=1946-12-31&bucket=month&lang=srp",
+    "aggregate": "q=%D0%A2%D0%B8%D1%82%D0%BE+OR+%D1%82%D0%BD%D1%82%D0%BE+OR+%D1%82%D0%BF%D1%82%D0%BE&from=1943-01-01&to=1946-12-31&bucket=month&lang=srp",
     "blurb": "Tito's Partisans gained Allied backing and took power in Yugoslavia in 1945.",
     "era": "1929-1945",
     "id": "tito-partisans-serbian",
+    "legacyQ": "Тито",
     "title": "Tito and the Partisans, 1943-46",
-    "view": { "bucket": "month", "from": "1943-01-01", "lang": ["srp"], "q": "(Тито OR тнто OR тпто)", "to": "1946-12-31" }
+    "view": { "bucket": "month", "from": "1943-01-01", "lang": ["srp"], "q": "Тито OR тнто OR тпто", "to": "1946-12-31" }
   },
   {
-    "aggregate": "q=%28%D0%9C%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%BD%D1%9B+OR+%D0%BC%D0%B8%D1%85%D0%B0%D0%BD%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%BD%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B%29&mode=phrase&from=1946-03-01&to=1946-08-31&bucket=week&lang=srp",
+    "aggregate": "q=%D0%9C%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%B8%D1%85%D0%B0%D0%BD%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%BD%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%B8%D1%9B+OR+%D0%BC%D0%B8%D1%85%D0%B0%D0%B8%D0%BB%D0%BE%D0%B2%D0%BD%D1%9B&from=1946-03-01&to=1946-08-31&bucket=week&lang=srp",
     "blurb": "Draža Mihailović was tried in Belgrade in 1946 and executed in July.",
     "era": "1945-1963",
     "id": "mihailovic-trial-serbian",
+    "legacyQ": "Михаиловић",
     "title": "Mihailović trial, 1946",
-    "view": { "bucket": "week", "from": "1946-03-01", "lang": ["srp"], "q": "(Михаиловић OR михаиловнћ OR миханловић OR мнхаиловић)", "to": "1946-08-31" }
+    "view": { "bucket": "week", "from": "1946-03-01", "lang": ["srp"], "q": "Михаиловић OR миханловић OR мнхаиловић OR михаиловнћ", "to": "1946-08-31" }
   },
   {
-    "aggregate": "q=%28%D0%A2%D1%80%D1%81%D1%82+OR+%D1%82%D1%80%D1%81%D0%B3%29&mode=phrase&from=1953-01-01&to=1954-12-31&bucket=month&lang=srp",
+    "aggregate": "q=%D0%A2%D1%80%D1%81%D1%82+OR+%D1%82%D1%80%D1%81%D0%B3&from=1953-01-01&to=1954-12-31&bucket=month&lang=srp",
     "blurb": "Italy and Yugoslavia contested Trieste until the October 1954 London memorandum.",
     "era": "1945-1963",
     "id": "trieste-dispute-serbian",
+    "legacyQ": "Трст",
     "title": "Trieste dispute, 1953-1954",
-    "view": { "bucket": "month", "from": "1953-01-01", "lang": ["srp"], "q": "(Трст OR трсг)", "to": "1954-12-31" }
+    "view": { "bucket": "month", "from": "1953-01-01", "lang": ["srp"], "q": "Трст OR трсг", "to": "1954-12-31" }
   },
   {
-    "aggregate": "q=%28%D0%A2%D0%B5%D1%81%D0%BB%D0%B0+OR+%D1%82%D0%B5%D1%81%D0%BB%D0%B8+OR+%D1%82%D1%81%D1%81%D0%BB%D0%B0%29&mode=phrase&from=1943-01-01&to=1943-03-31&bucket=week&lang=srp",
+    "aggregate": "q=%D0%A2%D0%B5%D1%81%D0%BB%D0%B0+OR+%D1%82%D0%B5%D1%81%D0%BB%D0%B8+OR+%D1%82%D1%81%D1%81%D0%BB%D0%B0&from=1943-01-01&to=1943-03-31&bucket=week&lang=srp",
     "blurb": "Serbian-American inventor Nikola Tesla died in New York on 7 January 1943.",
     "era": "1929-1945",
     "id": "tesla-death-serbian",
+    "legacyQ": "Тесла",
     "title": "Nikola Tesla dies, 1943",
-    "view": { "bucket": "week", "from": "1943-01-01", "lang": ["srp"], "q": "(Тесла OR тесли OR тссла)", "to": "1943-03-31" }
+    "view": { "bucket": "week", "from": "1943-01-01", "lang": ["srp"], "q": "Тесла OR тесли OR тссла", "to": "1943-03-31" }
   },
   {
-    "aggregate": "q=%28%D0%9F%D1%83%D0%BF%D0%B8%D0%BD+OR+%D0%BF%D1%83%D0%BF%D0%B8%D0%B8%29&mode=phrase&from=1935-03-01&to=1935-06-30&bucket=week&lang=srp",
+    "aggregate": "q=%D0%9F%D1%83%D0%BF%D0%B8%D0%BD+OR+%D0%BF%D1%83%D0%BF%D0%B8%D0%B8&from=1935-03-01&to=1935-06-30&bucket=week&lang=srp",
     "blurb": "Serbian-American physicist Michael Pupin died on 12 March 1935.",
     "era": "1929-1945",
     "id": "pupin-death-serbian",
+    "legacyQ": "Пупин",
     "title": "Mihajlo Pupin dies, 1935",
-    "view": { "bucket": "week", "from": "1935-03-01", "lang": ["srp"], "q": "(Пупин OR пупии)", "to": "1935-06-30" }
+    "view": { "bucket": "week", "from": "1935-03-01", "lang": ["srp"], "q": "Пупин OR пупии", "to": "1935-06-30" }
   },
   {
     "aggregate": "q=%22John+Ericsson%22&from=1889-03-01&to=1889-06-30&bucket=week&lang=swe",

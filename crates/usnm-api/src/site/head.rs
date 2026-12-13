@@ -61,11 +61,17 @@ impl Head {
 }
 
 /// The example searches by legacy search path, so `"Mexican war"` and
-/// `/search/mexican-war` retain the same title.
+/// `/search/mexican-war` retain the same title. An example's `legacyQ`, its
+/// query before OCR misreadings were added, keeps its old links too.
 static EXAMPLES: LazyLock<HashMap<String, &'static Example>> = LazyLock::new(|| {
     examples()
         .iter()
-        .filter_map(|example| Some((search_path(example.view.get("q")?.as_str()?), example)))
+        .flat_map(|example| {
+            let q = example.view.get("q").and_then(|q| q.as_str());
+            q.into_iter()
+                .chain(example.legacy_q.as_deref())
+                .map(move |q| (search_path(q), example))
+        })
         .collect()
 });
 
@@ -494,6 +500,7 @@ mod tests {
             blurb: krieg.blurb.clone(),
             view,
             era: krieg.era.clone(),
+            legacy_q: None,
         };
         let title = example_title(&bad);
         assert_eq!(title, "Some topic · US News Map");
@@ -515,7 +522,7 @@ mod tests {
         );
         assert_eq!(
             for_page(&path, "lang=fre").unwrap().title,
-            "Newspaper coverage of krieg · US News Map"
+            "Newspaper coverage of Krieg OR krleg OR krteg · US News Map"
         );
     }
 
