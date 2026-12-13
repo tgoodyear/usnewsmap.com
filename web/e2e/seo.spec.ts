@@ -18,6 +18,10 @@ test.afterEach(async ({ page }) => {
 const SITE = "https://usnewsmap.com";
 const withApi = !!process.env.PW_BASE_URL;
 const PUBLIC = fileURLToPath(new URL("../public/", import.meta.url));
+// The blog's posts, which the sitemap lists after the fixed pages.
+const blog = JSON.parse(readFileSync(new URL("../src/blog/posts.json", import.meta.url), "utf8")) as {
+  posts: { slug: string }[];
+};
 
 async function content(page: Page, selector: string) {
   return page.locator(selector).getAttribute("content");
@@ -358,7 +362,15 @@ test("sitemap.xml lists canonical static pages and only evaluated search pages",
   expect(res.headers()["content-type"]).toMatch(/xml/);
   const xml = await res.text();
   const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]!);
-  const staticPages = [`${SITE}/`, `${SITE}/privacy`, `${SITE}/datasets`, `${SITE}/credits`];
+  // The blog's index and each post, in posts.json's order, follow the fixed pages.
+  const staticPages = [
+    `${SITE}/`,
+    `${SITE}/privacy`,
+    `${SITE}/datasets`,
+    `${SITE}/credits`,
+    `${SITE}/blog`,
+    ...blog.posts.map((post) => `${SITE}/blog/${post.slug}`),
+  ];
   if (!xml.includes("<lastmod>")) {
     expect(locs, "no-backend fallback cannot verify search eligibility").toEqual(staticPages);
   } else {
@@ -438,7 +450,7 @@ test.describe("what the API tells crawlers", () => {
       expect(res.status(), url).toBe(200);
       expect(res.headers()["x-robots-tag"], url).toBe("noindex");
     }
-    for (const url of ["/", "/datasets", "/credits", "/privacy"]) {
+    for (const url of ["/", "/datasets", "/credits", "/privacy", "/blog", `/blog/${blog.posts[0]!.slug}`]) {
       const page = await request.get(url);
       expect(page.headers()["x-robots-tag"], url).toBeUndefined();
     }

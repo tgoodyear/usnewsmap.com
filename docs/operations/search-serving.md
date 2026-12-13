@@ -59,7 +59,8 @@ legitimate-traffic violations before adding any block rule.
 
 ## Sitemap eligibility
 
-The durable sitemap publishes the four canonical application pages and only
+The durable sitemap publishes the four canonical application pages, the blog's
+index and each post (`blog::paths` in `crates/usnm-api/src/site/blog.rs`), and only
 unfiltered canonical search URLs with both a positive current match count and
 server-rendered sample results. Curated examples and previously promoted searches
 are rechecked against the pinned index; an empty search is omitted, removed from
@@ -73,7 +74,7 @@ Redirect aliases, filtered variants and noncanonical paths are never sitemap
 entries, including when reading older saved generations. Proximity operators use
 literal `~` in canonical paths: Cloudflare normalizes unreserved `%7E` before
 forwarding, so re-encoding it would cause a permanent self-redirect. The web
-builder's no-backend fallback sitemap lists static pages only, not unverified
+builder's no-backend fallback sitemap lists static and blog pages only, not unverified
 search examples.
 
 When verifying a release, fetch **every** sitemap URL without following redirects:
