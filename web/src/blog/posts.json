@@ -2,9 +2,9 @@
   "posts": [
     {
       "date": "2026-12-13",
-      "description": "First weekly update: the search index from its first version to now, volunteer computing and four recent OCR tests and changes.",
-      "slug": "2026-12-13-weekly-update",
-      "title": "Weekly update: the index at 23.8 million pages"
+      "description": "First update in a series: the search index from its first version to now, volunteer computing and four recent OCR tests and changes.",
+      "slug": "2026-12-13-update",
+      "title": "Update: the index at 23.8 million pages"
     }
   ]
 }

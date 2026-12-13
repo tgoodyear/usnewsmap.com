@@ -59,8 +59,8 @@ export default function BlogPage({ post }: { post: Post | null }) {
         <main className="privacy">
           <h1>Blog</h1>
           <p>
-            Each week: what changed in reading the newspaper scans again, in the volunteer computing project that does
-            much of that reading, and in what a search finds.
+            What changed in reading the newspaper scans again, in the volunteer computing project that does much of that
+            reading, and in what a search finds.
           </p>
           <ul className="blog-list">
             {POSTS.map((entry) => (

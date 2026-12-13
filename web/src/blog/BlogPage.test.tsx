@@ -50,7 +50,7 @@ describe("BlogPage", () => {
   it("lists every post with a link and its date", () => {
     render(<BlogPage post={null} />);
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("Blog");
-    expect(document.title).toBe("Blog: weekly search and OCR updates · US News Map");
+    expect(document.title).toBe("Blog: search and OCR updates · US News Map");
     for (const post of POSTS) {
       expect(screen.getByRole("link", { name: post.title })).toHaveProperty("pathname", postPath(post));
       expect(screen.getByText(longDate(post.date))).toBeTruthy();
@@ -58,7 +58,7 @@ describe("BlogPage", () => {
   });
 
   it("shows a post under its title, with its charts' values as text", async () => {
-    const post = postForPath("/blog/2026-12-13-weekly-update")!;
+    const post = postForPath("/blog/2026-12-13-update")!;
     render(<BlogPage post={post} />);
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(post.title);
     expect(document.title).toBe(`${post.title} · US News Map`);

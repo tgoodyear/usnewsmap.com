@@ -11,11 +11,11 @@ const withApi = !!process.env.PW_BASE_URL;
 
 test("the blog lists its posts and opens one with its charts", async ({ page }) => {
   await page.goto("/blog");
-  await expect(page).toHaveTitle("Blog: weekly search and OCR updates · US News Map");
+  await expect(page).toHaveTitle("Blog: search and OCR updates · US News Map");
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Blog");
-  await page.getByRole("link", { name: "Weekly update: the index at 23.8 million pages" }).click();
-  await expect(page).toHaveURL(/\/blog\/2026-12-13-weekly-update$/);
-  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Weekly update: the index at 23.8 million pages");
+  await page.getByRole("link", { name: "Update: the index at 23.8 million pages" }).click();
+  await expect(page).toHaveURL(/\/blog\/2026-12-13-update$/);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Update: the index at 23.8 million pages");
   await expect(page.getByRole("heading", { level: 2, name: "Volunteer computing" })).toBeVisible();
   const chart = page.locator("figure", { hasText: "Pages in the index on five dates in 2026" });
   await expect(chart.getByText("2.75M")).toBeVisible();
@@ -57,7 +57,7 @@ test("the API serves each blog page with its own head, and no page for an unknow
   test.skip(!withApi, "the API writes each page's head and status");
   const index = await request.get("/blog");
   expect(index.status()).toBe(200);
-  expect(await index.text()).toContain("<title>Blog: weekly search and OCR updates · US News Map</title>");
+  expect(await index.text()).toContain("<title>Blog: search and OCR updates · US News Map</title>");
   // Every post in the list, so a new one is checked as it is added.
   expect(POSTS.length).toBeGreaterThan(0);
   for (const { description, slug, title } of POSTS) {

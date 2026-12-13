@@ -122,7 +122,7 @@ export const TITLES: Record<Page, string> = {
   datasets: "Dataset details and index status · US News Map",
   privacy: "Privacy and data handling · US News Map",
   credits: "OCR engine and model credits · US News Map",
-  blog: "Blog: weekly search and OCR updates · US News Map",
+  blog: "Blog: search and OCR updates · US News Map",
   page: "Newspaper page · US News Map",
   "not-found": "Page not found · US News Map",
 };

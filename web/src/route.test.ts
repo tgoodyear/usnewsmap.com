@@ -18,8 +18,8 @@ describe("pageFor", () => {
     expect(pageFor("/privacy/")).toBe("privacy");
     expect(pageFor("/blog")).toBe("blog");
     expect(pageFor("/blog/")).toBe("blog");
-    expect(pageFor("/blog/2026-12-13-weekly-update")).toBe("blog");
-    expect(pageFor("/blog/2026-12-13-weekly-update/")).toBe("blog");
+    expect(pageFor("/blog/2026-12-13-update")).toBe("blog");
+    expect(pageFor("/blog/2026-12-13-update/")).toBe("blog");
     expect(pageFor("/search/gold")).toBe("search");
     expect(pageFor("/examples/whigs")).toBe("search");
     expect(pageFor("/examples/whigs/")).toBe("search");
@@ -65,7 +65,7 @@ describe("pageFor", () => {
       "/privacy/x",
       "/credits/x",
       "/blog/no-such-post",
-      "/blog/2026-12-13-weekly-update/x",
+      "/blog/2026-12-13-update/x",
       "/blogs",
       "/examples/",
       "/examples/missing-example",

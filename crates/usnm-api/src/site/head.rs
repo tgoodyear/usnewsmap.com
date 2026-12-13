@@ -36,8 +36,8 @@ const CREDITS: (&str, &str) = (
 );
 
 const BLOG: (&str, &str) = (
-    "Blog: weekly search and OCR updates · US News Map",
-    "Weekly updates from US News Map on reading newspaper scans again, the volunteer computing \
+    "Blog: search and OCR updates · US News Map",
+    "Updates from US News Map on reading newspaper scans again, the volunteer computing \
      project that does much of it, and what a search finds.",
 );
 

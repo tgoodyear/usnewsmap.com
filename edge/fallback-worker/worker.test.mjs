@@ -519,7 +519,7 @@ test("blog paths get the cached shell; other shapes under /blog do not", async (
     })]);
     assert.equal(stored.size, 1);
     // The Worker has no post list: any slug of a post's shape is served the shell.
-    for (const path of ["/blog", "/blog/", "/blog/2026-12-13-weekly-update", "/blog/2026-12-13-weekly-update/", "/blog/no-such-post"]) {
+    for (const path of ["/blog", "/blog/", "/blog/2026-12-13-update", "/blog/2026-12-13-update/", "/blog/no-such-post"]) {
       // HEAD: Node has no HTMLRewriter for a GET's banner.
       const request = new Request(`${SITE}${path}`, { method: "HEAD", headers: { accept: "text/html" } });
       const { response } = await run(request, env, [text(530)]);
