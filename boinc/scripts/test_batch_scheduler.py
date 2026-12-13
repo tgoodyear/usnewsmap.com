@@ -5115,6 +5115,130 @@ class RenewFake(QueueFake):
                 "failed": []}
 
 
+class RetireFake(QueueFake):
+    """The retire-settled step (stale-claim design, 13 Dec 2026): what it was asked, and its
+    summary. `refuse` names doc ids the step refuses; `fail` makes the step raise."""
+
+    def __init__(self, waiting):
+        super().__init__(waiting)
+        self.retirements = []
+        self.refuse = set()
+        self.fail = None
+
+    def retire_settled(self, claims, confirm):
+        self.actions.append(("retire-settled", len(claims), confirm))
+        self.retirements.append((list(claims), confirm))
+        if self.fail:
+            raise self.fail
+        done = "retired" if confirm else "retirable"
+        return {"schema_version": 1, "nonce": "n", "confirm": confirm,
+                "settled": [{"doc_id": doc, "message_sha256": sha, "job": job, "done": done}
+                            for doc, sha, job in claims if doc not in self.refuse],
+                "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": "queued again"}
+                            for doc, sha, job in claims if doc in self.refuse]}
+
+
+class RetireSettledTests(unittest.TestCase):
+    """Stale-claim design (13 Dec 2026): a published page's claim is retired once its import
+    settled it, so the page's newer message is taken as new work, not a conflict."""
+
+    def setUp(self):
+        self.config = queue_config()
+        self.state = {}
+        self.fake = RetireFake([])
+        self.page = message(1)["page"]
+        self.journals = {self.page: record(self.page, 1, "published")}
+
+    def feed(self, mode):
+        if mode is not None:
+            self.config["retire_settled"] = mode
+        return batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
+
+    def newer(self):
+        item = message(1)
+        item["message_sha256"] = "e" * 64
+        return item
+
+    def test_off_by_default_a_newer_message_is_still_a_conflict(self):
+        feed = self.feed(None)
+        feed.record([message(1)], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(self.fake.retirements, [])
+
+    def test_a_dry_run_asks_without_confirming_and_keeps_the_conflict(self):
+        feed = self.feed("dry-run")
+        feed.record([message(1)], 1, now=NOW)
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.retirements,
+                         [([(message(1)["doc_id"], message(1)["message_sha256"], "1".zfill(64))], False)])
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+        self.assertNotIn("retired_claims", self.state)
+        # The sweep doesn't ask again within a day.
+        feed.retire_sweep(self.journals, NOW + 60)
+        self.assertEqual(len(self.fake.retirements), 1)
+        feed.retire_sweep(self.journals, NOW + batch.RETIRE_RECHECK_SECS)
+        self.assertEqual(len(self.fake.retirements), 2)
+
+    def test_a_confirmed_retirement_takes_the_newer_message_as_new_work(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        claim = self.state["claims"][self.page]
+        self.assertEqual(claim["message"], "e" * 64)
+        self.assertEqual(self.state["retired_claims"]["1".zfill(64)],
+                         {"page": self.page, "message": message(1)["message_sha256"], "newer": "e" * 64, "at": NOW})
+        # owned_records passes the retired journal over, so the page is exported again.
+        self.assertTrue(batch.retired_record(self.journals[self.page], self.state["retired_claims"]))
+        self.assertFalse(batch.retired_record(record(self.page, 1, "submitted"), self.state["retired_claims"]))
+        self.assertFalse(batch.retired_record(record(self.page, 2, "published"), self.state["retired_claims"]))
+
+    def test_the_sweep_retires_ahead_so_a_newer_message_needs_no_step(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(self.state["claims"][self.page]["retired"], "1".zfill(64))
+        feed.retire_sweep(self.journals, NOW)
+        self.assertEqual(len(self.fake.retirements), 1)
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.retirements), 1)
+        self.assertEqual(self.state["claims"][self.page]["message"], "e" * 64)
+
+    def test_a_refused_retirement_stays_a_conflict(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        self.fake.refuse = {message(1)["doc_id"]}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
+
+    def test_an_unpublished_journal_is_not_asked_about(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.retire_sweep({self.page: record(self.page, 1, "submitted")}, NOW)
+        self.assertEqual(self.fake.retirements, [])
+
+    def test_a_failed_sweep_is_logged_and_does_not_fail_the_tick(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        self.fake.fail = RuntimeError("step failed")
+        feed.retire_sweep(self.journals, NOW)
+        self.assertNotIn("retired", self.state["claims"][self.page])
+
+    def test_the_config_mode_is_checked(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent.resolve()) as tmp:
+            path = Path(tmp) / "config.json"
+            good = {k: v for k, v in self.config.items() if k != "pages"}
+            for mode in ("off", "dry-run", "confirm"):
+                path.write_text(json.dumps({**good, "retire_settled": mode}))
+                self.assertEqual(batch.load_config(path)["retire_settled"], mode)
+            path.write_text(json.dumps({**good, "retire_settled": "yes"}))
+            with self.assertRaisesRegex(ValueError, "retire_settled"):
+                batch.load_config(path)
+
+
 class ClaimLeaseRenewalTests(unittest.TestCase):
     """#2146: a plan renews, each tick, the leases of the claims it still holds, so a held
     page never comes back to the queue for another plan to claim."""

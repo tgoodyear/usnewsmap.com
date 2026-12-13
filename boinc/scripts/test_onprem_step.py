@@ -837,6 +837,20 @@ class OnpremStep(unittest.TestCase):
                 done = self.run_step(ssh=renew + extra + " --what-if")
                 self.assertNotEqual(done.returncode, 0)
 
+    def test_handoff_retire_settled_takes_its_own_inputs_and_the_runners_scope(self):
+        self.write_handoff_env()
+        step = ("usnm-boinc-step --env prod --target handoff --step retire-settled --var HANDOFF_RETIRE=a_b:" +
+                "d" * 64 + ":" + "e" * 64 + " --var RETIRE_NONCE=abcdefgh12 --var RETIRE_CONFIRM=1 --wait-mins 30")
+        done = self.run_step(ssh=step + " --var PLAN_SCOPE=queue-feed-13 --what-if")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = [line.strip() for line in done.stdout.splitlines()]
+        self.assertIn("HANDOFF_STEP=retire-settled", lines)
+        self.assertIn("BATCH_SCOPE=queue-feed-13", lines)
+        for extra in (" --var BATCH_SCOPE=other", " --var HANDOFF_RENEW=a_b", " --var LOCK_HOLDER=x"):
+            with self.subTest(extra=extra):
+                done = self.run_step(ssh=step + extra + " --what-if")
+                self.assertNotEqual(done.returncode, 0)
+
     def test_handoff_superseding_dead_letter_is_the_operators_only(self):
         # #1417: root on the host may settle a page claimed again after its dead letter; the
         # controller's key may not.

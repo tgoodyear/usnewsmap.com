@@ -1688,6 +1688,45 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, bad)
         self.assertEqual(self.calls(), [])
 
+    RETIRE_STUB = (
+        'if [ "$1 $2" = "claim retire-settled" ]; then\n'
+        '  for ((i = 1; i <= $#; i++)); do [ "${!i}" = --summary ] && j=$((i + 1)) && echo "{}" > "${!j}"; done\n'
+        'fi'
+    )
+
+    def test_handoff_retire_settled_is_a_dry_run_unless_confirmed(self):
+        # Stale-claim design (13 Dec 2026): the summary goes under the plan's own reports.
+        self.stub(self.RETIRE_STUB)
+        sha, job = "a" * 64, "b" * 64
+        claims = f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", BATCH_SCOPE="queue-feed-13",
+                         HANDOFF_RETIRE=claims)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(calls[0].startswith("claim retire-settled "), calls[0])
+        self.assertIn(f"--claim {claims}", calls[0])
+        self.assertNotIn("--confirm", calls[0])
+        self.assertIn("--prefix scheduler/plans/queue-feed-13", calls[1])
+        os.remove(self.log)
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertIn("--confirm", calls[0])
+        self.assertTrue(calls[1].endswith("--prefix scheduler"), calls[1])
+
+    def test_handoff_retire_settled_refuses_bad_settings(self):
+        sha, job = "a" * 64, "b" * 64
+        base = dict(RETIRE_NONCE="abcdefgh12", HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}")
+        for bad in (dict(RETIRE_NONCE="short"), dict(HANDOFF_RETIRE=""),
+                    dict(HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}"),
+                    dict(HANDOFF_RETIRE=f"../x:{sha}:{job}"), dict(RETIRE_CONFIRM="yes"),
+                    dict(HANDOFF_RETIRE=",".join([f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"] * 101)),
+                    dict(BATCH_SCOPE="Bad_Scope")):
+            r = self.handoff("retire-settled", **{**base, **bad})
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertEqual(self.calls(), [])
+
     def test_handoff_collect_deletes_the_queue_message_after_the_journal_is_written_back(self):
         job = "a" * 64
         self.stub(

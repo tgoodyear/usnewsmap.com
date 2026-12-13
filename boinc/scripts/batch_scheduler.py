@@ -541,7 +541,7 @@ def load_config(path):
         return _load_surya_config(config)
     queue = config.get("source") == "queue"
     required = QUEUE_FIELDS if queue else PAGES_FIELDS
-    optional = OPTIONAL_FIELDS | ({"claim_languages"} if queue else set())
+    optional = OPTIONAL_FIELDS | ({"claim_languages", "retire_settled"} if queue else set())
     require(required <= set(config) <= (required | optional) and config["schema_version"] == 1,
             "invalid config fields/version")
     for key, pattern in (
@@ -635,6 +635,9 @@ def load_config(path):
             isinstance(languages, list) and languages and len(set(languages)) == len(languages)
             and all(isinstance(l, str) and re.fullmatch(r"[a-z]{3}", l) for l in languages)),
             "claim_languages is a non-empty list of three-letter codes")
+        # Optional: retire settled claims (stale-claim design, 13 Dec 2026). Off unless set.
+        require(config.get("retire_settled", "off") in RETIRE_MODES,
+                "retire_settled is off, dry-run or confirm")
         config["pages"] = []
         return config
     for key, pattern in (("batch", r"[a-z]{2,10}_[A-Za-z0-9_]+"),):
@@ -972,6 +975,12 @@ EXPORT_TOGETHER_BATCHES = 250
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# A queue-fed plan's `retire_settled` (stale-claim design, 13 Dec 2026): `off` (the default)
+# leaves settled claims as they were; `dry-run` runs the retire-settled step without its
+# confirmation, which only reports; `confirm` writes the receipts and takes the newer messages.
+RETIRE_MODES = ("off", "dry-run", "confirm")
+# A claim the dry run found retirable, or refused, isn't asked about again for this long.
+RETIRE_RECHECK_SECS = 86400
 # Claim and export steps take up to WIDE_STEP_IDS (29 Nov 2026): each execution costs its ssh,
 # podman and start-up (15-20 s) whatever it takes, and these two dominate a tick's steps. The
 # hand-off job and usnm-boinc accept as many (claim's CLAIM_MAX, export's HANDOFF_PAGES/SCANS/
@@ -1027,7 +1036,7 @@ JOURNAL_LIST_DELIMITER = "t"
 # Every journal name must reach the listing as a blob, never inside a prefix.
 assert not set(JOURNAL_LIST_DELIMITER) & set("0123456789abcdef/record.json")
 
-ONPREM_HANDOFF = {"claim": ("claim", "renew", "release", "dead-letter"), "collect": ("collect",),
+ONPREM_HANDOFF = {"claim": ("claim", "renew", "retire-settled", "release", "dead-letter"), "collect": ("collect",),
                   "export": ("export",)}
 # The local expiring lock (--local-lock, #1367): the BOINC host holds the record, the controller
 # renews it every LOCK_HEARTBEAT_SECS, and a record unrenewed for LOCK_TTL_SECS is free.
@@ -2460,6 +2469,28 @@ class Transport:
             summary["step_failed"] = str(failure)
         return summary
 
+    @timed("retire-settled")
+    def retire_settled(self, claims, confirm):
+        """Retire settled claims (stale-claim design, 13 Dec 2026), at most STEP_IDS: `claims`
+        are (doc id, message sha256, job id). One hand-off retire-settled step, a dry run unless
+        `confirm`; returns its summary, which lists each claim as retirable, retired or
+        already_retired (`settled`) or `refused`, with why. A failed step raises."""
+        require(0 < len(claims) <= STEP_IDS, "retire-settled takes 1 to STEP_IDS claims a step")
+        nonce = uuid.uuid4().hex
+        variables = {"HANDOFF_RETIRE": ",".join(f"{doc}:{message}:{job}" for doc, message, job in claims),
+                     "RETIRE_NONCE": nonce}
+        if confirm:
+            variables["RETIRE_CONFIRM"] = "1"
+        self.step("handoff", "retire-settled", **variables)
+        scoped = bool(self.plan_scope and "retire-settled" in self.onprem_steps and self.config.get("step_command"))
+        name = (f"scheduler/plans/{self.config['plan']}/retire-settled.json" if scoped
+                else "scheduler/retire-settled.json")
+        summary = self.blob(name)
+        require(isinstance(summary, dict) and summary.get("schema_version") == 1
+                and summary.get("nonce") == nonce and summary.get("confirm") is bool(confirm),
+                "stale/concurrent retire-settled summary")
+        return summary
+
     @timed("dead-letter")
     def dead_letter(self, job_ids):
         """Pages whose workunit failed for good go to ocr-deadletter (#1154), each dead letter
@@ -2709,7 +2740,17 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
-def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
+def retired_record(record, retired):
+    """Whether `record` is a published journal whose claim was retired (QueueFeed.retire_claims):
+    the state's `retired_claims` names its job for its page. Its page's newer message is new
+    work, so the journal no longer stands for the page."""
+    entry = (retired or {}).get(record["job"]["id"])
+    return (isinstance(entry, dict) and record["stage"] == "published"
+            and entry.get("page") == record["job"]["message"]["page"])
+
+
+def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
+                  retired=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
     dead-lettered root give way to the root an operator's deadline retry exported.
@@ -2726,7 +2767,9 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
     passes is an abandoned reservation this plan supersedes (`abandoned_reservation`), so a page
     whose every other journal passes it is no conflict and stays this plan's. `superseded`, a
-    dict, gets page -> [{"plan", "job"}] of the journals superseded."""
+    dict, gets page -> [{"plan", "job"}] of the journals superseded. `retired` (the state's
+    `retired_claims`) names this plan's published journals whose claims were retired: they are
+    passed over, so the page's newer claim is exported as new work."""
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
     by_page = {}
@@ -2736,6 +2779,8 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
                 "invalid dispatch journal")
         job = record["job"]
         page = job["message"]["page"]
+        if record["plan"] == config["plan"] and retired_record(record, retired):
+            continue
         if record["plan"] != config["plan"]:
             if page in wanted:
                 require(conflicts is not None,
@@ -3020,6 +3065,7 @@ class QueueFeed:
         require(isinstance(fresh, list) and len(fresh) <= need, "claimed more pages than asked")
         conflict = False
         errors = []
+        settled = []
         for item in fresh:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
@@ -3043,6 +3089,11 @@ class QueueFeed:
                 # others are kept. Their messages are hidden for the lease. Unless an operator
                 # retries the dead-lettered page with another deadline (#1417).
                 if claim["message"] is not None and claim["message"] != self.claims[page].get("message"):
+                    if self.retirable(page, owned):
+                        # Its old claim's job is published: retired below once the ledger says
+                        # the page was imported before this message was queued.
+                        settled.append((page, claim))
+                        continue
                     try:
                         if self.deadline_retry(page, claim, owned):
                             continue
@@ -3060,10 +3111,112 @@ class QueueFeed:
                 conflict = conflict or claim["message"] is None or claim["message"] != self.claims[page].get("message")
                 continue
             self.claims[page] = claim
+        if settled:
+            known = {page for page, _ in settled if self.claims[page].get("retired") == owned[page]["job"]["id"]}
+            asked = [(page, owned[page]) for page, _ in settled if page not in known]
+            try:
+                retired = known | (self.retire_claims(asked, now) if asked else set())
+            except (RuntimeError, ValueError, OSError) as error:
+                errors.append(error)
+                retired = set()
+            for page, claim in settled:
+                if page in retired:
+                    self.take_newer(page, claim, owned[page], now)
+                else:
+                    conflict = True
         self.persist()
         if errors:
             raise_transport_errors(errors)
         require(not conflict, "claimed a page already in this plan with a different message")
+
+    def retire_mode(self):
+        mode = self.config.get("retire_settled", "off")
+        return mode if getattr(self.transport, "retire_settled", None) is not None else "off"
+
+    def retirable(self, page, owned):
+        """Whether the page's claim may be retired: retiring is on, and this plan's journal for
+        it is published, for the claim's own message."""
+        record = (owned or {}).get(page)
+        claim = self.claims.get(page)
+        return (self.retire_mode() != "off" and record is not None and record["stage"] == "published"
+                and claim is not None and isinstance(claim.get("message"), str) and ID.fullmatch(claim["message"])
+                and not claim.get("release") and "source_truncated" not in claim)
+
+    def retire_claims(self, pages, now):
+        """Ask the retire-settled step about `pages` ([(page, its published journal)]) and mark
+        each claim the step retired (`retired`: its job). Returns the pages retired, which is
+        none in a dry run: a dry run only logs and notes when it asked (`retire_checked_at`).
+        A claim the step refused is noted the same way and stays as it was."""
+        confirm = self.retire_mode() == "confirm"
+        retired = set()
+        counts = {}
+        for group in chunks(pages):
+            by_doc = {self.claims[page]["doc_id"]: (page, record) for page, record in group}
+            summary = self.transport.retire_settled(
+                [(self.claims[page]["doc_id"], self.claims[page]["message"], record["job"]["id"])
+                 for page, record in group], confirm)
+            settled, refused = summary.get("settled"), summary.get("refused")
+            require(isinstance(settled, list) and isinstance(refused, list), "invalid retire-settled summary")
+            for entry in settled + refused:
+                require(isinstance(entry, dict) and entry.get("doc_id") in by_doc, "invalid retire-settled summary")
+                page, record = by_doc[entry["doc_id"]]
+                claim = self.claims[page]
+                if entry.get("message_sha256") != claim["message"] or entry.get("job") != record["job"]["id"]:
+                    continue
+                done = entry.get("done")
+                counts[done or "refused"] = counts.get(done or "refused", 0) + 1
+                if confirm and done in ("retired", "already_retired"):
+                    claim["retired"] = record["job"]["id"]
+                    retired.add(page)
+                else:
+                    claim["retire_checked_at"] = int(now)
+        self.persist()
+        try:
+            print(json.dumps({"event": "boinc_batch_retire_settled", "schema_version": 1,
+                              "confirm": confirm, "asked": len(pages), "counts": counts},
+                             sort_keys=True), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+        return retired
+
+    def take_newer(self, page, claim, record, now):
+        """The page's retired claim gives way to the newer one (stale-claim design): the newer
+        message is new work. Its scan is pushed again, and its job exported as a new one; the
+        published journal is passed over from now on (`retired_claims`, owned_records)."""
+        old = self.claims[page]
+        self.claims[page] = claim
+        self.state.setdefault("retired_claims", {})[record["job"]["id"]] = {
+            "page": page, "message": old["message"], "newer": claim["message"], "at": int(now)}
+        try:
+            print(json.dumps({"event": "boinc_batch_claim_retired", "schema_version": 1, "page": page,
+                              "job": record["job"]["id"], "message_sha256": old["message"],
+                              "newer_message_sha256": claim["message"]}, sort_keys=True),
+                  file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def retire_sweep(self, journals, now):
+        """Every tick, retire up to STEP_IDS held claims whose journal here (`journals`: page ->
+        this plan's current journal) is published, so a newer message for one is taken at once.
+        A claim retired already, or checked within RETIRE_RECHECK_SECS, is passed over. A failed
+        step is logged and the tick goes on."""
+        if self.retire_mode() == "off":
+            return
+        due = [page for page, claim in sorted(self.claims.items())
+               if "retired" not in claim and self.retirable(page, journals)
+               and not (type(claim.get("retire_checked_at")) is int
+                        and now < claim["retire_checked_at"] + RETIRE_RECHECK_SECS)][:STEP_IDS]
+        if not due:
+            return
+        try:
+            self.retire_claims([(page, journals[page]) for page in due], now)
+        except (RuntimeError, ValueError, OSError) as error:
+            try:
+                print(json.dumps({"event": "boinc_batch_retire_settled_failed", "schema_version": 1,
+                                  "pages": len(due), "error": str(error)[:500]}, sort_keys=True),
+                      file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                pass
 
     def leased(self, item, now):
         """The lease fields a claim keeps (#2146), from claim pull's summary entry: its
@@ -5547,7 +5700,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         passed = {} if feed else None
         fresh_jobs = fresh.get("jobs") if isinstance(fresh.get("jobs"), dict) else server
         fresh_owned = owned_records(config, fresh_records, state.get("deadline_retries"), passed,
-                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None)
+                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None,
+                                    retired=state.get("retired_claims"))
         stand_down(fresh_owned, passed, state, fresh_jobs)
         in_flight = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])
         uncollected, missing = retained_backlog(config, fresh_records, fresh_owned, selected, fresh_pending,
@@ -5695,7 +5849,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         found = {} if feed else None
         taken = {}
         owned = owned_records(config, records, state.get("deadline_retries"), found,
-                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken)
+                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken,
+                              state.get("retired_claims"))
         down = stand_down(owned, found, state, server)
         conflicts.clear()
         conflicts.update(found or {})
@@ -5812,6 +5967,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # This plan's own journal of each page, passed-over pages' included (#2146).
         journals = {**{page: c["own"] for page, c in conflicts.items() if c["own"] is not None}, **owned}
         feed.renew_held(journals, now)
+        feed.retire_sweep(journals, now)
         # A lease renewal just found lost stands its page down before any submit or export.
         owned = own(records)
     held_results(state, held_jobs, now)
@@ -5960,7 +6116,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # what a later summary adds beyond the pages collect already reported.
             conflicting = {} if feed else None
             mine = owned_records(config, found, state.get("deadline_retries"), conflicting,
-                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None)
+                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None,
+                                 retired=state.get("retired_claims"))
             stand_down(mine, conflicting, state, server)
             total = sum(record["stage"] == "published" for record in mine.values()) + sum(
                 bool(conflict["own"]) and conflict["own"]["stage"] == "published"

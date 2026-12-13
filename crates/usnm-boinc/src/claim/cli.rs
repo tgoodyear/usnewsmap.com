@@ -161,6 +161,33 @@ pub enum ClaimCommands {
         #[arg(long)]
         nonce: String,
     },
+    /// Hand-off job: retire settled claims (stale-claim design, 13 Dec 2026): a claim whose
+    /// job is published and whose page the ledger shows imported after the claim's message was
+    /// queued. Without --confirm it is a dry run and writes nothing but the summary; with it,
+    /// each such claim gets a receipt under `claims/retired/`. It never touches the queue.
+    RetireSettled {
+        #[arg(long)]
+        handoff_url: String,
+        /// The lake, for the ledger.
+        #[arg(long)]
+        curated_url: String,
+        /// A settled claim, as `<doc id>:<message sha256>:<job id>`. Repeat, up to 100.
+        #[arg(
+            long = "claim",
+            value_name = "DOC_ID:MESSAGE_SHA256:JOB",
+            required = true
+        )]
+        claims: Vec<String>,
+        /// Write the receipts.
+        #[arg(long)]
+        confirm: bool,
+        /// Where the summary goes.
+        #[arg(long)]
+        summary: PathBuf,
+        /// Echoed in the summary, so a reader can tell this run's from an older one.
+        #[arg(long)]
+        nonce: String,
+    },
     /// Hand-off job: give claimed pages back to the queue, for the nodes.
     Release {
         #[arg(long)]
@@ -518,6 +545,30 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 "{failed} of the claims could not be renewed; the summary names them"
             );
         }
+        ClaimCommands::RetireSettled {
+            handoff_url,
+            curated_url,
+            claims,
+            confirm,
+            summary,
+            nonce,
+        } => {
+            anyhow::ensure!(
+                (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
+                "--nonce is 1 to 64 letters or digits"
+            );
+            anyhow::ensure!(claims.len() <= 100, "retire at most 100 claims a run");
+            let claims = claims
+                .iter()
+                .map(|c| parse_retire_claim(c))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let handoff = usnm_store::open(&handoff_url)?;
+            let curated = usnm_store::open(&curated_url)?;
+            let ledger = usnm_ocr_local::ledger::load(curated.as_ref()).await?;
+            let body = x::retire_all(handoff.as_ref(), &ledger, &claims, confirm, &nonce).await;
+            crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
+            println!("{}", body["counts"]);
+        }
         ClaimCommands::Release {
             handoff_url,
             queue_url,
@@ -560,6 +611,21 @@ pub(crate) fn parse_renew_claim(entry: &str) -> anyhow::Result<(&str, &str, Opti
     Ok((doc_id, sha, claimed_at))
 }
 
+/// `<doc id>:<message sha256>:<job id>`, as `claim retire-settled --claim` takes it.
+pub(crate) fn parse_retire_claim(entry: &str) -> anyhow::Result<(&str, &str, &str)> {
+    let parts: Vec<&str> = entry.split(':').collect();
+    let [doc_id, sha, job] = parts[..] else {
+        anyhow::bail!("--claim is <doc id>:<message sha256>:<job id>");
+    };
+    anyhow::ensure!(
+        usnm_core::ids::PageKey::from_doc_id(doc_id).is_ok()
+            && usnm_ocr_contract::boinc::is_sha256(sha)
+            && usnm_ocr_contract::boinc::is_sha256(job),
+        "--claim is <doc id>:<message sha256>:<job id>, the job id 64 lower-case hex"
+    );
+    Ok((doc_id, sha, job))
+}
+
 /// A failed job's journal from the hand-off container's dispatch/.
 async fn failed_record(
     handoff: &dyn usnm_store::ObjectStore,
@@ -586,7 +652,25 @@ async fn failed_record(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_renew_claim;
+    use super::{parse_renew_claim, parse_retire_claim};
+
+    #[test]
+    fn a_retired_claim_is_a_doc_id_a_message_sha256_and_a_job() {
+        let doc = "sn83045462_1890-05-03_ed-1_seq-7";
+        let (sha, job) = ("a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            parse_retire_claim(&format!("{doc}:{sha}:{job}")).unwrap(),
+            (doc, sha.as_str(), job.as_str())
+        );
+        for bad in [
+            format!("{doc}:{sha}"),
+            format!("{doc}:{sha}:{job}:x"),
+            format!("{doc}:{sha}:{}", "B".repeat(64)),
+            format!("../x:{sha}:{job}"),
+        ] {
+            assert!(parse_retire_claim(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_renewed_claim_is_a_doc_id_a_message_sha256_and_maybe_claimed_at() {
