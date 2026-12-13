@@ -53,6 +53,9 @@ jobs:
   # skipped, so an infra-only fix doesn't wait on Rust, web and image builds.
   changes:
     name: changes
+    # Every other job waits on this one, and it takes well under a minute: a checkout that
+    # hangs should fail fast and be re-run, not hold the run (#2475 lost 31 minutes to one).
+    timeout-minutes: 5
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.f.outputs.rust }}
@@ -102,6 +105,8 @@ jobs:
     name: rust (fmt, clippy, test)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
+    # About 13 minutes on a warm on-prem runner; the limit only stops a hung step.
+    timeout-minutes: 60
     # The on-prem runners (home-infra#206: one per R640, on an isolated CI VLAN, labelled
     # usnm-rust) take this job for pushes, manual runs and pull requests from branches of this
     # repository; a fork's pull request stays on GitHub's runners. This line is only routing: a

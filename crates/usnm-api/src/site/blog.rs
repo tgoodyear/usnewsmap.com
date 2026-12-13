@@ -44,6 +44,13 @@ pub(super) fn is_index(path: &str) -> bool {
     path.trim_end_matches('/') == "/blog"
 }
 
+/// The blog's canonical paths, for the sitemap: `/blog`, then each post's
+/// `/blog/<slug>` in the order of the posts file.
+pub(super) fn paths() -> impl Iterator<Item = String> {
+    std::iter::once("/blog".to_owned())
+        .chain(POSTS.iter().map(|post| format!("/blog/{}", post.slug)))
+}
+
 /// The post at `/blog/<slug>`, with or without a trailing slash.
 pub(super) fn for_path(path: &str) -> Option<&'static Post> {
     let slug = path.strip_prefix("/blog/")?;
@@ -105,5 +112,16 @@ mod tests {
         }
         assert!(is_index("/blog") && is_index("/blog/"));
         assert!(!is_index("/blog/x") && !is_index("/blogs"));
+    }
+
+    #[test]
+    fn paths_are_the_index_then_each_post() {
+        let paths: Vec<_> = paths().collect();
+        assert_eq!(paths.len(), POSTS.len() + 1);
+        assert_eq!(paths[0], "/blog");
+        assert!(is_index(&paths[0]));
+        for (path, post) in paths[1..].iter().zip(POSTS.iter()) {
+            assert_eq!(for_path(path).map(|p| &p.slug), Some(&post.slug));
+        }
     }
 }

@@ -505,6 +505,39 @@ test("only an anonymous query-free successful home shell is cached, never search
   }
 });
 
+test("blog paths get the cached shell; other shapes under /blog do not", async () => {
+  const original = globalThis.caches;
+  const stored = new Map();
+  globalThis.caches = { default: {
+    async put(key, answer) { stored.set(key.url, answer); },
+    async match(key) { return stored.get(key.url)?.clone(); },
+  } };
+  try {
+    const env = { ...ENV, ERROR_LAYER: "true" };
+    await run(get("/"), env, [new Response("<html><body>Home</body></html>", {
+      headers: { "content-type": "text/html" },
+    })]);
+    assert.equal(stored.size, 1);
+    // The Worker has no post list: any slug of a post's shape is served the shell.
+    for (const path of ["/blog", "/blog/", "/blog/2026-12-13-weekly-update", "/blog/2026-12-13-weekly-update/", "/blog/no-such-post"]) {
+      // HEAD: Node has no HTMLRewriter for a GET's banner.
+      const request = new Request(`${SITE}${path}`, { method: "HEAD", headers: { accept: "text/html" } });
+      const { response } = await run(request, env, [text(530)]);
+      assert.equal(response.status, 503, path);
+      assert.equal(response.headers.get("x-usnm-error-layer"), "cached-shell", path);
+      assert.equal(response.headers.get("retry-after"), "30", path);
+    }
+    for (const path of ["/blogs", "/blog/Weekly", "/blog/a_b", "/blog/a/b", "/blog/a.mdx"]) {
+      const { response } = await run(get(path, { accept: "text/html" }), env, [text(530)]);
+      assert.equal(response.status, 503, path);
+      assert.equal(response.headers.get("content-type"), "application/problem+json", path);
+    }
+  } finally {
+    if (original === undefined) delete globalThis.caches;
+    else globalThis.caches = original;
+  }
+});
+
 test("cache failures are explicit and a healthy shell response is not lost", async () => {
   const original = globalThis.caches;
   globalThis.caches = { default: {

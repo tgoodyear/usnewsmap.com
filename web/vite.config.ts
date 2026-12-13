@@ -3,7 +3,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import mdx from "@mdx-js/rollup";
 import { parse } from "smol-toml";
-import { pageFingerprint } from "./sitemap";
+import { blogFingerprints, pageFingerprint } from "./sitemap";
 import { fileURLToPath } from "node:url";
 
 // In development the API runs locally (`cargo run -p usnm-api`) and is
@@ -27,20 +27,26 @@ export default defineConfig({
       name: "search-sitemap",
       generateBundle() {
         const root = fileURLToPath(new URL(".", import.meta.url)).replace(/\/$/, "");
-        const pages = Object.fromEntries(
-          [
-            ["/", "src/App.tsx"],
-            ["/privacy", "src/privacy/PrivacyPage.tsx"],
-            ["/credits", "src/credits/CreditsPage.tsx"],
-            ["/datasets", "src/status/StatusPage.tsx"],
-          ].map(([path, entry]) => [path!, pageFingerprint(root, entry!)]),
-        );
+        // The API's list (`STATIC` in crates/usnm-api/src/site/sitemap.rs) must
+        // name exactly these paths: the fixed pages, then the blog's.
+        const blog = blogFingerprints(root);
+        const pages = {
+          ...Object.fromEntries(
+            [
+              ["/", "src/App.tsx"],
+              ["/privacy", "src/privacy/PrivacyPage.tsx"],
+              ["/credits", "src/credits/CreditsPage.tsx"],
+              ["/datasets", "src/status/StatusPage.tsx"],
+            ].map(([path, entry]) => [path!, pageFingerprint(root, entry!)]),
+          ),
+          ...blog,
+        };
         this.emitFile({
           type: "asset",
           fileName: "sitemap-pages.json",
           source: JSON.stringify({ generated_at: new Date().toISOString(), pages }),
         });
-        const paths = ["/", "/privacy", "/datasets", "/credits"];
+        const paths = ["/", "/privacy", "/datasets", "/credits", ...Object.keys(blog)];
         const source =
           '<?xml version="1.0" encoding="UTF-8"?>\n' +
           '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +

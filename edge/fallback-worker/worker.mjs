@@ -560,13 +560,17 @@ async function rememberShell(request, answer) {
   return answer;
 }
 
+// `/blog` and `/blog/<slug>` (web/src/blog/posts.ts). The Worker has no post
+// list, so an unknown slug of the same shape also gets the shell's 503.
+const BLOG_PATH = /^\/blog(?:\/[a-z0-9-]+)?$/;
+
 async function degraded(request, env) {
   const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
   const api = path === "/v1" || path.startsWith("/v1/") ||
     path === "/api/v1" || path.startsWith("/api/v1/");
   const html = !api && (request.method === "GET" || request.method === "HEAD") &&
     (path === "/" || ["/index.html", "/datasets", "/status", "/privacy", "/credits"].includes(path) ||
-      path.startsWith("/search/")) &&
+      path.startsWith("/search/") || BLOG_PATH.test(path)) &&
     request.headers.get("accept")?.toLowerCase().includes("text/html");
   if (html) {
     let shell;

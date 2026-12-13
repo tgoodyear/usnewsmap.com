@@ -16,7 +16,15 @@ use usnm_store::ObjectStore;
 use crate::{AppState, Snapshot};
 
 const PREFIX: &str = "sitemap/state";
-const STATIC: [&str; 4] = ["/", "/privacy", "/credits", "/datasets"];
+/// The fixed pages, then the blog's (`blog::paths`, from
+/// `web/src/blog/posts.json`). `sitemap-pages.json` names exactly these.
+static STATIC: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+    ["/", "/privacy", "/credits", "/datasets"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(super::blog::paths())
+        .collect()
+});
 const MAX_SITEMAP_BYTES: usize = 50 * 1024 * 1024;
 const ORIGIN: &str = "https://usnewsmap.com";
 const XML_START: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n";
@@ -320,7 +328,7 @@ async fn generate(
         return Err(backend("future publication/build timestamp"));
     }
     if manifest.pages.len() != STATIC.len()
-        || STATIC.iter().any(|p| !manifest.pages.contains_key(*p))
+        || STATIC.iter().any(|p| !manifest.pages.contains_key(p))
     {
         return Err(backend("incomplete static content manifest"));
     }
@@ -410,14 +418,18 @@ fn valid_url(path: &str) -> bool {
     ORIGIN.len() + path.len() < 2048 && canonical_path(path)
 }
 
+fn is_static(path: &str) -> bool {
+    STATIC.iter().any(|p| p == path)
+}
+
 fn canonical_path(path: &str) -> bool {
-    STATIC.contains(&path)
+    is_static(path)
         || super::CURATED_SEARCHES.contains(path)
         || super::search_query(path).is_some_and(|query| super::search_path(&query) == path)
 }
 
 fn listed_path(path: &str) -> bool {
-    STATIC.contains(&path) || super::CURATED_SEARCHES.contains(path)
+    is_static(path) || super::CURATED_SEARCHES.contains(path)
 }
 
 type Identity = (String, DateTime<Utc>, String, chrono::NaiveDate, u32);
@@ -897,7 +909,7 @@ mod tests {
         let mut manifest = Manifest {
             generated_at: Utc::now() - chrono::Duration::hours(1),
             pages: STATIC
-                .into_iter()
+                .iter()
                 .map(|p| (p.to_owned(), fingerprint(p)))
                 .collect(),
         };
@@ -1024,7 +1036,7 @@ mod tests {
             dir.0.join("sitemap-pages.json"),
             serde_json::to_vec(&serde_json::json!({
                 "generated_at": Utc::now() - chrono::Duration::hours(1),
-                "pages": STATIC.into_iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
+                "pages": STATIC.iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
             }))
             .unwrap(),
         )
@@ -1173,7 +1185,7 @@ mod tests {
             dir.0.join("sitemap-pages.json"),
             serde_json::to_vec(&serde_json::json!({
                 "generated_at": Utc::now() - chrono::Duration::hours(1),
-                "pages": STATIC.into_iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
+                "pages": STATIC.iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
             }))
             .unwrap(),
         )
@@ -1640,7 +1652,7 @@ mod tests {
             dir.0.join("sitemap-pages.json"),
             serde_json::to_vec(&serde_json::json!({
                 "generated_at": Utc::now() - chrono::Duration::hours(1),
-                "pages": STATIC.into_iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
+                "pages": STATIC.iter().map(|p| (p, fingerprint(p))).collect::<BTreeMap<_, _>>()
             }))
             .unwrap(),
         )
@@ -1749,6 +1761,62 @@ mod tests {
             .await
             .unwrap();
         assert!(latest(&store).await.unwrap().unwrap().sequence > older.sequence);
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_from_before_the_blog_keeps_its_dates_and_gains_the_blog() {
+        let dir = Directory::new();
+        write_manifest(&dir);
+        let st = state(&dir, Some(Vec::new())).await;
+        let store = LocalStore::new(dir.0.join("checkpoints"));
+        refresh(&st, &store, &dir.0, &mut None).await.unwrap();
+        // What an image from before the blog committed: the same fixed pages,
+        // an older build and web build, observed earlier, and no blog paths.
+        let mut legacy = latest(&store).await.unwrap().unwrap();
+        let blog: Vec<_> = super::super::blog::paths().collect();
+        assert!(blog.len() > 1, "the index and at least one post");
+        for path in &blog {
+            assert!(legacy.pages.remove(path).is_some(), "{path}");
+        }
+        let earlier = legacy.observed_at - chrono::Duration::hours(2);
+        legacy.sequence += 1;
+        legacy.build_at -= chrono::Duration::days(1);
+        legacy.web_at -= chrono::Duration::days(1);
+        legacy.observed_at = earlier;
+        for page in legacy.pages.values_mut() {
+            page.lastmod = earlier;
+        }
+        let mut stored = serde_json::to_value(&legacy).unwrap();
+        stored.as_object_mut().unwrap().remove("example_routes");
+        for page in stored["pages"].as_object_mut().unwrap().values_mut() {
+            page.as_object_mut().unwrap().remove("content_provenance");
+        }
+        assert!(store
+            .put_new(
+                &format!("{PREFIX}/{:020}.json", legacy.sequence),
+                serde_json::to_vec(&stored).unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap());
+
+        refresh_from(&st, &store, &dir.0, &mut None, true)
+            .await
+            .unwrap();
+        let next = latest(&store).await.unwrap().unwrap();
+        assert_eq!(next.sequence, legacy.sequence + 1);
+        assert!(STATIC.iter().all(|path| next.pages.contains_key(path)));
+        // Unchanged pages keep the old dates; the new paths are dated when
+        // they were first seen.
+        for path in legacy.pages.keys() {
+            assert_eq!(next.pages[path].lastmod, earlier, "{path}");
+        }
+        let published = xml(&next);
+        for path in &blog {
+            assert_eq!(next.pages[path].lastmod, next.observed_at, "{path}");
+            assert!(next.observed_at > earlier);
+            assert!(published.contains(&format!("<loc>{ORIGIN}{path}</loc>")));
+        }
     }
 
     #[tokio::test]

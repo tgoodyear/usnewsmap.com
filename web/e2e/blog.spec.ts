@@ -1,5 +1,10 @@
+import { readFileSync } from "node:fs";
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+
+const { posts: POSTS } = JSON.parse(readFileSync(new URL("../src/blog/posts.json", import.meta.url), "utf8")) as {
+  posts: { description: string; slug: string; title: string }[];
+};
 
 // Set when the tests run against the API, which serves each page's own head and status.
 const withApi = !!process.env.PW_BASE_URL;
@@ -48,16 +53,23 @@ test("the home page links to the blog", async ({ page }) => {
   await expect(page.locator("footer.credits").getByRole("link", { name: "Blog" })).toHaveAttribute("href", "/blog");
 });
 
-test("the API serves each blog page with its own head, and no page for an unknown post", async ({ request }) => {
+test("the API serves each blog page with its own head, and no page for an unknown post", async ({ page, request }) => {
   test.skip(!withApi, "the API writes each page's head and status");
   const index = await request.get("/blog");
   expect(index.status()).toBe(200);
   expect(await index.text()).toContain("<title>Blog: weekly search and OCR updates · US News Map</title>");
-  const post = await request.get("/blog/2026-12-13-weekly-update");
-  expect(post.status()).toBe(200);
-  expect(post.headers()["x-robots-tag"]).toBeUndefined();
-  const html = await post.text();
-  expect(html).toContain("<title>Weekly update: the index at 23.8 million pages · US News Map</title>");
-  expect(html).toContain('href="https://usnewsmap.com/blog/2026-12-13-weekly-update"');
+  // Every post in the list, so a new one is checked as it is added.
+  expect(POSTS.length).toBeGreaterThan(0);
+  for (const { description, slug, title } of POSTS) {
+    const post = await request.get(`/blog/${slug}`);
+    expect(post.status(), slug).toBe(200);
+    expect(post.headers()["x-robots-tag"], slug).toBeUndefined();
+    // Read from the parsed page, so text the API escapes (an ampersand, an apostrophe) compares
+    // as written and each value comes from its own tag.
+    await page.setContent(await post.text());
+    await expect(page).toHaveTitle(`${title} · US News Map`);
+    await expect(page.locator('meta[name="description"]')).toHaveAttribute("content", description);
+    await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", `https://usnewsmap.com/blog/${slug}`);
+  }
   expect((await request.get("/blog/no-such-post")).status()).toBe(404);
 });

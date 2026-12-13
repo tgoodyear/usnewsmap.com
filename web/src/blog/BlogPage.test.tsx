@@ -14,9 +14,14 @@ describe("the blog's posts", () => {
       expect(Object.keys(post)).toEqual(["date", "description", "slug", "title"]);
       expect(post.slug).toMatch(/^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/);
       expect(post.slug.startsWith(post.date)).toBe(true);
-      expect(`${post.title} · US News Map`.length).toBeLessThanOrEqual(60);
-      expect(post.description.length).toBeGreaterThanOrEqual(110);
-      expect(post.description.length).toBeLessThanOrEqual(160);
+      // A real calendar day: "2026-13-01" would show as "Invalid Date".
+      expect(new Date(`${post.date}T00:00:00Z`).toISOString().slice(0, 10)).toBe(post.date);
+      // The API's limits (site/blog.rs), kept here because a new post alone skips the Rust job.
+      expect([...post.title].length).toBeGreaterThanOrEqual(16);
+      // Lengths in code points, as the API counts them (site/blog.rs), not UTF-16 units.
+      expect([...`${post.title} · US News Map`].length).toBeLessThanOrEqual(60);
+      expect([...post.description].length).toBeGreaterThanOrEqual(110);
+      expect([...post.description].length).toBeLessThanOrEqual(160);
     }
   });
 
