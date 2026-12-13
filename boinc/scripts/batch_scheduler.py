@@ -3202,11 +3202,28 @@ class QueueFeed:
         except (OSError, ValueError):
             pass
 
+    def prune_rereads(self, now):
+        """Drop a settled re-read from the held-pages list once the plan no longer claims its
+        page (archived) and two leases have passed since it was released: by then the claim
+        step has had the message back and deleted it. So the seeder doesn't count the page as
+        settled for good."""
+        mine = self.state.get("settled_rereads") or {}
+        keep = 2 * int(self.config["lease_hours"]) * 3600
+        held = {claim.get("doc_id") for claim in self.claims.values()}
+        gone = [doc for doc, entry in mine.items()
+                if doc not in held and not (isinstance(entry, dict) and type(entry.get("at")) is int
+                                            and now < entry["at"] + keep)]
+        for doc in gone:
+            del mine[doc]
+        if gone:
+            self.persist()
+
     def retire_sweep(self, journals, now):
         """Every tick, retire up to STEP_IDS held claims whose journal here (`journals`: page ->
         this plan's current journal) is published, so a newer message for one is taken at once.
         A claim retired already, or checked within RETIRE_RECHECK_SECS, is passed over. A failed
         step is logged and the tick goes on."""
+        self.prune_rereads(now)
         if self.retire_mode() == "off":
             return
         due = [page for page, claim in sorted(self.claims.items())

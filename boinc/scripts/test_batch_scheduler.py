@@ -5212,6 +5212,19 @@ class RetireSettledTests(unittest.TestCase):
         self.assertEqual(len(self.fake.retirements), 1)
         self.assert_settled_reread()
 
+    def test_a_settled_reread_is_dropped_two_leases_after_its_page_is_archived(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        feed.record([self.newer()], 1, self.journals, now=NOW)
+        later = NOW + 2 * self.config["lease_hours"] * 3600
+        feed.prune_rereads(later)
+        self.assertIn(message(1)["doc_id"], self.state["settled_rereads"])
+        del self.state["claims"][self.page]
+        feed.prune_rereads(later - 1)
+        self.assertIn(message(1)["doc_id"], self.state["settled_rereads"])
+        feed.prune_rereads(later)
+        self.assertEqual(self.state["settled_rereads"], {})
+
     def test_a_retired_claim_in_dry_run_mode_is_asked_again_and_stays_a_conflict(self):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
