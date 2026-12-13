@@ -2400,7 +2400,7 @@ details.status-error > summary {
     order: 1;
   }
 }
-/* Links inside a post's sentences and lists are underlined, not marked by colour alone. */
+/* Links inside a post's sentences and lists are underlined, not marked by color alone. */
 .blog-post a,
 .blog-list a {
   text-decoration: underline;

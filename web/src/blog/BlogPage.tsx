@@ -28,8 +28,8 @@ function Body({ post }: { post: Post }) {
 function Footer() {
   return (
     <footer className="credits">
-      <a href="/">Search</a> · <a href="/blog">Blog</a> · <a href="/datasets">Dataset details</a> ·{" "}
-      <a href="/credits">OCR credits</a> · <a href="/privacy">Privacy</a>
+      <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/credits">OCR credits</a> ·{" "}
+      <a href="/privacy">Privacy</a>
     </footer>
   );
 }
@@ -59,8 +59,8 @@ export default function BlogPage({ post }: { post: Post | null }) {
         <main className="privacy">
           <h1>Blog</h1>
           <p>
-            A weekly account of the work behind the search: reading the scans again, the volunteers&apos; computers that
-            do much of it, and what each change did to what a search finds.
+            Each week: what changed in reading the newspaper scans again, in the volunteer computing project that does
+            much of that reading, and in what a search finds.
           </p>
           <ul className="blog-list">
             {POSTS.map((entry) => (

@@ -2,9 +2,9 @@
   "posts": [
     {
       "date": "2026-12-13",
-      "description": "The first weekly update: how the search index grew since launch, how volunteers' computers help read the scans, and the OCR tests under way.",
+      "description": "First weekly update: the search index from its first version to now, volunteer computing and four recent OCR tests and changes.",
       "slug": "2026-12-13-weekly-update",
-      "title": "Weekly update: launch to 23.8 million pages"
+      "title": "Weekly update: the index at 23.8 million pages"
     }
   ]
 }

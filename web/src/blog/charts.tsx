@@ -1,7 +1,7 @@
 /**
- * Charts for blog posts, drawn with HTML and the site's own colours so they
+ * Charts for blog posts, drawn with HTML and the site's own colors so they
  * follow light and dark mode. Each is one series: the caption names it, every
- * bar carries its value as text, and nothing depends on colour alone.
+ * bar carries its value as text, and nothing depends on color alone.
  */
 import type { ReactNode } from "react";
 
