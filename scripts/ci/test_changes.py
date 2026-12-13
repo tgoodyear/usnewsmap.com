@@ -1040,6 +1040,15 @@ class BuildInputs(unittest.TestCase):
                 self.assertIn("infra", self.select(path))
         self.assertIn("infra", self.select("web/index.html", "web/public/robots.txt"))
 
+    def test_a_new_blog_post_skips_the_rust_job(self):
+        # The API embeds web/src/blog/posts.json, but a weekly post must not wait on the whole
+        # workspace's tests: the web job checks the file and the end-to-end job builds the API
+        # with it and loads each post through it.
+        on = self.select("web/src/blog/posts.json", "web/src/blog/posts/2026-12-20-weekly-update.mdx",
+                         event="pull_request")
+        self.assertNotIn("rust", on)
+        self.assertLessEqual({"web", "e2e", "image"}, on)
+
     def test_the_fallback_worker_runs_its_own_job_and_the_policy_scans_only(self):
         # #1098: JavaScript, a Wrangler config and a shell script under edge/, which no crate,
         # image or web build reads. Its README is documentation.
