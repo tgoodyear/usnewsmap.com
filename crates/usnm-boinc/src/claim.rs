@@ -1541,8 +1541,9 @@ impl Reread {
 /// sha256 and `claimed_at` (as [`renew`] checks), and not ended. The ledger gets an
 /// [`ALREADY_IMPORTED`](usnm_ocr_local::ledger::ALREADY_IMPORTED) outcome for it first, so the
 /// seeder never queues it again, then its message is deleted and the claim ended
-/// `reread_settled`. The outcome is stamped after `latest_outcome`, the page's latest outcome in
-/// the ledger, so it supersedes it.
+/// `reread_settled`. The outcome is stamped after `latest_outcome` (the page's latest outcome in
+/// the ledger) and the message's own `queued_at`, so it supersedes both, and is written to its
+/// own file, `<run>-<first 16 of the sha256>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle_reread(
     handoff: &dyn ObjectStore,
@@ -1564,10 +1565,16 @@ pub async fn settle_reread(
         "the claim for {doc_id} is another claim"
     );
     ensure!(claim.ended.is_none(), "the claim for {doc_id} has ended");
-    // After the page's latest outcome, so this one is the page's outcome from now on.
-    let now = latest_outcome.map_or_else(Utc::now, |at| {
-        Utc::now().max(at + chrono::Duration::microseconds(1))
-    });
+    // After the page's latest outcome and this message's own ledger row, whatever the clock
+    // says, so this outcome is the page's from now on and the row is no longer outstanding.
+    let queued_at = chrono::DateTime::parse_from_rfc3339(&claim.ledger.queued_at)
+        .with_context(|| format!("the claim for {doc_id} has an invalid queued_at"))?
+        .with_timezone(&Utc);
+    let floor = latest_outcome.map_or(queued_at, |at| at.max(queued_at));
+    let now = Utc::now().max(floor + chrono::Duration::microseconds(1));
+    // One outcomes file per message: a run settles many re-reads, maybe on one day.
+    let run = format!("{run}-{}", &message_sha256[..16]);
+    let run = run.as_str();
     usnm_ocr_local::ledger::write_outcomes(
         curated,
         &[usnm_ocr_local::ledger::Outcome {

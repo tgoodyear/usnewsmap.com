@@ -4238,6 +4238,26 @@ mod queue_feed {
             .unwrap()
             .contains("another claim"));
         assert_eq!(handoff_claim(&f).await, newer);
+        // Another re-read settled by the same run today already wrote its outcome: this one
+        // goes in its own file, not a clash.
+        let today = Utc::now();
+        ledger::write_outcomes(
+            curated,
+            &[ledger::Outcome {
+                doc_id: "sn99999999_1900-01-01_ed-1_seq-9".into(),
+                outcome: ledger::ALREADY_IMPORTED.into(),
+                cause: None,
+                kind: None,
+                source: "retired:x".into(),
+                at: today,
+                run: "n3".into(),
+                message_sha256: None,
+            }],
+            today,
+            "n3",
+        )
+        .await
+        .unwrap();
         let body = settle(newer.claimed_at.clone()).await;
         assert_eq!(body["rereads"][0]["done"], "deleted", "{body}");
         assert_eq!(
@@ -4248,6 +4268,8 @@ mod queue_feed {
         let outcome = after.outcomes.get(DOC).unwrap();
         assert_eq!(outcome.outcome, ledger::ALREADY_IMPORTED);
         assert_eq!(outcome.message_sha256.as_deref(), Some(newer_sha.as_str()));
+        // Stamped after the message's own row, so the row is no longer outstanding.
+        assert!(after.outstanding(DOC).is_none());
         let left = f.fx.stores.queue.approximate_count(BULK).await.unwrap();
         assert!(left < queued, "{left} {queued}");
         // Ended now: settling it again is refused, and nothing else is written.
