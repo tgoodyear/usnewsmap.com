@@ -89,7 +89,8 @@ pub(super) fn for_page(path: &str, query: &str) -> Option<Head> {
         return Some(if same_filters(example, &query) {
             for_example(example)
         } else {
-            for_search(
+            for_example_search(
+                example,
                 path,
                 &query,
                 example.view["q"].as_str().expect("example query"),
@@ -101,18 +102,48 @@ pub(super) fn for_page(path: &str, query: &str) -> Option<Head> {
         Some("all" | "any" | "near")
     );
     let q = search_query_in_mode(path, phrase_mode)?;
-    let example = EXAMPLES
-        .get(&search_path_in_mode(&q, phrase_mode))
-        .filter(|example| {
-            FILTERS
-                .iter()
-                .all(|key| normalized(key, &param(query, key).unwrap_or_default()).is_empty())
-                || same_filters(example, query)
-        });
-    Some(match example {
-        Some(example) => for_example(example),
-        None => for_search(path, query, &q),
+    let Some(example) = EXAMPLES.get(&search_path_in_mode(&q, phrase_mode)) else {
+        return Some(for_search(path, query, &q));
+    };
+    let plain = FILTERS
+        .iter()
+        .all(|key| normalized(key, &param(query, key).unwrap_or_default()).is_empty());
+    Some(if plain || same_filters(example, query) {
+        for_example(example)
+    } else {
+        for_example_search(example, path, query, &q)
     })
+}
+
+/// An example's search with other filters: the description says what was
+/// searched, and the title names the example's topic rather than its query,
+/// which with OCR misreadings is mostly alternatives.
+fn for_example_search(example: &Example, path: &str, query: &str, q: &str) -> Head {
+    let mut head = for_search(path, query, q);
+    let congress = param(query, "source").as_deref() == Some("congress");
+    let lead = if congress {
+        "Records of Congress: "
+    } else {
+        "Newspaper coverage of "
+    };
+    let room = TITLE_LIMIT - lead.chars().count() - SUFFIX.chars().count();
+    head.title = format!("{lead}{}{SUFFIX}", shorten(example_topic(example), room));
+    head
+}
+
+/// An example's name without the papers it was limited to, which other
+/// filters may not keep: "Krieg in German papers, 1870" is "Krieg", and
+/// "Armistice, 1918, French papers" is "Armistice, 1918".
+/// `exampleTopic` in web/src/state/url.ts does the same.
+fn example_topic(example: &Example) -> &str {
+    let name = example.title.as_str();
+    if let Some((topic, _, _)) = language_papers(name) {
+        return topic;
+    }
+    match name.rsplit_once(", ") {
+        Some((topic, tail)) if !topic.is_empty() && tail.ends_with(" papers") => topic,
+        _ => name,
+    }
 }
 
 fn param(query: &str, name: &str) -> Option<String> {
@@ -522,7 +553,48 @@ mod tests {
         );
         assert_eq!(
             for_page(&path, "lang=fre").unwrap().title,
-            "Newspaper coverage of Krieg OR krleg OR krteg · US News Map"
+            "Newspaper coverage of Krieg · US News Map"
+        );
+    }
+
+    #[test]
+    fn an_examples_old_query_keeps_its_name() {
+        let whigs = example("whigs");
+        let legacy = search_path(whigs.legacy_q.as_deref().unwrap());
+        assert_eq!(for_page(&legacy, "").unwrap().title, example_title(whigs));
+        assert_eq!(
+            for_page(&legacy, "state=GA").unwrap().title,
+            "Newspaper coverage of Whig Party · US News Map"
+        );
+        assert_eq!(
+            for_page(&path_of(whigs), "state=GA").unwrap().title,
+            "Newspaper coverage of Whig Party · US News Map"
+        );
+    }
+
+    #[test]
+    fn a_topic_drops_the_papers_its_example_was_limited_to() {
+        let whigs = example("whigs");
+        let named = |title: &str| Example {
+            id: "named".to_owned(),
+            aggregate: whigs.aggregate.clone(),
+            title: title.to_owned(),
+            blurb: whigs.blurb.clone(),
+            view: whigs.view.clone(),
+            era: whigs.era.clone(),
+            legacy_q: None,
+        };
+        assert_eq!(
+            example_topic(&named("Krieg in German papers, 1870")),
+            "Krieg"
+        );
+        assert_eq!(
+            example_topic(&named("Armistice, 1918, French papers")),
+            "Armistice, 1918"
+        );
+        assert_eq!(
+            example_topic(&named("Fort Sumter, 1861")),
+            "Fort Sumter, 1861"
         );
     }
 
@@ -530,20 +602,24 @@ mod tests {
     fn other_filters_or_a_partial_view_are_not_the_example() {
         let war = example("mexican-war");
         let path = path_of(war);
+        // Other filters keep the example's name but not its years.
         for query in [
             "from=1846-01-01",
             "state=GA",
             "from=1846-01-01&to=1849-12-31&state=GA",
             "from=1900-01-01&to=1910-12-31",
-            "source=congress",
             "mode=near&near=3",
         ] {
             let head = for_page(&path, query).unwrap();
-            assert_ne!(
-                head.title, "Mexican-American War in newspapers, 1846–1849 · US News Map",
+            assert_eq!(
+                head.title, "Newspaper coverage of Mexican-American War · US News Map",
                 "{query}"
             );
         }
+        assert_eq!(
+            for_page(&path, "source=congress").unwrap().title,
+            "Records of Congress: Mexican-American War · US News Map"
+        );
         // Filters the app would ignore or normalize are the same search.
         for query in [
             "from=not-a-date",

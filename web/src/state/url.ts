@@ -341,19 +341,35 @@ export function searchTitle(view: ViewState, path = ""): string {
   if (!view.q) return TITLES.search;
   const preset = exampleForPath(path);
   const example = preset ?? EXAMPLE_BY_PATH.get(searchPath(view.q, view.mode));
+  const lead = view.source === "congress" ? "Records of Congress: " : "Newspaper coverage of ";
   if (example) {
     // Only legacy search paths keep example titles without the preset filters.
     const plain = !preset && FILTERS.every((key) => same(view[key], DEFAULTS[key]));
     const matches = FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
     if (plain || matches) return exampleTitle(example);
+    // Other filters keep the example's name, not its years or its query.
+    return `${lead}${shorten(exampleTopic(example), TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
   }
   const terms = view.q
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .replace(/\s+/g, " ");
   if (!terms) return `Newspaper search${TITLE_SUFFIX}`;
-  const lead = view.source === "congress" ? "Records of Congress: " : "Newspaper coverage of ";
   return `${lead}${shorten(terms, TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
+}
+
+/**
+ * An example's name without the papers it was limited to, which other
+ * filters may not keep: "Krieg in German papers, 1870" is "Krieg", and
+ * "Armistice, 1918, French papers" is "Armistice, 1918". example_topic in
+ * crates/usnm-api/src/site/head.rs does the same.
+ */
+export function exampleTopic(example: Example): string {
+  const name = example.title;
+  const language = /^(.+) in ([\p{L}\p{N}]+) papers(, .+)?$/u.exec(name);
+  if (language) return language[1]!;
+  const comma = name.lastIndexOf(", ");
+  return comma > 0 && name.slice(comma + 2).endsWith(" papers") ? name.slice(0, comma) : name;
 }
 
 function subscribe(cb: () => void): () => void {

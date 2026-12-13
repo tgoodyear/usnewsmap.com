@@ -914,10 +914,10 @@ async fn legacy_searches_redirect_and_curated_results_render_without_javascript(
         let (status, _, body) =
             get_site(&s, &format!("/examples/cross-of-gold?{query}"), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains(
-            "<title>Newspaper coverage of &quot;cross of gold&quot; OR… · US News Map</title>"
-        ));
-        assert!(body.contains("<h1>Newspaper coverage of &quot;cross of gold&quot; OR…</h1>"));
+        assert!(
+            body.contains("<title>Newspaper coverage of Cross of Gold, 1896 · US News Map</title>")
+        );
+        assert!(body.contains("<h1>Newspaper coverage of Cross of Gold, 1896</h1>"));
         assert!(body.contains(
             "<p>Search results for &quot;cross of gold&quot; OR &quot;cros of gold&quot; OR…"
         ));
