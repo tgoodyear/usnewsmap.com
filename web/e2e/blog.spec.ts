@@ -29,7 +29,7 @@ test("the blog lists its posts and opens one with its charts", async ({ page }) 
   expect(weekly[2]! / weekly[1]!).toBeCloseTo(11481 / 15661, 1);
   // Each level bar sits in its own row, under or beside its label.
   const rows = await page
-    .locator("figure", { hasText: "Share of characters read wrong" })
+    .locator("figure", { hasText: "Character error rate on 115 held-out German pages" })
     .locator("li")
     .evaluateAll((items) =>
       items.map((item) => {
