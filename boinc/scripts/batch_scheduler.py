@@ -668,7 +668,7 @@ def load_config(path):
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
 # under the same names either way.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs", "scan_stage")
+               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled")
 
 
 def digest(config):
@@ -873,7 +873,7 @@ MAX_STEP_LOCK_WAIT_SECS = 1200
 # read-journals carries the plan so the host's read can take other plans' moving journals as
 # read (handoff_read.py --plan), as the REST read does (#2051); the host's onprem-step.sh and
 # handoff_read.py must accept PLAN_SCOPE for it before a controller that sends it is rolled.
-SCOPED_STEPS = frozenset({("handoff", step) for step in ("claim", "renew", "release", "dead-letter", "collect",
+SCOPED_STEPS = frozenset({("handoff", step) for step in ("claim", "renew", "retire-settled", "release", "dead-letter", "collect",
                                                          "export", "read-journals")}
                          | {("bridge", step) for step in ("spool-out", "batch-inventory", "submit-remote",
                                                           "native-spot", "container-spot")})
@@ -1063,7 +1063,7 @@ LOCK_DISPATCH_MARGIN_SECS = 150
 HOST_READ_STEPS = frozenset(("read-object", "read-journals", "write-held-pages"))
 # The hand-off steps that change state; with the local lock each carries the holder and
 # generation, and the host refuses it if the record has moved on.
-FENCED_HANDOFF_STEPS = frozenset(("claim", "renew", "release", "dead-letter", "collect", "export",
+FENCED_HANDOFF_STEPS = frozenset(("claim", "renew", "retire-settled", "release", "dead-letter", "collect", "export",
                                   "write-held-pages"))
 # The bridge steps that write the hand-off root (spool-out, the inventory) or dispatch work.
 FENCED_BRIDGE_STEPS = frozenset(("spool-out", "submit-remote", "batch-inventory"))
@@ -3112,7 +3112,9 @@ class QueueFeed:
                 continue
             self.claims[page] = claim
         if settled:
-            known = {page for page, _ in settled if self.claims[page].get("retired") == owned[page]["job"]["id"]}
+            confirm = self.retire_mode() == "confirm"
+            known = {page for page, _ in settled
+                     if confirm and self.claims[page].get("retired") == owned[page]["job"]["id"]}
             asked = [(page, owned[page]) for page, _ in settled if page not in known]
             try:
                 retired = known | (self.retire_claims(asked, now) if asked else set())
