@@ -15,10 +15,10 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, #1715, #1898, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 11] = [
+const OPTIONAL_CHECKS: [&str; 12] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -30,6 +30,7 @@ const OPTIONAL_CHECKS: [&str; 11] = [
     "db_binlog",
     "db_drill",
     "handoff_r2_copy",
+    "main_timer_stopped",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -441,6 +442,24 @@ mod tests {
         let copy = view.checks.last().unwrap();
         assert_eq!(copy.reason.as_deref(), Some("copy_stale"));
         assert_eq!(copy.seconds, Some(9000.0));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_main_timer_stopped_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "main_timer_stopped", "state": "firing", "duration_s": 5400, "threshold_s": 5400,
+            "reason": "timer_stopped", "unsent": 0
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.len(), CHECKS.len() + 1);
+        let stopped = view.checks.last().unwrap();
+        assert_eq!(stopped.reason.as_deref(), Some("timer_stopped"));
+        assert_eq!(stopped.threshold_s, 5400);
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }

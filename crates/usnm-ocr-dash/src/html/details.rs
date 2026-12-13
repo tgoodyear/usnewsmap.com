@@ -241,8 +241,8 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                 check.backlog.map(|n| format!("{n} backlogged"))
             }
             // The BOINC database's backups and replica, and the hand-off root's R2 copy: the
-            // reason, and the lag or age.
-            "db_replica" | "db_dump" | "db_binlog" | "db_drill" | "handoff_r2_copy" => {
+            // reason, and the lag or age. The stopped main timer (#2118) has a reason only.
+            "db_replica" | "db_dump" | "db_binlog" | "db_drill" | "handoff_r2_copy" | "main_timer_stopped" => {
                 let measure = check.seconds.map(|n| {
                     if check.code == "db_replica" {
                         format!("lag {n:.0}s")

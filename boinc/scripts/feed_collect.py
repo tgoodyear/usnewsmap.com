@@ -582,6 +582,16 @@ def error_archive_runs(document, now):
     return None
 
 
+def error_timer_active(document, now):
+    """The timer_active of a fresh controller no_recent_controller_tick envelope (#2118), else None.
+    A stopped timer is why the tick is unknown, so the flag rides along like archive_runs."""
+    if (isinstance(document, dict) and document.get("source") == "controller"
+            and document.get("error") == NO_RECENT_TICK and type(document.get("timer_active")) is bool
+            and type(document.get("observed_at")) is int and 0 <= now - document["observed_at"] <= MAX_AGE):
+        return document["timer_active"]
+    return None
+
+
 def valid(document, now, kind):
     if document.get("error"):
         if kind == "client" and document["error"] in SOURCE_UNKNOWN_REASONS:
@@ -599,6 +609,8 @@ def valid(document, now, kind):
             raise ValueError("invalid plan discovery failure")
         if "archive_runs" in document:
             validate_archive_runs(document["archive_runs"], now)
+        if "timer_active" in document and type(document["timer_active"]) is not bool:
+            raise ValueError("invalid timer state")
     if kind == "dbbackup":
         validate_dbbackup(document, now)
     if kind == "backlog":
@@ -1730,6 +1742,17 @@ def _controller_timers_stopped(unit):
     return bool(states) and all(state == "inactive" for state in states)
 
 
+def timer_active(unit):
+    """Whether the tick unit's own timer is active (#2118): True or False, or None when the timer is
+    not loaded or systemd gives no state for it."""
+    status = dict(line.split("=", 1) for line in run(
+        ["systemctl", "show", unit.removesuffix(".service") + ".timer", "-p", "LoadState", "-p",
+         "ActiveState"]).decode().splitlines() if "=" in line)
+    if status.get("LoadState") != "loaded" or not status.get("ActiveState"):
+        return None
+    return status["ActiveState"] == "active"
+
+
 def paused_by(maintenance, unit=None):
     """What pauses the controller on purpose, else None: the first maintenance unit that is running,
     or ended under 15 minutes ago; a per-plan held-archive unit (usnm-boinc-held-archive@<plan>) in
@@ -2519,6 +2542,12 @@ def collect(config):
     # The copy timer's interval, which its alert thresholds are multiples of: no finished copy
     # for four intervals (two hours at the timer's 30 minutes) is stale, and a failed copy that
     # no later run has replaced for one and a half (45 minutes) fires.
+    # Opt-in (#2118): the main controller timer left stopped with no usnm_ocr work unsent, from the
+    # controller source's timer_active (--timer-state) and the server source's unsent workunits.
+    # Set it only once the dashboard accepts the check.
+    timer_check = config.get("main_timer_stopped", False)
+    if type(timer_check) is not bool:
+        raise ValueError("main_timer_stopped must be true or false")
     interval = config.get("handoff_r2_interval_s", HANDOFF_R2_INTERVAL_S)
     if type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError("handoff_r2_interval_s must be a number of seconds from 60 to 86400")
@@ -2533,7 +2562,7 @@ def collect(config):
     allowed = own_clients(config)
     clients = list(allowed)
     locations.update({name: location for name, (location, _) in allowed.items()})
-    envelope = None
+    envelope = paused = None
     facts, documents = {"sources": {}, "errors": [], "qwen_admission": admission,
                         "controller_signals": signals, "dbbackup_checks": "dbbackup" in locations}, {}
     if "backlog" not in locations:
@@ -2575,6 +2604,8 @@ def collect(config):
                     # once they expire without touching the source's reason.
                     if error_archive_runs(future.result(), completed) is not None:
                         envelope = future.result()
+                    # The timer's state rides in the same envelope (#2118).
+                    paused = future.result()
                 if isinstance(error, StaleSource):
                     # How old the document is: observed_at stays None, as for every unknown source.
                     facts["sources"][name]["last_observed_at"] = error.observed_at
@@ -2678,6 +2709,15 @@ def collect(config):
         facts["handoff_r2_copy"] = documents.get("server", {}).get(
             "handoff_r2_copy", {"status": "unknown", "reason": reason, "finished_at": None})
         facts["handoff_r2_limits"] = {"max_age_s": 4 * interval, "failed_hold_s": interval * 3 // 2}
+    if timer_check:
+        # The timer's state comes with a tick or with the no-recent-tick envelope a stopped timer
+        # leaves. Unsent counts every usnm_ocr result the server source lists as not yet sent.
+        active = (documents["controller"].get("timer_active") if "controller" in documents
+                  else error_timer_active(paused, completed))
+        facts["main_timer_stopped"] = {
+            "timer_active": active,
+            "unsent": sum(unit["unsent"] for unit in documents["server"]["units"] if unit["app"] == "usnm_ocr")
+            if "server" in documents else None}
     if journalled:
         reason = "not_reported" if "server" in documents else "server_unavailable"
         facts["general_admission"] = documents.get("server", {}).get(
@@ -2761,6 +2801,9 @@ def main(argv=None):
                    help="Also report each held-page archive unit's latest run (start and end only), so "
                         "usnm_ocr_no_work waits for the pause it makes (#835). Without it the document is "
                         "what it was")
+    p.add_argument("--timer-state", action="store_true",
+                   help="Also report whether --unit's timer is active, as timer_active, for the "
+                        "main_timer_stopped check (#2118). Without it the document is what it was")
     p = sub.add_parser("backlog")
     p.add_argument("--dashboard", required=True)
     p.add_argument("--requests", type=Path, required=True)
@@ -2812,6 +2855,15 @@ def main(argv=None):
                 # can't be read: usnm_ocr_no_work then waits for nothing.
                 try:
                     result["archive_runs"] = archive_runs(tuple(args.maintenance_unit))
+                except Exception:
+                    pass
+            if args.timer_state:
+                # Read before the tick for the same reason: a stopped timer leaves no recent tick.
+                # Left out when it can't be read: main_timer_stopped is then unknown.
+                try:
+                    active = timer_active(args.unit)
+                    if active is not None:
+                        result["timer_active"] = active
                 except Exception:
                     pass
             result["tick"] = controller(args.unit, tuple(args.maintenance_unit))

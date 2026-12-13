@@ -332,6 +332,63 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertEqual(checks["collection"]["state"], "pending")
 
+    def test_main_timer_stopped_is_opt_in_and_fires_after_ninety_minutes_with_nothing_unsent(self):
+        self.assertNotIn("main_timer_stopped", self.tick(0))
+        self.state = {}
+        stopped = self.facts["main_timer_stopped"] = {"timer_active": True, "unsent": 0}
+        self.assertEqual(self.tick(0)["main_timer_stopped"]["state"], "healthy")
+        # A stopped timer with usnm_ocr work unsent is a pause the hosts don't feel yet.
+        stopped.update(timer_active=False, unsent=4)
+        checks = self.tick(60)
+        self.assertEqual((checks["main_timer_stopped"]["state"], checks["main_timer_stopped"]["unsent"]),
+                         ("healthy", 4))
+        stopped["unsent"] = 0
+        for at in range(120, 120 + F.MAIN_TIMER_STOPPED_HOLD_S, 60):
+            self.assertEqual(self.tick(at)["main_timer_stopped"]["state"], "pending")
+        checks = self.tick(120 + F.MAIN_TIMER_STOPPED_HOLD_S)
+        self.assertEqual([checks["main_timer_stopped"][key] for key in ("state", "reason", "unsent", "threshold_s")],
+                         ["firing", "timer_stopped", 0, 5400])
+        at = 180 + F.MAIN_TIMER_STOPPED_HOLD_S
+        # Work arriving or the timer starting ends it, and the hold starts again from nothing.
+        for change in ({"unsent": 1}, {"timer_active": True}):
+            stopped.update(change)
+            self.assertEqual(self.tick(at)["main_timer_stopped"]["state"], "healthy")
+            stopped.update(timer_active=False, unsent=0)
+            checks = self.tick(at + 60)
+            self.assertEqual((checks["main_timer_stopped"]["state"], checks["main_timer_stopped"]["duration_s"]),
+                             ("pending", 0))
+            at += 120
+        # A value that is missing is unknown, unless the other one already says healthy.
+        for record, state, reason in (({"timer_active": None, "unsent": 0}, "unknown", "timer_state_not_reported"),
+                                      ({"timer_active": None, "unsent": None}, "unknown", "timer_state_not_reported"),
+                                      ({"timer_active": False, "unsent": None}, "unknown", "unsent_unavailable"),
+                                      ({"timer_active": True, "unsent": None}, "healthy", None),
+                                      ({"timer_active": None, "unsent": 2}, "healthy", None)):
+            with self.subTest(record=record):
+                self.facts["main_timer_stopped"] = record
+                check = self.tick(at)["main_timer_stopped"]
+                self.assertEqual((check["state"], check.get("reason")), (state, reason))
+                self.assertEqual(check.get("unsent", "absent"), "absent" if record["unsent"] is None else record["unsent"])
+                at += 60
+
+    def test_an_archive_runs_pauses_never_fire_main_timer_stopped_and_a_rotation_defers_it(self):
+        # The held-page archive starts the timer again in the gap after each batch. Batches of 40
+        # minutes, the longest on record, with 10-minute gaps, for three hours: never over the hold.
+        stopped = self.facts["main_timer_stopped"] = {"timer_active": False, "unsent": 0}
+        for at in range(0, 3 * 3600, 60):
+            stopped["timer_active"] = at % 3000 >= 2400
+            self.assertEqual(self.tick(at)["main_timer_stopped"]["state"],
+                             "healthy" if stopped["timer_active"] else "pending")
+        # A planned rotation stops the timer and empties the queue (#1687): pending until the window ends.
+        self.state = {}
+        stopped["timer_active"] = False
+        rotation = {"reason": "#529 claim", "started_at": NOW, "until": NOW + 7200}
+        for at in range(0, 7200, 60):
+            checks = self.tick(at, rotation=rotation)
+        self.assertEqual((checks["main_timer_stopped"]["state"], checks["main_timer_stopped"]["rotation_until"]),
+                         ("pending", NOW + 7200))
+        self.assertEqual(self.tick(7200)["main_timer_stopped"]["state"], "firing")
+
     def test_handoff_r2_copy_is_opt_in_and_fires_on_a_failed_stale_or_missing_copy(self):
         self.assertNotIn("handoff_r2_copy", self.tick(0))
         self.state = {}

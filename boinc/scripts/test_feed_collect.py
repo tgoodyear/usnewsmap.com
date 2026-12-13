@@ -1400,6 +1400,112 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual((facts.get("archive_runs"), "tick" in facts), (expected, False))
             self.assertIn("controller", facts["errors"])
 
+    def test_the_main_timers_state_is_opt_in_and_rides_along_with_a_stale_tick(self):
+        # #2118: --timer-state adds timer_active for --unit's own timer, with a tick or without one.
+        main, tick = "usnm-boinc-priority-controller@main.service", {"ok": True, "seconds": 5, "finished_at": NOW}
+        for output, expected in (("LoadState=loaded\nActiveState=active\n", True),
+                                 ("LoadState=loaded\nActiveState=inactive\n", False),
+                                 ("LoadState=loaded\nActiveState=failed\n", False),
+                                 ("LoadState=not-found\nActiveState=inactive\n", None),
+                                 ("LoadState=loaded\n", None), ("", None)):
+            with self.subTest(output=output), patch.object(C, "run", return_value=output.encode()) as run:
+                self.assertIs(C.timer_active(main), expected)
+                self.assertEqual(run.call_args.args[0][:3],
+                                 ["systemctl", "show", "usnm-boinc-priority-controller@main.timer"])
+        with fixture() as root:
+            output = root / "controller.json"
+            for argv, state, expected in ((["--timer-state"], False, False), (["--timer-state"], True, True),
+                                          (["--timer-state"], None, None), (["--timer-state"], OSError("x"), None),
+                                          ([], False, None)):
+                for ticked in (True, False):
+                    with self.subTest(argv=argv, state=state, ticked=ticked), \
+                            patch.object(C, "controller", return_value=tick,
+                                         side_effect=None if ticked else C.NoRecentTick()), \
+                            patch.object(C, "reported_tick_age", return_value=1234), \
+                            patch.object(C, "timer_active", return_value=state,
+                                         side_effect=state if isinstance(state, Exception) else None) as read, \
+                            patch.object(C.time, "time", return_value=NOW):
+                        C.main(["controller", *argv, "--unit", main, "--output", str(output)])
+                        document = json.loads(output.read_text())
+                        self.assertEqual((document.get("tick"), document.get("error"), document.get("timer_active")),
+                                         (tick, None, expected) if ticked else (None, C.NO_RECENT_TICK, expected))
+                        self.assertEqual(read.called, bool(argv))
+                        if argv:
+                            read.assert_called_once_with(main)
+
+    def test_main_timer_stopped_is_opt_in_and_reads_the_timer_and_the_unsent_ocr_work(self):
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"main_timer_stopped": True}
+        envelope = {"schema_version": 1, "source": "controller", "observed_at": NOW, "error": C.NO_RECENT_TICK}
+        docs = CollectionTests.documents(self)
+        qwen = docs["/server"]["units"][0]
+        self.assertEqual(qwen["app"], "usnm_qwen")
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("main_timer_stopped", C.collect(config))
+            # A controller source without --timer-state: the state is not reported. Qwen work is not OCR work.
+            self.assertEqual(C.collect(watched)["main_timer_stopped"], {"timer_active": None, "unsent": 0})
+            for active in (True, False):
+                docs["/controller"]["timer_active"] = active
+                self.assertEqual(C.collect(watched)["main_timer_stopped"], {"timer_active": active, "unsent": 0})
+                self.assertNotIn("main_timer_stopped", C.collect(config))
+            docs["/server"]["units"] += [dict(qwen, id=qwen["id"] + 1, app="usnm_ocr", unsent=2),
+                                         dict(qwen, id=qwen["id"] + 2, app="usnm_ocr", unsent=3)]
+            self.assertEqual(C.collect(watched)["main_timer_stopped"], {"timer_active": False, "unsent": 5})
+            # The state rides in the no-recent-tick envelope a stopped timer leaves, fresh and well formed only.
+            for fields, expected in (({"timer_active": False}, False), ({"timer_active": True}, True), ({}, None),
+                                     ({"timer_active": "inactive"}, None), ({"timer_active": 0}, None),
+                                     ({"timer_active": False, "observed_at": NOW - C.MAX_AGE - 1}, None),
+                                     ({"timer_active": False, "observed_at": NOW + 1}, None)):
+                with self.subTest(fields=fields):
+                    docs["/controller"] = envelope | fields
+                    facts = C.collect(watched)
+                    self.assertEqual(facts["main_timer_stopped"], {"timer_active": expected, "unsent": 5})
+                    self.assertEqual(facts["sources"]["controller"]["state"], "unknown")
+            # A state that is not true or false fails the controller source, like any malformed field.
+            docs["/controller"] = CollectionTests.documents(self)["/controller"] | {"timer_active": "inactive"}
+            facts = C.collect(watched)
+            self.assertEqual(facts["sources"]["controller"]["reason"], "unavailable_or_invalid")
+            self.assertEqual(facts["main_timer_stopped"], {"timer_active": None, "unsent": 5})
+            # No server source: the unsent count is not known.
+            docs["/controller"]["timer_active"] = False
+            docs["/server"] = {"schema_version": 1, "source": "server", "observed_at": NOW,
+                               "error": "source unavailable"}
+            self.assertEqual(C.collect(watched)["main_timer_stopped"], {"timer_active": False, "unsent": None})
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"main_timer_stopped": value})
+
+    def test_a_main_timer_left_stopped_with_nothing_unsent_fires_after_its_hold(self):
+        # #2118: the archive stops main's timer for a batch and a failed run can leave it stopped. Two
+        # 40-minute pauses with a 10-minute gap between them, then the timer stays off. While a tick is
+        # recent the source reports it with the state. After that it reports no recent tick with the state.
+        config = {"server": "/server", "controller": "/controller", "main_timer_stopped": True}
+        left_off = NOW + 3000
+        state, states = {}, {}
+        for at in range(NOW, left_off + F.MAIN_TIMER_STOPPED_HOLD_S + 60, 60):
+            active = 2400 <= at - NOW < 3000
+            docs = CollectionTests.documents(self)
+            for doc in docs.values():
+                doc["observed_at"] = at
+            docs["/server"]["units"] = [unit for unit in docs["/server"]["units"] if unit["app"] != "usnm_ocr"]
+            if active or at - NOW < 900:
+                docs["/controller"]["tick"]["finished_at"] = at
+                docs["/controller"]["timer_active"] = active
+            else:
+                docs["/controller"] = {"schema_version": 1, "source": "controller", "observed_at": at,
+                                       "error": C.NO_RECENT_TICK, "timer_active": False}
+            with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                    patch.object(C.time, "time", return_value=at):
+                facts = C.collect(config)
+            document, state = F.evaluate(facts, json.loads(json.dumps(state)), at, 10000 + at - NOW, "boot", "cfg")
+            check = {check["code"]: check for check in document["checks"]}["main_timer_stopped"]
+            self.assertEqual(check["state"], "healthy" if active else "pending" if at < left_off + 5400 else "firing")
+            states.setdefault(check["state"], at)
+        self.assertEqual(states, {"pending": NOW, "healthy": NOW + 2400,
+                                  "firing": left_off + F.MAIN_TIMER_STOPPED_HOLD_S})
+        self.assertEqual((check["reason"], check["unsent"], check["threshold_s"]), ("timer_stopped", 0, 5400))
+
     def test_an_archive_that_leaves_mains_timer_off_alerts(self):
         # #2118: on 23 Nov 2026 usnm_ocr sat at 0 unsent while an archive kept main's timer stopped.
         # Here the timer stays stopped after the run. The run's 15 minutes of grace over, main's overdue

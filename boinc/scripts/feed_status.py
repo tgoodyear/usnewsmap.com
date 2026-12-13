@@ -82,7 +82,7 @@ DELIVERY_TEST_EVENT = "boinc_feed_delivery_test"
 # controller source failure, every other check, and a controller tick that fails, still fire.
 ROTATION_FILE = "rotation.json"
 ROTATION_MAX_MINUTES = 240
-ROTATION_DEFERRED = ("cpu_shortage", "usnm_ocr_no_work", "controller_progress")
+ROTATION_DEFERRED = ("cpu_shortage", "usnm_ocr_no_work", "controller_progress", "main_timer_stopped")
 NO_RECENT_TICK = "no_recent_controller_tick"  # feed_collect.NO_RECENT_TICK
 # A held-page archive run (#835): every archive unit holds the controller host's tick lock while it
 # dispatches and bridges a batch, so the main plan's tick waits and the drain plans skip, and the main
@@ -119,13 +119,24 @@ DRILL_MAX_AGE_S = 35 * 86400      # a monthly drill, with a few days of slack
 # changes them (feed_collect.collect puts the result in facts["handoff_r2_limits"]).
 HANDOFF_R2_MAX_AGE_S = 2 * 3600
 HANDOFF_R2_FAILED_HOLD_S = 45 * 60
+# The main controller timer left stopped (#2118), on only when the config sets "main_timer_stopped".
+# The held-page archive stops the timer for each batch and starts it again in the gap before the
+# next, and a failed run can leave it stopped. The condition is the timer inactive with no usnm_ocr
+# result unsent, and an evaluation that sees the timer active or work unsent starts the hold again.
+# The archive unit sizes a batch for a pause of about ten minutes and starts none once its
+# 55-minute budget cannot cover a typical one, so the last batch starts by about minute 45, and the
+# longest batch on record took 40 minutes (26 Nov 2026): a whole run counted as one pause ends
+# within about 85 minutes. 90 minutes is past that and well inside the three hours
+# usnm_ocr_no_work can wait behind a run.
+MAIN_TIMER_STOPPED_HOLD_S = 90 * 60
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
-                "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy")),
-    ("controller", ("controller_tick", "plan_discovery") + CONTROLLER_SIGNAL_CHECKS),
+                "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
+                "main_timer_stopped")),
+    ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped") + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
     ("dbbackup", DB_CHECKS),
@@ -465,6 +476,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     copy = facts.get("handoff_r2_copy")
     if copy is not None:
         handoff_r2_check(check, copy, now, facts.get("handoff_r2_limits"))
+    stopped = facts.get("main_timer_stopped")
+    if stopped is not None:
+        main_timer_check(check, stopped)
     admission = facts.get("general_admission")
     if admission is not None:
         # Opt-in (#1715): a class the newest cohort journal left generally admitted that the policy
@@ -527,6 +541,23 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
              "maintenance_failure_at": maintenance_at,
              "collection_elapsed": carried, "archive_runs": archived_runs}
     return document, state
+
+
+def main_timer_check(check, stopped):
+    """main_timer_stopped (#2118): the main controller timer inactive while no usnm_ocr result is
+    unsent, held for MAIN_TIMER_STOPPED_HOLD_S. An active timer or unsent work is healthy whatever
+    the other value is. Otherwise a value that is missing makes it unknown."""
+    active, unsent = stopped["timer_active"], stopped["unsent"]
+    known = {} if unsent is None else {"unsent": unsent}
+    if active is True or (unsent is not None and unsent > 0):
+        check("main_timer_stopped", False, **known)
+    elif active is None:
+        check("main_timer_stopped", None, reason="timer_state_not_reported", **known)
+    elif unsent is None:
+        check("main_timer_stopped", None, reason="unsent_unavailable")
+    else:
+        check("main_timer_stopped", True, MAIN_TIMER_STOPPED_HOLD_S, generation="timer_stopped",
+              reason="timer_stopped", unsent=0)
 
 
 def handoff_r2_check(check, copy, now, limits=None):
