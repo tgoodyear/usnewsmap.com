@@ -95,7 +95,15 @@ describe("examples", () => {
       const clicked = parseView(serializeView({ ...DEFAULTS, ...ex.view }));
       const plain = parseViewUrl(viewUrl({ ...DEFAULTS, q: clicked.q }));
       const legacy = parseViewUrl(`${searchPath(clicked.q, clicked.mode)}${serializeView(clicked)}`);
-      for (const view of [clicked, parseViewUrl(viewUrl(clicked)), legacy, plain]) {
+      const views = [clicked, parseViewUrl(viewUrl(clicked)), legacy, plain];
+      if (ex.legacyQ) {
+        // Links made from the query before OCR misreadings were added: bare,
+        // and with the example's filters.
+        const old = { ...clicked, q: ex.legacyQ };
+        const oldPath = searchPath(old.q, old.mode);
+        views.push(parseViewUrl(oldPath), parseViewUrl(`${oldPath}${serializeView(old)}`));
+      }
+      for (const view of views) {
         const sent = searchQuery(searchParams(view), "VERSION");
         sent.delete("v");
         queries.add(sent.toString());

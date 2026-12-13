@@ -115,11 +115,21 @@ pub(super) fn for_page(path: &str, query: &str) -> Option<Head> {
     })
 }
 
-/// An example's search with other filters: the description says what was
-/// searched, and the title names the example's topic rather than its query,
-/// which with OCR misreadings is mostly alternatives.
+/// An example's search with other filters. With the example's dates, the
+/// title names the example's topic rather than its query, which with OCR
+/// misreadings is mostly alternatives; a language or state filter doesn't
+/// change what the topic is. Other dates may be another event entirely
+/// ("Cuba" in 1898 is not the missile crisis), so those keep the query's
+/// title. The description always says what was searched.
 fn for_example_search(example: &Example, path: &str, query: &str, q: &str) -> Head {
     let mut head = for_search(path, query, q);
+    let requested = |key: &str| normalized(key, &param(query, key).unwrap_or_default());
+    let same_dates = ["from", "to"]
+        .iter()
+        .all(|key| requested(key) == normalized(key, &preset_value(example, key)));
+    if !same_dates {
+        return head;
+    }
     let congress = param(query, "source").as_deref() == Some("congress");
     let lead = if congress {
         "Records of Congress: "
@@ -184,7 +194,15 @@ fn normalized(key: &str, value: &str) -> String {
 
 /// Whether a URL's effective filters are exactly the example's.
 fn same_filters(example: &Example, query: &str) -> bool {
-    let wanted = |key: &str| match example.view.get(key) {
+    let requested = |key: &str| normalized(key, &param(query, key).unwrap_or_default());
+    FILTERS
+        .iter()
+        .all(|key| requested(key) == normalized(key, &preset_value(example, key)))
+}
+
+/// The example's own value of a URL parameter, lists joined with commas.
+fn preset_value(example: &Example, key: &str) -> String {
+    match example.view.get(key) {
         Some(serde_json::Value::Array(values)) => values
             .iter()
             .filter_map(|value| value.as_str())
@@ -192,11 +210,7 @@ fn same_filters(example: &Example, query: &str) -> bool {
             .join(","),
         Some(value) => value.as_str().unwrap_or_default().to_owned(),
         None => String::new(),
-    };
-    let requested = |key: &str| normalized(key, &param(query, key).unwrap_or_default());
-    FILTERS
-        .iter()
-        .all(|key| requested(key) == normalized(key, &wanted(key)))
+    }
 }
 
 fn for_example(example: &Example) -> Head {
@@ -552,8 +566,14 @@ mod tests {
             example_title(krieg)
         );
         assert_eq!(
-            for_page(&path, "lang=fre").unwrap().title,
+            for_page(&path, "from=1870-01-01&to=1871-12-31&lang=fre")
+                .unwrap()
+                .title,
             "Newspaper coverage of Krieg · US News Map"
+        );
+        assert_eq!(
+            for_page(&path, "lang=fre").unwrap().title,
+            "Newspaper coverage of Krieg OR krleg OR krteg · US News Map"
         );
     }
 
@@ -563,12 +583,34 @@ mod tests {
         let legacy = search_path(whigs.legacy_q.as_deref().unwrap());
         assert_eq!(for_page(&legacy, "").unwrap().title, example_title(whigs));
         assert_eq!(
-            for_page(&legacy, "state=GA").unwrap().title,
+            for_page(&legacy, "from=1834-01-01&to=1856-12-31&state=GA")
+                .unwrap()
+                .title,
             "Newspaper coverage of Whig Party · US News Map"
         );
         assert_eq!(
-            for_page(&path_of(whigs), "state=GA").unwrap().title,
+            for_page("/examples/whigs", "state=GA").unwrap().title,
             "Newspaper coverage of Whig Party · US News Map"
+        );
+        // Without the example's dates it is a search for the old query.
+        assert_eq!(
+            for_page(&legacy, "state=GA").unwrap().title,
+            "Newspaper coverage of Whig OR Whigs · US News Map"
+        );
+    }
+
+    #[test]
+    fn an_examples_name_needs_its_dates() {
+        // "Cuba" is the query of the Cuban Missile Crisis example; in 1898
+        // it is the Spanish-American War.
+        let head = for_page("/search/cuba", "from=1898-01-01&to=1898-12-31").unwrap();
+        assert_eq!(head.title, "Newspaper coverage of cuba · US News Map");
+        let head = for_page("/search/cuba", "from=1962-10-15&to=1962-11-15&lang=fre").unwrap();
+        assert!(
+            head.title
+                .starts_with("Newspaper coverage of Cuban Missile Crisis"),
+            "{}",
+            head.title
         );
     }
 
@@ -602,13 +644,11 @@ mod tests {
     fn other_filters_or_a_partial_view_are_not_the_example() {
         let war = example("mexican-war");
         let path = path_of(war);
-        // Other filters keep the example's name but not its years.
+        // With the example's dates, other filters keep its name but not
+        // its years.
         for query in [
-            "from=1846-01-01",
-            "state=GA",
             "from=1846-01-01&to=1849-12-31&state=GA",
-            "from=1900-01-01&to=1910-12-31",
-            "mode=near&near=3",
+            "from=1846-01-01&to=1849-12-31&mode=near&near=3",
         ] {
             let head = for_page(&path, query).unwrap();
             assert_eq!(
@@ -617,9 +657,30 @@ mod tests {
             );
         }
         assert_eq!(
-            for_page(&path, "source=congress").unwrap().title,
+            for_page(&path, "from=1846-01-01&to=1849-12-31&source=congress")
+                .unwrap()
+                .title,
             "Records of Congress: Mexican-American War · US News Map"
         );
+        // The example page has its dates unless the URL changes them.
+        assert_eq!(
+            for_page("/examples/mexican-war", "state=GA").unwrap().title,
+            "Newspaper coverage of Mexican-American War · US News Map"
+        );
+        // Other dates may be another event, so the title is the query's.
+        for query in [
+            "from=1846-01-01",
+            "state=GA",
+            "from=1900-01-01&to=1910-12-31",
+        ] {
+            let head = for_page(&path, query).unwrap();
+            assert!(
+                head.title
+                    .starts_with("Newspaper coverage of \"Mexican war\" OR"),
+                "{query}: {}",
+                head.title
+            );
+        }
         // Filters the app would ignore or normalize are the same search.
         for query in [
             "from=not-a-date",

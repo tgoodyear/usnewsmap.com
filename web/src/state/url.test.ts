@@ -59,11 +59,11 @@ describe("view URL", () => {
     expect(parseViewUrl("https://usnewsmap.com/search/gold?lang=ger")).toEqual(parseView("?q=gold&lang=ger"));
   });
 
-  it("names the example, without its years, when its dates are cleared", () => {
+  it("does not restore the preset title when an example's dates are cleared", () => {
     window.history.replaceState(null, "", "/examples/cross-of-gold?from=&to=");
     const { result, unmount } = renderHook(() => useView());
     expect(result.current[0]).toMatchObject({ from: "", to: "" });
-    expect(document.title).toBe("Newspaper coverage of Cross of Gold, 1896 · US News Map");
+    expect(document.title).toBe('Newspaper coverage of "cross of gold" OR… · US News Map');
     unmount();
     window.history.replaceState(null, "", "/");
   });

@@ -347,8 +347,13 @@ export function searchTitle(view: ViewState, path = ""): string {
     const plain = !preset && FILTERS.every((key) => same(view[key], DEFAULTS[key]));
     const matches = FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
     if (plain || matches) return exampleTitle(example);
-    // Other filters keep the example's name, not its years or its query.
-    return `${lead}${shorten(exampleTopic(example), TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
+    // With the example's dates, other filters keep its name but not its
+    // years. Other dates may be another event ("Cuba" in 1898 is not the
+    // missile crisis), so those fall through to the query's title.
+    const dates = (["from", "to"] as const).every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
+    if (dates) {
+      return `${lead}${shorten(exampleTopic(example), TITLE_LIMIT - lead.length - TITLE_SUFFIX.length)}${TITLE_SUFFIX}`;
+    }
   }
   const terms = view.q
     .replace(/\p{Cc}/gu, " ")

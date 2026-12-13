@@ -24,12 +24,16 @@
     "url": "/examples/cross-of-gold?tab=table&z=4"
   },
   {
-    "title": "Newspaper coverage of Cross of Gold, 1896 · US News Map",
+    "title": "Newspaper coverage of \"cross of gold\" OR… · US News Map",
     "url": "/examples/cross-of-gold?from=1900-01-01&to=1901-12-31"
   },
   {
-    "title": "Newspaper coverage of Cross of Gold, 1896 · US News Map",
+    "title": "Newspaper coverage of \"cross of gold\" OR… · US News Map",
     "url": "/examples/cross-of-gold?from=&to="
+  },
+  {
+    "title": "Newspaper coverage of Cross of Gold, 1896 · US News Map",
+    "url": "/examples/cross-of-gold?state=NE"
   },
   {
     "title": "Mexican-American War in newspapers, 1846–1849 · US News Map",
@@ -44,16 +48,20 @@
     "url": "/search/mexican-war?t=1847-01-01&z=4"
   },
   {
-    "title": "Newspaper coverage of Mexican-American War · US News Map",
+    "title": "Newspaper coverage of mexican war · US News Map",
     "url": "/search/mexican-war?state=GA"
   },
   {
-    "title": "Newspaper coverage of Mexican-American War · US News Map",
+    "title": "Newspaper coverage of mexican war · US News Map",
     "url": "/search/mexican-war?from=1846-01-01"
   },
   {
-    "title": "Records of Congress: Mexican-American War · US News Map",
+    "title": "Records of Congress: mexican war · US News Map",
     "url": "/search/mexican-war?source=congress"
+  },
+  {
+    "title": "Records of Congress: Mexican-American War · US News Map",
+    "url": "/search/mexican-war?from=1846-01-01&to=1849-12-31&source=congress"
   },
   {
     "title": "Mexican-American War in newspapers, 1846–1849 · US News Map",
@@ -69,11 +77,23 @@
   },
   {
     "title": "Newspaper coverage of Whig Party · US News Map",
+    "url": "/search/Whig%20OR%20Whigs?from=1834-01-01&to=1856-12-31&state=GA"
+  },
+  {
+    "title": "Newspaper coverage of Whig OR Whigs · US News Map",
     "url": "/search/Whig%20OR%20Whigs?state=GA"
   },
   {
     "title": "Newspaper coverage of Krieg · US News Map",
+    "url": "/search/krieg?from=1870-01-01&to=1871-12-31&lang=fre"
+  },
+  {
+    "title": "Newspaper coverage of krieg · US News Map",
     "url": "/search/krieg?lang=fre"
+  },
+  {
+    "title": "Newspaper coverage of cuba · US News Map",
+    "url": "/search/cuba?from=1898-01-01&to=1898-12-31"
   },
   {
     "title": "Newspaper coverage of old glory · US News Map",
