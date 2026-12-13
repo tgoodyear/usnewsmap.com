@@ -40,6 +40,38 @@ The page count has barely changed since October. Since then the changes have bee
 - **Page view.** Since 17 November, pages we have read again ourselves have a view that shows their text where the words sit on the scan. There you can mark a word right or wrong.
 - **Example searches that allow for misreadings.** This week 225 of the example searches gained OCR misreadings that people had judged to be real mentions. The Dred Scott example now also finds "drad Scott" and "Dred scolt", and the Mexican War example finds "mcxican war" and "mexicau war".
 
+## Languages
+
+The index holds newspapers in 29 languages. English accounts for 21,987,425 pages. The smallest is Creek, with 4 pages.
+
+<Bars
+  title="Pages by language, the ten largest after English"
+  data={[
+    { label: "German", value: 618990 },
+    { label: "Spanish", value: 425352 },
+    { label: "Polish", value: 168565 },
+    { label: "French", value: 135191 },
+    { label: "Yiddish", value: 127668 },
+    { label: "Italian", value: 89894 },
+    { label: "Czech", value: 57551 },
+    { label: "Norwegian", value: 49371 },
+    { label: "Serbian", value: 43486 },
+    { label: "Japanese", value: 32839 },
+  ]}
+>
+  Pages are counted by their own language, found from the words on each page. A page that mixes two languages counts in
+  each. Source: <a href="/datasets">dataset details</a>.
+</Bars>
+
+The search's language filter, added on 2 October, matches a page's own language and not only the language its newspaper is cataloged in. A German page in a mostly English newspaper is found under German.
+
+Two changes this week:
+
+- **Example searches by language.** Since 10 December the home page lists example searches by language as well as by era. 28 of the 29 languages have examples. An example must match at least five pages, so Creek has none.
+- **A catalog correction.** The 99 pages counted as Hebrew all belong to one newspaper, the Rhode Island Israelite, which is in Yiddish and English. From the next full rebuild it will be indexed that way.
+
+Language also decides how a page is read again. The Japanese pages needed software made for Japanese, and the German test below is about one typeface.
+
 ## Volunteer computing
 
 Reading this many pages again takes a lot of computing, so we share the work through [BOINC](https://boinc.berkeley.edu/), the software behind many volunteer science projects. A computer that joins downloads a task, reads the scans in it and sends back the text. Returned text goes through the same checks as any other reading before a search uses it.
