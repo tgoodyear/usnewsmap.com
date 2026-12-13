@@ -3124,7 +3124,8 @@ class QueueFeed:
                     errors.append(error)
             # A newer message not settled (not retired, or its claim isn't that message any
             # more) is a conflict, as before.
-            conflict = conflict or any(page not in done for page, _ in settled)
+            conflict = conflict or any((page, claim["message"], claim.get("claimed_at")) not in done
+                                       for page, claim in settled)
         self.persist()
         if errors:
             raise_transport_errors(errors)
@@ -3186,11 +3187,13 @@ class QueueFeed:
         keeps its claim and journal, and one confirmed retire-settled step per STEP_IDS pages
         checks the newer claim is still that message (sha256 and claimed_at, as renewal does),
         records the ledger outcome already_imported, so the seeder never queues the page again,
-        and deletes the message. Returns the pages settled; a re-read the step refused (or one
-        with no claimed_at to check) is not."""
+        and deletes the message. Returns the claims settled, as (page, message sha256,
+        claimed_at); a re-read the step refused (or one with no claimed_at to check) is not."""
         done, entries = set(), []
         for group in chunks([(page, claim) for page, claim in rereads if claim.get("claimed_at")]):
-            by_doc = {claim["doc_id"]: (page, claim) for page, claim in group}
+            # By claim, not page: two newer messages for one page each keep their own result.
+            by_claim = {(claim["doc_id"], claim["message"], claim["claimed_at"]): (page, claim)
+                        for page, claim in group}
             summary = self.transport.retire_settled(
                 [(claim["doc_id"], self.claims[page]["message"], owned[page]["job"]["id"]) for page, claim in group],
                 True,
@@ -3199,13 +3202,14 @@ class QueueFeed:
             listed = summary.get("rereads")
             require(isinstance(listed, list), "invalid retire-settled summary")
             for entry in listed:
-                require(isinstance(entry, dict) and entry.get("doc_id") in by_doc, "invalid retire-settled summary")
-                page, claim = by_doc[entry["doc_id"]]
-                if (entry.get("message_sha256"), entry.get("claimed_at"), entry.get("job")) != \
-                        (claim["message"], claim["claimed_at"], owned[page]["job"]["id"]):
+                key = (entry.get("doc_id"), entry.get("message_sha256"), entry.get("claimed_at")) \
+                    if isinstance(entry, dict) else None
+                require(key in by_claim, "invalid retire-settled summary")
+                page, claim = by_claim[key]
+                if entry.get("job") != owned[page]["job"]["id"]:
                     continue
                 if entry.get("done") in ("deleted", "lease_lost"):
-                    done.add(page)
+                    done.add((page, claim["message"], claim["claimed_at"]))
                 entries.append({"page": page, "job": owned[page]["job"]["id"],
                                 "message_sha256": self.claims[page]["message"],
                                 "newer_message_sha256": claim["message"],

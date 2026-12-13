@@ -195,6 +195,12 @@ pub enum ClaimCommands {
         /// Echoed in the summary, so a reader can tell this run's from an older one.
         #[arg(long)]
         nonce: String,
+        /// The state store holding the ocr-sync lock, taken while re-reads are settled;
+        /// one of the two is required with --reread.
+        #[arg(long, conflicts_with = "cosmos")]
+        state_file: Option<PathBuf>,
+        #[arg(long)]
+        cosmos: Option<String>,
     },
     /// Hand-off job: give claimed pages back to the queue, for the nodes.
     Release {
@@ -562,6 +568,8 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
             queue_url,
             summary,
             nonce,
+            state_file,
+            cosmos,
         } => {
             anyhow::ensure!(
                 (1..=64).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric()),
@@ -587,18 +595,44 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                 .as_deref()
                 .map(usnm_store::queue::open)
                 .transpose()?;
-            let ledger = usnm_ocr_local::ledger::load(curated.as_ref()).await?;
-            let body = x::retire_all(
-                handoff.as_ref(),
-                &ledger,
-                &claims,
-                confirm,
-                &nonce,
-                queue.as_deref(),
-                Some(curated.as_ref()),
-                &rereads,
-            )
+            // With re-reads, the ocr-sync lock (as enqueue, seed and claim pull take it) from
+            // before the ledger is read until the outcomes are written, so no reservation is
+            // made in between.
+            let locked = if rereads.is_empty() {
+                None
+            } else {
+                let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
+                    usnm_state::docs::open_endpoint(&endpoint)?
+                } else {
+                    Arc::new(FileDocs::open(
+                        state_file.context("--reread needs --cosmos or --state-file")?,
+                    )?)
+                };
+                let state = State::new(docs);
+                let lock = usnm_ocr_local::boinc::Held::take(&state).await?;
+                Some((state, lock))
+            };
+            let body = async {
+                let ledger = usnm_ocr_local::ledger::load(curated.as_ref()).await?;
+                anyhow::Ok(
+                    x::retire_all(
+                        handoff.as_ref(),
+                        &ledger,
+                        &claims,
+                        confirm,
+                        &nonce,
+                        queue.as_deref(),
+                        Some(curated.as_ref()),
+                        &rereads,
+                    )
+                    .await,
+                )
+            }
             .await;
+            if let Some((state, lock)) = locked {
+                lock.release(&state).await?;
+            }
+            let body = body?;
             crate::atomic(&summary, &serde_json::to_vec_pretty(&body)?)?;
             println!("{}", body["counts"]);
         }

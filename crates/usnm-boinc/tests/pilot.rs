@@ -4232,6 +4232,25 @@ mod queue_feed {
                 .await
             }
         };
+        // A ledger whose latest reservation for the page isn't this message's: refused.
+        let mut stale = ledger.clone();
+        stale.queued.remove(DOC);
+        let body = claim::retire_all(
+            f.handoff.as_ref(),
+            &stale,
+            &[(DOC, sha.as_str(), id)],
+            true,
+            "n4",
+            Some(q),
+            Some(curated),
+            &[(DOC, newer_sha.as_str(), newer.claimed_at.as_str(), id)],
+        )
+        .await;
+        assert!(body["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("latest reservation"));
+        assert_eq!(handoff_claim(&f).await, newer);
         let wrong = settle("2020-01-01T00:00:00.000000Z".into()).await;
         assert!(wrong["rereads"][0]["why"]
             .as_str()

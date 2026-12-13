@@ -5144,6 +5144,7 @@ class RetireFake(QueueFake):
                             for doc, sha, job in claims if doc in self.refuse],
                 "rereads": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
                              **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
+                                and (doc, sha) not in self.reread_refuse
                                 else {"why": "the claim for it is another claim"})}
                             for doc, sha, at, job in rereads]}
 
@@ -5227,6 +5228,17 @@ class RetireSettledTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different message"):
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(len(self.fake.rereads), 1)
+
+    def test_two_rereads_of_one_page_each_keep_their_own_result(self):
+        # The step deletes one and refuses the other: the refused one is still a conflict.
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        first, second = self.newer(), leased(1, NOW - 30, NOW + 3600)
+        second["message_sha256"] = "f" * 64
+        self.fake.reread_refuse = {(message(1)["doc_id"], "e" * 64)}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([first, second], 2, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.rereads[-1]), 2)
 
     def test_a_reread_without_claimed_at_is_not_settled(self):
         feed = self.feed("confirm")

@@ -1198,6 +1198,23 @@ class OnpremStep(unittest.TestCase):
         self.assertEqual({e["plan"] for e in events}, {"native-feed-9"})
 
     @unittest.skipUnless(shutil.which("flock"), "native flock is required")
+    def test_retire_settled_takes_the_handoff_lock_alone_even_when_scoped(self):
+        # It rewrites claim files another plan's claim step may also rewrite.
+        import shlex
+
+        self.write_handoff_env()
+        Path(self.conf.name, "run").mkdir()
+        script = f'exec {shlex.quote(shutil.which("flock"))} "$@"\n'
+        done, _ = self.run_for_real(
+            "--env", "prod", "--target", "handoff", "--step", "retire-settled", "--wait-mins", "1",
+            "--var", "HANDOFF_RETIRE=a_b:" + "d" * 64 + ":" + "e" * 64, "--var", "RETIRE_NONCE=abcdefgh12",
+            "--var", "PLAN_SCOPE=native-feed-9", flock_script=script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        taken = {(e["lock"], e["mode"]) for e in self.lock_events() if e["phase"] == "acquired"}
+        self.assertIn(("usnm-boinc-handoff.lock", "exclusive"), taken)
+        self.assertFalse([lock for lock, _ in taken if ".plan-" in lock], taken)
+
+    @unittest.skipUnless(shutil.which("flock"), "native flock is required")
     def test_plan_scoped_steps_share_the_handoff_lock_and_take_their_plans_own(self):
         # #1836: plans that tick side by side run their hand-off steps at once, one per plan,
         # and a step without a scope (the archive's, an operator's) still excludes them all.

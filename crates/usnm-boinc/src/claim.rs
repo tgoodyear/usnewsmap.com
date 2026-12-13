@@ -1541,8 +1541,9 @@ impl Reread {
 /// sha256 and `claimed_at` (as [`renew`] checks), and not ended. The ledger gets an
 /// [`ALREADY_IMPORTED`](usnm_ocr_local::ledger::ALREADY_IMPORTED) outcome for it first, so the
 /// seeder never queues it again, then its message is deleted and the claim ended
-/// `reread_settled`. The outcome is stamped after `latest_outcome` (the page's latest outcome in
-/// the ledger) and the message's own `queued_at`, so it supersedes both, and is written to its
+/// `reread_settled`. The caller holds the `ocr-sync` lock and loaded `ledger` under it: the
+/// message must be the page's latest reservation there. The outcome is stamped after the page's
+/// latest outcome in the ledger and the message's own `queued_at`, so it supersedes both, and is written to its
 /// own file, `<run>-<first 16 of the sha256>`.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle_reread(
@@ -1554,7 +1555,7 @@ pub async fn settle_reread(
     claimed_at: &str,
     job: &str,
     run: &str,
-    latest_outcome: Option<chrono::DateTime<Utc>>,
+    ledger: &Ledger,
 ) -> anyhow::Result<Reread> {
     let Some(mut claim) = load(handoff, doc_id).await? else {
         bail!("no claim for {doc_id}");
@@ -1570,6 +1571,16 @@ pub async fn settle_reread(
     let queued_at = chrono::DateTime::parse_from_rfc3339(&claim.ledger.queued_at)
         .with_context(|| format!("the claim for {doc_id} has an invalid queued_at"))?
         .with_timezone(&Utc);
+    // The message must be the page's latest reservation (the caller holds the ocr-sync lock,
+    // so no newer one can appear before the outcome is written).
+    ensure!(
+        ledger
+            .queued
+            .get(doc_id)
+            .is_some_and(|q| q.queued_at == queued_at),
+        "the ledger's latest reservation for {doc_id} is not this message's"
+    );
+    let latest_outcome = ledger.outcomes.get(doc_id).map(|o| o.at);
     let floor = latest_outcome.map_or(queued_at, |at| at.max(queued_at));
     let now = Utc::now().max(floor + chrono::Duration::microseconds(1));
     // One outcomes file per message: a run settles many re-reads, maybe on one day.
@@ -1659,7 +1670,7 @@ pub async fn retire_all(
                     claimed_at,
                     job,
                     nonce,
-                    ledger.outcomes.get(doc_id).map(|o| o.at),
+                    ledger,
                 )
                 .await
             }

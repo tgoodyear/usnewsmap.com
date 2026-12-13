@@ -928,9 +928,10 @@ case $TARGET:$STEP in
     lock_file=usnm-boinc-handoff.lock
     # A scoped step (#1836): the hand-off lock shared, then its plan's own lock.
     [ -z "$PLAN_SCOPE" ] || plan_lock=usnm-boinc-handoff.plan-$PLAN_SCOPE.lock
-    # renew (#2146) rewrites claim files another plan's collect or release may also rewrite,
-    # so it takes the hand-off lock alone; its PLAN_SCOPE only names where its report goes.
-    [ "$TARGET:$STEP" != handoff:renew ] || plan_lock="" ;;
+    # renew (#2146) and retire-settled rewrite claim files another plan's claim, collect or
+    # release may also rewrite, so they take the hand-off lock alone; their PLAN_SCOPE only
+    # names where the report goes.
+    case $STEP in renew | retire-settled) [ "$TARGET" != handoff ] || plan_lock="" ;; esac ;;
 esac
 lock_started=$SECONDS
 # Who holds a lock, for the failure text: the sidecar files handoff_lock.py note-holder writes.

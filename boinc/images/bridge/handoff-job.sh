@@ -598,7 +598,8 @@ case "${HANDOFF_STEP:-}" in
           fail "HANDOFF_REREAD is <doc_id>:<message sha256>:<claimed_at>:<job id>[,...]"
         retire_args+=(--reread "$r")
       done
-      retire_args+=(--queue-url "$QUEUE_URL")
+      # The ocr-sync lock, as the claim step takes it, while the ledger is read and written.
+      retire_args+=(--queue-url "$QUEUE_URL" --cosmos "$COSMOS_ENDPOINT")
     fi
     retire_prefix=scheduler
     if [ -n "${BATCH_SCOPE:-}" ]; then
