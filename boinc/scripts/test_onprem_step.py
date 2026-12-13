@@ -841,10 +841,12 @@ class OnpremStep(unittest.TestCase):
         self.write_handoff_env()
         step = ("usnm-boinc-step --env prod --target handoff --step retire-settled --var HANDOFF_RETIRE=a_b:" +
                 "d" * 64 + ":" + "e" * 64 + " --var RETIRE_NONCE=abcdefgh12 --var RETIRE_CONFIRM=1 --wait-mins 30")
-        done = self.run_step(ssh=step + " --var PLAN_SCOPE=queue-feed-13 --what-if")
+        reread = "a_b:" + "f" * 64 + ":2026-12-13T10:00:00.123456Z:" + "e" * 64
+        done = self.run_step(ssh=step + " --var HANDOFF_REREAD=" + reread + " --var PLAN_SCOPE=queue-feed-13 --what-if")
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = [line.strip() for line in done.stdout.splitlines()]
         self.assertIn("HANDOFF_STEP=retire-settled", lines)
+        self.assertIn("HANDOFF_REREAD=" + reread, lines)
         self.assertIn("BATCH_SCOPE=queue-feed-13", lines)
         for extra in (" --var BATCH_SCOPE=other", " --var HANDOFF_RENEW=a_b", " --var LOCK_HOLDER=x"):
             with self.subTest(extra=extra):

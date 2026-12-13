@@ -549,6 +549,34 @@ async fn retries_after_14_days_dequeue_count_and_unroutable() {
 }
 
 #[tokio::test]
+async fn an_already_imported_reread_is_never_timed_out() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let old = now - chrono::Duration::days(15);
+    let rows = vec![mine(&doc(GER, 3, 1), 1, old)];
+    ledger::write_queued(fx.curated.as_ref(), &rows, old, "r1")
+        .await
+        .unwrap();
+    fx.outcome(
+        &doc(GER, 3, 1),
+        ledger::ALREADY_IMPORTED,
+        None,
+        now - chrono::Duration::days(1),
+    )
+    .await;
+    let r = fx
+        .seed(&Options {
+            dry_run: true,
+            ..plan(100)
+        })
+        .await
+        .unwrap();
+    assert_eq!(r.requeued.get("timed_out"), None);
+    assert_eq!(r.in_flight, 0);
+    assert!(r.requeue_pages.is_empty());
+}
+
+#[tokio::test]
 async fn the_scan_gate_holds_back_new_and_timed_out_pages_without_a_scan() {
     let fx = fixture().await;
     let old = Utc::now() - chrono::Duration::days(15);

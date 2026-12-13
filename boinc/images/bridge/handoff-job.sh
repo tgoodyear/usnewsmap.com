@@ -69,11 +69,16 @@
 #                         (left as they are), and echoing the nonce
 #   HANDOFF_STEP=retire-settled HANDOFF_RETIRE=<doc_id>:<message sha256>:<job id>[,...] (up to 100)
 #                         RETIRE_NONCE=<8 to 64 letters or digits> [RETIRE_CONFIRM=1]
+#                         [HANDOFF_REREAD=<doc_id>:<message sha256>:<claimed_at>:<job id>[,...]]
 #                         checks held claims whose job is published against the ledger (the page
 #                         imported after the claim's message was queued) and, only with
 #                         RETIRE_CONFIRM=1, writes each one's receipt under claims/retired/
-#                         (usnm-boinc claim retire-settled); a dry run without it. Never touches
-#                         the queue. Writes scheduler/retire-settled.json, or
+#                         (usnm-boinc claim retire-settled); a dry run without it. With
+#                         HANDOFF_REREAD (RETIRE_CONFIRM=1 and QUEUE_URL only), settles each
+#                         re-read of a page retired in the same run: checks the claim is that
+#                         message (sha256 and claimed_at), records the ledger outcome
+#                         already_imported, then deletes the message. Writes
+#                         scheduler/retire-settled.json, or
 #                         scheduler/plans/<plan>/retire-settled.json with the runner's BATCH_SCOPE
 #   HANDOFF_STEP=dead-letter JOB_IDS=<id>[,<id>...]
 #                         puts claimed pages whose BOINC workunit failed for good on
@@ -583,6 +588,18 @@ case "${HANDOFF_STEP:-}" in
       "") ;;
       *) fail "RETIRE_CONFIRM is 1 or unset" ;;
     esac
+    if [ -n "${HANDOFF_REREAD:-}" ]; then
+      [ "${RETIRE_CONFIRM:-}" = 1 ] || fail "HANDOFF_REREAD needs RETIRE_CONFIRM=1"
+      [ -n "${QUEUE_URL:-}" ] || fail "HANDOFF_REREAD needs QUEUE_URL"
+      IFS=, read -r -a retire_rereads <<< "$HANDOFF_REREAD"
+      [ "${#retire_rereads[@]}" -le 100 ] || fail "HANDOFF_REREAD is at most 100 re-reads"
+      for r in "${retire_rereads[@]}"; do
+        [[ $r =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z:[0-9a-f]{64}$ ]] ||
+          fail "HANDOFF_REREAD is <doc_id>:<message sha256>:<claimed_at>:<job id>[,...]"
+        retire_args+=(--reread "$r")
+      done
+      retire_args+=(--queue-url "$QUEUE_URL")
+    fi
     retire_prefix=scheduler
     if [ -n "${BATCH_SCOPE:-}" ]; then
       [[ $BATCH_SCOPE =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || fail "BATCH_SCOPE is a plan name: lower-case letters, digits and dashes"

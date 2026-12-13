@@ -1517,21 +1517,108 @@ pub async fn retire_settled(
     }
 }
 
+/// What [`settle_reread`] did with a re-read's claim.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reread {
+    /// Its `already_imported` outcome is in the ledger and its message deleted.
+    Deleted,
+    /// Its outcome is in the ledger, but the receipt no longer held the message (deleted, or
+    /// taken again after its lease): a copy that comes back is settled by the ledger.
+    LeaseLost,
+}
+
+impl Reread {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Reread::Deleted => "deleted",
+            Reread::LeaseLost => "lease_lost",
+        }
+    }
+}
+
+/// Settle a re-read of a retired claim's page (the maintainer's decision, 13 Dec 2026): the page
+/// was imported, so no job is made. The claim file must still be this claim, by its message's
+/// sha256 and `claimed_at` (as [`renew`] checks), and not ended. The ledger gets an
+/// [`ALREADY_IMPORTED`](usnm_ocr_local::ledger::ALREADY_IMPORTED) outcome for it first, so the
+/// seeder never queues it again, then its message is deleted and the claim ended
+/// `reread_settled`. The outcome is stamped after `latest_outcome`, the page's latest outcome in
+/// the ledger, so it supersedes it.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_reread(
+    handoff: &dyn ObjectStore,
+    queue: &dyn Queue,
+    curated: &dyn ObjectStore,
+    doc_id: &str,
+    message_sha256: &str,
+    claimed_at: &str,
+    job: &str,
+    run: &str,
+    latest_outcome: Option<chrono::DateTime<Utc>>,
+) -> anyhow::Result<Reread> {
+    let Some(mut claim) = load(handoff, doc_id).await? else {
+        bail!("no claim for {doc_id}");
+    };
+    ensure!(
+        usnm_ocr_contract::boinc::sha256(claim.text.as_bytes()) == message_sha256
+            && claim.claimed_at == claimed_at,
+        "the claim for {doc_id} is another claim"
+    );
+    ensure!(claim.ended.is_none(), "the claim for {doc_id} has ended");
+    // After the page's latest outcome, so this one is the page's outcome from now on.
+    let now = latest_outcome.map_or_else(Utc::now, |at| {
+        Utc::now().max(at + chrono::Duration::microseconds(1))
+    });
+    usnm_ocr_local::ledger::write_outcomes(
+        curated,
+        &[usnm_ocr_local::ledger::Outcome {
+            doc_id: doc_id.to_string(),
+            outcome: usnm_ocr_local::ledger::ALREADY_IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: format!("retired:{job}"),
+            at: now,
+            run: run.to_string(),
+            message_sha256: Some(message_sha256.to_string()),
+        }],
+        now,
+        run,
+    )
+    .await?;
+    let done = match queue.delete(&claim.received()).await {
+        Ok(()) => Reread::Deleted,
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => Reread::LeaseLost,
+        Err(e) => return Err(e),
+    };
+    claim.ended = Some("reread_settled".into());
+    save(handoff, doc_id, &claim).await?;
+    Ok(done)
+}
+
 /// [`retire_settled`] each of `claims` (doc id, message sha256, job), in order, for the step's
-/// summary. A claim that can't be retired is listed with why and doesn't stop the rest.
+/// summary. A claim that can't be retired is listed with why and doesn't stop the rest. With
+/// `confirm`, each of `rereads` (doc id, message sha256, `claimed_at`, job) whose doc's claim in
+/// `claims` is retired here, under that job, is settled with [`settle_reread`].
+#[allow(clippy::too_many_arguments)]
 pub async fn retire_all(
     handoff: &dyn ObjectStore,
     ledger: &Ledger,
     claims: &[(&str, &str, &str)],
     confirm: bool,
     nonce: &str,
+    queue: Option<&dyn Queue>,
+    curated: Option<&dyn ObjectStore>,
+    rereads: &[(&str, &str, &str, &str)],
 ) -> serde_json::Value {
     let (mut done, mut refused) = (Vec::new(), Vec::new());
+    let mut retired = std::collections::BTreeSet::new();
     for &(doc_id, message_sha256, job) in claims {
         let entry =
             serde_json::json!({"doc_id": doc_id, "message_sha256": message_sha256, "job": job});
         match retire_settled(handoff, ledger, doc_id, message_sha256, job, confirm).await {
             Ok(how) => {
+                if confirm && how != RetiredDone::Retirable {
+                    retired.insert((doc_id, job));
+                }
                 let mut entry = entry;
                 entry["done"] = how.word().into();
                 done.push(entry);
@@ -1547,11 +1634,48 @@ pub async fn retire_all(
             }
         }
     }
+    let mut settled_rereads = Vec::new();
+    for &(doc_id, message_sha256, claimed_at, job) in rereads {
+        let mut entry = serde_json::json!({"doc_id": doc_id, "message_sha256": message_sha256,
+                                           "claimed_at": claimed_at, "job": job});
+        let result = match (queue, curated) {
+            _ if !retired.contains(&(doc_id, job)) => Err(anyhow::anyhow!(
+                "its page's claim isn't retired in this run"
+            )),
+            (Some(queue), Some(curated)) => {
+                settle_reread(
+                    handoff,
+                    queue,
+                    curated,
+                    doc_id,
+                    message_sha256,
+                    claimed_at,
+                    job,
+                    nonce,
+                    ledger.outcomes.get(doc_id).map(|o| o.at),
+                )
+                .await
+            }
+            _ => Err(anyhow::anyhow!("no queue to settle it on")),
+        };
+        match result {
+            Ok(how) => entry["done"] = how.word().into(),
+            Err(e) => {
+                entry["why"] = format!("{e:#}")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+                    .into()
+            }
+        }
+        settled_rereads.push(entry);
+    }
     serde_json::json!({
         "schema_version": 1,
         "nonce": nonce,
         "created_at": Utc::now().timestamp(),
         "confirm": confirm,
+        "rereads": settled_rereads,
         "counts": {"settled": done.len(), "refused": refused.len()},
         "settled": done,
         "refused": refused,

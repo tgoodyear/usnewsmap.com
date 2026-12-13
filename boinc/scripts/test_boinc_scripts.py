@@ -1715,6 +1715,31 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertIn("--confirm", calls[0])
         self.assertTrue(calls[1].endswith("--prefix scheduler"), calls[1])
 
+    def test_handoff_retire_settled_settles_rereads_only_when_confirmed_with_a_queue(self):
+        # A re-read of a retired claim's page: its sha256 and claimed_at go to the step, which
+        # checks them, records already_imported and deletes the message.
+        self.stub(self.RETIRE_STUB)
+        sha, job, newer = "a" * 64, "b" * 64, "c" * 64
+        claims = f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}"
+        reread = f"sn1_1900-01-01_ed-1_seq-1:{newer}:2026-12-13T10:00:00.123456Z:{job}"
+        queue = "https://x.queue.core.windows.net"
+        r = self.handoff("retire-settled", RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims,
+                         HANDOFF_REREAD=reread, QUEUE_URL=queue)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertIn(f"--reread {reread}", calls[0])
+        self.assertIn(f"--queue-url {queue}", calls[0])
+        os.remove(self.log)
+        base = dict(RETIRE_NONCE="abcdefgh12", RETIRE_CONFIRM="1", HANDOFF_RETIRE=claims,
+                    HANDOFF_REREAD=reread, QUEUE_URL=queue)
+        for bad in (dict(RETIRE_CONFIRM=""), dict(QUEUE_URL=""),
+                    dict(HANDOFF_REREAD=f"sn1_1900-01-01_ed-1_seq-1:{newer}:{job}"),
+                    dict(HANDOFF_REREAD=f"sn1_1900-01-01_ed-1_seq-1:{newer}:2026-12-13 10:00:00Z:{job}"),
+                    dict(HANDOFF_REREAD=",".join([reread] * 101))):
+            r = self.handoff("retire-settled", **{**base, **bad})
+            self.assertNotEqual(r.returncode, 0, bad)
+        self.assertEqual(self.calls(), [])
+
     def test_handoff_retire_settled_refuses_bad_settings(self):
         sha, job = "a" * 64, "b" * 64
         base = dict(RETIRE_NONCE="abcdefgh12", HANDOFF_RETIRE=f"sn1_1900-01-01_ed-1_seq-1:{sha}:{job}")

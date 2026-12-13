@@ -4200,12 +4200,62 @@ mod queue_feed {
             &[(DOC, sha.as_str(), id), (DOC, other.as_str(), id)],
             true,
             "n1",
+            None,
+            None,
+            &[],
         )
         .await;
         assert_eq!(body["nonce"], "n1");
         assert_eq!(body["settled"][0]["done"], "already_retired");
         assert_eq!(body["settled"][1]["done"], "retired");
         assert_eq!(body["counts"]["refused"], 0);
+        // The re-read: settled only as this very claim (sha256 and claimed_at), then its
+        // already_imported outcome is in the ledger and its message deleted.
+        let newer_sha = usnm_ocr_contract::boinc::sha256(newer.text.as_bytes());
+        let q = f.fx.stores.queue.as_ref();
+        let curated = f.fx.stores.curated.as_ref();
+        let handoff = f.handoff.clone();
+        let (ledger_ref, sha_ref, newer_ref) = (&ledger, &sha, &newer_sha);
+        let settle = |at: String| {
+            let handoff = handoff.clone();
+            async move {
+                claim::retire_all(
+                    handoff.as_ref(),
+                    ledger_ref,
+                    &[(DOC, sha_ref.as_str(), id)],
+                    true,
+                    "n3",
+                    Some(q),
+                    Some(curated),
+                    &[(DOC, newer_ref.as_str(), at.as_str(), id)],
+                )
+                .await
+            }
+        };
+        let wrong = settle("2020-01-01T00:00:00.000000Z".into()).await;
+        assert!(wrong["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("another claim"));
+        assert_eq!(handoff_claim(&f).await, newer);
+        let body = settle(newer.claimed_at.clone()).await;
+        assert_eq!(body["rereads"][0]["done"], "deleted", "{body}");
+        assert_eq!(
+            handoff_claim(&f).await.ended.as_deref(),
+            Some("reread_settled")
+        );
+        let after = ledger::load(curated).await.unwrap();
+        let outcome = after.outcomes.get(DOC).unwrap();
+        assert_eq!(outcome.outcome, ledger::ALREADY_IMPORTED);
+        assert_eq!(outcome.message_sha256.as_deref(), Some(newer_sha.as_str()));
+        let left = f.fx.stores.queue.approximate_count(BULK).await.unwrap();
+        assert!(left < queued, "{left} {queued}");
+        // Ended now: settling it again is refused, and nothing else is written.
+        let again = settle(newer.claimed_at.clone()).await;
+        assert!(again["rereads"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("ended"));
     }
 
     #[tokio::test]
@@ -4263,6 +4313,9 @@ mod queue_feed {
             &[(DOC, sha.as_str(), &"c".repeat(64))],
             true,
             "n2",
+            None,
+            None,
+            &[],
         )
         .await;
         assert_eq!(body["counts"]["refused"], 1);

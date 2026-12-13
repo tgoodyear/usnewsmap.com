@@ -2470,17 +2470,25 @@ class Transport:
         return summary
 
     @timed("retire-settled")
-    def retire_settled(self, claims, confirm):
+    def retire_settled(self, claims, confirm, rereads=()):
         """Retire settled claims (stale-claim design, 13 Dec 2026), at most STEP_IDS: `claims`
         are (doc id, message sha256, job id). One hand-off retire-settled step, a dry run unless
         `confirm`; returns its summary, which lists each claim as retirable, retired or
-        already_retired (`settled`) or `refused`, with why. A failed step raises."""
+        already_retired (`settled`) or `refused`, with why. `rereads` (confirm only), as (doc id,
+        newer message sha256, its claimed_at, job id), are newer messages for those pages: each
+        one whose page is retired in the step and whose claim is still that message (sha256 and
+        claimed_at) gets the ledger outcome already_imported and its message deleted; the
+        summary's `rereads` lists each with `done` or `why`. A failed step raises."""
         require(0 < len(claims) <= STEP_IDS, "retire-settled takes 1 to STEP_IDS claims a step")
+        require(len(rereads) <= STEP_IDS and (confirm or not rereads), "re-reads are settled only when confirmed")
         nonce = uuid.uuid4().hex
         variables = {"HANDOFF_RETIRE": ",".join(f"{doc}:{message}:{job}" for doc, message, job in claims),
                      "RETIRE_NONCE": nonce}
         if confirm:
             variables["RETIRE_CONFIRM"] = "1"
+        if rereads:
+            variables["HANDOFF_REREAD"] = ",".join(f"{doc}:{message}:{claimed_at}:{job}"
+                                                   for doc, message, claimed_at, job in rereads)
         self.step("handoff", "retire-settled", **variables)
         scoped = bool(self.plan_scope and "retire-settled" in self.onprem_steps and self.config.get("step_command"))
         name = (f"scheduler/plans/{self.config['plan']}/retire-settled.json" if scoped
@@ -2988,10 +2996,6 @@ class QueueFeed:
                 pages.setdefault(page.replace("/", "_"), set()).add(message)
         for doc, messages in self.settled_messages.items():
             pages.setdefault(doc, set()).update(messages)
-        for doc, entry in (self.state.get("settled_rereads") or {}).items():
-            for message in entry.get("messages", []) if isinstance(entry, dict) else []:
-                if isinstance(message, str) and ID.fullmatch(message):
-                    pages.setdefault(doc, set()).add(message)
         return {doc: sorted(messages) for doc, messages in sorted(pages.items())}
 
     def publish_settled(self):
@@ -3112,14 +3116,15 @@ class QueueFeed:
                 errors.append(error)
                 retired = set()
             rereads = [(page, claim) for page, claim in settled if page in retired]
-            for page, claim in settled:
-                if page not in retired:
-                    conflict = True
+            done = set()
             if rereads:
                 try:
-                    self.settle_rereads(rereads, owned, now)
+                    done = self.settle_rereads(rereads, owned, now)
                 except (RuntimeError, ValueError, OSError) as error:
                     errors.append(error)
+            # A newer message not settled (not retired, or its claim isn't that message any
+            # more) is a conflict, as before.
+            conflict = conflict or any(page not in done for page, _ in settled)
         self.persist()
         if errors:
             raise_transport_errors(errors)
@@ -3178,52 +3183,45 @@ class QueueFeed:
     def settle_rereads(self, rereads, owned, now):
         """A newer message for a page whose claim is retired (the maintainer's decision, 13 Dec
         2026): the page was imported, so the re-read is done already. No job is made: the plan
-        keeps its claim and journal, the newer message goes on the held-pages list
-        (`settled_rereads`), and its claim is released, so the claim step deletes the message
-        when it comes round again."""
-        mine = self.state.setdefault("settled_rereads", {})
-        for page, claim in rereads:
-            entry = mine.setdefault(claim["doc_id"], {"page": page, "messages": [], "job": owned[page]["job"]["id"]})
-            if claim["message"] not in entry["messages"]:
-                entry["messages"].append(claim["message"])
-            entry["at"] = int(now)
-        self.persist()
-        # Listed first, so the claim step deletes the message rather than handing it to a plan.
-        publish = getattr(self.transport, "publish_held", None)
-        if publish is not None:
-            publish(self.held_pages())
-        self.transport.release([claim["doc_id"] for _, claim in rereads])
+        keeps its claim and journal, and one confirmed retire-settled step per STEP_IDS pages
+        checks the newer claim is still that message (sha256 and claimed_at, as renewal does),
+        records the ledger outcome already_imported, so the seeder never queues the page again,
+        and deletes the message. Returns the pages settled; a re-read the step refused (or one
+        with no claimed_at to check) is not."""
+        done, entries = set(), []
+        for group in chunks([(page, claim) for page, claim in rereads if claim.get("claimed_at")]):
+            by_doc = {claim["doc_id"]: (page, claim) for page, claim in group}
+            summary = self.transport.retire_settled(
+                [(claim["doc_id"], self.claims[page]["message"], owned[page]["job"]["id"]) for page, claim in group],
+                True,
+                [(claim["doc_id"], claim["message"], claim["claimed_at"], owned[page]["job"]["id"])
+                 for page, claim in group])
+            listed = summary.get("rereads")
+            require(isinstance(listed, list), "invalid retire-settled summary")
+            for entry in listed:
+                require(isinstance(entry, dict) and entry.get("doc_id") in by_doc, "invalid retire-settled summary")
+                page, claim = by_doc[entry["doc_id"]]
+                if (entry.get("message_sha256"), entry.get("claimed_at"), entry.get("job")) != \
+                        (claim["message"], claim["claimed_at"], owned[page]["job"]["id"]):
+                    continue
+                if entry.get("done") in ("deleted", "lease_lost"):
+                    done.add(page)
+                entries.append({"page": page, "job": owned[page]["job"]["id"],
+                                "message_sha256": self.claims[page]["message"],
+                                "newer_message_sha256": claim["message"],
+                                "done": entry.get("done"), "why": entry.get("why")})
         try:
-            print(json.dumps({"event": "boinc_batch_reread_settled", "schema_version": 1,
-                              "pages": [{"page": page, "job": owned[page]["job"]["id"],
-                                         "message_sha256": self.claims[page]["message"],
-                                         "newer_message_sha256": claim["message"]} for page, claim in rereads]},
+            print(json.dumps({"event": "boinc_batch_reread_settled", "schema_version": 1, "pages": entries},
                              sort_keys=True), file=sys.stderr, flush=True)
         except (OSError, ValueError):
             pass
-
-    def prune_rereads(self, now):
-        """Drop a settled re-read from the held-pages list once the plan no longer claims its
-        page (archived) and two leases have passed since it was released: by then the claim
-        step has had the message back and deleted it. So the seeder doesn't count the page as
-        settled for good."""
-        mine = self.state.get("settled_rereads") or {}
-        keep = 2 * int(self.config["lease_hours"]) * 3600
-        held = {claim.get("doc_id") for claim in self.claims.values()}
-        gone = [doc for doc, entry in mine.items()
-                if doc not in held and not (isinstance(entry, dict) and type(entry.get("at")) is int
-                                            and now < entry["at"] + keep)]
-        for doc in gone:
-            del mine[doc]
-        if gone:
-            self.persist()
+        return done
 
     def retire_sweep(self, journals, now):
         """Every tick, retire up to STEP_IDS held claims whose journal here (`journals`: page ->
         this plan's current journal) is published, so a newer message for one is taken at once.
         A claim retired already, or checked within RETIRE_RECHECK_SECS, is passed over. A failed
         step is logged and the tick goes on."""
-        self.prune_rereads(now)
         if self.retire_mode() == "off":
             return
         due = [page for page, claim in sorted(self.claims.items())

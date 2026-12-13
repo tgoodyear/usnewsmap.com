@@ -62,6 +62,9 @@ pub struct Queued {
 
 pub const IMPORTED: &str = "imported";
 pub const DEAD_LETTERED: &str = "dead_lettered";
+/// A re-read of a page whose earlier run was imported, retired and deleted without a new job
+/// (the stale-claim design, 13 Dec 2026): settled, like an import.
+pub const ALREADY_IMPORTED: &str = "already_imported";
 /// A page whose ledger row was written but whose message was never put.
 pub const NOT_SENT: &str = "not_sent";
 /// The dead-letter cause for a page no node could route.
@@ -71,7 +74,7 @@ pub const UNROUTABLE: &str = "unroutable";
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub doc_id: String,
-    /// [`IMPORTED`], [`DEAD_LETTERED`] or [`NOT_SENT`].
+    /// [`IMPORTED`], [`ALREADY_IMPORTED`], [`DEAD_LETTERED`] or [`NOT_SENT`].
     pub outcome: String,
     /// A dead letter's cause (`dequeue_count`, `invalid`, `permanent`,
     /// `unroutable`); none for a v1 dead letter or an import.

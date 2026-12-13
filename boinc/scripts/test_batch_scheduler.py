@@ -5117,29 +5117,35 @@ class RenewFake(QueueFake):
 
 class RetireFake(QueueFake):
     """The retire-settled step (stale-claim design, 13 Dec 2026): what it was asked, and its
-    summary. `refuse` names doc ids the step refuses; `fail` makes the step raise."""
+    summary. `refuse` names doc ids the step refuses; `reread_refuse` names doc ids whose
+    re-read it refuses (the claim is another one); `fail` makes the step raise."""
 
     def __init__(self, waiting):
         super().__init__(waiting)
         self.retirements = []
-        self.released = []
+        self.rereads = []
         self.refuse = set()
+        self.reread_refuse = set()
         self.fail = None
 
-    def release(self, doc_ids):
-        self.released.append(("release", list(doc_ids)))
-
-    def retire_settled(self, claims, confirm):
+    def retire_settled(self, claims, confirm, rereads=()):
         self.actions.append(("retire-settled", len(claims), confirm))
         self.retirements.append((list(claims), confirm))
+        if rereads:
+            self.rereads.append(list(rereads))
         if self.fail:
             raise self.fail
         done = "retired" if confirm else "retirable"
+        retired = {doc for doc, _, _ in claims if doc not in self.refuse} if confirm else set()
         return {"schema_version": 1, "nonce": "n", "confirm": confirm,
                 "settled": [{"doc_id": doc, "message_sha256": sha, "job": job, "done": done}
                             for doc, sha, job in claims if doc not in self.refuse],
                 "refused": [{"doc_id": doc, "message_sha256": sha, "job": job, "why": "queued again"}
-                            for doc, sha, job in claims if doc in self.refuse]}
+                            for doc, sha, job in claims if doc in self.refuse],
+                "rereads": [{"doc_id": doc, "message_sha256": sha, "claimed_at": at, "job": job,
+                             **({"done": "deleted"} if doc in retired and doc not in self.reread_refuse
+                                else {"why": "the claim for it is another claim"})}
+                            for doc, sha, at, job in rereads]}
 
 
 class RetireSettledTests(unittest.TestCase):
@@ -5159,7 +5165,7 @@ class RetireSettledTests(unittest.TestCase):
         return batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
 
     def newer(self):
-        item = message(1)
+        item = leased(1, NOW - 60, NOW + 3600)
         item["message_sha256"] = "e" * 64
         return item
 
@@ -5187,12 +5193,13 @@ class RetireSettledTests(unittest.TestCase):
         self.assertEqual(len(self.fake.retirements), 2)
 
     def assert_settled_reread(self):
-        # The plan keeps its claim and journal; the newer message is listed and released.
+        # The plan keeps its claim and journal; the step was asked to settle the newer message
+        # as that very claim (sha256 and claimed_at), with the old claim it retires.
         self.assertEqual(self.state["claims"][self.page]["message"], message(1)["message_sha256"])
-        self.assertEqual(self.state["settled_rereads"][message(1)["doc_id"]]["messages"], ["e" * 64])
-        self.assertIn("e" * 64, batch.QueueFeed(self.config, self.state, self.fake, lambda: None)
-                      .held_pages()[message(1)["doc_id"]])
-        self.assertIn(("release", [message(1)["doc_id"]]), self.fake.released)
+        self.assertEqual(self.fake.rereads[-1],
+                         [(message(1)["doc_id"], "e" * 64, self.newer()["claimed_at"], "1".zfill(64))])
+        self.assertEqual(self.fake.retirements[-1],
+                         ([(message(1)["doc_id"], message(1)["message_sha256"], "1".zfill(64))], True))
         self.assertFalse([a for a in self.fake.actions if a[0] == "export"])
 
     def test_a_confirmed_retirement_settles_the_newer_message_as_done(self):
@@ -5201,7 +5208,7 @@ class RetireSettledTests(unittest.TestCase):
         feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assert_settled_reread()
 
-    def test_the_sweep_retires_ahead_so_a_newer_message_needs_no_step(self):
+    def test_the_sweep_retires_ahead_and_the_newer_message_is_still_checked_by_the_step(self):
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
         feed.retire_sweep(self.journals, NOW)
@@ -5209,21 +5216,26 @@ class RetireSettledTests(unittest.TestCase):
         feed.retire_sweep(self.journals, NOW)
         self.assertEqual(len(self.fake.retirements), 1)
         feed.record([self.newer()], 1, self.journals, now=NOW)
-        self.assertEqual(len(self.fake.retirements), 1)
+        self.assertEqual(len(self.fake.retirements), 2)
         self.assert_settled_reread()
 
-    def test_a_settled_reread_is_dropped_two_leases_after_its_page_is_archived(self):
+    def test_a_reread_the_step_refuses_stays_a_conflict(self):
+        # Claimed again since (another claimed_at): the step neither records nor deletes it.
         feed = self.feed("confirm")
         feed.record([message(1)], 1, now=NOW)
-        feed.record([self.newer()], 1, self.journals, now=NOW)
-        later = NOW + 2 * self.config["lease_hours"] * 3600
-        feed.prune_rereads(later)
-        self.assertIn(message(1)["doc_id"], self.state["settled_rereads"])
-        del self.state["claims"][self.page]
-        feed.prune_rereads(later - 1)
-        self.assertIn(message(1)["doc_id"], self.state["settled_rereads"])
-        feed.prune_rereads(later)
-        self.assertEqual(self.state["settled_rereads"], {})
+        self.fake.reread_refuse = {message(1)["doc_id"]}
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([self.newer()], 1, self.journals, now=NOW)
+        self.assertEqual(len(self.fake.rereads), 1)
+
+    def test_a_reread_without_claimed_at_is_not_settled(self):
+        feed = self.feed("confirm")
+        feed.record([message(1)], 1, now=NOW)
+        item = message(1)
+        item["message_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "different message"):
+            feed.record([item], 1, self.journals, now=NOW)
+        self.assertEqual(self.fake.rereads, [])
 
     def test_a_retired_claim_in_dry_run_mode_is_asked_again_and_stays_a_conflict(self):
         feed = self.feed("confirm")
@@ -5233,7 +5245,7 @@ class RetireSettledTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different message"):
             feed.record([self.newer()], 1, self.journals, now=NOW)
         self.assertEqual(self.fake.retirements[-1][1], False)
-        self.assertNotIn("settled_rereads", self.state)
+        self.assertEqual(self.fake.rereads, [])
 
     def test_a_refused_retirement_stays_a_conflict(self):
         feed = self.feed("confirm")

@@ -96,7 +96,9 @@ use usnm_store::ObjectStore;
 
 use super::enqueue::{self, message_language, QueueReport, MAX_PAGES};
 use super::held_pages::{self, HeldPages};
-use super::ledger::{self, Ledger, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, UNROUTABLE};
+use super::ledger::{
+    self, Ledger, Queued, ALREADY_IMPORTED, DEAD_LETTERED, IMPORTED, NOT_SENT, UNROUTABLE,
+};
 use super::scan_gate::{self, ScanGate};
 use super::supersession;
 use super::sync::Lease;
@@ -726,7 +728,7 @@ fn retry_kind(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> Option<(&'stat
     match after {
         None => (now - q.queued_at >= chrono::Duration::days(REQUEUE_AFTER_DAYS))
             .then_some(("timed_out", true)),
-        Some(o) if o.outcome == IMPORTED => None,
+        Some(o) if o.outcome == IMPORTED || o.outcome == ALREADY_IMPORTED => None,
         Some(o) if o.outcome == NOT_SENT => Some((NOT_SENT, true)),
         Some(o) if o.outcome == DEAD_LETTERED => match o.cause.as_deref() {
             Some("dequeue_count") => Some(("dequeue_count", true)),
