@@ -429,15 +429,26 @@ fn rewrite(
     Ok(out)
 }
 
+/// `v` moved right by `dx`. `usnm_alto::check` doesn't bound coordinates,
+/// so a sum that overflows `i64`, or isn't a finite number, fails the merge
+/// instead of panicking or wrapping.
 fn shift(v: &str, dx: u32) -> anyhow::Result<String> {
     let v = v.trim();
     if let Ok(i) = v.parse::<i64>() {
-        return Ok((i + i64::from(dx)).to_string());
+        let x = i
+            .checked_add(i64::from(dx))
+            .with_context(|| format!("HPOS `{v}` moved by {dx} overflows"))?;
+        return Ok(x.to_string());
     }
     let f: f64 = v
         .parse()
         .with_context(|| format!("HPOS `{v}` isn't a number"))?;
-    Ok((f + f64::from(dx)).to_string())
+    let x = f + f64::from(dx);
+    ensure!(
+        f.is_finite() && x.is_finite(),
+        "HPOS `{v}` moved by {dx} isn't a finite number"
+    );
+    Ok(x.to_string())
 }
 
 /// One page's ALTO from its strips' (each strip's left edge `x0` and the
@@ -849,6 +860,28 @@ mod tests {
         assert!(w
             .write_event(Event::Text(quick_xml::events::BytesText::new("five!")))
             .is_err());
+    }
+
+    #[test]
+    fn an_hpos_that_would_overflow_fails_the_merge() {
+        let a = strip_alto(300, &[(10, "one")]);
+        let big = format!("HPOS=\"{}\"", i64::MAX);
+        let b = String::from_utf8(strip_alto(200, &[(5, "two")]))
+            .unwrap()
+            .replace("HPOS=\"5\"", &big)
+            .into_bytes();
+        assert!(String::from_utf8_lossy(&b).contains(&big));
+        // Alone, at offset 0, the value is kept as it is.
+        let alone = merge_alto(&[(0, b.clone())], 200, &Limits::default()).unwrap();
+        assert!(String::from_utf8_lossy(&alone).contains(&big));
+        // Moved by a nonzero offset it would overflow: an error, no panic.
+        let err = merge_alto(&[(0, a), (300, b)], 500, &Limits::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("overflows"), "{err:#}");
+        assert!(shift("1e308", 1).is_ok());
+        for v in ["inf", "-inf", "NaN", "1e309"] {
+            assert!(shift(v, 1).is_err(), "{v}");
+        }
+        assert_eq!(shift("-5", 3).unwrap(), "-2");
     }
 
     #[test]
