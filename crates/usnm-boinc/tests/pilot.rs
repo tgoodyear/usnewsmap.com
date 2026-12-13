@@ -4203,6 +4203,7 @@ mod queue_feed {
             None,
             None,
             &[],
+            None,
         )
         .await;
         assert_eq!(body["nonce"], "n1");
@@ -4228,6 +4229,7 @@ mod queue_feed {
                     Some(q),
                     Some(curated),
                     &[(DOC, newer_ref.as_str(), at.as_str(), id)],
+                    None,
                 )
                 .await
             }
@@ -4244,6 +4246,7 @@ mod queue_feed {
             Some(q),
             Some(curated),
             &[(DOC, newer_sha.as_str(), newer.claimed_at.as_str(), id)],
+            None,
         )
         .await;
         assert!(body["rereads"][0]["why"]
@@ -4357,6 +4360,7 @@ mod queue_feed {
             None,
             None,
             &[],
+            None,
         )
         .await;
         assert_eq!(body["counts"]["refused"], 1);

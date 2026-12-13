@@ -1556,6 +1556,7 @@ pub async fn settle_reread(
     job: &str,
     run: &str,
     ledger: &Ledger,
+    held: Option<&usnm_ocr_local::boinc::Held>,
 ) -> anyhow::Result<Reread> {
     let Some(mut claim) = load(handoff, doc_id).await? else {
         bail!("no claim for {doc_id}");
@@ -1586,6 +1587,10 @@ pub async fn settle_reread(
     // One outcomes file per message: a run settles many re-reads, maybe on one day.
     let run = format!("{run}-{}", &message_sha256[..16]);
     let run = run.as_str();
+    // The ocr-sync lease still held, or the ledger read under it may be stale.
+    if let Some(held) = held {
+        held.check()?;
+    }
     usnm_ocr_local::ledger::write_outcomes(
         curated,
         &[usnm_ocr_local::ledger::Outcome {
@@ -1626,6 +1631,7 @@ pub async fn retire_all(
     queue: Option<&dyn Queue>,
     curated: Option<&dyn ObjectStore>,
     rereads: &[(&str, &str, &str, &str)],
+    held: Option<&usnm_ocr_local::boinc::Held>,
 ) -> serde_json::Value {
     let (mut done, mut refused) = (Vec::new(), Vec::new());
     let mut retired = std::collections::BTreeSet::new();
@@ -1671,6 +1677,7 @@ pub async fn retire_all(
                     job,
                     nonce,
                     ledger,
+                    held,
                 )
                 .await
             }

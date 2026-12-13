@@ -624,6 +624,7 @@ pub async fn run(command: ClaimCommands) -> anyhow::Result<()> {
                         queue.as_deref(),
                         Some(curated.as_ref()),
                         &rereads,
+                        locked.as_ref().map(|(_, held)| held),
                     )
                     .await,
                 )
