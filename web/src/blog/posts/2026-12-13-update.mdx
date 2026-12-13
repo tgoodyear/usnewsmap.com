@@ -144,7 +144,7 @@ When a page is read whole, lines from neighboring columns sometimes run together
 
 ### Binarization test
 
-We tried Sauvola binarization, an adaptive way of turning faint scans into black and white before reading them, on 60 low-contrast pages. The share of words read correctly rose by about 8 percentage points, but the share of wrong or spurious words rose by about 7. We had decided beforehand to adopt it only if the added errors were at most half the gain, so this is a negative result and we did not change how pages are read. The words were judged by a language model, not by people ([GitHub issue 2393](https://github.com/tgoodyear/usnewsmap.com/issues/2393)).
+We tried Sauvola binarization, an adaptive way of turning faint scans into black and white before reading them, on 60 low-contrast pages. For every 100 words on a page, counted in the longer of the two readings, it added about 8 correctly read words and about 7 wrong or spurious ones. We had decided beforehand to adopt it only if the added errors were at most half the gain, so this is a negative result and we did not change how pages are read. The words were judged by a language model, not by people ([GitHub issue 2393](https://github.com/tgoodyear/usnewsmap.com/issues/2393)).
 
 ## Next post
 
