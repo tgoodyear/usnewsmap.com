@@ -53,7 +53,7 @@ test("the home page links to the blog", async ({ page }) => {
   await expect(page.locator("footer.credits").getByRole("link", { name: "Blog" })).toHaveAttribute("href", "/blog");
 });
 
-test("the API serves each blog page with its own head, and no page for an unknown post", async ({ request }) => {
+test("the API serves each blog page with its own head, and no page for an unknown post", async ({ page, request }) => {
   test.skip(!withApi, "the API writes each page's head and status");
   const index = await request.get("/blog");
   expect(index.status()).toBe(200);
@@ -64,10 +64,12 @@ test("the API serves each blog page with its own head, and no page for an unknow
     const post = await request.get(`/blog/${slug}`);
     expect(post.status(), slug).toBe(200);
     expect(post.headers()["x-robots-tag"], slug).toBeUndefined();
-    const html = await post.text();
-    expect(html).toContain(`<title>${title} · US News Map</title>`);
-    expect(html).toContain(`content="${description}"`);
-    expect(html).toContain(`href="https://usnewsmap.com/blog/${slug}"`);
+    // Read from the parsed page, so text the API escapes (an ampersand, an apostrophe) compares
+    // as written and each value comes from its own tag.
+    await page.setContent(await post.text());
+    await expect(page).toHaveTitle(`${title} · US News Map`);
+    await expect(page.locator('meta[name="description"]')).toHaveAttribute("content", description);
+    await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", `https://usnewsmap.com/blog/${slug}`);
   }
   expect((await request.get("/blog/no-such-post")).status()).toBe(404);
 });
