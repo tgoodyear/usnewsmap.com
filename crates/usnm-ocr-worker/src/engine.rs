@@ -974,7 +974,7 @@ EOF
         .unwrap();
         let t = Tesseract {
             catalog: usnm_ocr_route::ENGINES.clone(),
-            runner: Runner::Host(script),
+            runner: Runner::Host(script.clone()),
             sandbox: None,
             version: "5.5.0".into(),
             installed: ["eng".to_owned()].into(),
@@ -1024,6 +1024,30 @@ EOF
         // The strips' images don't stay in the scratch directory.
         assert!(!work.join("strip-0.png").exists());
         assert!(!work.join("strip-1.png").exists());
+
+        // A right-to-left page is never cut: the same two columns in Hebrew
+        // or Yiddish are read whole, as without the cut.
+        for rtl in ["heb", "yid"] {
+            std::fs::remove_file(&log).unwrap();
+            let t = Tesseract {
+                catalog: usnm_ocr_route::ENGINES.clone(),
+                runner: Runner::Host(script.clone()),
+                sandbox: None,
+                version: "5.5.0".into(),
+                installed: [rtl.to_owned()].into(),
+                psm: 3,
+                dpi: 300,
+                threads: 1,
+                timeout: Duration::from_secs(30),
+                column_cut: true,
+            };
+            let out = t.ocr(&image, rtl, &work).await.unwrap();
+            assert_eq!(out.text, "page text\n\x0c", "{rtl}");
+            assert_eq!(options(&out)["column_cut"], "right to left", "{rtl}");
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(args.lines().count(), 1, "{rtl}: {args}");
+            assert!(args.starts_with("input.png page -l "), "{rtl}: {args}");
+        }
     }
 
     #[test]

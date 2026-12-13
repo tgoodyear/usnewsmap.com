@@ -467,28 +467,44 @@ impl Engine for Tesseract {
                         "the page's scratch slot: {e:#}"
                     )))
                 })?;
-                let out = self.read(image, &models, &dir.path, level.as_deref()).await;
+                let out = self
+                    .read(image, language, &models, &dir.path, level.as_deref())
+                    .await;
                 sb.release(dir).await;
                 out
             }
-            None => self.read(image, &models, work, None).await,
+            None => self.read(image, language, &models, work, None).await,
         }
     }
 }
 
+/// Whether the column cut reads a page in `language` (ISO 639-3) as strips:
+/// only when it reads left to right, by the same test as
+/// `usnm_alto::split_columns`. The strips are put back left to right, which
+/// would reverse the columns of a right-to-left page (Hebrew, Yiddish).
+fn cuts(language: &str) -> bool {
+    usnm_alto::default_dir(language, None) == usnm_alto::Dir::Ltr
+}
+
 impl Tesseract {
-    /// Reads `image` with `models` in `work`, whole or as column strips.
+    /// Reads `image` in `language` with `models` in `work`, whole or as
+    /// column strips. With the column cut on, a page that doesn't read left
+    /// to right is read whole, its options recording `right to left`.
     async fn read(
         &self,
         image: &Path,
+        language: &str,
         models: &str,
         work: &Path,
         level: Option<&str>,
     ) -> Result<EngineOutput, EngineError> {
-        if self.column_cut {
+        if !self.column_cut {
+            self.read_page(image, models, work, level).await
+        } else if cuts(language) {
             self.read_page_cut(image, models, work, level).await
         } else {
-            self.read_page(image, models, work, level).await
+            let out = self.read_page(image, models, work, level).await?;
+            Ok(cut_options(out, "right to left"))
         }
     }
 
@@ -930,6 +946,19 @@ mod line_tests {
         assert!(parse_line_tsv("not a tsv", 1).is_err());
         assert!(parse_line_tsv(&format!("{HEADER}\n5\t1\t1"), 1).is_err());
         assert_eq!(parse_line_tsv(HEADER, 2).unwrap().len(), 2);
+    }
+
+    /// Right-to-left languages are never cut, as `split_columns` never
+    /// repairs them; left-to-right ones are.
+    #[test]
+    fn only_left_to_right_pages_are_cut() {
+        for rtl in ["heb", "yid"] {
+            assert!(!cuts(rtl), "{rtl}");
+            assert_ne!(usnm_alto::default_dir(rtl, None), usnm_alto::Dir::Ltr);
+        }
+        for ltr in ["eng", "deu", "chr", "haw"] {
+            assert!(cuts(ltr), "{ltr}");
+        }
     }
 
     /// A strip is written to a new file only: a name the engine already put
