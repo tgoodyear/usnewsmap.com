@@ -444,9 +444,10 @@ Vite also emits `sitemap-pages.json` with source-content fingerprints for `/`,
 `/privacy`, `/credits` and `/datasets`, following their local imports (including
 shared visible components and the OCR credit catalog) and source HTML shell.
 It also has `/blog` and each post (`blogFingerprints` in `sitemap.ts`): a post's
-fingerprint is its `src/blog/posts.json` entry and its `.mdx` text only, so a new
-or edited post leaves the other posts' dates alone, and `/blog`'s is the list of
-entries. The API's `STATIC` list in `crates/usnm-api/src/site/sitemap.rs` is the
+fingerprint is its `src/blog/posts.json` entry, its `.mdx` text and the modules
+that text imports (the charts), so a new or edited post leaves the other posts'
+dates alone, and `/blog`'s is the list of entries. Both also follow the code that
+draws the blog (`src/blog/BlogPage.tsx` and what it imports). The API's `STATIC` list in `crates/usnm-api/src/site/sitemap.rs` is the
 four fixed pages plus `blog::paths()` from the same `posts.json`, and the API
 refuses a manifest that does not name exactly those paths. A checkpoint written
 before a path existed is read as usual: unchanged pages keep their dates and the

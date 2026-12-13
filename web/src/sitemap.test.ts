@@ -31,7 +31,7 @@ it("tracks page copy and shared visible sources, not emitted chunk names or buil
   expect(pageFingerprint(root, "page.tsx")).not.toBe(copy);
 });
 
-it("dates a post by its own entry and text, and the blog's index by the list", () => {
+it("dates a post by its own entry, text and imports, the index by the list, and both by the blog's code", () => {
   mkdirSync(resolve(root, "src/blog/posts"), { recursive: true });
   const post = (slug: string, title = `Post ${slug}`) => ({
     date: "2026-12-13",
@@ -41,7 +41,17 @@ it("dates a post by its own entry and text, and the blog's index by the list", (
   });
   const write = (posts: object[]) =>
     writeFileSync(resolve(root, "src/blog/posts.json"), JSON.stringify({ posts }, null, 2));
-  writeFileSync(resolve(root, "src/blog/posts/2026-12-13-a.mdx"), "First post.");
+  writeFileSync(resolve(root, "index.html"), "<title>US News Map</title>");
+  writeFileSync(
+    resolve(root, "src/blog/BlogPage.tsx"),
+    'import list from "./posts.json"; export const page = <p>{list.posts.length} posts</p>;',
+  );
+  writeFileSync(resolve(root, "src/blog/charts.tsx"), "export const Bars = () => <figure>bars</figure>;");
+  writeFileSync(
+    resolve(root, "src/blog/posts/2026-12-13-a.mdx"),
+    'import { Bars } from "../charts";\n\nFirst post.\n\n<Bars />',
+  );
+  rmSync(resolve(root, "src/blog/posts/2026-12-20-c.mdx"), { force: true });
   writeFileSync(resolve(root, "src/blog/posts/2026-12-13-b.mdx"), "Second post.");
   write([post("2026-12-13-a"), post("2026-12-13-b")]);
   const first = blogFingerprints(root);
@@ -56,7 +66,10 @@ it("dates a post by its own entry and text, and the blog's index by the list", (
   expect(blogFingerprints(root)).toEqual(first);
 
   // A post's text changes only that post.
-  writeFileSync(resolve(root, "src/blog/posts/2026-12-13-a.mdx"), "First post, corrected.");
+  writeFileSync(
+    resolve(root, "src/blog/posts/2026-12-13-a.mdx"),
+    'import { Bars } from "../charts";\n\nFirst post, corrected.\n\n<Bars />',
+  );
   const edited = blogFingerprints(root);
   expect(edited["/blog/2026-12-13-a"]).not.toBe(first["/blog/2026-12-13-a"]);
   expect(edited["/blog/2026-12-13-b"]).toBe(first["/blog/2026-12-13-b"]);
@@ -77,4 +90,19 @@ it("dates a post by its own entry and text, and the blog's index by the list", (
   expect(added["/blog/2026-12-13-a"]).toBe(retitled["/blog/2026-12-13-a"]);
   expect(added["/blog/2026-12-13-b"]).toBe(retitled["/blog/2026-12-13-b"]);
   expect(added["/blog/2026-12-20-c"]).toBeTruthy();
+
+  // A chart the first post imports is that post's content, and no other page's.
+  writeFileSync(resolve(root, "src/blog/charts.tsx"), "export const Bars = () => <figure>new bars</figure>;");
+  const charted = blogFingerprints(root);
+  expect(charted["/blog/2026-12-13-a"]).not.toBe(added["/blog/2026-12-13-a"]);
+  expect(charted["/blog/2026-12-13-b"]).toBe(added["/blog/2026-12-13-b"]);
+  expect(charted["/blog"]).toBe(added["/blog"]);
+
+  // The code that draws the blog is on every blog page.
+  writeFileSync(
+    resolve(root, "src/blog/BlogPage.tsx"),
+    'import list from "./posts.json"; export const page = <p>{list.posts.length} posts so far</p>;',
+  );
+  const redrawn = blogFingerprints(root);
+  for (const path of Object.keys(charted)) expect(redrawn[path], path).not.toBe(charted[path]);
 });
