@@ -6349,7 +6349,7 @@ class TimingsTests(unittest.TestCase):
                 self.assertNotIsInstance(error, batch.StepLockTimeout)
                 self.assertIsNotNone(error)
 
-    def test_a_longer_lock_wait_is_asked_of_submit_remote_and_gold_only(self):
+    def test_a_longer_lock_wait_is_asked_of_long_lock_steps_only(self):
         _, ((argv, kwargs),) = self.failing_step("", returncode=0, step_lock_wait_secs=1200)
         self.assertEqual(argv[argv.index("--wait-mins") + 1], "50")
         self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
@@ -6367,7 +6367,7 @@ class TimingsTests(unittest.TestCase):
         asked = {call.args[0][call.args[0].index("--step") + 1]: "--lock-wait-secs" in call.args[0]
                  for call in run.call_args_list}
         self.assertEqual(asked, {"gold-onboard": True, "gold-promote": True, "collect": False,
-                                 "spool-out": False, "batch-inventory": False})
+                                 "spool-out": True, "batch-inventory": True})
         with self.assertRaises(ValueError):
             batch.Transport(cfg, directory, step_lock_wait_secs=1201)
 

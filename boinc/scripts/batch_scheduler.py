@@ -857,7 +857,12 @@ class StepLockTimeout(RuntimeError):
 # write-held-pages waits for the hand-off lock exclusively, and another plan's collect holds it
 # shared for many minutes at --collect-parallel 4 (26-27 Nov 2026: native plans' ticks failed on
 # the host's 100 s default every time main collected), so it waits as long as these do.
+# spool-out and batch-inventory take the same hand-off lock shared, and another plan's renew or
+# retire-settled holds it exclusively for a minute or more under load (14 Dec 2026: native ticks
+# failed at inventory after the 100 s default), so they wait as long too. The fence is checked
+# again after the wait, so a wait that outlasts the controller's lock ends the step unrun.
 LONG_LOCK_STEPS = {("bridge", "submit-remote"), ("bridge", "gold-onboard"), ("bridge", "gold-promote"),
+                   ("bridge", "spool-out"), ("bridge", "batch-inventory"),
                    ("handoff", "write-held-pages")}
 # The native spot-check step (#1919) is never one of them: it always asks for its plan's short
 # wait (native_spot_check.lock_wait_secs), and a busy lock skips it for the tick.
