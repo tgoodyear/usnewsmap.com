@@ -168,6 +168,10 @@ def read_coverage(table, root, spool):
                 size, mtime = entry["bytes"], entry["mtime_ns"]
                 if not (isinstance(entry["name"], str) and type(size) is int and type(mtime) is int):
                     raise ValueError("a file entry has the wrong type")
+                # A unit's entry covers that unit's own files and no other unit's.
+                match = SPOOL_NAME.fullmatch(entry["name"])
+                if not match or match[1] != unit["workunit"]:
+                    raise ValueError(f"unit {unit['workunit']} lists {entry['name']}, which is not one of its files")
                 into[entry["name"]] = (size, mtime)
         return covered, listed, record.get("listed_at")
     except (ValueError, KeyError, TypeError) as error:
@@ -238,7 +242,8 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
                 # One it does not list arrived after it, or is read from another spool.
                 changed = [name for name in files_of[root]
                            if entries[name] != covered.get(name, listed.get(name, entries[name]))]
-                unaccounted = [name for name in files_of[root] if name in listed and name not in changed]
+                moved = set(changed)
+                unaccounted = [name for name in files_of[root] if name in listed and name not in moved]
                 unlisted = [name for name in files_of[root] if name not in covered and name not in listed]
                 coverage = {"record": str(table.with_name(COVERAGE_FILE)), "listed_at": listed_at,
                             "covered": len(files_of[root]) - len(changed) - len(unaccounted) - len(unlisted),

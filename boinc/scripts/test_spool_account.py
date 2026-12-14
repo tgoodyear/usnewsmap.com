@@ -285,6 +285,26 @@ class SpoolAccount(unittest.TestCase):
             self.assertIn("can't be read as a coverage record", report["blockers"][0], text)
             self.assertEqual(self.coverage(report, "first")["record"], None, text)
 
+    def test_a_unit_cannot_cover_the_files_of_another(self):
+        # One unit's files listed under another, with the sizes and times they have: no entry
+        # accounts for the first unit, so the record covers nothing.
+        self.quiet_spool()
+        root, table = self.roots["first"]
+        record = table.with_name("qwen-coverage.json")
+        good = json.loads(record.read_text())
+        one, other = good["units"][0], good["units"][1]
+        self.assertNotEqual(one["workunit"], other["workunit"])
+        moved = {**good, "units": [{**other, "files": one["files"] + other["files"]}]}
+        not_a_spool_file = {**good, "units": [{**one, "files": [{**one["files"][0], "name": "notes.txt"}]}]}
+        for wrong in (moved, not_a_spool_file, {**good, "units": [{**one, "workunit": 7}]}):
+            record.write_text(json.dumps(wrong))
+            code, report = self.run_tool()
+            self.assertEqual(code, 0)
+            self.assertEqual(len(report["blockers"]), 1)
+            self.assertIn("can't be read as a coverage record", report["blockers"][0])
+            self.assertIn("which is not one of its files", report["blockers"][0])
+            self.assertEqual(self.coverage(report, "first")["record"], None)
+
     def test_a_record_or_table_that_cannot_be_opened_is_a_blocker(self):
         self.quiet_spool()
         root, table = self.roots["first"]
