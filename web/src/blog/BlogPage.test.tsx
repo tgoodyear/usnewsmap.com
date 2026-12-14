@@ -62,7 +62,9 @@ describe("BlogPage", () => {
     render(<BlogPage post={post} />);
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(post.title);
     expect(document.title).toBe(`${post.title} · US News Map`);
-    expect(await screen.findByRole("heading", { level: 2, name: "Volunteer computing and transcription" })).toBeTruthy();
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Volunteer computing and transcription" }),
+    ).toBeTruthy();
     expect(screen.getByText("Pages by language, the ten largest after English")).toBeTruthy();
     expect(screen.getByText("15,661")).toBeTruthy();
     expect(screen.getByText("4.62%")).toBeTruthy();
