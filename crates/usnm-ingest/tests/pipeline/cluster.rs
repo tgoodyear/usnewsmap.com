@@ -194,7 +194,8 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
     };
     let in_use = || logs().matches("Address already in use").count();
     // Free ports, not fixed ones, so two runs on one host don't collide
-    // (#2375). Each node takes its REST port and the next one. A port can
+    // (#2375). Each node takes its REST port and the next one, and
+    // `writer_port` hands out neither twice in a run. A port can
     // still be taken between the probe and Quickwit's bind, and that node
     // then exits: both start again on new ports with fresh state, up to
     // three times.
@@ -211,12 +212,7 @@ async fn a_two_node_cluster_indexes_and_searches_a_sample() {
         }
         std::fs::create_dir_all(&qw).unwrap();
         let port0 = writer_port().unwrap();
-        let port1 = loop {
-            let p = writer_port().unwrap();
-            if p.abs_diff(port0) > 1 {
-                break p;
-            }
-        };
+        let port1 = writer_port().unwrap();
         let seen = in_use();
         let mut n0 = start(
             "qw-0",

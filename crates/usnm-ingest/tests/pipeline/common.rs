@@ -17,34 +17,85 @@ use usnm_ingest::state::State;
 use usnm_ingest::worker::Worker;
 use usnm_store::{LocalStore, ObjectStore};
 
+/// The ports [`writer_port`] has handed out in this test run, REST and gRPC.
+/// A probe frees its sockets before the node binds them, so without this two
+/// tests running at once could be given the same or overlapping ports.
+static HANDED_OUT: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Claims `port` for a writer node in this test run: true when it and the
+/// next port (gRPC) were not handed out before, and the next TCP port and the
+/// same UDP port (gossip) are free now. The caller holds the TCP socket on
+/// `port` itself, or knows another way that it is free.
+fn claim_writer_port(port: u16) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+    let Some(grpc_port) = port.checked_add(1) else {
+        return Ok(false);
+    };
+    let mut handed_out = HANDED_OUT.lock().unwrap();
+    if handed_out.contains(&port) || handed_out.contains(&grpc_port) {
+        return Ok(false);
+    }
+    let _grpc = match TcpListener::bind((Ipv4Addr::LOCALHOST, grpc_port)) {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let _gossip = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+        Ok(socket) => socket,
+        Err(e) if e.kind() == ErrorKind::AddrInUse => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    handed_out.extend([port, grpc_port]);
+    Ok(true)
+}
+
 /// A REST port for a writer node whose gRPC port (the next one) and UDP
 /// gossip port (the same one) are free too. Fixed ports would collide when
 /// two test runs share a host, as CI runners in one container do (#2375).
+/// No port or its gRPC neighbour is handed out twice in one test run.
 pub(crate) fn writer_port() -> anyhow::Result<u16> {
-    use std::io::ErrorKind;
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{Ipv4Addr, TcpListener};
 
     // Quickwit needs REST and adjacent gRPC ports, plus UDP gossip on REST's
     // port. The external process cannot inherit these sockets.
     for _ in 0..64 {
         let rest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = rest.local_addr()?.port();
-        let Some(grpc_port) = port.checked_add(1) else {
-            continue;
-        };
-        let _grpc = match TcpListener::bind((Ipv4Addr::LOCALHOST, grpc_port)) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let _gossip = match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(socket) => socket,
-            Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
-            Err(e) => return Err(e.into()),
-        };
-        return Ok(port);
+        if claim_writer_port(port)? {
+            return Ok(port);
+        }
     }
     anyhow::bail!("no available ephemeral REST/gRPC/gossip port pair after 64 probes")
+}
+
+/// How many ports a start tries before it gives up.
+const START_ATTEMPTS: usize = 3;
+
+/// Runs `start` on a port from `port`. A start that fails because an address
+/// is in use runs again on the next port, `attempts` times at most. Any other
+/// error is returned at once.
+pub(crate) async fn start_on_free_port<T, Fut>(
+    attempts: usize,
+    mut port: impl FnMut() -> anyhow::Result<u16>,
+    mut start: impl FnMut(u16) -> Fut,
+) -> anyhow::Result<T>
+where
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    let mut last = String::new();
+    for _ in 0..attempts {
+        match start(port()?).await {
+            Ok(started) => return Ok(started),
+            Err(e) if format!("{e:#}").contains("Address already in use") => {
+                last = format!("{e:#}")
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    anyhow::bail!("nothing started after {attempts} ports were taken: {last}")
 }
 
 /// Start a writer node on a free port. The port is probed and then released
@@ -56,20 +107,122 @@ pub(crate) async fn start_writer(
     metastore: &str,
     index_root: &str,
 ) -> usnm_ingest::sink::QuickwitNode {
-    let mut last = String::new();
-    for _ in 0..3 {
+    start_on_free_port(START_ATTEMPTS, writer_port, move |port| {
+        usnm_ingest::sink::QuickwitNode::start(bin, work_dir, port, metastore, index_root)
+    })
+    .await
+    .unwrap_or_else(|e| panic!("{e:#}"))
+}
+
+mod ports {
+    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+
+    use super::{claim_writer_port, start_on_free_port, writer_port};
+
+    /// What a node does first: bind its gossip port.
+    async fn bind_gossip(port: u16) -> anyhow::Result<UdpSocket> {
+        use anyhow::Context;
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+            .with_context(|| format!("failed to bind to 127.0.0.1:{port}/UDP for gossip"))
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_port_taken_after_the_probe_runs_again_on_a_new_port() {
+        // The clash of #2375 made on purpose: the first port handed to the
+        // start is one another socket took after it was chosen.
+        let taken = writer_port().unwrap();
+        let _other_run = UdpSocket::bind((Ipv4Addr::LOCALHOST, taken)).unwrap();
+        let mut ports = vec![taken];
+        let mut tried = Vec::new();
+        let socket = start_on_free_port(
+            3,
+            || ports.pop().map_or_else(writer_port, Ok),
+            |port| {
+                tried.push(port);
+                bind_gossip(port)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert_eq!(tried[0], taken);
+        assert_eq!(socket.local_addr().unwrap().port(), tried[1]);
+    }
+
+    #[tokio::test]
+    async fn a_start_gives_up_after_its_attempts_and_reports_the_last_error() {
+        let taken = writer_port().unwrap();
+        let _other_run = UdpSocket::bind((Ipv4Addr::LOCALHOST, taken)).unwrap();
+        let mut starts = 0;
+        let err = start_on_free_port(
+            3,
+            || Ok(taken),
+            |port| {
+                starts += 1;
+                bind_gossip(port)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(starts, 3);
+        let err = format!("{err:#}");
+        assert!(err.contains("after 3 ports were taken"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{taken}/UDP")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_fails_for_another_reason_is_not_run_again() {
+        let mut starts = 0;
+        let err = start_on_free_port(3, writer_port, |_| {
+            starts += 1;
+            async { Err::<(), _>(anyhow::anyhow!("the metastore is unreachable")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(starts, 1);
+        assert_eq!(format!("{err:#}"), "the metastore is unreachable");
+    }
+
+    #[test]
+    fn no_port_or_grpc_neighbour_is_handed_out_twice_in_a_run() {
+        // Nothing holds these ports once `writer_port` returns, so only the
+        // record of what was handed out can refuse them.
         let port = writer_port().unwrap();
-        match usnm_ingest::sink::QuickwitNode::start(bin, work_dir, port, metastore, index_root)
-            .await
-        {
-            Ok(node) => return node,
-            Err(e) if format!("{e:#}").contains("Address already in use") => {
-                last = format!("{e:#}")
+        assert!(!claim_writer_port(port).unwrap());
+        // The port before would put its gRPC port on `port`, and the port
+        // after would put its REST port on this node's gRPC port.
+        assert!(!claim_writer_port(port - 1).unwrap());
+        assert!(!claim_writer_port(port + 1).unwrap());
+        let ports: Vec<u16> = (0..16).map(|_| writer_port().unwrap()).collect();
+        for (i, a) in ports.iter().enumerate() {
+            assert!(a.abs_diff(port) > 1, "{a} overlaps {port}");
+            for b in &ports[i + 1..] {
+                assert!(a.abs_diff(*b) > 1, "{a} overlaps {b}");
             }
-            Err(e) => panic!("{e:#}"),
         }
     }
-    panic!("no writer node started after 3 ports were taken: {last}")
+
+    #[test]
+    fn a_port_whose_grpc_or_gossip_port_is_in_use_is_not_claimed() {
+        // An ephemeral port whose next TCP port this test holds, or that
+        // something else on the host holds: either way it must be refused.
+        let (rest, _grpc) = loop {
+            let rest = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = rest.local_addr().unwrap().port();
+            if port == u16::MAX {
+                continue;
+            }
+            let grpc = TcpListener::bind((Ipv4Addr::LOCALHOST, port + 1)).ok();
+            break (rest, grpc);
+        };
+        let port = rest.local_addr().unwrap().port();
+        assert!(!claim_writer_port(port).unwrap());
+
+        let gossip = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        assert!(!claim_writer_port(gossip.local_addr().unwrap().port()).unwrap());
+
+        assert!(!claim_writer_port(u16::MAX).unwrap());
+    }
 }
 
 pub(crate) fn fixtures() -> PathBuf {
