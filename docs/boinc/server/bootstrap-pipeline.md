@@ -61,14 +61,12 @@ provision/build/sign/publish/client action. It returns the ordered phase plan. I
 may create a private local state directory/lock, but does not advance state.
 Tests use fake GitHub/Azure/SSH/registry interfaces; Docker is unnecessary.
 
-Execution uses the same command without `--dry-run`, plus
-`--coordination-claim https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-N`.
-A claim is required for both environments to prevent accidental dev/prod
-concurrency. It is an acknowledgement, **not** an automatic distributed lock,
-resource/cost authorization, signing approval or permission to deploy. The
-operator must hold the current #529 deployment-coordination protocol and all
-necessary approvals for the entire execution window. No live execution is part
-of this implementation's acceptance evidence.
+Execution uses the same command without `--dry-run`. The runner no longer takes
+a `--coordination-claim` URL (#529, the issue it pointed to, is closed) and
+rejects the argument. Running it is **not** resource/cost authorization, signing
+approval or permission to deploy: the operator must hold the maintainer's
+approval and all other necessary approvals for the entire execution window. No
+live execution is part of this implementation's acceptance evidence.
 
 ## Durable phases
 

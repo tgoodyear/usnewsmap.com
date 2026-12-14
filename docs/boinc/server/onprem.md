@@ -62,8 +62,7 @@ Only in a separately authorized serialized window, invoke/resume the same comman
 ```sh
 python3 boinc/scripts/bootstrap_pipeline.py --config target/release/config.json \
   --state-dir target/release/state --onprem-host pve.example --onprem-ct 230 \
-  --authorize-runtime-install \
-  --coordination-claim https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-CLAIM
+  --authorize-runtime-install
 ```
 
 The explicit install flag authorizes installation of the **reviewed** `SERVER_IMAGE`

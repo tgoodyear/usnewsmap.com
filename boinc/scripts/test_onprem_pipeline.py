@@ -42,7 +42,6 @@ class OnpremTests(unittest.TestCase):
                            plan_class="docker", signing_host="signer.example", acceptance_config=str(self.acceptance))
         self.config_path.write_text(json.dumps(self.config))
         self.args = argparse.Namespace(state_dir=self.directory, dry_run=False, approve_retry=None,
-                                       coordination_claim="https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-123",
                                        onprem_host="fixture.example", onprem_ct="230", authorize_runtime_install=True)
         self.config, identity = onprem.load_onprem(self.config_path, self.args)
         self.p = onprem.OnpremPipeline(self.args, self.config, identity, Mock(return_value=""))

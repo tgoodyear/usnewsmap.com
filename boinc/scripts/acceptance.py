@@ -158,7 +158,6 @@ class Runner:
         self.provision_dir = None
         self.report = dict(schema_version=1, run_id=self.run_id, release=release,
                            fixture=config['fixture'], accepted=False, cleanup_complete=False,
-                           coordination_claim=getattr(args, 'coordination_claim', None),
                            server_busy_retries=0)
         settings = json.loads((ROOT / f'boinc/infra/boinc/env/{args.env}.json').read_text())
         self.subscription = settings['subscriptionId']
@@ -318,7 +317,7 @@ def main():
     parser.add_argument('--command-timeout', type=int, default=120)
     parser.add_argument('--cleanup-timeout', type=int, default=600)
     parser.add_argument('--poll-interval', type=float, default=15)
-    parser.add_argument('--coordination-claim', help='URL of active #529 claim; required for prod')
+    parser.add_argument('--coordination-claim', help='deprecated and ignored; older callers still pass it')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     try:
@@ -326,16 +325,15 @@ def main():
                 and 0 < args.cleanup_timeout <= 1800 and 0 < args.poll_interval <= 300):
             raise AcceptanceError('invalid bounds (maximum run 4h, cleanup 30m)')
         config, release = load(args.config, args.app, args.version, args.platform, args.plan_class)
+        if args.coordination_claim is not None:
+            # A pipeline checkout older than main still passes the argument to main's copy of this script.
+            print('acceptance: --coordination-claim is deprecated and ignored', file=sys.stderr)
         if args.dry_run:
             print(json.dumps(dict(dry_run=True, release=release, fixture=config['fixture'],
                                   client_mode=config['client']['mode'], timeout=args.timeout,
                                   actions=['reserve', 'client preflight', 'dispatch', 'update',
                                            'wait canonical validation', 'evidence', 'cleanup'])))
             return 0
-        if args.env == 'prod' and not re.fullmatch(
-                r'https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-[0-9]+',
-                args.coordination_claim or ''):
-            raise AcceptanceError('prod requires an active #529 --coordination-claim; this is not permission to deploy')
         # Never overwrite another run or create an evidence path after allocating resources.
         fd = os.open(args.evidence, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)

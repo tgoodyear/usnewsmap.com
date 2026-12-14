@@ -37,7 +37,7 @@ class PipelineTests(unittest.TestCase):
         self.config_path = self.directory / "config.json"
         self.config_path.write_text(json.dumps(self.config))
         self.args = argparse.Namespace(state_dir=self.directory, dry_run=False,
-                                       approve_retry=None, coordination_claim="https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-123")
+                                       approve_retry=None)
         self.runner = Mock(return_value="")
         self.p = pipeline.Pipeline(self.args, self.config, "identity", self.runner)
         self.p.has_open_findings = Mock(return_value=False)
@@ -420,7 +420,7 @@ class PipelineTests(unittest.TestCase):
         self.p.acceptance(self.work)
         argv = self.runner.call_args.args[0]
         self.assertEqual(argv[1], str(self.work / "boinc/scripts/acceptance.py"))
-        self.assertIn("--coordination-claim", argv)
+        self.assertNotIn("--coordination-claim", argv)
         self.assertNotIn("--signing-host", argv)
         for key in ("accepted", "cleanup_complete", "release"):
             bad = {**evidence, key: False}

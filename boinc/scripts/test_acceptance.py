@@ -513,8 +513,7 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         process = subprocess.Popen([sys.executable, str(HERE / 'acceptance.py'), '--env', 'prod',
                                     '--config', str(cfg), '--app', RELEASE['app'], '--version', '1.0',
                                     '--platform', RELEASE['platform'], '--plan-class', RELEASE['plan_class'],
-                                    '--evidence', str(receipt), '--poll-interval', '.02',
-                                    '--coordination-claim', 'https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-1'],
+                                    '--evidence', str(receipt), '--poll-interval', '.02'],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             deadline = time.monotonic() + 5
@@ -559,11 +558,15 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)['dry_run'])
         self.assertFalse(receipt.exists())
+        # A pipeline checkout older than main still passes the retired argument: accepted, ignored, noted.
         result = subprocess.run([sys.executable, str(HERE / 'acceptance.py'), '--env', 'prod', '--config', str(config),
                                  '--app', 'usnm_qwen', '--version', '1.0', '--platform', RELEASE['platform'],
-                                 '--evidence', str(receipt)], capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('#529', result.stderr)
+                                 '--plan-class', RELEASE['plan_class'], '--evidence', str(receipt), '--dry-run',
+                                 '--coordination-claim', 'retired'],
+                                capture_output=True, text=True, env={**os.environ, 'PATH': '/nonexistent'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['dry_run'])
+        self.assertIn('--coordination-claim is deprecated and ignored', result.stderr)
         self.assertFalse(receipt.exists())
 
 
@@ -588,12 +591,12 @@ class ReleaseIntegration(Workspace):
                    'PLATFORM': RELEASE['platform'], 'PLAN_CLASS': RELEASE['plan_class'],
                    'appver_image': 'example@sha256:abc', 'work': str(self.root / 'build'),
                    'BOINC_SETTINGS': str(settings), 'ACCEPTANCE_CONFIG': 'config.json',
-                   'COORDINATION_CLAIM': 'claim-url', 'ACCEPTANCE_RC': code, 'CALLS': str(self.root / 'calls')}
+                   'ACCEPTANCE_RC': code, 'CALLS': str(self.root / 'calls')}
             shell = 'set -euo pipefail; die() { echo "$*" >&2; exit 1; }; acceptance_args=(--config config.json);\n' + tail
             result = subprocess.run(['bash', '-c', shell], cwd=self.root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0 if code == '0' else 1, result.stderr)
             self.assertEqual('release-ready:' in result.stdout, code == '0')
-            self.assertIn('--coordination-claim claim-url', (self.root / 'calls').read_text())
+            self.assertNotIn('--coordination-claim', (self.root / 'calls').read_text())
             if code != '0':
                 self.assertIn('NOT release-ready', result.stderr)
 

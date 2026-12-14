@@ -204,10 +204,6 @@ class Pipeline:
             if name not in files:
                 dependency = " (#807/#548 must merge first)" if name == "boinc/scripts/acceptance.py" else ""
                 raise PipelineError("missing reviewed main entrypoint: " + name + dependency)
-        if not self.args.dry_run and not re.fullmatch(
-                r"https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-[0-9]+",
-                self.args.coordination_claim or ""):
-            raise PipelineError("execution requires an active #529 coordination claim (not deployment authorization)")
         settings = json.loads(self.git("show", sha + ":" + self.settings))
         if settings.get("server", "azure") != getattr(self, "topology", "azure"):
             raise PipelineError("bootstrap pipeline supports only Azure-hosted BOINC servers; "
@@ -255,8 +251,6 @@ class Pipeline:
             argv.extend(["--" + key.replace("_", "-"), self.config[key]])
         if dry_run:
             argv.append("--dry-run")
-        elif self.args.coordination_claim:
-            argv.extend(["--coordination-claim", self.args.coordination_claim])
         self.run(argv, cwd=work, cleanup_timeout=660 if not dry_run else 30)
         if not dry_run:
             self.state["acceptance_sha256"] = self.receipt()
@@ -599,7 +593,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
-    parser.add_argument("--coordination-claim")
     parser.add_argument("--approve-retry", choices=PHASES)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--onprem-host")

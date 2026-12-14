@@ -949,12 +949,12 @@ python3 boinc/scripts/acceptance.py --env prod \
   --evidence acceptance-receipt.json --timeout 1800 --dry-run
 ```
 
-Remove `--dry-run` only after following the **current #529 coordination protocol**
-and add `--coordination-claim https://github.com/tgoodyear/usnewsmap.com/issues/529#issuecomment-N`.
-The argument records operator acknowledgement, **not** an automatic distributed
-lock or authorization. The same argument is required on a production release
-with acceptance enabled. No automation here approves paid resources or publishes
-an app on its own.
+Remove `--dry-run` only with the maintainer's approval for the production run.
+The scripts no longer take a `--coordination-claim` URL: #529, the issue it
+pointed to, is closed. `acceptance.py` still accepts the argument and ignores it
+with a note on stderr, because a pipeline checkout older than `main` passes it;
+`boinc-app-release.sh` rejects it. No automation here approves paid resources or
+publishes an app on its own.
 
 Example **operator-local, secret-free** config for an existing dedicated client
 (the paths/transport must be adapted to the actual test installation):
