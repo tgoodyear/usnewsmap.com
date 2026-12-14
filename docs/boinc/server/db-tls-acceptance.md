@@ -482,7 +482,7 @@ settings are NUM_SHARDS=8, BUNDLE_SIZE=200, MAX_IN_FLIGHT_BUNDLES=45,
 MIN_FREE_GB=35.0. Its storage credentials remain private, never committed here.
 Provisioning this stack neither starts nor adopts that job. An active quality
 execution and its template must remain unchanged; record its deferred image
-update in #529 and reconcile it separately after that execution ends naturally.
+update in an issue opened for the run and reconcile it separately after that execution ends naturally.
 
 Per maintainer policy #856, do not impose a global all-idle gate for a scoped
 server/TLS rollout. Get the maintainer's approval, run through the session that owns production and
@@ -512,7 +512,7 @@ in PR #777, not this reconciliation. Before collector rollout, require a merged
 fix for both page and crop campaign unions in
 `scripts/data/build-quality-assessment-db.py` and a passing regression consolidating
 old and new campaign files, with the older campaign's new measurements null.
-Record the merged commit and test evidence in the #464/#529 rollout receipt.
+Record the merged commit and test evidence in an issue opened for the rollout.
 Image builds may proceed, but neither the collector nor TLS activation may be
 released while this compatibility gate is unmet. This is a code compatibility
 gate, not a global all-idle requirement; #856 resource-specific deferrals still

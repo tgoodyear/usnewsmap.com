@@ -60,7 +60,7 @@ Initial volunteer use is **hardware-unverified**; actual RX 9070 XT qualificatio
 remains pending under #885, not a prerequisite for each eligible volunteer.
 
 Final image digests, app-version IDs and public hash verification are recorded
-in the #885/#529 deployment receipts. Preparation is not publication.
+in an issue opened for the release run (earlier receipts are on #885 and #529). Preparation is not publication.
 
 ## Immutable publication candidates
 
