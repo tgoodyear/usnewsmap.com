@@ -1841,6 +1841,166 @@ async fn held_pages_hidden_messages_do_not_hold_back_a_refill() {
     );
 }
 
+/// A bulk page in French, queued by an earlier plan that seeded it.
+fn french(doc_id: &str, at: DateTime<Utc>) -> Queued {
+    Queued {
+        language: "fra".into(),
+        plan: "bulk-0".into(),
+        ..mine(doc_id, 1, at)
+    }
+}
+
+#[tokio::test]
+async fn messages_in_languages_the_run_does_not_seed_do_not_hold_back_a_refill() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let docs = [doc(FRE, 3, 1), doc(FRE, 3, 2), doc(FRE, 3, 3)];
+    // Queued 20 days ago and never claimed: no plan reads French, so the messages stay.
+    let rows: Vec<Queued> = docs
+        .iter()
+        .map(|d| french(d, now - chrono::Duration::days(20)))
+        .collect();
+    ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
+        .await
+        .unwrap();
+    for _ in &docs {
+        fx.queue.send(BULK, "french").await.unwrap();
+    }
+    // The window equals the raw depth: the French messages would fill it.
+    let opts = Options {
+        refill_below: 2,
+        ..plan(3)
+    };
+    let r = fx.seed(&opts).await.unwrap();
+    assert_eq!(r.queue_depth, 3);
+    assert_eq!(r.other_languages, 3);
+    assert_eq!(r.queue_ready, 0);
+    assert_eq!(r.in_flight, 0);
+    assert!(r.refill);
+    assert!(
+        r.queued > 0,
+        "the window has room once the French messages are discounted"
+    );
+}
+
+#[tokio::test]
+async fn messages_in_a_language_the_run_seeds_still_count() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let docs = [doc(FRE, 3, 1), doc(FRE, 3, 2), doc(FRE, 3, 3)];
+    let rows: Vec<Queued> = docs
+        .iter()
+        .map(|d| french(d, now - chrono::Duration::days(20)))
+        .collect();
+    ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
+        .await
+        .unwrap();
+    for _ in &docs {
+        fx.queue.send(BULK, "french").await.unwrap();
+    }
+    // This run seeds French, so the same messages are work waiting for a worker.
+    let opts = Options {
+        refill_below: 2,
+        languages: vec!["deu".into(), "fre".into()],
+        ..plan(3)
+    };
+    let r = fx.seed(&opts).await.unwrap();
+    assert_eq!(r.queue_depth, 3);
+    assert_eq!(r.other_languages, 0);
+    assert_eq!(r.queue_ready, 3);
+    assert!(!r.refill);
+    assert_eq!(r.queued, 0);
+}
+
+#[tokio::test]
+async fn other_language_pages_with_a_result_or_a_held_message_are_not_discounted_twice() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let old = now - chrono::Duration::days(20);
+    let waiting = doc(FRE, 3, 1);
+    let unroutable = doc(FRE, 3, 2);
+    let imported = doc(FRE, 3, 3);
+    let held = doc(FRE, 3, 4);
+    let nameless = doc(FRE, 3, 5);
+    let rows = vec![
+        french(&waiting, old),
+        french(&unroutable, old),
+        french(&imported, old),
+        // Settled a day after it was queued: `settled_hidden` takes its message off.
+        french(&held, now - chrono::Duration::days(1)),
+        // A row with no language is not known to be in another language.
+        Queued {
+            language: String::new(),
+            ..french(&nameless, old)
+        },
+    ];
+    ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
+        .await
+        .unwrap();
+    let at = now - chrono::Duration::days(2);
+    let outcomes: Vec<Outcome> = [
+        (&unroutable, DEAD_LETTERED, Some("unroutable")),
+        (&imported, IMPORTED, None),
+    ]
+    .into_iter()
+    .map(|(id, outcome, cause)| Outcome {
+        doc_id: id.clone(),
+        outcome: outcome.into(),
+        cause: cause.map(str::to_owned),
+        kind: None,
+        source: "message-1".into(),
+        at,
+        run: "s1".into(),
+        message_sha256: None,
+    })
+    .collect();
+    ledger::write_outcomes(fx.curated.as_ref(), &outcomes, at, "s1")
+        .await
+        .unwrap();
+    // On the queue: the waiting page, the held page and the page with no language. The
+    // dead-lettered and imported pages' messages are gone.
+    for _ in 0..3 {
+        fx.queue.send(BULK, "french").await.unwrap();
+    }
+    let handoff = handoff_with(&fx, "queue-feed-13", std::slice::from_ref(&held)).await;
+    let opts = Options {
+        refill_below: 1,
+        ..plan(10)
+    };
+    let r = fx.seed_settled(&opts, handoff.as_ref()).await.unwrap();
+    assert_eq!(r.queue_depth, 3);
+    assert_eq!(r.settled_hidden, 1);
+    assert_eq!(r.other_languages, 1);
+    assert_eq!(r.queue_ready, 1);
+    assert!(!r.refill);
+}
+
+#[tokio::test]
+async fn other_language_pages_in_flight_still_fill_the_window() {
+    let fx = fixture().await;
+    let now = Utc::now();
+    let docs = [doc(FRE, 3, 1), doc(FRE, 3, 2), doc(FRE, 3, 3)];
+    // Queued yesterday and claimed since: their messages have left the queue.
+    let rows: Vec<Queued> = docs
+        .iter()
+        .map(|d| french(d, now - chrono::Duration::days(1)))
+        .collect();
+    ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
+        .await
+        .unwrap();
+    let opts = Options {
+        refill_below: 2,
+        ..plan(3)
+    };
+    let r = fx.seed(&opts).await.unwrap();
+    assert_eq!(r.queue_depth, 0);
+    assert_eq!(r.other_languages, 3);
+    assert_eq!(r.queue_ready, 0);
+    assert_eq!(r.in_flight, 3);
+    assert!(r.refill);
+    assert_eq!(r.queued, 0, "the ledger's count still bounds the window");
+}
+
 #[tokio::test]
 async fn held_pages_whose_messages_are_gone_do_not_discount_live_work() {
     let fx = fixture().await;

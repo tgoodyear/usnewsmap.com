@@ -10,7 +10,9 @@
 //! count, whichever is larger; ADR-0015's queue hides a message for 1800 s
 //! per receive and dead-letters it after 5, so a page stays outstanding
 //! until `ocr-sync` imports it or drains its dead letter). A run tops up
-//! only when the queue holds fewer than `refill_below` messages. With
+//! only when the queue holds fewer than `refill_below` messages. Messages
+//! for pages in a language the run does not seed are left out of that count
+//! (#2438): they wait for a plan that claims the language. With
 //! `window` 0 the window is about two days of pages, from the pages a day
 //! `ocr-sync` imported over the last week (its `imported` outcomes), never below
 //! [`MIN_AUTO_WINDOW`]; `refill_below` 0 is half the window.
@@ -829,10 +831,16 @@ pub struct SeedReport {
     pub refill_below: u64,
     /// `ocr-bulk`'s approximate message count, hidden ones included.
     pub queue_depth: u64,
-    /// `queue_depth` less `settled_hidden`: the depth the refill check and the window use
-    /// (#1613).
+    /// `queue_depth` less `settled_hidden` and `other_languages`: the depth the refill check
+    /// and the window use (#1613, #2438).
     #[serde(default)]
     pub queue_ready: u64,
+    /// Bulk pages the ledger has outstanding in a language this run does not seed, with no
+    /// result since they were queued and not counted in `settled_hidden`. Their messages
+    /// stay on `ocr-bulk` for as long as no plan claims the language, and are not work this
+    /// seeder can top up (#2438).
+    #[serde(default)]
+    pub other_languages: u64,
     /// Settled pages queued less than [`HELD_HIDDEN_DAYS`] days ago, whose messages may still be hidden
     /// on `ocr-bulk` and counted in `queue_depth`. A claim deletes a settled page's message
     /// once its lease runs out, so older ones are no longer in the depth.
@@ -1400,7 +1408,31 @@ pub(super) async fn seed(
                 && now - q.queued_at < chrono::Duration::days(HELD_HIDDEN_DAYS)
         })
         .count() as u64;
-    report.queue_ready = report.queue_depth.saturating_sub(report.settled_hidden);
+    // A page in a language this run does not seed stays on the queue until some plan claims
+    // that language. It is counted in the depth and is not work this run can top up (#2438).
+    // A page with a result since it was queued has no message left, and a recent settled
+    // page is already in `settled_hidden`.
+    let languages = opts.language_set();
+    report.other_languages = ledger
+        .queued
+        .values()
+        .filter(|q| {
+            q.reason == Reason::Bulk.as_str()
+                && !q.language.is_empty()
+                && !languages.contains(&q.language)
+                && ledger.outstanding(&q.doc_id).is_some()
+                && !ledger
+                    .outcomes
+                    .get(&q.doc_id)
+                    .is_some_and(|o| o.at >= q.queued_at)
+                && !(settled.has(&q.doc_id)
+                    && now - q.queued_at < chrono::Duration::days(HELD_HIDDEN_DAYS))
+        })
+        .count() as u64;
+    report.queue_ready = report
+        .queue_depth
+        .saturating_sub(report.settled_hidden)
+        .saturating_sub(report.other_languages);
     report.refill = report.queue_ready < report.refill_below;
     if !report.refill && !opts.dry_run {
         tracing::info!(
@@ -1409,6 +1441,7 @@ pub(super) async fn seed(
             held_lists = settled.lists(),
             settled_held = report.settled_held,
             settled_hidden = report.settled_hidden,
+            other_languages = report.other_languages,
             queue_ready = report.queue_ready,
             refill_below = report.refill_below,
             "ocr-bulk is full enough; nothing seeded"
@@ -1919,6 +1952,7 @@ pub(super) async fn seed(
         held_lists = settled.lists(),
         settled_held = report.settled_held,
         settled_hidden = report.settled_hidden,
+        other_languages = report.other_languages,
         queue_ready = report.queue_ready,
         skipped = ?report.skipped,
         supersession = ?report.supersession,
