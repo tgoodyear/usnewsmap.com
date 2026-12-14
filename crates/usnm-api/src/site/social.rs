@@ -40,10 +40,14 @@ const VIEW_KEYS: &[&str] = &[
     "bucket", "layer", "norm", "place", "sort", "tab", "z", "c",
 ];
 
-static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut fonts = usvg::fontdb::Database::new();
-    fonts.load_font_data(include_bytes!("../../assets/NotoSans-Regular.ttf").to_vec());
-    Arc::new(fonts)
+/// The one bundled face. Card text names it and no system font is loaded, so a
+/// card renders the same on every host.
+static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(|| {
+    usvg::FontdbResolver::new(|| {
+        let mut fonts = usvg::fontdb::Database::new();
+        fonts.load_font_data(include_bytes!("../../assets/NotoSans-Regular.ttf").to_vec());
+        fonts
+    })
 });
 
 #[derive(Clone)]
@@ -420,11 +424,12 @@ fn png(card: &Card) -> Result<Vec<u8>, String> {
         ));
     }
     svg.push_str(r#"<text x="64" y="588" font-size="22">usnewsmap.com</text></g></svg>"#);
-    let options = usvg::Options {
-        fontdb: FONTS.clone(),
+    let resolvers = usvg::Resolvers {
+        font: &*FONTS,
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)
+        .map_err(|e| e.to_string())?;
     let mut pixels = tiny_skia::Pixmap::new(1200, 630).ok_or("cannot allocate share image")?;
     resvg::render(
         &tree,
