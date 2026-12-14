@@ -23,7 +23,12 @@
 #   A wait is at most --wait-mins (default 60) for steps 3 and 5 together. If it runs out, or a
 #   stop fails, every timer already stopped is started again, FILE is removed and the script
 #   fails: nothing is left half paused. If one of those starts fails too, FILE is kept so that
-#   resume can start the timer later.
+#   resume can start the timer later. An interrupt (INT, TERM, HUP) during a pause is undone
+#   the same way, at the latest one poll (10 seconds) after the signal.
+#
+# pause and resume hold an exclusive lock on FILE.lock from start to end, and fail at once if
+# another one holds it: a resume during a pause's wait would start timers the pause then
+# reports as stopped.
 #
 # resume starts each timer in FILE, the controller timers first, then removes FILE. If a start
 # fails, FILE is kept and the script fails, so it can be run again. It accepts a list the
@@ -96,6 +101,7 @@ STOPPED=()
 # Undoes a pause that could not finish, then fails.
 give_up() {
   local unit failed=()
+  trap - INT TERM HUP
   for unit in ${STOPPED[@]+"${STOPPED[@]}"}; do
     systemctl start "$unit" || failed+=("$unit")
   done
@@ -134,17 +140,27 @@ stop_active() {
   stop_and_record ${timers[@]+"${timers[@]}"}
 }
 
+# One pause or resume at a time on this FILE. The lock file stays, empty.
+take_lock() {
+  exec 9>> "$FILE.lock" || die "could not open $FILE.lock"
+  flock --nonblock 9 || die "another pause or resume holds $FILE.lock"
+}
+
 case $ACTION in
   pause)
+    take_lock
     [ ! -e "$FILE" ] || die "$FILE exists: an earlier pause was not resumed. Run --action resume first, or remove the file if the host was rebooted since"
     : > "$FILE" || die "could not write $FILE"
+    trap 'give_up "interrupted"' INT TERM HUP
     stop_active "$ARCHIVE_TIMERS"
     wait_for_end "a held-page archive is" "${ARCHIVE_SERVICES[@]}"
     stop_active "$CONTROLLER_TIMERS"
     wait_for_end "a controller tick is" "$CONTROLLER_SERVICES"
+    trap - INT TERM HUP
     report paused ${STOPPED[@]+"${STOPPED[@]}"}
     ;;
   resume)
+    take_lock
     [ -f "$FILE" ] || die "no $FILE: no pause is on record"
     listed=$(recorded)
     timers=()

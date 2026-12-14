@@ -7,12 +7,15 @@ into a temporary root, and pause-timers.sh runs against a fake systemctl that ke
 state in a file.
 """
 
+import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -419,6 +422,43 @@ class PauseTimers(unittest.TestCase):
                 for timer in (*ARCHIVE_TIMERS, MAIN_PLAN_TIMER, FEED_TIMER):
                     self.assertEqual(self.state(timer), "active", timer)
                 self.assertFalse(self.file.exists())
+
+    def test_an_interrupted_pause_is_undone(self):
+        # The archive never ends, so the pause is waiting when the signal arrives.
+        self.set("usnm-boinc-held-archive.service", "activating")
+        environment = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                       "FAKE_UNITS": str(self.units), "FAKE_SYSTEMCTL_LOG": str(self.log),
+                       "USNM_PAUSE_TIMERS_POLL_SECS": "1"}
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                running = subprocess.Popen(["bash", str(PAUSE), "--action", "pause", "--file", str(self.file)],
+                                           env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and not (
+                        self.file.exists() and len(self.file.read_text().splitlines()) == len(ARCHIVE_TIMERS)):
+                    time.sleep(0.1)
+                time.sleep(0.5)
+                running.send_signal(signum)
+                out, err = running.communicate(timeout=60)
+                self.assertEqual(running.returncode, 1, err)
+                self.assertEqual(out, "")
+                self.assertIn("interrupted (nothing is left paused)", err)
+                for timer in (*ARCHIVE_TIMERS, MAIN_PLAN_TIMER, FEED_TIMER):
+                    self.assertEqual(self.state(timer), "active", timer)
+                self.assertFalse(self.file.exists())
+
+    def test_a_pause_or_resume_during_another_fails_and_changes_nothing(self):
+        self.assertEqual(self.run_pause("pause").returncode, 0)
+        before, calls = self.file.read_text(), self.log.read_text()
+        with open(f"{self.file}.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for action in ("pause", "resume"):
+                done = self.run_pause(action)
+                self.assertEqual(done.returncode, 1, action)
+                self.assertIn(f"another pause or resume holds {self.file}.lock", done.stderr)
+            self.assertEqual((self.file.read_text(), self.log.read_text()), (before, calls))
+            self.assertEqual(self.run_pause("show").stdout, before)
+        self.assertEqual(self.run_pause("resume").returncode, 0)
 
     def test_an_undo_that_cannot_start_a_timer_keeps_the_list(self):
         done = self.run_pause("pause", FAKE_FAIL=f"stop {MAIN_PLAN_TIMER},start {ARCHIVE_TIMERS[1]}")
