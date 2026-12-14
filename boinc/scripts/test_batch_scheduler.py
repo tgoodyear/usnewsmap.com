@@ -5363,9 +5363,11 @@ class RetireSettledTests(unittest.TestCase):
         feed.record([leased(1, NOW - 60, NOW + 3600)], 1, now=NOW)
         conflicts = {self.page: {"plans": ["native-feed-9"], "own": None, "settled_elsewhere": True,
                                  "settled_by": "9".zfill(64)}}
-        feed.settle_claims({}, conflicts, NOW)
+        selected = {self.page: NOW - 60, "other": NOW}
+        feed.settle_claims({}, conflicts, NOW, selected)
         self.assertEqual(self.fake.settled[-1][0][3], "9".zfill(64))
         self.assertNotIn(self.page, self.state["claims"])
+        self.assertEqual(selected, {"other": NOW})
 
     def test_settling_a_claim_needs_confirm_and_a_settled_journal(self):
         conflicts = {self.page: {"plans": ["x"], "own": None, "settled_elsewhere": True, "settled_by": "9" * 64}}

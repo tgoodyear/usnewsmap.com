@@ -3270,7 +3270,7 @@ class QueueFeed:
             except (OSError, ValueError):
                 pass
 
-    def settle_claims(self, journals, conflicts, now):
+    def settle_claims(self, journals, conflicts, now, selected=None):
         """A claim whose page's work is done for good has its message deleted rather than left
         to lapse, so the queue never hands it to another plan, which would then hold a page
         this plan's journal is for (a disputed ownership conflict). Two cases: this plan's own
@@ -3328,7 +3328,11 @@ class QueueFeed:
                             self.claims[page]["lease_lost"] = {"at": int(now), "why": "settled_claim"}
                             self.claims[page]["settled_claim"] = key[3]
                         else:
+                            # Settled elsewhere: the page is no longer this plan's work, so its
+                            # selection goes too, or the backlog counts it as missing.
                             del self.claims[page]
+                            if selected is not None:
+                                selected.pop(page, None)
                     else:
                         self.claims[page]["settle_checked_at"] = int(now)
                 self.persist()
@@ -6130,7 +6134,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         journals = {**{page: c["own"] for page, c in conflicts.items() if c["own"] is not None}, **owned}
         feed.renew_held(journals, now)
         feed.retire_sweep(journals, now)
-        feed.settle_claims(journals, conflicts, now)
+        feed.settle_claims(journals, conflicts, now, state.setdefault("selected", {}))
         # A lease renewal just found lost stands its page down before any submit or export.
         owned = own(records)
     held_results(state, held_jobs, now)
