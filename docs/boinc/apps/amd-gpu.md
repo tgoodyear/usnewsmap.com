@@ -171,8 +171,9 @@ For the next reviewed Windows AMD app version:
    `--extra-file AMD_RUNTIME_BUILD.json=PATH`. Never overlay an unsigned DLL
    into a client slot or expose signing keys. Record the new app/version IDs,
    commit and public signed-download/readback hashes.
-4. Coordinate on `#529` **before** publication,
-   host validation or any admission change. Keep general AMD admission stopped.
+4. Get the maintainer's approval **before** publication,
+   host validation or any admission change, and run each through the session
+   that owns production. Keep general AMD admission stopped.
    Use the bounded exact-one-workunit acceptance procedure below only with
    separately coordinated permission; require the corrected signed app download,
    exact device mapping, real offload and valid inference return. Then require
@@ -186,8 +187,8 @@ platform. Stage the unchanged Qwen3-VL-8B Q4_K_M model and Q8_0 projector from
 native-8B batch 8, 6 GiB host-memory/18 GiB disk bounds, quorum 2 and target
 replicas 2. Do not edit scientific rows or relax independent/distinct-host validation.
 
-Only after the required acceptance above has passed and the reopening is
-coordinated on #529, preview and explicitly promote **only AMD**:
+Only after the required acceptance above has passed and the maintainer has
+approved the reopening, preview and explicitly promote **only AMD**:
 
 ```sh
 php boinc/scripts/native-qwen-cohort.php --project /project/usnmocr \
@@ -351,8 +352,9 @@ Apple**, not just the reserved tail: it is not an arbitrary single-ID exclusion.
 Do not use it as an unattended permanent cap or while earlier Apple work is
 unavailable. The producer and other vendors are not paused.
 
-Before applying, record the exact workunit, policy SHA, independent input/model/
-source-quality/archive-provenance receipt, limits and rollback on #529. Install
+Before applying, get the maintainer's approval for the exact workunit, policy SHA,
+independent input/model/source-quality/archive-provenance receipt, limits and
+rollback, and run the step through the session that owns production. Install
 the reviewed refresh/helper versions in both the current server and persistent
 server image first. Prearm a **separate, durable host rollback unit** for this
 lease, scheduled within 60–7200 seconds, and independently read back its active
@@ -390,7 +392,7 @@ byte verification or a scientific accuracy claim.
 
 The default 90-minute lease covers the observed AMD client's 3603-second normal
 request interval without forcing a client RPC. The hard maximum is two hours;
-the actual deadline and continuing Apple backlog must be justified on #529.
+the actual deadline and continuing Apple backlog must be justified to the maintainer.
 New native production is allowed during the lease. Subsequent finite NVIDIA/
 Intel windows may be entirely before **or after**, but never cross, the reserved
 ID; AMD polling must not block their automatic refill.

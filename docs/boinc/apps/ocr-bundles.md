@@ -141,8 +141,8 @@ the scheduler would never send those units. Single-page units carry no pin and a
 
 ## Rollout runbook (waits for the maintainer's go)
 
-Claim each production step on #529 first, and release the claim afterwards. Times are US
-Eastern.
+Each production step needs the maintainer's approval and runs through the session that owns
+production. Times are US Eastern.
 
 1. **Merge and build.** After this PR merges (crate changes roll the prod API), build
    the worker image from `boinc/apps/Containerfile` and the bridge image from
@@ -296,8 +296,8 @@ Tesseract base is `sha256:942f5e0261c0cf465261515440972c1ff213ad0043831d32732895
 x86-64 and `sha256:e27b699ef219d4fdf291d6eb2f44f49e21f838d2abf92e0b22733bc2378f36ef` on arm64.
 
 Every step runs as root in CT 230 through `usnm-boinc-step` (`boinc/scripts/onprem-step.sh`),
-which needs `--wait-mins`. Claim each production step on #529 first, and release the claim
-afterwards. CT 211's controller never touches these jobs: they belong to their own plan, and
+which needs `--wait-mins`. Each production step needs the maintainer's approval and runs
+through the session that owns production. CT 211's controller never touches these jobs: they belong to their own plan, and
 `batch_scheduler.py` skips every journal of another plan. So each step below is run by hand.
 Nothing here changes the live OCR plan, its pin (106) or the `docker` versions.
 
@@ -746,8 +746,8 @@ the feeder stop loading the pinned one, so the plan's unsent bundles stop going 
 trust is keyed by worker digest, so it starts over on a new image. On 9 November both
 happened during one roll (#1687, #529). Since then a new `usnm_ocr` or `usnm_gold` version is
 published held, and released in the rotation step below
-([app-release.md](app-release.md#held-versions)). Claim each production step on
-#529 first. Steps in this order:
+([app-release.md](app-release.md#held-versions)). Each production step needs the
+maintainer's approval and runs through the session that owns production. Steps in this order:
 
 1. **Publish held.** Release the new `usnm_ocr` and `usnm_gold` versions for every platform
    the current ones have, with `--hold` (`--what-if` first). Hosts see no change: the
@@ -760,7 +760,7 @@ published held, and released in the rotation step below
 
    ```sh
    python3 /opt/usnm-feed-monitor/feed_status.py --rotation-start \
-     --state-dir /var/lib/usnm-boinc-feed-health --minutes 180 --reason "<#529 claim>"
+     --state-dir /var/lib/usnm-boinc-feed-health --minutes 180 --reason "<approved rotation>"
    ```
 
 4. **Gold first.** Release the new `usnm_gold` versions with

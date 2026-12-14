@@ -190,8 +190,8 @@ All must hold just before the stop. If any fails, stop: there is no refresh.
 
 Coordination:
 
-- A coordination claim on #529 and #1462 names the operator, the window, the evidence directory
-  and the maintainer's approval.
+- The maintainer has approved the refresh and its window, and it runs through the session that
+  owns production. The evidence directory is named before the stop.
 - The project mutex, `/run/usnm-boinc-step.lock` on CT 230, is held through the restart and
   the readbacks of step 4. While it is held, bridge steps that take it fail fast, or wait at most
   `USNM_BOINC_STEP_LOCK_WAIT_SECS` (up to 300 s) where that is set. That covers

@@ -86,7 +86,7 @@ options. The MySQL server's `require_secure_transport` remains OFF pending #464'
 Azure-chain and copied-project migration/rollback gates. New images require verified TLS,
 but persisted project files need separate acceptance. The BOINC template's explicit
 `requireSecureTransport` parameter defaults to `false`; do not opt in until those gates
-pass and deployment is coordinated under #529. The database is private to the VNet.
+pass and the maintainer has approved the deployment. The database is private to the VNet.
 
 To record a work-volume sample, run
 `boinc/scripts/start-boinc-bridge.sh --env prod --step work-volume`. This emits one JSON record

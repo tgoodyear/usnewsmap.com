@@ -93,17 +93,17 @@ writers or provisioning scripts that do not acquire this lease. Per
 deploys and job runs use **per-resource conflict checks** rather than a global
 `all-lifecycle-idle` or `all-six-idle` gate. A running long-lived job (such as
 `usnm-boinc-quality-caj-prod`) does not block app-version publication, a
-server/CGI/daemon image rollout, or starts of a different job. The deploy
-record (who deployed what, and when, from
-[#529](https://github.com/tgoodyear/usnewsmap.com/issues/529)) is unchanged. A
+server/CGI/daemon image rollout, or starts of a different job. A production
+deploy still needs the maintainer's approval and runs through the session that
+owns production. A
 start lease is not permission to deploy or interrupt another owner's work.
 
-| Change type                                                                                             | Required gate                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Add-only DB/project changes (publish app versions, create campaigns or workunits, plan-class additions) | [#529](https://github.com/tgoodyear/usnewsmap.com/issues/529) claim plus the controller lease; no idle requirement                                                                                                                                                                                              |
-| Updating one job's template or image                                                                    | That job's per-job start lease (`scripts/lib/boinc-start-guard.sh`) and no nonterminal execution **of that job**. Other jobs keep running.                                                                                                                                                                      |
-| Server/CGI/daemon image rollout, config or TLS changes                                                  | Claim plus controller lease. Must not replace or alter the template of any job with a running execution: defer just that job's template update (or let the execution finish naturally), not the whole rollout. Executions already running keep their template, so a stack update must not stop or restart them. |
-| Full reprovision, DB migration or destructive operations                                                | All-idle allowed only as a documented extenuating circumstance, with the reason recorded in [#529](https://github.com/tgoodyear/usnewsmap.com/issues/529)                                                                                                                                                       |
+| Change type                                                                                             | Required gate                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Add-only DB/project changes (publish app versions, create campaigns or workunits, plan-class additions) | The maintainer's approval, a run through the session that owns production, and the controller lease; no idle requirement                                                                                                                                                                                                        |
+| Updating one job's template or image                                                                    | That job's per-job start lease (`scripts/lib/boinc-start-guard.sh`) and no nonterminal execution **of that job**. Other jobs keep running.                                                                                                                                                                                      |
+| Server/CGI/daemon image rollout, config or TLS changes                                                  | The same approval plus the controller lease. Must not replace or alter the template of any job with a running execution: defer just that job's template update (or let the execution finish naturally), not the whole rollout. Executions already running keep their template, so a stack update must not stop or restart them. |
+| Full reprovision, DB migration or destructive operations                                                | All-idle allowed only as a documented extenuating circumstance, with the reason stated when asking for the maintainer's approval                                                                                                                                                                                                |
 
 ## Failure recovery
 
@@ -113,7 +113,7 @@ visibility check deliberately **retains the infinite lease**, even though the
 host-local mutex is released. A crashed process or failed lease release can
 also leave it held. There is no expiry, automatic takeover or forced stop.
 
-Before explicitly breaking that one blob lease, coordinate in #529, confirm the
+Before explicitly breaking that one blob lease, get the maintainer's approval, confirm the
 former launcher is stopped, inspect the job's full execution list and settings,
 and reconcile every possibly started execution and in-flight template mutation. Preserve live jobs and their
 journals. Only after the outcome is known and the prior owner cannot write may

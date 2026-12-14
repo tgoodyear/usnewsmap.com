@@ -144,8 +144,8 @@ insufficient. The isolated migrated Azure Files project must also pass real
 Apache/PHP requests. On any activation failure restore OFF immediately, capture
 credential-free Apache error classifications before replacing the replica, then
 use the tested code-only/image rollback. The module/legacy default stays false.
-Any future activation needs a reviewed, persisted configuration path and the
-#529 lock/claim protocol, followed by the normal main-triggered release workflow
+Any future activation needs a reviewed, persisted configuration path, the
+maintainer's approval and a run through the session that owns production, followed by the normal main-triggered release workflow
 and live daemon/scheduler/PHP/bridge and TLS-policy checks. Do not manually toggle
 production or dispatch a branch release to bypass those requirements.
 
@@ -485,7 +485,8 @@ execution and its template must remain unchanged; record its deferred image
 update in #529 and reconcile it separately after that execution ends naturally.
 
 Per maintainer policy #856, do not impose a global all-idle gate for a scoped
-server/TLS rollout. Take the #529 claim and controller lease; take the per-job
+server/TLS rollout. Get the maintainer's approval, run through the session that owns production and
+take the controller lease; take the per-job
 start lease and verify that job has no nonterminal execution before updating its
 template. Defer only busy job templates, not the entire rollout. Complete copied
 project backup/migration/rollback and every-consumer TLS gates still apply;
@@ -527,7 +528,8 @@ backs up changed code with hashes, modes and ownership. It does not run upstream
 `tools/upgrade` (which also invokes schema upgrade), touch the database, copy
 credentials, or restore queues, applications, uploads or scientific state.
 
-Under the #529 claim and documented controller lease, stop only the server app
+With the maintainer's approval, through the session that owns production and
+under the documented controller lease, stop only the server app
 revisions during the short shared-code replacement (never stop a job execution).
 Keep every active job template unchanged. Through a complete-template,
 execution-only lifecycle-job override using the reviewed bridge image (built from the reviewed
@@ -571,4 +573,4 @@ Production writers must use the documented exchange-account
 `boinc-handoff/scheduler/controller.lock` lease. The nonstandard
 `boinc-locks/prod-controller.lock` is not a replacement: respect an active lease
 there as a live owner, wait briefly, but never acquire or break it. Continue with
-the #529 claim, documented controller lease and per-job guards under #856.
+the maintainer's approval, documented controller lease and per-job guards under #856.

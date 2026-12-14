@@ -368,8 +368,8 @@ three LoC pages (one each Serbian, Russian and worst-English, through ordinary
 `surya-stage` into a **separate** campaign), and three pinned repeat inputs on a
 known eligible CPU host, each with its own target/campaign. The CPU repeat bundle
 must explicitly pin its three selected members and retain original attribution.
-Do not append LoC units to an immutable benchmark campaign. Recheck the #529
-claim, current GPU reservations on #794, host idleness, signed-image equality,
+Do not append LoC units to an immutable benchmark campaign. Confirm the maintainer's
+approval, current GPU reservations on #794, host idleness, signed-image equality,
 client plan eligibility, memory/disk bounds and existing preferences before
 submission. A prepared bundle or passing CI is not dispatch authorization.
 
@@ -407,8 +407,8 @@ image on the host and runs `usnm-boinc-step --target publish`, whose one input,
 follows applies to a server with `"server": "azure"`.
 
 When reviewed main differs from the deployed stack, do not run a full-stack
-provision to release this probe. Under the #529 claim and ordinary local mutex /
-controller lease, first verify **all six lifecycle jobs idle**. Prepare each new
+provision to release this probe. With the maintainer's approval, through the session that owns production and
+under the ordinary local mutex / controller lease, first verify **all six lifecycle jobs idle**. Prepare each new
 version with `boinc/scripts/boinc-app-release.sh --prepare-only` and the normal signing
 host. Review and merge the resulting immutable appver pin before publication.
 Do not reuse a locked signer or change existing signed payloads.

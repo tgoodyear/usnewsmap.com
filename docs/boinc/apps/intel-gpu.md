@@ -160,8 +160,10 @@ outside an advanced finite window: report that unresolved inventory honestly,
 not as independently accepted jobs. An active AMD-first reserved ID is excluded;
 later disjoint NVIDIA/Intel windows may continue on either side of it.
 
-Before installation, coordinate #529 with exact source SHA, config/helper/initial
-policy SHA, unique controller ID, minimum new WU, budget, deadline and rollback.
+Before installation, get the maintainer's approval for the exact source SHA,
+config/helper/initial policy SHA, unique controller ID, minimum new WU, budget,
+deadline and rollback. The installation runs through the session that owns
+production.
 Install the reviewed controller and helper at
 `/project/ops/qwen-cohort-auto/{qwen-auto-cohort.py,native-qwen-cohort.php}` on the
 persistent project bind. Install the two reviewed units in the host's normal

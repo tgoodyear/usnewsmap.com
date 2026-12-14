@@ -114,7 +114,7 @@ choose it now. Notes:
   `requireSecureTransport` (absent means false); production explicitly remains false.
   A separately reviewed true setting maps to ON; activation is never implicit.
   The server has private VNet access only. Enable
-  enforcement only after the gates below and a separately coordinated #529 deployment.
+  enforcement only after the gates below and a deployment the maintainer has separately approved.
   `boinc/scripts/patch-server-db-tls.py` patches the pinned source's Python
   `db_base`, **both** PHP connection paths, and C++ `DB_CONN`; CLI consumers pass
   verified TLS flags. Python's Bookworm mysqlclient cannot use `ssl_mode` against

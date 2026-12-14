@@ -125,8 +125,8 @@ the complete pipeline
 config and acceptance-config checksum; changing either cannot silently resume an
 old run. It records phase intent **before** side effects and commits successful
 completion **after** gates pass. A completed phase is not rerun. The state lock
-serializes the same run locally; existing BOINC provision/signing locks and #529
-remain required across runs/hosts.
+serializes the same run locally; existing BOINC provision/signing locks and the
+maintainer's approval remain required across runs/hosts.
 
 Interrupted/failed phases are ambiguous and cannot automatically replay. After
 reconciling their external effects and approving that exact retry, supply
@@ -192,7 +192,8 @@ script tests in `ci.yml`'s `script-tests` matrix (`scripts/ci/run-unit-tests.py`
 
 A real end-to-end run needs reviewed operator inputs, an approved
 reachable/unlocked signing service, explicit resource authorization, the pin PR
-reviews/CI and a live serialized #529 execution window. Its acceptance phase also
+reviews/CI and the maintainer's approval for an execution window, run through
+the session that owns production with no other production step running. Its acceptance phase also
 needs #548's isolated test account, dedicated client and staged fixture. In the
 Azure lifecycle, native and other worker/platform contracts and subscription
 bootstrap are outside the supported interface; they fail clearly instead of being

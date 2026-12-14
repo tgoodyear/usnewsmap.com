@@ -35,7 +35,8 @@ share, whose fixed `0775` modes cannot enforce `0700`. The publish job's full ex
 image and the scoped-reuse variable. Only that job is gated idle under its start
 lease; other running jobs and their **entire templates** are untouched.
 
-All live writes require the #529 claim, authoritative
+All live writes require the maintainer's approval, run through the session that
+owns production, and take the authoritative
 `boinc-handoff/scheduler/controller.lock` and normal per-job guard for the publish
 template/start. The supported local mutex setting is an explicit
 `USNM_BOINC_LOCK_DIR`, the same lock directory the #860 transaction used;

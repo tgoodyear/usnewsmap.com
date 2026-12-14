@@ -180,7 +180,8 @@ adapter and timestamp. Until connected, the corresponding stage is unknown.
    allocated work. Reconcile one page through artifact, execution, validation,
    import and index release before claiming complete pipeline coverage.
 
-Production BOINC changes remain serialized through #529. This design does not
+Production BOINC changes need the maintainer's approval and run through the
+session that owns production. This design does not
 open a GPU cohort, promote trust, enable the periodic batch controller, resolve
 mirror licensing, or bypass existing quality/download/validator defects.
 

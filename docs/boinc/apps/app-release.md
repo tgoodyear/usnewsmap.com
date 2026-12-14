@@ -434,8 +434,8 @@ discovery is required even for CUDA offload; optimized CPU variants are optional
 No volunteer should install a CUDA toolkit or manually fetch DLLs. The NVIDIA
 driver's `nvcuda.dll` and Windows system APIs remain platform prerequisites.
 
-Before publication, coordinate deployments in #529 and preserve all existing OCR
-and training pins and queues. Publish only the intended Windows platform version;
+Publication needs the maintainer's approval and runs through the session that
+owns production. Preserve all existing OCR and training pins and queues. Publish only the intended Windows platform version;
 the scheduler must also be upgraded, not just its plan-class XML. The persistent
 project CGI is a copy, not necessarily a link to the new image's executable.
 Server startup atomically refreshes it from the reviewed image before serving,
@@ -1027,7 +1027,7 @@ account**: stock pinned BOINC uses the existing `user.seti_id` only-run-own-jobs
 gate to serve targeted assignments and then skip ordinary/broadcast scheduling.
 The account must have no team, unrelated active assignments, or unrelated
 in-progress results. Its hosts/peers must belong to that account. Establish this
-account deliberately under #529 coordination; the runner does not change account
+account deliberately, with the maintainer's approval; the runner does not change account
 flags, trust, project preferences, or scheduler policy. Every dispatch/status
 rechecks isolation; fixture targeting alone is not sufficient. Existing clients
 must already be attached to that isolated account; acceptance only probes and requests scheduler updates,

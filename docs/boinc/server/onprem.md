@@ -9,8 +9,9 @@ The scripts are in `boinc/scripts/onprem/`, and the step runner is `boinc/script
 `bootstrap_pipeline.py --onprem-host HOST --onprem-ct CT` selects the local Podman
 lifecycle; omitting these arguments retains the Azure-only lifecycle. It never uses the
 environment's historical Azure image pins as on-prem deployment or signing identities.
-This is an **operator-invoked release**, not permission to run it during a protected #529
-window. Code review/CI do not authorize a live restart, signing, dispatch or acceptance.
+This is an **operator-invoked release**, not permission to run it: a production run
+needs the maintainer's approval, goes through the session that owns production and must not
+overlap another production step. Code review/CI do not authorize a live restart, signing, dispatch or acceptance.
 
 Prerequisites: the existing on-prem MySQL/project setup, configured `server.env` and
 `bridge.env`, server unit, Podman, Python 3 and installed `usnm-boinc-step`; root SSH to
