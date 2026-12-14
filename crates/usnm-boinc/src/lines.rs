@@ -229,7 +229,9 @@ pub fn decode_gray(bytes: &[u8]) -> anyhow::Result<GrayImage> {
     let decoded = image
         .decode(&mut ctx)
         .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
-    let data = decoded.data_u8();
+    let data = decoded
+        .data_u8()
+        .map_err(|e| anyhow::anyhow!("decoding the JP2: {e}"))?;
     let pixels = w as usize * h as usize;
     ensure!(
         channels >= 1 && data.len() == pixels * channels,
