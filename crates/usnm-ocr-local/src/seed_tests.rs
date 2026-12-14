@@ -2008,24 +2008,31 @@ async fn held_pages_whose_messages_are_gone_do_not_discount_live_work() {
     let docs = [doc(GER, 3, 1), doc(GER, 3, 2), doc(GER, 3, 3)];
     // Held pages queued 30 days ago: a claim has deleted their messages since. The three
     // messages on the queue are other work.
-    let rows: Vec<Queued> = docs
+    let mut rows: Vec<Queued> = docs
         .iter()
         .map(|d| mine(d, 1, now - chrono::Duration::days(30)))
         .collect();
+    // One more in a language the run does not seed: settled, so its message is gone too
+    // and it is not taken off as an other-language message (#2438).
+    let settled_french = doc(FRE, 3, 1);
+    rows.push(french(&settled_french, now - chrono::Duration::days(30)));
     ledger::write_queued(fx.curated.as_ref(), &rows, now, "r1")
         .await
         .unwrap();
     for _ in &docs {
         fx.queue.send(BULK, "ready").await.unwrap();
     }
-    let handoff = handoff_with(&fx, "queue-feed-13", &docs).await;
+    let mut listed = docs.to_vec();
+    listed.push(settled_french);
+    let handoff = handoff_with(&fx, "queue-feed-13", &listed).await;
     let opts = Options {
         refill_below: 2,
         ..plan(10)
     };
     let r = fx.seed_settled(&opts, handoff.as_ref()).await.unwrap();
-    assert_eq!(r.settled_held, 3);
+    assert_eq!(r.settled_held, 4);
     assert_eq!(r.settled_hidden, 0);
+    assert_eq!(r.other_languages, 0);
     assert_eq!(r.queue_ready, 3);
     assert!(!r.refill);
 }

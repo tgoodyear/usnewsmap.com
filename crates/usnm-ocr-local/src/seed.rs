@@ -836,7 +836,7 @@ pub struct SeedReport {
     #[serde(default)]
     pub queue_ready: u64,
     /// Bulk pages the ledger has outstanding in a language this run does not seed, with no
-    /// result since they were queued and not counted in `settled_hidden`. Their messages
+    /// result since they were queued and not settled (`settled_hidden` covers those). Their messages
     /// stay on `ocr-bulk` for as long as no plan claims the language, and are not work this
     /// seeder can top up (#2438).
     #[serde(default)]
@@ -1410,8 +1410,9 @@ pub(super) async fn seed(
         .count() as u64;
     // A page in a language this run does not seed stays on the queue until some plan claims
     // that language. It is counted in the depth and is not work this run can top up (#2438).
-    // A page with a result since it was queued has no message left, and a recent settled
-    // page is already in `settled_hidden`.
+    // A page with a result since it was queued has no message left. A settled page is left
+    // out at every age: a recent one is in `settled_hidden`, and a claim deletes an older
+    // one's message with no ledger result.
     let languages = opts.language_set();
     report.other_languages = ledger
         .queued
@@ -1425,8 +1426,7 @@ pub(super) async fn seed(
                     .outcomes
                     .get(&q.doc_id)
                     .is_some_and(|o| o.at >= q.queued_at)
-                && !(settled.has(&q.doc_id)
-                    && now - q.queued_at < chrono::Duration::days(HELD_HIDDEN_DAYS))
+                && !settled.has(&q.doc_id)
         })
         .count() as u64;
     report.queue_ready = report
