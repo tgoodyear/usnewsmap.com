@@ -134,13 +134,15 @@ The held-out pages come from European newspapers, so they do not show how the mo
 
 At [check.usnewsmap.com](https://check.usnewsmap.com/) anyone can look at a word cropped from a scan and say which of two machine readings matches it. The two readings are shown unlabeled. Each test is preregistered: the sample, the acceptance criteria and the analysis are fixed before the first answer is read, so a result cannot be tuned after the fact.
 
-The first English test closed on 7 December. Volunteers settled 541 words on 63 pages, and the result satisfied both preregistered acceptance criteria. The test concerned a safeguard in our pipeline. When our reading of a page comes back much shorter than the Library of Congress's text, or shares too few of its words, we assume we dropped a column and keep the Library's text. The question was whether those two thresholds are stricter than they need to be. The thresholds stay as they are for now: the test measures accuracy only on words that both readings contain, so it cannot show whether a reading leaves text out.
+The first English test closed on 7 December. Volunteers settled 555 words on 63 pages. We left out 14 that they marked as badly cropped and counted 541, and the result satisfied both preregistered acceptance criteria. The test concerned a safeguard in our pipeline. When our reading of a page comes back much shorter than the Library of Congress's text, or shares too few of its words, we assume we dropped a column and keep the Library's text. The question was whether those two thresholds are stricter than they need to be. The thresholds stay as they are for now: the test measures accuracy only on words that both readings contain, so it cannot show whether a reading leaves text out.
 
 A second English test is open until 19 January 2027, and an Italian and Polish test until 21 February 2027.
 
 ### Cutting columns apart before reading
 
-When a page is read whole, lines from neighboring columns sometimes run together, which breaks phrases a search would otherwise find. A change added to the project's code on 12 December splits the page image at the gaps between columns before reading it. It is merged but switched off. So far it has been tried only on a small development sample, and no page in search has been read this way.
+When a page is read whole, lines from neighboring columns sometimes run together, which breaks phrases a search would otherwise find. A change added to the project's code on 12 December splits the page image at the gaps between columns before reading it. It is merged but switched off, and no page in search has been read this way.
+
+On 13 December we tested it on 500 pages chosen at random from the 14,726 where a survey found many lines overlapping, under a plan fixed before any result was read. Each page was read twice, whole and cut into columns, with the same program and settings. We compared the share of lines that overlap another line; 489 pages could be compared. Cutting lowered that share by a median of 38 percentage points on pages of the Evening Star of Washington, which makes up about 30% of the flagged pages, and by 35 points on other newspapers. It lowered the share on 96% of Evening Star pages and 86% of the others, and the cut readings had 9% and 5% more words of three or more letters. Both groups met the plan's acceptance criteria. Pages of the New York Herald from 1878, set in dense small type, showed no gain. Whether to read the other flagged pages again this way has not been decided.
 
 ### Binarization test
 
@@ -155,5 +157,5 @@ The next post will update these figures and report results from any test that cl
 US News Map aims to make any historic US newspaper searchable and to map each match by where and when it was printed, whatever the newspaper's source or the institution that holds it. Today the pages come primarily from the Library of Congress's Chronicling America collection. The work in these posts serves three goals:
 
 - **Find what is printed on the page.** Faded ink, damaged paper, unusual typefaces and complex columns cause misreadings that hide names and passages from a search. Reading pages again is how we try to recover them.
-- **Evidence before changes.** We plan each evaluation in advance, and no reading goes into search without one. We publish negative results alongside positive ones.
+- **Evidence before changes.** We plan each evaluation in advance, and no reading of ours goes into search without one. We publish negative results alongside positive ones.
 - **Work in the open.** The code, the evaluation plans and the results are public, and anyone can lend a computer or check words.
