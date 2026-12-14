@@ -1,6 +1,6 @@
 # Strict Qwen agreement on crops with no words
 
-**Status:** measured; the pair log now marks these crops, no rule changed, a decision is needed · **Date:** 4 November 2026 · **Measured on:** the on-prem BOINC server's `qwen/pairs.jsonl` and retained results (`qwen/seen`) for the pairs logged from 28 October 22:16 to 4 November 22:16 UTC, joined to `workunit.canonical_resultid` in a read-only transaction · **Code:** `crates/usnm-boinc/src/qwen/validate.rs`; `qwen::agree` and `boinc::dice` in `usnm-ocr-contract` · **Issues:** #1463, #1420, #1434
+**Status:** measured; the pair log now marks these crops, the decision followed: `strict-v2` (#1845) makes these crops neutral, `crop-consensus-v2` handles loop-flagged crops, and #1463 is closed · **Date:** 4 November 2026 · **Measured on:** the on-prem BOINC server's `qwen/pairs.jsonl` and retained results (`qwen/seen`) for the pairs logged from 28 October 22:16 to 4 November 22:16 UTC, joined to `workunit.canonical_resultid` in a read-only transaction · **Code:** `crates/usnm-boinc/src/qwen/validate.rs`; `qwen::agree` and `boinc::dice` in `usnm-ocr-contract` · **Issues:** #1463, #1420, #1434
 
 ## The question
 
