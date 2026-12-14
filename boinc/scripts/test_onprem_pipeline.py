@@ -296,13 +296,109 @@ with open({str(lock_path)!r}, 'a') as lock:
         self.p.run.side_effect = [pipeline.CommandFailed("ssh", 75), '{"installed": "bridge", "cohort_pin": "absent"}']
         with patch.object(pipeline, "PHASES", pipeline.PHASES[:5]), patch.object(self.p, "preflight"), \
                 patch.object(self.p, "receipt"), patch.object(self.p, "workspace", return_value=self.directory), \
-                patch.object(self.p, "assert_reviewed"), patch.object(self.p, "candidate", return_value=manifest()):
+                patch.object(self.p, "assert_reviewed"), patch.object(self.p, "candidate", return_value=manifest()), \
+                patch.object(self.p, "remove_staging", return_value="removed"):
             with self.assertRaisesRegex(pipeline.Blocked, "install did not start"):
                 self.p.execute()
             self.assertEqual((self.p.state["active"], self.p.state["status"]), ("runtime", "blocked"))
             self.assertTrue(self.p.execute()["complete"])
         self.assertEqual(self.p.state["done"], list(pipeline.PHASES[:5]))
         self.assertEqual(self.p.run.call_count, 3)
+
+    def test_publication_refused_at_the_step_lock_retries_once_approved(self):
+        # The step runner ends with status 1 when the lock is still held after its wait. That is
+        # the same status as a publication that failed part way, so the phase is ambiguous.
+        self.p.state.update(done=list(pipeline.PHASES[:7]))
+        self.p.save()
+        candidate = manifest()
+        candidate["images"]["appver"] = "sha256:" + "e" * 64
+        commands = []
+        outcomes = [pipeline.CommandFailed("ssh", 1), ""]
+        def ct(command, **limits):
+            commands.append(command)
+            if "--target publish" in command:
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, Exception):
+                    raise outcome
+            return ""
+        with patch.object(pipeline, "PHASES", pipeline.PHASES[:8]), patch.object(self.p, "preflight"), \
+                patch.object(self.p, "receipt"), patch.object(self.p, "workspace", return_value=self.directory), \
+                patch.object(self.p, "assert_reviewed"), patch.object(self.p, "candidate", return_value=candidate), \
+                patch.object(self.p, "remote", return_value={}) as remote, patch.object(self.p, "ct", side_effect=ct), \
+                patch.object(self.p, "remove_staging", return_value="removed"):
+            with self.assertRaises(pipeline.CommandFailed):
+                self.p.execute()
+            self.assertEqual((self.p.state["active"], self.p.state["status"]), ("publish", "failed"))
+            self.assertNotIn("publish", self.p.state["done"])
+            # A reloaded run does not publish again on its own, and no other phase's approval counts.
+            resumed = onprem.OnpremPipeline(self.args, self.config, self.p.identity, Mock(return_value=""))
+            for approval in (None, "runtime", "acceptance"):
+                self.args.approve_retry = approval
+                with patch.object(resumed, "preflight"), patch.object(resumed, "phase") as phase:
+                    with self.assertRaisesRegex(pipeline.PipelineError, "explicit --approve-retry"):
+                        resumed.execute()
+                    phase.assert_not_called()
+            self.assertEqual(len(commands), 1)
+            self.args.approve_retry = "publish"
+            self.assertTrue(self.p.execute()["complete"])
+            # The approval was for that one attempt: a completed run publishes nothing more.
+            self.assertTrue(self.p.execute()["complete"])
+        self.assertEqual(self.p.state["done"], list(pipeline.PHASES[:8]))
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0], commands[1])
+        # Each attempt reads the installed runtime back before it asks for the lock again.
+        self.assertEqual([call.args[1] for call in remote.call_args_list], ["verify", "verify"])
+
+    def test_completed_run_removes_its_staging_directory_once(self):
+        self.p.state.update(done=list(pipeline.PHASES))
+        self.p.save()
+        staging = "/root/.usnm-bootstrap-" + self.p.state["id"]
+        self.assertEqual(self.p.remote_directory, staging)
+        with patch.object(self.p, "preflight"), patch.object(self.p, "receipt"), \
+                patch.object(self.p, "ct", return_value="") as ct:
+            self.assertEqual(self.p.execute(), {"complete": True, "staging": "removed",
+                                                "evidence": str(self.directory / "acceptance.json")})
+            self.assertEqual(self.p.execute()["staging"], "removed")
+        ct.assert_called_once_with("rm -rf -- " + staging, timeout=300)
+        self.assertEqual(json.loads(self.p.path.read_text())["staging"], "removed")
+
+    def test_staging_directory_stays_until_the_run_is_complete(self):
+        self.p.state.update(done=list(pipeline.PHASES[:8]))
+        self.p.save()
+        with patch.object(self.p, "preflight"), patch.object(self.p, "ct") as ct, \
+                patch.object(self.p, "phase", side_effect=pipeline.Blocked("waiting")):
+            with self.assertRaises(pipeline.Blocked):
+                self.p.execute()
+        ct.assert_not_called()
+        self.assertNotIn("staging", self.p.state)
+        self.args.dry_run = True
+        with patch.object(self.p, "preflight"), patch.object(self.p, "ct") as ct:
+            self.assertNotIn("staging", self.p.execute())
+        ct.assert_not_called()
+
+    def test_failed_staging_removal_leaves_the_run_complete_and_is_tried_again(self):
+        self.p.state.update(done=list(pipeline.PHASES))
+        self.p.save()
+        for failure in (pipeline.CommandFailed("ssh", 255), subprocess.TimeoutExpired("ssh", 300)):
+            with patch.object(self.p, "preflight"), patch.object(self.p, "receipt"), \
+                    patch.object(self.p, "ct", side_effect=failure), \
+                    patch.object(onprem.sys, "stderr", new_callable=io.StringIO) as stderr:
+                result = self.p.execute()
+            self.assertEqual((result["complete"], result["staging"]), (True, "left"))
+            self.assertIn("was not removed", stderr.getvalue())
+            self.assertEqual(json.loads(self.p.path.read_text())["staging"], "left")
+        with patch.object(self.p, "preflight"), patch.object(self.p, "receipt"), \
+                patch.object(self.p, "ct", return_value="") as ct:
+            self.assertEqual(self.p.execute()["staging"], "removed")
+        ct.assert_called_once()
+
+    def test_staging_removal_refuses_a_path_this_pipeline_did_not_name(self):
+        self.p.state.update(done=list(pipeline.PHASES))
+        for path in ("/root/.usnm-bootstrap-", "/root/.usnm-bootstrap-" + "a" * 32 + "/..", "/root", "/"):
+            self.p.remote_directory = path
+            with patch.object(self.p, "ct") as ct, patch.object(onprem.sys, "stderr", new_callable=io.StringIO):
+                self.assertEqual(self.p.remove_staging(), "left")
+            ct.assert_not_called()
 
     def test_busy_step_lock_exits_75_before_the_operation_starts(self):
         argv = ["onprem_artifacts.py", "--operation", "install", "--payload", "{}"]
@@ -733,7 +829,7 @@ if '--dry-run' not in sys.argv:
                 raise pipeline.PipelineError("interrupted after env write")
             self.assertIn("review-runtime", calls)
             return {"installed": value["images"]["bridge"], "cohort_pin": "updated"} if action == "install" else {}
-        def ct(command):
+        def ct(command, **limits):
             if "--target publish" in command:
                 self.assertIn("review-app", calls)
                 # The verify just released the lock; publication queues for it instead of failing.

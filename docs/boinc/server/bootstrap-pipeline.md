@@ -141,6 +141,40 @@ wipe partial trees or guess that a timed-out side effect never happened. Worker
 dispatch intent without a visible matching run similarly blocks rather than
 publishing a duplicate. No automatic destructive-recovery mode exists.
 
+### On-prem: staging directory, publication retry and the build's lock (#2470)
+
+**Staging directory.** The `server` phase unpacks the archived source into a private
+directory in the server container, `/root/.usnm-bootstrap-<run id>`, and the build keeps
+its per-image ID receipts beside it. The verifications and the acceptance phase run
+their scripts from that copy, so it stays for the whole run. When the last phase is
+done the pipeline removes it and reports `"staging": "removed"` with the result. A
+removal that fails does not fail the completed run: the result says `"staging": "left"`,
+a fixed warning is printed, and the next invocation of the completed run tries again.
+A run that is abandoned before it completes leaves its directory in place. Remove it by
+hand once no operation of that run is still going. The local state directory is not
+removed (see above).
+
+**Publication blocked at the step lock.** `publish` waits up to 5 minutes for the
+production step lock. If the lock is still held then, the step runner ends with status
+1 before it starts the publication container. The pipeline cannot tell that status from
+a publication that failed part way, so it records `publish` as failed and the next run
+needs `--approve-retry publish`. The retry reads the installed runtime back, then asks
+for the lock and publishes again with the same reviewed image. A repeated publication
+of a version that is already on the share adds nothing: `publish-appver.sh` requires
+the version's files to be identical to the image's and fails if they differ, and
+`update_versions` skips a version it already has. The approval covers that one attempt.
+Once `publish` is recorded as done, no later run publishes again.
+
+**The server build holds the step lock.** The `server` phase builds four images under
+the production step lock, and each build may take up to 4 hours. Steps that need the
+lock wait or report busy until the build ends. This is unchanged. The lock is what
+keeps a second build or an install from starting while the first build's supervisor is
+still running after a lost connection, and the receipts a partial build reuses assume
+one build at a time in the staging directory. Giving the build its own lock belongs
+with the split of the step lock in
+[host-locking-design.md](host-locking-design.md) (stage 3). Until then, run the `server`
+phase in a window where the feeds can wait.
+
 Review waits and successful phases resume automatically. Stale/main-divergent
 candidates fail closed instead of deploying historical pins. Never edit state to
 mark phases complete or bypass a review/signing/cleanup gate. Retain run state,

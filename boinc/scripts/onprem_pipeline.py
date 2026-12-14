@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 
 from bootstrap_pipeline import Blocked, CommandFailed, Pipeline, PipelineError, atomic, fingerprint, load, release_mode_args
@@ -94,14 +95,14 @@ class OnpremPipeline(Pipeline):
         self.worker_pin = None
         self.remote_directory = "/root/.usnm-bootstrap-" + self.state["id"]
 
-    def ssh(self, command):
+    def ssh(self, command, **limits):
         return self.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-                         "root@" + self.config["onprem_host"], command])
+                         "root@" + self.config["onprem_host"], command], **limits)
 
-    def ct(self, command):
+    def ct(self, command, **limits):
         return self.ssh("pct exec " + self.config["onprem_ct"] +
                         " -- env -u XDG_RUNTIME_DIR PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c " +
-                        shlex.quote(command))
+                        shlex.quote(command), **limits)
 
     def remote(self, work, action, value):
         program = self.remote_directory + "/source/boinc/scripts/onprem_artifacts.py"
@@ -136,7 +137,35 @@ class OnpremPipeline(Pipeline):
         result = super().execute()
         if "cohort_pin" in self.state:
             result["cohort_pin"] = self.state["cohort_pin"]
+        if result.get("complete"):
+            result["staging"] = self.remove_staging()
         return result
+
+    def remove_staging(self):
+        """Removes this run's staging directory in the container once every phase is done.
+
+        It holds the archived source and the per-image ID receipts of the build. The verifications
+        and the acceptance phase run scripts from it, so it stays until the run is complete. The
+        images are in the container's image store and the manifest is on main, so nothing later
+        reads it. A removal that fails leaves the run complete: it is recorded as "left", and the
+        next invocation of the completed run tries again.
+        """
+        if self.state.get("staging") == "removed":
+            return "removed"
+        outcome = "left"
+        # The id is this pipeline's own uuid4().hex. Anything else in the state is not removed.
+        if re.fullmatch(r"/root/\.usnm-bootstrap-[0-9a-f]{32}", self.remote_directory):
+            try:
+                self.ct("rm -rf -- " + shlex.quote(self.remote_directory), timeout=300)
+                outcome = "removed"
+            except (CommandFailed, subprocess.TimeoutExpired):
+                pass
+        if outcome == "left":
+            print("staging directory in the container was not removed; rerun the completed pipeline "
+                  "to try again", file=sys.stderr)
+        self.state["staging"] = outcome
+        self.save()
+        return outcome
 
     def release(self):
         return {key: self.config[key] for key in ("app", "version", "platform", "plan_class", "kind")}

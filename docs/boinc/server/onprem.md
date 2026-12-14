@@ -82,6 +82,9 @@ must finish before the supervisor releases its lock; if systemd cannot confirm t
 exclusion remains held for operator reconciliation rather than permitting overlap.
 The rollback receipt and replacement env pin are file- and directory-fsynced before
 restart submission; a failed artifact/source check cannot modify the privileged config.
+The staging directory in the container is removed when the run completes. See
+[bootstrap-pipeline.md](bootstrap-pipeline.md#on-prem-staging-directory-publication-retry-and-the-builds-lock-2470)
+for that, for a publication blocked at the step lock, and for the lock the build holds.
 
 **The cohort controller's pin (#551).** The Qwen cohort controller stops its window when
 `config.xml` no longer matches `CONFIG_SHA256` in `/etc/usnm-boinc/qwen-cohort-auto.env`
