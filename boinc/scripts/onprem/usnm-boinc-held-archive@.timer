@@ -1,0 +1,20 @@
+[Unit]
+Description=Archive the held pages' history of plan %i every hour (#835, #2052)
+
+[Timer]
+# The main plan's cadence (usnm-boinc-held-archive.timer, #2131): every hour at :30 UTC plus a
+# fixed offset. FixedRandomDelay derives the offset from the timer unit's name, so each plan's
+# instance keeps its own slot in the hour, the same one every time, and the service's
+# --skip-if-busy covers two slots that land close together. The delay stays under the hour: a
+# longer one would push a run past the next :30 and halve the cadence. A plan with nothing to
+# archive ends before it pauses anything (--skip-if-idle), so an hourly slot costs it one dry run.
+OnCalendar=*-*-* *:30:00 UTC
+AccuracySec=1min
+RandomizedDelaySec=55min
+FixedRandomDelay=true
+# A run missed while the controller host was down runs when it is back: a missed run could
+# leave more journals than the cap.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -179,7 +179,7 @@ Ticking plans side by side needs a lease and an inventory blob per plan (a `batc
 ```sh
 # pause every plan as in "Pausing every plan", then:
 touch /etc/usnm/boinc-priority-controller.side-by-side
-xargs -r systemctl start < /root/controller-timers.txt
+/opt/usnm/boinc/scripts/onprem/controller/pause-timers.sh --action resume
 ```
 
 To turn it off, pause every plan the same way, `rm /etc/usnm/boinc-priority-controller.side-by-side`, and start the timers. Each plan's lease under `scheduler/plans/` is released at the end of its tick; one a dead tick left is broken at the next boot, or by `break-stale-lease.sh --plan-leases` run by hand with every plan paused.
@@ -190,21 +190,22 @@ A plan's failure fails its own unit only. Its next tick starts on its own timer,
 
 #### Pausing every plan
 
-Archive, reconcile, a checkout move and other maintenance that needs the controller paused stop every plan's timer, not only `main`'s. Stop the held-page archive first: a run stops `main`'s timer and starts it again when it ends, so a list taken during a run would miss `main`, and the run would start it again mid-maintenance. Keep the list of the timers that were running, so a plan an operator stopped stays stopped:
+Archive, reconcile, a checkout move and other maintenance that needs the controller paused stop every plan's timer, not only `main`'s. [`pause-timers.sh`](../../../boinc/scripts/onprem/controller/pause-timers.sh) does it and keeps the list of the timers that were running, so a plan an operator stopped stays stopped and every archive timer that was running starts again ([#2052](https://github.com/tgoodyear/usnewsmap.com/issues/2052)):
 
 ```sh
-systemctl list-units --plain --no-legend --state=active usnm-boinc-held-archive.timer \
-  | awk '{print $1}' > /root/controller-timers.txt
-xargs -r systemctl stop < /root/controller-timers.txt
-# repeat until it prints inactive or failed: the archive's run has ended and restarted main's timer
-systemctl is-active usnm-boinc-held-archive.service
-systemctl list-units --plain --no-legend --state=active 'usnm-boinc-priority-controller@*.timer' \
-  | awk '{print $1}' >> /root/controller-timers.txt
-xargs -r systemctl stop < /root/controller-timers.txt
-# repeat until it prints nothing: no plan's tick is running
-systemctl list-units --plain --no-legend --state=activating,deactivating 'usnm-boinc-priority-controller@*.service'
+/opt/usnm/boinc/scripts/onprem/controller/pause-timers.sh --action pause
 # ... the maintenance ...
-xargs -r systemctl start < /root/controller-timers.txt
+/opt/usnm/boinc/scripts/onprem/controller/pause-timers.sh --action resume
+```
+
+`--action pause` stops the held-page archive timers first (the main plan's and each `usnm-boinc-held-archive@PLAN.timer`, and any older per-plan `usnm-boinc-held-archive-PLAN.timer`) and waits for a running archive to end: a run stops `main`'s timer and starts it again when it ends, so a list taken during a run would miss `main`, and the run would start it again mid-maintenance. Then it stops every active `usnm-boinc-priority-controller@*.timer` and waits until no plan's tick is running. Each timer it stops goes into `/root/controller-timers.txt` (`--file` names another). It waits up to `--wait-mins` (default 60) for each of the two. If a wait runs out, a stop fails or systemd can't be listed, it starts everything it stopped again, removes the list and fails, so nothing is left half paused. It refuses to pause while the list exists, because a second pause would replace the list with an empty one and no timer would come back.
+
+`--action resume` starts the controller timers, then the archive timers, and removes the list. If a timer fails to start it keeps the list and fails, and it can be run again. `--action show` prints the list. Each pause and resume logs one `boinc_controller_pause` line.
+
+A checkout from before this script has no `pause-timers.sh`. There, pause by hand in the same order, writing each stopped timer's name to the list, and restore the list by hand, which is what the script's resume does:
+
+```sh
+xargs -r systemctl start < /root/controller-timers.txt && rm /root/controller-timers.txt
 ```
 
 #### Monitoring
@@ -321,7 +322,7 @@ Moving `/opt/usnm` deploys the controller (`boinc/scripts/batch_scheduler.py`, `
    sha256sum boinc/scripts/batch_scheduler.py
    systemctl start usnm-boinc-priority-controller@main.service   # one tick by hand
    journalctl -u usnm-boinc-priority-controller@main.service -n 50 --no-pager
-   xargs -r systemctl start < /root/controller-timers.txt
+   boinc/scripts/onprem/controller/pause-timers.sh --action resume
    ```
 
 4. **Record** both commits, both sums, the diff path, the empty status and the first tick on the issue; add this as a comment to the live plan's flags file:
@@ -330,14 +331,14 @@ Moving `/opt/usnm` deploys the controller (`boinc/scripts/batch_scheduler.py`, `
    # /opt/usnm at <commit> since <date> (#<issue>). Revert: <previous commit>, /root/usnm-checkout-<date>.diff.
    ```
 
-5. **Roll back**: pause every plan as in step 3, unless step 3 already paused them and they haven't been started since: then keep `/root/controller-timers.txt` as it is, since pausing again would overwrite it with an empty list. Never roll back the state directory; if step 1 showed state or journal changes, plan the reconcile before moving:
+5. **Roll back**: pause every plan as in step 3, unless step 3 already paused them and they haven't been started since: then keep `/root/controller-timers.txt` as it is (`pause-timers.sh --action pause` refuses while it exists, since a second pause would list nothing). If the previous commit has no `pause-timers.sh`, restore the list by hand as in [Pausing every plan](#pausing-every-plan). Never roll back the state directory; if step 1 showed state or journal changes, plan the reconcile before moving:
 
    ```sh
    cd /opt/usnm
    git checkout --detach <previous commit>
    git apply /root/usnm-checkout-<date>.diff                     # if the previous checkout had local edits
    sha256sum boinc/scripts/batch_scheduler.py                    # must match the recorded previous file
-   xargs -r systemctl start < /root/controller-timers.txt
+   boinc/scripts/onprem/controller/pause-timers.sh --action resume
    ```
 
    A previous commit from before the per-plan units has no `controller-tick.sh`: roll back the units first ([Migration from the shared service](#migration-from-the-shared-service), Rollback).
@@ -701,7 +702,7 @@ Before anything changes, every plan given (the draining one and each `--check-co
    Read `found`, `pages`, `skipped`, `collisions` and `owned_records.after` (every plan `ok`). Reconcile works on the hand-off where the plans' controllers read it: `--handoff auto` (the default) follows `--ssh-reads` in each plan's flags file (`boinc-priority-controller[.PLAN].flags` beside `--config`) and then reads the hand-off root on the BOINC host through its step runner; `--handoff azure` or `--handoff onprem` forces one. It still refuses a plan whose config sets a local `handoff_root`.
 
 4. Apply with the same arguments and `--apply --confirm-controller-paused --confirm-plan-draining`, plus the dry run's counts as `--expect-dead-lettered N --expect-journal-less N --expect-unsubmitted N` (one per kind asked for). It holds every plan's `controller.lock` and the controller lease, plans again and refuses if the counts differ or a plan would still refuse (for `stranded-retry`, see [the pages a run leaves alone](#a-page-two-plans-claim-1685) below). The receipt is `receipts/reconcile.json`, with each plan's `owned_records` afterwards; a run stopped half way resumes when rerun. A submission changes only the bridge journal, so the hand-off checks can't see one: a resume of a run with `unsubmitted` pages needs a new `--bridge-jobs` listing, taken after the run was planned, and refuses if it names any of them. A resume also needs the same plans and configs it was planned with (the manifest's `checked_plan_digests`), holds all their locks, and runs every plan's `owned_records` again on what the run leaves before changing anything more.
-5. Start the timers again (`xargs -r systemctl start < /root/controller-timers.txt`) and check the next tick reports `ownership_conflicts: 0`.
+5. Start the timers again (`pause-timers.sh --action resume`, [Pausing every plan](#pausing-every-plan)) and check the next tick reports `ownership_conflicts: 0`.
 
 `--kind dead-lettered --kind journal-less` needs no bridge listing. The archive is the only copy of what was given back; back it up with the controller state. To undo, restore the blobs from `handoff/` and the entries from `controller/state-entries.json` with the controller paused, before any plan claims the pages again.
 
@@ -804,7 +805,7 @@ python3 -m unittest -v boinc/scripts/test_batch_scheduler.py \
   boinc/images/server/test_batch_inventory.py
 ```
 
-For a new plan: run one approved `--apply` tick, check reservations, host IDs, trust, published ALTO and Parquet and `ocr-sync`, confirm a second tick duplicates nothing, then schedule it with its own [per-plan unit](#per-plan-ticks-1690).
+For a new plan: run one approved `--apply` tick, check reservations, host IDs, trust, published ALTO and Parquet and `ocr-sync`, confirm a second tick duplicates nothing, then schedule it with its own [per-plan unit](#per-plan-ticks-1690) and enable its archive timer, `usnm-boinc-held-archive@PLAN.timer` ([Archive units for the other plans](#archive-units-for-the-other-plans-2052)).
 
 State and journals are durable recovery state. After a crash the lease stays held: stop the schedule, inspect executions and journals, reconcile `submitting` jobs, and only once the former owner is confirmed stopped may the serialized operator break the stale `scheduler/controller.lock` lease. Never delete journals, reset state or break a live lease. A missing reply doesn't mean `create_work` failed.
 
@@ -939,6 +940,27 @@ python3 /root/usnm-archive/archive_history.py dispatch --include-held --min-age-
 3. Apply up to 10 batches (`--include-held --min-age-hours 1`, at most `--pages 1000` each) into `/srv/usnm-archive`, each bridged via `usnm-boinc-step --target archive --step bridge --var ARCHIVE_BATCH=<NNNN>`.
 4. Restart the live plan's timer and a tick, however it ended.
 
+##### Archive units for the other plans (#2052)
+
+A plan other than `main` holds pages the same way and needs the same archive. Its units are instances of one template, `usnm-boinc-held-archive@PLAN.service` and `usnm-boinc-held-archive@PLAN.timer`, which `controller/install.sh` copies with the main plan's units. The timer is the main plan's: hourly, with a fixed offset that systemd derives from the instance name, so each plan keeps its own slot. The service runs [`controller/held-archive-plan.sh --plan PLAN`](../../../boinc/scripts/onprem/controller/held-archive-plan.sh), which:
+
+- refuses `main` (it has its own unit), a name the controller would refuse, and a plan with no `/etc/usnm/boinc-priority-controller.PLAN.json` or no `/var/lib/usnm-priority-controller.PLAN`
+- passes the plan's `--config` and `--state-dir`, and `--check-state-dir` for the main plan's and every other plan's state directory that has a `state.json`, so a new plan is checked without an edit to any unit
+- passes the main unit's flags plus `--skip-if-idle`, or the arguments in `/etc/usnm/boinc-held-archive.PLAN.flags` when that file exists. The file replaces the defaults, is split on spaces with no shell expansion, and may not name `--config`, `--state-dir`, `--check-state-dir` or `--tool`
+- replaces itself with `held-archive.sh`, so a stop reaches the run's own cleanup
+
+`held-archive-plan.sh --plan PLAN --print-command` prints the command, one argument per line, without running it.
+
+`install.sh` enables nothing. For each plan with a config it prints the name of the plan's archive timer and the command that enables it:
+
+```sh
+systemctl enable --now usnm-boinc-held-archive@PLAN.timer
+```
+
+Enable it when the plan is created, after its first clean ticks. A plan that already has an older unit of its own (`usnm-boinc-held-archive-PLAN.timer`, written by hand on the host) moves over once: copy any flags it changed into the flags file, compare `--print-command` with the old unit's `ExecStart`, then `systemctl disable --now` the old timer, enable the template's and remove the old unit files. Don't leave both enabled: the second run would only queue on the locks, and the plan would take two slots an hour.
+
+Still open on #2052: the feed-health collector does not yet report a plan whose archive timer is enabled but inactive while its controller timer is active.
+
 **Ticks between batches (#2012).** One run holds the pause, the tick lock and the archive lock from its first batch to its last, and a plan other than `main` skips every tick meanwhile. On 15 Nov 2026 `usnm-boinc-held-archive-native-feed-4.service` ran 5:30 to 6:40 PM ET (the tick it waited for ran until 6:06 PM, then dispatch, the hand-off step and the bridge took 34 minutes for 856 pages) and native-feed-4 made no workunits; host 13 (24 CPUs) drained its 30 minutes of buffered work and then backed off for about 90 minutes. The exclusive section is needed only while a batch is dispatched and bridged: `dispatch` takes the controller's blob lease and needs the plan's timer stopped (`--confirm-controller-paused`), the bridge removes the batch's journals and results under the BOINC host's step locks, and a tick lists every plan's journals. Nothing needs the controller held between two batches. `held-archive.sh --gap-mins N` (default 0, off, as before) does so in `gap`: after a batch another follows, it releases the archive lock and the tick lock, starts the timer and a tick, waits up to N minutes for that tick to end (not at all if none starts within a minute, `USNM_HELD_ARCHIVE_TICK_START_SECS`), takes the archive lock back and runs `pause_controller` again (stop the timer, wait for a running tick, take the tick lock) before the next dispatch. Each batch runs in the same full pause with the same checks. The run lock, `/run/usnm-boinc-held-archive.lock.run`, is held throughout, so two archives still never overlap. `--max-minutes N` (default 0, no limit) is a budget for the whole run: `over_budget` starts no further batch once the run is N minutes old or what is left cannot cover the longest batch so far (`--batch-mins N`, default 10, until one has run), and `wait_mins` and `gap_mins` cap each wait (the controller's tick, the tick lock, the gap) to what is left. The first batch is held to the same test (16 Nov 2026: 5:30 to 7:50 AM ET under `--max-minutes 90`, because the budget was read only between batches). The bridge step's `--wait-mins` is not reduced: `onprem-step.sh` also uses it as the step's execution allowance, and its own step-lock wait is at most `USNM_BOINC_STEP_LOCK_WAIT_SECS`. A wait that runs out fails the run, which resumes next time, except in the gap: when the budget is spent there (the gap's tick can fill what is left), `gap` sets `BUDGET_ENDED` and returns without pausing again, and the run ends well with the controller running and `"budget_ended": true` on its `boinc_held_archive` line (the closing dry run needs the pause, so it is skipped). A batch under way is never cut short. Use both with a small `--pages`, so a batch holds the pause for about 10 minutes, and size `--max-batches` to the backlog (native-feed-4 adds 65 to 100 pages an hour). A drop-in on `usnm-boinc-held-archive-native-feed-4.service` (host-local, with the unit) is the place for it:
 
 ```sh
@@ -961,7 +983,7 @@ ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --skip-if
 
 **Waiting for the locks (#2052).** Every archive unit (the main plan's and each native plan's) shares `/run/usnm-boinc-held-archive.lock.run` and `/run/usnm-boinc-held-archive.lock`, so one that starts while another runs used to fail with "another held-page archive is running" and lose its slot (the main plan's 7:30 PM ET run on 18 Nov 2026, while native-feed-4's ran; `dispatch_journals` then sat near 90% of its cap). `held-archive.sh --lock-wait-mins N` (default 30, 0 fails at once) makes `take_lock` wait for them instead: it logs `boinc_held_archive_lock_wait` (`"waiting": true`, then `"waiting": false` with `waited_seconds` once it has them) and fails with the old message only when N minutes pass. `--max-minutes` counts from the moment the locks are held, so a run that queued keeps its whole budget. Nothing is paused or stopped while it waits. On a busy host give the units that run longest a larger N than the default.
 
-**Staggered slots (#2052).** The units' timers fired at the same :30, so the later ones queued on the locks and hit `--lock-wait-mins 90`, failing exactly 90 minutes after they started (about half the runs). `usnm-boinc-held-archive.timer` now sets `RandomizedDelaySec` (90 minutes then; 55 minutes since the hourly cadence of #2131, so a slot stays inside its hour) with `FixedRandomDelay=true`: the delay is a fixed offset derived from the timer unit's name, so each plan's timer (give every per-plan timer a drop-in with the same two lines) keeps its own slot in the cycle, the same one every time. The offsets are hashes, not reservations, so two can land close together; add `--skip-if-busy` to the units' `ExecStart`. A run that finds another archive holding the run lock then logs `boinc_held_archive_busy` ("busy, next slot") and exits 0 at once. A plan skips at most one slot in a row: the skip leaves `held-archive.skipped` in its `--state-dir`, and its next run waits for the lock (up to `--lock-wait-mins`) as it would without the flag, removing the marker once it holds the lock. So a plan whose slot keeps landing inside a longer plan's run still archives every other cycle and can't be starved while each run exits 0. Only archives hold `.run`, so that is never a tick problem: a tick that holds the archive lock past `--lock-wait-mins` still fails the run. `--archive-runs` (`feed_collect.py`) reports a run once, so two units that show the same start and end no longer give two identical `[start, null]` entries. Deploy: copy the timer and `held-archive.sh` into place, add the drop-ins and `--skip-if-busy`, `systemctl daemon-reload`, then restart each `usnm-boinc-held-archive*.timer`; `systemctl list-timers 'usnm-boinc-held-archive*'` shows the offsets.
+**Staggered slots (#2052).** The units' timers fired at the same :30, so the later ones queued on the locks and hit `--lock-wait-mins 90`, failing exactly 90 minutes after they started (about half the runs). `usnm-boinc-held-archive.timer` now sets `RandomizedDelaySec` (90 minutes then; 55 minutes since the hourly cadence of #2131, so a slot stays inside its hour) with `FixedRandomDelay=true`: the delay is a fixed offset derived from the timer unit's name, so each plan's timer (the `usnm-boinc-held-archive@.timer` template sets the same two lines) keeps its own slot in the cycle, the same one every time. The offsets are hashes, not reservations, so two can land close together; add `--skip-if-busy` to the units' `ExecStart`. A run that finds another archive holding the run lock then logs `boinc_held_archive_busy` ("busy, next slot") and exits 0 at once. A plan skips at most one slot in a row: the skip leaves `held-archive.skipped` in its `--state-dir`, and its next run waits for the lock (up to `--lock-wait-mins`) as it would without the flag, removing the marker once it holds the lock. So a plan whose slot keeps landing inside a longer plan's run still archives every other cycle and can't be starved while each run exits 0. Only archives hold `.run`, so that is never a tick problem: a tick that holds the archive lock past `--lock-wait-mins` still fails the run. `--archive-runs` (`feed_collect.py`) reports a run once, so two units that show the same start and end no longer give two identical `[start, null]` entries. Deploy: copy the timer and `held-archive.sh` into place, add the drop-ins and `--skip-if-busy`, `systemctl daemon-reload`, then restart each `usnm-boinc-held-archive*.timer`; `systemctl list-timers 'usnm-boinc-held-archive*'` shows the offsets.
 
 **Waiting for the BOINC host's locks before the pause (#2118).** The bridge step on the BOINC host takes that host's step lock, which a Qwen ship or a quality collect holds for minutes, and `archive_history.py bridge` waits for it for up to 30 minutes. That wait used to sit inside the pause: on 23 Nov 2026 the main plan's timer was off from 01:48 UTC until the run was stopped at 02:07. `held-archive.sh --bridge-lock-wait-mins N` (default 0, off; at most 30) moves it out. Before the run pauses a ticking controller, at its start and after each `--gap-mins` gap, it asks the BOINC host to wait until the bridge step's locks are free (`usnm-boinc-step --target archive --step lock-wait`, which runs the installed tool's `bridge-locks` step), for up to 30 minutes or what is left of `--wait-mins` and `--max-minutes`. Whole minutes are asked for; with less than a minute left the host tries the locks once without waiting, so the wait never runs past the budget. A run that queued behind another archive has used none of its budget yet, so the queue's time does not shorten the wait. If the wait uses the budget up, the run ends well with the controller left running and nothing paused. The controller keeps ticking meanwhile, the run counts as queued at its start so other plans don't skip for it, and the time counts toward `--max-minutes` but not toward `--lock-wait-mins`. Each bridge step under the pause then waits at most `N` minutes (`--var ARCHIVE_LOCK_WAIT_MINS=N`). The locks are free only at the moment the host answers, and a batch's dispatch runs between that and its bridge step, so a ship can still take the step lock first: `N` is the most the pause then waits. A bridge step refused after `N` minutes fails the run like any failed bridge; the controller starts again and the next run bridges that batch first, right after its own wait outside the pause. If the locks stay held for the whole wait outside the pause, the run fails with nothing paused. The same happens when the BOINC host's step script or installed archive tool does not know the step, so the unit file in the repo does not set the option: update the BOINC host's step script and `archive_history.py` first, then the controller's checkout, then add the option to the archive units with a drop-in. A small `N` trades a longer pause for a failed run when a ship overlaps a bridge step, and a failed run delays that plan's archive by a slot. The tests drive a stand-in for the BOINC host, so the step over the real connection, and a unit stopped while it waits, have not been run yet. Before the drop-in, run the step by hand from the controller with the locks free (`--target archive --step lock-wait --var ARCHIVE_LOCK_WAIT_MINS=1 --wait-mins 2`, exit 0), then read the first runs' `boinc_held_archive_bridge_lock_wait` lines and pause lengths.
 

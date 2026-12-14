@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the controller host's systemd units (#1690): the per-plan controller template
 # (usnm-boinc-priority-controller@.service and .timer), each plan's timer cadence, and the
-# held-page archive's units, and the boot-time stale-lease break (usnm-boinc-controller-lease-break.service,
+# held-page archive's units (the main plan's, and the per-plan template
+# usnm-boinc-held-archive@.service and .timer for every other plan, #2052), and the boot-time stale-lease break (usnm-boinc-controller-lease-break.service,
 # #1698; enable it once with `systemctl enable`). Run it
 # as root on the controller host (CT 211) from the pinned checkout the units run
 # (/opt/usnm), after the checkout has moved to a commit with these files. Safe to run again.
@@ -13,7 +14,9 @@
 # usnm-boinc-priority-controller@PLAN.timer.d/cadence.conf from its @kind, @every and @boot
 # (controller-tick.sh --print-timer). Every flags file is checked first; one that
 # controller-tick.sh refuses stops the install before anything is written. Run it again after
-# changing a plan's cadence or adding a plan.
+# changing a plan's cadence or adding a plan. For each plan other than main it also names the
+# plan's archive timer, usnm-boinc-held-archive@PLAN.timer, and the command that enables it: a
+# plan without an archive leaves its journals to grow toward the cap (#2052).
 #
 # It enables, starts and stops nothing, and never writes /etc/usnm: moving the plans onto the
 # template is the migration in docs/boinc/server/batch-scheduler.md, "Per-plan ticks (#1690)".
@@ -63,6 +66,7 @@ done
 install -d -m 0755 "$units"
 for file in "$HERE/usnm-boinc-controller-lease-break.service" "$HERE/usnm-boinc-priority-controller@.service" "$HERE/usnm-boinc-priority-controller@.timer" \
   "$ONPREM/usnm-boinc-held-archive.service" "$ONPREM/usnm-boinc-held-archive.timer" \
+  "$ONPREM/usnm-boinc-held-archive@.service" "$ONPREM/usnm-boinc-held-archive@.timer" \
   "$ONPREM/usnm-boinc-archive-report.service" "$ONPREM/usnm-boinc-archive-report.timer"; do
   install -m 0644 "$file" "$units/$(basename "$file")"
   echo "installed $units/$(basename "$file")"
@@ -71,6 +75,12 @@ for plan in ${plans[@]+"${plans[@]}"}; do
   install -d -m 0755 "$units/usnm-boinc-priority-controller@$plan.timer.d"
   install -m 0644 "$staged/$plan.conf" "$units/usnm-boinc-priority-controller@$plan.timer.d/cadence.conf"
   echo "installed $units/usnm-boinc-priority-controller@$plan.timer.d/cadence.conf"
+done
+# Every plan other than main archives through the template. Nothing is enabled here, so the
+# command is printed for the operator, who knows whether an older per-plan unit still runs.
+for plan in ${plans[@]+"${plans[@]}"}; do
+  [ "$plan" != main ] || continue
+  echo "plan $plan: its archive timer is usnm-boinc-held-archive@$plan.timer (once, if no archive timer runs for it yet: systemctl enable --now usnm-boinc-held-archive@$plan.timer)"
 done
 if $RELOAD; then
   systemctl daemon-reload

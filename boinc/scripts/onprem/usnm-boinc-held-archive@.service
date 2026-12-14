@@ -1,0 +1,26 @@
+[Unit]
+Description=Archive the held pages' history of plan %i (#835, #2052)
+# The boot lease break goes first: this run takes the same blob lease.
+After=network-online.target usnm-boinc-controller-lease-break.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The controller's own checkout, identity and settings, as the main plan's unit
+# (usnm-boinc-held-archive.service) has them.
+WorkingDirectory=/opt/usnm
+Environment=USNM_SETTINGS_HOME=/root/.config/usnewsmap
+# The tick lock every plan's tick runs under (controller/controller-tick.sh), held through each
+# batch so no plan's tick takes the controller's lease meanwhile (#1766, #1690).
+Environment=USNM_HELD_ARCHIVE_TICK_LOCK=/run/usnm-boinc-controller-tick.lock
+# The plan's configuration, state directory and the other plans' state directories come from
+# its name (controller/held-archive-plan.sh). Its flags are that script's defaults, or the
+# plan's own in /etc/usnm/boinc-held-archive.%i.flags. The script refuses main: main's archive
+# is usnm-boinc-held-archive.service.
+ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/controller/held-archive-plan.sh --plan %i
+# As the main plan's unit: the budget stops new batches, never one under way, and on a stop only
+# the archive script gets SIGTERM, so it releases the lease and starts the controller's timer.
+TimeoutStartSec=4h
+KillMode=mixed
+TimeoutStopSec=15min
+Nice=10
