@@ -53,6 +53,22 @@ A search looks for its words in every text we hold for a page and treats them as
 - **Searching past misreadings.** Since 11 October, adding `~ocr` to a word also finds its common one-letter misreadings, so `president~ocr` finds "presldent". On 2 December, 13 example searches started using it; the Aguinaldo example went from 82,622 pages to 92,785.
 - **Example searches.** Since 10 December the home page lists example searches by language as well as by era. Examples exist for 28 of the 29 languages. An example must match at least five pages, so Creek has none. This week 225 of the examples gained OCR misreadings that people had judged to be real mentions. The Dred Scott example now also finds "drad Scott" and "Dred scolt", and the Mexican War example finds "mcxican war" and "mexicau war".
 
+From 30 September to 13 December the site answered about 1,870 searches. Our search log keeps each search's words without anything that identifies the person, and it leaves out searches from automated clients and from browsers that ask not to be tracked.
+
+<Columns
+  title="Searches by month"
+  data={[
+    { label: "Sep–Oct", value: 523 },
+    { label: "Nov", value: 850 },
+    { label: "Dec, to the 13th", value: 499 },
+  ]}
+>
+  The log began on 30 September, so the first two days are missing, and "Sep–Oct" has one September search. A search
+  repeated in the same browser soon after is answered from the browser's cache and not counted again; changing a filter
+  counts as a new search. In late November, while serving moved between two sets of servers, both wrote the log; three
+  searches logged by only one of them are included. Source: the search log, 14 December.
+</Columns>
+
 ## Layout detection
 
 Before software can read a page it has to find the columns and the lines within them. When it gets this wrong, lines from neighboring columns run together, which breaks phrases a search would otherwise find. Sometimes a whole column is missed.
