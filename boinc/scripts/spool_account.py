@@ -9,27 +9,29 @@ up by workunit name for every unit staged under a campaign's root
 among the campaigns, and nothing archives them.
 
 For one batch directory this prints one JSON line: the files and units by kind, the files that
-belong to no staged unit of the campaigns given, each campaign's newest file and whether its
-published table was written at least a day later, how long the spool has been quiet, and under
+belong to no staged unit of the campaigns given, each campaign's newest file and how many of its
+files its collect's coverage record covers, how long the spool has been quiet, and under
 `blockers` every condition of the archive rule on #1864 that the spool does not meet. The rule:
 a batch's spool may be archived, never deleted, once collect accounts for every file in it, its
 newest file is at least 30 days old and no campaign that reads it is on hold.
 
-An empty `blockers` list does not make a spool ready to archive. This is a check of names and
-times, and it cannot show that collect read a file:
+"Collect accounts for a file" is read from the coverage record (#2407), `qwen-coverage.json`,
+which `quality collect` writes beside the tables it publishes. A file of a campaign is covered
+when the record is the one of the tables beside it, names this root and this spool, lists the
+file with the size and modification time it has now, and says the file's unit is accounted
+for. A campaign with files in the spool and no such record is a blocker.
 
-- Collect joins a page's Qwen readings only once the page's quality unit has its result, and
-  publishes the table either way.
-- A table's write time is when its collect ended. No file records when it started, so the
-  one-day margin only stands in for "started after the campaign's newest file".
-
-No archive step exists. It needs a coverage record written by the collector (#2407).
+An empty `blockers` list does not make a spool ready to archive. Nothing here stops a collect
+or a new result between this count and a later step, and no archive step exists. That step
+still needs a lock on the spool directory and a sync of the directories it moves files into
+(#2407).
 
     spool_account.py --spool <results>/8 --campaign <root>=<published table> [...]
 """
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -53,9 +55,10 @@ SPOOL_NAME = re.compile(
 # The rule set on #1864. A shorter wait is a change to the rule, not a flag.
 MIN_QUIET_DAYS = 30
 DAY = 86400
-# A table's write time is when a collect ended. This much later than the campaign's newest file
-# stands in for "the collect started after that file arrived".
-MIN_COLLECT_MARGIN_DAYS = 1
+# crates/usnm-boinc/src/quality/qwen_coverage.rs: FILE, SCHEMA and the tables a record names.
+COVERAGE_FILE = "qwen-coverage.json"
+COVERAGE_SCHEMA = 1
+PAGES_TABLE = "pages.parquet"
 SAMPLE = 10
 
 
@@ -117,13 +120,67 @@ def list_spool(spool):
     return entries
 
 
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class NoRecord(RuntimeError):
+    """A campaign's coverage record is missing or is not one this count can use."""
+
+
+def read_coverage(table, root, spool):
+    """The files the coverage record beside `table` covers in `spool`, and those it lists
+    without covering them: two dicts of name to (bytes, mtime_ns), and when the run listed
+    the spool. Raises NoRecord with the reason when the record can't be used."""
+    path = table.with_name(COVERAGE_FILE)
+    if not path.is_file():
+        raise NoRecord(f"{path} is not a file, so nothing shows which files its collect read")
+    try:
+        record = json.loads(path.read_bytes())
+        if not isinstance(record, dict) or record.get("schema") != COVERAGE_SCHEMA:
+            raise ValueError(f"its schema is not {COVERAGE_SCHEMA}")
+        tables, spools, units = record["tables"], record["spools"], record["units"]
+        if not (isinstance(tables, dict) and isinstance(spools, list) and isinstance(units, list)):
+            raise ValueError("tables, spools or units has the wrong type")
+        if PAGES_TABLE not in tables:
+            raise ValueError(f"it names no {PAGES_TABLE}")
+        if record.get("qwen_root") != str(root):
+            raise NoRecord(f"{path} is the record of {record.get('qwen_root')}, not of {root}")
+        for name, digest in sorted(tables.items()):
+            # The record names the tables it was written with by file name, in its own directory.
+            beside = table if name == PAGES_TABLE else path.with_name(name)
+            if not isinstance(name, str) or os.path.basename(name) != name or not beside.is_file() \
+                    or sha256_file(beside) != digest:
+                raise NoRecord(f"{path} is not the record of the {name} beside it, so it covers nothing")
+        covered, listed = {}, {}
+        for unit in units:
+            index = unit["spool"]
+            if not (isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(spools)):
+                raise ValueError("a unit names a spool the record does not list")
+            if spools[index] != str(spool):
+                continue
+            into = covered if unit["accounted"] is True else listed
+            for entry in unit["files"]:
+                size, mtime = entry["bytes"], entry["mtime_ns"]
+                if not (isinstance(entry["name"], str) and type(size) is int and type(mtime) is int):
+                    raise ValueError("a file entry has the wrong type")
+                into[entry["name"]] = (size, mtime)
+        return covered, listed, record.get("listed_at")
+    except (ValueError, KeyError, TypeError) as error:
+        raise NoRecord(f"{path} can't be read as a coverage record ({error})") from error
+
+
 def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
     """The accounting of one batch directory. Reads only."""
     entries = list_spool(spool)
     staged = {root: staged_units(root) for root, _ in campaigns}
     units, unrecognised, unstaged = {}, [], []
     newest = {root: None for root, _ in campaigns}
-    files_of = {root: 0 for root, _ in campaigns}
+    files_of = {root: [] for root, _ in campaigns}
     for name, entry in sorted(entries.items()):
         match = SPOOL_NAME.fullmatch(name)
         if entry is None or not match:
@@ -135,7 +192,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
         if not owners:
             unstaged.append(name)
         for root in owners:
-            files_of[root] += 1
+            files_of[root].append(name)
             newest[root] = max(newest[root] or 0, entry[1])
     regular = [entry for entry in entries.values() if entry is not None]
     last = max((entry[1] for entry in regular), default=None)
@@ -149,7 +206,6 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
     unreadable = [workunit for workunit in partial if not units[workunit].intersection(GAVE_UP)]
 
     blockers, by_campaign = [], {}
-    margin = MIN_COLLECT_MARGIN_DAYS * DAY * 10**9
     if not entries:
         blockers.append("the spool is empty")
     if unrecognised:
@@ -167,14 +223,30 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
         if table is not None and table.is_file():
             published = table.stat().st_mtime_ns
         in_spool = set(units).intersection(staged[root])
-        row = {"staged_units": len(staged[root]), "units_in_spool": len(in_spool), "files": files_of[root],
+        coverage = None
+        if files_of[root] and published is not None:
+            try:
+                covered, listed, listed_at = read_coverage(table, root, spool)
+            except NoRecord as missing:
+                coverage = {"record": None, "reason": str(missing)}
+            else:
+                # A file the record lists with another size or time changed after the listing.
+                # One it does not list arrived after it, or is read from another spool.
+                changed = [name for name in files_of[root]
+                           if entries[name] != covered.get(name, listed.get(name, entries[name]))]
+                unaccounted = [name for name in files_of[root] if name in listed and name not in changed]
+                unlisted = [name for name in files_of[root] if name not in covered and name not in listed]
+                coverage = {"record": str(table.with_name(COVERAGE_FILE)), "listed_at": listed_at,
+                            "covered": len(files_of[root]) - len(changed) - len(unaccounted) - len(unlisted),
+                            "not_listed": {"count": len(unlisted), "sample": unlisted[:SAMPLE]},
+                            "changed_since": {"count": len(changed), "sample": changed[:SAMPLE]},
+                            "unit_not_accounted": {"count": len(unaccounted), "sample": unaccounted[:SAMPLE]}}
+        row = {"staged_units": len(staged[root]), "units_in_spool": len(in_spool), "files": len(files_of[root]),
                "staged_without_files": len(staged[root]) - len(in_spool),
                "newest": None if newest[root] is None else iso(newest[root] / 1e9),
                "table": None if table is None else str(table),
                "published": None if published is None else iso(published / 1e9),
-               "published_after_newest": bool(newest[root] is not None and published is not None
-                                              and published >= newest[root] + margin),
-               "on_hold": held}
+               "coverage": coverage, "on_hold": held}
         by_campaign[str(root)] = row
         if held:
             blockers.append(f"{root} is on hold ({HOLD_FILE})")
@@ -184,9 +256,11 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
             blockers.append(f"{root}: no published table was given, so its last collect is unknown")
         elif published is None:
             blockers.append(f"{root}: {table} is not a file")
-        elif not row["published_after_newest"]:
-            blockers.append(f"{root}: {table} was not written at least {MIN_COLLECT_MARGIN_DAYS} day after the "
-                            "campaign's newest file in the spool, so its collect may have started before that file")
+        elif coverage["record"] is None:
+            blockers.append(f"{root}: {coverage['reason']}")
+        elif coverage["covered"] != len(files_of[root]):
+            blockers.append(f"{root}: {len(files_of[root]) - coverage['covered']} of its {len(files_of[root])} "
+                            f"files are not covered by {coverage['record']}")
     return {
         "spool": str(spool), "app": APP, "entries": len(entries), "files": len(regular),
         "units": {"total": len(units), "with_result": with_result, "gave_up": gave_up, "partial": len(partial),
@@ -196,7 +270,7 @@ def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):
         "campaigns": by_campaign,
         "newest": None if last is None else iso(last / 1e9),
         "quiet_days": None if quiet_days is None else round(quiet_days, 1),
-        "min_quiet_days": min_quiet_days, "min_collect_margin_days": MIN_COLLECT_MARGIN_DAYS,
+        "min_quiet_days": min_quiet_days,
         "blockers": blockers,
     }
 
@@ -205,8 +279,8 @@ def parser():
     top = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     top.add_argument("--spool", type=Path, required=True, help="one batch directory under the project's results/")
     top.add_argument("--campaign", type=campaign_arg, action="append", required=True, metavar="ROOT[=TABLE]",
-                     help="a campaign's staging root and the table its collect publishes (pages.parquet); "
-                          "once per campaign that reads this spool")
+                     help="a campaign's staging root and the table its collect publishes (pages.parquet, with "
+                          "qwen-coverage.json beside it). Once per campaign that reads this spool")
     return top
 
 

@@ -630,7 +630,7 @@ Before relying on digest reuse on a new filesystem, test on that mount (its vers
 
 The assimilator writes each `usnm_qwen` result into its batch directory under `results/` and nothing removes it: three files for a unit with a result (`<workunit>__file_readings.json`, `__file_result.json`, `__file_diag.txt`), or one empty `<workunit>_error` or `<workunit>_no_output_files` when BOINC gave the unit up. `boinc/scripts/spool_account.py` reads one batch directory against the campaign roots that stage its units. It reads only, needs only Python and runs on the BOINC host. Since #2008 the batch inventory looks spool files up by job name, so these files don't count toward `USNM_MAX_SPOOL_ENTRIES`.
 
-Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote:
+Name every root whose units ran in the batch, each with the `pages.parquet` its collect last wrote. The count reads the coverage record, `qwen-coverage.json`, beside that table ([The Qwen coverage record](#the-qwen-coverage-record-2407)):
 
 ```
 python3 boinc/scripts/spool_account.py --spool /project/usnmocr/results/8 \
@@ -638,17 +638,27 @@ python3 boinc/scripts/spool_account.py --spool /project/usnmocr/results/8 \
     --campaign ...
 ```
 
-It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and whether the table was written at least a day later (`published_after_newest`).
+It prints one JSON line: the files, the units by kind (`with_result`, `gave_up`, `partial`, and `partial_without_give_up` with a sample of names), the files of no staged unit (`unstaged`), the entries that are not `usnm_qwen` spool files (`unrecognised`), and for each campaign its staged units, its files, its newest file and its `coverage`: the record read, when that collect listed the spool (`listed_at`), how many of the campaign's files the record covers (`covered`), and the files it does not cover, by reason with a sample of names (`not_listed`, `changed_since`, `unit_not_accounted`).
 
-`blockers` lists every condition of the archive rule that the spool does not meet. The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. A blocker is an entry that is not a spool file, a file of no staged unit, a unit with some of its outputs and no give-up file, a newest file younger than 30 days, a campaign with files but no table or one written less than a day after its newest file, or a root with a `HOLD` file.
+`blockers` lists every condition of the archive rule that the spool does not meet. The rule (set on #1864 on 2 Dec 2026) is that a batch's spool may be archived, never deleted, once collect accounts for every file in it, at least 30 days have passed since its last result, and no paused or held campaign still points at it. A blocker is an entry that is not a spool file, a file of no staged unit, a unit with some of its outputs and no give-up file, a newest file younger than 30 days, a campaign with files but no table, no usable coverage record or a file the record does not cover, or a root with a `HOLD` file.
 
-An empty `blockers` list does not make a spool ready to archive. The count compares names and times, and it does not open the table. Three limits follow:
+"Collect accounts for a file" is read from the campaign's coverage record (#2407). A file is covered when all of these hold:
 
-- Collect joins a page's Qwen readings only once the page's quality unit has its result, and it publishes the table either way. A newer table does not show that a file became a row or a dead letter. That is still the collector's own report.
-- The table's time is when its collect finished, and nothing records when it started. The one-day margin stands in for the start.
-- Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`).
+- The record is the one of the tables beside it: the SHA-256 of `pages.parquet` and of each other table it names is the record's. A record beside other tables covers nothing.
+- The record's `qwen_root` is the root given, and the unit's spool in the record is the directory counted.
+- The record lists the file with the size and modification time it has now. A file it does not list arrived after the listing (`not_listed`), and one with another size or time changed after it (`changed_since`).
+- The record says the file's unit is accounted for (`unit_not_accounted` otherwise).
 
-No archive step exists, and nothing moves these files. The collector now writes the coverage record such a step needs ([The Qwen coverage record](#the-qwen-coverage-record-2407)). This count does not read it. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+A campaign with files in the spool and no record, a record the count can't read, or a record of other tables or another root is a blocker, with the reason. The record replaces the earlier check that a table was written at least a day after the campaign's newest file, so `published_after_newest` is no longer reported. A unit staged under two of the roots given has to be covered by each root's record.
+
+An empty `blockers` list does not make a spool ready to archive. Limits that remain:
+
+- The count holds no lock. A collect or a new result between the count and a later step is not seen.
+- Only a `quality collect` run that publishes to `--out-dir` writes a record. A campaign collected only by `qwen page-collect` or with `--curated-url` has none and stays blocked.
+- No record exists for a campaign until a collector with the record has published for it.
+- Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`), and the record never accounts for it.
+
+No archive step exists, and nothing moves these files. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
 
 ### The Qwen coverage record (#2407)
 
@@ -676,7 +686,7 @@ What the record does not do:
 
 - A `--curated-url` run writes none. The record holds local paths and is read on the host that holds the spool.
 - `qwen page-collect`, the collector of page-mode units, writes none.
-- Nothing reads it yet. The archive step still needs a lock on the spool directory and a sync of the directories it renames into, which #2407 tracks.
+- `spool_account.py` reads it for its count ([Counting a Qwen results spool](#counting-a-qwen-results-spool-1864)). No archive step reads it yet. That step still needs a lock on the spool directory and a sync of the directories it renames into, which #2407 tracks.
 
 The listing adds one read of each Qwen job file and five `stat` calls for each staged unit to every publishing run. Its cost on a large campaign has not been measured.
 

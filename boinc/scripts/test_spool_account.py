@@ -1,6 +1,7 @@
-"""Tests for spool_account.py (#1864), with a synthetic spool and campaign roots only."""
+"""Tests for spool_account.py (#1864, #2407), with a synthetic spool and campaign roots only."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -47,7 +48,8 @@ class SpoolAccount(unittest.TestCase):
             (unit / "qwen.json").write_text(json.dumps({"v": 4, "id": job_id(number), "doc_id": f"page-{number}"}))
         table = self.base / "tables" / name / "pages.parquet"
         table.parent.mkdir(parents=True)
-        table.write_bytes(b"PAR1")
+        table.write_bytes(b"PAR1 pages of " + name.encode())
+        table.with_name("crops.parquet").write_bytes(b"PAR1 crops of " + name.encode())
         self.age(table, published_days_ago)
         self.roots[name] = (root, table)
         return root, table
@@ -66,6 +68,30 @@ class SpoolAccount(unittest.TestCase):
         path = self.spool / f"usnm_qwen_{job_id(number)}{marker}"
         path.write_text("")
         self.age(path, days_ago)
+
+    def cover(self, *names, accounted=lambda workunit: True, **changes):
+        """Writes each campaign's coverage record as a collect that listed the spool now would:
+        every staged unit with a file, each file with its size and time."""
+        for name in names or self.roots:
+            root, table = self.roots[name]
+            units = []
+            for unit in sorted(path.name for path in (root / "units").iterdir()):
+                workunit = f"usnm_qwen_{unit}"
+                files = [{"name": path.name, "bytes": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
+                         for path in sorted(self.spool.glob(f"{workunit}_*"))]
+                if files:
+                    units.append({"workunit": workunit, "spool": 0, "state": "result", "excluded": False,
+                                  "pages": 1, "pages_joined": 1, "accounted": accounted(workunit), "files": files})
+            record = {"schema": 1, "campaign": name, "listed_at": "2026-12-01T00:00:00Z",
+                      "listed_at_unix": 1796083200, "qwen_root": str(root), "spools": [str(self.spool)],
+                      "tables": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                 for path in sorted(table.parent.glob("*.parquet"))},
+                      "counts": {}, "units": units}
+            record.update(changes)
+            table.with_name("qwen-coverage.json").write_text(json.dumps(record))
+
+    def coverage(self, report, name):
+        return report["campaigns"][str(self.roots[name][0])]["coverage"]
 
     def campaigns(self, *names, table=True):
         return [f"{self.roots[name][0]}={self.roots[name][1]}" if table else str(self.roots[name][0])
@@ -92,6 +118,7 @@ class SpoolAccount(unittest.TestCase):
         for number in (1, 2, 3):
             self.result(number)
         self.gave_up(4)
+        self.cover()
 
     # account
 
@@ -100,6 +127,7 @@ class SpoolAccount(unittest.TestCase):
         self.result(5, names=tool.OUTPUTS[:2])
         self.gave_up(5)
         self.root("third", [5])
+        self.cover("third")
         code, report = self.run_tool()
         self.assertEqual(code, 0)
         self.assertEqual(report["event"], "boinc_spool_account")
@@ -109,7 +137,11 @@ class SpoolAccount(unittest.TestCase):
         first = report["campaigns"][str(self.roots["first"][0])]
         self.assertEqual((first["staged_units"], first["units_in_spool"], first["files"],
                           first["staged_without_files"]), (3, 2, 6, 1))
-        self.assertTrue(first["published_after_newest"])
+        self.assertEqual(first["coverage"], {
+            "record": str(self.roots["first"][1].with_name("qwen-coverage.json")),
+            "listed_at": "2026-12-01T00:00:00Z", "covered": 6,
+            "not_listed": {"count": 0, "sample": []}, "changed_since": {"count": 0, "sample": []},
+            "unit_not_accounted": {"count": 0, "sample": []}})
         self.assertEqual(report["unstaged"]["count"], 0)
         self.assertEqual(report["quiet_days"], 40.0)
         self.assertEqual(report["blockers"], [])
@@ -144,46 +176,137 @@ class SpoolAccount(unittest.TestCase):
     def test_a_recent_file_is_a_blocker(self):
         self.quiet_spool()
         self.gave_up(2, days_ago=29, marker="_no_output_files")
-        self.age(self.roots["first"][1], 0)
+        self.cover("first")
         _, report = self.run_tool()
         self.assertEqual(report["quiet_days"], 29.0)
         self.assertEqual(report["blockers"], ["the newest file is 29.0 days old; the rule asks for 30"])
 
-    def test_a_campaign_published_before_its_newest_file_is_a_blocker(self):
-        self.quiet_spool()
-        root, table = self.roots["second"]
-        self.age(table, 41)
-        _, report = self.run_tool()
-        self.assertFalse(report["campaigns"][str(root)]["published_after_newest"])
-        self.assertEqual(len(report["blockers"]), 1)
-        self.assertIn(f"{root}: {table} was not written at least 1 day after", report["blockers"][0])
+    # the coverage record (#2407)
 
-    def test_a_table_written_within_a_day_of_the_newest_file_is_a_blocker(self):
-        # The table's time is when its collect ended: one that ended hours after the last result
-        # may have listed the spool before that result arrived.
+    def test_a_campaign_with_files_and_no_coverage_record_is_a_blocker(self):
         self.quiet_spool()
         root, table = self.roots["second"]
-        self.age(table, 39.5)
+        record = table.with_name("qwen-coverage.json")
+        record.unlink()
         _, report = self.run_tool()
-        self.assertFalse(report["campaigns"][str(root)]["published_after_newest"])
+        self.assertEqual(self.coverage(report, "second")["record"], None)
+        self.assertEqual(report["blockers"],
+                         [f"{root}: {record} is not a file, so nothing shows which files its collect read"])
+
+    def test_a_file_that_arrived_after_the_listing_is_not_covered(self):
+        self.quiet_spool()
+        self.root("third", [5, 6])
+        self.result(5)
+        self.cover("third")
+        self.result(6)
+        _, report = self.run_tool()
+        coverage = self.coverage(report, "third")
+        self.assertEqual((coverage["covered"], coverage["not_listed"]["count"]), (3, 3))
+        self.assertIn(f"usnm_qwen_{job_id(6)}__file_result.json", coverage["not_listed"]["sample"])
+        root, table = self.roots["third"]
+        self.assertEqual(report["blockers"], [f"{root}: 3 of its 6 files are not covered by "
+                                              f"{table.with_name('qwen-coverage.json')}"])
+
+    def test_a_file_changed_after_the_listing_is_not_covered(self):
+        self.quiet_spool()
+        changed = self.spool / f"usnm_qwen_{job_id(1)}__file_readings.json"
+        self.age(changed, 39)
+        resized = self.spool / f"usnm_qwen_{job_id(2)}__file_diag.txt"
+        when = resized.stat().st_mtime_ns
+        resized.write_text("another diag\n")
+        os.utime(resized, ns=(when, when))
+        _, report = self.run_tool()
+        coverage = self.coverage(report, "first")
+        self.assertEqual(coverage["covered"], 4)
+        self.assertEqual(coverage["changed_since"], {"count": 2, "sample": [changed.name, resized.name]})
         self.assertEqual(len(report["blockers"]), 1)
-        self.assertIn("so its collect may have started before that file", report["blockers"][0])
-        self.age(table, 39)
+        self.assertIn("2 of its 6 files are not covered by", report["blockers"][0])
+
+    def test_a_unit_the_record_does_not_account_for_is_not_covered(self):
+        # A result whose page had no rows yet: collect published and never looked the readings up.
+        self.quiet_spool()
+        self.cover("first", accounted=lambda workunit: workunit != f"usnm_qwen_{job_id(2)}")
         _, report = self.run_tool()
-        self.assertTrue(report["campaigns"][str(root)]["published_after_newest"])
-        self.assertEqual(report["blockers"], [])
+        coverage = self.coverage(report, "first")
+        self.assertEqual((coverage["covered"], coverage["unit_not_accounted"]["count"]), (3, 3))
+        self.assertIn("3 of its 6 files are not covered by", report["blockers"][0])
+        self.cover("first", accounted=lambda workunit: "yes")
+        _, report = self.run_tool()
+        self.assertEqual(self.coverage(report, "first")["unit_not_accounted"]["count"], 6)
+
+    def test_a_record_of_other_tables_covers_nothing(self):
+        # The record is written after the tables. A later publication that stopped between the
+        # two leaves the earlier record beside newer tables.
+        self.quiet_spool()
+        root, table = self.roots["first"]
+        record = table.with_name("qwen-coverage.json")
+        for name in ("pages.parquet", "crops.parquet"):
+            kept = table.with_name(name).read_bytes()
+            table.with_name(name).write_bytes(b"PAR1 a later publication")
+            _, report = self.run_tool()
+            self.assertEqual(report["blockers"],
+                             [f"{root}: {record} is not the record of the {name} beside it, so it covers nothing"])
+            table.with_name(name).write_bytes(kept)
+        table.with_name("crops.parquet").unlink()
+        _, report = self.run_tool()
+        self.assertIn("is not the record of the crops.parquet beside it", report["blockers"][0])
+
+    def test_a_record_of_another_root_or_spool_covers_nothing(self):
+        self.quiet_spool()
+        root, table = self.roots["first"]
+        record = table.with_name("qwen-coverage.json")
+        self.cover("first", qwen_root=str(self.roots["second"][0]))
+        _, report = self.run_tool()
+        self.assertEqual(report["blockers"], [f"{root}: {record} is the record of {self.roots['second'][0]}, "
+                                              f"not of {root}"])
+        self.cover("first", spools=[str(self.base / "results" / "7")])
+        _, report = self.run_tool()
+        self.assertEqual(self.coverage(report, "first")["not_listed"]["count"], 6)
+        self.assertEqual(report["blockers"], [f"{root}: 6 of its 6 files are not covered by {record}"])
+
+    def test_a_record_this_count_cannot_read_is_a_blocker(self):
+        self.quiet_spool()
+        root, table = self.roots["first"]
+        record = table.with_name("qwen-coverage.json")
+        good = json.loads(record.read_text())
+        no_tables = {key: value for key, value in good.items() if key != "tables"}
+        bad_unit = {**good, "units": [{**good["units"][0], "spool": 3}]}
+        bad_file = {**good, "units": [{**good["units"][0], "files": [{"name": "x", "bytes": "1", "mtime_ns": 1}]}]}
+        for text in ("{", "[]", json.dumps({**good, "schema": 2}), json.dumps(no_tables),
+                     json.dumps({**good, "tables": {"crops.parquet": "0"}}),
+                     json.dumps({**good, "tables": {**good["tables"], "../pages.parquet": "0"}}),
+                     json.dumps(bad_unit), json.dumps(bad_file), json.dumps({**good, "units": {}})):
+            record.write_text(text)
+            code, report = self.run_tool()
+            self.assertEqual(code, 0, text)
+            self.assertEqual(len(report["blockers"]), 1, text)
+            self.assertIn(f"{root}: {record} ", report["blockers"][0], text)
+            self.assertIn("can't be read as a coverage record", report["blockers"][0], text)
+            self.assertEqual(self.coverage(report, "first")["record"], None, text)
+
+    def test_the_record_is_the_collectors(self):
+        module = (REPO / "crates/usnm-boinc/src/quality/qwen_coverage.rs").read_text()
+        self.assertIn(f'pub const FILE: &str = "{tool.COVERAGE_FILE}";', module)
+        self.assertIn(f"pub const SCHEMA: u32 = {tool.COVERAGE_SCHEMA};", module)
+        for field in ("schema", "qwen_root", "spools", "tables", "units", "listed_at", "workunit", "spool",
+                      "accounted", "files", "name", "bytes", "mtime_ns"):
+            self.assertRegex(module, rf"pub {field}: ", field)
+        collect = (REPO / "crates/usnm-boinc/src/quality/collect.rs").read_text()
+        self.assertIn(f'"{tool.PAGES_TABLE}".into()', collect)
 
     def test_a_unit_with_some_outputs_and_no_give_up_file_is_a_blocker(self):
         # Collect reads a unit's outputs only when all three are there.
         self.quiet_spool()
         self.root("third", [5])
         self.result(5, names=("readings.json", "result.json"))
+        self.cover("third")
         _, report = self.run_tool()
         self.assertEqual(report["units"]["partial_without_give_up"],
                          {"count": 1, "sample": [f"usnm_qwen_{job_id(5)}"]})
         self.assertEqual(report["blockers"],
                          ["1 units have some of their 3 outputs and no give-up file; collect reads none of them"])
         self.gave_up(5, marker="_no_output_files")
+        self.cover("third")
         _, report = self.run_tool()
         self.assertEqual(report["blockers"], [])
 
