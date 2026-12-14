@@ -22,7 +22,8 @@
 #   5. Waits for every running tick to end.
 #   A wait is at most --wait-mins (default 60) for steps 3 and 5 together. If it runs out, or a
 #   stop fails, every timer already stopped is started again, FILE is removed and the script
-#   fails: nothing is left half paused.
+#   fails: nothing is left half paused. If one of those starts fails too, FILE is kept so that
+#   resume can start the timer later.
 #
 # resume starts each timer in FILE, the controller timers first, then removes FILE. If a start
 # fails, FILE is kept and the script fails, so it can be run again. It accepts a list the
@@ -94,10 +95,12 @@ report() {
 STOPPED=()
 # Undoes a pause that could not finish, then fails.
 give_up() {
-  local unit
+  local unit failed=()
   for unit in ${STOPPED[@]+"${STOPPED[@]}"}; do
-    systemctl start "$unit" || echo "warning: could not start $unit again" >&2
+    systemctl start "$unit" || failed+=("$unit")
   done
+  [ ${#failed[@]} -eq 0 ] ||
+    die "$* (could not start ${failed[*]} again. $FILE is kept: run --action resume)"
   rm -f "$FILE"
   die "$* (nothing is left paused)"
 }
@@ -111,11 +114,12 @@ stop_and_record() {
   done
 }
 # Waits until no unit matching the patterns is running, within what is left of --wait-mins.
+# "active" counts: a hand-run archive started as a simple service is active while it runs.
 wait_for_end() {
   local what=$1 running
   shift
   while true; do
-    running=$(list_units activating,deactivating,reloading "$@") || give_up "could not list the running units"
+    running=$(list_units active,activating,deactivating,reloading "$@") || give_up "could not list the running units"
     [ -n "$running" ] || return 0
     [ "$SECONDS" -lt "$WAIT_SECS" ] ||
       give_up "$what still running after $WAIT_MINS minutes: $(tr '\n' ' ' <<< "$running")"

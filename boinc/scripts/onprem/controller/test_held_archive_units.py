@@ -380,8 +380,9 @@ class PauseTimers(unittest.TestCase):
         self.assertLess(max(waits), log.index(f"stop {MAIN_PLAN_TIMER}"))
 
     def test_pause_waits_for_a_hand_run_archive_and_a_running_tick(self):
-        self.set("usnm-held-archive-catchup-feed-9.service", "activating")
-        (self.units / "usnm-held-archive-catchup-feed-9.service.polls").write_text("1")
+        # A hand-run archive started as a simple service is active, not activating, while it runs.
+        self.set("usnm-held-archive-catchup-feed-9.service", "active")
+        (self.units / "usnm-held-archive-catchup-feed-9.service.polls").write_text("2")
         self.set("usnm-boinc-priority-controller@native-feed-4.service", "activating")
         (self.units / "usnm-boinc-priority-controller@native-feed-4.service.polls").write_text("2")
         done = self.run_pause("pause")
@@ -418,6 +419,19 @@ class PauseTimers(unittest.TestCase):
                 for timer in (*ARCHIVE_TIMERS, MAIN_PLAN_TIMER, FEED_TIMER):
                     self.assertEqual(self.state(timer), "active", timer)
                 self.assertFalse(self.file.exists())
+
+    def test_an_undo_that_cannot_start_a_timer_keeps_the_list(self):
+        done = self.run_pause("pause", FAKE_FAIL=f"stop {MAIN_PLAN_TIMER},start {ARCHIVE_TIMERS[1]}")
+        self.assertEqual(done.returncode, 1)
+        self.assertNotIn("nothing is left paused", done.stderr)
+        self.assertIn(f"could not start {ARCHIVE_TIMERS[1]} again", done.stderr)
+        self.assertEqual(self.state(ARCHIVE_TIMERS[1]), "inactive")
+        self.assertIn(ARCHIVE_TIMERS[1], self.file.read_text().splitlines())
+        done = self.run_pause("resume")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for timer in (*ARCHIVE_TIMERS, MAIN_PLAN_TIMER, FEED_TIMER):
+            self.assertEqual(self.state(timer), "active", timer)
+        self.assertFalse(self.file.exists())
 
     def test_a_failed_start_keeps_the_list_for_another_resume(self):
         self.assertEqual(self.run_pause("pause").returncode, 0)
