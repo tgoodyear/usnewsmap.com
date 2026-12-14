@@ -12,8 +12,7 @@ Plan only: nothing was fetched, rebuilt or changed in production to write it.
 - Two outside sources are prepared. Penn State (#1592) is much further along than
   GHN: its pages come with the site's own text, keep LoC-style ids, and its fetch has been
   running since 6 November. GHN (#1193) has a fetcher and a policy, and nothing after that.
-- A full rebuild was started on 13 December and failed at 00:03 ET on 14 December. No issue
-  tracks it yet. It has to be understood before any rebuild date means anything.
+- A full rebuild was started on 13 December and failed at 00:03 ET on 14 December (#2502). It has to be understood before any rebuild date means anything.
 - GHN is slow by design. At the policy's 6 requests a minute, the first scope (about 1.66
   million pages, an estimate) takes about nine months to fetch, needs about 14 TB that the pools
   don't have free, and needs code that doesn't exist yet at every step after the download.
@@ -43,10 +42,8 @@ release builds only from the batches in that list, so a page from another site h
   `txdn_ace_ver02`), all curated.
 - `release` ended 14 Dec 00:03 ET with `indexing from Kafka stalled: partitions [1] haven't moved
 for 906 s with 246729 records waiting (writer restarts: 2)`.
-- The release dataset is 97% full: 112 GB free of 3.0 T. That may be the cause; it isn't
-  diagnosed. A release refuses a directory that holds a staged version, so the rerun needs a new
-  directory and therefore more space.
-- No one has claimed the run and no issue mentions it.
+- The run directory, WAL and Kafka data are on `flash8`, which had 812 GB free at the end, so a full disk isn't the cause. The run indexed at about 60% of November's rate before it stalled.
+- Diagnosis and next steps are in #2502. The likely cause, not proven, is contention on the one SSD under the build, with a `tank` scrub running throughout and `split_docs` doubled to 120,000.
 
 ### Georgia Historic Newspapers
 
@@ -85,14 +82,14 @@ JPEGs are ever asked for. `ghn-fetch` stops itself after 20 hours a run by defau
 
 ### OCR and storage
 
-| Fact                                  | Value                                                              |
-| ------------------------------------- | ------------------------------------------------------------------ |
-| `usnm_ocr` valid results              | 1,764 in the last day, 11,487 in the last week (about 1,640 a day) |
-| `usnm_ocr` waiting                    | 7,266 unsent, 305 in progress (all re-reads of LoC pages)          |
-| `cold` (long-term scans)              | 18.2 T, 9.88 T free; `cold/ocr-scans` holds 5.52 T                 |
-| `tank`                                | 20.0 T, 3.07 T free                                                |
-| `flash8`                              | 4.98 T, 916 G free                                                 |
-| Release dataset (`tank/usnm-release`) | 112 G free                                                         |
+| Fact                                 | Value                                                                 |
+| ------------------------------------ | --------------------------------------------------------------------- |
+| `usnm_ocr` valid results             | 1,764 in the last day, 11,487 in the last week (about 1,640 a day)    |
+| `usnm_ocr` waiting                   | 7,266 unsent, 305 in progress (all re-reads of LoC pages)             |
+| `cold` (long-term scans)             | 18.2 T, 9.88 T free; `cold/ocr-scans` holds 5.52 T                    |
+| `tank`                               | 20.0 T, 3.07 T free                                                   |
+| `flash8`                             | 4.98 T, 916 G free                                                    |
+| Release runs (`flash8/usnm-release`) | 916 G free; November's run directory is 1.1 T, the failed run's 607 G |
 
 ## What still assumes a LoC page
 
@@ -127,14 +124,12 @@ Times for code work are rough guesses, not measurements.
 
 ### Phase 0: get the rebuild working (now)
 
-- **Needs:** a diagnosis of the 13 December failure; space on the release dataset (112 GB free
-  won't hold a second staged version beside the failed one); a tracking issue.
+- **Needs:** the steps in #2502: a quiet host for the build (the `tank` scrub finished or paused), a `split_docs` choice, and enough logging to explain a stall if one recurs.
 - **Blocks everything else:** no source reaches search without a full rebuild or a delta.
 - **Carries:** the 10 new LoC batches, re-reads imported since 20 November, and the corrections
   waiting on a rebuild (#2443 among them).
-- **Time:** the build itself was 29 to 40 hours on the last three runs. Diagnosis is unknown.
-- **Decisions:** removing the failed run's staged files or old run directories to make room is a
-  delete outside the standing #283 approval, so it needs a yes.
+- **Time:** the build itself was 29 to 40 hours on the last three runs. The `tank` scrub had about three days left on 14 December.
+- **Decisions:** whether the failed run's 607 GB of staged files may be removed. `flash8` has 916 GB free and November's finished run directory is 1.1 T, so a rerun doesn't fit beside them. It is a delete outside the standing #283 approval, so it needs a yes.
 
 ### Phase 1: Penn State pre-1931 into search
 
@@ -217,7 +212,7 @@ institutions' Open ONI sites, which the Penn State path already fits.
 
 | Rebuild     | Carries                                                                          | Earliest                                                                          |
 | ----------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| A (Phase 0) | 10 new LoC batches, re-reads since 20 Nov, waiting corrections                   | As soon as the failure is diagnosed and space is found; about 30 to 40 h to build |
+| A (Phase 0) | 10 new LoC batches, re-reads since 20 Nov, waiting corrections                   | After #2502's steps; about 30 to 40 h to build                                    |
 | B           | A's content plus Penn State pre-1931                                             | When the backfill and curation are done; early January is plausible, not promised |
 | C           | The source field in the mapping, `ghn:` ids, the GHN pilot's pages               | After Phase 3, so February at the earliest (a guess)                              |
 | Later       | GHN batches by delta, a full rebuild every 8 deltas or when the analyzer changes | Through 2027                                                                      |
@@ -229,8 +224,7 @@ the API while it publishes. A and B could be one rebuild if Penn State is ready 
 ## Decisions for the maintainer
 
 1. **Order.** Penn State before GHN, as recommended here, or GHN first.
-2. **Space for the rebuild.** Whether the failed run's staged files or older run directories
-   may be removed.
+2. **The rerun (#2502).** Pause the `tank` scrub and BOINC work on the host for the build or wait, which `split_docs` to use, and whether the failed run's staged files may be removed.
 3. **GHN pacing.** Keep 6 a minute (about nine months) or set another number. The policy file
    says this is the maintainer's to change.
 4. **GHN scans and storage.** Keep all 14 TB and buy disk, or a different rule for GHN scans.
@@ -246,7 +240,7 @@ the API while it publishes. A and B could be one rebuild if Penn State is ready 
 
 ## Not established
 
-- Why the 13 December rebuild stalled, and why the Penn State unit has started 302 times.
+- The proven cause of the 13 December stall (#2502 has the likely one), and why the Penn State unit has started 302 times.
 - How many Penn State pages are fetched so far.
 - GHN issue counts to 1930 and the true page count after the rights filter.
 - Whether GHN tolerates 6 requests a minute for months. Nothing has been tested at volume.
