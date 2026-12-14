@@ -17,20 +17,13 @@ test("the blog lists its posts and opens one with its charts", async ({ page }) 
   await expect(page).toHaveURL(/\/blog\/2026-12-13-update$/);
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Update: the index at 23.8 million pages");
   await expect(page.getByRole("heading", { level: 2, name: "Volunteer computing" })).toBeVisible();
-  const chart = page.locator("figure", { hasText: "Pages in the index on five dates in 2026" });
-  await expect(chart.getByText("2.75M")).toBeVisible();
-  // The tallest bar is drawn, and taller than the first version's.
-  const heights = await chart
-    .locator(".blog-columns__bar")
-    .evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().height));
-  expect(heights).toHaveLength(5);
-  // Heights are in proportion to the values: 2.75M against 23.7M, and 6.56M between them.
-  expect(heights[0]! / heights[2]!).toBeCloseTo(2747479 / 23722885, 1);
-  expect(heights[1]! / heights[2]!).toBeCloseTo(6557925 / 23722885, 1);
+  // Upright bars are in proportion to their values.
   const weekly = await page
     .locator("figure", { hasText: "Tasks returned successfully" })
     .locator(".blog-columns__bar")
     .evaluateAll((bars) => bars.map((bar) => bar.getBoundingClientRect().height));
+  expect(weekly).toHaveLength(4);
+  expect(weekly[0]! / weekly[1]!).toBeCloseTo(3586 / 15661, 1);
   expect(weekly[2]! / weekly[1]!).toBeCloseTo(11481 / 15661, 1);
   // Each level bar sits in its own row, under or beside its label.
   const rows = await page

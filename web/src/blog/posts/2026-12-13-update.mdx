@@ -1,12 +1,17 @@
 import { Bars, Columns, Figures } from "../charts";
 
-This is the first in a series of updates. A search can only find words that are in a page's text, and that text comes from software reading the newspaper scans (optical character recognition, or OCR). Each post will say what changed in three areas: reading scans again, the volunteer computing project that does much of that reading and the evaluations that decide which readings are good enough to search. Each will also say how those changes affected search results.
+This is the first in a series of updates. A search can only find words that are in a page's text, and that text comes from software reading the newspaper scans (optical character recognition, or OCR). Each post reports on four areas of that work, in this order:
+
+- **Layout detection:** finding the columns and lines on a page. Reading a page and checking its words both depend on it.
+- **OCR:** reading the words.
+- **Additional datasets:** bringing in other readings and collections.
+- **Volunteer computing and transcription:** people lending computers to read pages, and people checking words by eye.
 
 Unless a date is given, figures are as of 13 December 2026.
 
-## The index since the first version
+## The collection and how search works
 
-The search index is the text a search looks through. The first version went up on the evening of 28 September (US Eastern) with 2.75 million pages. By the next morning it held 6.56 million pages from 1,217 newspapers. On 3 October it reached 23.7 million pages, about the total the Library of Congress then listed for Chronicling America; the last batches came in with the rebuild of 7 October. Since 3 October it has been rebuilt in full five times, most recently on 22 November.
+US News Map aims to make any historic US newspaper searchable and to map each match by where and when it was printed, whatever the newspaper's source or the institution that holds it. Today the pages come primarily from the Library of Congress's Chronicling America collection.
 
 <Figures
   items={[
@@ -17,31 +22,7 @@ The search index is the text a search looks through. The first version went up o
   ]}
 />
 
-<Columns
-  title="Pages in the index on five dates in 2026"
-  format="millions"
-  data={[
-    { label: "28 Sep", value: 2747479 },
-    { label: "29 Sep", value: 6557925 },
-    { label: "3 Oct", value: 23722885 },
-    { label: "7 Oct", value: 23765561 },
-    { label: "22 Nov", value: 23766187 },
-  ]}
->
-  Each bar is one version of the index, built on the date shown. These are five of the twelve published versions; the
-  last two differ by 626 pages. Source: <a href="/datasets">dataset details</a>, which lists every version.
-</Columns>
-
-The page count has barely changed since October. Since then the changes have been to the text behind those pages and how a search uses it:
-
-- **A second reading of most pages.** A search reads the Library of Congress's text and, on 15.2 million pages, the text of American Stories (Dell et al. 2023), a separate machine reading of the same scans. A search treats the two texts as one, so a page matches when its words appear in either. On 4,608 pages American Stories has the only text.
-- **Japanese-language pages.** 12,382 pages are searched in a reading we made with NDLOCR-Lite, text-recognition software from Japan's National Diet Library. These are pages whose text was missing or poorly read. We chose NDLOCR-Lite after comparing three programs on such pages.
-- **Replacement text on 7,351 other pages.** Missing or garbled text hides matches. We read selected scans again with a text-recognition program called Tesseract and use the new text on pages where it clears our completeness and quality thresholds. The Library of Congress's text stays searchable on those pages. The [OCR credits](/credits) page names each engine and model.
-- **Page view.** Since 17 November, pages we have read again ourselves have a view that shows their text where the words sit on the scan. There you can mark a word right or wrong.
-- **Searching past misreadings.** Since 11 October, adding `~ocr` to a word also finds its common one-letter misreadings, so `president~ocr` finds "presldent". On 2 December, 13 example searches started using it; the Aguinaldo example went from 82,622 pages to 92,785.
-- **Example searches that allow for misreadings.** This week 225 of the example searches gained OCR misreadings that people had judged to be real mentions. The Dred Scott example now also finds "drad Scott" and "Dred scolt", and the Mexican War example finds "mcxican war" and "mexicau war".
-
-## Languages
+The search index is the text a search looks through. The first version went up on 28 September with 2.75 million pages and reached 23.7 million on 3 October. It has been rebuilt in full five times since 3 October, most recently on 22 November. The [dataset details](/datasets) page lists every version.
 
 The index holds newspapers in 29 languages. English accounts for 21,987,425 pages. The smallest is Creek, with 4 pages.
 
@@ -64,14 +45,67 @@ The index holds newspapers in 29 languages. English accounts for 21,987,425 page
   each. Source: <a href="/datasets">dataset details</a>.
 </Bars>
 
-The search's language filter, added on 2 October, matches a page's own language and not only the language its newspaper is cataloged in. A German page in a mostly English newspaper is found under German.
+The 99 pages counted as Hebrew all belong to one newspaper, the Rhode Island Israelite, which is in Yiddish and English. From the next full rebuild its pages will be indexed as Yiddish and English.
 
-Two changes this week:
+A search looks for its words in every text we hold for a page and treats them as one, so a page matches when its words appear in any of them. Results are mapped by where and when each matching page was printed. Search features:
 
-- **Example searches by language.** Since 10 December the home page lists example searches by language as well as by era. Examples exist for 28 of the 29 languages. An example must match at least five pages, so Creek has none.
-- **A catalog correction.** The 99 pages counted as Hebrew all belong to one newspaper, the Rhode Island Israelite, which is in Yiddish and English. From the next full rebuild its pages will be indexed as Yiddish and English.
+- **The language filter**, added on 2 October, matches a page's own language and not only the language its newspaper is cataloged in. A German page in a mostly English newspaper is found under German.
+- **Searching past misreadings.** Since 11 October, adding `~ocr` to a word also finds its common one-letter misreadings, so `president~ocr` finds "presldent". On 2 December, 13 example searches started using it; the Aguinaldo example went from 82,622 pages to 92,785.
+- **Example searches.** Since 10 December the home page lists example searches by language as well as by era. Examples exist for 28 of the 29 languages. An example must match at least five pages, so Creek has none. This week 225 of the examples gained OCR misreadings that people had judged to be real mentions. The Dred Scott example now also finds "drad Scott" and "Dred scolt", and the Mexican War example finds "mcxican war" and "mexicau war".
 
-## Volunteer computing
+## Layout detection
+
+Before software can read a page it has to find the columns and the lines within them. When it gets this wrong, lines from neighboring columns run together, which breaks phrases a search would otherwise find. Sometimes a whole column is missed.
+
+### Cutting columns apart before reading
+
+A change added to the project's code on 12 December splits the page image at the gaps between columns before reading it. It is merged but switched off, and no page in search has been read this way.
+
+On 13 December we tested it on 500 pages chosen at random from the 14,726 where a survey found many lines overlapping, under a plan fixed before any result was read. Each page was read twice, whole and cut into columns, with the same program and settings. We compared the share of lines that overlap another line; 489 pages could be compared. Cutting lowered that share by a median of 38 percentage points on pages of the Evening Star of Washington, which makes up about 30% of the flagged pages, and by 35 points on other newspapers. It lowered the share on 96% of Evening Star pages and 86% of the others, and the cut readings had 9% and 5% more words of three or more letters. Both groups met the plan's acceptance criteria. Pages of the New York Herald from 1878, set in dense small type, showed no gain. Whether to read the other flagged pages again this way has not been decided.
+
+### Catching a dropped column
+
+When our reading of a page comes back much shorter than the Library of Congress's text, or shares too few of its words, we assume we dropped a column and keep the Library's text. A test that closed on 7 December asked whether the length and shared-word thresholds are stricter than they need to be. Volunteers settled 555 words on 63 pages. We left out 14 that they marked as badly cropped and counted 541, and the result satisfied both preregistered acceptance criteria. The thresholds stay as they are for now: the test measures accuracy only on words that both readings contain, so it cannot show whether a reading leaves text out.
+
+## OCR
+
+We evaluate a new reading before it replaces any text.
+
+- **Replacement text on 7,351 pages.** Missing or garbled text hides matches. We read selected scans again with a text-recognition program called Tesseract and use the new text on pages where it clears our completeness and quality thresholds. The Library of Congress's text stays searchable on those pages. The [OCR credits](/credits) page names each engine and model.
+- **Japanese-language pages.** 12,382 pages are searched in a reading we made with NDLOCR-Lite, text-recognition software from Japan's National Diet Library. These are pages whose text was missing or poorly read. We chose NDLOCR-Lite after comparing three programs on such pages.
+
+### A German Fraktur model
+
+A Tesseract model we fine-tuned for German more than halved the character error rate (CER, the share of characters read wrong) on held-out pages. It is not used in search yet.
+
+Much of the German-language press in the collection is set in Fraktur, a German blackletter typeface. We fine-tuned Tesseract's standard Fraktur model on public German ground-truth transcriptions (Chronicling Germany, Reichsanzeiger-GT and sets from the Neue Zürcher Zeitung and the Austrian National Library). We then evaluated it on a held-out set of 115 pages from 18 newspapers. CER fell on all 18.
+
+<Bars
+  title="Character error rate on 115 held-out German pages"
+  format="percent"
+  data={[
+    { label: "Standard model", note: "(frak2021)", value: 10.21 },
+    { label: "Fine-tuned", value: 4.62 },
+    { label: "Fine-tuned with synthetic lines", value: 4.96 },
+  ]}
+>
+  Lower is better. Adding synthetic lines to the training data did not help. Source:{" "}
+  <a href="https://github.com/tgoodyear/usnewsmap.com/issues/2127">GitHub issue 2127</a>, 24 November.
+</Bars>
+
+The held-out pages come from European newspapers, so they do not show how the model does on the American German-language press. None of our German readings are in search today. We have held back new German readings since 6 November, pending evaluation of a Fraktur model on German pages from this collection. Volunteers are now checking that (see below).
+
+### Binarization test
+
+We tried Sauvola binarization, an adaptive way of turning faint scans into black and white before reading them, on 60 low-contrast pages. For every 100 words on a page, counted in the longer of the two readings, it added about 8 correctly read words and about 7 wrong or spurious ones. We had decided beforehand to adopt it only if the added errors were at most half the gain, so this is a negative result and we did not change how pages are read. The words were judged by a language model, not by people ([GitHub issue 2393](https://github.com/tgoodyear/usnewsmap.com/issues/2393)).
+
+## Additional datasets
+
+On 15.2 million pages a search also reads the text of American Stories (Dell et al. 2023), a separate machine reading of the same scans. On 4,608 pages American Stories has the only text.
+
+## Volunteer computing and transcription
+
+### Volunteer computing
 
 Reading this many pages again takes a lot of computing, so we share the work through [BOINC](https://boinc.berkeley.edu/), the software behind many volunteer science projects. A computer that joins downloads a task, reads the scans in it and sends back the text. Returned text goes through the same checks as any other reading before a search uses it.
 
@@ -105,48 +139,15 @@ There are three kinds of task. One is OCR: read a batch of pages with Tesseract.
 
 To join, create an account at [boinc.usnewsmap.com](https://boinc.usnewsmap.com/) and add the project in the BOINC Manager program. The [volunteer guide](https://github.com/tgoodyear/usnewsmap.com/tree/main/docs/boinc/volunteer) has steps for Linux, macOS and Windows. Few tasks go out at a time during the pilot, so a joined computer can sit idle for a while.
 
-## Recent tests and changes
-
-We evaluate a new reading before it replaces any text.
-
-### A German Fraktur model
-
-A Tesseract model we fine-tuned for German more than halved the character error rate (CER, the share of characters read wrong) on held-out pages. It is not used in search yet.
-
-Much of the German-language press in the collection is set in Fraktur, a German blackletter typeface. We fine-tuned Tesseract's standard Fraktur model on public German ground-truth transcriptions (Chronicling Germany, Reichsanzeiger-GT and sets from the Neue Zürcher Zeitung and the Austrian National Library). We then evaluated it on a held-out set of 115 pages from 18 newspapers. CER fell on all 18.
-
-<Bars
-  title="Character error rate on 115 held-out German pages"
-  format="percent"
-  data={[
-    { label: "Standard model", note: "(frak2021)", value: 10.21 },
-    { label: "Fine-tuned", value: 4.62 },
-    { label: "Fine-tuned with synthetic lines", value: 4.96 },
-  ]}
->
-  Lower is better. Adding synthetic lines to the training data did not help. Source:{" "}
-  <a href="https://github.com/tgoodyear/usnewsmap.com/issues/2127">GitHub issue 2127</a>, 24 November.
-</Bars>
-
-The held-out pages come from European newspapers, so they do not show how the model does on the American German-language press. None of our German readings are in search today. We have held back new German readings since 6 November, pending evaluation of a Fraktur model on German pages from this collection. Volunteers are now comparing the model's readings with the current readings on German pages printed in the United States, in 370 tasks that close on 19 January 2027.
-
 ### People checking words
 
-At [check.usnewsmap.com](https://check.usnewsmap.com/) anyone can look at a word cropped from a scan and say which of two machine readings matches it. The two readings are shown unlabeled. Each test is preregistered: the sample, the acceptance criteria and the analysis are fixed before the first answer is read, so a result cannot be tuned after the fact.
+At [check.usnewsmap.com](https://check.usnewsmap.com/) anyone can look at a word cropped from a scan and say which of two machine readings matches it. The two readings are shown unlabeled. Each test is preregistered: the sample, the acceptance criteria and the analysis are fixed before the first answer is read, so a result cannot be tuned after the fact. The first English test, on dropped columns (above), closed on 7 December. Three are open:
 
-The first English test closed on 7 December. Volunteers settled 555 words on 63 pages. We left out 14 that they marked as badly cropped and counted 541, and the result satisfied both preregistered acceptance criteria. The test concerned a safeguard in our pipeline. When our reading of a page comes back much shorter than the Library of Congress's text, or shares too few of its words, we assume we dropped a column and keep the Library's text. The question was whether those two thresholds are stricter than they need to be. The thresholds stay as they are for now: the test measures accuracy only on words that both readings contain, so it cannot show whether a reading leaves text out.
+- **A second English test:** open until 19 January 2027.
+- **German:** volunteers are comparing the Fraktur model's readings with the current readings on German pages printed in the United States, in 370 tasks. Open until 19 January 2027.
+- **Italian and Polish:** open until 21 February 2027.
 
-A second English test is open until 19 January 2027, and an Italian and Polish test until 21 February 2027.
-
-### Cutting columns apart before reading
-
-When a page is read whole, lines from neighboring columns sometimes run together, which breaks phrases a search would otherwise find. A change added to the project's code on 12 December splits the page image at the gaps between columns before reading it. It is merged but switched off, and no page in search has been read this way.
-
-On 13 December we tested it on 500 pages chosen at random from the 14,726 where a survey found many lines overlapping, under a plan fixed before any result was read. Each page was read twice, whole and cut into columns, with the same program and settings. We compared the share of lines that overlap another line; 489 pages could be compared. Cutting lowered that share by a median of 38 percentage points on pages of the Evening Star of Washington, which makes up about 30% of the flagged pages, and by 35 points on other newspapers. It lowered the share on 96% of Evening Star pages and 86% of the others, and the cut readings had 9% and 5% more words of three or more letters. Both groups met the plan's acceptance criteria. Pages of the New York Herald from 1878, set in dense small type, showed no gain. Whether to read the other flagged pages again this way has not been decided.
-
-### Binarization test
-
-We tried Sauvola binarization, an adaptive way of turning faint scans into black and white before reading them, on 60 low-contrast pages. For every 100 words on a page, counted in the longer of the two readings, it added about 8 correctly read words and about 7 wrong or spurious ones. We had decided beforehand to adopt it only if the added errors were at most half the gain, so this is a negative result and we did not change how pages are read. The words were judged by a language model, not by people ([GitHub issue 2393](https://github.com/tgoodyear/usnewsmap.com/issues/2393)).
+Since 17 November, pages we have read again ourselves have a page view that shows their text where the words sit on the scan. There you can mark a word right or wrong.
 
 ## Next post
 
@@ -154,7 +155,7 @@ The next post will update these figures and report results from any test that cl
 
 ## Goals
 
-US News Map aims to make any historic US newspaper searchable and to map each match by where and when it was printed, whatever the newspaper's source or the institution that holds it. Today the pages come primarily from the Library of Congress's Chronicling America collection. The work in these posts serves three goals:
+The work in these posts serves three goals:
 
 - **Find what is printed on the page.** Faded ink, damaged paper, unusual typefaces and complex columns cause misreadings that hide names and passages from a search. Reading pages again is how we try to recover them.
 - **Evidence before changes.** We plan each evaluation in advance, and no reading of ours goes into search without one. We publish negative results alongside positive ones.
