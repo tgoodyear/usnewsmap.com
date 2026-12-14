@@ -172,6 +172,10 @@ def read_coverage(table, root, spool):
         return covered, listed, record.get("listed_at")
     except (ValueError, KeyError, TypeError) as error:
         raise NoRecord(f"{path} can't be read as a coverage record ({error})") from error
+    except OSError as error:
+        # The record or a table it names can't be opened: a blocker for this campaign, not a
+        # reason to print nothing about the others.
+        raise NoRecord(f"{path} or a table beside it can't be read ({error})") from error
 
 
 def account(spool, campaigns, now, min_quiet_days=MIN_QUIET_DAYS):

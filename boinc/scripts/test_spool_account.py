@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -283,6 +284,30 @@ class SpoolAccount(unittest.TestCase):
             self.assertIn(f"{root}: {record} ", report["blockers"][0], text)
             self.assertIn("can't be read as a coverage record", report["blockers"][0], text)
             self.assertEqual(self.coverage(report, "first")["record"], None, text)
+
+    def test_a_record_or_table_that_cannot_be_opened_is_a_blocker(self):
+        self.quiet_spool()
+        root, table = self.roots["first"]
+        record = table.with_name("qwen-coverage.json")
+        real = Path.read_bytes
+
+        def denied(path):
+            if path == record:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path)
+
+        with unittest.mock.patch.object(Path, "read_bytes", denied):
+            code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(report["blockers"]), 1)
+        self.assertIn(f"{root}: {record} or a table beside it can't be read (", report["blockers"][0])
+        self.assertIn("Permission denied", report["blockers"][0])
+        self.assertEqual(self.coverage(report, "second")["covered"], 4)
+        with unittest.mock.patch.object(tool, "sha256_file", side_effect=PermissionError(13, "Permission denied")):
+            code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(report["blockers"]), 2)
+        self.assertIn("or a table beside it can't be read (", report["blockers"][0])
 
     def test_the_record_is_the_collectors(self):
         module = (REPO / "crates/usnm-boinc/src/quality/qwen_coverage.rs").read_text()
