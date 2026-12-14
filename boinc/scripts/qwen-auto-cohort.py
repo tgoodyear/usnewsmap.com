@@ -12,6 +12,11 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 
+# Seconds a PHP helper may take: each is one short query or one policy write, about two
+# seconds on an idle host. The tests raise both, since a loaded CI runner has taken longer
+# than 15 s over one, and a timeout there says nothing about the code.
+PHP_TIMEOUT = 15
+CHECK_TIMEOUT = 10
 CLASSES = ("intel_vulkan_8b", "nvidia_vulkan_8b")
 MANAGED = (*CLASSES, "nvidia_cuda_2b", "nvidia_cuda_8b", "docker_nvidia_cuda_8b")
 ENGINE = {
@@ -466,7 +471,7 @@ foreach(array_chunk(array_map('intval',$ids),5000) as $chunk)
 echo json_encode($out);
 """
     proc = subprocess.run(["php", "-r", code, json.dumps(ids)], cwd=project / "html/inc",
-                          text=True, capture_output=True, check=True, timeout=15)
+                          text=True, capture_output=True, check=True, timeout=PHP_TIMEOUT)
     found = json.loads(proc.stdout)
     require(isinstance(found, list) and {unit for unit, _ in found} <= set(ids),
             "Raised-priority lookup out of range")
@@ -496,7 +501,7 @@ foreach(BoincWorkunit::enum_fields('id,name,appid,batch,priority,min_quorum,targ
 } echo json_encode($out);
 """
     proc = subprocess.run(["php", "-r", code, json.dumps(ids), json.dumps(hosts)], cwd=project / "html/inc",
-                          text=True, capture_output=True, check=True, timeout=15)
+                          text=True, capture_output=True, check=True, timeout=PHP_TIMEOUT)
     return json.loads(proc.stdout)
 
 
@@ -606,7 +611,7 @@ def run(args):
             subprocess.run(
                 ["php", "-r", "require $argv[1]; exit(native_qwen_one_result_per_host($argv[2])?0:1);",
                  str(args.helper.resolve()), str(project / "config.xml")],
-                check=True, timeout=10, capture_output=True,
+                check=True, timeout=CHECK_TIMEOUT, capture_output=True,
             )
             audit_hashes = {}
             for campaign, prompt_version in args.campaigns:
@@ -758,7 +763,7 @@ def run(args):
         command = ["php", str(args.helper), "--project", str(project),
                    "--plan-class", "intel_vulkan_8b" if nvidia_general else "shared_8b",
                    "--expected-policy-sha256", sha(policy), *command]
-        preview = json.loads(subprocess.check_output(command, timeout=15))
+        preview = json.loads(subprocess.check_output(command, timeout=PHP_TIMEOUT))
         require(not nvidia_general or "nvidia_vulkan_8b" in preview["general_admission"],
                 "Helper would end NVIDIA general admission")
         receipt = output | {"status": status, "target": target, "inputs": proof, "preview": preview}
@@ -780,7 +785,7 @@ def run(args):
                          for row in selected] == proof,
                         "Input/source provenance changed before apply")
                 require(int(time.time()) < args.enabled_until, "Admission deadline passed before publication")
-            applied = json.loads(subprocess.check_output(command + ["--apply"], timeout=15))
+            applied = json.loads(subprocess.check_output(command + ["--apply"], timeout=PHP_TIMEOUT))
             require(applied["before_sha256"] == sha(policy), "Atomic policy precondition failed")
             # The helper's rename is durable only once the directory entry is; never record a
             # window in state that power loss could still revert.

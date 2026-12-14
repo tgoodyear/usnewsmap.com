@@ -99,7 +99,8 @@ if [ "${BAD_GPU_STATUS:-0}" = 1 ]; then echo unknown; else echo 0; fi
             env=env or self.env,
             text=True,
             capture_output=True,
-            timeout=25,
+            # About a second when idle; a busy runner has passed 25 s.
+            timeout=120,
             check=False,
         )
 

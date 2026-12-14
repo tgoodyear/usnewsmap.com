@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("auto_cohort", ROOT / "boinc/scripts/qwen-auto-cohort.py")
 R = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(R)
+# A busy runner has taken over 15 s on one helper call that takes about two when idle. The
+# limits guard production ticks, not these tests, so the tests wait far longer.
+R.PHP_TIMEOUT = R.CHECK_TIMEOUT = 120
 HELPER = ROOT / "boinc/scripts/native-qwen-cohort.php"
 
 
@@ -644,13 +647,13 @@ class BoincDb {
         command = ["php", str(HELPER), "--project", str(self.project), "--plan-class", "shared_8b",
                    "--fresh-pair", "--workunit", "100", "--apply"]
         result = subprocess.run(command, env=os.environ | {"FIXTURE_LOCK_FAILURE": "1"},
-                                capture_output=True, text=True, timeout=10)
+                                capture_output=True, text=True, timeout=120)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("database lock refused", result.stderr)
         self.assertEqual(self.policy.read_bytes(), before)
         self.assertFalse((self.project / "ops-issue-559").exists())
         (self.project / "guard-queries.jsonl").unlink()
-        preview = subprocess.run(command[:-1], capture_output=True, text=True, timeout=10)
+        preview = subprocess.run(command[:-1], capture_output=True, text=True, timeout=120)
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertFalse((self.project / "guard-queries.jsonl").exists())
         self.assertEqual(self.policy.read_bytes(), before)
@@ -1013,12 +1016,12 @@ class BoincDb {
             waiting = subprocess.Popen(command + ["--admit-until", str(int(time.time()) + 2)],
                                        stderr=subprocess.PIPE, text=True)
             time.sleep(3)
-        stderr = waiting.communicate(timeout=10)[1]
+        stderr = waiting.communicate(timeout=120)[1]
         self.assertNotEqual(waiting.returncode, 0)
         self.assertIn("deadline passed", stderr)
         self.assertEqual(self.policy.read_bytes(), before)
         slow = subprocess.run(command + ["--admit-until", str(int(time.time()) + 2)], capture_output=True,
-                              text=True, env=os.environ | {"FIXTURE_DB_DELAY": "1"}, timeout=20)
+                              text=True, env=os.environ | {"FIXTURE_DB_DELAY": "1"}, timeout=120)
         self.assertNotEqual(slow.returncode, 0)
         self.assertIn("deadline passed", slow.stderr)
         self.assertEqual(self.policy.read_bytes(), before)
