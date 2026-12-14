@@ -4142,6 +4142,19 @@ class QueueModeTests(unittest.TestCase):
             event = self.tick_live({"native-feed-8": {}})
         self.assertEqual(event["ownership_conflicts"], 0)
 
+    def test_an_archived_run_is_settled_elsewhere_never_superseded(self):
+        stale = self.stale(1)
+        stale["archived_run"] = True
+        page = message(1)["page"]
+        conflicts, superseded = {}, {}
+        config = copy.deepcopy(self.config)
+        config["pages"] = [{"page": page, "batch": stale["job"]["message"].get("batch") or "b"}]
+        batch.owned_records(config, [stale], conflicts=conflicts,
+                            abandoned=lambda record: True, superseded=superseded)
+        self.assertEqual(superseded, {})
+        self.assertTrue(conflicts[page]["settled_elsewhere"])
+        self.assertEqual(conflicts[page]["settled_by"], stale["job"]["id"])
+
     def test_a_reservation_whose_owner_still_holds_or_wasnt_checked_is_left_alone(self):
         page = message(1)["page"]
         # Still live in its owner's state; only an unrelated plan's state read (the owner's

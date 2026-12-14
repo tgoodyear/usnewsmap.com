@@ -2842,7 +2842,10 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     for page, others in foreign_records.items():
         # Superseded only when every other plan's journal of the page is an abandoned
         # reservation: one live, submitted or published journal elsewhere keeps the conflict.
-        if abandoned is not None and all(abandoned(record) for record in others):
+        # An archived run is never abandoned: its run is published in the history archive, so
+        # the page is settled elsewhere, not superseded and exported again.
+        if abandoned is not None and all(abandoned(record) and not record.get("archived_run")
+                                         for record in others):
             if superseded is not None:
                 superseded[page] = sorted(({"plan": str(record["plan"])[:64], "job": record["job"]["id"]}
                                            for record in others), key=lambda item: (item["plan"], item["job"]))
