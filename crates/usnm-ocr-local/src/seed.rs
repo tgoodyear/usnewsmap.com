@@ -56,7 +56,11 @@
 //! pages come from the prefetch manifest's keep set instead, in the order
 //! the fetcher takes it, and only pages on the newest list a node relayed
 //! from the scan server (`usnm_ocr_contract::fetched`), so the workers read
-//! cached scans. The list only narrows the manifest's pages.
+//! cached scans. The list only narrows the manifest's pages. An
+//! unselected manifest (`prefetch::UNSELECTED_V1`, the pages a version's
+//! manifest left out) is taken whole, worst damage first and pages without
+//! a rate last, without the minimum damage or the keep and buffer sets;
+//! `fetched_list` then names the version whose fetched list to read.
 //!
 //! **Pilot.** `pilot` limits a plan to one group (one language, or a list
 //! of batches) and a budget of at most [`PILOT_MAX_PAGES`] pages (Step 11).
@@ -176,6 +180,10 @@ pub struct Options {
     /// With [`Source::Fetched`]: the prefetch manifest's index version
     /// (`pages-v20261010-2`); empty: the published version.
     pub manifest: String,
+    /// The manifest version whose fetched list the fetched source and the
+    /// scan gate read (`pages-v20261010-2` for its unselected manifest);
+    /// empty: `manifest`'s.
+    pub fetched_list: String,
     /// The SHA-256 of a pinned supersession list; none: off.
     pub supersession: Option<String>,
     /// With [`Source::Fetched`]: also the manifest's buffer set (ADR-0015's
@@ -243,6 +251,7 @@ impl Default for Options {
             deadline: None,
             source: Source::Damage,
             manifest: String::new(),
+            fetched_list: String::new(),
             supersession: None,
             fetched_buffer: false,
             frozen: None,
@@ -302,6 +311,9 @@ impl Options {
         if !self.manifest.is_empty() && !usnm_store::is_safe_segment(&self.manifest) {
             bail!("unsafe seed manifest version {:?}", self.manifest);
         }
+        if !self.fetched_list.is_empty() && !usnm_store::is_safe_segment(&self.fetched_list) {
+            bail!("unsafe seed fetched list version {:?}", self.fetched_list);
+        }
         if let Some(sha) = &self.supersession {
             if !crate::alternate_decisions::hash_ok(sha) {
                 bail!("the seed supersession list must be a lowercase SHA-256");
@@ -339,6 +351,16 @@ impl Options {
             }
         }
         Ok(())
+    }
+
+    /// The manifest version whose fetched list to read: `fetched_list`, or
+    /// `manifest`'s; empty: the published version's.
+    pub fn fetched_list_version(&self) -> &str {
+        if self.fetched_list.is_empty() {
+            &self.manifest
+        } else {
+            &self.fetched_list
+        }
     }
 
     /// The key of the rank files: everything that changes a unit's score
@@ -961,6 +983,10 @@ pub struct FetchedReport {
     pub manifest: String,
     /// The fetched list read (`fetched/<version>/<node>.<stamp>.parquet`).
     pub list: String,
+    /// How the manifest's pages were chosen (`prefetch::UNSELECTED_V1`);
+    /// none: the version's manifest, by set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
     /// Pages on the list.
     pub listed: u64,
     /// Keep-set pages in the languages, years and damage asked for.
@@ -969,6 +995,14 @@ pub struct FetchedReport {
     /// damage asked for, after the keep set's.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub buffer_pages: u64,
+    /// With an unselected manifest: its rated pages in the languages and
+    /// years asked for, worst first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unselected_pages: u64,
+    /// With an unselected manifest: its pages without a damage rate, after
+    /// the rated ones.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unrated_pages: u64,
     /// Of those, the pages whose scans are on the list.
     pub on_list: u64,
 }
@@ -1041,6 +1075,13 @@ impl Skips {
 /// `ocr-out` has, each with its message language. The manifest comes from
 /// the curated store (the ingest job wrote it); the list came from a node,
 /// so it only narrows the manifest's pages, never adds one.
+///
+/// An unselected manifest (`prefetch::UNSELECTED_V1`) is the pages the
+/// version's manifest left out, all at or below its minimum: its pages are
+/// taken whatever their set and without the minimum damage, rated pages by
+/// damage rate, highest first, then those without a rate
+/// (`prefetch::sort_unselected`). Its fetched list is the base version's
+/// (`Options::fetched_list`).
 async fn fetched_pages(
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
@@ -1057,6 +1098,16 @@ async fn fetched_pages(
     let bytes = curated.get(&path).await?.with_context(|| {
         format!("no prefetch manifest at {path}: run ocr-prefetch-manifest --version {mv}")
     })?;
+    let bytes = Bytes::from(bytes);
+    let selection =
+        prefetch::selection(bytes.clone()).with_context(|| format!("reading {path}"))?;
+    let unselected = selection.as_deref() == Some(prefetch::UNSELECTED_V1);
+    if unselected {
+        tracing::info!(
+            manifest = %path,
+            "an unselected manifest: every set, worst first, without the minimum damage"
+        );
+    }
     let filter = Filter::new(opts);
     let none = Vec::new();
     let language = |r: &ManifestRow| -> Option<String> {
@@ -1065,7 +1116,7 @@ async fn fetched_pages(
                 return None;
             }
         }
-        if r.damage_rate < filter.min_damage {
+        if !unselected && r.damage_rate < filter.min_damage {
             return None;
         }
         let langs = titles.get(&r.lccn).unwrap_or(&none);
@@ -1076,34 +1127,51 @@ async fn fetched_pages(
     // Each issue's priority comes from all its keep pages, as the
     // fetcher's does, before the filters drop any.
     let mut best = HashMap::new();
-    let rows = prefetch::decode_where(Bytes::from(bytes), |r| {
+    let rows = prefetch::decode_where(bytes, |r| {
         prefetch::note_priority(&mut best, r);
-        (opts.fetched_buffer || prefetch::set_of(r) == prefetch::Set::Keep)
+        (unselected || opts.fetched_buffer || prefetch::set_of(r) == prefetch::Set::Keep)
             && (batches.is_empty() || batches.contains(&r.batch))
             && language(r).is_some()
     })
     .with_context(|| format!("reading {path}"))?;
-    let (mut rows, mut buffer): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .partition(|r| prefetch::set_of(r) == prefetch::Set::Keep);
-    prefetch::sort_keep(&mut rows, &best);
-    // The buffer set after the keep set, worst damage first (ADR-0015's
-    // worst-first order), then by page.
-    buffer.sort_by(|a, b| {
-        b.damage_rate.total_cmp(&a.damage_rate).then_with(|| {
-            (&a.lccn, a.date, a.edition, a.seq).cmp(&(&b.lccn, b.date, b.edition, b.seq))
-        })
-    });
-    let buffer_pages = buffer.len() as u64;
-    rows.append(&mut buffer);
+    let (rows, keep_pages, buffer_pages, unselected_pages, unrated_pages) = if unselected {
+        let mut rows = rows;
+        prefetch::sort_unselected(&mut rows);
+        let unrated = rows.iter().filter(|r| prefetch::unrated(r)).count() as u64;
+        let n = rows.len() as u64;
+        (rows, 0, 0, n - unrated, unrated)
+    } else {
+        let (mut rows, mut buffer): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|r| prefetch::set_of(r) == prefetch::Set::Keep);
+        prefetch::sort_keep(&mut rows, &best);
+        // The buffer set after the keep set, worst damage first (ADR-0015's
+        // worst-first order), then by page.
+        buffer.sort_by(|a, b| {
+            b.damage_rate.total_cmp(&a.damage_rate).then_with(|| {
+                (&a.lccn, a.date, a.edition, a.seq).cmp(&(&b.lccn, b.date, b.edition, b.seq))
+            })
+        });
+        let (keep, buffered) = (rows.len() as u64, buffer.len() as u64);
+        rows.append(&mut buffer);
+        (rows, keep, buffered, 0, 0)
+    };
 
-    let (newest, list) = newest_fetched(out, mv).await?;
+    let lv = if opts.fetched_list.is_empty() {
+        mv
+    } else {
+        opts.fetched_list.as_str()
+    };
+    let (newest, list) = newest_fetched(out, lv).await?;
     let mut report = FetchedReport {
         manifest: path,
         list: newest,
+        selection,
         listed: list.len() as u64,
-        keep_pages: rows.len() as u64 - buffer_pages,
+        keep_pages,
         buffer_pages,
+        unselected_pages,
+        unrated_pages,
         on_list: 0,
     };
     let pages: Vec<(ManifestRow, String)> = rows
@@ -1118,6 +1186,8 @@ async fn fetched_pages(
         listed = report.listed,
         keep_pages = report.keep_pages,
         buffer_pages = report.buffer_pages,
+        unselected_pages = report.unselected_pages,
+        unrated_pages = report.unrated_pages,
         on_list = report.on_list,
         "seeding from fetched scans"
     );
@@ -1563,6 +1633,7 @@ pub(super) async fn seed(
             .out
             .context("the fetched seed source needs ocr-out (--out-url)")?;
         let (pages, fr) = fetched_pages(curated, out_store, opts, &version, &titles).await?;
+        let unselected = fr.selection.as_deref() == Some(prefetch::UNSELECTED_V1);
         report.fetched = Some(fr);
         let skips = Skips::load(curated, stores.reference, &version).await?;
         let none = Vec::new();
@@ -1628,7 +1699,11 @@ pub(super) async fn seed(
                 batch: row.batch.clone(),
                 language: language.clone(),
                 reason: Reason::Bulk,
-                score: Some(row.damage_rate).filter(|s| (0.0..=1.0).contains(s)),
+                // A page without a rate carries none, not the 0 its
+                // unselected manifest stores.
+                score: Some(row.damage_rate)
+                    .filter(|s| (0.0..=1.0).contains(s))
+                    .filter(|_| !(unselected && prefetch::unrated(&row))),
                 queued_at: ledger
                     .next_message_time(doc_id, now)?
                     .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
@@ -1881,7 +1956,7 @@ pub(super) async fn seed(
     let loaded = match stores.gate {
         Some(_) => None,
         None if out.is_empty() => Some(ScanGate::Unavailable(String::new())),
-        None => Some(ScanGate::load(state, stores.out, &opts.manifest).await),
+        None => Some(ScanGate::load(state, stores.out, opts.fetched_list_version()).await),
     };
     let gate = stores.gate.or(loaded.as_ref()).context("scan gate")?;
     if opts.dry_run {

@@ -79,6 +79,11 @@ struct SeedArgs {
     /// Default: the published version.
     #[arg(long, env = "USNM_OCR_SEED_MANIFEST")]
     seed_manifest: Option<String>,
+    /// The manifest version whose fetched list the fetched source and the
+    /// scan gate read, for a manifest without its own list (an unselected
+    /// manifest pairs with its base version's). Default: the seed manifest.
+    #[arg(long, env = "USNM_OCR_SEED_FETCHED_LIST")]
+    seed_fetched_list: Option<String>,
     /// The SHA-256 of a supersession list stored by
     /// `ocr-alternate-supersession`: new bulk pages it names are left out
     /// while their selected third-party reading verifies (#811). Empty: off.
@@ -126,6 +131,12 @@ impl SeedArgs {
             source: self.seed_source,
             manifest: self
                 .seed_manifest
+                .clone()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            fetched_list: self
+                .seed_fetched_list
                 .clone()
                 .unwrap_or_default()
                 .trim()
@@ -236,9 +247,20 @@ pub(crate) struct OcrPrefetchManifestArgs {
     /// that have theirs, into `partial-<stamp>/`.
     #[arg(long)]
     partial: bool,
-    /// Pages with damage above this go in.
+    /// Pages with damage above this go in (with `--unselected`: pages at
+    /// or below it, and pages without a rate).
     #[arg(long, default_value_t = usnm_core::damage::BADLY_DAMAGED)]
     min_damage: f64,
+    /// Build the complement of the version's full manifest instead: the
+    /// pages it left out, under `--name` (default
+    /// `<version>-unselected`). The version's manifest is never changed.
+    #[arg(long)]
+    unselected: bool,
+    /// The manifest's folder name under `prefetch/` (and `manifests/` in
+    /// the exchange container). Default: the version, or
+    /// `<version>-unselected` with `--unselected`.
+    #[arg(long)]
+    name: Option<String>,
     /// The exchange account's `ocr-out` container (a Blob container URL
     /// or a directory): also copy the manifest and summary to
     /// `manifests/<version>/` there, for the nodes.
@@ -367,6 +389,10 @@ pub(crate) struct OcrEnqueueArgs {
     /// the published version.
     #[arg(long, env = "USNM_OCR_SEED_MANIFEST")]
     manifest: Option<String>,
+    /// The manifest version whose fetched list the scan gate reads, when
+    /// it isn't `--manifest` (`USNM_OCR_SEED_FETCHED_LIST`, as the seeder).
+    #[arg(long, env = "USNM_OCR_SEED_FETCHED_LIST")]
+    fetched_list: Option<String>,
     /// Count what would be queued; write and send nothing.
     #[arg(long)]
     dry_run: bool,
@@ -403,6 +429,10 @@ pub(crate) struct OcrRequeueArgs {
     /// the published version.
     #[arg(long, env = "USNM_OCR_SEED_MANIFEST")]
     manifest: Option<String>,
+    /// The manifest version whose fetched list the scan gate reads, when
+    /// it isn't `--manifest` (`USNM_OCR_SEED_FETCHED_LIST`, as the seeder).
+    #[arg(long, env = "USNM_OCR_SEED_FETCHED_LIST")]
+    fetched_list: Option<String>,
     #[arg(long)]
     dry_run: bool,
 }
@@ -634,6 +664,8 @@ pub(crate) async fn ocr_prefetch_manifest_command(
         index_version,
         partial,
         min_damage,
+        unselected,
+        name,
         exchange_url,
     } = args;
     let curated = usnm_store::open(&cli.stores.curated)?;
@@ -643,6 +675,8 @@ pub(crate) async fn ocr_prefetch_manifest_command(
         index_version: index_version.clone(),
         partial: *partial,
         min_damage: *min_damage,
+        unselected: *unselected,
+        name: name.as_deref().unwrap_or_default().trim().to_owned(),
     };
     usnm_ocr_local::ocr_prefetch::run(
         curated.as_ref(),
@@ -764,6 +798,7 @@ pub(crate) async fn ocr_enqueue_command(
         include_outstanding,
         out_url,
         manifest,
+        fetched_list,
         dry_run,
     } = args;
     let opts = usnm_ocr_local::enqueue::EnqueueOptions {
@@ -774,7 +809,7 @@ pub(crate) async fn ocr_enqueue_command(
         include_outstanding: *include_outstanding,
         dry_run: *dry_run,
     };
-    let gate = scan_gate(&state, out_url, manifest).await?;
+    let gate = scan_gate(&state, out_url, manifest, fetched_list).await?;
     usnm_ocr_local::enqueue::enqueue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
@@ -801,6 +836,7 @@ pub(crate) async fn ocr_requeue_command(
         max_pages,
         out_url,
         manifest,
+        fetched_list,
         dry_run,
     } = args;
     let opts = usnm_ocr_local::enqueue::RequeueOptions {
@@ -811,7 +847,7 @@ pub(crate) async fn ocr_requeue_command(
         max_pages: *max_pages,
         dry_run: *dry_run,
     };
-    let gate = scan_gate(&state, out_url, manifest).await?;
+    let gate = scan_gate(&state, out_url, manifest, fetched_list).await?;
     usnm_ocr_local::enqueue::requeue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
@@ -825,19 +861,32 @@ pub(crate) async fn ocr_requeue_command(
 }
 
 /// The scan gate for `ocr-enqueue` and `ocr-requeue`: the newest fetched
-/// list in `ocr-out`, or none (every page waits for its scan).
+/// list in `ocr-out`, or none (every page waits for its scan). The list is
+/// `fetched_list`'s, or else `manifest`'s.
 async fn scan_gate(
     state: &State,
     out_url: &Option<String>,
     manifest: &Option<String>,
+    fetched_list: &Option<String>,
 ) -> anyhow::Result<usnm_ocr_local::scan_gate::ScanGate> {
     let out = out_url.as_deref().map(usnm_store::open).transpose()?;
     Ok(usnm_ocr_local::scan_gate::ScanGate::load(
         state,
         out.as_deref(),
-        manifest.as_deref().unwrap_or_default().trim(),
+        gate_version(manifest, fetched_list),
     )
     .await)
+}
+
+/// The version whose fetched list the scan gate reads: `fetched_list`, or
+/// else `manifest`; empty: the published version.
+fn gate_version<'a>(manifest: &'a Option<String>, fetched_list: &'a Option<String>) -> &'a str {
+    let list = fetched_list.as_deref().unwrap_or_default().trim();
+    if list.is_empty() {
+        manifest.as_deref().unwrap_or_default().trim()
+    } else {
+        list
+    }
 }
 
 #[cfg(test)]
@@ -1056,5 +1105,67 @@ mod tests {
             panic!("not ocr-sync");
         };
         assert!(!seed.options(false).unwrap().on());
+    }
+
+    #[test]
+    fn an_unselected_manifest_reads_its_base_versions_fetched_list() {
+        let seed = |extra: &[&str]| {
+            let mut all = vec![
+                "usnm-ingest",
+                "--curated",
+                "c",
+                "--reference",
+                "r",
+                "ocr-seed",
+                "--queue-url",
+                "q",
+                "--seed-plan",
+                "fetched-eng-unselected-20261215",
+                "--seed-source",
+                "fetched",
+                "--seed-manifest",
+                "pages-v20261010-2-unselected",
+            ];
+            all.extend_from_slice(extra);
+            let Command::OcrSeed(OcrSeedArgs { seed, .. }) =
+                Cli::try_parse_from(all).unwrap().command
+            else {
+                panic!("not ocr-seed");
+            };
+            seed.options(false).unwrap()
+        };
+        // Default: the seed manifest's own list.
+        let opts = seed(&[]);
+        assert_eq!(opts.fetched_list, "");
+        assert_eq!(opts.fetched_list_version(), "pages-v20261010-2-unselected");
+        let opts = seed(&["--seed-fetched-list", "pages-v20261010-2"]);
+        assert_eq!(opts.manifest, "pages-v20261010-2-unselected");
+        assert_eq!(opts.fetched_list_version(), "pages-v20261010-2");
+        // ocr-enqueue and ocr-requeue gate on the same list.
+        let (m, l) = (Some("m-unselected".to_owned()), Some(" m ".to_owned()));
+        assert_eq!(gate_version(&m, &l), "m");
+        assert_eq!(gate_version(&m, &None), "m-unselected");
+        assert_eq!(gate_version(&None, &None), "");
+        // The manifest builder's complement mode.
+        let cli = Cli::try_parse_from([
+            "usnm-ingest",
+            "--curated",
+            "c",
+            "--reference",
+            "r",
+            "ocr-prefetch-manifest",
+            "--version",
+            "pages-v20261010-2",
+            "--unselected",
+        ])
+        .unwrap();
+        let Command::OcrPrefetchManifest(OcrPrefetchManifestArgs {
+            unselected, name, ..
+        }) = cli.command
+        else {
+            panic!("not ocr-prefetch-manifest");
+        };
+        assert!(unselected);
+        assert_eq!(name, None);
     }
 }

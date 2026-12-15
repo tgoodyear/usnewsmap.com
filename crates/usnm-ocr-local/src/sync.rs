@@ -853,7 +853,12 @@ async fn run_locked(
         .await?
         .is_empty();
     let gate = if stores.requests.is_some() || opts.seed.on() || awaiting_files {
-        ScanGate::load(state, Some(stores.out.as_ref()), &opts.seed.manifest).await
+        ScanGate::load(
+            state,
+            Some(stores.out.as_ref()),
+            opts.seed.fetched_list_version(),
+        )
+        .await
     } else {
         ScanGate::Unavailable("not read: nothing to queue".into())
     };

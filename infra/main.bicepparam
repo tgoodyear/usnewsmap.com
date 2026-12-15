@@ -120,6 +120,7 @@ param ocrSeed = {
   USNM_OCR_SEED_MANIFEST: readEnvironmentVariable('USNM_OCR_SEED_MANIFEST', '')
   USNM_OCR_SEED_SUPERSESSION: readEnvironmentVariable('USNM_OCR_SEED_SUPERSESSION', '')
   USNM_OCR_SEED_FETCHED_SETS: readEnvironmentVariable('USNM_OCR_SEED_FETCHED_SETS', '')
+  USNM_OCR_SEED_FETCHED_LIST: readEnvironmentVariable('USNM_OCR_SEED_FETCHED_LIST', '')
   USNM_OCR_SEED_FROZEN: readEnvironmentVariable('USNM_OCR_SEED_FROZEN', '')
   USNM_OCR_BULK_WINDOW: readEnvironmentVariable('USNM_OCR_BULK_WINDOW', '')
   USNM_OCR_BULK_REFILL_BELOW: readEnvironmentVariable('USNM_OCR_BULK_REFILL_BELOW', '')
