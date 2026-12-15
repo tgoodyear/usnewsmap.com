@@ -691,6 +691,20 @@ async fn drain_batch(
                                 .or_default() += 1;
                             continue;
                         }
+                        // A dead letter replayed after the page was withdrawn
+                        // (its outcome was recorded, its delete failed) must
+                        // not make the withdrawn attempt outstanding again.
+                        if ledger.withdrawn_from(&key.doc_id()).is_some() {
+                            tracing::warn!(
+                                message_id = %msg.id, doc_id = %key.doc_id(),
+                                "dead letter for a withdrawn page archived without settling it"
+                            );
+                            *counts
+                                .dead_letters_rejected
+                                .entry("withdrawn".into())
+                                .or_default() += 1;
+                            continue;
+                        }
                     }
                     outcomes.push(Outcome {
                         doc_id: key.doc_id(),

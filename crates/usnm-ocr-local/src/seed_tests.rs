@@ -2279,9 +2279,14 @@ fn a_unit_with_a_page_withdrawn_from_another_plan_is_reopened() {
     let t = Utc::now() - chrono::Duration::hours(10);
     let h = chrono::Duration::hours(1);
     let d = "sn1_1890-05-03_ed-1_seq-1";
-    let unit = ("aa_ger".to_owned(), "sn1".to_owned());
+    let unit = "sn1".to_owned();
     let mut l = Ledger::default();
-    l.add_queued(mine(d, 1, t));
+    // Queued from a batch whose copy the seeder passes over as a duplicate:
+    // the finished unit to reopen is the title's unit in another batch.
+    l.add_queued(Queued {
+        batch: "zz_dup".into(),
+        ..mine(d, 1, t)
+    });
     // Outstanding under bulk-1: bulk-2 skips the page and may list the unit as finished.
     assert!(seed::reopened_units(&l, "bulk-2").is_empty());
     l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
@@ -2291,6 +2296,7 @@ fn a_unit_with_a_page_withdrawn_from_another_plan_is_reopened() {
     // Once bulk-2 has queued the page the unit is no longer reopened.
     l.add_queued(Queued {
         plan: "bulk-2".into(),
+        batch: "aa_ger".into(),
         ..mine(d, 1, t + h * 2)
     });
     assert!(seed::reopened_units(&l, "bulk-2").is_empty());

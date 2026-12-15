@@ -1123,6 +1123,71 @@ fn legacy_ledger_without_retry_timestamp_remains_readable() {
 }
 
 #[tokio::test]
+async fn replayed_unroutable_dead_letter_does_not_reopen_a_withdrawn_page() {
+    let fx = fixture(false).await;
+    let mut page = queued(&key(3).doc_id(), BATCH, "bulk");
+    page.queued_at = DateTime::from_timestamp(Utc::now().timestamp() - 3600, 0).unwrap();
+    fx.ask(std::slice::from_ref(&page)).await;
+    let message = OcrMessage {
+        v: 1,
+        page: key(3).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::Bulk,
+        score: None,
+        queued_at: page.queued_at.to_rfc3339(),
+    };
+    let dead = DeadLetter::new(
+        BULK,
+        "no-host",
+        Some(&message),
+        Cause::Unroutable,
+        None,
+        Some(vec!["tesseract-5.5".to_owned()]),
+        "no host can take the page",
+        1,
+        NODE,
+    );
+    fx.queue.send(DEADLETTER, &dead.encode()).await.unwrap();
+    let status = fx.sync().await;
+    assert!(status.last_run.dead_letters_rejected.is_empty());
+    let loaded = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(loaded.outstanding(&page.doc_id).is_some());
+    assert_eq!(loaded.outcomes[&page.doc_id].outcome, ledger::DEAD_LETTERED);
+    let now = Utc::now();
+    ledger::write_outcomes(
+        fx.stores.curated.as_ref(),
+        &[ledger::Outcome {
+            doc_id: page.doc_id.clone(),
+            outcome: ledger::WITHDRAWN.into(),
+            cause: None,
+            kind: None,
+            source: page.plan.clone(),
+            at: loaded.next_event_time(&page.doc_id, now).unwrap(),
+            run: "withdraw-run".into(),
+            message_sha256: None,
+        }],
+        now,
+        "withdraw-run",
+    )
+    .await
+    .unwrap();
+    let loaded = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(loaded.outstanding(&page.doc_id).is_none());
+    assert!(loaded.withdrawn_from(&page.doc_id).is_some());
+    // The same dead letter arrives again: its delete had failed.
+    fx.queue.send(DEADLETTER, &dead.encode()).await.unwrap();
+    let status = fx.sync().await;
+    assert_eq!(
+        status.last_run.dead_letters_rejected.get("withdrawn"),
+        Some(&1)
+    );
+    let loaded = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(loaded.outstanding(&page.doc_id).is_none());
+    assert!(loaded.withdrawn_from(&page.doc_id).is_some());
+}
+
+#[tokio::test]
 async fn stale_dead_letter_is_archived_without_settling_a_new_attempt() {
     let fx = fixture(false).await;
     let mut previous = queued(&key(3).doc_id(), BATCH, "bulk");

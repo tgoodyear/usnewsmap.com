@@ -774,12 +774,14 @@ pub(crate) fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&
     }
 }
 
-/// The units (batch, LCCN) holding a page whose latest state is `withdrawn`
-/// from a plan other than `plan`, and that `plan` has not itself had
-/// withdrawn. A damage-source plan that listed such a unit as finished
-/// while the page was outstanding elsewhere goes through it again, so the
-/// page is not left unread.
-pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashSet<(String, String)> {
+/// The titles (LCCN) with a page whose latest state is `withdrawn` from a
+/// plan other than `plan`, and that `plan` has not itself had withdrawn. A
+/// damage-source plan that listed one of the title's units as finished while
+/// the page was outstanding elsewhere goes through every unit of the title
+/// again, so the page is not left unread. The title, not the batch the page
+/// was queued from: that batch may hold a copy the seeder passes over as a
+/// duplicate of the one in a finished unit of another batch.
+pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashSet<String> {
     ledger
         .queued
         .values()
@@ -787,10 +789,7 @@ pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashSet<(String, St
             ledger.withdrawn_from(&q.doc_id).is_some()
                 && !ledger.ever_withdrawn_from(&q.doc_id, plan)
         })
-        .filter_map(|q| {
-            let lccn = q.doc_id.split('_').next()?;
-            Some((q.batch.clone(), lccn.to_owned()))
-        })
+        .filter_map(|q| q.doc_id.split('_').next().map(str::to_owned))
         .collect()
 }
 
@@ -1775,7 +1774,7 @@ pub(super) async fn seed(
                 batch_version: unit.batch_version,
                 lccn: unit.lccn.clone(),
             };
-            if done.contains(&id) && !reopened.contains(&(id.batch.clone(), id.lccn.clone())) {
+            if done.contains(&id) && !reopened.contains(&id.lccn) {
                 continue;
             }
             let Some(b) = by_name.get(unit.batch.as_str()) else {
