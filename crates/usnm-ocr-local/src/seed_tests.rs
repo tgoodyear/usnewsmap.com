@@ -1169,11 +1169,11 @@ async fn an_unselected_manifest_seeds_worst_first_from_its_base_versions_fetched
         let key = PageKey::from_doc_id(&doc(ENG, 9, seq)).unwrap();
         ManifestRow::new(&key, "bb_eng", 1, lang.map(Into::into), decision, rate)
     };
-    // Stored in page order; an und page carries 0 for its missing rate.
+    // Stored in page order; an und page carries NaN for its missing rate.
     let rows = vec![
         row(5, Some("eng"), "detected", 0.05),
         row(6, Some("eng"), "detected", 0.2),
-        row(7, None, "und", 0.0),
+        row(7, None, "und", f64::NAN),
         row(8, Some("eng"), "detected", 0.0),
     ];
     fx.curated

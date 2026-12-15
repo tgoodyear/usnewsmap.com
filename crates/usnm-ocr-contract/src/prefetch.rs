@@ -448,11 +448,11 @@ pub fn keep_order(rows: Vec<ManifestRow>) -> Vec<ManifestRow> {
     rows
 }
 
-/// Whether a row's decision carries no damage rate (`und` or `no_text`).
-/// Only an unselected manifest holds such rows, at a damage rate of 0. A
-/// detected page whose rate was missing counts as rated, at 0.
+/// Whether a row has no damage rate. Only an unselected manifest holds
+/// such rows, with a damage rate of NaN, whatever their decision (`und`,
+/// `no_text`, or a page detected without a rate).
 pub fn unrated(r: &ManifestRow) -> bool {
-    !matches!(r.decision.as_str(), "detected" | "mixed")
+    r.damage_rate.is_nan()
 }
 
 /// Sorts an unselected manifest's rows worst first: rated pages by damage
@@ -482,10 +482,15 @@ mod tests {
     fn unselected_rows_sort_worst_first_with_unrated_pages_last() {
         let und = |doc: &str| {
             let key = PageKey::from_doc_id(doc).unwrap();
-            ManifestRow::new(&key, "b", 1, None, "und", 0.0)
+            ManifestRow::new(&key, "b", 1, None, "und", f64::NAN)
+        };
+        let detected_unrated = {
+            let key = PageKey::from_doc_id("sn1_1890-05-05_ed-1_seq-1").unwrap();
+            ManifestRow::new(&key, "b", 1, None, "detected", f64::NAN)
         };
         let mut rows = vec![
             und("sn1_1890-05-01_ed-1_seq-1"),
+            detected_unrated,
             row("sn1_1890-05-03_ed-1_seq-1", "b", 0.0),
             row("sn1_1890-05-02_ed-1_seq-2", "b", 0.2),
             row("sn1_1890-05-02_ed-1_seq-1", "b", 0.2),
@@ -501,9 +506,10 @@ mod tests {
                 "sn1_1890-05-02_ed-1_seq-2",
                 "sn1_1890-05-03_ed-1_seq-1",
                 "sn1_1890-05-01_ed-1_seq-1",
+                "sn1_1890-05-05_ed-1_seq-1",
             ]
         );
-        assert!(unrated(&rows[4]) && !unrated(&rows[3]));
+        assert!(unrated(&rows[4]) && unrated(&rows[5]) && !unrated(&rows[3]));
     }
 
     #[test]

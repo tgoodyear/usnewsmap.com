@@ -1699,8 +1699,8 @@ pub(super) async fn seed(
                 batch: row.batch.clone(),
                 language: language.clone(),
                 reason: Reason::Bulk,
-                // A page without a rate carries none, not the 0 its
-                // unselected manifest stores.
+                // A page without a rate (NaN in its unselected manifest)
+                // carries none.
                 score: Some(row.damage_rate)
                     .filter(|s| (0.0..=1.0).contains(s))
                     .filter(|_| !(unselected && prefetch::unrated(&row))),

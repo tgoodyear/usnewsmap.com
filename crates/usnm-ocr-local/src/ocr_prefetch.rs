@@ -33,8 +33,8 @@
 //!
 //! **Unselected pages.** `--unselected` writes the complement instead: the
 //! pages of the same tables the version's manifest left out, rated at or
-//! below `--min-damage` or without a rate (decision `und` or `no_text`,
-//! carried at a rate of 0 with their decision). It needs the version's full
+//! below `--min-damage` or without a rate (carried as NaN with their
+//! decision, which may be `und`, `no_text` or `detected`). It needs the version's full
 //! manifest, built at the same minimum, and leaves out every page that
 //! manifest holds, so the two never share a page; hidden copies and
 //! duplicates are handled as above. It goes under its own name
@@ -143,7 +143,7 @@ pub struct Summary {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub base_pages_dropped: u64,
     /// For an unselected manifest: pages without a damage rate, carried
-    /// at 0.
+    /// as NaN.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unrated: u64,
     pub pages: u64,
@@ -192,7 +192,7 @@ struct Damaged {
 
 /// A table's rows with a damage rate above `min`, reading only the
 /// columns needed. With `unselected`, the rest instead: rows at or below
-/// `min`, and rows without a rate at 0.
+/// `min`, and rows without a rate as NaN.
 fn read_damaged(bytes: Bytes, min: f64, unselected: bool) -> anyhow::Result<Vec<Damaged>> {
     const COLS: [&str; 6] = [
         "doc_id",
@@ -243,7 +243,11 @@ fn read_damaged(bytes: Bytes, min: f64, unselected: bool) -> anyhow::Result<Vec<
                 batch_version: u16::try_from(version.value(i)).unwrap_or(0),
                 lang: (!lang.is_null(i)).then(|| lang.value(i).to_owned()),
                 decision: decision.value(i).to_owned(),
-                damage_rate: if rate.is_null(i) { 0.0 } else { rate.value(i) },
+                damage_rate: if rate.is_null(i) {
+                    f64::NAN
+                } else {
+                    rate.value(i)
+                },
             });
         }
     }
@@ -985,7 +989,7 @@ mod tests {
         // sn3 seq 5, batch_c's three; sn2's copy is in the base.
         assert_eq!(s.rows_above_min, 6);
         assert_eq!((s.base_pages_dropped, s.duplicates_dropped), (1, 0));
-        assert_eq!((s.pages, s.unrated), (5, 1));
+        assert_eq!((s.pages, s.unrated), (5, 2));
         let bytes = Bytes::from(c.get(&s.manifest).await.unwrap().unwrap());
         assert_eq!(
             prefetch::selection(bytes.clone()).unwrap().as_deref(),
@@ -998,7 +1002,12 @@ mod tests {
                 (
                     r.batch.as_str(),
                     r.doc_id.as_str(),
-                    r.damage_rate,
+                    // NaN (no rate) as -1, so the rows compare.
+                    if r.damage_rate.is_nan() {
+                        -1.0
+                    } else {
+                        r.damage_rate
+                    },
                     r.decision.as_str(),
                 )
             })
@@ -1007,10 +1016,10 @@ mod tests {
             got,
             [
                 ("batch_a", "sn1_1885-05-03_ed-1_seq-2", 0.25, "detected"),
-                ("batch_a", "sn1_1885-05-03_ed-1_seq-3", 0.0, "detected"),
+                ("batch_a", "sn1_1885-05-03_ed-1_seq-3", -1.0, "detected"),
                 ("batch_b", "sn3_1907-05-03_ed-1_seq-5", 0.1, "detected"),
                 ("batch_c", "sn4_1899-05-03_ed-1_seq-1", 0.2, "detected"),
-                ("batch_c", "sn4_1899-05-03_ed-1_seq-2", 0.0, "und"),
+                ("batch_c", "sn4_1899-05-03_ed-1_seq-2", -1.0, "und"),
             ]
         );
         assert_eq!(rows[4].lang, None);
