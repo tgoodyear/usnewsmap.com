@@ -1050,8 +1050,10 @@ pub struct WithdrawReport {
 /// A page on the controller's held-pages lists (`handoff`) is kept as
 /// `controller_settled`, and unreadable lists stop the run. The ledger does
 /// not record pages a receiver has taken but not settled, so run this only
-/// for a plan no receiver is claiming. A result that comes
-/// back later for a withdrawn page is recorded after the withdrawal.
+/// for a plan no receiver is claiming. A result that comes back later for a
+/// withdrawn page is not imported: `ocr-sync` finds no outstanding row and
+/// quarantines the part as `not_requested`. Withdrawing an unsettled claim
+/// does not keep its result.
 pub async fn withdraw(
     state: &State,
     curated: &dyn ObjectStore,

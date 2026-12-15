@@ -605,6 +605,47 @@ fn done_dir(plan: &str, opts: &Options) -> String {
     format!("{ROOT}/seed/plans/{plan}/done/{}{skip}", opts.rank_key())
 }
 
+/// A finished unit gone through again after a withdrawal, and the time of
+/// the title's latest withdrawal then. The unit is not reopened again until
+/// the title has a newer one, so a withdrawn page this plan cannot queue
+/// (below its damage floor, say) costs one extra pass, not one per refill.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reconsidered {
+    pub unit: DoneUnit,
+    pub withdrawn_at: DateTime<Utc>,
+}
+
+fn reconsidered_dir(plan: &str, opts: &Options) -> String {
+    let skip = if opts.skip_american_stories {
+        "-as"
+    } else {
+        ""
+    };
+    format!(
+        "{ROOT}/seed/plans/{plan}/reconsidered/{}{skip}",
+        opts.rank_key()
+    )
+}
+
+async fn load_reconsidered(
+    curated: &dyn ObjectStore,
+    opts: &Options,
+) -> anyhow::Result<HashMap<DoneUnit, DateTime<Utc>>> {
+    let mut out: HashMap<DoneUnit, DateTime<Utc>> = HashMap::new();
+    for path in curated.list(&reconsidered_dir(&opts.plan, opts)).await? {
+        let Some(body) = curated.get(&path).await? else {
+            continue;
+        };
+        let rows: Vec<Reconsidered> =
+            serde_json::from_slice(&body).with_context(|| format!("reading {path}"))?;
+        for r in rows {
+            let at = out.entry(r.unit).or_insert(r.withdrawn_at);
+            *at = (*at).max(r.withdrawn_at);
+        }
+    }
+    Ok(out)
+}
+
 /// A unit a plan has nothing more to queue from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DoneUnit {
@@ -797,22 +838,40 @@ pub(crate) fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&
 }
 
 /// The titles (LCCN) with a page whose latest state is `withdrawn` from a
-/// plan other than `plan`, and that `plan` has not itself had withdrawn. A
-/// damage-source plan that listed one of the title's units as finished while
-/// the page was outstanding elsewhere goes through every unit of the title
-/// again, so the page is not left unread. The title, not the batch the page
-/// was queued from: that batch may hold a copy the seeder passes over as a
+/// plan other than `plan`, and that `plan` has not itself had withdrawn,
+/// each with the time of its latest such withdrawal. A damage-source plan
+/// that listed one of the title's units as finished while the page was
+/// outstanding elsewhere goes through every unit of the title once more,
+/// so the page is not left unread. The title, not the batch the page was
+/// queued from: that batch may hold a copy the seeder passes over as a
 /// duplicate of the one in a finished unit of another batch.
-pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashSet<String> {
-    ledger
-        .queued
-        .values()
-        .filter(|q| {
-            ledger.withdrawn_from(&q.doc_id).is_some()
-                && !ledger.ever_withdrawn_from(&q.doc_id, plan)
-        })
-        .filter_map(|q| q.doc_id.split('_').next().map(str::to_owned))
-        .collect()
+pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashMap<String, DateTime<Utc>> {
+    let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for q in ledger.queued.values() {
+        if ledger.withdrawn_from(&q.doc_id).is_none() || ledger.ever_withdrawn_from(&q.doc_id, plan)
+        {
+            continue;
+        }
+        let (Some(lccn), Some(o)) = (q.doc_id.split('_').next(), ledger.outcomes.get(&q.doc_id))
+        else {
+            continue;
+        };
+        let at = out.entry(lccn.to_owned()).or_insert(o.at);
+        *at = (*at).max(o.at);
+    }
+    out
+}
+
+/// Whether a finished unit is gone through again: its title has a
+/// withdrawal newer than the one the unit was last gone through for.
+pub(crate) fn reopens(
+    reopened: &HashMap<String, DateTime<Utc>>,
+    reconsidered: &HashMap<DoneUnit, DateTime<Utc>>,
+    unit: &DoneUnit,
+) -> bool {
+    reopened
+        .get(&unit.lccn)
+        .is_some_and(|w| reconsidered.get(unit).is_none_or(|r| r < w))
 }
 
 /// Whether a page counts against the window now: outstanding, bulk, not
@@ -1690,6 +1749,7 @@ pub(super) async fn seed(
     report.budget_left = opts.max_pages.map(|m| m.saturating_sub(plan_pages));
     let mut slots = free.min(report.budget_left.unwrap_or(u64::MAX));
     let mut done_now: Vec<DoneUnit> = Vec::new();
+    let mut reconsidered_now: Vec<Reconsidered> = Vec::new();
     if slots > 0 && opts.source == Source::Fetched {
         let out_store = stores
             .out
@@ -1825,6 +1885,11 @@ pub(super) async fn seed(
         }
         let done = load_done(curated, opts).await?;
         let reopened = reopened_units(&ledger, &opts.plan);
+        let reconsidered = if reopened.is_empty() {
+            HashMap::new()
+        } else {
+            load_reconsidered(curated, opts).await?
+        };
         let Skips {
             ja_titles,
             ja_latin,
@@ -1849,7 +1914,8 @@ pub(super) async fn seed(
                 batch_version: unit.batch_version,
                 lccn: unit.lccn.clone(),
             };
-            if done.contains(&id) && !reopened.contains(&id.lccn) {
+            let was_done = done.contains(&id);
+            if was_done && !reopens(&reopened, &reconsidered, &id) {
                 continue;
             }
             let Some(b) = by_name.get(unit.batch.as_str()) else {
@@ -1861,7 +1927,13 @@ pub(super) async fn seed(
             let langs = titles.get(&unit.lccn).unwrap_or(&none);
             if japanese(langs) || ja_titles.contains(&unit.lccn) {
                 skip(&mut report, "japanese_title", unit.pages);
-                done_now.push(id);
+                match reopened.get(&id.lccn) {
+                    Some(&withdrawn_at) if was_done => reconsidered_now.push(Reconsidered {
+                        unit: id,
+                        withdrawn_at,
+                    }),
+                    _ => done_now.push(id),
+                }
                 continue;
             }
             let rows = cache.rows(&unit.batch).await?;
@@ -1993,7 +2065,13 @@ pub(super) async fn seed(
                 slots -= 1;
             }
             if finished {
-                done_now.push(id);
+                match reopened.get(&id.lccn) {
+                    Some(&withdrawn_at) if was_done => reconsidered_now.push(Reconsidered {
+                        unit: id,
+                        withdrawn_at,
+                    }),
+                    _ => done_now.push(id),
+                }
             }
             if ur.queued > 0 {
                 report.queued += ur.queued;
@@ -2062,6 +2140,22 @@ pub(super) async fn seed(
         let path = format!("{}/{run}.json", done_dir(&opts.plan, opts));
         if !curated
             .put_new(&path, serde_json::to_vec(&done_now)?, "application/json")
+            .await?
+        {
+            bail!("{path} already exists");
+        }
+    }
+    if !reconsidered_now.is_empty() {
+        if let Some(l) = lease {
+            l.check()?;
+        }
+        let path = format!("{}/{run}.json", reconsidered_dir(&opts.plan, opts));
+        if !curated
+            .put_new(
+                &path,
+                serde_json::to_vec(&reconsidered_now)?,
+                "application/json",
+            )
             .await?
         {
             bail!("{path} already exists");

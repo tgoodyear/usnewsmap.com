@@ -2233,6 +2233,37 @@ async fn a_held_page_claimed_late_is_still_discounted() {
 }
 
 #[tokio::test]
+async fn withdrawn_pages_still_queued_do_not_hold_back_a_refill() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    // The five messages stay on the queue: above the threshold, no refill.
+    let opts = Options {
+        refill_below: 2,
+        ..plan(50)
+    };
+    let before = fx.seed(&opts).await.unwrap();
+    assert_eq!(before.queue_ready, 5);
+    assert!(!before.refill);
+    let w = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: false,
+    };
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &w)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 5);
+    // Withdrawal wrote only the ledger: the messages are still there, but
+    // they no longer count against the threshold and the plan refills.
+    let r = fx.seed(&opts).await.unwrap();
+    assert_eq!(r.withdrawn_queued, 5);
+    assert_eq!(r.queue_ready, 0);
+    assert!(r.refill);
+    assert!(r.queued > 0);
+    assert_eq!(fx.drain().await.len() as u64, 5 + r.queued);
+}
+
+#[tokio::test]
 async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
     use super::enqueue::{withdraw, WithdrawOptions};
     use std::collections::HashSet;
@@ -2374,8 +2405,22 @@ fn a_unit_with_a_page_withdrawn_from_another_plan_is_reopened() {
     assert!(seed::reopened_units(&l, "bulk-2").is_empty());
     l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
     // After the withdrawal bulk-2 goes through the unit again; bulk-1 does not.
-    assert!(seed::reopened_units(&l, "bulk-2").contains(&unit));
+    let reopened = seed::reopened_units(&l, "bulk-2");
+    assert_eq!(reopened.get(&unit), Some(&(t + h)));
     assert!(seed::reopened_units(&l, "bulk-1").is_empty());
+    // The finished unit in the other batch is gone through once: a pass
+    // recorded for this withdrawal closes it until the title has a newer one.
+    let finished = seed::DoneUnit {
+        batch: "aa_ger".into(),
+        batch_version: 1,
+        lccn: unit.clone(),
+    };
+    let mut passes = std::collections::HashMap::new();
+    assert!(seed::reopens(&reopened, &passes, &finished));
+    passes.insert(finished.clone(), t + h);
+    assert!(!seed::reopens(&reopened, &passes, &finished));
+    passes.insert(finished.clone(), t);
+    assert!(seed::reopens(&reopened, &passes, &finished));
     // Once bulk-2 has queued the page the unit is no longer reopened.
     l.add_queued(Queued {
         plan: "bulk-2".into(),
