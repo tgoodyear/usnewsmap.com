@@ -381,6 +381,11 @@ pub(crate) struct OcrWithdrawArgs {
     /// The plan name the pages were seeded under.
     #[arg(long)]
     seed_plan: String,
+    /// The BOINC controller's hand-off state, read only for its held-pages
+    /// lists: a page the controller has settled is kept. Unset: no page is
+    /// treated as settled.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: Option<String>,
     /// Count the pages and write nothing.
     #[arg(long)]
     dry_run: bool,
@@ -395,9 +400,15 @@ pub(crate) async fn ocr_withdraw_command(
         plan: args.seed_plan.clone(),
         dry_run: args.dry_run,
     };
+    let handoff = args
+        .handoff_url
+        .as_deref()
+        .map(usnm_store::open)
+        .transpose()?;
     let report = usnm_ocr_local::enqueue::withdraw(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
+        handoff.as_deref(),
         &opts,
     )
     .await?;

@@ -12,7 +12,7 @@ use usnm_state::state::{Curated, RunBatch, State};
 use usnm_store::queue::{LocalQueue, Queue, BULK};
 use usnm_store::ObjectStore;
 
-use super::ledger::{self, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, WITHDRAWN};
+use super::ledger::{self, Ledger, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, WITHDRAWN};
 use super::seed::{self, Options, SeedReport};
 use super::supersession;
 use super::sync;
@@ -2168,7 +2168,7 @@ async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
         plan: "bulk-1".into(),
         dry_run: true,
     };
-    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
         .await
         .unwrap();
     assert_eq!(r.withdrawn.get("deu"), Some(&5));
@@ -2179,13 +2179,13 @@ async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
     // Another plan's name withdraws nothing.
     opts.dry_run = false;
     opts.plan = "bulk-9".into();
-    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
         .await
         .unwrap();
     assert!(r.withdrawn.is_empty() && r.ledger.is_none());
 
     opts.plan = "bulk-1".into();
-    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
         .await
         .unwrap();
     assert_eq!(r.withdrawn.values().sum::<usize>(), 5);
@@ -2197,7 +2197,7 @@ async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
         .all(|d| l.withdrawn_from(d) == Some("bulk-1") && l.outcomes[d].outcome == WITHDRAWN));
 
     // A second run finds them already withdrawn.
-    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+    let r = withdraw(&fx.state, fx.curated.as_ref(), None, &opts)
         .await
         .unwrap();
     assert!(r.withdrawn.is_empty());
@@ -2236,4 +2236,93 @@ async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
         .iter()
         .all(|d| l.withdrawn_from(d).is_none()
             && l.outstanding(d).is_some_and(|q| q.plan == "bulk-2")));
+}
+
+fn withdrawn_outcome(doc_id: &str, plan: &str, at: DateTime<Utc>) -> Outcome {
+    Outcome {
+        doc_id: doc_id.into(),
+        outcome: WITHDRAWN.into(),
+        cause: None,
+        kind: None,
+        source: plan.into(),
+        at,
+        run: "r".into(),
+        message_sha256: None,
+    }
+}
+
+#[test]
+fn a_plan_never_resends_a_page_withdrawn_from_it_even_after_another_plan_had_it() {
+    let t = Utc::now() - chrono::Duration::hours(10);
+    let h = chrono::Duration::hours(1);
+    let d = "sn1_1890-05-03_ed-1_seq-1";
+    let mut l = Ledger::default();
+    // Queued and withdrawn under bulk-1, then under bulk-2.
+    l.add_queued(mine(d, 1, t));
+    l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-1"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-2"), None);
+    l.add_queued(Queued {
+        plan: "bulk-2".into(),
+        ..mine(d, 1, t + h * 2)
+    });
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-3"), Some("outstanding"));
+    l.add_outcome(withdrawn_outcome(d, "bulk-2", t + h * 3));
+    assert_eq!(l.withdrawn_from(d), Some("bulk-2"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-1"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-2"), Some("withdrawn"));
+    assert_eq!(seed::ledger_skip(&l, d, "bulk-3"), None);
+}
+
+#[test]
+fn a_unit_with_a_page_withdrawn_from_another_plan_is_reopened() {
+    let t = Utc::now() - chrono::Duration::hours(10);
+    let h = chrono::Duration::hours(1);
+    let d = "sn1_1890-05-03_ed-1_seq-1";
+    let unit = ("aa_ger".to_owned(), "sn1".to_owned());
+    let mut l = Ledger::default();
+    l.add_queued(mine(d, 1, t));
+    // Outstanding under bulk-1: bulk-2 skips the page and may list the unit as finished.
+    assert!(seed::reopened_units(&l, "bulk-2").is_empty());
+    l.add_outcome(withdrawn_outcome(d, "bulk-1", t + h));
+    // After the withdrawal bulk-2 goes through the unit again; bulk-1 does not.
+    assert!(seed::reopened_units(&l, "bulk-2").contains(&unit));
+    assert!(seed::reopened_units(&l, "bulk-1").is_empty());
+    // Once bulk-2 has queued the page the unit is no longer reopened.
+    l.add_queued(Queued {
+        plan: "bulk-2".into(),
+        ..mine(d, 1, t + h * 2)
+    });
+    assert!(seed::reopened_units(&l, "bulk-2").is_empty());
+}
+
+#[tokio::test]
+async fn withdraw_keeps_pages_the_controller_has_settled() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    let docs: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    let handoff = handoff_with(&fx, "bulk-1", &docs[..2]).await;
+    let opts = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: false,
+    };
+    let r = withdraw(
+        &fx.state,
+        fx.curated.as_ref(),
+        Some(handoff.as_ref()),
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 3);
+    assert_eq!(r.kept.get("controller_settled"), Some(&2));
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert!(docs[..2].iter().all(|d| l.outstanding(d).is_some()));
+    assert!(docs[2..].iter().all(|d| l.withdrawn_from(d).is_some()));
 }

@@ -361,6 +361,9 @@ pub struct Ledger {
     pub user_requests_by_day: HashMap<chrono::NaiveDate, HashSet<(String, String)>>,
     /// Request queue attempts explicitly known not to have been sent.
     pub not_sent_attempts: HashSet<(String, String)>,
+    /// Every (page, plan) a `withdrawn` outcome names, whatever happened to
+    /// the page since: a plan never sends a page withdrawn from it again.
+    pub withdrawn_plans: HashSet<(String, String)>,
 }
 
 impl Ledger {
@@ -454,6 +457,10 @@ impl Ledger {
         if o.outcome == IMPORTED {
             self.imported_pages.insert(o.doc_id.clone());
         }
+        if o.outcome == WITHDRAWN {
+            self.withdrawn_plans
+                .insert((o.doc_id.clone(), o.source.clone()));
+        }
         if o.outcome == DEAD_LETTERED && o.cause.as_deref() == Some(UNROUTABLE) {
             self.unroutable
                 .entry(o.doc_id.clone())
@@ -488,6 +495,12 @@ impl Ledger {
             .get(doc_id)
             .filter(|o| o.outcome == WITHDRAWN && o.at >= q.queued_at)
             .map(|_| q.plan.as_str())
+    }
+
+    /// Whether the page was ever withdrawn from `plan`.
+    pub fn ever_withdrawn_from(&self, doc_id: &str, plan: &str) -> bool {
+        self.withdrawn_plans
+            .contains(&(doc_id.to_owned(), plan.to_owned()))
     }
 
     /// Whether the page's latest attempt ended in a `permanent` dead letter.

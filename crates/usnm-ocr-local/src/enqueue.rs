@@ -1047,27 +1047,37 @@ pub struct WithdrawReport {
 /// under this plan, and another plan may queue it. Its queue message stays
 /// until a receiver reads it, finds no outstanding row and deletes it.
 ///
-/// The ledger does not record which pages a receiver has already taken, so
-/// run this only for a plan no receiver is claiming. A result that comes
+/// A page on the controller's held-pages lists (`handoff`) is kept as
+/// `controller_settled`, and unreadable lists stop the run. The ledger does
+/// not record pages a receiver has taken but not settled, so run this only
+/// for a plan no receiver is claiming. A result that comes
 /// back later for a withdrawn page is recorded after the withdrawal.
 pub async fn withdraw(
     state: &State,
     curated: &dyn ObjectStore,
+    handoff: Option<&dyn ObjectStore>,
     opts: &WithdrawOptions,
 ) -> anyhow::Result<WithdrawReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = withdraw_locked(curated, opts, lease.as_ref()).await;
+    let result = withdraw_locked(curated, handoff, opts, lease.as_ref()).await;
     release(state, &owner, lease, result).await
 }
 
 async fn withdraw_locked(
     curated: &dyn ObjectStore,
+    handoff: Option<&dyn ObjectStore>,
     opts: &WithdrawOptions,
     lease: Option<&Lease>,
 ) -> anyhow::Result<WithdrawReport> {
     if !usnm_store::is_safe_segment(&opts.plan) {
         bail!("--seed-plan must be letters, digits, `.`, `_` or `-`");
+    }
+    // A page the controller has settled is its own: the result is on its
+    // way, so the page is kept. Lists that can't be read stop the run.
+    let settled = crate::seed::Settled::load(handoff).await;
+    if matches!(settled, crate::seed::Settled::Unreadable) {
+        bail!("the controller's held-pages lists are unreadable; nothing withdrawn");
     }
     let ledger: Ledger = ledger::load(curated).await?;
     let now = Utc::now();
@@ -1084,13 +1094,13 @@ async fn withdraw_locked(
         let why = if q.reason != Reason::Bulk.as_str() {
             Some("not_bulk")
         } else if ledger.outstanding(&q.doc_id).is_some() {
-            None
+            settled.has(&q.doc_id).then_some("controller_settled")
         } else if ledger.imported(&q.doc_id) {
             Some("imported")
         } else if ledger.withdrawn_from(&q.doc_id).is_some() {
             Some("withdrawn")
         } else {
-            Some("settled")
+            Some("ended")
         };
         if let Some(why) = why {
             *report.kept.entry(why.to_owned()).or_default() += 1;

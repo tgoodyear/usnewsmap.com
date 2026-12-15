@@ -755,7 +755,7 @@ pub fn unroutable_wait_hours(cycles: u32) -> i64 {
 /// Why a page the ledger already holds is not a new page for `plan`, or
 /// `None` if it may be queued: the ledger has no row for it, or its latest
 /// state is `withdrawn` from another plan.
-fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&'static str> {
+pub(crate) fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&'static str> {
     if !ledger.queued.contains_key(doc_id) {
         return None;
     }
@@ -765,11 +765,33 @@ fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&'static str
     if ledger.outstanding(doc_id).is_some() {
         return Some("outstanding");
     }
+    if ledger.ever_withdrawn_from(doc_id, plan) {
+        return Some("withdrawn");
+    }
     match ledger.withdrawn_from(doc_id) {
-        Some(from) if from == plan => Some("withdrawn"),
         Some(_) => None,
         None => Some("in_ledger"),
     }
+}
+
+/// The units (batch, LCCN) holding a page whose latest state is `withdrawn`
+/// from a plan other than `plan`, and that `plan` has not itself had
+/// withdrawn. A damage-source plan that listed such a unit as finished
+/// while the page was outstanding elsewhere goes through it again, so the
+/// page is not left unread.
+pub(crate) fn reopened_units(ledger: &Ledger, plan: &str) -> HashSet<(String, String)> {
+    ledger
+        .queued
+        .values()
+        .filter(|q| {
+            ledger.withdrawn_from(&q.doc_id).is_some()
+                && !ledger.ever_withdrawn_from(&q.doc_id, plan)
+        })
+        .filter_map(|q| {
+            let lccn = q.doc_id.split('_').next()?;
+            Some((q.batch.clone(), lccn.to_owned()))
+        })
+        .collect()
 }
 
 /// Whether a page counts against the window now: outstanding, bulk, not
@@ -1728,6 +1750,7 @@ pub(super) async fn seed(
             slots = 0;
         }
         let done = load_done(curated, opts).await?;
+        let reopened = reopened_units(&ledger, &opts.plan);
         let Skips {
             ja_titles,
             ja_latin,
@@ -1752,7 +1775,7 @@ pub(super) async fn seed(
                 batch_version: unit.batch_version,
                 lccn: unit.lccn.clone(),
             };
-            if done.contains(&id) {
+            if done.contains(&id) && !reopened.contains(&(id.batch.clone(), id.lccn.clone())) {
                 continue;
             }
             let Some(b) = by_name.get(unit.batch.as_str()) else {
