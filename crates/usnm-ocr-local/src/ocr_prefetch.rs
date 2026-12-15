@@ -30,6 +30,18 @@
 //! the same rows is kept and its summary and copy are finished, one with
 //! other rows is refused, and a partial one gets a new stamp. It logs
 //! counts, never text.
+//!
+//! **Unselected pages.** `--unselected` writes the complement instead: the
+//! pages of the same tables the version's manifest left out, rated at or
+//! below `--min-damage` or without a rate (carried as NaN with their
+//! decision, which may be `und`, `no_text` or `detected`). It needs the version's full
+//! manifest, built at the same minimum, and leaves out every page that
+//! manifest holds, so the two never share a page; hidden copies and
+//! duplicates are handled as above. It goes under its own name
+//! (`--name`, by default `<index_version>-unselected`), never the version's
+//! folder, so the version's manifest is never touched. The Parquet file
+//! carries the selection tag `prefetch::UNSELECTED_V1` and the summary
+//! names the base manifest and its sha256.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -62,8 +74,27 @@ pub struct Options {
     pub index_version: String,
     /// Read the tables there are when the version's list isn't written yet.
     pub partial: bool,
-    /// Pages above this go in.
+    /// Pages above this go in (with `unselected`: pages at or below it).
     pub min_damage: f64,
+    /// Build the complement of the version's manifest (see the module
+    /// docs).
+    pub unselected: bool,
+    /// The manifest's name, its folder under `prefetch/`. Empty: the index
+    /// version, or `<index_version>-unselected` with `unselected`.
+    pub name: String,
+}
+
+impl Options {
+    /// The folder name the manifest is written under.
+    pub fn name(&self) -> String {
+        if !self.name.is_empty() {
+            self.name.clone()
+        } else if self.unselected {
+            format!("{}{}", self.index_version, prefetch::UNSELECTED_SUFFIX)
+        } else {
+            self.index_version.clone()
+        }
+    }
 }
 
 impl Default for Options {
@@ -72,6 +103,8 @@ impl Default for Options {
             index_version: String::new(),
             partial: false,
             min_damage: damage::BADLY_DAMAGED,
+            unselected: false,
+            name: String::new(),
         }
     }
 }
@@ -90,10 +123,29 @@ pub struct Summary {
     pub tables: usize,
     /// The version's batches without a table yet (partial lists only).
     pub tables_missing: usize,
-    /// Rows above the minimum before duplicates were left out.
+    /// Rows above the minimum before duplicates were left out (for an
+    /// unselected manifest: rows at or below it, or without a rate).
     pub rows_above_min: u64,
     /// Copies the version hides, or kept from a batch sorting first.
     pub duplicates_dropped: u64,
+    /// How the pages were chosen (`prefetch::UNSELECTED_V1`); none: pages
+    /// above the minimum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// For an unselected manifest: the manifest it is the complement of,
+    /// and its sha256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_manifest_sha256: Option<String>,
+    /// For an unselected manifest: rows left out because the base manifest
+    /// holds the page (from another batch's copy).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub base_pages_dropped: u64,
+    /// For an unselected manifest: pages without a damage rate, carried
+    /// as NaN.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unrated: u64,
     pub pages: u64,
     pub by_language: BTreeMap<String, u64>,
     pub by_decade: BTreeMap<i32, u64>,
@@ -104,6 +156,11 @@ pub struct Summary {
     pub manifest: String,
     pub manifest_bytes: u64,
     pub manifest_sha256: String,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The folder a manifest goes in, under the damage tables' root.
@@ -123,7 +180,7 @@ pub fn exchange_dir(index_version: &str, partial_stamp: Option<&str>) -> String 
     }
 }
 
-/// One table row above the minimum.
+/// One table row above the minimum (or, unselected, at or below it).
 struct Damaged {
     doc_id: String,
     batch: String,
@@ -134,8 +191,9 @@ struct Damaged {
 }
 
 /// A table's rows with a damage rate above `min`, reading only the
-/// columns needed.
-fn read_damaged(bytes: Bytes, min: f64) -> anyhow::Result<Vec<Damaged>> {
+/// columns needed. With `unselected`, the rest instead: rows at or below
+/// `min`, and rows without a rate as NaN.
+fn read_damaged(bytes: Bytes, min: f64, unselected: bool) -> anyhow::Result<Vec<Damaged>> {
     const COLS: [&str; 6] = [
         "doc_id",
         "batch",
@@ -175,7 +233,8 @@ fn read_damaged(bytes: Bytes, min: f64) -> anyhow::Result<Vec<Damaged>> {
         let decision = col!("decision", StringArray);
         let rate = col!("damage_rate", Float64Array);
         for i in 0..batch.num_rows() {
-            if rate.is_null(i) || rate.value(i) <= min {
+            let above = !rate.is_null(i) && rate.value(i) > min;
+            if above == unselected {
                 continue;
             }
             out.push(Damaged {
@@ -184,7 +243,11 @@ fn read_damaged(bytes: Bytes, min: f64) -> anyhow::Result<Vec<Damaged>> {
                 batch_version: u16::try_from(version.value(i)).unwrap_or(0),
                 lang: (!lang.is_null(i)).then(|| lang.value(i).to_owned()),
                 decision: decision.value(i).to_owned(),
-                damage_rate: rate.value(i),
+                damage_rate: if rate.is_null(i) {
+                    f64::NAN
+                } else {
+                    rate.value(i)
+                },
             });
         }
     }
@@ -247,15 +310,25 @@ async fn tables(
     Ok((paths, missing, true))
 }
 
-/// Leave out hidden copies and keep one copy of each page (the batch
-/// sorting first), and turn the rest into manifest rows. Returns the rows
-/// and how many were dropped.
-fn dedupe(mut rows: Vec<Damaged>, hidden: &HashSet<(String, String)>) -> (Vec<ManifestRow>, u64) {
+/// Leave out the pages `base` holds (an unselected manifest's base),
+/// hidden copies, and all but one copy of each page (the batch sorting
+/// first), and turn the rest into manifest rows. Returns the rows, how
+/// many duplicates were dropped, and how many rows `base` held.
+fn dedupe(
+    mut rows: Vec<Damaged>,
+    hidden: &HashSet<(String, String)>,
+    base: &HashSet<String>,
+) -> (Vec<ManifestRow>, u64, u64) {
     rows.sort_by(|a, b| (&a.doc_id, &a.batch).cmp(&(&b.doc_id, &b.batch)));
     let mut seen: HashSet<String> = HashSet::new();
     let mut dropped = 0u64;
+    let mut in_base = 0u64;
     let mut out = Vec::with_capacity(rows.len());
     for r in rows {
+        if base.contains(&r.doc_id) {
+            in_base += 1;
+            continue;
+        }
         if hidden.contains(&(r.doc_id.clone(), r.batch.clone())) || seen.contains(&r.doc_id) {
             dropped += 1;
             continue;
@@ -276,7 +349,48 @@ fn dedupe(mut rows: Vec<Damaged>, hidden: &HashSet<(String, String)>) -> (Vec<Ma
         ));
     }
     prefetch::sort(&mut out);
-    (out, dropped)
+    (out, dropped, in_base)
+}
+
+/// An unselected manifest's base: the version's full manifest, which must
+/// have been built at `min`. Returns its path, its sha256 and its pages.
+async fn base_manifest(
+    curated: &dyn ObjectStore,
+    index_version: &str,
+    min: f64,
+) -> anyhow::Result<(String, String, HashSet<String>)> {
+    let folder = dir(index_version, None);
+    let summary_path = format!("{folder}/summary.json");
+    let bytes = curated.get(&summary_path).await?.with_context(|| {
+        format!("{summary_path} isn't there: build the version's manifest first (ocr-prefetch-manifest --version {index_version})")
+    })?;
+    let base: Summary =
+        serde_json::from_slice(&bytes).with_context(|| format!("reading {summary_path}"))?;
+    if base.partial || base.selection.is_some() {
+        bail!("{summary_path} isn't a full manifest of pages above the minimum");
+    }
+    if (base.min_damage - min).abs() > 1e-12 {
+        bail!(
+            "the version's manifest was built at --min-damage {}, not {min}: its complement must use the same minimum",
+            base.min_damage
+        );
+    }
+    let path = format!("{folder}/manifest.parquet");
+    let bytes = curated
+        .get(&path)
+        .await?
+        .with_context(|| format!("{path} not found"))?;
+    let sha = hex(&Sha256::digest(&bytes));
+    if sha != base.manifest_sha256 {
+        bail!("{path} doesn't match its summary's sha256");
+    }
+    let pages = tokio::task::spawn_blocking(move || {
+        prefetch::decode(Bytes::from(bytes))
+            .map(|rows| rows.into_iter().map(|r| r.doc_id).collect::<HashSet<_>>())
+    })
+    .await?
+    .with_context(|| format!("reading {path}"))?;
+    Ok((path, sha, pages))
 }
 
 /// Counts by language, decade and batch.
@@ -314,22 +428,47 @@ pub async fn run(
     if !(0.0..1.0).contains(&opts.min_damage) {
         bail!("--min-damage must be at least 0 and below 1");
     }
+    let name = opts.name();
+    if !usnm_store::is_safe_segment(&name) {
+        bail!("unsafe manifest name {name:?}");
+    }
+    if opts.unselected {
+        if opts.partial {
+            bail!("--unselected is the complement of the version's full manifest; it can't be partial");
+        }
+        if name == opts.index_version {
+            bail!("an unselected manifest needs its own name, not the version's ({name})");
+        }
+    }
     let (paths, missing, partial) = tables(curated, reference, opts).await?;
+    if opts.unselected && partial {
+        bail!(
+            "the damage pass hasn't listed every table yet; the unselected manifest waits for it"
+        );
+    }
+    let base = if opts.unselected {
+        Some(base_manifest(curated, &opts.index_version, opts.min_damage).await?)
+    } else {
+        None
+    };
     tracing::info!(
         index_version = %opts.index_version,
         tables = paths.len(),
         tables_missing = missing,
         partial,
+        unselected = opts.unselected,
+        name = %name,
         "ocr prefetch manifest: reading damage tables"
     );
     let min = opts.min_damage;
+    let unselected = opts.unselected;
     let damaged: Vec<Vec<Damaged>> = futures::stream::iter(paths.iter())
         .map(|p| async move {
             let bytes = curated
                 .get(p)
                 .await?
                 .with_context(|| format!("damage table {p} not found"))?;
-            tokio::task::spawn_blocking(move || read_damaged(Bytes::from(bytes), min))
+            tokio::task::spawn_blocking(move || read_damaged(Bytes::from(bytes), min, unselected))
                 .await?
                 .with_context(|| format!("reading {p}"))
         })
@@ -347,14 +486,18 @@ pub async fn run(
             .collect(),
         None => HashSet::new(),
     };
-    let (rows, duplicates_dropped) = dedupe(damaged, &hidden);
+    let empty = HashSet::new();
+    let base_pages = base.as_ref().map_or(&empty, |b| &b.2);
+    let (rows, duplicates_dropped, base_pages_dropped) = dedupe(damaged, &hidden, base_pages);
+    let selection = opts.unselected.then_some(prefetch::UNSELECTED_V1);
     let now = Utc::now();
     let stamp = partial.then(|| now.format("%Y%m%dT%H%M%SZ").to_string());
-    let folder = dir(&opts.index_version, stamp.as_deref());
+    let folder = dir(&name, stamp.as_deref());
     let manifest_path = format!("{folder}/manifest.parquet");
     let manifest = {
         let rows = rows.clone();
-        tokio::task::spawn_blocking(move || prefetch::encode(&rows)).await??
+        tokio::task::spawn_blocking(move || prefetch::encode_with_selection(&rows, selection))
+            .await??
     };
     let mut summary = Summary {
         format: prefetch::FORMAT.to_owned(),
@@ -367,6 +510,15 @@ pub async fn run(
         tables_missing: missing,
         rows_above_min,
         duplicates_dropped,
+        selection: selection.map(str::to_owned),
+        base_manifest: base.as_ref().map(|b| b.0.clone()),
+        base_manifest_sha256: base.as_ref().map(|b| b.1.clone()),
+        base_pages_dropped,
+        unrated: if opts.unselected {
+            rows.iter().filter(|r| prefetch::unrated(r)).count() as u64
+        } else {
+            0
+        },
         manifest: manifest_path.clone(),
         manifest_bytes: manifest.len() as u64,
         manifest_sha256: hex(&Sha256::digest(&manifest)),
@@ -415,7 +567,7 @@ pub async fn run(
         (kept, there)
     };
     if let Some(x) = exchange {
-        let xdir = exchange_dir(&opts.index_version, stamp.as_deref());
+        let xdir = exchange_dir(&name, stamp.as_deref());
         x.put(
             &format!("{xdir}/manifest.parquet"),
             manifest,
@@ -434,6 +586,8 @@ pub async fn run(
     }
     tracing::info!(
         index_version = %opts.index_version,
+        name = %name,
+        selection = ?summary.selection,
         partial,
         tables = summary.tables,
         tables_missing = summary.tables_missing,
@@ -733,5 +887,169 @@ mod tests {
         assert!(run(f.curated.as_ref(), f.reference.as_ref(), None, &o)
             .await
             .is_err());
+    }
+
+    /// The fixture's version list, with `batch_c`'s table: a copy of sn2's
+    /// page below the minimum (the base manifest has the page from
+    /// another batch), a rated page of sn4 below it and an unrated one.
+    async fn full_version(f: &Fixture) {
+        let und = PageRow {
+            lang: None,
+            decision: "und",
+            ..page("sn4", 1899, 2, "batch_c", "eng", None)
+        };
+        let rows = vec![
+            page("sn2", 1912, 1, "batch_c", "eng", Some(0.1)),
+            page("sn4", 1899, 1, "batch_c", "eng", Some(0.2)),
+            und,
+        ];
+        f.curated
+            .put_new(&table_path("batch_c", 1), encode_table(&rows).unwrap(), "x")
+            .await
+            .unwrap();
+        let list = VersionList {
+            index_version: "v1".into(),
+            metric_version: damage::VERSION,
+            batches: ["batch_a", "batch_b", "batch_c"]
+                .iter()
+                .map(|b| VersionBatch {
+                    batch: (*b).into(),
+                    version: 1,
+                    table: table_path(b, 1),
+                    summary: summary_path(b, 1),
+                })
+                .collect(),
+        };
+        f.curated
+            .put_new(
+                &ocr_damage::versions_path("v1"),
+                serde_json::to_vec(&list).unwrap(),
+                "x",
+            )
+            .await
+            .unwrap();
+    }
+
+    fn unselected() -> Options {
+        Options {
+            unselected: true,
+            ..opts(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_unselected_manifest_is_the_complement_under_its_own_name() {
+        let f = fixture().await;
+        full_version(&f).await;
+        let (c, r) = (f.curated.as_ref(), f.reference.as_ref());
+        // It needs the version's full manifest.
+        let err = run(c, r, None, &unselected()).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("build the version's manifest first"),
+            "{err:#}"
+        );
+        let base = run(c, r, None, &opts(false)).await.unwrap();
+        assert_eq!(base.selection, None);
+        assert_eq!(base.pages, 3);
+        let base_path = "audit/damage/v2/prefetch/v1/manifest.parquet";
+        let base_summary = "audit/damage/v2/prefetch/v1/summary.json";
+        let base_bytes = c.get(base_path).await.unwrap().unwrap();
+        let base_summary_bytes = c.get(base_summary).await.unwrap().unwrap();
+
+        // Refused: partial, the version's own name, another minimum.
+        for o in [
+            Options {
+                partial: true,
+                ..unselected()
+            },
+            Options {
+                name: "v1".into(),
+                ..unselected()
+            },
+            Options {
+                min_damage: 0.3,
+                ..unselected()
+            },
+        ] {
+            assert!(run(c, r, None, &o).await.is_err(), "{o:?}");
+        }
+
+        let s = run(c, r, Some(f.exchange.as_ref()), &unselected())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.manifest,
+            "audit/damage/v2/prefetch/v1-unselected/manifest.parquet"
+        );
+        assert_eq!(s.selection.as_deref(), Some(prefetch::UNSELECTED_V1));
+        assert_eq!(s.base_manifest.as_deref(), Some(base_path));
+        assert_eq!(s.base_manifest_sha256, Some(base.manifest_sha256.clone()));
+        assert!((s.min_damage - damage::BADLY_DAMAGED).abs() < 1e-12);
+        // At or below 0.25 or unrated: sn1 seq 2 (0.25) and 3 (no rate),
+        // sn3 seq 5, batch_c's three; sn2's copy is in the base.
+        assert_eq!(s.rows_above_min, 6);
+        assert_eq!((s.base_pages_dropped, s.duplicates_dropped), (1, 0));
+        assert_eq!((s.pages, s.unrated), (5, 2));
+        let bytes = Bytes::from(c.get(&s.manifest).await.unwrap().unwrap());
+        assert_eq!(
+            prefetch::selection(bytes.clone()).unwrap().as_deref(),
+            Some(prefetch::UNSELECTED_V1)
+        );
+        let rows = prefetch::decode(bytes).unwrap();
+        let got: Vec<(&str, &str, f64, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.batch.as_str(),
+                    r.doc_id.as_str(),
+                    // NaN (no rate) as -1, so the rows compare.
+                    if r.damage_rate.is_nan() {
+                        -1.0
+                    } else {
+                        r.damage_rate
+                    },
+                    r.decision.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("batch_a", "sn1_1885-05-03_ed-1_seq-2", 0.25, "detected"),
+                ("batch_a", "sn1_1885-05-03_ed-1_seq-3", -1.0, "detected"),
+                ("batch_b", "sn3_1907-05-03_ed-1_seq-5", 0.1, "detected"),
+                ("batch_c", "sn4_1899-05-03_ed-1_seq-1", 0.2, "detected"),
+                ("batch_c", "sn4_1899-05-03_ed-1_seq-2", -1.0, "und"),
+            ]
+        );
+        assert_eq!(rows[4].lang, None);
+        assert!(rows.iter().all(|r| r.lccn != "sn2"));
+        // The version's manifest and summary are untouched.
+        assert_eq!(c.get(base_path).await.unwrap().unwrap(), base_bytes);
+        assert_eq!(
+            c.get(base_summary).await.unwrap().unwrap(),
+            base_summary_bytes
+        );
+        // Its own summary, and the nodes' copy under its own name.
+        let kept: Summary = serde_json::from_slice(
+            &c.get("audit/damage/v2/prefetch/v1-unselected/summary.json")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(kept, s);
+        assert!(f
+            .exchange
+            .exists("manifests/v1-unselected/manifest.parquet")
+            .await
+            .unwrap());
+        assert!(!f
+            .exchange
+            .exists("manifests/v1/manifest.parquet")
+            .await
+            .unwrap());
+        // Written once, like the version's: the same rows again are kept.
+        assert_eq!(run(c, r, None, &unselected()).await.unwrap(), s);
     }
 }

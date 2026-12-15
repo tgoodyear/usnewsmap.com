@@ -47,6 +47,16 @@ pub const HELD_ONLY_V1: &str = "held-only-v1";
 /// The manifest directory-name prefix of held-only quality manifests.
 pub const HELD_ONLY_PREFIX: &str = "queue-quality-held-";
 
+/// An unselected manifest: the complement of a version's prefetch manifest,
+/// the pages of the same damage tables it left out (rated at or below its
+/// minimum damage, or without a rate). `ocr-prefetch-manifest --unselected`
+/// writes it, by default as `<version>-unselected` ([`UNSELECTED_SUFFIX`]).
+/// The seeder takes its pages worst first ([`sort_unselected`]), not by set.
+pub const UNSELECTED_V1: &str = "unselected-v1";
+
+/// The default manifest name suffix of an unselected manifest.
+pub const UNSELECTED_SUFFIX: &str = "-unselected";
+
 /// Whether `s` is a valid selection tag: 1 to 40 of `[a-z0-9-]`, starting
 /// with a letter or digit.
 pub fn is_selection(s: &str) -> bool {
@@ -438,6 +448,27 @@ pub fn keep_order(rows: Vec<ManifestRow>) -> Vec<ManifestRow> {
     rows
 }
 
+/// Whether a row has no damage rate. Only an unselected manifest holds
+/// such rows, with a damage rate of NaN, whatever their decision (`und`,
+/// `no_text`, or a page detected without a rate).
+pub fn unrated(r: &ManifestRow) -> bool {
+    r.damage_rate.is_nan()
+}
+
+/// Sorts an unselected manifest's rows worst first: rated pages by damage
+/// rate, highest first, then the unrated pages, each part by page.
+pub fn sort_unselected(rows: &mut [ManifestRow]) {
+    rows.sort_by(|a, b| {
+        unrated(a)
+            .cmp(&unrated(b))
+            .then_with(|| b.damage_rate.total_cmp(&a.damage_rate))
+            .then_with(|| {
+                (&a.lccn, a.date, a.edition, a.seq, &a.batch)
+                    .cmp(&(&b.lccn, b.date, b.edition, b.seq, &b.batch))
+            })
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +476,40 @@ mod tests {
     fn row(doc: &str, batch: &str, rate: f64) -> ManifestRow {
         let key = PageKey::from_doc_id(doc).unwrap();
         ManifestRow::new(&key, batch, 1, Some("deu".into()), "detected", rate)
+    }
+
+    #[test]
+    fn unselected_rows_sort_worst_first_with_unrated_pages_last() {
+        let und = |doc: &str| {
+            let key = PageKey::from_doc_id(doc).unwrap();
+            ManifestRow::new(&key, "b", 1, None, "und", f64::NAN)
+        };
+        let detected_unrated = {
+            let key = PageKey::from_doc_id("sn1_1890-05-05_ed-1_seq-1").unwrap();
+            ManifestRow::new(&key, "b", 1, None, "detected", f64::NAN)
+        };
+        let mut rows = vec![
+            und("sn1_1890-05-01_ed-1_seq-1"),
+            detected_unrated,
+            row("sn1_1890-05-03_ed-1_seq-1", "b", 0.0),
+            row("sn1_1890-05-02_ed-1_seq-2", "b", 0.2),
+            row("sn1_1890-05-02_ed-1_seq-1", "b", 0.2),
+            row("sn1_1890-05-04_ed-1_seq-1", "b", 0.25),
+        ];
+        sort_unselected(&mut rows);
+        let docs: Vec<&str> = rows.iter().map(|r| r.doc_id.as_str()).collect();
+        assert_eq!(
+            docs,
+            [
+                "sn1_1890-05-04_ed-1_seq-1",
+                "sn1_1890-05-02_ed-1_seq-1",
+                "sn1_1890-05-02_ed-1_seq-2",
+                "sn1_1890-05-03_ed-1_seq-1",
+                "sn1_1890-05-01_ed-1_seq-1",
+                "sn1_1890-05-05_ed-1_seq-1",
+            ]
+        );
+        assert!(unrated(&rows[4]) && unrated(&rows[5]) && !unrated(&rows[3]));
     }
 
     #[test]

@@ -1162,6 +1162,89 @@ async fn the_buffer_set_is_opt_in_and_a_frozen_page_is_never_queued() {
 }
 
 #[tokio::test]
+async fn an_unselected_manifest_seeds_worst_first_from_its_base_versions_fetched_list() {
+    use usnm_ocr_contract::prefetch::{encode_with_selection, ManifestRow, UNSELECTED_V1};
+    let fx = fixture().await;
+    let row = |seq: u16, lang: Option<&str>, decision: &str, rate: f64| {
+        let key = PageKey::from_doc_id(&doc(ENG, 9, seq)).unwrap();
+        ManifestRow::new(&key, "bb_eng", 1, lang.map(Into::into), decision, rate)
+    };
+    // Stored in page order; an und page carries NaN for its missing rate.
+    let rows = vec![
+        row(5, Some("eng"), "detected", 0.05),
+        row(6, Some("eng"), "detected", 0.2),
+        row(7, None, "und", f64::NAN),
+        row(8, Some("eng"), "detected", 0.0),
+    ];
+    fx.curated
+        .put_new(
+            &format!(
+                "{}/manifest.parquet",
+                crate::ocr_prefetch::dir("v1-unselected", None)
+            ),
+            encode_with_selection(&rows, Some(UNSELECTED_V1)).unwrap(),
+            "x",
+        )
+        .await
+        .unwrap();
+    let pages: Vec<(&str, String)> = (5..=8).map(|s| ("bb_eng", doc(ENG, 9, s))).collect();
+    fetched_list(&fx, "20261012T000000Z", &pages).await;
+    let plan = |fetched_list: &str| Options {
+        plan: "fetched-eng-unselected".into(),
+        languages: vec!["eng".into()],
+        window: 100,
+        source: seed::Source::Fetched,
+        manifest: "v1-unselected".into(),
+        fetched_list: fetched_list.into(),
+        // Would drop every page of an ordinary manifest here.
+        min_damage: 0.3,
+        ..Options::default()
+    };
+
+    // By default the list is the manifest's own, and none is published
+    // under the unselected name.
+    let err = fx.seed(&plan("")).await.unwrap_err();
+    assert!(format!("{err:#}").contains("publish-fetched"), "{err:#}");
+    assert!(fx.drain().await.is_empty());
+
+    // Paired with the base version's list: every page, worst first, the
+    // und page last and without a score.
+    let r = fx.seed(&plan("v1")).await.unwrap();
+    let f = r.fetched.as_ref().unwrap();
+    assert_eq!(f.selection.as_deref(), Some(UNSELECTED_V1));
+    assert!(f.list.contains("fetched/v1/"), "{}", f.list);
+    assert_eq!(
+        (
+            f.keep_pages,
+            f.buffer_pages,
+            f.unselected_pages,
+            f.unrated_pages,
+            f.on_list
+        ),
+        (0, 0, 3, 1, 4),
+        "{r:?}"
+    );
+    assert_eq!(r.queued, 4, "{r:?}");
+    let msgs = fx.drain().await;
+    let order: Vec<(String, Option<f64>)> = msgs
+        .iter()
+        .map(|m| (m.page.parse::<PageKey>().unwrap().doc_id(), m.score))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (doc(ENG, 9, 6), Some(0.2)),
+            (doc(ENG, 9, 5), Some(0.05)),
+            (doc(ENG, 9, 8), Some(0.0)),
+            (doc(ENG, 9, 7), None),
+        ]
+    );
+    assert!(msgs
+        .iter()
+        .all(|m| m.language == "eng" && m.batch == "bb_eng"));
+}
+
+#[tokio::test]
 async fn a_unit_with_a_frozen_page_is_never_marked_finished() {
     let fx = fixture().await;
     let key = PageKey::from_doc_id(&doc(GER, 4, 2)).unwrap().to_string();
