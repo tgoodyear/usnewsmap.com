@@ -307,6 +307,12 @@ pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-enqueue -- --pages 
 pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-requeue -- --cause dequeue_count [--since 2026-10-20] [--dry-run]
 ```
 
+`ocr-withdraw` takes a seed plan out of the queue: it records every outstanding bulk page the plan queued as `withdrawn` in the ledger. The seeder then stops counting those pages against the window and does not send them again under that plan; another plan may queue them. It writes only the ledger. Each queue message stays until a claim reads it, finds no outstanding row and deletes it, and until then the seeder leaves those messages out of `queue_ready` (`withdrawn_queued`). The ledger does not record which pages a controller has claimed, so use it only for a plan no controller is claiming (for example a language every plan skips). Run it with `--dry-run` first; it prints the page counts by language:
+
+```sh
+pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-withdraw -- --seed-plan <plan> [--dry-run]
+```
+
 **Seeding** ([12 §12.5 Step 10](../design/12-onprem-ocr-pipeline.md)) is off while `USNM_OCR_SEED_PLAN` is empty. Each run ranks (batch, title) units by damage over 0.1 from Step 6's tables (run `ocr-damage` first; it refuses without them) and queues pages at or above `USNM_OCR_SEED_MIN_DAMAGE` (default 0.25) in issue order.
 
 - **Window.** At most `USNM_OCR_BULK_WINDOW` bulk pages outstanding (ledger or queue count, whichever is larger), topped up when `ocr-bulk` falls below `USNM_OCR_BULK_REFILL_BELOW` (default half). Window 0 (default) is two days at last week's import rate, at least 500. Manual enqueues count toward it but aren't limited. The queue count leaves out messages for pages in a language the run does not seed (#2438): `queue_ready` is `queue_depth` less `settled_hidden` (below) and `other_languages`, the bulk pages the ledger has outstanding in a language outside `USNM_OCR_SEED_LANGUAGES` with no result since they were queued and not settled. Such a message stays on `ocr-bulk` until a plan claims its language, so it is not work a refill can add to. The seeder knows its own languages, not the plans' claims, so `USNM_OCR_SEED_LANGUAGES` should name only languages a running plan claims. If such a page's message has already left the queue, the count is a little low and the ledger's count still bounds the window. Both seed log lines report `other_languages`.

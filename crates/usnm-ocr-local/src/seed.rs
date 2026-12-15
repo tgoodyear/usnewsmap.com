@@ -752,6 +752,26 @@ pub fn unroutable_wait_hours(cycles: u32) -> i64 {
     (UNROUTABLE_FIRST_HOURS << doublings).min(UNROUTABLE_MAX_HOURS)
 }
 
+/// Why a page the ledger already holds is not a new page for `plan`, or
+/// `None` if it may be queued: the ledger has no row for it, or its latest
+/// state is `withdrawn` from another plan.
+fn ledger_skip(ledger: &Ledger, doc_id: &str, plan: &str) -> Option<&'static str> {
+    if !ledger.queued.contains_key(doc_id) {
+        return None;
+    }
+    if ledger.imported(doc_id) {
+        return Some("imported");
+    }
+    if ledger.outstanding(doc_id).is_some() {
+        return Some("outstanding");
+    }
+    match ledger.withdrawn_from(doc_id) {
+        Some(from) if from == plan => Some("withdrawn"),
+        Some(_) => None,
+        None => Some("in_ledger"),
+    }
+}
+
 /// Whether a page counts against the window now: outstanding, bulk, not
 /// waiting out an `unroutable` dead letter, and not timed out.
 pub(crate) fn in_flight(q: &Queued, ledger: &Ledger, now: DateTime<Utc>) -> bool {
@@ -841,6 +861,11 @@ pub struct SeedReport {
     /// seeder can top up (#2438).
     #[serde(default)]
     pub other_languages: u64,
+    /// Pages withdrawn (`ocr-withdraw`) less than [`HELD_HIDDEN_DAYS`] days ago, whose
+    /// messages may still be on `ocr-bulk` and counted in `queue_depth`. A claim deletes a
+    /// withdrawn page's message when it reads it.
+    #[serde(default)]
+    pub withdrawn_queued: u64,
     /// Settled pages queued less than [`HELD_HIDDEN_DAYS`] days ago, whose messages may still be hidden
     /// on `ocr-bulk` and counted in `queue_depth`. A claim deletes a settled page's message
     /// once its lease runs out, so older ones are no longer in the depth.
@@ -1429,10 +1454,25 @@ pub(super) async fn seed(
                 && !settled.has(&q.doc_id)
         })
         .count() as u64;
+    // `ocr-withdraw` writes only the ledger: a withdrawn page's message stays in the depth
+    // until a claim reads it, finds no outstanding row and deletes it.
+    report.withdrawn_queued = ledger
+        .queued
+        .values()
+        .filter(|q| {
+            q.reason == Reason::Bulk.as_str()
+                && ledger.withdrawn_from(&q.doc_id).is_some()
+                && ledger
+                    .outcomes
+                    .get(&q.doc_id)
+                    .is_some_and(|o| now - o.at < chrono::Duration::days(HELD_HIDDEN_DAYS))
+        })
+        .count() as u64;
     report.queue_ready = report
         .queue_depth
         .saturating_sub(report.settled_hidden)
-        .saturating_sub(report.other_languages);
+        .saturating_sub(report.other_languages)
+        .saturating_sub(report.withdrawn_queued);
     report.refill = report.queue_ready < report.refill_below;
     if !report.refill && !opts.dry_run {
         tracing::info!(
@@ -1442,6 +1482,7 @@ pub(super) async fn seed(
             settled_held = report.settled_held,
             settled_hidden = report.settled_hidden,
             other_languages = report.other_languages,
+            withdrawn_queued = report.withdrawn_queued,
             queue_ready = report.queue_ready,
             refill_below = report.refill_below,
             "ocr-bulk is full enough; nothing seeded"
@@ -1579,14 +1620,8 @@ pub(super) async fn seed(
             reached(&mut report, doc_id);
             let why = if japanese(langs) || skips.ja_titles.contains(&row.lccn) {
                 Some("japanese_title")
-            } else if ledger.queued.contains_key(doc_id) {
-                Some(if ledger.imported(doc_id) {
-                    "imported"
-                } else if ledger.outstanding(doc_id).is_some() {
-                    "outstanding"
-                } else {
-                    "in_ledger"
-                })
+            } else if let Some(why) = ledger_skip(&ledger, doc_id, &opts.plan) {
+                Some(why)
             } else if skips.ja_latin.pages.contains_key(doc_id) {
                 Some("ja_latin")
             } else if skips.hidden.contains(&(doc_id.clone(), row.batch.clone()))
@@ -1774,14 +1809,8 @@ pub(super) async fn seed(
                 }
                 let doc_id = &row.doc_id;
                 reached(&mut report, doc_id);
-                let why = if ledger.queued.contains_key(doc_id) {
-                    Some(if ledger.imported(doc_id) {
-                        "imported"
-                    } else if ledger.outstanding(doc_id).is_some() {
-                        "outstanding"
-                    } else {
-                        "in_ledger"
-                    })
+                let why = if let Some(why) = ledger_skip(&ledger, doc_id, &opts.plan) {
+                    Some(why)
                 } else if ja_latin.pages.contains_key(doc_id) {
                     Some("ja_latin")
                 } else if hidden.contains(&(doc_id.clone(), unit.batch.clone()))

@@ -73,6 +73,7 @@ enum Command {
     OcrSeed(ocr::OcrSeedArgs),
     OcrEnqueue(ocr::OcrEnqueueArgs),
     OcrRequeue(ocr::OcrRequeueArgs),
+    OcrWithdraw(ocr::OcrWithdrawArgs),
     CongressGlobe(congress::CongressGlobeArgs),
     CongressSerialset(congress::CongressSerialsetArgs),
     CongressManual(congress::CongressManualArgs),
@@ -172,6 +173,7 @@ impl Command {
             Command::OcrSeed { .. } => "ocr-seed",
             Command::OcrEnqueue { .. } => "ocr-enqueue",
             Command::OcrRequeue { .. } => "ocr-requeue",
+            Command::OcrWithdraw { .. } => "ocr-withdraw",
             Command::CongressGlobe { .. } => "congress-globe",
             Command::CongressSerialset { .. } => "congress-serialset",
             Command::CongressManual { .. } => "congress-manual",
@@ -221,6 +223,7 @@ fn first_step(command: &Command) -> Option<Step> {
         | Command::OcrSeed { .. }
         | Command::OcrEnqueue { .. }
         | Command::OcrRequeue { .. }
+        | Command::OcrWithdraw { .. }
         | Command::CongressGlobe { .. }
         | Command::CongressSerialset { .. }
         | Command::CongressManual { .. }
@@ -327,6 +330,7 @@ async fn command(
         Command::OcrSeed(args) => ocr::ocr_seed_command(cli, state, start, args).await,
         Command::OcrEnqueue(args) => ocr::ocr_enqueue_command(cli, state, args).await,
         Command::OcrRequeue(args) => ocr::ocr_requeue_command(cli, state, args).await,
+        Command::OcrWithdraw(args) => ocr::ocr_withdraw_command(cli, state, args).await,
         Command::CongressGlobe(args) => {
             congress::congress_globe_command(cli, state, start, args).await
         }

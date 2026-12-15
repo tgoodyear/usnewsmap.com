@@ -69,6 +69,10 @@ pub const ALREADY_IMPORTED: &str = "already_imported";
 pub const NOT_SENT: &str = "not_sent";
 /// The dead-letter cause for a page no node could route.
 pub const UNROUTABLE: &str = "unroutable";
+/// An operator took the page's plan out of the queue (`ocr-withdraw`). The
+/// row's `source` is the plan. The page is not sent again under that plan,
+/// and any other plan may queue it.
+pub const WITHDRAWN: &str = "withdrawn";
 
 /// What became of a queued page.
 #[derive(Debug, Clone, PartialEq)]
@@ -475,6 +479,15 @@ impl Ledger {
             }
             Some(_) => None,
         }
+    }
+
+    /// The plan the page was withdrawn from, while that is its latest state.
+    pub fn withdrawn_from(&self, doc_id: &str) -> Option<&str> {
+        let q = self.queued.get(doc_id)?;
+        self.outcomes
+            .get(doc_id)
+            .filter(|o| o.outcome == WITHDRAWN && o.at >= q.queued_at)
+            .map(|_| q.plan.as_str())
     }
 
     /// Whether the page's latest attempt ended in a `permanent` dead letter.

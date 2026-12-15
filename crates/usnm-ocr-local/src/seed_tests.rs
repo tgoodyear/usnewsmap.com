@@ -12,7 +12,7 @@ use usnm_state::state::{Curated, RunBatch, State};
 use usnm_store::queue::{LocalQueue, Queue, BULK};
 use usnm_store::ObjectStore;
 
-use super::ledger::{self, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT};
+use super::ledger::{self, Outcome, Queued, DEAD_LETTERED, IMPORTED, NOT_SENT, WITHDRAWN};
 use super::seed::{self, Options, SeedReport};
 use super::supersession;
 use super::sync;
@@ -2147,4 +2147,93 @@ async fn a_held_page_claimed_late_is_still_discounted() {
     assert_eq!(r.settled_hidden, 3);
     assert_eq!(r.queue_ready, 0);
     assert!(r.refill);
+}
+
+#[tokio::test]
+async fn a_withdrawn_plan_frees_the_window_and_its_pages_go_to_another_plan() {
+    use super::enqueue::{withdraw, WithdrawOptions};
+    use std::collections::HashSet;
+    let fx = fixture().await;
+    assert_eq!(fx.seed(&plan(5)).await.unwrap().queued, 5);
+    let first: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert_eq!(first.len(), 5);
+
+    // A dry run counts the pages and writes nothing.
+    let mut opts = WithdrawOptions {
+        plan: "bulk-1".into(),
+        dry_run: true,
+    };
+    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.get("deu"), Some(&5));
+    assert_eq!(r.ledger, None);
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 5);
+
+    // Another plan's name withdraws nothing.
+    opts.dry_run = false;
+    opts.plan = "bulk-9".into();
+    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+        .await
+        .unwrap();
+    assert!(r.withdrawn.is_empty() && r.ledger.is_none());
+
+    opts.plan = "bulk-1".into();
+    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+        .await
+        .unwrap();
+    assert_eq!(r.withdrawn.values().sum::<usize>(), 5);
+    assert!(r.ledger.is_some());
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert_eq!(l.outstanding_count(), 0);
+    assert!(first
+        .iter()
+        .all(|d| l.withdrawn_from(d) == Some("bulk-1") && l.outcomes[d].outcome == WITHDRAWN));
+
+    // A second run finds them already withdrawn.
+    let r = withdraw(&fx.state, fx.curated.as_ref(), &opts)
+        .await
+        .unwrap();
+    assert!(r.withdrawn.is_empty());
+    assert_eq!(r.kept.get("withdrawn"), Some(&5));
+
+    // The plan's window is free, and it never sends the withdrawn pages again.
+    let r = fx.seed(&plan(50)).await.unwrap();
+    assert_eq!(r.in_flight, 0);
+    assert_eq!(r.withdrawn_queued, 5);
+    assert!(r.queued > 0);
+    assert!(r.requeued.is_empty());
+    let again: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(again.is_disjoint(&first));
+
+    // Another plan may queue them.
+    let other = Options {
+        plan: "bulk-2".into(),
+        window: 50,
+        ..Options::default()
+    };
+    fx.seed(&other).await.unwrap();
+    let theirs: HashSet<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert!(first.is_subset(&theirs));
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    assert!(first
+        .iter()
+        .all(|d| l.withdrawn_from(d).is_none()
+            && l.outstanding(d).is_some_and(|q| q.plan == "bulk-2")));
 }
