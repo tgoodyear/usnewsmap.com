@@ -740,6 +740,114 @@ class PublicConvert(unittest.TestCase):
                 self.assertEqual(perfect["char_edits"], 0)
 
 
+class BenchSource(unittest.TestCase):
+    """public-fetch and public-convert with --bench: the crops of a pinned benchmark release, unchanged."""
+
+    ROOT = "usnm-ocr-bench-v9.9.9"
+
+    def archive(self, src: Path, image: bytes = b"jpeg bytes", claim: bytes | None = None, **sample) -> dict:
+        """Writes a one-sample release archive under src and returns the pin for it."""
+        import hashlib
+        import tarfile
+
+        digest = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+        ref = "erste Zeile\nzweite Zeile".encode()
+        cid = "pub-reichsanzeiger-lines-001"
+        row = {"id": cid, "source": "reichsanzeiger", "languages": ["deu"], "source_page_id": "page-1",
+               "reference_status": "human-verified", "unit": "line-pair",
+               "image": {"path": f"samples/{cid}.jpg", "sha256": digest(image if claim is None else claim)},
+               "reference": {"path": f"samples/{cid}.txt", "sha256": digest(ref)},
+               "provenance": {"box": [1, 2, 3, 4], "encoder": "test encoder", "for_scoring": True,
+                              "line_ids": ["l1", "l2"], "page_sha256": "a" * 64, "region_id": "r1"}, **sample}
+        manifest = {"samples": [row], "subsets": {"de/all": {"count": 1, "members": [cid]}}}
+        files = {"manifest.json": json.dumps(manifest).encode(), row["image"]["path"]: image,
+                 row["reference"]["path"]: ref, "LICENSES/reichsanzeiger/SOURCE.json": b"{}\n",
+                 "LICENSES/reichsanzeiger/NOTICE.txt": b"notice\n", "LICENSES/other/SOURCE.json": b"{}\n"}
+        src.mkdir(parents=True, exist_ok=True)
+        path = src / f"{self.ROOT}.tar"
+        with tarfile.open(path, "w") as tar:
+            for name, body in files.items():
+                info = tarfile.TarInfo(f"{self.ROOT}/{name}")
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        return {"tag": "ocr-bench-v9.9.9", "name": path.name, "bytes": path.stat().st_size,
+                "sha256": digest(path.read_bytes())}
+
+    def convert(self, d: str, pin: dict, subset: str = "de/all") -> int:
+        with patch.dict(gold.BENCH, {"v1.0.0": pin}):
+            return gold.main(["public-convert", "--dataset", "reichsanzeiger", "--src", str(Path(d) / "src"),
+                              "--out", str(Path(d) / "out"), "--bench", "v1.0.0", "--bench-subset", subset])
+
+    def test_the_pin_is_the_published_release(self):
+        root = Path(__file__).resolve().parents[2]
+        [release] = [r for r in json.loads((root / "ocr/bench/releases.json").read_text())["releases"]
+                     if r["release"] == "v1.0.0"]
+        pin = gold.BENCH["v1.0.0"]
+        self.assertEqual({k: pin[k] for k in ("name", "bytes", "sha256")}, release["archive"])
+        self.assertEqual(pin["tag"], "ocr-bench-v1.0.0")
+        self.assertEqual(release["subsets"]["reichsanzeiger-de/all-700"]["count"], 700)
+
+    def test_converts_every_member_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "out"
+            self.assertEqual(self.convert(d, self.archive(Path(d) / "src")), 0)
+            [row] = gold.read_jsonl(out / "manifest.jsonl")
+            self.assertEqual(row["crop_id"], "pub-reichsanzeiger-lines-001")
+            self.assertEqual((row["lang"], row["group"], row["unit"]), ("deu", "pub-reichsanzeiger", "line-pair"))
+            self.assertEqual((out / row["image"]).read_bytes(), b"jpeg bytes")
+            self.assertEqual(row["crop_bytes"], 10)
+            self.assertEqual((row["bench_release"], row["bench_subset"]), ("v1.0.0", "de/all"))
+            self.assertTrue(row["source_changes"].startswith("Changes: each crop is two adjacent lines"))
+            self.assertNotIn("greyscale", row["source_changes"])
+            [crop] = gold.read_jsonl(out / "crops.jsonl")
+            self.assertEqual(crop["transcription"], "erste Zeile\nzweite Zeile")
+            self.assertTrue(crop["for_scoring"])
+            self.assertEqual(sorted(p.name for p in (out / "LICENSES").iterdir()), ["NOTICE.txt", "SOURCE.json"])
+
+    def test_refuses_another_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            pin = self.archive(Path(d) / "src")
+            self.assertEqual(self.convert(d, {**pin, "sha256": "0" * 64}), 1)
+            self.assertFalse((Path(d) / "out" / "manifest.jsonl").exists())
+
+    def test_refuses_bytes_the_release_manifest_does_not_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.convert(d, self.archive(Path(d) / "src", claim=b"other bytes")), 1)
+            self.assertFalse((Path(d) / "out" / "manifest.jsonl").exists())
+
+    def test_refuses_what_is_not_human_truth_of_the_dataset(self):
+        for sample in ({"reference_status": "machine"}, {"source": "nzz"}, {"languages": ["eng"]}):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(self.convert(d, self.archive(Path(d) / "src", **sample)), 1, sample)
+
+    def test_refuses_an_unknown_subset_and_half_the_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.convert(d, self.archive(Path(d) / "src"), subset="de/none"), 1)
+            self.assertEqual(gold.main(["public-convert", "--dataset", "reichsanzeiger", "--src", d,
+                                        "--out", str(Path(d) / "out"), "--bench", "v1.0.0"]), 2)
+
+    def test_fetch_downloads_the_pinned_archive_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            made = Path(d) / "made"
+            pin = self.archive(made)
+            body = (made / pin["name"]).read_bytes()
+            calls = []
+
+            def fake_download(url, path):
+                calls.append(url)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+
+            args = ["public-fetch", "--dataset", "reichsanzeiger", "--src", str(Path(d) / "src"),
+                    "--confirm-download", "--bench", "v1.0.0"]
+            with patch.dict(gold.BENCH, {"v1.0.0": pin}), patch.object(gold, "download", fake_download):
+                self.assertEqual(gold.main(args), 0)
+            self.assertEqual(calls, [gold.BENCH_BASE + "ocr-bench-v9.9.9/" + pin["name"]])
+            with patch.dict(gold.BENCH, {"v1.0.0": {**pin, "sha256": "0" * 64}}), \
+                    patch.object(gold, "download", fake_download):
+                self.assertNotEqual(gold.main(args), 0)
+
+
 class DownloadZip(unittest.TestCase):
     """download_zip() refetches a cached file that is not a readable zip, including one whose
     central directory is intact but whose member data is corrupt."""

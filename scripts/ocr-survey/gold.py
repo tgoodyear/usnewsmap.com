@@ -1130,6 +1130,99 @@ def public_rows(dataset: str, pick: dict, n: int, crop: bytes | None, box: list[
 
 SOURCE_NOTE = "SOURCE.json"
 
+# A published benchmark release (docs/ocr/bench.md) as a source of crops that were cut once and must not
+# be cut again: tag, archive name, bytes and sha256 as ocr/bench/releases.json pins them.
+BENCH_BASE = "https://github.com/tgoodyear/usnewsmap.com/releases/download/"
+BENCH: dict[str, dict] = {
+    "v1.0.0": {"tag": "ocr-bench-v1.0.0", "name": "usnm-ocr-bench-v1.0.0.tar", "bytes": 68325888,
+               "sha256": "4835d64e5607b1642290102bcaf02ebc807237931a187b25aea162195ea60a42"},
+}
+BENCH_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+BENCH_CHANGES = ("Changes: each crop is two adjacent lines cut from the page image as one image and re-encoded as "
+                 "JPEG in colour (usnewsmap OCR benchmark {release}, subset {subset}); each transcription is the "
+                 "dataset's text of those two lines, joined with a line break.")
+
+
+def bench_archive(src: Path, release: str) -> Path:
+    """The release's archive under src, after its size and sha256 are checked against the pin."""
+    pin = BENCH[release]
+    tar = src / pin["name"]
+    if not tar.is_file():
+        raise ValueError(f"{tar} is missing; run public-fetch with --bench {release}")
+    if tar.stat().st_size != pin["bytes"] or file_sha256(tar) != pin["sha256"]:
+        raise ValueError(f"{tar} is not the pinned archive of benchmark {release}")
+    return tar
+
+
+def bench_convert(dataset: str, src: Path, out: Path, release: str, subset: str) -> list[str]:
+    """Writes public-convert's layout from one subset of a benchmark release: every member, bytes unchanged.
+
+    The crops keep the release's ids, images and references, so a bundle built from them holds exactly the
+    crops earlier runs on that subset read. Nothing is unpacked by name: each member is read from the
+    archive and checked against the release manifest's sha256 before it is written."""
+    import tarfile
+
+    meta = PUBLIC[dataset]
+    root = BENCH[release]["name"].removesuffix(".tar")
+    with tarfile.open(bench_archive(src, release)) as tar:
+        def member(path: str) -> bytes:
+            f = tar.extractfile(f"{root}/{path}")
+            if f is None:
+                raise ValueError(f"{path} is not a file in the archive")
+            return f.read()
+
+        release_manifest = json.loads(member("manifest.json"))
+        sub = release_manifest["subsets"].get(subset)
+        if sub is None:
+            raise ValueError(f"benchmark {release} has no subset {subset!r}")
+        samples = {s["id"]: s for s in release_manifest["samples"]}
+        (out / "images").mkdir(parents=True, exist_ok=True)
+        manifest, template = [], []
+        for cid in sub["members"]:
+            s = samples[cid]
+            prov = s["provenance"]
+            if not BENCH_ID.match(cid) or s["source"] != dataset or s["languages"] != [meta["lang"]]:
+                raise ValueError(f"{cid}: not a {dataset} sample in {meta['lang']}")
+            if prov.get("for_scoring") is not True or s.get("reference_status") != "human-verified":
+                raise ValueError(f"{cid}: the release does not mark it as human-verified truth for scoring")
+            image, ref = member(s["image"]["path"]), member(s["reference"]["path"])
+            if sha256(image) != s["image"]["sha256"] or sha256(ref) != s["reference"]["sha256"]:
+                raise ValueError(f"{cid}: bytes differ from the release manifest")
+            path = f"images/{cid}.jpg"
+            (out / path).write_bytes(image)
+            manifest.append({
+                "crop_id": cid, "page_id": s["source_page_id"], "group": meta["group"], "lang": meta["lang"],
+                "era": None, "stratum": meta["group"], "box": prov.get("box"), "image": path,
+                "crop_sha256": s["image"]["sha256"], "crop_bytes": len(image), "encoder": prov.get("encoder"),
+                "page_image_sha256": prov.get("page_sha256"), "source_image": None,
+                "region": prov.get("region_id"), "line_ids": prov.get("line_ids"), "unit": s.get("unit"),
+                "bench_release": release, "bench_subset": subset,
+                "source_dataset": dataset, "source_url": meta["url"], "source_license": meta["license"],
+                "source_attribution": meta.get("attribution"),
+                "source_changes": BENCH_CHANGES.format(release=release, subset=subset), "for_scoring": True})
+            template.append({
+                "crop_id": cid, "group": meta["group"], "lang": meta["lang"], "date": None,
+                "title": s["source_page_id"], "image": path,
+                "hints": {"is_truth": False, "note": "none: the truth is the dataset's own", "texts": {}},
+                "transcription": ref.decode("utf-8"), "transcriber": f"{dataset}: published ground truth",
+                "reviewer": "not applicable: published ground truth", "hint_copy_reviewed": False,
+                "truth_source": dataset, "for_scoring": True, "notes": ""})
+        if len(manifest) != sub["count"] or len({m["crop_id"] for m in manifest}) != len(manifest):
+            raise ValueError(f"subset {subset!r} does not list {sub['count']} distinct members")
+        (out / "LICENSES").mkdir(exist_ok=True)
+        licences = sorted(Path(m.name).name for m in tar.getmembers()
+                          if m.isfile() and m.name.startswith(f"{root}/LICENSES/{dataset}/"))
+        for name in licences:
+            (out / "LICENSES" / name).write_bytes(member(f"LICENSES/{dataset}/{name}"))
+    if SOURCE_NOTE not in licences:
+        raise ValueError(f"benchmark {release} has no {SOURCE_NOTE} for {dataset}")
+    write_jsonl(out / "manifest.jsonl", manifest)
+    write_jsonl(out / "crops.jsonl", template)
+    print(f"{len(manifest)} crops from {len({m['page_id'] for m in manifest})} pages, benchmark {release} subset "
+          f"{subset}, {sum(m['crop_bytes'] for m in manifest) / 1e6:.1f} MB; "
+          f"licence files in {out / 'LICENSES'}: {', '.join(licences)}")
+    return licences
+
 
 def write_source_note(src: Path, dataset: str, **extra) -> None:
     """Licence and attribution kept next to the downloaded data, so they travel with it."""
@@ -1162,6 +1255,16 @@ def cmd_public_convert(a: argparse.Namespace) -> int:
         print(f"{a.dataset} does not meet the source policy ({meta['policy']}); "
               "pass --not-for-scoring to convert it for comparison only", file=sys.stderr)
         return 2
+    if a.bench or a.bench_subset:
+        if not (a.bench and a.bench_subset):
+            print("--bench and --bench-subset go together", file=sys.stderr)
+            return 2
+        try:
+            bench_convert(a.dataset, a.src, a.out, a.bench, a.bench_subset)
+        except (KeyError, ValueError, OSError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        return 0
     import PIL
     from PIL import Image
 
@@ -1359,6 +1462,14 @@ def cmd_public_fetch(a: argparse.Namespace) -> int:
         for img in json.loads(j.read_text(encoding="utf-8"))["images"][: a.pages]:
             download(HF_AS_TRAIN + "gold_data/gold_images/" + img["file_name"], a.src / img["file_name"])
         write_source_note(a.src, a.dataset)
+    elif a.bench:
+        pin = BENCH[a.bench]
+        download(f"{BENCH_BASE}{pin['tag']}/{pin['name']}", a.src / pin["name"])
+        try:
+            bench_archive(a.src, a.bench)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     elif a.dataset == "reichsanzeiger":
         z = a.src / "reichsanzeiger-gt-1.0.0.zip"
         download_zip(ZENODO_FILE.format(rec=10144428, name="UB-Mannheim/reichsanzeiger-gt-1.0.0.zip"), z)
@@ -1472,6 +1583,8 @@ def main(argv: list[str] | None = None) -> int:
         q = sub.add_parser(name)
         q.add_argument("--dataset", required=True, choices=sorted(PUBLIC))
         q.add_argument("--src", type=Path, required=True, help="where the dataset is (or goes)")
+        q.add_argument("--bench", choices=sorted(BENCH),
+                       help="take the dataset's crops from this published benchmark release (docs/ocr/bench.md)")
         if name == "public-fetch":
             q.add_argument("--confirm-download", action="store_true", help="agree to a download of up to several GB")
             q.add_argument("--pages", type=int, default=20, help="page images to download (datasets with separate images)")
@@ -1479,6 +1592,7 @@ def main(argv: list[str] | None = None) -> int:
                            help="NewsEye sets: which zips (default validation; all for austrian)")
         else:
             q.add_argument("--out", type=Path, required=True)
+            q.add_argument("--bench-subset", help="with --bench: the subset whose members become the crops, all of them")
             q.add_argument("--count", type=int, default=60)
             q.add_argument("--per-page", type=int, default=3)
             q.add_argument("--seed", type=int, default=DEFAULT_SEED)

@@ -508,6 +508,63 @@ challenge. The `gold mirror-loc` convenience command remains deliberately
 restricted to the locked v1 manifest; v2 uses `gold prepare` and the normal
 verified original-file staging during submission.
 
+**Bundle v3, the German calibration set (15 December 2026):** the 1,060
+human-transcribed crops the GPU study's Study 1 read
+([report](../../reports/2026-11-gpu-studies/report.md#study-1-german-fraktur-926-835)):
+the 700 Reichsanzeiger line pairs of OCR benchmark release v1.0.0 (subset
+`reichsanzeiger-de/all-700`, 20 gazette pages) and 360 NZZ lines from 167
+pages. It exists so that the held `deu` / `frak2021` scope can be calibrated on
+the crops its `max_cer` of 0.179 was measured on. Every crop is `deu`, so the
+worker routes all of them to `frak2021` and the report has one profile.
+
+```sh
+usnm-boinc-step --env prod --step gold-bundle \
+  --var GOLD_CAMPAIGN=<new-campaign> --var GOLD_BUNDLE_VERSION=3 --wait-mins 360
+```
+
+The step downloads two archives and no page images: the benchmark release's
+tar (68 MB, checked against the size and sha256 pinned in `gold.py`, which a
+test keeps equal to `ocr/bench/releases.json`) and NZZ's zip (472 MB). The
+Reichsanzeiger crops are copied out of the release unchanged, each checked
+against the release manifest, so no image is cut or encoded again for them;
+`gold.py public-convert --count 360 --per-page 3` cuts the NZZ lines as the
+reader comparison did. `bundle-build --version 3 --seed 457 --per-source 700`
+then takes every crop of both sources, with no `--original`. The lock is
+`fixtures/ocr-gold/bundle-v3.lock.json`: tar SHA256
+`f56bb81d3bc91942221cb658738b94a04eb62f65726af1109af94e74183044fe` (57.6 MB),
+manifest SHA256
+`0c847c3175560b49885f1ba56db41485e52f4efae130ccba8a50fc9dd01e9051`. It was built
+twice with Pillow 13.0.0 on CPython 3.11, the bridge image's versions, to the
+same bytes. Like v2 it has no `gold mirror-loc` step, and it has no remotes at
+all.
+
+Only the bridge image needs a release for v3: it carries `gold-bundle.sh`,
+`gold.py`, `usnm-ocr-survey` and the lock. The worker, the validator and
+`gold collect` / `gold trust` take any bundle version and need none.
+
+Before a v3 campaign is used to lift the hold, know how it differs from the
+study's measurement:
+
+- **A lost crop fails the host.** `gold trust` refuses a host with any crop
+  whose edits reach its reference length, whatever the pooled CER. Study 1
+  counted an empty reading as a full loss inside the pooled 17.9%. If
+  `frak2021` at PSM 3 loses even one of the 1,060 crops, no host can pass v3,
+  and that is not yet measured on the worker image.
+- **Scoring.** The Gold unit scores with `text::normalize` (gold.py's rules);
+  the study used its own scorer. The two aren't shown to agree on these crops.
+- **Engine build.** The study ran Tesseract 5.5 in a stock Ubuntu 24.04 image,
+  not the worker image.
+- **NZZ bytes.** The 360 NZZ crop ids and transcriptions match the reader
+  comparison's frozen `de-nzz` set (same `crops.jsonl` sha256). The JPEG bytes
+  are this build's own and can't be compared with the study's files, which
+  aren't published. The Reichsanzeiger bytes are the release's.
+- **Report size.** A 1,060-crop `gold-result.json` is about 249 KB and at most
+  about 254 KB, under the 256 KiB limit by a few KB. A longer crop id or a new
+  per-crop field would push it over, and the unit would then fail.
+
+Run one v3 unit on a canary host and read its report for lost crops before
+submitting a campaign.
+
 Then run `gold-prepare` as above.
 
 ### Live acceptance record and remaining checks

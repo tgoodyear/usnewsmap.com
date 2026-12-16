@@ -3,16 +3,17 @@
 # project share, and install it for a gold campaign (docs/boinc/server/gold-check.md#build-the-gold-bundle):
 #
 #   gold-bundle.sh --share /project --campaign v2-tess550 --version 2
-#   Add --source-cache /sources to rebuild offline from a read-only cache of all six datasets.
+#   Add --source-cache /sources to rebuild offline from a read-only cache of the version's datasets.
 #
 # 1. gold.py public-fetch for bln600, overproof-ca, newseye-bnf, newseye-nlf-fi,
 #    newseye-nlf-sv and nzz into <share>/gold/build-v1/data, with gold.py's own pacing (one
 #    request at a time, a second apart; loc.gov as locfetch paces it). A file already there is
-#    not fetched again, so a rerun resumes.
+#    not fetched again, so a rerun resumes. Version 3 is the German set instead: reichsanzeiger
+#    (the 700 line pairs of OCR benchmark release v1.0.0) and nzz (360 lines), into build-v3.
 # 2. gold.py public-convert for each, with the flags of the 13 October 2026 runs the lock was
 #    built from (docs/ocr/scoring-guide.md), into <share>/gold/build-v1/out.
 # 3. usnm-ocr-survey bundle-build with the selected version, --seed 457 --per-source 30, writing its lock
-#    beside the bundle, then bundle-verify on the tar.
+#    beside the bundle, then bundle-verify on the tar. Version 3 takes every crop (--per-source 700).
 # 4. The new lock must equal the committed one (--lock), the tar's sha256 must be --tar-sha256
 #    and the manifest's --manifest-sha256. Anything else stops here and installs nothing.
 # 5. <share>/gold/<campaign>/bundle.tar: written beside, then renamed. An existing one is kept
@@ -44,7 +45,7 @@ done
 [ -n "$SHARE" ] && [ -n "$CAMPAIGN" ] || usage
 log() { echo "gold-bundle: $*" >&2; }
 die() { log "$*"; exit 1; }
-case $VERSION in 1 | 2) ;; *) die "--version must be 1 or 2" ;; esac
+case $VERSION in 1 | 2 | 3) ;; *) die "--version must be 1, 2 or 3" ;; esac
 LOCK=${LOCK:-"$LIB/gold/bundle-v$VERSION.lock.json"}
 [ -f "$LOCK" ] || die "no lock at $LOCK"
 [ "$(jq -er .bundle_version "$LOCK")" = "$VERSION" ] || die "lock does not match --version $VERSION"
@@ -94,6 +95,15 @@ datasets=(
   "newseye-nlf-sv|--subset validation|--count 60"
   "nzz||--count 60"
 )
+build=(--per-source 30 --original "bln600=$data/bln600/BLN600.zip")
+if [ "$VERSION" = 3 ]; then
+  # The German calibration set (docs/ocr/gold-set.md#volunteer-bundle): every crop of both sources.
+  datasets=(
+    "reichsanzeiger|--bench v1.0.0|--bench v1.0.0 --bench-subset reichsanzeiger-de/all-700"
+    "nzz||--count 360 --per-page 3"
+  )
+  build=(--per-source 700)
+fi
 sources=()
 for spec in "${datasets[@]}"; do
   IFS='|' read -r ds fetch convert <<< "$spec"
@@ -116,8 +126,8 @@ done
 bundle="$work/bundle"
 rm -rf "$bundle"
 log "building the bundle"
-built=$("$SURVEY" bundle-build --version "$VERSION" --seed 457 --per-source 30 --out "$bundle" \
-  "${sources[@]}" --original "bln600=$data/bln600/BLN600.zip" --lock "$work/bundle-v$VERSION.lock.json") ||
+built=$("$SURVEY" bundle-build --version "$VERSION" --seed 457 "${build[@]}" --out "$bundle" \
+  "${sources[@]}" --lock "$work/bundle-v$VERSION.lock.json") ||
   die "bundle-build failed"
 printf '%s\n' "$built" >&2
 tar=$(jq -er .tar <<< "$built") || die "bundle-build named no tar"

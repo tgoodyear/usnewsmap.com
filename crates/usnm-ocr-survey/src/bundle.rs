@@ -500,7 +500,24 @@ pub fn build(opts: &BuildOptions) -> anyhow::Result<Built> {
             .and_then(Value::as_str)
             .map(str::to_string);
         let url = str_field(first, "source_url")?.to_string();
+        // A source whose crops were not cut by `gold.py public-convert` states its own changes
+        // (`source_changes`, the same on every row), so the attribution note stays true.
+        let stated = first.get("source_changes").and_then(Value::as_str);
+        if let Some(s) = stated {
+            ensure!(
+                ships == Ships::Crops
+                    && s.starts_with("Changes: ")
+                    && s.len() <= 1024
+                    && !s.chars().any(char::is_control)
+                    && pairs
+                        .iter()
+                        .all(|p| p.0.get("source_changes").and_then(Value::as_str) == stated),
+                "{}: source_changes must be one `Changes: ` line, the same on every row of a source whose crops ship",
+                input.source
+            );
+        }
         let changes = match ships {
+            Ships::Crops if stated.is_some() => stated.unwrap_or_default(),
             Ships::Crops => "Changes: regions cut from the page images (box in manifest.json), converted to greyscale and re-encoded as JPEG; transcriptions are the dataset's, unchanged.",
             Ships::PageReferences => "Changes: the transcriptions are the dataset's lines for each region, joined with line breaks. No image ships: the client downloads each page image from the Library of Congress and cuts the box itself.",
             Ships::References => "Changes: none. Nothing from this dataset ships except its licence and readme files, unchanged; the client downloads the original archive and reads its images and transcriptions unchanged.",
