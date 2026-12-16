@@ -282,3 +282,54 @@ fn refuses_sources_without_a_policy_or_attribution() {
     let err = bundle::build(&opts(&f, "b")).err().unwrap();
     assert!(format!("{err:#}").contains("source_attribution"), "{err:#}");
 }
+
+/// A source whose crops were cut elsewhere states its own changes, and every one of its crops
+/// ships when `per_source` is at least their number.
+#[test]
+fn a_source_states_its_own_changes() {
+    let f = fixture();
+    let p = f.root.join("newseye/manifest.jsonl");
+    let rows = std::fs::read_to_string(&p).unwrap();
+    let changes = "Changes: two adjacent lines cut as one image, in colour.";
+    let stated = rows.replace(
+        "\"source_dataset\"",
+        &format!("\"source_changes\":\"{changes}\",\"source_dataset\""),
+    );
+    std::fs::write(&p, &stated).unwrap();
+    let mut o = opts(&f, "a");
+    o.per_source = 700;
+    let built = bundle::build(&o).unwrap();
+    let ids: Vec<_> = built
+        .manifest
+        .crops
+        .iter()
+        .filter(|c| c.source == "newseye-bnf")
+        .map(|c| c.crop_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "pub-newseye-bnf-000",
+            "pub-newseye-bnf-001",
+            "pub-newseye-bnf-002",
+            "pub-newseye-bnf-003",
+            "pub-newseye-bnf-004"
+        ]
+    );
+    let note =
+        std::fs::read_to_string(built.dir.join("licenses/newseye-bnf/ATTRIBUTION.txt")).unwrap();
+    assert!(note.ends_with(&format!("{changes}\n")), "{note}");
+    assert!(!note.contains("greyscale"), "{note}");
+
+    // Rows that disagree, and a line that is not a `Changes: ` line, are refused.
+    std::fs::write(&p, stated.replacen("in colour", "in grey", 1)).unwrap();
+    let err = bundle::build(&opts(&f, "b")).err().unwrap();
+    assert!(format!("{err:#}").contains("source_changes"), "{err:#}");
+    let bare = rows.replace(
+        "\"source_dataset\"",
+        "\"source_changes\":\"cut\",\"source_dataset\"",
+    );
+    std::fs::write(&p, bare).unwrap();
+    let err = bundle::build(&opts(&f, "c")).err().unwrap();
+    assert!(format!("{err:#}").contains("source_changes"), "{err:#}");
+}

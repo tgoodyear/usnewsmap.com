@@ -187,6 +187,53 @@ class GoldBundle(unittest.TestCase):
         self.assertIn("lock does not match --version", result.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_v3_is_the_german_set(self):
+        self.lock.write_text('{"bundle_version": 3}\n')
+        result = self.run_script(version="3", campaign="v3-deu")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        fetches = [c for c in calls if c.startswith("gold public-fetch")]
+        self.assertEqual([c.split("--dataset ")[1].split()[0] for c in fetches], ["reichsanzeiger", "nzz"])
+        self.assertIn("--bench v1.0.0", fetches[0])
+        self.assertNotIn("--bench", fetches[1])
+        converts = {c.split("--dataset ")[1].split()[0]: c for c in calls if c.startswith("gold public-convert")}
+        self.assertEqual(sorted(converts), ["nzz", "reichsanzeiger"])
+        self.assertIn("--bench v1.0.0 --bench-subset reichsanzeiger-de/all-700", converts["reichsanzeiger"])
+        self.assertIn("--count 360 --per-page 3", converts["nzz"])
+        [build] = [c for c in calls if c.startswith("survey bundle-build")]
+        for want in ("--version 3", "--seed 457", "--per-source 700", "--source reichsanzeiger=", "--source nzz="):
+            self.assertIn(want, build)
+        self.assertNotIn("--original", build)
+        self.assertNotIn("bln600", build)
+        self.assertTrue((self.share / "gold/build-v3/bundle-v3.lock.json").exists())
+        self.assertEqual((self.share / "gold/v3-deu/bundle.tar").read_text(), self.body)
+
+    def test_v3_offline_cache_needs_only_its_two_sources(self):
+        self.lock.write_text('{"bundle_version": 3}\n')
+        cache = self.root / "sources"
+        (cache / "nzz").mkdir(parents=True)
+        result = self.run_script(version="3", campaign="v3-deu", source_cache=cache)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("source cache is missing reichsanzeiger", result.stderr)
+        (cache / "reichsanzeiger").mkdir()
+        result = self.run_script(version="3", campaign="v3-deu", source_cache=cache)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("public-fetch" in call for call in self.calls()))
+
+    def test_refuses_an_unknown_version(self):
+        result = self.run_script(version="4")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--version must be 1, 2 or 3", result.stderr)
+
+    def test_the_committed_v3_lock_is_the_german_set(self):
+        lock = json.loads((ROOT / "fixtures/ocr-gold/bundle-v3.lock.json").read_text())
+        self.assertEqual(lock["bundle_version"], 3)
+        self.assertEqual(lock["crops_per_source"], {"nzz": 360, "reichsanzeiger": 700})
+        want = [f"pub-nzz-{i:03d}" for i in range(1, 361)]
+        want += [f"pub-reichsanzeiger-lines-{i:03d}" for i in range(1, 701)]
+        self.assertEqual(sorted(lock["crops"]), sorted(want))
+        self.assertEqual(lock["remotes"], [])
+
     def test_offline_cache_never_fetches(self):
         cache = self.root / "sources"
         for ds in ("bln600", "overproof-ca", "newseye-bnf", "newseye-nlf-fi", "newseye-nlf-sv", "nzz"):
