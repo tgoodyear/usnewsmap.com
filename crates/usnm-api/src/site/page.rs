@@ -12,8 +12,8 @@ use chrono::{Datelike, NaiveDate};
 use usnm_core::ids::PageKey;
 use usnm_core::page_id::{PageId, Source};
 
-use super::head::{self, Head};
 use super::escape_html;
+use super::head::{self, Head};
 use crate::refdata::RefData;
 use crate::routes::page_text::PlainText;
 
@@ -178,10 +178,7 @@ mod tests {
     #[test]
     fn line_end_hyphens_join_words() {
         let lines = ["The govern-", "ment met", "", "to-day -- at", "noon"].map(String::from);
-        assert_eq!(
-            running_text(&lines),
-            "The government met to-day -- at noon"
-        );
+        assert_eq!(running_text(&lines), "The government met to-day -- at noon");
     }
 
     #[test]
@@ -198,7 +195,10 @@ mod tests {
             .starts_with("Full text of The Star (Washington, DC), December 3, 1932, page 14: "));
         assert_eq!(
             head.title,
-            format!("The Star (Washington, DC), December 3, 1932, page 14{}", head::SUFFIX)
+            format!(
+                "The Star (Washington, DC), December 3, 1932, page 14{}",
+                head::SUFFIX
+            )
         );
         let short = super::head(&label, "Bank holiday declared");
         assert!(short.description.ends_with(": Bank holiday declared"));
@@ -217,7 +217,10 @@ mod tests {
             iiif: None,
         };
         let html = content(&label, &key, &page, "<b>bold</b> & more");
-        assert!(html.contains("<p>&lt;b&gt;bold&lt;/b&gt; &amp; more</p>"), "{html}");
+        assert!(
+            html.contains("<p>&lt;b&gt;bold&lt;/b&gt; &amp; more</p>"),
+            "{html}"
+        );
         assert!(html.contains("https://www.loc.gov/resource/sn83045462/1932-12-03/ed-1/?sp=14"));
         let long = "word ".repeat(TEXT_BYTES);
         let html = content(&label, &key, &page, long.trim());
