@@ -120,16 +120,6 @@
 #          Blob tokens from the Arc identity through arc-token-shim.py on
 #          loopback, started for the step (it needs python3).
 #
-# Settings come from the environment, with prod's defaults: USNM_LAKE
-# (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
-# (the usnm-ingest binary), USNM_QUICKWIT_BIN. USNM_CURATED (required for
-# every step but ready) is the local copy of curated, an absolute directory:
-# releases never read curated from the lake, whose egress is billed, and an
-# unset value or a URL stops the step. The copy must keep each blob's
-# last-modified time as its file's (`azcopy copy --preserve-last-modified-time`):
-# a finish lists curated as of the run's start by those times. Azure access is
-# the host's Arc identity: usnm must be in the himds group.
-#
 # Writer cluster (optional; docs/operations/rebuild-and-index-storage.md,
 # "Writer cluster"). With USNM_WRITER_CLUSTER_URL set to the REST URL of a
 # Quickwit cluster that is already running (http://indexer-1:7280), release
@@ -141,6 +131,16 @@
 # separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
 # USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
 # report) are passed on as set. Unset, nothing changes.
+#
+# Settings come from the environment, with prod's defaults: USNM_LAKE
+# (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
+# (the usnm-ingest binary), USNM_QUICKWIT_BIN. USNM_CURATED (required for
+# every step but ready) is the local copy of curated, an absolute directory:
+# releases never read curated from the lake, whose egress is billed, and an
+# unset value or a URL stops the step. The copy must keep each blob's
+# last-modified time as its file's (`azcopy copy --preserve-last-modified-time`):
+# a finish lists curated as of the run's start by those times. Azure access is
+# the host's Arc identity: usnm must be in the himds group.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
