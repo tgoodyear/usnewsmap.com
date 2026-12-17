@@ -1010,7 +1010,12 @@ async fn cache_control(req: Request, next: Next) -> Response {
 }
 
 /// Only admitted example pages are indexable; parameter variants are not.
+/// `/page/<doc_id>` views are not indexed either: the scan and its text
+/// belong to the source library, and the shell's head is the home page's.
 fn noindex(uri: &Uri, sitemap: &sitemap::Service) -> bool {
+    if page_doc_id(uri.path()) {
+        return true;
+    }
     if let Some(example) = examples::for_path(uri.path()) {
         return !sitemap.contains(&examples::path(example))
             || uri.query().is_some_and(|q| !q.is_empty());
@@ -1402,6 +1407,8 @@ mod tests {
             "/status",
             "/status/?x=1",
             "/search/not-a-curated-search",
+            "/page/sn83045462_1932-12-03_ed-1_seq-14",
+            "/page/sn83045462_1932-12-03_ed-1_seq-14?viewer=https://www.loc.gov/x",
         ];
         for uri in yes {
             assert!(
