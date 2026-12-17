@@ -228,6 +228,34 @@ async fn behind_a_local_cloudflared_clients_are_told_apart_by_cf_connecting_ip()
     );
 }
 
+#[tokio::test]
+async fn page_views_count_against_the_rate_limit() {
+    let mut cfg = config();
+    cfg.rate_limit = Some(usnm_api::config::RateLimit {
+        per_minute: 1.try_into().unwrap(),
+        burst: 1.try_into().unwrap(),
+    });
+    cfg.site_dir = Some(site_dir("page-limit"));
+    let s = Arc::new(AppState::new(
+        cfg,
+        Arc::new(fixture_backend()),
+        refdata().await,
+    ));
+    let page = "/page/sn99000001_1896-05-04_ed-1_seq-1";
+    assert_ne!(
+        get_from(&s, page, "203.0.113.7").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let (status, headers) = get_from(&s, page, "203.0.113.7").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key(header::RETRY_AFTER));
+    // The site's other pages aren't counted.
+    assert_eq!(
+        get_from(&s, "/privacy", "203.0.113.7").await.0,
+        StatusCode::OK
+    );
+}
+
 /// A built site: an index, a hashed asset with a precompressed copy, a favicon.
 /// Each test names its own, since tests run in parallel.
 fn site_dir(name: &str) -> PathBuf {

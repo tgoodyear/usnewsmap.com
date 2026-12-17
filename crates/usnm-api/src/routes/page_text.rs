@@ -464,8 +464,11 @@ pub async fn page_words(
     request_headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let r = resolve(&state, &raw, uri.query().unwrap_or("")).await?;
-    let provenance = r.provenance();
-    let etag = r.etag.clone();
+    let etag = words_etag(&r.etag);
+    let provenance = Provenance {
+        etag: etag.clone(),
+        ..r.provenance()
+    };
     // Built, or found in the cache, before a 304: a file the checks refuse
     // is its 404 or 422 whatever the request's condition.
     let body = words_body(&state, r).await?;
@@ -512,6 +515,16 @@ pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<Pl
         kind: words["source"]["kind"].as_str().unwrap_or("loc").to_owned(),
         batch,
     })
+}
+
+/// The words response's validator: the file's, marked with the response's
+/// format revision, so a change in what the response holds (2: the line-end
+/// `hyphen`) makes a client's copy stale though the file is the same.
+const WORDS_FORMAT: u32 = 2;
+
+fn words_etag(file_etag: &str) -> String {
+    let inner = file_etag.trim_matches('"');
+    format!("\"w{WORDS_FORMAT}.{inner}\"")
 }
 
 /// One line of a words response as text. ALTO keeps a line-end hyphen apart

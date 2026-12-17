@@ -955,6 +955,17 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
         } else if matches!(path, "/" | "/index.html") {
             body = insert_content(body, &search_links(&state.sitemap));
         } else if let Some(doc) = page_doc_id_of(path) {
+            // The view reads the store as `/v1/pages/{id}/words` does, so it
+            // counts against the same per-client budget.
+            if let Some(limiter) = &state.limiter {
+                let peer = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .map(|c| c.0.ip());
+                if let Err(wait) = limiter.check(req.headers(), peer) {
+                    return ApiError::RateLimited(wait).into_response();
+                }
+            }
             match page_view(&state, &doc, body).await {
                 Ok((page_body, indexable)) => {
                     body = page_body;

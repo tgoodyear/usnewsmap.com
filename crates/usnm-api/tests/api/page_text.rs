@@ -103,7 +103,7 @@ async fn our_reading_is_served_as_words_with_boxes_in_image_pixels() {
     );
     assert_eq!(
         header_str(&headers, header::ETAG),
-        format!("\"node1.{STAMP}.{VERSION}\"")
+        format!("\"w2.node1.{STAMP}.{VERSION}\"")
     );
     assert_eq!(header_of(&headers, "x-usnm-release"), VERSION);
     assert_eq!(header_of(&headers, "x-usnm-source"), "ours");
@@ -356,9 +356,19 @@ async fn pages_without_a_reading_of_ours_are_404_and_bad_ids_400() {
 #[tokio::test]
 async fn the_etag_answers_a_conditional_request_with_a_304() {
     let s = layout_state().await;
-    let etag = format!("\"node1.{STAMP}.{VERSION}\"");
-    for route in ["alto?source=ours", "words?source=ours"] {
-        let (status, headers, body) = bytes(&s, &uri(LAYOUT_DOC, route), Some(&etag)).await;
+    let file = format!("\"node1.{STAMP}.{VERSION}\"");
+    // The words response's validator carries its format revision, so a copy
+    // from before a format change is stale though the file is the same.
+    let words = format!("\"w2.node1.{STAMP}.{VERSION}\"");
+    for (route, etag, old) in [
+        ("alto?source=ours", &file, None),
+        ("words?source=ours", &words, Some(&file)),
+    ] {
+        if let Some(old) = old {
+            let (status, ..) = bytes(&s, &uri(LAYOUT_DOC, route), Some(old)).await;
+            assert_eq!(status, StatusCode::OK, "{route} with the file's validator");
+        }
+        let (status, headers, body) = bytes(&s, &uri(LAYOUT_DOC, route), Some(etag)).await;
         assert_eq!(status, StatusCode::NOT_MODIFIED, "{route}");
         assert!(body.is_empty());
         assert_eq!(header_str(&headers, header::ETAG), etag);
@@ -490,8 +500,12 @@ async fn locs_alto_is_served_from_the_packs_byte_for_byte_and_labelled() {
         let etag = header_str(&headers, header::ETAG).to_owned();
         assert!(etag.starts_with("\"loc.batch_fixture_ver01."), "{etag}");
         assert!(etag.ends_with(&format!(".{VERSION}\"")), "{etag}");
-        for route in ["alto?source=loc", "words?source=loc"] {
-            let (status, headers, body) = bytes(&s, &uri(&doc, route), Some(&etag)).await;
+        let words_etag = format!("\"w2.{}", &etag[1..]);
+        for (route, etag) in [
+            ("alto?source=loc", &etag),
+            ("words?source=loc", &words_etag),
+        ] {
+            let (status, headers, body) = bytes(&s, &uri(&doc, route), Some(etag)).await;
             assert_eq!(status, StatusCode::NOT_MODIFIED, "{route}");
             assert!(body.is_empty());
             assert_eq!(header_of(&headers, "x-usnm-source"), "loc");
