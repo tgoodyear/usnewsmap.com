@@ -129,10 +129,22 @@
 # last-modified time as its file's (`azcopy copy --preserve-last-modified-time`):
 # a finish lists curated as of the run's start by those times. Azure access is
 # the host's Arc identity: usnm must be in the himds group.
+#
+# Writer cluster (optional; docs/operations/rebuild-and-index-storage.md,
+# "Writer cluster"). With USNM_WRITER_CLUSTER_URL set to the REST URL of a
+# Quickwit cluster that is already running (http://indexer-1:7280), release
+# and finish write through it: they start and restart no Quickwit, need no
+# USNM_QUICKWIT_BIN, and wait for the cluster's merges before the exact
+# count. The cluster's nodes must have file://DIR/qw as their metastore and
+# index root, with DIR at the same path on each of them and here, since
+# publish reads DIR/qw. USNM_WRITER_CLUSTER_NODES (every indexer's REST URL,
+# separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
+# USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
+# report) are passed on as set. Unset, nothing changes.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,131s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,143s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -314,9 +326,25 @@ esac
 SETTINGS=(--full --stage-index-storage
   --american-stories --ja-latin --ocr-local
   --partition-decade --single-text-field --page-language --split-docs "$SPLIT_DOCS"
-  ${HOLDS[@]+"${HOLDS[@]}"}
-  --quickwit-bin "$QUICKWIT"
-  --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")
+  ${HOLDS[@]+"${HOLDS[@]}"})
+# The writer: a Quickwit the step runs on DIR/qw, or a cluster that is
+# running already (USNM_WRITER_CLUSTER_URL), whose nodes have DIR/qw as
+# their metastore and index root. usnm-ingest reads the cluster's other
+# settings from the environment; the settings of a writer it would run are
+# kept from it then.
+CLUSTER=${USNM_WRITER_CLUSTER_URL:-}
+if [ -n "$CLUSTER" ]; then
+  SETTINGS+=(--writer-cluster-url "$CLUSTER" --quickwit-index-root "file://$RUN/qw")
+  WRITER_ENV=(-u USNM_QUICKWIT_BIN -u USNM_QUICKWIT_URL -u USNM_QUICKWIT_METASTORE -u USNM_INDEX_DIR
+    "${WRITER_ENV[@]}")
+else
+  SETTINGS+=(--quickwit-bin "$QUICKWIT"
+    --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")
+fi
+# A release or a finish needs a writer: the binary, unless a cluster writes.
+need_writer() {
+  [ -n "$CLUSTER" ] || [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+}
 
 case "$STEP" in
   mirror)
@@ -443,7 +471,7 @@ case "$STEP" in
       held=$(held_served "$RUN/state.json" "$(serving)")
       [ -z "$held" ] || die "$RUN/state.json holds a curation the release would leave out for served batches ($(cut -f2 <<< "$held" | paste -s -d ' ')): run --step seed first, which puts back the curation they are served from"
     fi
-    [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+    need_writer
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
     mkdir -p "$RUN/work" "$RUN/wal" "$RUN/qw"
     env "${WRITER_ENV[@]}" USNM_MERGE_TIMEOUT_SECS="$MERGE_TIMEOUT" \
@@ -452,7 +480,7 @@ case "$STEP" in
     ;;
   finish)
     [ -n "$VERSION" ] || die "--step finish needs --index-version (the stopped run's)"
-    [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+    need_writer
     [ -s "$RUN/release.log" ] || die "no $RUN/release.log: the finish checks itself against the run's log"
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
     env "${WRITER_ENV[@]}" \

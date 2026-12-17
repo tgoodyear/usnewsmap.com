@@ -245,6 +245,10 @@ async fn release_locked(
         ..MergeWait::default()
     };
     let ingest = IngestApi::from_env()?;
+    if let Some(cluster) = writer_cluster(t)? {
+        let mut sink = cluster_sink(cli, t, cluster, wait, ingest)?;
+        return r.run_reporting(&mut sink, lease, report).await;
+    }
     let mut sink: Box<dyn IndexSink> = match (&t.index_dir, &t.quickwit_url, &t.quickwit_bin) {
         (Some(dir), None, None) => Box::new(JsonlSink::new(dir)),
         (None, Some(_), None) if ingest == IngestApi::V1 => bail!(
@@ -315,6 +319,7 @@ async fn release_finish(
     report: &Reporter,
 ) -> anyhow::Result<Option<Published>> {
     use usnm_ingest::finish::{AsOf, Resume};
+    let cluster = writer_cluster(t)?;
     if t.quickwit_url.is_some() {
         bail!("release-finish runs its own writer on the run's data: use --quickwit-bin");
     }
@@ -356,6 +361,10 @@ async fn release_finish(
             report: report.clone(),
             ..MergeWait::default()
         };
+        if let Some(cluster) = cluster {
+            let mut sink = cluster_sink(cli, t, cluster, wait, IngestApi::from_env()?)?;
+            return r.finish(&mut sink, &lease, report, &resume).await;
+        }
         match (&t.index_dir, &t.quickwit_bin) {
             (Some(dir), None) => {
                 let mut sink = JsonlSink::new(dir);
@@ -396,6 +405,68 @@ async fn release_finish(
         tracing::info!(version = %p.index_version, docs = p.docs, pages = p.pages, full = p.full, "released");
     }
     Ok(published)
+}
+
+/// The writer cluster to write through, when `--writer-cluster-url`
+/// (`USNM_WRITER_CLUSTER_URL`) is set: it is a target of its own, so none of
+/// the others may be set with it.
+fn writer_cluster(t: &IndexTarget) -> anyhow::Result<Option<merges::ClusterWriter>> {
+    let Some(cluster) = merges::ClusterWriter::from_env(t.writer_cluster_url.as_deref())? else {
+        return Ok(None);
+    };
+    let others: Vec<&str> = [
+        (t.index_dir.is_some(), "--index-dir (USNM_INDEX_DIR)"),
+        (
+            t.quickwit_url.is_some(),
+            "--quickwit-url (USNM_QUICKWIT_URL)",
+        ),
+        (
+            t.quickwit_bin.is_some(),
+            "--quickwit-bin (USNM_QUICKWIT_BIN)",
+        ),
+        (
+            t.quickwit_metastore.is_some(),
+            "--quickwit-metastore (USNM_QUICKWIT_METASTORE)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect();
+    if !others.is_empty() {
+        bail!(
+            "--writer-cluster-url ({}) writes through a cluster this command doesn't run: \
+             unset {} (the cluster's nodes have their own metastore setting)",
+            merges::cluster::URL_VAR,
+            others.join(", ")
+        );
+    }
+    root(t)?;
+    Ok(Some(cluster))
+}
+
+/// The sink of a release or a finish on a writer cluster: the scratch
+/// directory checked as for a writer node (the decade files still go
+/// there), and no node started.
+fn cluster_sink(
+    cli: &Stores,
+    t: &IndexTarget,
+    cluster: merges::ClusterWriter,
+    wait: MergeWait,
+    ingest: IngestApi,
+) -> anyhow::Result<QuickwitSink> {
+    let dir = cli.work_dir.join("quickwit");
+    std::fs::create_dir_all(&dir)?;
+    remove_stale_spill(&dir)?;
+    check_free_disk(&dir, t.min_free_gib)?;
+    let kafka = usnm_ingest::kafka::Kafka::from_env()?;
+    ingest.check_kafka(kafka.is_some())?;
+    cluster.log();
+    tracing::info!(api = ingest.name(), "writer ingest api");
+    Ok(QuickwitSink::new(&cluster.url, root(t)?)?
+        .cluster(cluster, &dir)
+        .merges(wait)
+        .ingest(ingest)
+        .kafka(kafka))
 }
 
 /// Remove the decade files (`decade_order::SPILL_DIR`) a release that
@@ -568,6 +639,47 @@ mod tests {
     use super::*;
     use crate::Command;
     use clap::Parser;
+
+    #[test]
+    fn a_writer_cluster_is_a_target_of_its_own() {
+        let target = |url: Option<&str>| IndexTarget {
+            writer_cluster_url: url.map(str::to_owned),
+            quickwit_index_root: Some("file:///data/release/qw".into()),
+            ..IndexTarget::default()
+        };
+        assert!(writer_cluster(&target(None)).unwrap().is_none());
+        let c = writer_cluster(&target(Some("http://indexer-1:7280")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.url, "http://indexer-1:7280");
+
+        // Not with a writer the command would run, or another target.
+        let mut t = target(Some("http://indexer-1:7280"));
+        t.quickwit_bin = Some("/usr/local/bin/quickwit".into());
+        t.quickwit_metastore = Some("file:///data/release/qw".into());
+        let err = writer_cluster(&t).unwrap_err().to_string();
+        assert!(err.contains("--quickwit-bin"), "{err}");
+        assert!(err.contains("--quickwit-metastore"), "{err}");
+        // And it needs to know where the cluster creates indexes.
+        let mut t = target(Some("http://indexer-1:7280"));
+        t.quickwit_index_root = None;
+        let err = writer_cluster(&t).unwrap_err().to_string();
+        assert!(err.contains("--quickwit-index-root"), "{err}");
+        assert!(writer_cluster(&target(Some("indexer-1"))).is_err());
+
+        // The commands take it as a named option.
+        let cli = Cli::try_parse_from([
+            "usnm-ingest",
+            "--curated",
+            "c",
+            "--reference",
+            "r",
+            "release",
+            "--writer-cluster-url",
+            "http://indexer-1:7280",
+        ]);
+        assert!(cli.is_ok(), "{:?}", cli.err().map(|e| e.to_string()));
+    }
 
     #[test]
     fn a_writer_needs_its_scratch_disk() {

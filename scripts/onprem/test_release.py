@@ -115,6 +115,58 @@ class DbHolds(ReleaseScript):
         self.assertIn("--expect-revoked: a number", p.stderr)
 
 
+class WriterCluster(ReleaseScript):
+    """With USNM_WRITER_CLUSTER_URL, release and finish write through a running cluster: no
+    Quickwit binary is needed or named."""
+
+    URL = "http://indexer-1:7280"
+
+    def test_the_default_runs_its_own_writer(self):
+        p = self.release("--step", "release", "--no-db-holds", USNM_QUICKWIT_BIN="/nonexistent/quickwit")
+        self.assertEqual((p.returncode, "no quickwit at" in p.stderr), (1, True), p.stderr)
+        quickwit = os.path.join(self.dir, "quickwit")
+        with open(quickwit, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(quickwit, 0o755)
+        p = self.release("--step", "release", "--no-db-holds", USNM_QUICKWIT_BIN=quickwit)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        root = "file://%s/qw" % self.run_dir
+        self.assertEqual(
+            args[args.index("--quickwit-bin"):],
+            ["--quickwit-bin", quickwit, "--quickwit-metastore", root, "--quickwit-index-root", root],
+        )
+        self.assertNotIn("--writer-cluster-url", args)
+
+    def test_a_release_on_a_cluster_names_no_writer_of_its_own(self):
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=self.URL, USNM_QUICKWIT_BIN="/nonexistent/quickwit",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        self.assertEqual(
+            args[args.index("--writer-cluster-url"):],
+            ["--writer-cluster-url", self.URL, "--quickwit-index-root", "file://%s/qw" % self.run_dir],
+        )
+        self.assertNotIn("--quickwit-bin", args)
+        self.assertNotIn("--quickwit-metastore", args)
+
+    def test_a_finish_on_a_cluster_needs_no_binary_either(self):
+        os.makedirs(self.run_dir)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        p = self.release(
+            "--step", "finish", "--index-version", VERSION, "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=self.URL, USNM_QUICKWIT_BIN="/nonexistent/quickwit",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        self.assertIn("release-finish", args)
+        self.assertEqual(args[args.index("--writer-cluster-url") + 1], self.URL)
+        self.assertNotIn("--quickwit-bin", args)
+
+
 class PublishAndRestore(ReleaseScript):
     def test_publish_passes_no_restore(self):
         self.stage()

@@ -195,6 +195,41 @@ impl Kafka {
         Ok(true)
     }
 
+    /// Each partition's oldest held record and its end in `index_id`'s
+    /// topic, for a wait that sends nothing ([`Watch::reach`]). `None` when
+    /// the topic is gone.
+    pub async fn ends(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        let topic = Self::topic(index_id);
+        let client = self.client().await?;
+        let exists = client
+            .list_topics()
+            .await
+            .context("listing Kafka topics")?
+            .iter()
+            .any(|t| t.name == topic);
+        if !exists {
+            return Ok(None);
+        }
+        let (mut earliest, mut ends) = (Vec::new(), Vec::new());
+        for p in 0..self.partitions {
+            let pc = client
+                .partition_client(topic.clone(), p, UnknownTopicHandling::Retry)
+                .await
+                .with_context(|| format!("Kafka partition {p} of {topic}"))?;
+            for (at, out) in [
+                (OffsetAt::Earliest, &mut earliest),
+                (OffsetAt::Latest, &mut ends),
+            ] {
+                out.push(
+                    pc.get_offset(at)
+                        .await
+                        .with_context(|| format!("Kafka partition {p} of {topic}: its offsets"))?,
+                );
+            }
+        }
+        Ok(Some((earliest, ends)))
+    }
+
     /// The index's Kafka source, as Quickwit takes it: one pipeline per
     /// partition, from the start of the topic, with consumer timeouts long
     /// enough to outlast a broker stalled on a busy disk (45 s in run e,
@@ -315,6 +350,9 @@ pub struct Watch {
     /// The index's metadata on the writer node.
     url: String,
     restart: Option<Arc<dyn Restart>>,
+    /// The writer is a cluster the release doesn't run (and can't restart):
+    /// a stall's error says so.
+    external: bool,
     max_lag: i64,
     stall: Duration,
     /// After a restart, how long the new writer gets to show progress: it
@@ -399,6 +437,7 @@ impl Watch {
             http,
             url: format!("{}/api/v1/indexes/{index}", base.trim_end_matches('/')),
             restart,
+            external: false,
             max_lag,
             stall,
             restart_grace,
@@ -412,6 +451,26 @@ impl Watch {
             awaiting: std::collections::BTreeSet::new(),
             waiting: false,
         }
+    }
+
+    /// The writer is a cluster this release doesn't run
+    /// (`USNM_WRITER_CLUSTER_URL`): a stalled source is never restarted, and
+    /// its error says where to look.
+    pub fn external(mut self) -> Self {
+        self.restart = None;
+        self.external = true;
+        self
+    }
+
+    /// Wait until the index holds every record up to `ends` (each
+    /// partition's end), under the same rules as a producer's wait: for a
+    /// finish that sends nothing more. `earliest` is each partition's oldest
+    /// held record.
+    pub async fn reach(&mut self, ends: &[i64], earliest: &[i64]) -> anyhow::Result<()> {
+        while !self.check(ends, earliest, 0, None).await? {
+            tokio::time::sleep(self.poll).await;
+        }
+        Ok(())
     }
 
     fn due(&self) -> bool {
@@ -553,6 +612,12 @@ impl Watch {
                     let now = Instant::now();
                     self.moved.iter_mut().for_each(|m| *m = now);
                 }
+                _ if self.external => bail!(
+                    "indexing from Kafka stalled on the writer cluster: partitions {stalled:?} \
+                     haven't moved for {secs} s with {lag} records waiting. The release doesn't \
+                     run the cluster's nodes and restarts none: check its indexers and the \
+                     Kafka source, then finish the release (release-finish)"
+                ),
                 _ => bail!(
                     "indexing from Kafka stalled: partitions {stalled:?} haven't moved for \
                      {secs} s with {lag} records waiting (writer restarts: {})",
@@ -989,6 +1054,47 @@ mod tests {
             .to_string();
         assert!(err.contains("stalled"), "{err}");
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A writer cluster's stalled source fails the release without a
+    /// restart, whatever restart the watch was given.
+    #[tokio::test]
+    async fn a_stalled_cluster_fails_without_a_restart() {
+        let cp = Arc::new(std::sync::Mutex::new(vec![99, -1]));
+        let base = checkpoint_node(Arc::clone(&cp)).await;
+        let restarts = Arc::new(Counted::default());
+        let mut w = watch(&base, Arc::clone(&restarts), 50).external();
+        let err = keep_up(&mut w, &[1_000, 1_000], &[0, 0])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stalled on the writer cluster"), "{err}");
+        assert!(err.contains("restarts none"), "{err}");
+        assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A finish waits until the checkpoint is at the last record of every
+    /// partition, not merely close.
+    #[tokio::test]
+    async fn reach_waits_for_the_last_record_of_every_partition() {
+        let cp = Arc::new(std::sync::Mutex::new(vec![999, 989]));
+        let base = checkpoint_node(Arc::clone(&cp)).await;
+        let restarts = Arc::new(Counted::default());
+        let mut w = watch(&base, Arc::clone(&restarts), 50).external();
+        let mover = {
+            let cp = Arc::clone(&cp);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                cp.lock().unwrap()[1] = 999;
+            })
+        };
+        let started = Instant::now();
+        w.reach(&[1_000, 1_000], &[0, 0]).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        mover.await.unwrap();
+        // An empty partition has nothing to wait for.
+        let mut w = watch(&base, restarts, 50).external();
+        w.reach(&[1_000, 1_000, 0], &[0, 0, 0]).await.unwrap();
     }
 
     #[tokio::test]
