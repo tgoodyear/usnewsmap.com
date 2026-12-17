@@ -60,6 +60,9 @@ const DEFAULT_MAX_LAG: i64 = 1_000_000;
 /// pipelines commit every `commit_timeout_secs` (30 s), so a quarter of an
 /// hour without one is a stall.
 const DEFAULT_STALL_SECS: u64 = 900;
+/// How long reading a topic's ends may take ([`Kafka::ends`]): a handful of
+/// requests to brokers that answer.
+const ENDS_TIMEOUT: Duration = Duration::from_secs(120);
 /// Writer restarts for stalls in one release: each needs progress after the
 /// one before.
 const MAX_RESTARTS: u32 = 3;
@@ -197,8 +200,33 @@ impl Kafka {
 
     /// Each partition's oldest held record and its end in `index_id`'s
     /// topic, for a wait that sends nothing ([`Watch::reach`]). `None` when
-    /// the topic is gone.
+    /// the topic is gone. The whole lookup (connecting, the topic list and
+    /// every partition's offsets) has [`ENDS_TIMEOUT`]: the client retries
+    /// a broker that is down, or a partition the topic doesn't have, with
+    /// no deadline of its own, and nothing else times this wait.
     pub async fn ends(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        self.ends_within(index_id, ENDS_TIMEOUT).await
+    }
+
+    async fn ends_within(
+        &self,
+        index_id: &str,
+        limit: Duration,
+    ) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        match tokio::time::timeout(limit, self.ends_unbounded(index_id)).await {
+            Ok(ends) => ends,
+            Err(_) => bail!(
+                "reading the ends of Kafka topic {} from {} took over {} s: check the brokers, \
+                 and that {PARTITIONS_VAR} ({}) is the topic's partition count",
+                Self::topic(index_id),
+                self.bootstrap,
+                limit.as_secs(),
+                self.partitions
+            ),
+        }
+    }
+
+    async fn ends_unbounded(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
         let topic = Self::topic(index_id);
         let client = self.client().await?;
         let exists = client
@@ -616,7 +644,10 @@ impl Watch {
                     "indexing from Kafka stalled on the writer cluster: partitions {stalled:?} \
                      haven't moved for {secs} s with {lag} records waiting. The release doesn't \
                      run the cluster's nodes and restarts none: check its indexers and the \
-                     Kafka source, then finish the release (release-finish)"
+                     Kafka source. A release that stalls while it sends or drains has not \
+                     reached its merge wait (no `release merges` line in its log), and \
+                     release-finish refuses it: release again in a new run directory. Only a \
+                     run that reached its merge wait can be finished (release-finish)"
                 ),
                 _ => bail!(
                     "indexing from Kafka stalled: partitions {stalled:?} haven't moved for \
@@ -1070,6 +1101,11 @@ mod tests {
             .to_string();
         assert!(err.contains("stalled on the writer cluster"), "{err}");
         assert!(err.contains("restarts none"), "{err}");
+        // A stall before the merge wait can't be finished: the error says so.
+        assert!(
+            err.contains("release again in a new run directory"),
+            "{err}"
+        );
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -1228,6 +1264,27 @@ mod tests {
             err.contains("partition 0") && err.contains("expired"),
             "{err}"
         );
+    }
+
+    /// A broker that accepts and never answers doesn't hold a finish (and
+    /// its writer lease) forever: the lookup of a topic's ends is bounded.
+    #[tokio::test]
+    async fn reading_a_topics_ends_is_bounded() {
+        // Accepts connections (the listen queue) and never reads.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Kafka {
+            bootstrap: silent.local_addr().unwrap().to_string(),
+            partitions: 2,
+        };
+        let started = Instant::now();
+        let err = k
+            .ends_within("idx", Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(err.contains("reading the ends of Kafka topic"), "{err}");
+        assert!(err.contains(PARTITIONS_VAR), "{err}");
     }
 
     #[test]

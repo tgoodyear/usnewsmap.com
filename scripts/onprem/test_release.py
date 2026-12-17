@@ -353,10 +353,11 @@ class Ready(ReleaseScript):
 
 # A stand-in for `usnm-ingest prune`: logs one JSON line, as the real one does, then prints the
 # report in $STUB_REPORT; every call's arguments are appended to "$STUB_ARGS", one call per line,
-# and $QW_AZURE_STORAGE_ACCOUNT is recorded.
+# and $QW_AZURE_STORAGE_ACCOUNT and any writer cluster URL are recorded.
 STUB_PRUNE = """#!/bin/sh
 printf '%s\\n' "$*" >> "$STUB_ARGS"
 printf '%s\\n' "$QW_AZURE_STORAGE_ACCOUNT" >> "$STUB_ARGS.account"
+printf '%s\\n' "${USNM_WRITER_CLUSTER_URL-unset}" >> "$STUB_ARGS.cluster"
 # Start "Quickwit" as the real one does, through --quickwit-bin.
 while [ $# -gt 0 ]; do
   if [ "$1" = --quickwit-bin ]; then "$2" run --config x; break; fi
@@ -479,6 +480,17 @@ class Prune(Ready):
         with open(self.args_file + ".account") as f:
             self.assertEqual(f.read(), "accountexample\n")
         self.assertTrue(os.path.exists(os.path.join(self.run_dir, "prune-dry-run.log")))
+
+    def test_a_writer_cluster_in_the_environment_is_kept_from_prune(self):
+        # usnm-ingest prune refuses a writer cluster; the step runs its own Quickwit.
+        p = self.prune("--delete", USNM_WRITER_CLUSTER_URL="http://indexer-1:7280")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertNotIn("--writer-cluster-url", call)
+        with open(self.args_file + ".cluster") as f:
+            self.assertEqual(f.read(), "unset\nunset\n")
 
     def test_quickwit_gets_blob_tokens_from_the_arc_identity(self):
         p = self.prune()

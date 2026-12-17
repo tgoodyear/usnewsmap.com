@@ -55,6 +55,7 @@ pub(super) struct IndexTarget {
     /// release runs: nothing starts or restarts a Quickwit process. Needs
     /// --quickwit-index-root; `USNM_WRITER_CLUSTER_NODES`, `_QUIET_SECS` and
     /// `_MAX_SPLITS` tune it (docs/operations/rebuild-and-index-storage.md).
+    /// For a release or a finish only: `prune` refuses it.
     #[arg(long, env = "USNM_WRITER_CLUSTER_URL")]
     pub writer_cluster_url: Option<String>,
     /// Metastore URI for the writer node (`azure://qw-index` in Azure).

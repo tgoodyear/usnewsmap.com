@@ -264,7 +264,7 @@ async fn release_locked(
             let dir = cli.work_dir.join("quickwit");
             std::fs::create_dir_all(&dir)?;
             remove_stale_spill(&dir)?;
-            check_free_disk(&dir, t.min_free_gib)?;
+            check_free_disk(&dir, t.min_free_gib, StaleData::Removed)?;
             // Before the writer starts: Kafka needs the v1 ingest API.
             let kafka = usnm_ingest::kafka::Kafka::from_env()?;
             ingest.check_kafka(kafka.is_some())?;
@@ -379,7 +379,7 @@ async fn release_finish(
                 let dir = cli.work_dir.join("quickwit");
                 std::fs::create_dir_all(&dir)?;
                 remove_stale_spill(&dir)?;
-                check_free_disk(&dir, t.min_free_gib)?;
+                check_free_disk(&dir, t.min_free_gib, StaleData::Removed)?;
                 let kafka = usnm_ingest::kafka::Kafka::from_env()?;
                 ingest.check_kafka(kafka.is_some())?;
                 let n =
@@ -457,7 +457,8 @@ fn cluster_sink(
     let dir = cli.work_dir.join("quickwit");
     std::fs::create_dir_all(&dir)?;
     remove_stale_spill(&dir)?;
-    check_free_disk(&dir, t.min_free_gib)?;
+    // Nothing here removes `qwdata`: a cluster's nodes keep their own data.
+    check_free_disk(&dir, t.min_free_gib, StaleData::Stays)?;
     let kafka = usnm_ingest::kafka::Kafka::from_env()?;
     ingest.check_kafka(kafka.is_some())?;
     cluster.log();
@@ -482,16 +483,29 @@ fn remove_stale_spill(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a previous writer's data in the scratch directory (`qwdata`) is
+/// removed before anything is indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleData {
+    /// A writer node the command starts: its data directory is emptied first.
+    Removed,
+    /// A writer cluster: the command starts no node and removes nothing.
+    Stays,
+}
+
 /// Fail before indexing anything if `dir` has less than `min_gib` free. A
-/// previous writer's data in `dir/qwdata` is about to be removed, so it
-/// counts as free.
-fn check_free_disk(dir: &std::path::Path, min_gib: u64) -> anyhow::Result<()> {
+/// previous writer's data in `dir/qwdata` counts as free when it is about to
+/// be removed (`stale`), and only then.
+fn check_free_disk(dir: &std::path::Path, min_gib: u64, stale: StaleData) -> anyhow::Result<()> {
     if min_gib == 0 {
         return Ok(());
     }
     let free = usnm_ingest::progress::disk_free(dir)
         .with_context(|| format!("reading the free space of {}", dir.display()))?;
-    let stale = dir_size(&dir.join("qwdata"));
+    let stale = match stale {
+        StaleData::Removed => dir_size(&dir.join("qwdata")),
+        StaleData::Stays => 0,
+    };
     let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
     if free.saturating_add(stale) < min_gib.saturating_mul(1 << 30) {
         bail!(
@@ -684,13 +698,15 @@ mod tests {
     #[test]
     fn a_writer_needs_its_scratch_disk() {
         let dir = tempfile::tempdir().unwrap();
-        check_free_disk(dir.path(), 0).unwrap();
-        check_free_disk(dir.path(), 1).unwrap();
-        // More than any test machine has: the volume isn't mounted.
-        let err = check_free_disk(dir.path(), 1 << 30)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("scratch volume"), "{err}");
+        for stale in [StaleData::Removed, StaleData::Stays] {
+            check_free_disk(dir.path(), 0, stale).unwrap();
+            check_free_disk(dir.path(), 1, stale).unwrap();
+            // More than any test machine has: the volume isn't mounted.
+            let err = check_free_disk(dir.path(), 1 << 30, stale)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("scratch volume"), "{err}");
+        }
     }
 
     #[test]

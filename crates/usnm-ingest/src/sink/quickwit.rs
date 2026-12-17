@@ -75,6 +75,13 @@ fn title_fields_of(v: &Value) -> anyhow::Result<TitleFieldsByLccn> {
 /// The range aggregation of `day` that cuts a title's days into its periods
 /// at `cuts` (`crate::catalog::Title::period_cuts`): one range from the start
 /// to the first cut, one between each two cuts, one from the last cut on.
+/// Whether a finish on a writer cluster has a Kafka checkpoint to wait for
+/// in the index it took up, given the index's `sources`: not when the
+/// stopped release had deleted the source already (its topic may be left).
+fn checkpoint_to_wait_for(sources: &[String]) -> bool {
+    sources.iter().any(|s| s == "kafka")
+}
+
 fn period_ranges(cuts: &[u32]) -> Value {
     let mut ranges = vec![serde_json::json!({"to": cuts[0]})];
     ranges.extend(
@@ -611,6 +618,25 @@ impl QuickwitSink {
         Ok(())
     }
 
+    /// Delete `id`'s Kafka source and its topic, once the index holds every
+    /// record. A stopped release's may be gone already (`attach`).
+    async fn delete_kafka(&mut self, id: &str) -> anyhow::Result<()> {
+        if self.resumed {
+            self.delete_source_if_exists(id, "kafka").await?;
+        } else {
+            self.delete_source(id, "kafka").await?;
+        }
+        self.kafka_index = None;
+        if let Some(k) = &self.kafka {
+            if self.resumed {
+                k.delete_topic_if_exists(id).await?;
+            } else {
+                k.delete_topic(id).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// [`QuickwitSink::delete_source`], for a source that may be gone.
     async fn delete_source_if_exists(&self, index_id: &str, source_id: &str) -> anyhow::Result<()> {
         if self
@@ -760,7 +786,26 @@ impl IndexSink for QuickwitSink {
         // A writer cluster: first the source's checkpoint at the last record
         // of every partition. A release's producer waited for that already
         // (`Producer::drain`); a finish sends nothing, so it waits here.
-        if let (true, Some(_), Some(k)) = (via_kafka, &self.cluster, &self.kafka) {
+        // Unless the stopped release deleted the source and not yet its
+        // topic: a deleted source has no checkpoint to move, and it went
+        // only after every record was indexed.
+        let source_left = match (via_kafka, &self.cluster) {
+            (true, Some(_)) if self.resumed => {
+                let sources = self.node().sources(&id).await?;
+                let left = checkpoint_to_wait_for(&sources);
+                if !left {
+                    tracing::info!(
+                        index = %id,
+                        "no Kafka source: the stopped release deleted it, with every record \
+                         indexed; only its topic is left to delete"
+                    );
+                }
+                left
+            }
+            _ => true,
+        };
+        if let (true, true, Some(_), Some(k)) = (via_kafka, source_left, &self.cluster, &self.kafka)
+        {
             match k.ends(&id).await? {
                 Some((earliest, ends)) => {
                     tracing::info!(
@@ -813,10 +858,26 @@ impl IndexSink for QuickwitSink {
         let split_target = self
             .split_docs
             .unwrap_or_else(merges::template_split_target);
-        let layout = match (&self.cluster, self.ingest) {
+        let layout = match (self.cluster.clone(), self.ingest) {
             // Both ingest APIs: nothing here closes a source or restarts a
             // node, so the wait is the same.
             (Some(cluster), _) => {
+                let cluster = &cluster;
+                // Deleting the Kafka source stops its pipelines, which can
+                // start merges of their own. So the source goes after a
+                // first wait (its splits merge while it is there: Quickwit
+                // merges by source), and the wait that seals comes after it.
+                if via_kafka {
+                    merges::settle_cluster(
+                        &self.node(),
+                        cluster,
+                        &id,
+                        &self.merge_wait,
+                        self.stats.work_dir.as_deref(),
+                    )
+                    .await?;
+                    self.delete_kafka(&id).await?;
+                }
                 merges::seal_cluster(
                     &self.node(),
                     cluster,
@@ -867,22 +928,10 @@ impl IndexSink for QuickwitSink {
         };
         // The Kafka source stays through the final merges, so its splits
         // get the final merge factor too (Quickwit merges by source); then
-        // it and its topic go: every record is in the index.
-        if via_kafka {
-            // A stopped release's may be gone already (`attach`).
-            if self.resumed {
-                self.delete_source_if_exists(&id, "kafka").await?;
-            } else {
-                self.delete_source(&id, "kafka").await?;
-            }
-            self.kafka_index = None;
-            if let Some(k) = &self.kafka {
-                if self.resumed {
-                    k.delete_topic_if_exists(&id).await?;
-                } else {
-                    k.delete_topic(&id).await?;
-                }
-            }
+        // it and its topic go: every record is in the index. A writer
+        // cluster's went before its last wait, above.
+        if via_kafka && self.cluster.is_none() {
+            self.delete_kafka(&id).await?;
         }
         tracing::info!(
             index = %id,
@@ -1804,6 +1853,19 @@ mod tests {
         s.buf = TWO.to_vec();
         let err = s.finish(2).await.unwrap_err().to_string();
         assert!(err.contains("--quickwit-bin"), "{err}");
+    }
+
+    /// A finish that takes up an index whose Kafka source the stopped
+    /// release deleted has no checkpoint to wait for: only the topic is left.
+    #[test]
+    fn a_deleted_kafka_source_has_no_checkpoint_to_wait_for() {
+        let sources = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(checkpoint_to_wait_for(&sources(&[
+            "_ingest-api-source",
+            "kafka"
+        ])));
+        assert!(!checkpoint_to_wait_for(&sources(&["_ingest-api-source"])));
+        assert!(!checkpoint_to_wait_for(&[]));
     }
 
     /// On a writer cluster, v1 seals with no writer to restart: the sink

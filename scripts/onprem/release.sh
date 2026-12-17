@@ -130,7 +130,8 @@
 # publish reads DIR/qw. USNM_WRITER_CLUSTER_NODES (every indexer's REST URL,
 # separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
 # USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
-# report) are passed on as set. Unset, nothing changes.
+# report) are passed on as set. Unset, nothing changes. The prune step never
+# uses the cluster: it runs its own Quickwit on the index account.
 #
 # Settings come from the environment, with prod's defaults: USNM_LAKE
 # (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
@@ -144,7 +145,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,143s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,144s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -579,8 +580,11 @@ case "$STEP" in
     done
     shim_port=$(cat "$shim_port_file" 2> /dev/null || true)
     [[ $shim_port =~ ^[0-9]+$ ]] || die "arc-token-shim.py didn't start"
+    # Prune runs its own Quickwit on the index account and refuses a writer cluster, so a
+    # cluster URL left in the environment from a release is kept from it.
     prune_ingest() {
-      QW_AZURE_STORAGE_ACCOUNT="$INDEX_ACCOUNT" USNM_ARC_QUICKWIT="$QUICKWIT" \
+      env -u USNM_WRITER_CLUSTER_URL \
+        QW_AZURE_STORAGE_ACCOUNT="$INDEX_ACCOUNT" USNM_ARC_QUICKWIT="$QUICKWIT" \
         USNM_ARC_SHIM_ENDPOINT="http://127.0.0.1:$shim_port/token" USNM_ARC_SHIM_HEADER="$shim_header" \
         "$INGEST" --state-file "$RUN/prune-state.json" \
         --curated "$CURATED" --reference "$LAKE_URL/reference" \

@@ -7,8 +7,13 @@
 //! [`super::seal_restarting`]'s restart applies. The seal here only waits:
 //!
 //! 1. until no indexer the release is told about runs or queues a merge, and
-//!    the published split list hasn't changed, for a quiet period;
+//!    the published split list hasn't changed, for a quiet period that
+//!    starts at a poll that saw no merge;
 //! 2. then checks that the splits hold exactly the documents sent.
+//!
+//! The wait logs a "release merges" line before its first poll: the index
+//! passed its exact count before the seal, and `crate::finish` takes a run
+//! up again only from that line.
 //!
 //! A node's merge gauges cover only that node, so the release reads them
 //! from every node in `USNM_WRITER_CLUSTER_NODES` (the cluster URL alone
@@ -30,7 +35,9 @@ use crate::state::MergeProgress;
 use super::layout::check;
 use super::node::Gauges;
 use super::watch::{immature, log_wait};
-use super::{max_splits, Burndown, IndexLayout, MergeWait, Node, Settle, Split, LOG_EVERY};
+use super::{
+    max_partitioned_splits, Burndown, IndexLayout, MergeWait, Node, Settle, Split, LOG_EVERY,
+};
 
 /// The cluster's REST URL; set, it turns the mode on.
 pub const URL_VAR: &str = "USNM_WRITER_CLUSTER_URL";
@@ -54,8 +61,9 @@ pub enum SplitLimit {
     /// `policy`: fail over the merge policy's ceiling, as a release that
     /// runs its own writer does.
     Policy,
-    /// A number: fail when a partition (a decade) has more splits.
-    PerPartition(u64),
+    /// A number: fail when a decade has more splits ([`by_decade`]). An
+    /// index with no decades is not held to it, and is reported instead.
+    PerDecade(u64),
 }
 
 impl SplitLimit {
@@ -64,9 +72,9 @@ impl SplitLimit {
             None | Some("") | Some("report") => Ok(Self::Report),
             Some("policy") => Ok(Self::Policy),
             Some(n) => match n.parse::<u64>() {
-                Ok(n) if n > 0 => Ok(Self::PerPartition(n)),
+                Ok(n) if n > 0 => Ok(Self::PerDecade(n)),
                 _ => bail!(
-                    "{SPLITS_VAR} must be `report`, `policy` or a number of splits per partition \
+                    "{SPLITS_VAR} must be `report`, `policy` or a number of splits per decade \
                      (at least 1), not `{n}`"
                 ),
             },
@@ -212,16 +220,58 @@ pub async fn seal_cluster(
     wait: &MergeWait,
     work_dir: Option<&Path>,
 ) -> anyhow::Result<IndexLayout> {
+    let splits = settle_cluster(node, cluster, index_id, wait, work_dir).await?;
+    check_cluster(index_id, expected, split_target, &splits, cluster.limit)
+}
+
+/// [`seal_cluster`]'s wait without its check: `index_id`'s published splits
+/// once its merges have settled. For a wait that something still follows
+/// (the sink deletes a Kafka source after it, which can start merges, and
+/// seals after that).
+pub async fn settle_cluster(
+    node: &Node<'_>,
+    cluster: &ClusterWriter,
+    index_id: &str,
+    wait: &MergeWait,
+    work_dir: Option<&Path>,
+) -> anyhow::Result<Vec<Split>> {
+    // Before the first poll: a wait whose every poll fails logs no progress
+    // line, and the run must still be one a finish can take up.
+    log_entered(index_id, cluster);
     let settling = settled(node, cluster, index_id, wait, work_dir);
-    let splits = match tokio::time::timeout(wait.timeout + wait.poll, settling).await {
-        Ok(result) => result?,
+    match tokio::time::timeout(wait.timeout + wait.poll, settling).await {
+        Ok(result) => result,
         Err(_) => bail!(
             "merges into `{index_id}` did not settle on the writer cluster within {} s (a \
              request to it was still waiting); not publishing",
             wait.timeout.as_secs()
         ),
-    };
-    check_cluster(index_id, expected, split_target, &splits, cluster.limit)
+    }
+}
+
+/// The "release merges" line that says the merge wait began
+/// (`crate::finish::MERGES_LINE`), with nothing read from the cluster yet.
+fn log_entered(index_id: &str, cluster: &ClusterWriter) {
+    tracing::info!(
+        index = index_id,
+        step = "settle",
+        nodes = cluster.nodes.len(),
+        quiet_secs = cluster.quiet.as_secs(),
+        "release merges"
+    );
+}
+
+/// One poll of the quiet wait; `true` once settled. A poll that sees a
+/// merge running or queued starts the wait over, split list included, so
+/// the quiet period begins at a poll that saw none: the first of those only
+/// records the splits, and each one after it that lists the same splits
+/// counts one poll interval.
+fn observe(settle: &mut Settle, needed: u32, idle: bool, split_ids: &[String]) -> bool {
+    if !idle {
+        *settle = Settle::new(needed);
+        return false;
+    }
+    settle.observe(true, split_ids)
 }
 
 /// Poll until no listed node merges and `index_id`'s published splits have
@@ -256,7 +306,8 @@ async fn settled(
                     g.merged_bytes,
                 );
                 let ids: Vec<String> = splits.iter().map(|s| s.id.clone()).collect();
-                let done = settle.observe(g.running == 0 && g.queued == 0, &ids);
+                let idle = g.running == 0 && g.queued == 0;
+                let done = observe(&mut settle, needed, idle, &ids);
                 wait.report.merges(MergeProgress {
                     step: "settle".to_owned(),
                     splits: splits.len() as u64,
@@ -315,8 +366,38 @@ async fn settled(
     }
 }
 
+/// How many splits a search of one decade can open, for each decade.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ByDecade {
+    /// Splits tagged with the decade (`decade:1890`). A split of a
+    /// partitioned index has one tag; a tagged delta's can have several, and
+    /// counts in each of them.
+    tagged: BTreeMap<u16, u64>,
+    /// Splits with no decade tag in an index that has tagged ones: a search
+    /// of any decade can't rule them out, so they count in every decade.
+    untagged: u64,
+}
+
+/// `splits` by decade tag. The partition id isn't used: only an index with
+/// a partition key has one, and a tagged delta's splits are all partition 0.
+fn by_decade(splits: &[Split]) -> ByDecade {
+    let mut by = ByDecade::default();
+    for s in splits {
+        if s.decades.is_empty() {
+            by.untagged += 1;
+        }
+        for d in &s.decades {
+            *by.tagged.entry(*d).or_default() += 1;
+        }
+    }
+    by
+}
+
 /// The merged index holds every document; its split counts are logged for
-/// each partition, and held to `limit`.
+/// each decade, and held to `limit`. A number is a limit for each decade
+/// ([`by_decade`]); an index none of whose splits has a decade tag (the
+/// Japanese and Congress indexes) has no decade to hold to it, and gets
+/// `report`'s warning over the merge policy's ceiling instead.
 fn check_cluster(
     index_id: &str,
     expected: u64,
@@ -332,53 +413,64 @@ fn check_cluster(
             layout.splits
         );
     }
-    // Per partition: (splits, documents).
-    let mut partitions: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    // The merge policy's ceiling, as `layout::check` works it out: the
+    // documents of each Quickwit partition.
+    let mut partitions: BTreeMap<u64, u64> = BTreeMap::new();
     for s in splits {
-        let p = partitions.entry(s.partition_id).or_default();
-        p.0 += 1;
-        p.1 += s.docs;
+        *partitions.entry(s.partition_id).or_default() += s.docs;
     }
-    let ceiling: u64 = partitions
-        .values()
-        .map(|&(_, docs)| max_splits(docs, split_target))
-        .sum();
-    let most = partitions.values().map(|p| p.0).max().unwrap_or(0);
+    let ceiling = max_partitioned_splits(partitions.values().copied(), split_target);
+    let decades = by_decade(splits);
+    let most = decades.tagged.values().max().map(|n| n + decades.untagged);
     tracing::info!(
         index = index_id,
         splits = layout.splits,
         docs = layout.docs,
-        partitions = partitions.len(),
-        most_in_a_partition = most,
+        decades = decades.tagged.len(),
+        most_in_a_decade = most,
+        splits_without_a_decade = decades.untagged,
         policy_ceiling = ceiling,
-        splits_by_decade = ?layout.splits_by_decade,
+        splits_by_decade = ?decades.tagged,
         max_splits = ?limit,
         "writer cluster: splits after merging"
     );
+    let warn_over_ceiling = |why: &str| {
+        if layout.splits > ceiling {
+            tracing::warn!(
+                index = index_id,
+                splits = layout.splits,
+                policy_ceiling = ceiling,
+                "more splits than the merge policy leaves after its final merges, which a writer \
+                 cluster doesn't run; publishing anyway ({why})"
+            );
+        }
+    };
     match limit {
         SplitLimit::Policy => return check(index_id, expected, split_target, splits),
-        SplitLimit::Report if layout.splits > ceiling => tracing::warn!(
-            index = index_id,
-            splits = layout.splits,
-            policy_ceiling = ceiling,
-            "more splits than the merge policy leaves after its final merges, which a writer \
-             cluster doesn't run; publishing anyway ({SPLITS_VAR}=report)"
-        ),
-        SplitLimit::Report => {}
-        SplitLimit::PerPartition(n) => {
-            let over: Vec<String> = partitions
+        SplitLimit::Report => warn_over_ceiling(&format!("{SPLITS_VAR}=report")),
+        SplitLimit::PerDecade(n) if decades.tagged.is_empty() => warn_over_ceiling(&format!(
+            "{SPLITS_VAR}={n} is a limit for each decade, and this index has none"
+        )),
+        SplitLimit::PerDecade(n) => {
+            let over: Vec<String> = decades
+                .tagged
                 .iter()
-                .filter(|(_, p)| p.0 > n)
-                .map(|(id, p)| format!("{id}: {}", p.0))
+                .map(|(decade, tagged)| (decade, tagged + decades.untagged))
+                .filter(|(_, count)| *count > n)
+                .map(|(decade, count)| format!("{decade}: {count}"))
                 .collect();
             if !over.is_empty() {
                 bail!(
-                    "merging left `{index_id}` with more than {n} splits in {} of {} partitions \
-                     ({}{}); {SPLITS_VAR} allows {n}. Not publishing",
+                    "merging left `{index_id}` with more than {n} splits in {} of {} decades \
+                     ({}{}){}; {SPLITS_VAR} allows {n}. Not publishing",
                     over.len(),
-                    partitions.len(),
+                    decades.tagged.len(),
                     over.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
-                    if over.len() > 8 { ", ..." } else { "" }
+                    if over.len() > 8 { ", ..." } else { "" },
+                    match decades.untagged {
+                        0 => String::new(),
+                        u => format!(", counting {u} with no decade in every decade"),
+                    }
                 );
             }
         }
@@ -392,6 +484,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+    use crate::merges::max_splits;
 
     fn lookup(
         url: Option<&str>,
@@ -438,7 +531,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.nodes, ["http://indexer-1:7280", "http://indexer-2:7280"]);
         assert_eq!(c.quiet, Duration::from_secs(90));
-        assert_eq!(c.limit, SplitLimit::PerPartition(12));
+        assert_eq!(c.limit, SplitLimit::PerDecade(12));
         assert_eq!(
             SplitLimit::parse(Some("policy")).unwrap(),
             SplitLimit::Policy
@@ -604,10 +697,98 @@ mod tests {
         let layout = seal(&url, &c, 1000, &quick(5_000)).await.unwrap();
         assert_eq!((layout.splits, layout.docs), (1, 1000));
         // Three polls merging, one that sees the new split, four quiet ones.
-        assert!(first.polls.load(Ordering::SeqCst) >= 8);
-        assert!(second.polls.load(Ordering::SeqCst) >= 8);
+        assert_eq!(first.polls.load(Ordering::SeqCst), 8);
+        assert_eq!(second.polls.load(Ordering::SeqCst), 8);
         assert_eq!(first.others.load(Ordering::SeqCst), 0);
         assert_eq!(second.others.load(Ordering::SeqCst), 0);
+    }
+
+    /// The quiet period starts at a poll that saw no merge, not at the last
+    /// change to the split list: a merge that ran with the splits unchanged
+    /// doesn't count toward it.
+    #[tokio::test]
+    async fn the_quiet_period_starts_at_an_idle_poll() {
+        let fake = Arc::new(Fake::default());
+        *fake.running.lock().unwrap() = vec![1, 1, 1, 0];
+        *fake.splits.lock().unwrap() = vec![vec![("a", 1000, 1)]];
+        let url = fake_node(Arc::clone(&fake)).await;
+        let c = cluster(&url, &[&url], SplitLimit::Report);
+        seal(&url, &c, 1000, &quick(5_000)).await.unwrap();
+        // Three polls merging, the first idle one, then the four intervals
+        // of the quiet period (40 ms at a poll every 10).
+        assert_eq!(fake.polls.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn a_busy_poll_starts_the_quiet_period_over() {
+        let ids = |s: &[&str]| s.iter().map(|i| i.to_string()).collect::<Vec<_>>();
+        let a = ids(&["a"]);
+        // One interval asked for: the first idle poll only records the splits.
+        let mut s = Settle::new(1);
+        assert!(!observe(&mut s, 1, false, &a));
+        assert!(!observe(&mut s, 1, true, &a));
+        assert!(observe(&mut s, 1, true, &a));
+        // A merge between two idle polls, with the same splits, starts over.
+        let mut s = Settle::new(2);
+        assert!(!observe(&mut s, 2, true, &a));
+        assert!(!observe(&mut s, 2, true, &a));
+        assert!(!observe(&mut s, 2, false, &a));
+        assert!(!observe(&mut s, 2, true, &a));
+        assert!(!observe(&mut s, 2, true, &a));
+        assert!(observe(&mut s, 2, true, &a));
+        // So does a change to the split list.
+        let mut s = Settle::new(1);
+        assert!(!observe(&mut s, 1, true, &a));
+        assert!(!observe(&mut s, 1, true, &ids(&["b"])));
+        assert!(observe(&mut s, 1, true, &ids(&["b"])));
+    }
+
+    /// The run's log, as the release writes it (JSON lines).
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A wait whose every poll fails still leaves the "release merges" line
+    /// a finish needs to take the run up again.
+    #[tokio::test]
+    async fn the_merge_stage_is_logged_before_the_first_poll() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let down = Arc::new(Fake::default());
+        down.failing.store(u32::MAX, Ordering::SeqCst);
+        let url = fake_node(Arc::clone(&down)).await;
+        let c = cluster(&url, &[&url], SplitLimit::Report);
+        // Another test's thread, which has no subscriber, may have been the
+        // first to reach the line and cached it as one nobody reads. Reach it
+        // here and recompute, then start the log over.
+        log_entered("other", &c);
+        tracing::callsite::rebuild_interest_cache();
+        log.0.lock().unwrap().clear();
+        tracing::info!(version = "v1", index = "idx", "building index");
+        let err = seal(&url, &c, 1000, &quick(60)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the last poll failed"),
+            "{err:#}"
+        );
+
+        let text = log.0.lock().unwrap().clone();
+        let run = crate::finish::RunLog::parse(text.as_slice(), "release.log", "v1", "idx");
+        assert!(run.unwrap().merging(), "{}", String::from_utf8_lossy(&text));
     }
 
     /// A node that never stops merging fails the release at the timeout,
@@ -704,30 +885,102 @@ mod tests {
         assert!(err.contains(&format!("at most {}", 2 * each)), "{err}");
         assert!(check_cluster("idx", 10, 30_000, &many(2, 1), SplitLimit::Policy).is_ok());
 
-        // A number is per partition.
-        assert!(check_cluster("idx", docs, 30_000, &splits, SplitLimit::PerPartition(n)).is_ok());
-        let err = check_cluster(
-            "idx",
-            docs,
-            30_000,
-            &splits,
-            SplitLimit::PerPartition(n - 1),
-        )
-        .unwrap_err()
-        .to_string();
-        let want = format!("more than {} splits in 1 of 2 partitions (1: {n})", n - 1);
+        // A number is per decade.
+        assert!(check_cluster("idx", docs, 30_000, &splits, SplitLimit::PerDecade(n)).is_ok());
+        let err = check_cluster("idx", docs, 30_000, &splits, SplitLimit::PerDecade(n - 1))
+            .unwrap_err()
+            .to_string();
+        let want = format!("more than {} splits in 1 of 2 decades (1810: {n})", n - 1);
         assert!(err.contains(&want), "{err}");
 
         // The count is checked first, whatever the limit.
         for limit in [
             SplitLimit::Report,
             SplitLimit::Policy,
-            SplitLimit::PerPartition(n),
+            SplitLimit::PerDecade(n),
         ] {
             let err = check_cluster("idx", docs + 1, 30_000, &splits, limit)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(&format!("expected {}", docs + 1)), "{err}");
         }
+    }
+
+    /// A split of a tagged delta: no partition key, so partition 0.
+    fn tagged(id: &str, decades: &[u16]) -> Split {
+        Split {
+            id: id.to_owned(),
+            docs: 10,
+            bytes: 100,
+            footer_bytes: Some(10),
+            partition_id: 0,
+            decades: decades.to_vec(),
+            immature: true,
+        }
+    }
+
+    #[test]
+    fn a_number_limits_each_decade_by_its_tag() {
+        // A tagged delta: six splits of six decades, all in partition 0.
+        let delta: Vec<Split> = (0..6u16)
+            .map(|i| tagged(&format!("d{i}"), &[1850 + 10 * i]))
+            .collect();
+        assert!(check_cluster("idx", 60, 30_000, &delta, SplitLimit::PerDecade(5)).is_ok());
+        assert!(check_cluster("idx", 60, 30_000, &delta, SplitLimit::PerDecade(1)).is_ok());
+
+        // A split with several decades counts in each of them.
+        let mut wide = delta.clone();
+        wide.push(tagged("w", &[1850, 1860]));
+        assert_eq!(
+            by_decade(&wide).tagged,
+            BTreeMap::from([
+                (1850, 2),
+                (1860, 2),
+                (1870, 1),
+                (1880, 1),
+                (1890, 1),
+                (1900, 1)
+            ])
+        );
+        assert!(check_cluster("idx", 70, 30_000, &wide, SplitLimit::PerDecade(2)).is_ok());
+        let err = check_cluster("idx", 70, 30_000, &wide, SplitLimit::PerDecade(1))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("more than 1 splits in 2 of 6 decades (1850: 2, 1860: 2);"),
+            "{err}"
+        );
+
+        // One with none, beside tagged ones, counts in every decade.
+        let mut mixed = delta.clone();
+        mixed.push(tagged("u", &[]));
+        assert_eq!(by_decade(&mixed).untagged, 1);
+        assert!(check_cluster("idx", 70, 30_000, &mixed, SplitLimit::PerDecade(2)).is_ok());
+        let err = check_cluster("idx", 70, 30_000, &mixed, SplitLimit::PerDecade(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("in 6 of 6 decades"), "{err}");
+        assert!(
+            err.contains("counting 1 with no decade in every decade"),
+            "{err}"
+        );
+    }
+
+    /// The Japanese and Congress indexes have no decade tags: a number has
+    /// no decade to apply to, so they are reported, as with `report`.
+    #[test]
+    fn an_index_without_decades_is_not_held_to_a_number() {
+        let plain: Vec<Split> = (0..40).map(|i| tagged(&format!("j{i}"), &[])).collect();
+        assert_eq!(
+            by_decade(&plain),
+            ByDecade {
+                tagged: BTreeMap::new(),
+                untagged: 40
+            }
+        );
+        let layout = check_cluster("ja", 400, 30_000, &plain, SplitLimit::PerDecade(1)).unwrap();
+        assert_eq!(layout.splits, 40);
+        // `policy` still holds it to the merge policy's ceiling.
+        assert!(check_cluster("ja", 400, 30_000, &plain, SplitLimit::Policy).is_err());
     }
 }
