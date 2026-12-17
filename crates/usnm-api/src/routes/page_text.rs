@@ -477,6 +477,48 @@ pub async fn page_words(
     ))
 }
 
+/// A page's text as the release holds it, for the site's `/page/<doc_id>`
+/// view: its lines in reading order, whose text it is (`ours` or `loc`), and
+/// the scan's IIIF address when the response names one. Built from the words
+/// response, so it shares its cache.
+pub(crate) struct PlainText {
+    pub(crate) lines: Vec<String>,
+    pub(crate) kind: String,
+    pub(crate) iiif: Option<String>,
+}
+
+pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<PlainText, ApiError> {
+    let r = resolve(state, raw_id, "").await?;
+    let body = words_body(state, r).await?;
+    let words: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|e| ApiError::Backend(e.to_string()))?;
+    let lines = words["lines"]
+        .as_array()
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| {
+                    line["words"]
+                        .as_array()
+                        .map(|w| {
+                            w.iter()
+                                .filter_map(|w| w["t"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default()
+                })
+                .filter(|line| !line.trim().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(PlainText {
+        lines,
+        kind: words["source"]["kind"].as_str().unwrap_or("loc").to_owned(),
+        iiif: words["image"]["iiif"].as_str().map(str::to_owned),
+    })
+}
+
 /// The words response of a resolved page, from the response cache or built.
 async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, ApiError> {
     let doc = r.id.to_string();

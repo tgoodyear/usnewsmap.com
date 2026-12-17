@@ -116,6 +116,15 @@ export function pageFor(pathname: string): Page {
   }
 }
 
+/**
+ * The address and title of the document as the server sent it, read when the app starts (this
+ * module loads with it), before any client-side navigation changes either.
+ */
+export const SERVED = {
+  path: typeof window === "undefined" ? "" : window.location.pathname,
+  title: typeof document === "undefined" ? "" : document.title,
+};
+
 /** Each page's document title. None of them holds search text. */
 export const TITLES: Record<Page, string> = {
   search: "US News Map: historic American newspaper search",

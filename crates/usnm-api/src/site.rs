@@ -41,6 +41,7 @@ use crate::AppState;
 mod blog;
 mod examples;
 mod head;
+mod page;
 pub(crate) mod sitemap;
 pub(crate) mod social;
 
@@ -196,23 +197,26 @@ fn is_app_page(path: &str) -> bool {
 /// for ids it has no layout for, so this is only the shape. Mirrors
 /// `docIdForPath` in web/src/route.ts.
 fn page_doc_id(path: &str) -> bool {
-    let Some(segment) = path.strip_prefix("/page/") else {
-        return false;
-    };
+    page_doc_id_of(path).is_some()
+}
+
+/// The decoded doc id of a `/page/<doc_id>` path, when it has that shape.
+fn page_doc_id_of(path: &str) -> Option<String> {
+    let segment = path.strip_prefix("/page/")?;
     let segment = segment.strip_suffix('/').unwrap_or(segment);
     if segment.is_empty() || segment.contains('/') {
-        return false;
+        return None;
     }
     let mut bytes = Vec::new();
     let mut chars = segment.bytes();
     while let Some(b) = chars.next() {
         let byte = if b == b'%' {
             let (Some(hi), Some(lo)) = (chars.next(), chars.next()) else {
-                return false;
+                return None;
             };
             let (Some(hi), Some(lo)) = (char::from(hi).to_digit(16), char::from(lo).to_digit(16))
             else {
-                return false;
+                return None;
             };
             u8::try_from(hi * 16 + lo).unwrap_or(0)
         } else {
@@ -220,15 +224,14 @@ fn page_doc_id(path: &str) -> bool {
         };
         bytes.push(byte);
     }
-    let Ok(id) = String::from_utf8(bytes) else {
-        return false;
-    };
-    id.encode_utf16().count() <= 200
+    let id = String::from_utf8(bytes).ok()?;
+    (id.encode_utf16().count() <= 200
         && id != "."
         && id != ".."
         && !id
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#')))
+    .then_some(id)
 }
 
 /// The readable path segment for a plain exact-phrase search: lowercase
@@ -420,6 +423,43 @@ fn set_heading(html: String, heading: &str) -> String {
             1,
         )
     }
+}
+
+/// A `/page/<doc_id>` shell with the page's own head, canonical URL and
+/// text, and whether it may be indexed: only when the release holds text
+/// for the page. Any other page keeps the home page's head, so it says
+/// nothing of its own and is not indexed.
+async fn page_view(state: &Arc<AppState>, doc: &str, body: Vec<u8>) -> (Vec<u8>, bool) {
+    use usnm_core::page_id::PageId;
+    let Ok(id) = doc.parse::<PageId>() else {
+        return (body, false);
+    };
+    let Some(key) = id.page_key() else {
+        return (body, false);
+    };
+    let text = match crate::routes::page_text::plain_text(state, doc).await {
+        Ok(text) => text,
+        Err(_) => return (body, false),
+    };
+    let running = page::running_text(&text.lines);
+    if running.is_empty() {
+        return (body, false);
+    }
+    let Ok(mut html) = String::from_utf8(body) else {
+        return (Vec::new(), false);
+    };
+    let snap = state.snapshot.load_full();
+    let label = page::label(&key, &snap.refdata);
+    head::apply(&mut html, &page::head(&label, &running));
+    let canonical = format!("https://usnewsmap.com{}", page::canonical_path(&id));
+    head::set_meta(&mut html, "property", "og:url", &canonical);
+    let html = html.replacen(
+        r#"<link rel="canonical" href="https://usnewsmap.com/" />"#,
+        &format!(r#"<link rel="canonical" href="{canonical}" />"#),
+        1,
+    );
+    let html = set_heading(html, &page::content(&label, &key, &text, &running));
+    (html.into_bytes(), true)
 }
 
 fn escape_html(text: &str) -> String {
@@ -743,7 +783,19 @@ async fn search_preview_data(
                 Some(url) => format!(r#"<a href="{}">{label}</a>"#, escape_html(&url)),
                 None => label,
             };
-            html.push_str(&format!("<li><p>{citation}</p>"));
+            // The page's own view, which holds its whole text; crawlers
+            // find the indexable `/page/<doc_id>` pages through these links.
+            let full_text = (!rd.current.synthetic)
+                .then(|| hit.doc_id.parse::<usnm_core::page_id::PageId>().ok())
+                .flatten()
+                .map(|id| {
+                    format!(
+                        r#" · <a href="{}">Full text</a>"#,
+                        escape_html(&page::canonical_path(&id))
+                    )
+                })
+                .unwrap_or_default();
+            html.push_str(&format!("<li><p>{citation}{full_text}</p>"));
             html.push_str(&preview_sources(&hit, rd));
             for snippet in hit.snippets {
                 // Backend snippets already escape text; only highlight tags are markup.
@@ -849,6 +901,8 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
     } else {
         StatusCode::NOT_FOUND
     };
+    // Set for a `/page/<doc_id>` the release holds no text for.
+    let mut page_noindex = false;
     let mut body = match tokio::fs::read(&index).await {
         Ok(body) => {
             social::shell(
@@ -889,6 +943,10 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
             }
         } else if matches!(path, "/" | "/index.html") {
             body = insert_content(body, &search_links(&state.sitemap));
+        } else if let Some(doc) = page_doc_id_of(path) {
+            let (page_body, indexable) = page_view(&state, &doc, body).await;
+            body = page_body;
+            page_noindex = !indexable;
         }
     }
     body = site_metadata(body, &state);
@@ -897,6 +955,12 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
+    if page_noindex {
+        headers.insert(
+            header::HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex"),
+        );
+    }
     // A page gets a validator; the not-found shell doesn't, since a 404
     // ignores preconditions (RFC 9110 §13.2.1).
     if status == StatusCode::OK {
@@ -1010,11 +1074,12 @@ async fn cache_control(req: Request, next: Next) -> Response {
 }
 
 /// Only admitted example pages are indexable; parameter variants are not.
-/// `/page/<doc_id>` views are not indexed either: the scan and its text
-/// belong to the source library, and the shell's head is the home page's.
+/// A `/page/<doc_id>` view with parameters isn't either; the bare page is
+/// unless the release holds no text for it (`page_view`).
 fn noindex(uri: &Uri, sitemap: &sitemap::Service) -> bool {
     if page_doc_id(uri.path()) {
-        return true;
+        // The bare page may be indexed; the view decides by its text.
+        return uri.query().is_some_and(|q| !q.is_empty());
     }
     if let Some(example) = examples::for_path(uri.path()) {
         return !sitemap.contains(&examples::path(example))
@@ -1407,7 +1472,6 @@ mod tests {
             "/status",
             "/status/?x=1",
             "/search/not-a-curated-search",
-            "/page/sn83045462_1932-12-03_ed-1_seq-14",
             "/page/sn83045462_1932-12-03_ed-1_seq-14?viewer=https://www.loc.gov/x",
         ];
         for uri in yes {
@@ -1428,6 +1492,7 @@ mod tests {
             "/credits",
             "/favicon.svg",
             "/search?q=gold",
+            "/page/sn83045462_1932-12-03_ed-1_seq-14",
         ];
         for uri in no {
             assert!(

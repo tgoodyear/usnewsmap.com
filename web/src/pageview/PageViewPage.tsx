@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ApiError, api, submitWordFeedback } from "../api/client";
 import type { PageLayout, WordVerdict } from "../api/types";
 import { Brand } from "../components/Brand";
+import { SERVED, TITLES } from "../route";
 import { formatDate } from "../lib/time";
 import {
   canvasMeasure,
@@ -38,7 +39,9 @@ export default function PageViewPage({ docId }: { docId: string }) {
   const parts = docParts(docId);
   const label = parts ? `Page ${parts.seq}, ${formatDate(parts.date)}` : "Newspaper page";
   useEffect(() => {
-    document.title = `${label} · US News Map`;
+    // The server's title names the newspaper and place, which the app doesn't know.
+    const served = window.location.pathname === SERVED.path && SERVED.title !== TITLES.search;
+    document.title = served ? SERVED.title : `${label} · US News Map`;
   }, [label]);
   // The hit's own link knows its archive (LoC, Penn State); a direct visit can only guess LoC from
   // the id, so that guess is dropped once the layout shows the scan is not LoC's.
