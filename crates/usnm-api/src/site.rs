@@ -976,11 +976,14 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
                     return ApiError::RateLimited(wait).into_response();
                 }
             }
+            // The release the view starts in: a reload while it reads the
+            // store makes its answer the old release's.
+            let release = state.snapshot.load().refdata.version().to_owned();
             match page_view(&state, &doc, body).await {
                 Ok((page_body, indexable)) => {
                     body = page_body;
                     page_noindex = !indexable;
-                    page_sitemap::note_view(&state, &doc, indexable);
+                    page_sitemap::note_view(&state, &doc, &release, indexable);
                 }
                 // A failure that may pass (busy, storage) is retryable, so
                 // a crawler keeps what it has rather than reading `noindex`.

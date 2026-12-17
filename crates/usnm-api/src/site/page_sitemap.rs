@@ -52,12 +52,17 @@ pub(super) fn unindexed(state: &AppState, release: &str) -> HashSet<String> {
 /// Note whether a page's view was served with text, for a page the
 /// sitemap lists: the view reads the newest stored reading, which a later
 /// line job can make one it doesn't show, so the sitemap follows the view.
-pub(super) fn note_view(state: &Arc<AppState>, doc: &str, indexable: bool) {
+/// `release` is the one served when the view started; an answer from a
+/// release no longer served is dropped.
+pub(super) fn note_view(state: &Arc<AppState>, doc: &str, release: &str, indexable: bool) {
     let Ok(id) = doc.parse::<usnm_core::page_id::PageId>() else {
         return;
     };
     let snap = state.snapshot.load_full();
     let rd = &snap.refdata;
+    if rd.version() != release {
+        return;
+    }
     let local = id.local();
     if id.source() != usnm_core::page_id::Source::Loc || rd.ocr_local.get(local).is_none() {
         return;
