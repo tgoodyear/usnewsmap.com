@@ -10,3 +10,4 @@ Content-Signal: search=yes, ai-input=yes, ai-train=yes
 Allow: /
 
 Sitemap: https://usnewsmap.com/sitemap.xml
+Sitemap: https://usnewsmap.com/sitemap-pages.xml

@@ -80,7 +80,7 @@ struct Resolved {
 /// Whether `key` (the release's short engine key, `<family>/<version>
 /// <profile>`) is a line job's: one that read some lines of a page, the
 /// rest of whose text in the release is LoC's (#1621).
-fn reads_lines_only(key: &str) -> bool {
+pub(crate) fn reads_lines_only(key: &str) -> bool {
     let Some((family, rest)) = key.split_once('/') else {
         return false;
     };

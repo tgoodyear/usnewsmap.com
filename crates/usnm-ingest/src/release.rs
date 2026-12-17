@@ -211,6 +211,8 @@ struct LocalRun {
 struct LocalFiles {
     /// `ocr_local_pages.bin`, when the version holds such pages.
     pages: Option<Vec<u8>>,
+    /// `ocr_local_doc_ids.json`, when the version knows any of their ids.
+    doc_ids: Option<Vec<u8>>,
     /// `ocr_local.json`, with the setting.
     record: Option<Value>,
     /// The manifest's `built_from.ocr_local`: the parts summary.
@@ -2691,6 +2693,9 @@ impl Release {
         if let Some(body) = &local.pages {
             snapshot_files.push((usnm_state::ocr_local::OCR_LOCAL_PAGES_FILE, body.clone()));
         }
+        if let Some(body) = &local.doc_ids {
+            snapshot_files.push((usnm_state::ocr_local::OCR_LOCAL_DOC_IDS_FILE, body.clone()));
+        }
         if let Some(record) = &local.record {
             snapshot_files.push((
                 usnm_state::ocr_local::OCR_LOCAL_FILE,
@@ -2869,7 +2874,9 @@ impl Release {
         run: Option<(&LocalRun, &ocr_local::replace::Tally)>,
         completeness: &ocr_local::rule::Completeness,
     ) -> anyhow::Result<LocalFiles> {
-        use usnm_state::ocr_local::{Builder, OcrLocalPages, OCR_LOCAL_PAGES_FILE};
+        use usnm_state::ocr_local::{
+            Builder, OcrLocalPages, OCR_LOCAL_DOC_IDS_FILE, OCR_LOCAL_PAGES_FILE,
+        };
         let index: HashMap<&str, u16> = batches
             .iter()
             .enumerate()
@@ -2885,8 +2892,17 @@ impl Release {
                     Some(bytes) => {
                         let before = OcrLocalPages::decode(&bytes, batches.len())
                             .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-                        Builder::from_pages(&before, |e| Some(e.batch))
-                            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?
+                        let mut pages = Builder::from_pages(&before, |e| Some(e.batch))
+                            .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+                        // The ids it knows; a version written before the
+                        // list existed has none.
+                        let ids = format!("{}/{OCR_LOCAL_DOC_IDS_FILE}", prev.index_version);
+                        if let Some(bytes) = self.reference.get(&ids).await? {
+                            let ids: Vec<String> =
+                                serde_json::from_slice(&bytes).context(ids)?;
+                            pages.know_ids(ids.iter().map(String::as_str));
+                        }
+                        pages
                     }
                     None => Builder::default(),
                 }
@@ -2918,8 +2934,12 @@ impl Release {
                 "pages indexed with our OCR's text now have another copy; dropping them"
             );
         }
+        let doc_ids = pages.doc_ids();
         let pages = pages.finish();
         let mut files = LocalFiles {
+            doc_ids: (!doc_ids.is_empty())
+                .then(|| serde_json::to_vec(&doc_ids))
+                .transpose()?,
             pages: (!pages.is_empty())
                 .then(|| pages.encode())
                 .transpose()

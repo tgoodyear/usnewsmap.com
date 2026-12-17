@@ -25,6 +25,13 @@ use sha2::{Digest, Sha256};
 /// our OCR's text ([`OcrLocalPages`]). Only versions with such pages have it.
 pub const OCR_LOCAL_PAGES_FILE: &str = "ocr_local_pages.bin";
 
+/// The doc_ids of the pages in [`OCR_LOCAL_PAGES_FILE`] that the release
+/// knows by id, as a sorted JSON array: the `.bin` holds only hashes, and
+/// the site lists these pages (`/sitemap-pages.xml`). A delta carries the
+/// published version's list forward, so a page carried from a version
+/// written before the list existed is in the `.bin` but not here.
+pub const OCR_LOCAL_DOC_IDS_FILE: &str = "ocr_local_doc_ids.json";
+
 /// The release's record of how it weighed our OCR: the rule, the metric,
 /// the parts read and the verdicts. Only versions built with `--ocr-local`
 /// have it.
@@ -205,6 +212,8 @@ impl<'a> Reader<'a> {
 pub struct Builder {
     engines: Vec<Engine>,
     pages: std::collections::BTreeMap<u64, (u8, u16)>,
+    /// The doc_ids known for pages, by hash ([`OCR_LOCAL_DOC_IDS_FILE`]).
+    ids: std::collections::BTreeMap<u64, String>,
 }
 
 impl Builder {
@@ -226,7 +235,33 @@ impl Builder {
     }
 
     pub fn add(&mut self, doc_id: &str, engine: Engine, batch: u16) -> Result<(), String> {
-        self.add_hash(doc_hash(doc_id), engine, batch)
+        let hash = doc_hash(doc_id);
+        self.add_hash(hash, engine, batch)?;
+        self.ids.insert(hash, doc_id.to_owned());
+        Ok(())
+    }
+
+    /// Learn the doc_ids of pages already in, such as a published version's
+    /// [`OCR_LOCAL_DOC_IDS_FILE`]; an id of a page not in is ignored.
+    pub fn know_ids<'a>(&mut self, doc_ids: impl IntoIterator<Item = &'a str>) {
+        for doc_id in doc_ids {
+            let hash = doc_hash(doc_id);
+            if self.pages.contains_key(&hash) {
+                self.ids.insert(hash, doc_id.to_owned());
+            }
+        }
+    }
+
+    /// The doc_ids known for the pages in, sorted.
+    pub fn doc_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .ids
+            .iter()
+            .filter(|(hash, _)| self.pages.contains_key(hash))
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     fn add_hash(&mut self, hash: u64, engine: Engine, batch: u16) -> Result<(), String> {
@@ -244,7 +279,9 @@ impl Builder {
 
     /// Drop a page.
     pub fn remove(&mut self, doc_id: &str) {
-        self.pages.remove(&doc_hash(doc_id));
+        let hash = doc_hash(doc_id);
+        self.pages.remove(&hash);
+        self.ids.remove(&hash);
     }
 
     /// The page's batch index, if it is in.
@@ -284,6 +321,23 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_ids_follow_the_pages_and_carry_forward() {
+        let mut b = Builder::default();
+        b.add("loc:b", engine("x"), 0).unwrap();
+        b.add("loc:a", engine("x"), 0).unwrap();
+        b.add("loc:gone", engine("x"), 0).unwrap();
+        b.remove("loc:gone");
+        assert_eq!(b.doc_ids(), ["loc:a", "loc:b"]);
+        // A delta: the published file's hashes, then its list of ids.
+        let published = b.finish();
+        let mut next = Builder::from_pages(&published, |e| Some(e.batch)).unwrap();
+        assert!(next.doc_ids().is_empty());
+        next.know_ids(["loc:a", "loc:b", "loc:not-in"]);
+        next.add("loc:c", engine("y"), 1).unwrap();
+        assert_eq!(next.doc_ids(), ["loc:a", "loc:b", "loc:c"]);
+    }
 
     fn engine(n: &str) -> Engine {
         Engine {

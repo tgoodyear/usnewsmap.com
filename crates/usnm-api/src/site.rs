@@ -42,6 +42,7 @@ mod blog;
 mod examples;
 mod head;
 mod page;
+mod page_sitemap;
 pub(crate) mod sitemap;
 pub(crate) mod social;
 
@@ -110,6 +111,12 @@ pub fn router(dir: PathBuf, state: Arc<AppState>) -> Router {
         async move {
             if req.uri().path() == "/sitemap.xml" && state.config.sitemap_state_url().is_some() {
                 return sitemap::response(&state, &req);
+            }
+            if req.uri().path().starts_with("/sitemap-pages") {
+                let snap = state.snapshot.load_full();
+                if let Some(resp) = page_sitemap::response(req.uri().path(), &snap.refdata) {
+                    return resp;
+                }
             }
             if let Some(location) = matches!(*req.method(), Method::GET | Method::HEAD)
                 .then(|| search_redirect(req.uri()))

@@ -558,6 +558,7 @@ async fn a_release_stopped_after_its_count_is_finished_as_it_would_have_ended() 
     assert!(snapshot(&e).contains_key("american_stories.json"));
     assert!(snapshot(&e).contains_key("ja_latin.json"));
     assert!(snapshot(&e).contains_key("ocr_local_pages.bin"));
+    assert!(snapshot(&e).contains_key("ocr_local_doc_ids.json"));
     let indexes = |env: &Env| files(&env.root.join("reference/indexes"));
     assert_eq!(
         indexes(&e).keys().count(),

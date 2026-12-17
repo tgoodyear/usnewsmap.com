@@ -19,7 +19,7 @@ use usnm_core::text::{Analyzer, Analyzers};
 use usnm_core::text_layout::TextLayout;
 use usnm_core::time::{date_from_day, day_number, BucketSpec};
 use usnm_search::{IndexSet, PageLanguageSets, PageLanguageSide};
-use usnm_state::ocr_local::{OcrLocalPages, OCR_LOCAL_PAGES_FILE};
+use usnm_state::ocr_local::{OcrLocalPages, OCR_LOCAL_DOC_IDS_FILE, OCR_LOCAL_PAGES_FILE};
 use usnm_state::state::{
     JaLatin, JaLatinPage, LanguageBaselines, LanguageSet, TitleDates, DUPLICATES_FILE,
     JA_LATIN_FILE, LANGUAGE_BASELINES_FILE, PAGE_LANGUAGE_BASELINES_FILE, TITLE_DATES_FILE,
@@ -261,6 +261,11 @@ pub struct RefData {
     /// less the copies the version hides: their hits are marked as our OCR.
     /// Empty for snapshots without it.
     pub ocr_local: OcrLocalPages,
+    /// The doc_ids of `ocr_local`'s pages that the version knows by id
+    /// (`ocr_local_doc_ids.json`), sorted, less the pages it no longer
+    /// holds: the pages `/sitemap-pages.xml` lists. Empty for snapshots
+    /// without the file.
+    pub ocr_local_doc_ids: Vec<String>,
     /// The version's batch list, in the manifest's order: an `ocr_local`
     /// entry names its batch by its place here. Empty for snapshots that
     /// don't record it.
@@ -419,6 +424,10 @@ impl RefData {
             Some(entry) => Some(fetch_checked(store, dir, entry).await?),
             None => None,
         };
+        let ocr_local_doc_ids = match optional(OCR_LOCAL_DOC_IDS_FILE) {
+            Some(entry) => Some(fetch_checked(store, dir, entry).await?),
+            None => None,
+        };
         // The version's batch list, in order: `ocr_local_pages.bin` names
         // batches by their place in it.
         let batch_order: Vec<String> = manifest
@@ -472,6 +481,9 @@ impl RefData {
                 rd.ocr_local = OcrLocalPages::decode(&bytes, batch_count)
                     .map_err(|e| format!("{path}: {e}"))?;
             }
+            if let Some((path, bytes)) = ocr_local_doc_ids {
+                rd.ocr_local_doc_ids = parse(&path, &bytes)?;
+            }
             Ok::<_, String>(rd)
         })
         .await
@@ -508,6 +520,11 @@ impl RefData {
                 .entries
                 .retain(|e| !drop.contains(&e.hash));
         }
+        // Only pages the version still holds with our text are listed.
+        let ocr_local = &refdata.ocr_local;
+        refdata
+            .ocr_local_doc_ids
+            .retain(|doc_id| ocr_local.get(doc_id).is_some());
         refdata.hidden = hidden;
         Ok(refdata)
     }
@@ -636,6 +653,7 @@ impl RefData {
             ja_latin: HashMap::new(),
             ocr_credits: None,
             ocr_local: OcrLocalPages::default(),
+            ocr_local_doc_ids: Vec::new(),
             batches: Vec::new(),
             american_stories_search: true,
             congress_search: true,
