@@ -76,7 +76,8 @@ fn long_date(date: NaiveDate) -> String {
 }
 
 /// The page's lines as running text: a word hyphenated across a line end
-/// is joined, and every other line end is a space.
+/// (a letter, a hyphen, and a letter starting the next line) is joined, and
+/// every other line end is a space, so `1896-` / `97` keeps its hyphen.
 pub(super) fn running_text(lines: &[String]) -> String {
     let mut text = String::new();
     for line in lines {
@@ -84,7 +85,11 @@ pub(super) fn running_text(lines: &[String]) -> String {
         if line.is_empty() {
             continue;
         }
-        if text.ends_with('-') && !text.ends_with("--") {
+        let mut end = text.chars().rev();
+        let broken = end.next() == Some('-')
+            && end.next().is_some_and(char::is_alphabetic)
+            && line.chars().next().is_some_and(char::is_alphabetic);
+        if broken {
             text.pop();
         } else if !text.is_empty() {
             text.push(' ');
@@ -177,8 +182,20 @@ mod tests {
 
     #[test]
     fn line_end_hyphens_join_words() {
-        let lines = ["The govern-", "ment met", "", "to-day -- at", "noon"].map(String::from);
-        assert_eq!(running_text(&lines), "The government met to-day -- at noon");
+        let lines = [
+            "The govern-",
+            "ment met",
+            "",
+            "to-day --",
+            "at noon in 1896-",
+            "97, -",
+            "said",
+        ]
+        .map(String::from);
+        assert_eq!(
+            running_text(&lines),
+            "The government met to-day -- at noon in 1896- 97, - said"
+        );
     }
 
     #[test]

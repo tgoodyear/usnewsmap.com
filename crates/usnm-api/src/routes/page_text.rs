@@ -431,6 +431,10 @@ struct LineOut {
     #[serde(rename = "box")]
     rect: [u32; 4],
     words: Vec<WordOut>,
+    /// The hyphen ALTO puts after the line's last word when that word runs
+    /// on to the next line (its `HYP`), as printed; absent when it doesn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hyphen: Option<String>,
     /// Whose reading the line is.
     source: &'static str,
 }
@@ -498,17 +502,7 @@ pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<Pl
         .map(|lines| {
             lines
                 .iter()
-                .map(|line| {
-                    line["words"]
-                        .as_array()
-                        .map(|w| {
-                            w.iter()
-                                .filter_map(|w| w["t"].as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        })
-                        .unwrap_or_default()
-                })
+                .map(line_text)
                 .filter(|line| !line.trim().is_empty())
                 .collect()
         })
@@ -518,6 +512,25 @@ pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<Pl
         kind: words["source"]["kind"].as_str().unwrap_or("loc").to_owned(),
         batch,
     })
+}
+
+/// One line of a words response as text. ALTO keeps a line-end hyphen apart
+/// from the word it breaks; it goes back on the end, so the running text can
+/// join the word.
+fn line_text(line: &serde_json::Value) -> String {
+    let mut text = line["words"]
+        .as_array()
+        .map(|w| {
+            w.iter()
+                .filter_map(|w| w["t"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    if line["hyphen"].is_string() {
+        text.push('-');
+    }
+    text
 }
 
 /// The words response of a resolved page, from the response cache or built.
@@ -626,6 +639,7 @@ fn build(
                         .map(|c| (c.clamp(0.0, 1.0) * 1000.0).round() / 1000.0),
                 })
                 .collect(),
+            hyphen: line.hyphen.clone(),
             source: match whose {
                 Whose::Ours => "ours",
                 Whose::Loc => "loc",
@@ -709,6 +723,25 @@ mod tests {
         }
         let odd = loc("<Description><MeasurementUnit>furlong</MeasurementUnit></Description>");
         assert!(matches!(odd, Err(ApiError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_line_end_hyphen_comes_back_on_the_lines_text() {
+        let body = words_of(
+            "<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v2#\"><Layout>\
+             <Page WIDTH=\"2400\" HEIGHT=\"3600\"><PrintSpace><TextBlock>\
+             <TextLine><String HPOS=\"10\" VPOS=\"10\" WIDTH=\"100\" HEIGHT=\"20\" \
+             CONTENT=\"govern\"/><HYP CONTENT=\"-\"/></TextLine>\
+             <TextLine><String HPOS=\"10\" VPOS=\"40\" WIDTH=\"100\" HEIGHT=\"20\" \
+             CONTENT=\"ment\"/></TextLine>\
+             </TextBlock></PrintSpace></Page></Layout></alto>",
+        )
+        .unwrap();
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines[0]["hyphen"], "-");
+        assert!(lines[1].get("hyphen").is_none());
+        let text: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(text, ["govern-", "ment"]);
     }
 
     #[test]
