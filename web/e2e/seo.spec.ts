@@ -444,8 +444,15 @@ test.describe("what the API tells crawlers", () => {
     expect((await request.get("/status")).url()).toMatch(/\/datasets$/);
   });
 
-  test("uncurated searches, filtered permalinks and page views are noindex; site pages are not", async ({ request }) => {
-    for (const url of ["/search/x", "/search/cross-of-gold", "/examples/whigs?tab=table", "/page/sn85055101_1917-04-03_ed-1_seq-3"]) {
+  test("uncurated searches, filtered permalinks and page views are noindex; site pages are not", async ({
+    request,
+  }) => {
+    for (const url of [
+      "/search/x",
+      "/search/cross-of-gold",
+      "/examples/whigs?tab=table",
+      "/page/sn85055101_1917-04-03_ed-1_seq-3",
+    ]) {
       const res = await request.get(url);
       expect(res.status(), url).toBe(200);
       expect(res.headers()["x-robots-tag"], url).toBe("noindex");
