@@ -2898,8 +2898,7 @@ impl Release {
                         // list existed has none.
                         let ids = format!("{}/{OCR_LOCAL_DOC_IDS_FILE}", prev.index_version);
                         if let Some(bytes) = self.reference.get(&ids).await? {
-                            let ids: Vec<String> =
-                                serde_json::from_slice(&bytes).context(ids)?;
+                            let ids: Vec<String> = serde_json::from_slice(&bytes).context(ids)?;
                             pages.know_ids(ids.iter().map(String::as_str));
                         }
                         pages

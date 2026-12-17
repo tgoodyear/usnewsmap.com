@@ -100,8 +100,8 @@ mod tests {
     #[test]
     fn a_page_is_listed_at_its_bare_view() {
         let xml = urlset(&["sn83045462_1932-12-03_ed-1_seq-14"]);
-        assert!(xml.contains(
-            "<loc>https://usnewsmap.com/page/sn83045462_1932-12-03_ed-1_seq-14</loc>"
-        ));
+        assert!(
+            xml.contains("<loc>https://usnewsmap.com/page/sn83045462_1932-12-03_ed-1_seq-14</loc>")
+        );
     }
 }
