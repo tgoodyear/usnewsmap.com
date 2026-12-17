@@ -326,13 +326,17 @@ test("robots.txt opens the whole site, API included, to every agent and names th
   expect(body).toMatch(new RegExp(`^Sitemap: ${SITE}/sitemap\\.xml$`, "m"));
 });
 
-test("the page-view sitemap index is XML and robots.txt names it", async ({ request }) => {
+test("robots.txt names the page-view sitemap index", async ({ request }) => {
+  const robots = await (await request.get("/robots.txt")).text();
+  expect(robots).toMatch(new RegExp(`^Sitemap: ${SITE}/sitemap-pages\\.xml$`, "m"));
+});
+
+test("the page-view sitemap index is XML", async ({ request }) => {
+  test.skip(!withApi, "the API serves the page-view sitemaps");
   const res = await request.get("/sitemap-pages.xml");
   expect(res.status()).toBe(200);
   expect(res.headers()["content-type"]).toMatch(/^application\/xml/);
   expect(await res.text()).toContain("<sitemapindex");
-  const robots = await (await request.get("/robots.txt")).text();
-  expect(robots).toMatch(new RegExp(`^Sitemap: ${SITE}/sitemap-pages\\.xml$`, "m"));
 });
 
 test("robots.txt states Content Signals for search, AI input and AI training", async ({ request }) => {
