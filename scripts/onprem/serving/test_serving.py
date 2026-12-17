@@ -163,6 +163,15 @@ class Stubbed(unittest.TestCase):
         with open(self.log) as f:
             return f.read().splitlines()
 
+    def assert_cache_owned(self, cache):
+        """install.sh chowns the cache to uid 1000 unless it already has that owner. The test's
+        directory belongs to whoever runs it, so a runner whose user is uid 1000 sees no chown."""
+        chown = "chown 1000:1000 %s" % cache
+        if os.stat(cache).st_uid == 1000:
+            self.assertNotIn(chown, self.calls())
+        else:
+            self.assertIn(chown, self.calls())
+
 
 class UpdateApiFlags(Stubbed):
     def test_flags_are_checked(self):
@@ -698,7 +707,7 @@ class Install(Stubbed):
                      "usnm-edge-warm.service", "usnm-edge-warm.timer"):
             self.assertTrue(os.path.isfile(os.path.join(etc, "systemd/system", unit)), unit)
         self.assertTrue(os.path.isfile(os.path.join(etc, "systemd/journald.conf.d/usnm-serving.conf")))
-        self.assertIn("chown 1000:1000 %s/srv/usnm-serving/cache" % self.root, self.calls())
+        self.assert_cache_owned(os.path.join(self.root, "srv/usnm-serving/cache"))
         self.assertIn("chown 1000:1000 %s/srv/usnm-serving/sitemap-state" % self.root, self.calls())
         self.assertIn("chown 1000:1000 %s/srv/usnm-serving/word-feedback" % self.root, self.calls())
         # The ALTO mount point exists before the host mounts the dataset on it, so a color still starts.
