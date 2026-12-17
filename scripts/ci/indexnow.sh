@@ -32,7 +32,8 @@ key=$(find web/public -maxdepth 1 -type f -name '*.txt' -exec basename {} .txt \
 [ -n "$key" ] || skip "no key file (web/public/<32 hex digits>.txt)"
 [ "$(cat "web/public/$key.txt")" = "$key" ] || skip "web/public/$key.txt does not hold its key"
 
-sitemap_url=$(sed -n 's/^Sitemap: //p' web/public/robots.txt)
+# robots.txt may name other sitemaps too (the page-view index): this one is /sitemap.xml.
+sitemap_url=$(sed -n 's|^Sitemap: \(https://[^/]*/sitemap\.xml\)$|\1|p' web/public/robots.txt | head -n 1)
 [[ $sitemap_url =~ ^https://([^/]+)/sitemap\.xml$ ]] || skip "robots.txt must name an absolute https sitemap URL"
 host=${BASH_REMATCH[1]}
 

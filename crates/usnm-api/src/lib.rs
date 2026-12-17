@@ -256,6 +256,11 @@ pub struct AppState {
     /// Set while the first version warms up after a start: `/readyz` says
     /// not ready (see [`spawn_startup_warm_up`]).
     pub warming: AtomicBool,
+    /// Pages of `/sitemap-pages.xml` whose view, served in the named
+    /// release, had no text to show (a later line job's reading is the
+    /// newest stored, say): the sitemap leaves them out until the view
+    /// serves text again or the release changes.
+    pub unindexed_pages: std::sync::Mutex<(String, std::collections::HashSet<String>)>,
     /// An index the published version (`current.json`) needs that the
     /// search engine doesn't have, as the last reload found
     /// ([`reload_if_changed`]). The replica keeps serving the version it
@@ -322,6 +327,7 @@ impl AppState {
             metrics: telemetry::Metrics::global(),
             page_views: None,
             warming: AtomicBool::new(false),
+            unindexed_pages: Default::default(),
             missing_index: ArcSwapOption::empty(),
             warm_ups: WarmUps::default(),
             search_log: None,

@@ -191,6 +191,13 @@ else:
         })
         self.assertIn(f"({len(urls)} URL(s), {HOST})", output)
 
+    def test_other_sitemaps_in_robots_txt_leave_the_main_one_submitted(self):
+        (self.root / "web/public/robots.txt").write_text(
+            f"Sitemap: https://{HOST}/sitemap.xml\nSitemap: https://{HOST}/sitemap-pages.xml\n")
+        urls = [f"https://{HOST}/", f"https://{HOST}/privacy"]
+        posts, _ = self.submit(sitemap(urls))
+        self.assertEqual([url for post in posts for url in post["body"]["urlList"]], urls)
+
     def test_batches_all_urls_and_decodes_xml_entities(self):
         urls = [f"https://{HOST}/search/query-{i}" for i in range(10001)]
         urls[-1] = f"https://{HOST}/?q=gold&from=1896-01-01"

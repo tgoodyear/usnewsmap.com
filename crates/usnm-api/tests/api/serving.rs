@@ -256,6 +256,44 @@ async fn page_views_count_against_the_rate_limit() {
     );
 }
 
+#[tokio::test]
+async fn the_page_sitemap_leaves_out_a_page_whose_view_has_no_text() {
+    use usnm_state::ocr_local::{doc_hash, Engine, Entry, OcrLocalPages};
+    const DOC: &str = "sn99000001_1896-05-04_ed-1_seq-1";
+    let mut rd = refdata().await;
+    rd.ocr_local = OcrLocalPages {
+        engines: vec![Engine {
+            source: "usnm-tesseract".into(),
+            engine: "tesseract/5 fixture".into(),
+        }],
+        entries: vec![Entry {
+            hash: doc_hash(DOC),
+            engine: 0,
+            batch: 0,
+        }],
+    };
+    rd.ocr_local_doc_ids = vec![DOC.into()];
+    let mut cfg = config();
+    cfg.site_dir = Some(site_dir("page-sitemap"));
+    // No ALTO store: the view finds no reading to show.
+    let s = Arc::new(AppState::new(cfg, Arc::new(fixture_backend()), rd));
+    let listed =
+        |body: &str| body.contains(&format!("<loc>https://usnewsmap.com/page/{DOC}</loc>"));
+    let (status, _, body) = get_site(&s, "/sitemap-pages-1.xml", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed(&body), "{body}");
+    let (status, headers, _) = get_site(&s, &format!("/page/{DOC}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        header_str(&headers, header::HeaderName::from_static("x-robots-tag")),
+        "noindex"
+    );
+    let (_, _, body) = get_site(&s, "/sitemap-pages-1.xml", None).await;
+    assert!(!listed(&body), "{body}");
+    let (_, _, index) = get_site(&s, "/sitemap-pages.xml", None).await;
+    assert!(!index.contains("<sitemap>"), "{index}");
+}
+
 /// A built site: an index, a hashed asset with a precompressed copy, a favicon.
 /// Each test names its own, since tests run in parallel.
 fn site_dir(name: &str) -> PathBuf {

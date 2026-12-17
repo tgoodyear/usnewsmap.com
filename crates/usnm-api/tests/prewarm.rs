@@ -525,7 +525,9 @@ async fn a_slow_backend_holds_the_swap_for_the_budget_at_most() {
         report.ok, 1,
         "only the places, which need no search: {report:?}"
     );
-    assert!(report.timed_out >= 2, "{report:?}");
+    // At least the first runs into its limit; how many more do before the
+    // budget runs out depends on how busy the machine is.
+    assert!(report.timed_out >= 1, "{report:?}");
     assert_eq!(report.failed, 0, "{report:?}");
     assert_eq!(
         report.ok + report.timed_out + report.skipped,

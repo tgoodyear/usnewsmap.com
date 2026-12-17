@@ -114,7 +114,10 @@ pub fn router(dir: PathBuf, state: Arc<AppState>) -> Router {
             }
             if req.uri().path().starts_with("/sitemap-pages") {
                 let snap = state.snapshot.load_full();
-                if let Some(resp) = page_sitemap::response(req.uri().path(), &snap.refdata) {
+                let unindexed = page_sitemap::unindexed(&state, snap.refdata.version());
+                if let Some(resp) =
+                    page_sitemap::response(req.uri().path(), &snap.refdata, &unindexed)
+                {
                     return resp;
                 }
             }
@@ -977,6 +980,7 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
                 Ok((page_body, indexable)) => {
                     body = page_body;
                     page_noindex = !indexable;
+                    page_sitemap::note_view(&state, &doc, indexable);
                 }
                 // A failure that may pass (busy, storage) is retryable, so
                 // a crawler keeps what it has rather than reading `noindex`.
