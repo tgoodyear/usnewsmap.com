@@ -4,14 +4,15 @@
   python3 en_pick_analysis.py --export check-en.jsonl [--set xiaomi-loc-v1] [--calibration-set cal-v1] [--reps 2000] [--seed 1]
       [--truth-corrections ../gold-corrections/a4-2509.jsonl]
 
-Reads /api/export rows (a_is, b_is and truth are there once a task settles). A settled task whose outcome is `a` or `b`
+The reading compared with LoC is whichever the rows name in a_is and b_is: `xiaomi` (#1867) or `tesseract` (en-read,
+#2122); keys in the report use that name. Reads /api/export rows (a_is, b_is and truth are there once a task settles). A settled task whose outcome is `a` or `b`
 is a win for the reading that side is, unless a reading has an @ touching a letter (plainly wrong: the other wins); `neither`, `unsure`, `notext` and `disputed` are counted and left out of the win rate.
 A task settled as `bad_crop` (its box was a build defect) is no evidence about either reading: it is in no figure but
 `left_out_build_defect`, and should be rebuilt (bad_crops.py lists them).
 The win rate is Xiaomi wins / (Xiaomi wins + LoC wins), with a page-clustered bootstrap interval (pages are
 resampled with replacement, --reps times), overall and by decade and by damage band. With --calibration-set, the
-tasks of that set carry a human truth (`xiaomi`, `loc` or `neither`) and the report gives how often the verdict
-matches it, and the win rate the truth gives on the same tasks.
+tasks of that set carry a human truth (`xiaomi` or `tesseract`, `loc`, or `neither`) and the report gives how often the verdict
+matches it, overall and by truth, and the win rate the truth gives on the same tasks.
 
 With --truth-corrections (JSON lines: `id`, `action` `change` with `truth`, or `drop`), the calibration report is
 given twice: under the exported truth (`calibration`) and with the corrections applied (`calibration_corrected`,
@@ -45,13 +46,13 @@ def verdict(row: dict):
     return out
 
 
-def win_rate(rows: list, key=verdict):
-    x = sum(1 for r in rows if key(r) == "xiaomi")
+def win_rate(rows: list, key=verdict, reader="xiaomi"):
+    x = sum(1 for r in rows if key(r) == reader)
     l = sum(1 for r in rows if key(r) == "loc")
     return (x / (x + l) if x + l else None), x, l
 
 
-def bootstrap(rows: list, reps: int, seed, key=verdict):
+def bootstrap(rows: list, reps: int, seed, key=verdict, reader="xiaomi"):
     """95% interval of the win rate, resampling whole pages."""
     pages = defaultdict(list)
     for r in rows:
@@ -63,7 +64,7 @@ def bootstrap(rows: list, reps: int, seed, key=verdict):
     rates = []
     for _ in range(reps):
         pick = [rng.choice(keys) for _ in keys]
-        x = sum(1 for p in pick for r in pages[p] if key(r) == "xiaomi")
+        x = sum(1 for p in pick for r in pages[p] if key(r) == reader)
         l = sum(1 for p in pick for r in pages[p] if key(r) == "loc")
         if x + l:
             rates.append(x / (x + l))
@@ -73,28 +74,42 @@ def bootstrap(rows: list, reps: int, seed, key=verdict):
     return [round(rates[int(0.025 * len(rates))], 4), round(rates[min(len(rates) - 1, int(0.975 * len(rates)))], 4)]
 
 
-def summary(rows: list, reps: int, seed, key=verdict) -> dict:
-    rate, x, l = win_rate(rows, key)
-    return {"tasks": len(rows), "xiaomi": x, "loc": l, "xiaomi_win_rate": None if rate is None else round(rate, 4),
-            "ci95_page_bootstrap": bootstrap(rows, reps, seed, key), "pages": len({r["page"] for r in rows}),
-            "other": dict(sorted(Counter(key(r) for r in rows if key(r) not in ("xiaomi", "loc")).items(), key=str))}
+def summary(rows: list, reps: int, seed, key=verdict, reader="xiaomi") -> dict:
+    rate, x, l = win_rate(rows, key, reader)
+    return {"tasks": len(rows), reader: x, "loc": l, f"{reader}_win_rate": None if rate is None else round(rate, 4),
+            "ci95_page_bootstrap": bootstrap(rows, reps, seed, key, reader), "pages": len({r["page"] for r in rows}),
+            "other": dict(sorted(Counter(key(r) for r in rows if key(r) not in (reader, "loc")).items(), key=str))}
+
+
+def reader_of(rows: list) -> str:
+    """The reading compared with LoC: the one non-`loc` value of a_is and b_is (`xiaomi` for #1867, `tesseract` for
+    en-read). Defaults to `xiaomi` when no settled row shows one; refuses a mix."""
+    seen = {r.get(k) for r in rows for k in ("a_is", "b_is")} - {None, "loc"}
+    if len(seen) > 1:
+        raise SystemExit(f"more than one reader against LoC in these rows: {sorted(seen)}; pick one with --set")
+    return seen.pop() if seen else "xiaomi"
 
 
 def truth_key(row: dict):
     return row.get("truth")
 
 
-def calibration(cal: list, reps: int, seed) -> dict:
+def calibration(cal: list, reps: int, seed, reader="xiaomi") -> dict:
     agree = Counter()
     for r in cal:
         agree[(r["truth"], verdict(r))] += 1
     match = sum(v for (t, o), v in agree.items() if t == o)
+    by_truth = {}
+    for t in sorted({t for t, _ in agree}):
+        n = sum(v for (tt, _), v in agree.items() if tt == t)
+        by_truth[t] = {"tasks": n, "verdict_matches_truth": round(agree[(t, t)] / n, 4)}
     return {
         "settled_with_truth": len(cal),
         "verdict_matches_truth": round(match / len(cal), 4) if cal else None,
+        "verdict_matches_truth_by_truth": by_truth,
         "truth_by_verdict": {f"{t}->{o}": v for (t, o), v in sorted(agree.items(), key=str)},
-        "xiaomi_win_rate_from_truth": summary(cal, reps, seed, truth_key),
-        "xiaomi_win_rate_from_picks": summary(cal, reps, seed)}
+        f"{reader}_win_rate_from_truth": summary(cal, reps, seed, truth_key, reader),
+        f"{reader}_win_rate_from_picks": summary(cal, reps, seed, verdict, reader)}
 
 
 def corrected(cal: list, corrections: list):
@@ -130,20 +145,22 @@ def main() -> None:
     settled = [r for r in rows if r.get("settled") and r.get("outcome") != "bad_crop"]
     # A row with a truth is a calibration item (the export has `truth` for those only): never in the pilot figures.
     main_rows = [r for r in settled if (a.set is None or r["set"] == a.set) and r["set"] != a.calibration_set and not r.get("truth")]
-    report = {"exported": len(rows), "settled": len(settled), "left_out_build_defect": len(defects), "overall": summary(main_rows, a.reps, a.seed)}
+    reader = reader_of(main_rows + [r for r in settled if r["set"] == a.calibration_set])
+    report = {"exported": len(rows), "settled": len(settled), "left_out_build_defect": len(defects), "reader": reader,
+              "overall": summary(main_rows, a.reps, a.seed, reader=reader)}
     for name, get in (("decade", lambda r: (r.get("strata") or {}).get("decade")),
                       ("damage_band", lambda r: (r.get("strata") or {}).get("damage_band"))):
         groups = defaultdict(list)
         for r in main_rows:
             groups[get(r)].append(r)
-        report["by_" + name] = {str(k): summary(v, a.reps, a.seed) for k, v in sorted(groups.items(), key=lambda kv: str(kv[0]))}
+        report["by_" + name] = {str(k): summary(v, a.reps, a.seed, reader=reader) for k, v in sorted(groups.items(), key=lambda kv: str(kv[0]))}
     if a.calibration_set:
         cal = [r for r in settled if r["set"] == a.calibration_set and r.get("truth")]
-        report["calibration"] = calibration(cal, a.reps, a.seed)
+        report["calibration"] = calibration(cal, a.reps, a.seed, reader)
         if a.truth_corrections:
             fixes = [json.loads(l) for l in open(a.truth_corrections, encoding="utf-8") if l.strip()]
             cal2, used = corrected(cal, fixes)
-            report["calibration_corrected"] = {"corrections": used, **calibration(cal2, a.reps, a.seed)}
+            report["calibration_corrected"] = {"corrections": used, **calibration(cal2, a.reps, a.seed, reader)}
     print(json.dumps(report, indent=1, ensure_ascii=False))
 
 
