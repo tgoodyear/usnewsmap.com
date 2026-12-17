@@ -429,24 +429,35 @@ fn set_heading(html: String, heading: &str) -> String {
 /// text, and whether it may be indexed: only when the release holds text
 /// for the page. Any other page keeps the home page's head, so it says
 /// nothing of its own and is not indexed.
-async fn page_view(state: &Arc<AppState>, doc: &str, body: Vec<u8>) -> (Vec<u8>, bool) {
+async fn page_view(
+    state: &Arc<AppState>,
+    doc: &str,
+    body: Vec<u8>,
+) -> Result<(Vec<u8>, bool), ApiError> {
     use usnm_core::page_id::PageId;
     let Ok(id) = doc.parse::<PageId>() else {
-        return (body, false);
+        return Ok((body, false));
     };
     let Some(key) = id.page_key() else {
-        return (body, false);
+        return Ok((body, false));
     };
     let text = match crate::routes::page_text::plain_text(state, doc).await {
         Ok(text) => text,
-        Err(_) => return (body, false),
+        // The release holds no text this view can show: a definite answer.
+        Err(
+            ApiError::NotFound(_)
+            | ApiError::BadRequest(_)
+            | ApiError::Unsupported(_)
+            | ApiError::PageTooLarge(_),
+        ) => return Ok((body, false)),
+        Err(error) => return Err(error),
     };
     let running = page::running_text(&text.lines);
     if running.is_empty() {
-        return (body, false);
+        return Ok((body, false));
     }
     let Ok(mut html) = String::from_utf8(body) else {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     };
     let snap = state.snapshot.load_full();
     let label = page::label(&key, &snap.refdata);
@@ -459,7 +470,7 @@ async fn page_view(state: &Arc<AppState>, doc: &str, body: Vec<u8>) -> (Vec<u8>,
         1,
     );
     let html = set_heading(html, &page::content(&label, &key, &text, &running));
-    (html.into_bytes(), true)
+    Ok((html.into_bytes(), true))
 }
 
 fn escape_html(text: &str) -> String {
@@ -944,9 +955,15 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
         } else if matches!(path, "/" | "/index.html") {
             body = insert_content(body, &search_links(&state.sitemap));
         } else if let Some(doc) = page_doc_id_of(path) {
-            let (page_body, indexable) = page_view(&state, &doc, body).await;
-            body = page_body;
-            page_noindex = !indexable;
+            match page_view(&state, &doc, body).await {
+                Ok((page_body, indexable)) => {
+                    body = page_body;
+                    page_noindex = !indexable;
+                }
+                // A failure that may pass (busy, storage) is retryable, so
+                // a crawler keeps what it has rather than reading `noindex`.
+                Err(error) => return error.into_response(),
+            }
         }
     }
     body = site_metadata(body, &state);

@@ -9,7 +9,7 @@
 //! carry `noindex`.
 
 use chrono::{Datelike, NaiveDate};
-use usnm_core::ids::PageKey;
+use usnm_core::ids::{PageKey, PSU_BATCH_PREFIX};
 use usnm_core::page_id::{PageId, Source};
 
 use super::escape_html;
@@ -118,24 +118,24 @@ pub(super) fn head(label: &Label, text: &str) -> Head {
 /// paragraphs, escaped.
 pub(super) fn content(label: &Label, key: &PageKey, page: &PlainText, text: &str) -> String {
     let mut html = format!("<h1>{}</h1>", escape_html(&label.name));
-    let loc_scan = page.kind == "loc"
-        || page.iiif.as_deref().is_some_and(|iiif| {
-            iiif.strip_prefix("https://")
-                .and_then(|rest| rest.split('/').next())
-                .is_some_and(|host| host == "loc.gov" || host.ends_with(".loc.gov"))
-        });
     let whose = if page.kind == "ours" {
         "Text from US News Map's own OCR of the scan."
     } else {
         "Text from the Library of Congress's OCR of the scan."
     };
-    html.push_str(&format!("<p>{whose}"));
-    if loc_scan {
-        html.push_str(&format!(
-            r#" <a href="{}">View the scan at the Library of Congress</a>."#,
-            escape_html(&key.viewer_url(None))
-        ));
-    }
+    // LoC's text is of LoC's scan; ours names its batch, which says whose
+    // scan it read (LoC's, or Penn State's).
+    let (viewer, site) = match page.batch.as_deref() {
+        Some(batch) if batch.starts_with(PSU_BATCH_PREFIX) => (
+            key.source_viewer_url(batch, None),
+            "Penn State University Libraries",
+        ),
+        _ => (key.viewer_url(None), "the Library of Congress"),
+    };
+    html.push_str(&format!(
+        r#"<p>{whose} <a href="{}">View the scan at {site}</a>."#,
+        escape_html(&viewer)
+    ));
     html.push_str("</p><section aria-label=\"Page text\">");
     let mut kept = 0;
     let mut paragraph = String::new();
@@ -214,7 +214,7 @@ mod tests {
         let page = PlainText {
             lines: vec![],
             kind: "loc".into(),
-            iiif: None,
+            batch: None,
         };
         let html = content(&label, &key, &page, "<b>bold</b> & more");
         assert!(
@@ -228,10 +228,17 @@ mod tests {
         let ours = PlainText {
             lines: vec![],
             kind: "ours".into(),
-            iiif: Some("https://example.org/iiif/x".into()),
+            batch: Some("batch_dlc_x_ver01".into()),
         };
         let html = content(&label, &key, &ours, "x");
         assert!(html.contains("own OCR"));
-        assert!(!html.contains("loc.gov"));
+        assert!(html.contains("www.loc.gov/resource/sn83045462"), "{html}");
+        let psu = PlainText {
+            batch: Some(format!("{PSU_BATCH_PREFIX}pst_x_ver01")),
+            ..ours
+        };
+        let html = content(&label, &key, &psu, "x");
+        assert!(html.contains("Penn State"), "{html}");
+        assert!(!html.contains("loc.gov"), "{html}");
     }
 }
