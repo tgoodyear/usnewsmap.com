@@ -2,6 +2,7 @@
 
   curl -s 'https://check.usnewsmap.com/api/export?lang=en' > check-en.jsonl
   python3 en_pick_analysis.py --export check-en.jsonl [--set xiaomi-loc-v1] [--calibration-set cal-v1] [--reps 2000] [--seed 1]
+      [--truth-corrections ../gold-corrections/a4-2509.jsonl]
 
 Reads /api/export rows (a_is, b_is and truth are there once a task settles). A settled task whose outcome is `a` or `b`
 is a win for the reading that side is, unless a reading has an @ touching a letter (plainly wrong: the other wins); `neither`, `unsure`, `notext` and `disputed` are counted and left out of the win rate.
@@ -11,6 +12,10 @@ The win rate is Xiaomi wins / (Xiaomi wins + LoC wins), with a page-clustered bo
 resampled with replacement, --reps times), overall and by decade and by damage band. With --calibration-set, the
 tasks of that set carry a human truth (`xiaomi`, `loc` or `neither`) and the report gives how often the verdict
 matches it, and the win rate the truth gives on the same tasks.
+
+With --truth-corrections (JSON lines: `id`, `action` `change` with `truth`, or `drop`), the calibration report is
+given twice: under the exported truth (`calibration`) and with the corrections applied (`calibration_corrected`,
+dropped tasks left out). The export is never changed; corrections that name no exported row are counted.
 """
 import argparse
 import importlib.util
@@ -79,6 +84,38 @@ def truth_key(row: dict):
     return row.get("truth")
 
 
+def calibration(cal: list, reps: int, seed) -> dict:
+    agree = Counter()
+    for r in cal:
+        agree[(r["truth"], verdict(r))] += 1
+    match = sum(v for (t, o), v in agree.items() if t == o)
+    return {
+        "settled_with_truth": len(cal),
+        "verdict_matches_truth": round(match / len(cal), 4) if cal else None,
+        "truth_by_verdict": {f"{t}->{o}": v for (t, o), v in sorted(agree.items(), key=str)},
+        "xiaomi_win_rate_from_truth": summary(cal, reps, seed, truth_key),
+        "xiaomi_win_rate_from_picks": summary(cal, reps, seed)}
+
+
+def corrected(cal: list, corrections: list):
+    """The calibration rows with corrections applied (a copy), and counts of what was applied."""
+    by_id = {c["id"]: c for c in corrections}
+    out, used = [], Counter()
+    for r in cal:
+        c = by_id.get(r.get("id"))
+        if c is None:
+            out.append(r)
+        elif c["action"] == "drop":
+            used["dropped"] += 1
+        elif c["action"] == "change":
+            used["changed"] += 1
+            out.append({**r, "truth": c["truth"], "truth_word": c.get("truth_word")})
+        else:
+            raise SystemExit(f"unknown correction action {c['action']!r} for {c['id']}")
+    used["not_in_calibration_rows"] = len(by_id) - used["dropped"] - used["changed"]
+    return out, dict(used)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--export", required=True)
@@ -86,6 +123,7 @@ def main() -> None:
     ap.add_argument("--calibration-set")
     ap.add_argument("--reps", type=int, default=2000)
     ap.add_argument("--seed", default="1")
+    ap.add_argument("--truth-corrections", help="JSON lines of calibration truth corrections (gold-corrections/)")
     a = ap.parse_args()
     rows = [json.loads(l) for l in open(a.export, encoding="utf-8") if l.strip()]
     defects = [r for r in rows if r.get("outcome") == "bad_crop"]
@@ -101,16 +139,11 @@ def main() -> None:
         report["by_" + name] = {str(k): summary(v, a.reps, a.seed) for k, v in sorted(groups.items(), key=lambda kv: str(kv[0]))}
     if a.calibration_set:
         cal = [r for r in settled if r["set"] == a.calibration_set and r.get("truth")]
-        agree = Counter()
-        for r in cal:
-            agree[(r["truth"], verdict(r))] += 1
-        match = sum(v for (t, o), v in agree.items() if t == o)
-        report["calibration"] = {
-            "settled_with_truth": len(cal),
-            "verdict_matches_truth": round(match / len(cal), 4) if cal else None,
-            "truth_by_verdict": {f"{t}->{o}": v for (t, o), v in sorted(agree.items(), key=str)},
-            "xiaomi_win_rate_from_truth": summary(cal, a.reps, a.seed, truth_key),
-            "xiaomi_win_rate_from_picks": summary(cal, a.reps, a.seed)}
+        report["calibration"] = calibration(cal, a.reps, a.seed)
+        if a.truth_corrections:
+            fixes = [json.loads(l) for l in open(a.truth_corrections, encoding="utf-8") if l.strip()]
+            cal2, used = corrected(cal, fixes)
+            report["calibration_corrected"] = {"corrections": used, **calibration(cal2, a.reps, a.seed)}
     print(json.dumps(report, indent=1, ensure_ascii=False))
 
 

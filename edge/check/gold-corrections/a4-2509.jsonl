@@ -1,0 +1,59 @@
+{"id": "de/rz-controls-v1/1870_138_0554_r19l5~2", "action": "change", "gold_was": "b", "gold": "neither"}
+{"id": "de/rz-controls-v1/1871_155_0279_r9l63~5", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1873_69_0497_r32l26~4", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1876_174_0602_r11l18~2", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1877_115_0137_r52l1~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1881_1_0662_TableCell_1642595031001_2710l6~1", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1881_1_0662_r2l12~19", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1881_1_0662_r2l12~2", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1881_1_0662_r2l12~5", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1887_134_0444_r6l46~2", "action": "change", "gold_was": "b", "gold": "neither"}
+{"id": "de/rz-controls-v1/1887_1_0330_TableCell_1643383875947_1318l5~3", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1887_54_0333_r11l87~0", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1891_5_0058_TableCell_1643662622320_4197l0~2", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1893_78_0481_r43l10~1", "action": "change", "gold_was": "b", "gold": "neither"}
+{"id": "de/rz-controls-v1/1893_78_0481_r9l11~2", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1893_78_0497_TableCell_1643704022661_2856l16~0", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1900_160_0099_TableCell_1648674593464_14411l0~1", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1906_1_0010_r54l22~1", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1910_299_0335_r25l17~10", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1910_299_0335_r25l17~19", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1910_299_0335_r25l17~8", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1912_2_0033_r9l5~0", "action": "change", "gold_was": "b", "gold": "a"}
+{"id": "de/rz-controls-v1/1912_74_0150_r8l5~0", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1914_150_0748_r53l3~8", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1916_169_0087_r55l28~2", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1918_1_0015_r78l5~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_266_0126_r29l56~0", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1918_266_0126_r29l56~2", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1918_268_0134_r20l8~6", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_268_0135_r11l63~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_268_0135_r21l40~5", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_71_0779_r21l3~0", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_71_0779_r21l3~3", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1918_72_0794_r14l21~0", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_72_0794_r14l21~6", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_72_0794_r2l20~10", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v1/1918_72_0794_r2l20~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v1/1918_72_0794_r2l20~8", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v2/1871_155_0279_r9l63~5", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1877_115_0137_r52l1~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1893_78_0497_TableCell_1643704022661_2856l16~0", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1906_1_0010_r54l22~1", "action": "drop", "reason": "badcrop"}
+{"id": "de/rz-controls-v2/1918_268_0134_r20l8~6", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_268_0135_r11l63~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_268_0135_r21l40~5", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_71_0779_r21l3~3", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_72_0794_r14l21~0", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_72_0794_r2l20~4", "action": "drop", "reason": "cant_tell"}
+{"id": "de/rz-controls-v2/1918_72_0794_r2l20~8", "action": "change", "gold_was": "b", "gold": "a"}
+{"id": "en-read/tess-loc-gold-v1/sn84024828_1899-06-17_ed-1_seq-1~3375", "action": "change", "truth_was": "neither", "truth_word_was": "ancient", "truth": "tesseract", "truth_word": "sufficient"}
+{"id": "en-read/tess-loc-gold-v1/sn84024828_1903-06-20_ed-1_seq-1~130", "action": "change", "truth_was": "loc", "truth_word_was": "mine", "truth": "neither", "truth_word": null}
+{"id": "en-read/tess-loc-gold-v1/sn84029386_1899-09-07_ed-1_seq-1~937", "action": "change", "truth_was": "neither", "truth_word_was": "burned", "truth": "loc", "truth_word": "burred"}
+{"id": "en-read/tess-loc-gold-v1/sn85047097_1896-07-21_ed-1_seq-2~1017", "action": "change", "truth_was": "neither", "truth_word_was": "position", "truth": "tesseract", "truth_word": "positions"}
+{"id": "en-read/tess-loc-gold-v1/sn85047097_1896-07-21_ed-1_seq-2~150", "action": "change", "truth_was": "loc", "truth_word_was": "export", "truth": "tesseract", "truth_word": "expert"}
+{"id": "en-read/tess-loc-gold-v1/sn85066387_1900-03-01_ed-1_seq-1~1379", "action": "change", "truth_was": "loc", "truth_word_was": "larger", "truth": "tesseract", "truth_word": "large"}
+{"id": "en-read/tess-loc-gold-v1/sn85066387_1900-04-01_ed-1_seq-1~420", "action": "change", "truth_was": "loc", "truth_word_was": "california", "truth": "tesseract", "truth_word": "cailfornia"}
+{"id": "en-read/tess-loc-gold-v1/sn87057934_1905-10-12_ed-1_seq-1~3911", "action": "change", "truth_was": "loc", "truth_word_was": "circumference", "truth": "neither", "truth_word": null}
+{"id": "en-read/tess-loc-gold-v1/sn87057934_1905-10-12_ed-1_seq-1~555", "action": "change", "truth_was": "neither", "truth_word_was": "this", "truth": "tesseract", "truth_word": "tis"}
+{"id": "en-read/tess-loc-gold-v1/sn88074142_1871-12-21_ed-1_seq-2~1837", "action": "change", "truth_was": "loc", "truth_word_was": "chairman", "truth": "neither", "truth_word": null}
