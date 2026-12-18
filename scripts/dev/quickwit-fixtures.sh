@@ -57,12 +57,38 @@ YAML
   fi
 }
 
+# The node this run started and has not stopped: a failed run stops it, so it
+# does not keep the port.
+node_pid=""
+stop_node_on_failure() {
+  local rc=$?
+  [ "$rc" -eq 0 ] || [ -z "$node_pid" ] && return 0
+  trap - EXIT INT TERM
+  [ -e "$work/writer.log" ] && tail -n 60 "$work/writer.log" >&2
+  kill "$node_pid" 2> /dev/null || true
+  for _ in $(seq 1 180); do
+    kill -0 "$node_pid" 2> /dev/null || break
+    sleep 1
+  done
+  kill -KILL "$node_pid" 2> /dev/null || true
+  return "$rc"
+}
+trap stop_node_on_failure EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 start() {
+  # A node already answering here would take the requests meant for this one.
+  if curl -sf --max-time 5 "$url/api/v1/version" > /dev/null; then
+    echo "error: something already answers at $url; set QUICKWIT_PORT" >&2
+    exit 1
+  fi
   node_config "$1" > "$work/$1.yaml"
   "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
-  echo $! > "$work/quickwit.pid"
+  node_pid=$!
+  echo "$node_pid" > "$work/quickwit.pid"
   for _ in $(seq 1 60); do
-    curl -sf "$url/api/v1/version" > /dev/null && return 0
+    curl -sf --max-time 5 "$url/api/v1/version" > /dev/null && return 0
     sleep 1
   done
   cat "$work/$1.log" >&2
@@ -75,7 +101,7 @@ stop() {
   kill "$pid"
   # The writer takes 30 to 40 s to stop (it decommissions its ingester), longer on a busy machine.
   for _ in $(seq 1 180); do
-    kill -0 "$pid" 2> /dev/null || return 0
+    kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
     sleep 1
   done
   echo "quickwit writer did not stop" >&2
@@ -102,7 +128,7 @@ for index in pages-base-fixture pages-delta-fixture-1 pages-ja-fixture congress-
       < "$docs" > "$work/${index}.jsonl"
     docs="$work/${index}.jsonl"
   fi
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$docs" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -117,7 +143,7 @@ for index in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg -- --common-grams-version 1 \
     < "$root/fixtures/data/indexes/${index}.jsonl" > "$work/${copy}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${copy}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${copy}/ingest?commit=force" \
     --data-binary @"$work/${copy}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${copy} rejected documents" >&2; exit 1; }
 done
@@ -134,7 +160,7 @@ for pair in pages-base-fixture:partitioned pages-delta-fixture-1:tagged; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example decade_fixture -- \
     --docs < "$root/fixtures/data/indexes/${pair%%:*}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -150,7 +176,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -167,7 +193,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --docs --loc-original < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -183,7 +209,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example page_language_fixture -- \
     --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
