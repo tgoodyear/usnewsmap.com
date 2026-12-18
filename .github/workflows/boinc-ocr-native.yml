@@ -181,7 +181,7 @@ jobs:
       # if no cache has that key yet, so the next pull request restores it. Nothing is restored
       # by a key prefix: the key names every input, and a changed one misses.
       # The key holds the tools the build takes from the runner image, not the image's version.
-      # Hosted images roll about weekly, over several days, and an image version in the key
+      # Hosted images are replaced often, and an image version in the key
       # would miss on most first runs though no tool changed. The weekly run builds from source
       # on the current image, which is what shows a toolchain that drifted.
       - name: Read the Tesseract build tools
