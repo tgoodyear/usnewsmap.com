@@ -3,11 +3,11 @@
 The BOINC MySQL on the BOINC host (CT 230 on pve, [onprem.md](onprem.md)) has three copies
 besides its own data directory:
 
-| Copy                               | Where                                              | How far behind  | Kept                               |
-| ---------------------------------- | -------------------------------------------------- | --------------- | ---------------------------------- |
-| Nightly Proxmox snapshot of CT 230 | the backup server on pve-big                       | up to a day     | as the backup job keeps it         |
-| Live replica                       | CT 237 ([db-replica.md](db-replica.md))           | seconds         | current only                       |
-| Dump and binlogs                   | R2 bucket `usnm-boinc-db-backup` (off site)        | about 5 minutes | 30 nightly dumps, binlogs to match |
+| Copy                               | Where                                       | How far behind  | Kept                               |
+| ---------------------------------- | ------------------------------------------- | --------------- | ---------------------------------- |
+| Nightly Proxmox snapshot of CT 230 | the backup server on pve-big                | up to a day     | as the backup job keeps it         |
+| Live replica                       | CT 237 ([db-replica.md](db-replica.md))     | seconds         | current only                       |
+| Dump and binlogs                   | R2 bucket `usnm-boinc-db-backup` (off site) | about 5 minutes | 30 nightly dumps, binlogs to match |
 
 The replica protects against losing CT 230 or pve, and the R2 copy against losing the house.
 Neither protects against a bad change that replicates: for that, restore from R2 to just before
