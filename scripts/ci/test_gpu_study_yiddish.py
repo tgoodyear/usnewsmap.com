@@ -16,6 +16,9 @@ from unittest import mock
 import zipfile
 
 
+# Limit for waits that only stop a hang: a process or file that a test waits for appears within a
+# few seconds on an idle machine and much later on a busy shared runner.
+HANG_GUARD_SECONDS = 600
 HERE = Path(__file__).resolve().parents[2] / "docs/reports/2026-11-gpu-studies/scripts/yiddish"
 WORK = Path.cwd() / f".study8-test-{os.getpid()}"
 
@@ -99,8 +102,9 @@ if [ "${BAD_GPU_STATUS:-0}" = 1 ]; then echo unknown; else echo 0; fi
             env=env or self.env,
             text=True,
             capture_output=True,
-            # About a second when idle; a busy runner has passed 25 s.
-            timeout=120,
+            # About a second when idle; a busy runner has passed 25 s. The scripts end by
+            # themselves, so this only stops a hang.
+            timeout=HANG_GUARD_SECONDS,
             check=False,
         )
 
@@ -212,19 +216,19 @@ while :; do /bin/sleep 0.2; done
         )
         process = subprocess.Popen(args, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            limit = time.monotonic() + 5
+            limit = time.monotonic() + HANG_GUARD_SECONDS
             while "RUN" not in self.trace_lines() and time.monotonic() < limit:
                 time.sleep(0.05)
             self.assertIn("RUN", self.trace_lines())
             process.send_signal(signal.SIGTERM)
-            process.communicate(timeout=8)
+            process.communicate(timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 143)
             trace = self.trace_lines()
             self.assertLess(trace.index("STOPPED"), trace.index("BOINC --set_gpu_mode auto"))
         finally:
             if process.poll() is None:
                 process.terminate()
-                process.communicate(timeout=8)
+                process.communicate(timeout=HANG_GUARD_SECONDS)
 
     def test_window_driver_calls_sibling_and_stops_on_failure(self):
         scripts = self.work / "scripts" / "yiddish"
@@ -273,8 +277,8 @@ sys.exit(int(os.environ.get('RUN_RC', '0')))
         args = (
             "bash", str(scripts / "qwen-native-units.sh"), "--units", str(units),
             "--app-dir", str(appdir), "--app", "dummy", "--plan-class", "synthetic",
-            "--scratch", str(self.work / "scratch"), "--until", str(int(time.time()) + 20),
-            "--boinc-until", str(int(time.time()) + 80), "--unit-seconds", "1",
+            "--scratch", str(self.work / "scratch"), "--until", str(int(time.time()) + 300),
+            "--boinc-until", str(int(time.time()) + 360), "--unit-seconds", "1",
             "--gpu-log", str(self.work / "gpu.log"),
         )
         return list(args), unit
@@ -603,7 +607,7 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
             with self.assertRaises(ProcessLookupError, msg=f"process {pid} survived cleanup"):
                 os.kill(pid, 0)
 
-    def full_window_fixture(self, kill_inner=False):
+    def full_window_fixture(self, kill_inner=False, window_seconds=360):
         scripts = self.work / "scripts" / "yiddish"
         scripts.mkdir(parents=True)
         appdir = self.work / "app"
@@ -631,13 +635,12 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         unit.mkdir(parents=True)
         (unit / "qwen.json").write_text("synthetic", encoding="utf-8")
         (unit / "page.jpg").write_bytes(b"synthetic")
-        # The window ends 60 s before --seconds. When the inner supervisor is killed the run ends
-        # as soon as the descendants are adopted and reaped, so a long window costs nothing and the
-        # deadline only has to outlast a slow start of the workload. The other case waits for its
-        # deadline (status 124), so it keeps the short window.
-        window_seconds = "360" if kill_inner else "68"
+        # The window ends 60 s before --seconds. A test that ends the run itself (a killed or
+        # signalled supervisor) finishes as soon as the descendants are reaped, so a long window
+        # costs nothing and its deadline only has to outlast a slow start of the workload. The
+        # test that waits for the deadline passes a short window and handles a slow start itself.
         args = (
-            "bash", str(scripts / "gpu-window.sh"), "--seconds", window_seconds, "--unit-seconds", "1",
+            "bash", str(scripts / "gpu-window.sh"), "--seconds", str(window_seconds), "--unit-seconds", "1",
             "--wait-max", "0", "--units", str(units), "--log", str(self.work / "window.log"),
         )
         env = self.env.copy()
@@ -646,8 +649,23 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
 
     @unittest.skipUnless(sys.platform == "linux", "the native supervisor requires Linux")
     def test_window_reaps_detached_descendants_before_gpu_restore(self):
-        args, env, marker, unit = self.full_window_fixture()
-        result = self.run_script(*args, env=env)
+        # What is proved is that the deadline ends a running workload and reaps its detached
+        # descendants. The deadline is 60 s before the end of the window, counted from the start of
+        # the script, so on a busy runner a short window can end before the workload has started
+        # and there is nothing to reap. Then the window is widened and the run repeated, up to a
+        # long window; the checks below only run on a run whose workload started.
+        for window_seconds in (68, 90, 150, 270):
+            self.trace.unlink(missing_ok=True)
+            self.state.unlink(missing_ok=True)
+            args, env, marker, unit = self.full_window_fixture(window_seconds=window_seconds)
+            result = self.run_script(*args, env=env)
+            if marker.exists():
+                break
+            shutil.rmtree(self.work / "scripts")
+            shutil.rmtree(self.work / "app")
+            shutil.rmtree(self.work / "units")
+            (self.work / "window.log").unlink(missing_ok=True)
+        self.assertTrue(marker.exists(), "the workload never started before the window's deadline")
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assert_gone(marker)
         self.assertFalse((unit / "result.json").exists())
@@ -700,12 +718,12 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         args, env, marker, _ = self.full_window_fixture()
         process = subprocess.Popen(args, cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            limit = time.monotonic() + 6
+            limit = time.monotonic() + HANG_GUARD_SECONDS
             while not marker.exists() and time.monotonic() < limit:
                 time.sleep(0.05)
             self.assertTrue(marker.exists())
             process.send_signal(signal.SIGTERM)
-            _, stderr = process.communicate(timeout=15)
+            _, stderr = process.communicate(timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 143, stderr.decode())
             self.assert_gone(marker)
             trace = self.trace_lines()
@@ -720,10 +738,10 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
                             pass
                 process.terminate()
                 try:
-                    process.communicate(timeout=8)
+                    process.communicate(timeout=HANG_GUARD_SECONDS)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.communicate(timeout=8)
+                    process.communicate(timeout=HANG_GUARD_SECONDS)
 
     @unittest.skipUnless(sys.platform == "linux", "the native supervisor requires Linux")
     def test_window_keeps_gpu_suspended_if_outer_supervisor_is_killed(self):
@@ -731,7 +749,7 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         process = subprocess.Popen(args, cwd=self.work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         descriptors = []
         try:
-            limit = time.monotonic() + 6
+            limit = time.monotonic() + HANG_GUARD_SECONDS
             while not marker.exists() and time.monotonic() < limit:
                 time.sleep(0.05)
             self.assertTrue(marker.exists())
@@ -745,14 +763,14 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
             self.assertEqual(parent(outer), process.pid)
             descriptors = [os.pidfd_open(pid) for pid in [inner, outer, *pids]]
             signal.pidfd_send_signal(descriptors[1], signal.SIGKILL)
-            _, stderr = process.communicate(timeout=8)
+            _, stderr = process.communicate(timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 125, stderr.decode())
             trace = self.trace_lines()
             self.assertIn("BOINC --set_gpu_mode never 0", trace)
             self.assertNotIn("BOINC --set_gpu_mode auto", trace)
 
             signal.pidfd_send_signal(descriptors[0], signal.SIGTERM)
-            limit = time.monotonic() + 8
+            limit = time.monotonic() + HANG_GUARD_SECONDS
             while time.monotonic() < limit:
                 try:
                     self.assert_gone(marker)
@@ -769,17 +787,25 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
                 os.close(fd)
             if process.poll() is None:
                 process.kill()
-                process.communicate(timeout=8)
+                process.communicate(timeout=HANG_GUARD_SECONDS)
 
     @unittest.skipUnless(sys.platform == "linux", "the native supervisor requires Linux")
     def test_deadline_kills_detached_descendants(self):
         marker = self.work / "pids.json"
-        until = time.time() + 1.5
-        result = self.run_script(
-            sys.executable, "-I", str(HERE / "run-deadline.py"),
-            "--until", str(until), "--boinc-until", str(until + 60),
-            "--", sys.executable, "-c", self.descendant_workload(marker, orphan=False),
-        )
+        # The deadline is counted from now, so on a busy runner a short one can pass before the
+        # workload has started its descendants and there is nothing to reap. Then the deadline is
+        # widened and the run repeated; the checks only run on a run whose workload started.
+        for seconds in (1.5, 5, 15, 45):
+            marker.unlink(missing_ok=True)
+            until = time.time() + seconds
+            result = self.run_script(
+                sys.executable, "-I", str(HERE / "run-deadline.py"),
+                "--until", str(until), "--boinc-until", str(until + 60),
+                "--", sys.executable, "-c", self.descendant_workload(marker, orphan=False),
+            )
+            if marker.exists():
+                break
+        self.assertTrue(marker.exists(), "the workload never started before the deadline")
         self.assertEqual(result.returncode, 124, result.stderr)
         self.assert_gone(marker)
 
@@ -788,7 +814,7 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         marker = self.work / "pids.json"
         result = self.run_script(
             sys.executable, "-I", str(HERE / "run-deadline.py"),
-            "--until", str(time.time() + 10), "--no-boinc", "--", sys.executable, "-c",
+            "--until", str(time.time() + 300), "--no-boinc", "--", sys.executable, "-c",
             self.descendant_workload(marker, orphan=True),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -799,23 +825,23 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         marker = self.work / "pids.json"
         args = (
             sys.executable, "-I", str(HERE / "run-deadline.py"),
-            "--until", str(time.time() + 20), "--no-boinc", "--", sys.executable, "-c",
+            "--until", str(time.time() + 300), "--no-boinc", "--", sys.executable, "-c",
             self.descendant_workload(marker, orphan=False),
         )
         process = subprocess.Popen(args, cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            limit = time.monotonic() + 5
+            limit = time.monotonic() + HANG_GUARD_SECONDS
             while not marker.exists() and time.monotonic() < limit:
                 time.sleep(0.05)
             self.assertTrue(marker.exists())
             process.send_signal(signal.SIGTERM)
-            _, stderr = process.communicate(timeout=8)
+            _, stderr = process.communicate(timeout=HANG_GUARD_SECONDS)
             self.assertEqual(process.returncode, 143, stderr.decode())
             self.assert_gone(marker)
         finally:
             if process.poll() is None:
                 process.terminate()
-                process.communicate(timeout=8)
+                process.communicate(timeout=HANG_GUARD_SECONDS)
 
 
 if __name__ == "__main__":
