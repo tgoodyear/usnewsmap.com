@@ -410,7 +410,7 @@ jobs:
           path: target/boinc-node-client.tar.gz
 
   # The BOINC server image and the bridge job image (boinc/images). Built, smoke-tested
-  # and not pushed: where they are published is the maintainer's step (docs/images.md).
+  # and not pushed: where they are published is the maintainer's step (docs/boinc/apps/images.md).
   contrib-images:
     name: contrib-compute (server and bridge images)
     needs: changes

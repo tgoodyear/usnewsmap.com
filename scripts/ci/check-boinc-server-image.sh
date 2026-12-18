@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The BOINC server image (--image, boinc/images/server) has the stock daemons PR #441
 # runs, the project tools, the wrapper, Apache with PHP, and can make an upload key pair. It does
-# not start the project: that needs MySQL, Key Vault and a share (UNVERIFIED, docs/images.md).
+# not start the project: that needs MySQL, Key Vault and a share (UNVERIFIED, docs/boinc/apps/images.md).
 set -euo pipefail
 usage() { echo "usage: scripts/ci/check-boinc-server-image.sh --image IMAGE" >&2; exit 2; }
 image=""

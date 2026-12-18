@@ -17,7 +17,6 @@ const STOPS: [number, number, number][] = [
   [178, 24, 43],
 ];
 
-export const SKEW_CAP = 8;
 /** Legend ticks, in times the other places' rate. */
 export const SKEW_TICKS = [1 / 8, 1 / 4, 1 / 2, 1, 2, 4, 8];
 /** Fill opacity (0–255): clearly above or below 1, and "can't tell". */

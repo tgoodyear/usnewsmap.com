@@ -186,4 +186,4 @@ The pre-stated rules gave a clear answer for three languages and a provisional o
 
 ## Reproducing
 
-`scripts/ocr-survey/tesseract_crops.py`, `scripts/ocr-survey/loc_column.py`, `scripts/ocr-survey/reader_draw.py` and the scripts in `scripts/` beside the protocol rebuild every input and score in this report. The sets and per-crop outputs are not published, because the source terms of several sets restrict redistribution.
+`scripts/archive/2026-11/tesseract_crops.py`, `scripts/ocr-survey/loc_column.py`, `scripts/archive/2026-11/reader_draw.py` and the scripts in `scripts/` beside the protocol rebuild every input and score in this report. The sets and per-crop outputs are not published, because the source terms of several sets restrict redistribution.
