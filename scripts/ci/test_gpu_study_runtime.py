@@ -16,6 +16,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 STUDY = ROOT / "docs" / "reports" / "2026-11-gpu-studies" / "scripts"
 WORK = ROOT / f".gpu-study-runtime-test-{os.getpid()}"
+# The scripts and stubs here end by themselves and nothing observable says when, so these limits
+# only stop a hang. A script takes a few seconds on an idle machine and far longer on a busy shared
+# runner, where a fixed 10 s or 60 s was passed.
+HANG_GUARD_SECONDS = 600
 
 
 def executable(path, text):
@@ -55,7 +59,7 @@ class GPUStudyRuntimeTests(unittest.TestCase):
 
     def run_command(self, command, env):
         return subprocess.run(
-            command, cwd=ROOT, env=env, text=True, capture_output=True, timeout=60, check=False
+            command, cwd=ROOT, env=env, text=True, capture_output=True, timeout=HANG_GUARD_SECONDS, check=False
         )
 
     def job_fixture(self, script_name, statuses, device=True, case=None):
@@ -100,7 +104,10 @@ if args[:2] == ["-m", "vllm.entrypoints.openai.api_server"]:
     signal.signal(signal.SIGTERM, stop)
     record("SERVER started")
     Path(os.environ["SERVER_READY"]).touch()
-    deadline = time.monotonic() + 10
+    # The script stops this stub with SIGTERM once the reader ends; this only ends a stub nobody
+    # stopped. It must outlast a slow script on a busy runner, or the stub exits first and the
+    # script has no server to stop.
+    deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         time.sleep(0.05)
     record("SERVER expired")
@@ -162,7 +169,9 @@ if [ "${FAIL_DATE_AT:-0}" = "$((n + 1))" ]; then exit 19; fi
             bin_dir / "curl",
             """#!/bin/bash
 [ "$*" = '-fsS -m 2 http://127.0.0.1:8000/health' ] || exit 97
-for ((n = 0; n < 200; n++)); do
+# Stands in for curl waiting up to 2 s on a live server; the stub server needs a moment to start,
+# and longer on a busy runner, so it waits for the ready file for up to 60 s.
+for ((n = 0; n < 6000; n++)); do
   [ -e "$SERVER_READY" ] && exit 0
   /bin/sleep 0.01
 done
@@ -218,7 +227,7 @@ exit 1
                     env["FAIL_DATE_AT"] = "2"
                 result = self.run_command(["bash", str(script)], env)
                 events = self.trace(env)
-                deadline = time.monotonic() + 11
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while (
                     "SERVER started" in events
                     and "SERVER stopped" not in events
@@ -513,7 +522,7 @@ done
                 }
                 result = subprocess.run(
                     ["/bin/bash", str(STUDY / script), *args],
-                    cwd=case, env=env, text=True, capture_output=True, timeout=30, check=False,
+                    cwd=case, env=env, text=True, capture_output=True, timeout=HANG_GUARD_SECONDS, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("cannot enter study root", result.stderr)
