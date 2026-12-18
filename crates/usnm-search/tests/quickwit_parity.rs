@@ -7,6 +7,7 @@
 
 use std::io::BufRead;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::NaiveDate;
@@ -450,19 +451,55 @@ fn sorted_cells(mut c: Vec<CubeCell>) -> Vec<CubeCell> {
     c
 }
 
-#[tokio::test]
+/// Runs `check` on each of the searched sets in a task of its own and adds up
+/// the counts they return. The sets are independent of each other, and one
+/// after another their checks were the longest part of the job.
+async fn on_every_set<F, Fut>(mem: &Arc<MemoryBackend>, check: F) -> usize
+where
+    F: Fn(Arc<MemoryBackend>, QuickwitBackend, &'static str, IndexSet) -> Fut,
+    Fut: std::future::Future<Output = usize> + Send + 'static,
+{
+    let tasks: Vec<_> = searched_sets()
+        .into_iter()
+        .map(|(sname, set)| {
+            let qw = quickwit().expect("QUICKWIT_URL is set");
+            tokio::spawn(check(Arc::clone(mem), qw, sname, set))
+        })
+        .collect();
+    let mut total = 0;
+    for task in tasks {
+        match task.await {
+            Ok(n) => total += n,
+            // A failed assertion fails the test with its own message.
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
+    }
+    total
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn summaries_and_cubes_match_the_reference_backend() {
-    let Some(qw) = quickwit() else {
+    if quickwit().is_none() {
         eprintln!("QUICKWIT_URL not set; skipping");
         return;
-    };
-    let mem = memory();
+    }
+    let mem = Arc::new(memory());
+    let checked = on_every_set(&mem, |mem, qw, sname, set| async move {
+        summaries_and_cubes_on(&mem, &qw, sname, &set).await
+    })
+    .await;
+    assert!(checked > 100, "only {checked} cases ran");
+}
+
+/// The cases of [`summaries_and_cubes_match_the_reference_backend`] on one set.
+async fn summaries_and_cubes_on(
+    mem: &MemoryBackend,
+    qw: &QuickwitBackend,
+    sname: &str,
+    set: &IndexSet,
+) -> usize {
     let mut checked = 0;
-    for ((sname, set), (qname, q)) in searched_sets()
-        .into_iter()
-        .flat_map(|s| queries().into_iter().map(move |q| (s.clone(), q)))
-    {
-        let set = &set;
+    for (qname, q) in queries() {
         for (fname, f) in filter_cases() {
             for spec in specs(&f) {
                 let mut f = f.clone();
@@ -519,7 +556,7 @@ async fn summaries_and_cubes_match_the_reference_backend() {
             }
         }
     }
-    assert!(checked > 100, "only {checked} cases ran");
+    checked
 }
 
 /// The fixtures exercise American Stories' text: some pages match only
@@ -792,20 +829,34 @@ async fn at_least_n_counts_what_minimum_should_match_does() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hits_pages_match_the_reference_backend() {
-    let Some(qw) = quickwit() else {
+    if quickwit().is_none() {
         eprintln!("QUICKWIT_URL not set; skipping");
         return;
-    };
-    let mem = memory();
+    }
+    let mem = Arc::new(memory());
+    let from_american_stories = on_every_set(&mem, |mem, qw, sname, set| async move {
+        hits_pages_on(&mem, &qw, sname, &set).await
+    })
+    .await;
+    assert!(
+        from_american_stories > 0,
+        "no snippets from American Stories' text"
+    );
+}
+
+/// The cases of [`hits_pages_match_the_reference_backend`] on one set; how
+/// many snippets came from American Stories' text.
+async fn hits_pages_on(
+    mem: &MemoryBackend,
+    qw: &QuickwitBackend,
+    sname: &str,
+    set: &IndexSet,
+) -> usize {
     let f = filters("1895-01-01", "1897-12-31");
     let mut from_american_stories = 0;
-    for ((sname, set), (qname, q)) in searched_sets()
-        .into_iter()
-        .flat_map(|s| queries().into_iter().map(move |q| (s.clone(), q)))
-    {
-        let set = &set;
+    for (qname, q) in queries() {
         for selector in [
             HitsQuery {
                 place_id: Some("P00001".into()),
@@ -895,10 +946,7 @@ async fn hits_pages_match_the_reference_backend() {
             }
         }
     }
-    assert!(
-        from_american_stories > 0,
-        "no snippets from American Stories' text"
-    );
+    from_american_stories
 }
 
 /// Pages without a query (#274): both backends list the same pages of a
