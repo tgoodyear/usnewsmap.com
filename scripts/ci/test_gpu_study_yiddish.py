@@ -631,8 +631,13 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
         unit.mkdir(parents=True)
         (unit / "qwen.json").write_text("synthetic", encoding="utf-8")
         (unit / "page.jpg").write_bytes(b"synthetic")
+        # The window ends 60 s before --seconds. When the inner supervisor is killed the run ends
+        # as soon as the descendants are adopted and reaped, so a long window costs nothing and the
+        # deadline only has to outlast a slow start of the workload. The other case waits for its
+        # deadline (status 124), so it keeps the short window.
+        window_seconds = "360" if kill_inner else "68"
         args = (
-            "bash", str(scripts / "gpu-window.sh"), "--seconds", "68", "--unit-seconds", "1",
+            "bash", str(scripts / "gpu-window.sh"), "--seconds", window_seconds, "--unit-seconds", "1",
             "--wait-max", "0", "--units", str(units), "--log", str(self.work / "window.log"),
         )
         env = self.env.copy()
@@ -668,7 +673,7 @@ with open({str(marker)!r}, 'w') as f: json.dump([os.getpid(), server.pid], f)
             "--units", str(unit.parent), "--app-dir", str(self.work / "app"),
             "--app", "usnm_qwen_1.17_x86_64-pc-linux-gnu_nvidia_vulkan_8b",
             "--plan-class", "synthetic", "--scratch", str(self.work / "scratch"),
-            "--until", str(int(time.time()) + 15), "--no-boinc", "--unit-seconds", "1",
+            "--until", str(int(time.time()) + 300), "--no-boinc", "--unit-seconds", "1",
             "--gpu-log", str(self.work / "gpu.log"),
         )
         try:
