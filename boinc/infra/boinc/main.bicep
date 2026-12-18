@@ -302,10 +302,6 @@ module bridgeJob 'modules/bridge-job.bicep' = if (withApp) {
     projectStorageName: app!.outputs.projectStorageName
     workloadProfileName: app!.outputs.workloadProfileName
     timeoutSeconds: bridgeTimeoutSeconds
-    extraEnv: env == 'prod' ? [
-      { name: 'BRIDGE_STEP', value: 'iris-bundle-collect' }
-      { name: 'IRIS_CAMPAIGN', value: 'overproof-100-v12' }
-    ] : []
   }
 }
 
