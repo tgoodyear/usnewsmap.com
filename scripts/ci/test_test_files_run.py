@@ -47,6 +47,7 @@ def load(name):
 
 
 runner = load("run-unit-tests")
+workflow = load("workflow_commands")
 
 
 def tracked_test_files():
@@ -61,153 +62,56 @@ def tracked_test_files():
 # Containerfile copies them from.
 IMAGE_DIRS = {"/opt/train": "boinc/apps/train"}
 
-KEY = re.compile(r"^(\s*)(- )?([\w-]+):(?:\s+(.*))?$")
-BLOCK = re.compile(r"^[|>][+-]?\d*$")
-
-
-def run_steps(text):
-    """(working directory, script) of every `run:` in one workflow or composite action.
-
-    Only scripts count as running anything: comments, step names and other keys never reach the
-    caller. The CI interpreter has no YAML parser, so this reads by indentation: a step is a list
-    item whose keys sit two columns in, `run` is a plain or block scalar, and a job's
-    `defaults.run.working-directory` holds until a key further out begins the next job.
-    """
-    lines = text.splitlines()
-    steps, item, job_dir, job_indent = [], None, ".", -1
-    i = 0
-
-    def close(item):
-        if item:
-            steps.extend((item["dir"] or job_dir, script) for script in item["runs"])
-
-    while i < len(lines):
-        line = lines[i]
-        i += 1
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if item and indent < item["indent"] and not line.lstrip().startswith("- "):
-            close(item)
-            item = None
-        if indent < job_indent:
-            job_dir, job_indent = ".", -1
-        m = KEY.match(line)
-        if not m:
-            continue
-        if m.group(2):
-            close(item)
-            item = {"indent": indent + 2, "dir": None, "runs": []}
-            indent += 2
-        key, value = m.group(3), (m.group(4) or "").strip()
-        body = []
-        style = value.split(" #")[0].strip()
-        if BLOCK.match(style):
-            while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > indent):
-                body.append(lines[i])
-                i += 1
-            # A folded scalar (>) is one line to the shell; a literal one (|) keeps its lines.
-            value = " ".join(b.strip() for b in body) if style.startswith(">") else "\n".join(body)
-        else:
-            value = value.strip("'\"")
-        if key == "defaults":
-            for j in range(i, len(lines)):
-                later = lines[j]
-                if later.strip() and len(later) - len(later.lstrip()) <= indent:
-                    break
-                found = re.match(r"\s*working-directory:\s*(\S+)", later)
-                if found:
-                    job_dir, job_indent = found.group(1).strip("'\""), indent
-        elif item and indent == item["indent"]:
-            if key == "run":
-                item["runs"].append(value)
-            elif key == "working-directory":
-                item["dir"] = value
-    close(item)
-    return steps
-
-
-def ci_steps():
-    paths = sorted((ROOT / ".github/workflows").glob("*.yml")) + sorted((ROOT / ".github/actions").glob("*/action.yml"))
-    return [step for p in paths for step in run_steps(p.read_text())]
-
-
-def join(base, rel):
-    """`rel` under `base` as a repository path, or None when either is not a fixed path in it."""
-    if base is None or "$" in rel or rel.startswith(("/", "~")):
-        return None
-    out = Path(base, rel).as_posix() if rel != "." else Path(base).as_posix()
-    parts = []
-    for part in out.split("/"):
-        if part == "..":
-            if not parts:
-                return None
-            parts.pop()
-        elif part not in (".", ""):
-            parts.append(part)
-    return "/".join(parts) or "."
-
-
-def words(line):
-    line = re.sub(r"(^|\s)#.*$", "", line)
-    return re.findall(r"[^\s'\"();&|<>=]+", line)
-
-
 def is_test_name(name):
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+PYTHON = re.compile(r"python[\d.]*|pytest")
+NOT_A_RUN = {"py_compile", "compileall", "pip", "install"}
+
+
+def python_command(directories, words):
+    """(directories, words) of the Python or pytest command these words run, or None.
+
+    `docker run` and `podman run` count when the container's command is Python: its directory
+    is the one `-w` names under the checkout's mount, and unknown without both.
+    """
+    if PYTHON.fullmatch(workflow.program(words)):
+        return directories, words
+    if workflow.program(words) in ("docker", "podman") and "run" in words:
+        if not any(PYTHON.fullmatch(w.rsplit("/", 1)[-1]) for w in words[1:]):
+            return None
+        mount = next((m.group(1) for w in words for m in [re.match(r"\$\{?PWD\}?:(/[^:]+)", w)] if m), None)
+        workdir = next((words[at + 1] for at, w in enumerate(words[:-1]) if w in ("-w", "--workdir")), None)
+        if mount and workdir and workflow.inside(workdir, mount):
+            return [workflow.join(".", workdir[len(mount):].lstrip("/") or ".")], words
+        return [None], words
+    return None
 
 
 def step_runs(directory, script, image_dirs):
     """What one script runs: test file paths, (directory, pattern) unittest discoveries, and
     directories pytest collects, each a repository path."""
     files, discoveries, collected = set(), set(), set()
-    here = None if "$" in directory else join(".", directory)
-    loops = {}
-    for line in re.sub(r"\\\n\s*", " ", script).splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    for directories, words in workflow.commands(directory, script):
+        found = python_command(directories, words)
+        if not found or NOT_A_RUN & set(words):
             continue
-        loop = re.match(r"for (\w+) in ([^;]+);\s*do\b", line)
-        if loop:
-            loops[loop.group(1)] = [n.strip("'\"") for n in loop.group(2).split()]
-        if re.match(r"done\b", line):
-            loops.clear()
-        tokens = words(line)
-        subshell = line.startswith("(")
-        dirs = [here]
-        mount = re.search(r"\$PWD:(/[\w/.-]+?)(?::\w+)?[\"'\s]", line)
-        if mount and "-w" in tokens:
-            inside = tokens[tokens.index("-w") + 1]
-            if inside == mount.group(1) or inside.startswith(mount.group(1) + "/"):
-                dirs = [join(".", inside[len(mount.group(1)):].lstrip("/") or ".")]
-        for at, token in enumerate(tokens):
-            if token in ("cd", "pushd") and at + 1 < len(tokens):
-                target = tokens[at + 1]
-                var = re.search(r"\$\{?(\w+)\}?", target)
-                if var and var.group(1) in loops:
-                    dirs = [join(d, target.replace(var.group(0), n)) for d in dirs for n in loops[var.group(1)]]
-                else:
-                    dirs = [join(d, target) for d in dirs]
-                if not subshell:
-                    here = dirs[0] if len(dirs) == 1 else None
-        # Only a Python or pytest command runs a test: installing pytest or compiling a file does not.
-        if (not any(re.fullmatch(r"(.*/)?(python[\d.]*|pytest)", t) for t in tokens)
-                or {"py_compile", "compileall", "install"} & set(tokens)):
-            continue
-        if "discover" in tokens:
-            option = lambda flag, default: tokens[tokens.index(flag) + 1] if flag in tokens[:-1] else default
+        directories, words = found
+        if "discover" in words:
+            option = lambda flag, default: words[words.index(flag) + 1] if flag in words[:-1] else default
             start, pattern = option("-s", "."), option("-p", "test*.py")
-            discoveries.update((join(d, start), pattern) for d in dirs if join(d, start))
+            discoveries.update((workflow.join(d, start), pattern) for d in directories if workflow.join(d, start))
             continue
-        named = [t for t in tokens if is_test_name(t.rsplit("/", 1)[-1])]
-        for token in named:
-            inside = next((d for d in image_dirs if token.startswith(d + "/")), None)
-            if inside:
-                files.add(image_dirs[inside] + token[len(inside):])
+        named = [w for w in words if not re.search(r"\s", w) and is_test_name(w.rsplit("/", 1)[-1])]
+        for word in named:
+            image = next((d for d in image_dirs if word.startswith(d + "/")), None)
+            if image:
+                files.add(image_dirs[image] + word[len(image):])
             else:
-                files.update(join(d, token) for d in dirs if join(d, token))
-        if not named and "pytest" in tokens:
-            collected.update(d for d in dirs if d)
+                files.update(workflow.join(d, word) for d in directories if workflow.join(d, word))
+        if not named and "pytest" in words:
+            collected.update(d for d in directories if d)
     return files, discoveries, collected
 
 
@@ -226,20 +130,17 @@ class Named:
     def __contains__(self, rel):
         if rel in self.files:
             return True
-        parent, name = (rel.rsplit("/", 1) + [""])[:2] if "/" in rel else (".", rel)
-        if any(parent == d or parent.startswith(d + "/") for d in self.collected):
+        parent, name = rel.rsplit("/", 1) if "/" in rel else (".", rel)
+        if any(workflow.inside(parent, d) for d in self.collected):
             return True
         # unittest discovery takes the start directory's matching files, and goes down only
         # through packages.
         for start, pattern in self.discoveries:
-            if not fnmatch.fnmatch(name, pattern):
+            if not fnmatch.fnmatch(name, pattern) or not workflow.inside(parent, start):
                 continue
-            if parent == start:
+            below = [] if parent == start else (parent if start == "." else parent[len(start) + 1:]).split("/")
+            if all((self.root / start / "/".join(below[:n + 1]) / "__init__.py").exists() for n in range(len(below))):
                 return True
-            if parent.startswith(start + "/"):
-                below = parent[len(start) + 1:].split("/")
-                if all((self.root / start / "/".join(below[:n + 1]) / "__init__.py").exists() for n in range(len(below))):
-                    return True
         return False
 
 
@@ -250,7 +151,7 @@ class EveryTestFileRuns(unittest.TestCase):
         run, left_out = runner.selected()
         cls.selected = {rel for rel, _ in run}
         cls.excluded = {rel for rel, _ in left_out}
-        cls.named = Named(ci_steps())
+        cls.named = Named(workflow.ci_steps())
 
     def runs(self, rel):
         return rel in self.selected or rel in self.named
@@ -336,6 +237,14 @@ jobs:
           done
           docker run --rm "$TAG" python /opt/listed/test_j.py -v
           docker run --rm "$TAG" python /opt/elsewhere/test_k.py -v
+      - run: |
+          echo "python3 -m unittest -v quoted/test_q.py"
+          echo start && python3 -m unittest adjacent/test_r.py; echo python3 -m unittest echoed/test_s.py
+          python3 - <<'PY'
+          print("this isn't a run of heredoc/test_h.py")
+          PY
+          out=$(python3 -m unittest substituted/test_u.py)
+          PYTHONPATH=lib timeout 60 python3 -m unittest prefixed/test_v.py
 """
 
 
@@ -348,7 +257,7 @@ class Matching(unittest.TestCase):
         (cls.tmp / "anypattern/package/inner").mkdir(parents=True)
         (cls.tmp / "anypattern/package/__init__.py").write_text("")
         (cls.tmp / "anypattern/plain").mkdir()
-        cls.steps = run_steps(WORKFLOW)
+        cls.steps = workflow.run_steps(WORKFLOW)
         cls.named = Named(cls.steps, root=cls.tmp, image_dirs={"/opt/listed": "images/listed"})
 
     @classmethod
@@ -356,7 +265,7 @@ class Matching(unittest.TestCase):
         shutil.rmtree(cls.tmp)
 
     def test_only_run_scripts_are_read(self):
-        self.assertEqual(len(self.steps), 8)
+        self.assertEqual(len(self.steps), 9)
         text = "\n".join(script for _, script in self.steps)
         for absent in ("test_in_a_workflow_name", "test_job_comment", "test_in_a_step_name", "test_in_env"):
             self.assertNotIn(absent, text)
@@ -364,6 +273,23 @@ class Matching(unittest.TestCase):
                     "compiled/test_compiled.py"):
             self.assertNotIn(rel, self.named, rel)
         self.assertEqual(self.named.collected, {"loops/alpha", "loops/beta"})
+
+    def test_a_command_that_only_mentions_a_test_does_not_run_it(self):
+        for rel in ("adjacent/test_r.py", "substituted/test_u.py", "prefixed/test_v.py"):
+            self.assertIn(rel, self.named, rel)
+        for rel in ("quoted/test_q.py", "echoed/test_s.py", "heredoc/test_h.py"):
+            self.assertNotIn(rel, self.named, rel)
+
+    def test_commands_in_the_repository_root_reach_below_it(self):
+        (self.tmp / "rootpackage").mkdir()
+        (self.tmp / "rootpackage/__init__.py").write_text("")
+        pytest = Named([(".", "python3 -m pytest -q")], root=self.tmp)
+        self.assertIn("test_top.py", pytest)
+        self.assertIn("any/where/test_x.py", pytest)
+        discovered = Named([(".", "python3 -m unittest discover")], root=self.tmp)
+        self.assertIn("test_top.py", discovered)
+        self.assertIn("rootpackage/test_x.py", discovered)
+        self.assertNotIn("anypattern/test_x.py", discovered)  # not a package
 
     def test_a_path_is_read_from_the_directory_the_step_runs_in(self):
         for rel in ("plain/test_a.py", "block/test_b.py", "continued/test_c.py", "folded/test_d.py",
