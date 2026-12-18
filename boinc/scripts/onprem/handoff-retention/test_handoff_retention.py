@@ -410,7 +410,7 @@ class Pages:
             self.code = hr.main(["prune-job-pages", "--root", str(self.root), "--dispatch-jobs", str(self.dispatch),
                      "--archive", str(self.archive), "--kept-root", str(self.kept),
                      "--confirmed", str(self.confirmed_path), "--journal", str(self.journal),
-                     "--lock-file", str(self.step_lock), "--lock-wait-mins", "0", *extra])
+                     "--lock-file", str(self.step_lock), "--lock-wait-mins", "0", "--allow-root-device", *extra])
         return json.loads(out.getvalue())
 
 
@@ -676,18 +676,59 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual(self.p.run()["pages"], 1)
         fifo = Path(self.tmp.name) / "journal.fifo"
         os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
-        run = subprocess.run(
-            [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
              "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
              "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
              "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
-             "--kept-read-secs", "0.5", "--stall-secs", "1", "--delete"],
-            capture_output=True, text=True, timeout=60)
+             "--kept-read-secs", "0.5", "--stall-secs", "1", "--allow-root-device", "--delete"]
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, -signal.SIGKILL)
         self.assertIn("while it held the locks", run.stderr)
         self.assertTrue((d / "page").exists())
         with open(self.p.step_lock, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.exists("/dev/full"):
+            # A message that cannot be written does not stop the kill.
+            with open("/dev/full", "w") as full:
+                run = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=full, timeout=60)
+            self.assertEqual(run.returncode, -signal.SIGKILL)
+
+    def test_an_archive_on_the_root_filesystem_stops_the_run(self):
+        d = self.p.job(1)
+        other = Path(self.tmp.name) / "other"
+        (other / "batches").mkdir(parents=True)
+        self.assertEqual(self.p.run("--delete", "--max-jobs", "0")["pages"], 0)
+        argv = ["prune-job-pages", "--root", str(self.p.root), "--dispatch-jobs", str(self.p.dispatch),
+                "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+                "--journal", str(self.p.journal), "--lock-file", str(self.p.step_lock),
+                "--lock-wait-mins", "0", "--delete"]
+        for archives in (["--archive", str(self.p.archive)],
+                         ["--archive", str(self.p.archive), "--dispatch-archive", str(other)]):
+            # The temporary directory stands for the root filesystem: the archive is on its device.
+            with mock.patch.object(hr, "ROOT_FILESYSTEM", self.tmp.name), self.assertRaises(SystemExit) as stop:
+                hr.main(argv + archives)
+            self.assertIn("is on the root filesystem", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_staging_mark_that_cannot_be_looked_up_is_not_read_as_absent(self):
+        d = self.p.job(1)
+        mark = str(self.p.kept / hr.STAGE_MARKS[0])
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == mark:
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat):
+            with self.assertRaises(SystemExit):
+                hr.staged(str(self.p.kept))
+            with self.assertRaises(SystemExit):
+                hr.main(["kept-digest", "--bytes", "1", "--page", str(self.p.kept / "none"),
+                         "--candidate", str(self.p.kept_path(1))])
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
 
     def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
         self.p.job(1, dispatch_plan="plan-b")

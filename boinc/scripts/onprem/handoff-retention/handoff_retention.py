@@ -47,7 +47,8 @@ root on the BOINC host: the files are root's 0600.
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
       [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
-      [--kept-read-secs S] [--stall-secs S] [--resume-after PLACE/ID]
+      [--kept-read-secs S] [--stall-secs S] [--allow-root-device]
+      [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
 archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
@@ -105,6 +106,10 @@ plan each end the run with nothing deleted. The run reads every batch's receipt,
 plan once before it takes the locks, and under them reads again only a batch whose files changed.
 A receipt, manifest or plan that cannot be looked up for any reason other than not being there
 ends the run with nothing deleted, and so does a --dispatch-archive with no batches/ directory.
+So does an --archive or a --dispatch-archive on the root filesystem, as in archive-report.sh:
+an archive that is not mounted leaves its mount point, and a `batches` left under it would
+hide the plans and records. --allow-root-device accepts an archive that is kept there. A
+staging mark that cannot be looked up ends the run or keeps the `page`.
 The `page` is read and every look at the kept store is made by a child process (the
 `kept-digest` subcommand, run with -I, which is not for operators) under a time limit: when
 the two reads of one job's scan take longer than --kept-read-secs (default 60), the run stops
@@ -407,6 +412,26 @@ def read_record(path):
     return record, st
 
 
+ROOT_FILESYSTEM = "/"
+
+
+def check_archives(a):
+    """Ends the run unless every archive is there and, as archive-report.sh requires, not on the
+    root filesystem: an archive that is not mounted leaves its mount point, and a `batches`
+    left under it would hide the unfinished plans and the archived dispatch records."""
+    for option, path in [("--archive", a.archive)] + [("--dispatch-archive", path) for path in a.dispatch_archive]:
+        base = os.path.join(path, "batches")
+        if os.path.islink(base) or not os.path.isdir(base):
+            sys.exit(f"error: {option} {path} holds no batches/ directory: is it mounted? nothing deleted")
+        try:
+            on_root = os.stat(path).st_dev == os.stat(ROOT_FILESYSTEM).st_dev
+        except OSError as e:
+            sys.exit(f"error: {option} {path} cannot be looked up ({e}); nothing deleted")
+        if on_root and not a.allow_root_device:
+            sys.exit(f"error: {option} {path} is on the root filesystem: is it mounted? nothing deleted "
+                     "(--allow-root-device when the archive is kept there)")
+
+
 def batch_dirs(archive):
     base = os.path.join(archive, "batches")
     if os.path.islink(base) or not os.path.isdir(base):
@@ -426,9 +451,11 @@ STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
 
 
 def staged(path):
-    """Whether the resolved path is the scan staging tree or anything inside it."""
+    """Whether the resolved path is the scan staging tree or anything inside it. A mark that
+    cannot be looked up, for a reason other than not being there, stops the caller: the tree
+    is not known to be the kept store."""
     while True:
-        if any(os.path.lexists(os.path.join(path, mark)) for mark in STAGE_MARKS):
+        if any(file_look(os.path.join(path, mark)) is not None for mark in STAGE_MARKS):
             return True
         parent = os.path.dirname(path)
         if parent == path:
@@ -718,11 +745,12 @@ def kept_digest(a):
             os.close(fd)
     except OSError:
         pass
-    own = [os.path.realpath(path) for path in a.own]
+    own = [os.path.realpath(path, strict=True) for path in a.own]
     copies = []
     for candidate in a.candidate:
         try:
-            real = os.path.realpath(candidate)
+            # strict: a link that cannot be read is not taken for a plain name.
+            real = os.path.realpath(candidate, strict=True)
             # A kept copy under the hand-off root or the archive is the page, or a link this
             # step could remove: it is not a primary.
             if any(inside(real, mine) for mine in own) or staged(os.path.dirname(real)):
@@ -753,9 +781,13 @@ pid, secs = int(sys.argv[1]), float(sys.argv[2])
 while select.select([0], [], [], secs)[0]:
     if not os.read(0, 4096):
         sys.exit(0)
-sys.stderr.write("error: prune-job-pages did nothing for %g s while it held the locks: ended\\n" % secs)
-os.kill(pid, signal.SIGKILL)
-sys.exit(1)
+os.kill(pid, signal.SIGKILL)  # first: a message that cannot be written must not stop this
+try:
+    sys.stderr.write("error: prune-job-pages did nothing for %g s while it held the locks: ended\\n" % secs)
+    sys.stderr.flush()
+except Exception:
+    pass
+os._exit(1)
 """]
 
 
@@ -787,6 +819,7 @@ def prune_job_pages(a):
             unfinished_batch_jobs(a.archive)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
             alive = stack.enter_context(watched(a.stall_secs))
+            check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
             alive()
         # Read under the locks: the archive's bridge step writes its plan while it holds them.
@@ -896,6 +929,8 @@ def main(argv=None):
                     help="stop after reading this many pages and their kept copies, freed or kept")
     pj.add_argument("--kept-read-secs", type=float, default=60.0,
                     help="end the run when the kept store takes longer than this over one job's scan")
+    pj.add_argument("--allow-root-device", action="store_true",
+                    help="accept an --archive or --dispatch-archive on the root filesystem")
     pj.add_argument("--stall-secs", type=float, default=300.0,
                     help="with --delete, kill the run when it does not move on to the next job for this long")
     pj.add_argument("--max-examined", type=int, default=50000,
@@ -915,17 +950,17 @@ def main(argv=None):
         for option, path in (("--dispatch-jobs", a.dispatch_jobs), ("--archive", a.archive)):
             if not os.path.isdir(path):
                 sys.exit(f"error: {option} {path} is not a directory")
-        for path in a.dispatch_archive:
-            base = os.path.join(path, "batches")
-            if os.path.islink(base) or not os.path.isdir(base):
-                # Not mounted, its records would read as absent, and a live record of a later
-                # dispatch could stand in for a held or unpublished one archived there.
-                sys.exit(f"error: --dispatch-archive {path} holds no batches/ directory: is it mounted? "
-                         "nothing deleted")
+        # Not mounted, a dispatch archive's records would read as absent, and a live record of a
+        # later dispatch could stand in for a held or unpublished one archived there.
+        check_archives(a)
         for path in a.kept_root:
             if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
                 sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
-            if staged(os.path.realpath(path)):
+            try:
+                real = os.path.realpath(path, strict=True)
+            except OSError as e:
+                sys.exit(f"error: --kept-root {path} cannot be resolved ({e})")
+            if staged(real):
                 sys.exit(f"error: --kept-root {path} is the scan staging tree, which is pruned: "
                          "name the kept store")
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
