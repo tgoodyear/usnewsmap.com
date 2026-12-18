@@ -269,8 +269,9 @@ does not itself refresh the slot map; coordinate the feeder-only boundary after 
 
 Retiring an app no longer leaves its daemons running. Restoring `usnm_surya`, `usnm_assess`,
 `usnm_iris` or `usnm_qwen_train` now also needs its daemons and validator links back in
-`render_config`, and a new server image. `usnm_iris` also needs its work-unit templates, job
-contracts and campaign scripts from before their removal in git history.
+`render_config`, and a new server image. `usnm_iris` also needs, from before their removal in git history: its work-unit templates, job
+contracts and campaign scripts, the `usnm_iris_check` validator and `iris-check.py` with their
+build steps in the bridge image, and the `iris-bundle-*` commands in `bridge-job.sh`.
 
 ## Moving the project share
 
