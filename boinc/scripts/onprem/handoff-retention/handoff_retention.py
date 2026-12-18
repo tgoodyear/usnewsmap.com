@@ -61,7 +61,9 @@ and equal to the digest the job's record names. The confirmation list, the recor
 sidecars are not trusted for this. A kept copy that is missing, unreadable, not a regular
 file, that resolves to a path inside --root or --archive, or that is the same inode as the
 `page` (a link to it, another name for its directory, or a hard link: none is a second copy)
-keeps the `page`, counted as "kept: no confirmed primary".
+keeps the `page`, counted as "kept: no confirmed primary". So does a copy in the scan staging
+tree (the tree that holds `.stage-scans.lock` or `.stage-scans.pruned`), which is pruned after
+four days: it is refused as --kept-root, and a kept path that resolves into it is not a primary.
 
 A `page` goes only when all of these hold as well:
   - the bridge's journal (`record.json` beside it) is in stage `submitted`, and names no hold;
@@ -97,7 +99,8 @@ at, whatever came of them, and so the time the locks are held. A run that stops
 at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
 looked at. A missing <archive>/batches (an archive that is not mounted), a batch directory that
 is a link, and a bridge receipt that is not the complete receipt of its batch's manifest and
-plan each end the run with nothing deleted.
+plan each end the run with nothing deleted. The run reads every batch's receipt, manifest and
+plan once before it takes the locks, and under them reads again only a batch whose files changed.
 
 The archive hard-links a job's files into its batch when both are on one filesystem, so a
 `page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
@@ -402,11 +405,46 @@ def batch_dirs(archive):
     return batches
 
 
+# What stage_scans.py and the receive step leave at the top of the scan staging tree, whose
+# keep/ is pruned after four days: a copy there is not a kept copy.
+STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
+
+
+def staged(path):
+    """Whether the resolved path is the scan staging tree or anything inside it."""
+    while True:
+        if any(os.path.lexists(os.path.join(path, mark)) for mark in STAGE_MARKS):
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
+FINISHED = {}  # batch -> (what its three files looked like, whether its bridge step is complete)
+
+
 def bridge_finished(batch):
     """Whether the batch's bridge step is complete, judged as `archive_history.py bridge --apply`
     judges its receipt: complete, and of this batch, its manifest and its plan. False with no
     receipt; a receipt that fails this stops the run, since its plan may still be live."""
     receipt_path = os.path.join(batch, "receipts", "bridge.json")
+    # The run reads every batch once before it takes the locks, and under them reads again only
+    # a batch whose files changed since: the locks are not held for a walk of the whole archive.
+    look = []
+    for path in (receipt_path, os.path.join(batch, "manifest.json"), os.path.join(batch, "bridge-plan.json")):
+        try:
+            st = os.lstat(path)
+            look.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        except OSError:
+            look.append(None)
+    if FINISHED.get(batch, (None,))[0] == look:
+        return FINISHED[batch][1]
+    FINISHED[batch] = (look, _bridge_finished(batch, receipt_path))
+    return FINISHED[batch][1]
+
+
+def _bridge_finished(batch, receipt_path):
     if not os.path.lexists(receipt_path):
         return False
     try:
@@ -425,10 +463,24 @@ def bridge_finished(batch):
     return True
 
 
+PLANNED = {}  # batch -> (what its unfinished plan looked like, the jobs it names)
+
+
+def plan_look(batch):
+    try:
+        st = os.lstat(os.path.join(batch, "bridge-plan.json"))
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
 def unfinished_batch_jobs(archive):
     """The jobs of every archive batch whose bridge step planned and did not finish."""
     jobs = set()
     for batch in batch_dirs(archive):
+        if batch in PLANNED and bridge_finished(batch) is False and PLANNED[batch][0] == plan_look(batch):
+            jobs.update(PLANNED[batch][1])
+            continue
         plan = os.path.join(batch, "bridge-plan.json")
         if bridge_finished(batch) or not os.path.lexists(plan):
             continue
@@ -439,6 +491,7 @@ def unfinished_batch_jobs(archive):
                 raise ValueError("jobs is not an object")
         except (OSError, ValueError, KeyError, TypeError) as e:
             sys.exit(f"error: {plan} is unreadable ({e}); nothing deleted")
+        PLANNED[batch] = (plan_look(batch), set(planned))
         jobs.update(planned)
     return jobs
 
@@ -592,7 +645,7 @@ def primary_confirmed(a, directory, st, sha):
         real = os.path.realpath(candidate)
         # A kept copy under the hand-off root or the archive is the page, or a link this step
         # could remove: it is not a primary.
-        if any(inside(real, mine) for mine in own):
+        if any(inside(real, mine) for mine in own) or staged(os.path.dirname(real)):
             continue
         try:
             # Non-blocking: a named pipe here must not hold the run, and the locks, open.
@@ -623,6 +676,8 @@ def prune_job_pages(a):
     with contextlib.ExitStack() as stack:
         journal = None
         if a.delete:
+            # Before the locks: read every batch's receipt, manifest and plan once.
+            unfinished_batch_jobs(a.archive)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
             journal = stack.enter_context(open(a.journal, "a"))
         # Read under the locks: the archive's bridge step writes its plan while it holds them.
@@ -736,6 +791,9 @@ def main(argv=None):
         for path in a.kept_root:
             if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
                 sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
+            if staged(os.path.realpath(path)):
+                sys.exit(f"error: --kept-root {path} is the scan staging tree, which is pruned: "
+                         "name the kept store")
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
         for option, value in (("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),

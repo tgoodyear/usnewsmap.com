@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -522,6 +523,35 @@ class PruneJobPages(unittest.TestCase):
         self.p.kept_path(1).parent.mkdir(parents=True)
         self.p.kept_path(1).symlink_to(d / "page")
         self.kept(d, hr.NO_PRIMARY)
+
+    def test_the_scan_staging_tree_is_not_a_kept_store(self):
+        d = self.p.job(1)
+        (self.p.kept / ".stage-scans.pruned").write_text("")
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        (self.p.kept / ".stage-scans.pruned").unlink()
+        # A kept batch directory that is a link into the staging tree.
+        stage = Path(self.tmp.name) / "stage"
+        (stage / "keep").mkdir(parents=True)
+        (stage / ".stage-scans.lock").write_text("")
+        (self.p.kept / "keep" / "b_one").rename(stage / "keep" / "b_one")
+        (self.p.kept / "keep" / "b_one").symlink_to(stage / "keep" / "b_one", target_is_directory=True)
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_plan_written_between_the_first_read_and_the_locks_is_seen(self):
+        d = self.p.job(1)
+        self.p.batch("0001")
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def late(*args, **kwargs):
+            self.p.batch("0002", complete=False, plan={d.name: []})
+            with real(*args, **kwargs):
+                yield
+
+        with mock.patch.object(hr, "flocked", late):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"in an unfinished archive batch": 1}))
 
     def test_a_kept_copy_inside_the_archive_keeps_the_page(self):
         d = self.p.job(1, kept=False)
