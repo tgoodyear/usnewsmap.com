@@ -147,6 +147,19 @@ if [ "$max_jobs" -lt 1 ] || [ "$max_jobs" -gt 64 ]; then
 fi
 rm -f "$work/failed"
 
+# The loads and the example build share one time limit, counted from here: a
+# job stuck on the node must fail the script with the node's log, not hang
+# its caller.
+load_timeout="${FIXTURE_TIMEOUT:-900}"
+deadline=$((SECONDS + load_timeout))
+# `timed_out PID...` says which jobs are still running and fails the script.
+timed_out() {
+  echo "fixture loading did not finish in ${load_timeout}s; still running: $*" >&2
+  ps -o pid,etime,args -p "$(IFS=,; echo "$*")" >&2 || true
+  tail -n 60 "$work/writer.log" >&2
+  exit 1
+}
+
 # `spawn FUNCTION ARGS...` runs it in the background when fewer than
 # $max_jobs are running; a failed one leaves $work/failed.
 spawn() {
@@ -158,6 +171,7 @@ spawn() {
     done
     pids=(${live[@]+"${live[@]}"})
     [ "${#pids[@]}" -lt "$max_jobs" ] && break
+    [ "$SECONDS" -ge "$deadline" ] && timed_out "${pids[@]}"
     sleep 0.2
   done
   { "$@" || touch "$work/failed"; } &
@@ -291,22 +305,14 @@ for from in pages-base-fixture pages-delta-fixture-1; do
   spawn load_loc "$from"
   spawn load_page_language "$from"
 done
-# Wait for the loads and the build, but not for ever: a job stuck on the
-# node must fail the script with the node's log, not hang its caller.
-load_timeout="${FIXTURE_TIMEOUT:-900}"
-deadline=$((SECONDS + load_timeout))
+# Wait for the loads and the build, up to the same time limit.
 while :; do
   running=()
   for p in "${all_pids[@]}" "$build_pid"; do
     if kill -0 "$p" 2> /dev/null; then running+=("$p"); fi
   done
   [ "${#running[@]}" -eq 0 ] && break
-  if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "fixture loading did not finish in ${load_timeout}s; still running: ${running[*]}" >&2
-    ps -o pid,etime,args -p "$(IFS=,; echo "${running[*]}")" >&2 || true
-    tail -n 60 "$work/writer.log" >&2
-    exit 1
-  fi
+  [ "$SECONDS" -ge "$deadline" ] && timed_out "${running[@]}"
   sleep 1
 done
 for pid in "${all_pids[@]}" "$build_pid"; do
