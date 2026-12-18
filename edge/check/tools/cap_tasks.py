@@ -2,8 +2,9 @@
 
 After tess_pick.py builds a language's tasks, the title with the most tasks keeps at most as many
 tasks as all the other titles together. Its surplus is dropped in sha256("cap:" + task id) order,
-so the cut is fixed by the task ids alone. A task's title is the LCCN, the first part of its
-`page` ("lccn/date/ed/seq"). Kept rows are written unchanged and in input order. Nothing changes
+lowest hash first, so the cut is fixed by the task ids alone. A task's title is the LCCN, the first part of its
+`page` ("lccn/date/ed/seq"). Kept lines are written byte for byte (line endings included) and in
+input order; blank lines are dropped. Nothing changes
 when no title holds more than half the tasks.
 
   python3 -I cap_tasks.py --tasks out/tasks.jsonl --out out/tasks-capped.jsonl --report out/cap.json
@@ -29,7 +30,7 @@ def cap(rows):
         if n > others:
             ids = sorted((r["id"] for r in rows if title_of(r) == top),
                          key=lambda i: hashlib.sha256(f"cap:{i}".encode()).hexdigest())
-            drop = set(ids[others:])
+            drop = set(ids[:n - others])
             report["capped_title"] = top
     kept = [r for r in rows if r["id"] not in drop]
     after = collections.Counter(title_of(r) for r in kept)
@@ -43,16 +44,16 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--report", required=True)
     args = ap.parse_args()
-    lines = [l for l in open(args.tasks, encoding="utf-8").read().splitlines() if l.strip()]
+    lines = [l for l in open(args.tasks, "rb").read().splitlines(keepends=True) if l.strip()]
     rows = [json.loads(l) for l in lines]
     if len({r["id"] for r in rows}) != len(rows):
         raise SystemExit(f"{args.tasks}: duplicate task ids")
     kept, report = cap(rows)
     keep = {r["id"] for r in kept}
-    body = "".join(l + "\n" for l, r in zip(lines, rows) if r["id"] in keep)  # input bytes, unchanged
-    with open(args.out, "w", encoding="utf-8") as f:
+    body = b"".join(l for l, r in zip(lines, rows) if r["id"] in keep)  # input bytes, unchanged
+    with open(args.out, "wb") as f:
         f.write(body)
-    report["sha256_out"] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    report["sha256_out"] = hashlib.sha256(body).hexdigest()
     with open(args.report, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
     print(json.dumps(report))

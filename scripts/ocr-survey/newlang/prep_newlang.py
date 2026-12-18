@@ -43,6 +43,7 @@ a = ap.parse_args()
 if a.langs:
     LANGS = tuple(p for p in LANGS if p[1] in a.langs.split(","))
 a.out = os.path.abspath(a.out)
+a.scans = os.path.abspath(a.scans)  # pick_pages.py roots the stored path at /
 os.makedirs(a.out, exist_ok=True)
 names = {t["lccn"]: t["name"] for t in json.load(open(a.titles))} if a.titles else {}
 lines = open(a.tsv, encoding="utf-8").read().splitlines()

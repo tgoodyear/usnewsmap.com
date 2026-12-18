@@ -34,7 +34,7 @@ class Cap(unittest.TestCase):
         self.assertEqual(rep["after"], {"a": 5, "b": 3, "c": 2})
         self.assertEqual(rep["dropped"], 5)
         want = sorted((x["id"] for x in r if x["id"].startswith("a-")),
-                      key=lambda i: hashlib.sha256(f"cap:{i}".encode()).hexdigest())[:5]
+                      key=lambda i: hashlib.sha256(f"cap:{i}".encode()).hexdigest())[5:]  # lowest hashes dropped
         self.assertEqual(sorted(x["id"] for x in kept if x["id"].startswith("a-")), sorted(want))
         self.assertEqual([x for x in r if x in kept], kept)  # input order kept
 
@@ -56,6 +56,16 @@ class Cap(unittest.TestCase):
             self.assertTrue(set(got) <= set(lines))
             report = json.load(open(rep))
             self.assertEqual(report["sha256_out"], hashlib.sha256(open(out, "rb").read()).hexdigest())
+
+    def test_cli_keeps_crlf_and_unterminated_last_line(self):
+        r = rows({"a": 1, "b": 1})
+        with tempfile.TemporaryDirectory() as d:
+            src, out, rep = (os.path.join(d, n) for n in ("t.jsonl", "o.jsonl", "r.json"))
+            raw = (json.dumps(r[0]) + "\r\n" + json.dumps(r[1])).encode()
+            open(src, "wb").write(raw)
+            subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "cap_tasks.py"),
+                            "--tasks", src, "--out", out, "--report", rep], check=True, capture_output=True)
+            self.assertEqual(open(out, "rb").read(), raw)
 
     def test_duplicate_ids_refused(self):
         with tempfile.TemporaryDirectory() as d:
