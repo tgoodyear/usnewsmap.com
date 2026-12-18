@@ -93,6 +93,12 @@ if [ -n "$QUEUE$OCR_OUT$QUARANTINE" ]; then
     die "--queue: no password in the URL; the queue takes client certificates only"
   [[ $QUEUE =~ ^postgres(ql)?://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_]+\?[A-Za-z0-9._/=\&-]+$ ]] ||
     die "--queue: expected postgres://<host>/<database>?user=<role>&sslcert=<file>&sslkey=<file>&sslrootcert=<file>"
+  # A port, if given, is one a connection can use.
+  if [[ $authority == *:* ]]; then
+    port=${authority##*:}
+    [ "${#port}" -le 5 ] && [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ] ||
+      die "--queue: the port is 1 to 65535"
+  fi
   # Only what usnm_store::pgmq's parser takes, so a URL this script writes opens: each of
   # the four parameters once, and sslmode, if given, only as verify-full.
   seen=" "

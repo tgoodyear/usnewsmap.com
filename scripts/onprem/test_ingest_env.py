@@ -166,6 +166,16 @@ class IngestEnv(unittest.TestCase):
             self.assertIn("--queue", err, url)
             self.assertNotIn("hunter2secret", err, url)
 
+    def test_queue_url_port_is_in_range(self):
+        for port in ("0", "65536", "99999", "000000", "123456789012345678901234567890"):
+            self.assertIn("the port is 1 to 65535", self.refused(
+                "--queue", QUEUE.replace("queue.example/", "queue.example:" + port + "/"),
+                "--ocr-out", "/o", "--quarantine", "/q"), port)
+        for port in ("1", "5432", "65535"):
+            url = QUEUE.replace("queue.example/", "queue.example:" + port + "/")
+            got = self.written("--queue", url, "--ocr-out", "/o", "--quarantine", "/q")
+            self.assertEqual(got["USNM_OCR_QUEUE_URL"], url)
+
     def test_queue_url_is_the_certificate_form(self):
         for url in (
             "https://exchangeexample.queue.core.windows.net/",
