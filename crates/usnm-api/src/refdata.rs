@@ -1139,4 +1139,243 @@ mod tests {
             .iter()
             .any(|(l, _)| l.is_empty()));
     }
+
+    use crate::error::ApiError;
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    /// A version with the newspapers' bounds 1836-1963 and one main index,
+    /// from `current.json` text with `extra` keys merged in.
+    fn refdata(extra: serde_json::Value) -> RefData {
+        let mut current = serde_json::json!({
+            "index_version": "pages-v7",
+            "indexes": ["main-1"],
+            "reference": "ref-1",
+            "bounds": {"from": "1836-01-01", "to": "1963-12-31"},
+            "published_at": "2026-01-01T00:00:00Z",
+        });
+        current
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let current: Current = serde_json::from_value(current).unwrap();
+        let raw = [
+            ("places.json".to_owned(), b"[]".to_vec()),
+            ("titles.json".to_owned(), b"[]".to_vec()),
+            ("baselines.json".to_owned(), b"{}".to_vec()),
+        ];
+        RefData::build(current, &raw).unwrap()
+    }
+
+    fn congress(series: &[(&str, NaiveDate, NaiveDate)]) -> serde_json::Value {
+        serde_json::json!({"congress": {
+            "indexes": ["congress-1"],
+            "series": series
+                .iter()
+                .map(|(s, from, to)| serde_json::json!({
+                    "series": s, "pages": 10, "from": from, "to": to,
+                }))
+                .collect::<Vec<_>>(),
+        }})
+    }
+
+    fn request(rd: &RefData, query: &str) -> SearchRequest {
+        rd.search_request(&RawParams::parse(query).unwrap())
+            .unwrap()
+    }
+
+    fn unsupported(r: Result<IndexSet, ApiError>) -> String {
+        match r {
+            Err(ApiError::Unsupported(what)) => what,
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bounds_without_a_congress_series_are_the_newspapers_for_any_source() {
+        let rd = refdata(serde_json::json!({}));
+        let news = (date(1836, 1, 1), date(1963, 12, 31));
+        for source in [
+            None,
+            Some("news"),
+            Some("congress"),
+            Some("all"),
+            Some("bogus"),
+        ] {
+            assert_eq!(rd.bounds_for(source), news, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn bounds_follow_the_source_when_the_version_has_congress_pages() {
+        let rd = refdata(congress(&[
+            ("globe", date(1833, 12, 2), date(1873, 3, 3)),
+            ("serialset", date(1789, 3, 4), date(1994, 12, 31)),
+        ]));
+        let news = (date(1836, 1, 1), date(1963, 12, 31));
+        let congress = (date(1789, 3, 4), date(1994, 12, 31));
+        assert_eq!(rd.bounds_for(Some("congress")), congress);
+        assert_eq!(rd.bounds_for(Some("all")), congress);
+        for source in [None, Some("news"), Some("bogus")] {
+            assert_eq!(rd.bounds_for(source), news, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn all_spans_both_series_even_when_each_reaches_past_the_other_on_one_side() {
+        let rd = refdata(congress(&[("globe", date(1850, 1, 1), date(1999, 1, 1))]));
+        assert_eq!(
+            rd.bounds_for(Some("all")),
+            (date(1836, 1, 1), date(1999, 1, 1))
+        );
+    }
+
+    #[test]
+    fn congress_bounds_come_from_the_earliest_and_latest_series_dates() {
+        let rd = refdata(congress(&[
+            ("annals", date(1789, 3, 4), date(1824, 5, 27)),
+            ("register", date(1824, 12, 6), date(1837, 10, 16)),
+        ]));
+        assert_eq!(
+            rd.congress_bounds(),
+            Some((date(1789, 3, 4), date(1837, 10, 16)))
+        );
+    }
+
+    #[test]
+    fn a_congress_set_with_no_series_has_no_bounds() {
+        let rd = refdata(congress(&[]));
+        assert_eq!(rd.congress_bounds(), None);
+        assert_eq!(
+            rd.bounds_for(Some("congress")),
+            (date(1836, 1, 1), date(1963, 12, 31))
+        );
+    }
+
+    fn key(rd: &RefData, query: &str) -> String {
+        rd.search_key("hits", "q=x", &usnm_core::query::parse(query).unwrap())
+    }
+
+    #[test]
+    fn a_search_key_is_version_endpoint_and_canonical_query() {
+        let rd = refdata(serde_json::json!({}));
+        assert_eq!(key(&rd, "x"), "pages-v7|hits|q=x");
+    }
+
+    fn with_american_stories(search: bool, layout: Option<u32>) -> RefData {
+        let mut extra = serde_json::json!({
+            "american_stories": usnm_core::american_stories::VERSION,
+        });
+        if let Some(layout) = layout {
+            extra["text_layout"] = layout.into();
+            extra["common_grams"] = usnm_core::common_grams::VERSION.into();
+        }
+        let mut rd = refdata(extra);
+        rd.american_stories_search = search;
+        rd
+    }
+
+    #[test]
+    fn switching_american_stories_off_changes_the_key_of_a_main_index_search() {
+        let off = with_american_stories(false, None);
+        let on = with_american_stories(true, None);
+        assert_eq!(
+            key(&off, "x"),
+            format!("pages-v7|hits|q=x{AMERICAN_STORIES_OFF_KEY}")
+        );
+        // On, the key is what it was before the setting existed.
+        assert_eq!(key(&on, "x"), "pages-v7|hits|q=x");
+    }
+
+    #[test]
+    fn a_japanese_query_keeps_its_key_whatever_the_setting() {
+        let off = with_american_stories(false, None);
+        assert_eq!(key(&off, "真珠湾"), "pages-v7|hits|q=x");
+    }
+
+    #[test]
+    fn a_version_without_american_stories_text_keeps_its_key_when_the_setting_is_off() {
+        let mut rd = refdata(serde_json::json!({}));
+        rd.american_stories_search = false;
+        assert_eq!(key(&rd, "x"), "pages-v7|hits|q=x");
+    }
+
+    #[test]
+    fn with_one_text_field_the_setting_cannot_change_the_key() {
+        let rd = with_american_stories(false, Some(TextLayout::Single.version()));
+        assert!(rd.american_stories_setting_ignored());
+        assert_eq!(key(&rd, "x"), "pages-v7|hits|q=x");
+    }
+
+    #[test]
+    fn a_news_search_uses_the_main_indexes() {
+        let rd = refdata(serde_json::json!({}));
+        let set = rd.index_set_for_request(&request(&rd, "q=gold")).unwrap();
+        assert_eq!(set.ids(), ["main-1"]);
+    }
+
+    #[test]
+    fn a_japanese_news_search_uses_the_japanese_indexes() {
+        let rd = refdata(
+            serde_json::json!({"ja": {"indexes": ["ja-1"], "fold": usnm_core::ja::FOLD_VERSION}}),
+        );
+        let set = rd
+            .index_set_for_request(&request(&rd, "q=%E7%9C%9F%E7%8F%A0%E6%B9%BE"))
+            .unwrap();
+        assert_eq!(set.ids(), ["ja-1"]);
+    }
+
+    #[test]
+    fn a_japanese_news_search_without_japanese_pages_is_unsupported() {
+        let rd = refdata(serde_json::json!({}));
+        let what =
+            unsupported(rd.index_set_for_request(&request(&rd, "q=%E7%9C%9F%E7%8F%A0%E6%B9%BE")));
+        assert_eq!(
+            what,
+            "Japanese text search on a version without Japanese pages"
+        );
+    }
+
+    #[test]
+    fn a_congress_search_uses_the_congress_indexes() {
+        let rd = refdata(congress(&[("globe", date(1833, 12, 2), date(1873, 3, 3))]));
+        let set = rd
+            .index_set_for_request(&request(&rd, "q=gold&source=congress"))
+            .unwrap();
+        assert_eq!(set.ids(), ["congress-1"]);
+    }
+
+    #[test]
+    fn a_japanese_congress_search_is_unsupported_even_with_congress_pages() {
+        let rd = refdata(congress(&[("globe", date(1833, 12, 2), date(1873, 3, 3))]));
+        let what = unsupported(rd.index_set_for_request(&request(
+            &rd,
+            "q=%E7%9C%9F%E7%8F%A0%E6%B9%BE&source=congress",
+        )));
+        assert_eq!(what, "Japanese text search of Congress pages");
+    }
+
+    #[test]
+    fn a_congress_search_is_unsupported_without_a_usable_congress_set() {
+        let no_set = refdata(serde_json::json!({}));
+        let no_series = refdata(congress(&[]));
+        let mut switched_off = refdata(congress(&[("globe", date(1833, 12, 2), date(1873, 3, 3))]));
+        switched_off.congress_search = false;
+        let mut other_grams = refdata(congress(&[("globe", date(1833, 12, 2), date(1873, 3, 3))]));
+        other_grams.current.common_grams = Some(usnm_core::common_grams::VERSION);
+        for rd in [&no_set, &no_series, &switched_off, &other_grams] {
+            let what =
+                unsupported(rd.index_set_for_request(&request(rd, "q=gold&source=congress")));
+            assert_eq!(what, "Searching Congress pages");
+        }
+    }
+
+    #[test]
+    fn a_search_of_both_corpora_is_unsupported() {
+        let rd = refdata(congress(&[("globe", date(1833, 12, 2), date(1873, 3, 3))]));
+        let what = unsupported(rd.index_set_for_request(&request(&rd, "q=gold&source=all")));
+        assert_eq!(what, "Searching newspapers and Congress together");
+    }
 }
