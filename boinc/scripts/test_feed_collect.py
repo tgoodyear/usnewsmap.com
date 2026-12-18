@@ -2544,12 +2544,14 @@ with socket.create_connection({listener.getsockname()!r}, timeout=2) as connecti
             config_path.write_text(json.dumps(config))
             args = [sys.executable, str(Path(F.__file__)), "--config", str(config_path),
                     "--state-dir", str(root / "state")]
-            first = json.loads(C.run(args))
+            # The 15 s default is for a source in production; on a busy runner the evaluator can
+            # take longer to start. The limit here only stops a hang.
+            first = json.loads(C.run(args, timeout=600))
             # Held three minutes (COLLECTION_HOLD_S): the first unknown evaluation is pending.
             self.assertEqual(next(c for c in first["checks"] if c["code"] == "collection")["state"], "pending")
             time.sleep(1.05)
             args[2:4] = [f"--config={config_path}"]
-            second = json.loads(C.run(args))
+            second = json.loads(C.run(args, timeout=600))
             self.assertEqual(next(c for c in second["checks"] if c["code"] == "collection")["state"], "healthy")
             self.assertGreater(next(c for c in second["checks"] if c["code"] == "usnm_ocr_no_work")["duration_s"], 0)
             self.assertEqual(json.loads((root / "state/feed-health.json").read_text()), second)

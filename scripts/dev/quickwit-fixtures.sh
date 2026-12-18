@@ -150,8 +150,9 @@ stop() {
 # Each index below is created and loaded on its own, so several can load at once:
 # a forced commit takes about five seconds whatever the size of the index
 # (the indexing pipeline starts for it and flushes), and one after another
-# they were most of this script's time. FIXTURE_JOBS bounds them. The default is one
-# at a time: on a busy CI runner, with four at once, a node failed three ingests in one run.
+# they were most of this script's time. FIXTURE_JOBS bounds them. The default
+# is one at a time: on a CI runner, with four at once, a node failed three
+# ingests in one run.
 max_jobs="${FIXTURE_JOBS:-1}"
 # One to 64: digits only, short enough to be a number the shell can hold, and
 # read as decimal ("08" is not octal, "00" is not a positive number).
