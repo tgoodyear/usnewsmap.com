@@ -21,7 +21,7 @@ Each directory below, except `.github/`, has a README with the details.
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | `catalog/`            | The US place gazetteer and the hand-written place and title corrections that the ingest pipeline compiles in.                                                       | [catalog/README.md](catalog/README.md)               |
 | `boinc/`              | The volunteer OCR pilot's apps, operational scripts, server and bridge images, project templates, docs and Azure fallback Bicep.                                    | [boinc/README.md](boinc/README.md)                   |
-| `crates/`             | The Rust workspace of 21 crates: the API, the ingest pipeline, the OCR pipeline and the BOINC bridge and apps.                                                      | [crates/README.md](crates/README.md)                 |
+| `crates/`             | The Rust workspace of 25 crates: the API, the ingest pipeline, the OCR pipeline and the BOINC bridge and apps.                                                      | [crates/README.md](crates/README.md)                 |
 | `docker/`             | The Dockerfiles for the API, ingest, Japanese OCR and patched Quickwit images.                                                                                      | [docker/README.md](docker/README.md)                 |
 | `docs/`               | The guides, design documents, architecture decision records, dated technical notes and reports.                                                                     | [docs/README.md](docs/README.md)                     |
 | `fixtures/`           | The synthetic corpus for development and tests, and the recorded responses and ground-truth samples some tests read.                                                | [fixtures/README.md](fixtures/README.md)             |
@@ -34,7 +34,7 @@ Each directory below, except `.github/`, has a README with the details.
 | `web/`                | The web app: React, MapLibre GL and deck.gl.                                                                                                                        | [web/README.md](web/README.md)                       |
 | `.github/`            | The GitHub Actions workflows (CI is `ci.yml`), the actions they share and the Dependabot configuration.                                                             | [.github/workflows/ci.yml](.github/workflows/ci.yml) |
 | `Cargo.toml`          | The Cargo workspace: its member crates, the shared dependency versions and the lint settings.                                                                       | [crates/README.md](crates/README.md)                 |
-| `rust-toolchain.toml` | The Rust toolchain every build uses: stable, with rustfmt and Clippy.                                                                                               | [rust-toolchain.toml](rust-toolchain.toml)           |
+| `rust-toolchain.toml` | The Rust toolchain every build uses: one pinned release, with rustfmt and Clippy.                                                                                   | [rust-toolchain.toml](rust-toolchain.toml)           |
 | `CONTRIBUTING.md`     | The checks to run before a pull request and the repository's rules.                                                                                                 | [CONTRIBUTING.md](CONTRIBUTING.md)                   |
 | `SECURITY.md`         | How to report a vulnerability privately, and what is in scope.                                                                                                      | [SECURITY.md](SECURITY.md)                           |
 
@@ -87,7 +87,7 @@ The Rust ingest pipeline runs on-prem. It turns the Library of Congress's bulk O
 
 ## Quick start
 
-Needs a stable Rust toolchain (`rust-toolchain.toml`) and Node.js 24. No Azure account or newspaper data: the API serves a small synthetic corpus from `fixtures/`.
+Needs the Rust toolchain pinned in `rust-toolchain.toml` and Node.js 24. No Azure account or newspaper data: the API serves a small synthetic corpus from `fixtures/`.
 
 ```sh
 cargo run -p usnm-api                 # terminal 1: the API on http://localhost:8080
@@ -100,7 +100,7 @@ cd web && npm ci && npm run dev       # terminal 2: the site on http://localhost
 
 | Path          | What                                                                                                                                                                                                                                                                       |
 | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `crates/`     | The Rust workspace: `usnm-core` (domain types and the query language), `usnm-search` (search backends), `usnm-store` (Blob Storage), `usnm-api` (the API, which also serves the site) and `usnm-ingest` (the pipeline)                                                     |
+| `crates/`     | The Rust workspace: `usnm-core` (domain types and the query language), `usnm-search` (search backends), `usnm-store` (object storage and the OCR work queues), `usnm-api` (the API, which also serves the site) and `usnm-ingest` (the pipeline)                           |
 | `web/`        | The web app: React, MapLibre GL and deck.gl ([README](web/README.md))                                                                                                                                                                                                      |
 | `infra/`      | The Azure infrastructure in Bicep, one deployment stack per environment, and the Quickwit configs ([README](infra/README.md))                                                                                                                                              |
 | `ocr/ja-ocr/` | The Japanese OCR job (Python, NDLOCR-Lite) and its tools                                                                                                                                                                                                                   |
