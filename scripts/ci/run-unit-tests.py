@@ -29,12 +29,33 @@ EXCLUDE = {
     "scripts/ops/test_check_version_snapshots.py": "needs fastjsonschema; ci.yml's ops job runs it in its hash-pinned venv",
     "boinc/scripts/test_patch_server_gold_routing.py": "compiles C++ against nlohmann-json3-dev; ci.yml's contrib job installs it",
 }
-# Seconds in production run 40389690376; other/new modules have equal weight.
+# Median seconds over six runs of ci from 15 to 18 December 2026 (the script-timings artifacts),
+# for the modules that took ten seconds or more. The other 168 took 158 seconds between them, so
+# they and new modules weigh 1.
 WEIGHTS = {
-    "scripts/ci/test_changes.py": 185,
-    "boinc/scripts/test_boinc_scripts.py": 109,
-    "scripts/azure/test_env_scripts.py": 90,
-    "scripts/ci/test_head_of_main.py": 19,
+    "scripts/ci/test_changes.py": 250,
+    "boinc/scripts/onprem/test_held_archive.py": 129,
+    "boinc/scripts/test_boinc_scripts.py": 128,
+    "scripts/azure/test_env_scripts.py": 125,
+    "boinc/scripts/onprem/controller/test_controller_units.py": 49,
+    "scripts/ci/test_gpu_study_yiddish.py": 34,
+    "boinc/scripts/onprem/feed-monitor/test_feed_monitor.py": 28,
+    "scripts/corpus/test_data_catalog.py": 28,
+    "scripts/ci/test_head_of_main.py": 28,
+    "scripts/onprem/test_release.py": 27,
+    "boinc/scripts/test_onprem_step.py": 26,
+    "boinc/scripts/onprem/quality-feed/test_qwen_feed.py": 24,
+    "boinc/scripts/test_batch_scheduler.py": 19,
+    "boinc/scripts/test_qwen_auto_cohort.py": 18,
+    "boinc/scripts/test_boinc_provision.py": 17,
+    "boinc/scripts/onprem/quality-feed/test_quality_ship.py": 15,
+    "boinc/scripts/test_feed_collect.py": 15,
+    "boinc/scripts/onprem/controller/test_held_archive_units.py": 14,
+    "boinc/scripts/test_archive_history.py": 14,
+    "scripts/onprem/serving/test_serving.py": 12,
+    "boinc/scripts/test_handoff_lock.py": 12,
+    "scripts/ocr-node/test_check_scan_archive.py": 12,
+    "scripts/ci/test_indexnow.py": 11,
 }
 
 

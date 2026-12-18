@@ -160,32 +160,60 @@ def require_cargo(test: unittest.TestCase) -> None:
         test.skipTest("cargo is not on PATH (try ~/.cargo/bin): changes.sh would fail open")
 
 
+def commit_all(repo: Path, message: str) -> str:
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+        "commit", "-q", "--allow-empty", "-m", message)
+    return git(repo, "rev-parse", "HEAD")
+
+
+# The scratch clone every test here commits into, and the commit each one starts from. One clone
+# serves the whole module: a clone for each test copied the checkout over a hundred times, which
+# was most of the ten minutes this module took in CI.
+_scratch: tuple[Path, str] | None = None
+
+
+def scratch_repo() -> tuple[Path, str]:
+    """The scratch clone and its first commit: this checkout's HEAD under the working tree's
+    changes.sh, ci.yml and Cargo manifests, committed or not."""
+    global _scratch
+    if _scratch is None:
+        repo = Path(tempfile.mkdtemp()) / "repo"
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(repo)], check=True)
+        for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
+                    "Cargo.toml", "Cargo.lock"]:
+            shutil.copy(ROOT / rel, repo / rel)
+        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
+            rel_dir = manifest.parent.relative_to(ROOT)
+            if (repo / rel_dir).exists():
+                shutil.copy(manifest, repo / manifest.relative_to(ROOT))
+            else:
+                shutil.copytree(manifest.parent, repo / rel_dir)
+        _scratch = (repo, commit_all(repo, "this changes.sh"))
+    return _scratch
+
+
+def tearDownModule():
+    if _scratch is not None:
+        shutil.rmtree(_scratch[0].parent, ignore_errors=True)
+
+
 class Quickwit(unittest.TestCase):
     def setUp(self):
         require_cargo(self)
+        # The test's own files (changes.sh's output, a stubbed tool) stay out of the clone.
         self.tmp = Path(tempfile.mkdtemp())
-        self.repo = self.tmp / "repo"
-        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(self.repo)], check=True)
-        # The working tree's changes.sh and Cargo manifests, committed or not.
-        for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
-                    "Cargo.toml", "Cargo.lock"]:
-            shutil.copy(ROOT / rel, self.repo / rel)
-        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
-            rel_dir = manifest.parent.relative_to(ROOT)
-            if (self.repo / rel_dir).exists():
-                shutil.copy(manifest, self.repo / manifest.relative_to(ROOT))
-            else:
-                shutil.copytree(manifest.parent, self.repo / rel_dir)
-        self.commit("this changes.sh")
+        self.repo, base = scratch_repo()
+        # What the last test committed, left untracked or pointed the pull request base at.
+        git(self.repo, "reset", "-q", "--hard", base)
+        git(self.repo, "clean", "-q", "-fdx")
+        git(self.repo, "update-ref", "-d", "refs/remotes/origin/pr-base")
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
     def commit(self, message: str) -> str:
-        git(self.repo, "add", "-A")
-        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
-            "commit", "-q", "--allow-empty", "-m", message)
-        return git(self.repo, "rev-parse", "HEAD")
+        return commit_all(self.repo, message)
 
     def outputs(self) -> dict:
         before = git(self.repo, "rev-parse", "HEAD")
