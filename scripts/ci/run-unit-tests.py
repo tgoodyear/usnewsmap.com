@@ -31,10 +31,11 @@ EXCLUDE = {
 }
 # Median seconds over six runs of ci from 15 to 18 December 2026 (the script-timings artifacts),
 # for the modules that took ten seconds or more. The other 168 took 158 seconds between them, so
-# they and new modules weigh 1.
+# they and new modules weigh 1. The two test_changes modules share the 598 seconds of the one
+# they were, in the proportion of the first run that had both (424 and 119 seconds).
 WEIGHTS = {
-    "scripts/ci/test_changes_build_inputs.py": 360,
-    "scripts/ci/test_changes.py": 240,
+    "scripts/ci/test_changes_build_inputs.py": 467,
+    "scripts/ci/test_changes.py": 131,
     "boinc/scripts/onprem/test_held_archive.py": 129,
     "boinc/scripts/test_boinc_scripts.py": 128,
     "scripts/azure/test_env_scripts.py": 125,
