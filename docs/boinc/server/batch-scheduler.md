@@ -495,7 +495,7 @@ Collection backlog goes first. A terminal, failed or held collection stops the t
 
 ## Queue-fed work
 
-With `"source": "queue"` the controller takes pages from the exchange's Azure Storage queues `ocr-bulk` and optionally `ocr-priority` (#296). Since the direct worker's retirement (#966) it's their only consumer.
+With `"source": "queue"` the controller takes pages from the OCR queues `ocr-bulk` and optionally `ocr-priority` (#296), PostgreSQL with pgmq in prod since the Azure exit on 19 November 2026 ([queues](../../../scripts/onprem/queue/README.md)); the exchange account's Azure Storage queues were the first backend. Since the direct worker's retirement (#966) it's their only consumer.
 
 ```json
 {

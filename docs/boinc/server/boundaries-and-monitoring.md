@@ -389,14 +389,12 @@ flowchart LR
     CTRL[Priority controller<br/>claim · export · collect]
     SRV[BOINC server<br/>boinc.usnewsmap.com]
     SYNC[ocr-sync pickup<br/>hourly]
+    Q[(ocr-priority · ocr-bulk<br/>PostgreSQL · pgmq)]
     OUT[(ocr-out<br/>tank pool)]
     HO[(Hand-off state<br/>journals · lease)]
     LAKE[(Curated lake<br/>tank pool)]
     REL[Release build]
     API[API and searcher]
-  end
-  subgraph AZ["Azure"]
-    Q[(ocr-priority · ocr-bulk<br/>Storage queues)]
   end
   V[Volunteers<br/>pinned worker]
   R2[(R2 · Qwen model files)]
@@ -411,6 +409,8 @@ flowchart LR
   CTRL -->|collect: trusted hosts| OUT
   OUT --> SYNC --> LAKE --> REL --> API
 ```
+
+The OCR queues are PostgreSQL with pgmq on a queue host of their own: `ocr-sync` sends to them as `ingest_producer`, and the controller's `claim` and `collect` steps read and delete as `boinc_claim` ([queues](../../../scripts/onprem/queue/README.md)). The Azure Storage queues are not used by anything running today.
 
 The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. Since 19 November 2026 ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367)) `ocr-out` is a directory on the `tank` pool of the storage host, mounted over NFS on the BOINC host and the batch container ([local lake mounts](local-state.md#local-lake-mounts)), and the hand-off state is on the BOINC host ([local hand-off journals](onprem.md#local-handoff-journals)).
 
