@@ -838,6 +838,47 @@ mod tests {
     }
 
     #[test]
+    fn the_index_source_has_one_pipeline_a_partition_and_patient_consumers() {
+        let k = Kafka {
+            bootstrap: "kafka.local:9092".into(),
+            partitions: 6,
+        };
+        assert_eq!(Kafka::topic("pages-v7"), "usnm-pages-v7");
+        let yaml = k.source_yaml("pages-v7");
+        let line = |key: &str| {
+            yaml.lines()
+                .find_map(|l| l.trim().strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} missing from {yaml}"))
+                .trim()
+                .to_owned()
+        };
+        assert_eq!(line("num_pipelines:"), "6");
+        assert_eq!(line("topic:"), "usnm-pages-v7");
+        assert_eq!(line("bootstrap.servers:"), "kafka.local:9092");
+        // Records are read from the start of the topic, and the consumers outlast a stalled broker.
+        assert_eq!(line("auto.offset.reset:"), "earliest");
+        assert_eq!(line("session.timeout.ms:"), CONSUMER_SESSION_MS.to_string());
+        assert_eq!(
+            line("heartbeat.interval.ms:"),
+            CONSUMER_HEARTBEAT_MS.to_string()
+        );
+        assert_eq!(
+            line("max.poll.interval.ms:"),
+            CONSUMER_MAX_POLL_MS.to_string()
+        );
+        // A record the producer may send is one the consumer may fetch.
+        assert_eq!(
+            line("fetch.message.max.bytes:"),
+            MAX_MESSAGE_BYTES.to_string()
+        );
+        assert_eq!(
+            line("max.partition.fetch.bytes:"),
+            MAX_MESSAGE_BYTES.to_string()
+        );
+        assert_eq!(k.cpu_capacity(), 24);
+    }
+
+    #[test]
     fn nothing_is_sent_once_the_writer_lock_is_gone() {
         assert!(holding(false).is_ok());
         let e = holding(true).unwrap_err();
