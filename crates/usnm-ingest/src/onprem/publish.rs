@@ -245,7 +245,9 @@ fn ensure_restorable(
 ) -> anyhow::Result<()> {
     let name = serving["index_version"].as_str().unwrap_or("no version");
     if name != version {
-        if serving["index_version"] == pointer["previous_version"] {
+        if serving["index_version"].is_string()
+            && serving["index_version"] == pointer["previous_version"]
+        {
             bail!(
                 "the lake serves {name}, this release's rollback, not {version}: a restore copies the version the lake serves; publish the release without --restore to copy {version} to Azure"
             );
@@ -683,6 +685,15 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("this release's rollback"), "{msg}");
         assert!(msg.contains("without --restore"), "{msg}");
+    }
+
+    #[test]
+    fn a_pointer_with_no_version_is_not_a_rollback() {
+        // Neither side names a version: that is a missing field, not a match.
+        let err = ensure_restorable(&json!({}), &json!({}), "v2", &ids(&["a"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("serves no version, not v2"), "{msg}");
+        assert!(!msg.contains("rollback"), "{msg}");
     }
 
     #[test]
