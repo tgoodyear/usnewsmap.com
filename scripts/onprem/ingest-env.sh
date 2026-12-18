@@ -41,16 +41,19 @@
 set -euo pipefail
 usage() { sed -n '2,/^set -euo pipefail$/{/^set /d;s/^# \{0,1\}//p}' "$0" >&2; exit 2; }
 die() { echo "error: $*" >&2; exit 1; }
+# An optional flag with an empty value (an unset shell variable, say) is an error, not the
+# flag left out: left out, --queue means the Azure form and --handoff no settled pages.
+given() { [ -n "$2" ] || die "$1: an empty value; leave the flag out if it isn't meant"; }
 ENV_NAME="" CURATED="" HANDOFF="" QUEUE="" OCR_OUT="" QUARANTINE="" REFERENCE=""
 while [ $# -gt 0 ]; do
   case $1 in
     --env) [ $# -ge 2 ] || usage; ENV_NAME=$2; shift 2 ;;
     --curated) [ $# -ge 2 ] || usage; CURATED=$2; shift 2 ;;
-    --handoff) [ $# -ge 2 ] || usage; HANDOFF=$2; shift 2 ;;
-    --queue) [ $# -ge 2 ] || usage; QUEUE=$2; shift 2 ;;
-    --ocr-out) [ $# -ge 2 ] || usage; OCR_OUT=$2; shift 2 ;;
-    --quarantine) [ $# -ge 2 ] || usage; QUARANTINE=$2; shift 2 ;;
-    --reference) [ $# -ge 2 ] || usage; REFERENCE=$2; shift 2 ;;
+    --handoff) [ $# -ge 2 ] || usage; given "$1" "$2"; HANDOFF=$2; shift 2 ;;
+    --queue) [ $# -ge 2 ] || usage; given "$1" "$2"; QUEUE=$2; shift 2 ;;
+    --ocr-out) [ $# -ge 2 ] || usage; given "$1" "$2"; OCR_OUT=$2; shift 2 ;;
+    --quarantine) [ $# -ge 2 ] || usage; given "$1" "$2"; QUARANTINE=$2; shift 2 ;;
+    --reference) [ $# -ge 2 ] || usage; given "$1" "$2"; REFERENCE=$2; shift 2 ;;
     -h|--help) usage ;;
     *) echo "error: unexpected \"$1\"" >&2; usage ;;
   esac

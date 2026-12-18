@@ -365,7 +365,7 @@ scripts/azure/provision.sh --env prod
 scripts/onprem/ingest-env.sh --env prod --curated <local curated dir> --handoff <held-pages view dir> \
   --queue 'postgres://<queue host>/<database>?user=<role>&sslcert=<client.crt>&sslkey=<client.key>&sslrootcert=<ca.pem>' \
   --ocr-out <local ocr-out dir> --quarantine <local quarantine dir> > ingest.env
-ssh root@<proxmox-host> pct exec 215 -- cat /etc/usnm/ingest.env | diff - ingest.env
+ssh root@<proxmox-host> pct exec <batch container id> -- cat /etc/usnm/ingest.env | diff - ingest.env
 ssh root@<proxmox-host> /root/batch-ct-ingest.sh --env-file - < ingest.env
 ```
 

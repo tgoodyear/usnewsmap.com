@@ -123,6 +123,13 @@ class IngestEnv(unittest.TestCase):
         for args in (LOCAL[:2], LOCAL[2:4], LOCAL[4:], LOCAL[:4], LOCAL[2:]):
             self.assertIn("go together", self.refused(*args), args)
 
+    def test_an_empty_value_is_not_a_flag_left_out(self):
+        # Otherwise an unset shell variable would write the Azure form without a word.
+        for args in (("--queue", ""), ("--queue", "", "--ocr-out", "", "--quarantine", ""),
+                     (*LOCAL[:4], "--quarantine", ""), (*LOCAL[:2], "--ocr-out", "", *LOCAL[4:]),
+                     ("--reference", ""), ("--handoff", "")):
+            self.assertIn("an empty value", self.refused(*args), args)
+
     def test_local_directories_are_absolute_and_distinct(self):
         self.assertIn("--ocr-out", self.refused("--queue", QUEUE, "--ocr-out", "ocr-out", "--quarantine", "/q"))
         self.assertIn("--quarantine", self.refused("--queue", QUEUE, "--ocr-out", "/o", "--quarantine", "q"))
