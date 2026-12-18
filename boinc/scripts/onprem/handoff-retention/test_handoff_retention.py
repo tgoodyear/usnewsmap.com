@@ -382,10 +382,14 @@ class Pages:
     def batch(self, number, *, complete=True, plan=None):
         batch = self.archive / "batches" / number
         (batch / "receipts").mkdir(parents=True)
-        if plan is not None:
-            (batch / "bridge-plan.json").write_text(json.dumps({"jobs": plan}))
+        (batch / "manifest.json").write_text(json.dumps({"batch": number}))
+        if plan is not None or complete:
+            (batch / "bridge-plan.json").write_text(json.dumps({"jobs": plan or {}}))
         if complete:
-            (batch / "receipts" / "bridge.json").write_text("{}")
+            (batch / "receipts" / "bridge.json").write_text(json.dumps({
+                "complete": True, "step": "bridge", "batch": number,
+                "manifest_sha256": hashlib.sha256((batch / "manifest.json").read_bytes()).hexdigest(),
+                "plan_sha256": hashlib.sha256((batch / "bridge-plan.json").read_bytes()).hexdigest()}))
         return batch
 
     def run(self, *extra, code=None):
@@ -620,6 +624,47 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual((summary["pages"], summary["kept"]), (0, {"in an unfinished archive batch": 1}))
         self.assertTrue((live / "page").exists())
         self.assertTrue((half / "page").exists())
+
+    def test_a_receipt_that_is_not_of_the_batchs_plan_stops_the_run(self):
+        live = self.p.job(1)
+        batch = self.p.batch("0001", plan={live.name: []})
+        archived = self.p.job(2, jobs=batch / "bridge" / "jobs")
+        path = batch / "receipts" / "bridge.json"
+        good = json.loads(path.read_text())
+        for bad in ({}, dict(good, complete=False), dict(good, batch="0002"), dict(good, plan_sha256="0" * 64),
+                    dict(good, manifest_sha256="0" * 64)):
+            path.write_text(json.dumps(bad))
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete")
+        self.assertTrue((live / "page").exists() and (archived / "page").exists())
+        path.write_text(json.dumps(good))
+        self.assertEqual(self.p.run("--delete")["pages"], 2)
+
+    def test_a_batch_that_is_a_link_stops_the_run(self):
+        d = self.p.job(1)
+        batch = self.p.batch("0001", complete=False, plan={d.name: []})
+        batch.rename(self.p.archive / "moved")
+        batch.symlink_to(self.p.archive / "moved", target_is_directory=True)
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete")
+        self.assertTrue((d / "page").exists())
+
+    def test_a_minimum_age_that_is_not_a_number_is_refused(self):
+        d = self.p.job(1, age=0)
+        for value in ("nan", "inf", "-inf"):
+            with self.assertRaises(SystemExit):
+                self.p.run("--delete", "--min-age-days", value)
+        self.assertTrue((d / "page").exists())
+
+    def test_max_examined_counts_every_job_and_resume_after_goes_past_them(self):
+        young = [self.p.job(n, age=1) for n in (1, 2)]
+        good = self.p.job(3)
+        summary = self.p.run("--delete", "--max-examined", "2")
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(summary["last"], f"live/{young[1].name}")
+        summary = self.p.run("--delete", "--max-examined", "2", "--resume-after", summary["last"])
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]), (1, 1, None))
+        self.assertFalse((good / "page").exists())
 
     def test_an_unreadable_unfinished_plan_stops_the_run(self):
         d = self.p.job(1)

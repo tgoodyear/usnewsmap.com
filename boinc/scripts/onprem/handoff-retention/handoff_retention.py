@@ -46,7 +46,8 @@ root on the BOINC host: the files are root's 0600.
       --kept-root DIR [--kept-root DIR ...] --confirmed FILE --journal FILE
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
-      [--max-jobs N] [--max-bytes N] [--max-checks N] [--resume-after PLACE/ID]
+      [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
+      [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
 archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
@@ -91,9 +92,12 @@ cannot go between that step's plan and its moves, and no bridge step reads a job
 `page` goes. A lock still held after --lock-wait-mins (default 10) ends the run with nothing
 deleted. Each unlink is journalled before and after, as for prune-bundles. --max-jobs (default
 2000) and --max-bytes (default 200 GB) bound what a run frees, and --max-checks (default 4000)
-bounds the pages it reads, kept or freed, and so the time the locks are held. A run that stops
+bounds the pages it reads, kept or freed, and --max-examined (default 50000) the jobs it looks
+at, whatever came of them, and so the time the locks are held. A run that stops
 at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
-looked at. A missing <archive>/batches (an archive that is not mounted) ends the run.
+looked at. A missing <archive>/batches (an archive that is not mounted), a batch directory that
+is a link, and a bridge receipt that is not the complete receipt of its batch's manifest and
+plan each end the run with nothing deleted.
 
 The archive hard-links a job's files into its batch when both are on one filesystem, so a
 `page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
@@ -110,6 +114,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -389,9 +394,35 @@ def batch_dirs(archive):
     if os.path.islink(base) or not os.path.isdir(base):
         # An archive that is not mounted leaves its empty mount point: no plan could be read.
         sys.exit(f"error: {base} is not a directory: is the archive mounted? nothing deleted")
-    return [os.path.join(base, name) for name in sorted(os.listdir(base))
-            if BATCH_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))
-            and not os.path.islink(os.path.join(base, name))]
+    batches = [os.path.join(base, name) for name in sorted(os.listdir(base)) if BATCH_NAME.fullmatch(name)]
+    for batch in batches:
+        # archive_history.py follows a link here, so its plan may be live: not one to pass over.
+        if os.path.islink(batch) or not os.path.isdir(batch):
+            sys.exit(f"error: {batch} is a link or not a directory; nothing deleted")
+    return batches
+
+
+def bridge_finished(batch):
+    """Whether the batch's bridge step is complete, judged as `archive_history.py bridge --apply`
+    judges its receipt: complete, and of this batch, its manifest and its plan. False with no
+    receipt; a receipt that fails this stops the run, since its plan may still be live."""
+    receipt_path = os.path.join(batch, "receipts", "bridge.json")
+    if not os.path.lexists(receipt_path):
+        return False
+    try:
+        with open(receipt_path) as f:
+            receipt = json.load(f)
+        digests = []
+        for name in ("manifest.json", "bridge-plan.json"):
+            with open(os.path.join(batch, name), "rb") as f:
+                digests.append(file_sha256(f.fileno()))
+        if not isinstance(receipt, dict) or receipt.get("complete") is not True \
+                or receipt.get("step") != "bridge" or receipt.get("batch") != os.path.basename(batch) \
+                or [receipt.get("manifest_sha256"), receipt.get("plan_sha256")] != digests:
+            raise ValueError("it is not the complete receipt of this batch's manifest and plan")
+    except (OSError, ValueError) as e:
+        sys.exit(f"error: {receipt_path} is not usable ({e}); nothing deleted")
+    return True
 
 
 def unfinished_batch_jobs(archive):
@@ -399,7 +430,7 @@ def unfinished_batch_jobs(archive):
     jobs = set()
     for batch in batch_dirs(archive):
         plan = os.path.join(batch, "bridge-plan.json")
-        if not os.path.lexists(plan) or os.path.isfile(os.path.join(batch, "receipts", "bridge.json")):
+        if bridge_finished(batch) or not os.path.lexists(plan):
             continue
         try:
             with open(plan) as f:
@@ -421,7 +452,7 @@ def job_dirs(a):
         if BUNDLE_ID.fullmatch(name):
             yield LIVE, name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
     for batch in batch_dirs(a.archive):
-        if not os.path.isfile(os.path.join(batch, "receipts", "bridge.json")):
+        if not bridge_finished(batch):
             continue
         jobs = os.path.join(batch, "bridge", "jobs")
         if os.path.islink(jobs) or not os.path.isdir(jobs):
@@ -586,7 +617,7 @@ def prune_job_pages(a):
     now = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     totals = {"pages": 0, "bytes": 0, "bytes_freed": 0, "still_linked": 0, "kept": {}, "stopped": None,
-              "checked": 0, "last": None}
+              "checked": 0, "examined": 0, "last": None}
     confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
     locks = list(a.lock_file or DEFAULT_STEP_LOCKS) + [os.path.join(a.root, ".lock")]
     with contextlib.ExitStack() as stack:
@@ -601,6 +632,13 @@ def prune_job_pages(a):
         for place, job, directory, dispatch_paths in job_dirs(a):
             if after is not None and cursor_key(place, job) <= after:
                 continue
+            # --max-examined counts every job looked at, whatever came of it: each one's records
+            # are read while the locks are held.
+            if totals["examined"] >= a.max_examined:
+                totals["stopped"] = "bound reached"
+                break
+            totals["examined"] += 1
+            before, totals["last"] = totals["last"], f"{place}/{job}"
             st, sha, why = examine(a, job, directory, dispatch_paths, unfinished, confirmed, now)
             if st is None and why is None:
                 continue
@@ -609,13 +647,13 @@ def prune_job_pages(a):
                 # the time the locks are held.
                 if totals["pages"] >= a.max_jobs or totals["bytes"] + st.st_size > a.max_bytes \
                         or totals["checked"] >= a.max_checks:
-                    totals["stopped"] = "bound reached"
+                    # This job's page was not read: a resumed run starts with it.
+                    totals["stopped"], totals["last"] = "bound reached", before
                     break
                 totals["checked"] += 1
                 # Last, and at delete time: the only test that reads the scans.
                 if not primary_confirmed(a, directory, st, sha):
                     why = NO_PRIMARY
-            totals["last"] = f"{place}/{job}"
             if why:
                 totals["kept"][why] = totals["kept"].get(why, 0) + 1
                 continue
@@ -640,6 +678,7 @@ def prune_job_pages(a):
                "pages": totals["pages"], "bytes": totals["bytes"], "bytes_freed": totals["bytes_freed"],
                "gib_freed": round(totals["bytes_freed"] / 2**30, 2), "still_linked": totals["still_linked"],
                "kept": totals["kept"], "stopped": totals["stopped"], "checked": totals["checked"],
+               "examined": totals["examined"],
                # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
                "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
@@ -684,6 +723,8 @@ def main(argv=None):
     pj.add_argument("--max-bytes", type=int, default=200 * 10**9)
     pj.add_argument("--max-checks", type=int, default=4000,
                     help="stop after reading this many pages and their kept copies, freed or kept")
+    pj.add_argument("--max-examined", type=int, default=50000,
+                    help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
     a = ap.parse_args(argv)
     if a.cmd == "prune-job-pages":
@@ -697,7 +738,11 @@ def main(argv=None):
                 sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
-        if a.min_age_days < 5:
+        for option, value in (("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
+                              ("--max-confirmed-age-hours", a.max_confirmed_age_hours)):
+            if not math.isfinite(value) or value < 0:
+                sys.exit(f"error: {option} takes a finite number, not {value}")
+        if not a.min_age_days >= 5:
             sys.exit("error: --min-age-days is at least 5 (a spot-check replay can be made up to "
                      "96 hours after its page is published)")
         return prune_job_pages(a)
