@@ -86,6 +86,12 @@ stop() {
 # (the indexing pipeline starts for it and flushes), and one after another
 # they were most of this script's time. FIXTURE_JOBS bounds them (default 4).
 max_jobs="${FIXTURE_JOBS:-4}"
+case "$max_jobs" in
+  "" | *[!0-9]* | 0)
+    echo "FIXTURE_JOBS must be a positive whole number, not '$max_jobs'" >&2
+    exit 2
+    ;;
+esac
 pids=()
 all_pids=()
 rm -f "$work/failed"
@@ -209,11 +215,13 @@ load_page_language() {
 # Compile the example programs while the writer starts and the first indexes
 # load; the ones that need usnm-ingest's examples wait for it (cargo's build
 # lock), and it takes longer than all the loading before them.
+# Its output goes to stderr: a caller that captures this script's stdout must
+# not be kept waiting by the build after an early failure.
 {
   cargo build -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg &&
     cargo build -q --manifest-path "$root/Cargo.toml" -p usnm-ingest \
       --example decade_fixture --example page_language_fixture --example single_field_fixture
-} &
+} >&2 &
 build_pid=$!
 
 start writer
