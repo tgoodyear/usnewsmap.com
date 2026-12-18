@@ -96,7 +96,16 @@ cleanup_failed() {
   for p in ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"}; do
     wait "$p" 2> /dev/null || true
   done
-  [ -e "$work/quickwit.pid" ] && kill "$(cat "$work/quickwit.pid")" 2> /dev/null || true
+  # The node takes about half a minute to stop; wait, so the port is free
+  # when this script returns.
+  if [ -e "$work/quickwit.pid" ]; then
+    p="$(cat "$work/quickwit.pid")"
+    kill "$p" 2> /dev/null || true
+    for _ in $(seq 1 180); do
+      kill -0 "$p" 2> /dev/null || break
+      sleep 1
+    done
+  fi
   return "$rc"
 }
 trap cleanup_failed EXIT
