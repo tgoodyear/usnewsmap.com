@@ -1098,7 +1098,7 @@ function WhenLegend({ from, to }: { from: string; to: string }) {
  * view the page stays on (page counts, with a notice); an unsettled one is still working
  * towards the relative rate.
  */
-function skewStatus(
+export function skewStatus(
   prepared: Prepared | Unavailable | null,
   status: "idle" | "computing" | "ready" | "error",
   coverageFailed: boolean,

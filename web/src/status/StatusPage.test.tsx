@@ -734,3 +734,168 @@ describe("DatasetsPage", () => {
     expect(container.textContent!.endsWith("–")).toBe(true);
   });
 });
+
+describe("DatasetsPage download section (backfill)", () => {
+  const hour = (h: number, batches: number, pages: number) => ({
+    start: `2026-09-28T${String(h).padStart(2, "0")}:00:00Z`,
+    batches,
+    pages,
+  });
+  const backfill = (over: Record<string, unknown> = {}, loc: Record<string, unknown> = {}) => ({
+    available: true,
+    total: 200,
+    by_status: { queued: 120, downloading: 2, curated: 76, failed: 2 },
+    in_progress: 2,
+    stale_leases: 1,
+    retrying: 3,
+    percent: 38,
+    pages: 91234,
+    ok_pages: 90000,
+    versions: {},
+    newer_versions_pending: 4,
+    throughput: {
+      hours: [hour(1, 0, 0), hour(2, 5, 1000), hour(3, 1, 150)],
+      rate_window_hours: 6,
+      rate_per_hour: 2.5,
+      remaining: 124,
+      eta: null,
+    },
+    loc: { next_slot: null, blocked_until: null, throttled: false, ...loc },
+    in_progress_batches: [
+      {
+        batch: "ak_alaska_a",
+        version: 3,
+        worker: "w1",
+        since: "2026-09-28T01:00:00Z",
+        lease_until: "2026-09-28T02:00:00Z",
+        lease_expired: false,
+        attempts: 1,
+      },
+      {
+        batch: "ga_macon_b",
+        version: 12,
+        worker: null,
+        since: "2026-09-28T01:30:00Z",
+        lease_until: "2026-09-28T01:45:00Z",
+        lease_expired: true,
+        attempts: 4,
+      },
+    ],
+    recent: [{ batch: "tx_dallas_c", version: 1, pages: 812, curated_at: "2026-09-28T00:30:00Z" }],
+    failed_batches: [
+      { batch: "ny_albany_d", version: 2, attempts: 5, error: "boom", updated_at: "2026-09-28T00:10:00Z" },
+    ],
+    listed_limit: 20,
+    ...over,
+  });
+
+  async function show(b: unknown) {
+    serve({ ...body, backfill: b });
+    renderPage();
+    return await screen.findByRole("heading", { level: 3, name: "Downloads (backfill: curating batches)" });
+  }
+  const section = (h: HTMLElement) => h.closest("section")!;
+
+  it("gives the progress as batches curated, with the counts that explain it", async () => {
+    const s = section(await show(backfill()));
+    expect(within(s).getByText("76 of 200 batches curated (38%)", { selector: "p" })).toBeTruthy();
+    expect(within(s).getByRole("progressbar", { name: "76 of 200 batches curated (38%)" })).toBeTruthy();
+    const stat = (label: string) => within(s).getByText(label, { selector: "dt" }).nextElementSibling!.textContent;
+    expect(stat("Queued")).toBe("120");
+    expect(stat("Pages curated")).toBe("91,234");
+    expect(stat("Rate (last 6 h)")).toBe("2.5 batches/h");
+    expect(stat("Stopped workers' leases")).toBe("1");
+  });
+
+  it("says why there is no finish estimate: no recent rate, or nothing left", async () => {
+    let s = section(await show(backfill()));
+    expect(within(s).getByText("unknown (no recent rate)")).toBeTruthy();
+    cleanup();
+    s = section(
+      await show(
+        backfill({ throughput: { hours: [], rate_window_hours: 6, rate_per_hour: 0, remaining: 0, eta: null } }),
+      ),
+    );
+    expect(within(s).getByText("done")).toBeTruthy();
+  });
+
+  it("says what the Library of Congress pacing is doing: throttled, a next slot, or nothing waiting", async () => {
+    let s = section(await show(backfill({}, { throttled: true, blocked_until: "2026-09-28T05:00:00Z" })));
+    expect(within(s).getByText("Throttled")).toBeTruthy();
+    expect(s.textContent).toMatch(/every worker waits until/);
+    cleanup();
+    s = section(await show(backfill({}, { next_slot: "2026-09-28T05:00:00Z" })));
+    expect(s.textContent).toMatch(/paced across all workers.*next slot/);
+    expect(within(s).queryByText("Throttled")).toBeNull();
+    cleanup();
+    s = section(await show(backfill()));
+    expect(s.textContent).toMatch(/no download is waiting for a slot\./);
+  });
+
+  it("lists the batches in progress, marking an expired lease and a worker that is not known", async () => {
+    const s = section(await show(backfill()));
+    const rows = within(within(s).getByRole("table", { name: "Batches in progress" }))
+      .getAllByRole("row")
+      .slice(1);
+    expect(rows.map((r) => within(r).getAllByRole("cell")[0]!.textContent)).toEqual([
+      "ak_alaska_a_ver03",
+      "ga_macon_b_ver12",
+    ]);
+    expect(within(rows[0]!).getByText("w1")).toBeTruthy();
+    expect(within(rows[1]!).getAllByRole("cell")[1]!.textContent).toBe("–");
+    expect(within(rows[1]!).getByText("Expired")).toBeTruthy();
+    expect(within(rows[0]!).queryByText("Expired")).toBeNull();
+  });
+
+  it("says how many failures it lists when there are more than it lists, and says when there are none", async () => {
+    let s = section(await show(backfill()));
+    // 2 failed in all, 1 listed.
+    expect(within(s).getByRole("table", { name: "Failed batches (latest 1)" })).toBeTruthy();
+    cleanup();
+    s = section(
+      await show(
+        backfill({
+          by_status: { queued: 0, downloading: 0, curated: 200, failed: 0 },
+          failed_batches: [],
+          in_progress_batches: [],
+          recent: [],
+        }),
+      ),
+    );
+    expect(within(s).queryByRole("table", { name: /Failed batches/ })).toBeNull();
+    expect(within(s).getByText("No failed batches.")).toBeTruthy();
+    expect(within(s).getByText("No batch is being curated right now.")).toBeTruthy();
+    expect(within(s).getByText("Nothing curated yet.")).toBeTruthy();
+  });
+
+  describe("batches per hour", () => {
+    const plot = (s: HTMLElement) => within(s).getByRole("img");
+
+    it("sums the 48 hours and names the busiest hour", async () => {
+      const s = section(await show(backfill()));
+      expect(plot(s).getAttribute("aria-label")).toMatch(
+        /^6 batches curated in the last 48 hours; the most in one hour was 5, starting /,
+      );
+      const bars = Array.from(s.querySelectorAll("rect.throughput__bar"));
+      expect(bars).toHaveLength(3);
+      const heights = bars.map((b) => Number(b.getAttribute("height")));
+      expect(heights[0]).toBe(0);
+      expect(heights[1]).toBeCloseTo(116);
+      expect(heights[2]).toBeCloseTo(23.2);
+      const titles = bars.map((b) => b.querySelector("title")!.textContent!);
+      expect(titles[1]).toMatch(/: 5 batches, 1,000 pages$/);
+      expect(titles[2]).toMatch(/: 1 batch, 150 pages$/);
+    });
+
+    it("says so when nothing was curated", async () => {
+      const s = section(
+        await show(
+          backfill({
+            throughput: { hours: [hour(1, 0, 0)], rate_window_hours: 6, rate_per_hour: 0, remaining: 5, eta: null },
+          }),
+        ),
+      );
+      expect(plot(s).getAttribute("aria-label")).toBe("No batches curated in the last 48 hours.");
+    });
+  });
+});
