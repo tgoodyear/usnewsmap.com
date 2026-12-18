@@ -1028,7 +1028,7 @@ mod line_tests {
 
     /// A stand-in `tesseract` that answers `--version` and `--list-langs`, and for a line run
     /// does what the file `mode` next to it says: `ok` writes a TSV, `fail` exits non-zero,
-    /// `nothing` exits 0 with no output file, `garbage` writes a file that is not a TSV. It
+    /// `nothing` exits 0 with no output file, `garbage` writes a file that is not a TSV, `hang` does not return for 30 s. It
     /// keeps the arguments it was given in `args.txt` in its working directory.
     #[cfg(unix)]
     async fn fake_tesseract(dir: &Path, mode: &str) -> Tesseract {
@@ -1051,6 +1051,7 @@ case "$(cat "$(dirname "$0")/mode")" in
   fail) echo 'Error in pixReadMem' >&2; exit 3 ;;
   nothing) ;;
   garbage) echo 'this is not a TSV' > lines.tsv ;;
+  hang) exec sleep 30 ;;
 esac
 "#,
         )
@@ -1117,6 +1118,29 @@ esac
             );
             assert!(e.contains(want), "{mode}: {e}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_run_that_outlasts_the_timeout_is_a_timeout_failure() {
+        let bin = tempfile::tempdir().unwrap();
+        let mut t = fake_tesseract(bin.path(), "hang").await;
+        // Set after `detect`, whose own runs of the stand-in return at once.
+        t.timeout = Duration::from_millis(200);
+        let work = tempfile::tempdir().unwrap();
+        let crops = vec![work.path().join("line-0000.png")];
+        let started = std::time::Instant::now();
+        let e = format!(
+            "{:#}",
+            t.read_lines(&crops, "eng", work.path()).await.unwrap_err()
+        );
+        assert!(e.contains("tesseract took over 200ms"), "{e}");
+        // It did not wait for the stand-in to finish.
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]
