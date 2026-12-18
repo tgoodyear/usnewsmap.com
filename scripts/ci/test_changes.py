@@ -750,7 +750,7 @@ class BuildInputs(unittest.TestCase):
 
     def test_the_native_build_runs_for_its_apt_base_and_the_script_that_reads_it(self):
         # The native build's apt base (#1683): its lock is under boinc/apps/native/, and the script
-        # that reads the locks starts the native build too (boinc-iris.yml isn't selector-gated).
+        # that reads the locks starts the native build too.
         on = self.select("boinc/apps/native/base.lock")
         self.assertIn("boinc_ocr_native", on)
         self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_ndlocr", "image"}, on)

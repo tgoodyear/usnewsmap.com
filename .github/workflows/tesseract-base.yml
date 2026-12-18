@@ -9,9 +9,8 @@ name: tesseract-base
 # pull request or a merge: the image builds check the pinned bases (scripts/ci/tesseract-base.sh).
 #
 # The same run builds the apt bases of the native Tesseract build (boinc/apps/native, apt-native)
-# and the usnm_iris image (boinc/apps/iris, apt-iris-tools and apt-iris) on amd64, which is all
-# either supports (#1683). They go to the same package under their own tags and are pinned in
-# boinc/apps/native/base.lock and boinc/apps/iris/base.lock (scripts/ci/apt-base.sh), and the same
+# on amd64, which is all it supports (#1683). They go to the same package under their own tags and
+# are pinned in boinc/apps/native/base.lock (scripts/ci/apt-base.sh), and the same
 # for the usnm_qwen and usnm_surya images' Ubuntu apt stages (boinc/apps/qwen/base.lock,
 # boinc/apps/surya/base.lock).
 run-name: ${{ format('tesseract-base ({0})', inputs.correlation) }}
@@ -149,8 +148,6 @@ jobs:
       matrix:
         include:
           - {app: native, name: native, target: apt-native, context: boinc/apps/native, distro: debian}
-          - {app: iris, name: iris-tools, target: apt-iris-tools, context: ., distro: debian}
-          - {app: iris, name: iris, target: apt-iris, context: ., distro: debian}
           # On llama.cpp's Ubuntu images, from snapshot.ubuntu.com (boinc/apps/apt-ubuntu-snapshot.sh).
           - {app: qwen, name: qwen, target: apt-qwen, context: ., distro: ubuntu}
           - {app: surya, name: surya-cuda, target: apt-surya-cuda, context: ., distro: ubuntu}
@@ -209,13 +206,6 @@ jobs:
             native)
               grep -qx $'libtesseract-dev\t5.5.0-1+b1' "$list"
               docker run --rm --network=none --entrypoint sh "$tag" -c 'test -f /src/tesseract-5.5.0/src/tesseract.cpp'
-              ;;
-            iris-tools)
-              grep -q $'^curl\t' "$list"
-              ;;
-            iris)
-              grep -q $'^intel-opencl-icd\t' "$list"
-              grep -q $'^python3-venv\t' "$list"
               ;;
             qwen)
               grep -q $'^procps\t' "$list"
@@ -294,11 +284,9 @@ jobs:
             echo "$lines"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: The lines for the native, iris, qwen and surya base.lock files
+      - name: The lines for the native, qwen and surya base.lock files
         run: |
           [ "$(wc -l < bases/lock/app-native.txt)" -eq 1 ] || { echo "::error::no native base"; exit 1; }
-          iris=$(cat bases/lock/app-iris-tools.txt bases/lock/app-iris.txt | sort)
-          [ "$(wc -l <<< "$iris")" -eq 2 ] || { echo "::error::expected two iris bases, got: $iris"; exit 1; }
           [ "$(wc -l < bases/lock/app-qwen.txt)" -eq 1 ] || { echo "::error::no qwen base"; exit 1; }
           surya=$(cat bases/lock/app-surya-cuda.txt bases/lock/app-surya-vulkan.txt | sort)
           [ "$(wc -l <<< "$surya")" -eq 2 ] || { echo "::error::expected two surya bases, got: $surya"; exit 1; }
@@ -307,12 +295,6 @@ jobs:
             echo
             echo '```'
             cat bases/lock/app-native.txt
-            echo '```'
-            echo
-            echo "### boinc/apps/iris/base.lock"
-            echo
-            echo '```'
-            echo "$iris"
             echo '```'
             echo
             echo "### boinc/apps/qwen/base.lock"

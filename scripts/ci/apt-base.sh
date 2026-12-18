@@ -1,22 +1,21 @@
 #!/usr/bin/env bash
-# The pinned apt bases of the native Tesseract build and the usnm_iris, usnm_qwen and usnm_surya
+# The pinned apt bases of the native Tesseract build and the usnm_qwen and usnm_surya
 # images (#1683), as build arguments. The same pattern as scripts/ci/tesseract-base.sh (#1681).
 #
 #   scripts/ci/apt-base.sh --app APP [--only KEY] [--check-label docker|podman] [--lock FILE]
 #   scripts/ci/apt-base.sh --app APP --print-recipe
 #
-# APP is native, iris, qwen or surya. Prints the lines of boinc/apps/<app>/base.lock
-# (NATIVE_BASE=<image>@sha256:<digest>; IRIS_TOOLS_BASE=... and IRIS_BASE=...; QWEN_BASE=...;
+# APP is native, qwen or surya. Prints the lines of boinc/apps/<app>/base.lock
+# (NATIVE_BASE=<image>@sha256:<digest>; QWEN_BASE=...;
 # SURYA_CUDA_BASE=... and SURYA_VULKAN_BASE=...), one per line, for `--build-arg`. Prints nothing
 # while the app is not pinned: the Containerfile's defaults then install from the snapshot, as
 # before. With --only KEY the whole lock is still checked, and only that base is pulled, checked
 # and printed: a usnm_surya build uses one of its two bases.
 #
-# A base records what it was built from in two labels: org.usnewsmap.debian-snapshot (native and
-# iris, on Debian) or org.usnewsmap.ubuntu-snapshot (qwen and surya, on llama.cpp's Ubuntu images),
+# A base records what it was built from in two labels: org.usnewsmap.debian-snapshot (native,
+# on Debian) or org.usnewsmap.ubuntu-snapshot (qwen and surya, on llama.cpp's Ubuntu images),
 # the Containerfile's SNAPSHOT, and org.usnewsmap.apt-recipe, the sha256 of the text of the
-# Containerfile's apt-* stages and of what else they install from: for iris runtime.lock, whose
-# .debs apt-iris installs; for qwen and surya boinc/apps/apt-ubuntu-snapshot.sh and the llama.cpp
+# Containerfile's apt-* stages and of what else they install from: for qwen and surya boinc/apps/apt-ubuntu-snapshot.sh and the llama.cpp
 # image digests the stages start from (the Containerfile's LLAMA_DIGEST default, or engine.lock's
 # LLAMA_DIGEST and LLAMA_VULKAN_DIGEST). --print-recipe prints it
 # (.github/workflows/tesseract-base.yml sets it). --check-label pulls each pinned base with that
@@ -34,7 +33,7 @@ image=ghcr.io/tgoodyear/usnm-tesseract-base
 app='' tool='' lock='' only='' print_recipe=false
 
 die() { echo "apt-base.sh: $*" >&2; exit 1; }
-usage() { die "usage: scripts/ci/apt-base.sh --app native|iris|qwen|surya [--only KEY] [--check-label docker|podman] [--lock FILE] | --app native|iris|qwen|surya --print-recipe"; }
+usage() { die "usage: scripts/ci/apt-base.sh --app native|qwen|surya [--only KEY] [--check-label docker|podman] [--lock FILE] | --app native|qwen|surya --print-recipe"; }
 while [ $# -gt 0 ]; do
   case $1 in
     --app) [ $# -ge 2 ] || usage; app=$2; shift 2 ;;
@@ -48,7 +47,6 @@ done
 
 case $app in
   native) keys='NATIVE_BASE' distro=debian ;;
-  iris) keys='IRIS_TOOLS_BASE IRIS_BASE' distro=debian ;;
   qwen) keys='QWEN_BASE' distro=ubuntu ;;
   surya) keys='SURYA_CUDA_BASE SURYA_VULKAN_BASE' distro=ubuntu ;;
   *) usage ;;
@@ -62,16 +60,12 @@ containerfile=$dir/Containerfile
 [ -n "$lock" ] || lock=$dir/base.lock
 
 # The text of the apt-* stages, from each `FROM ... AS apt-...` line to the next FROM, without
-# comments or blank lines, then runtime.lock's hash for iris, and for qwen and surya the install
+# comments or blank lines, then, for qwen and surya, the install
 # script's hash and the llama.cpp digests.
 recipe() {
   local text sum
   text=$(awk '/^FROM /{on = ($0 ~ / AS apt-[a-z-]+$/)} on && !/^#/ && NF' "$containerfile")
   [ -n "$text" ] || die "no apt-* stages in $containerfile"
-  if [ "$app" = iris ]; then
-    sum=$(sha256 < "$dir/runtime.lock")
-    text="$text"$'\n'"runtime.lock $sum"
-  fi
   if [ "$distro" = ubuntu ]; then
     local llama
     sum=$(sha256 < "$root/boinc/apps/apt-ubuntu-snapshot.sh")

@@ -40,7 +40,6 @@ TEMPLATES = {
     ],
     "usnm_qwen": ["usnm_qwen_in", "usnm_qwen_2b_in", "usnm_qwen_8b_in", "usnm_qwen_out"],
     "usnm_qwen_train": ["usnm_qwen_train_in", "usnm_qwen_train_out"],
-    "usnm_iris": ["usnm_iris_in", "usnm_iris_out", "usnm_iris_bundle_in", "usnm_iris_bundle_out"],
     # Tesseract with no container runtime (#1418): the same units as usnm_ocr and usnm_gold, in
     # their own apps so that neither kind of version can be sent the other's work.
     "usnm_ocr_native": ["usnm_ocr_in", "usnm_ocr_out", "usnm_ocr_bundle_in", "usnm_ocr_bundle_out"],
@@ -82,7 +81,6 @@ JOB_TOML = {
     ("usnm_qwen", "docker_mt_2b"): "boinc/apps/qwen/job-cpu.toml",
     ("usnm_qwen", "docker_nvidia_cuda_8b"): "boinc/apps/qwen/job-gpu.toml",
     ("usnm_qwen_train", "docker_nvidia_train"): "boinc/apps/train/job.toml",
-    ("usnm_iris", "docker_intel_opencl_4b"): "boinc/apps/iris/job.toml",
 }
 
 # Container classes with the same host gates as docker, so they take its wrappers on every

@@ -160,17 +160,13 @@ Rebuild the bases when `SNAPSHOT` or a package the `apt-*` stages install change
    runs build both images on both architectures from the new bases.
 6. Publish the worker image as usual once that merges.
 
-The same workflow run builds the apt bases of four more images (#1683), on amd64
+The same workflow run builds the apt bases of three more images (#1683), on amd64
 only, which is all they support, and publishes them to the same package under
 their own tags:
 
 - the native Tesseract build, `boinc/apps/native/Containerfile`: its `apt-native`
   stage holds the build packages and the unpacked Tesseract source, so the build
   needs no mirror. Pinned in `boinc/apps/native/base.lock` as `NATIVE_BASE`;
-- the `usnm_iris` image, `boinc/apps/iris/Containerfile`: `apt-iris-tools` (curl,
-  for the stage that fetches the model) and `apt-iris` (Python, the OpenCL loader and
-  Intel's `.deb` files). Pinned in `boinc/apps/iris/base.lock` as `IRIS_TOOLS_BASE`
-  and `IRIS_BASE`, both or neither;
 - the `usnm_qwen` image, `boinc/apps/qwen/Containerfile`: `apt-qwen` is the
   llama.cpp CUDA image plus `procps`. Pinned in `boinc/apps/qwen/base.lock` as
   `QWEN_BASE`;
@@ -187,15 +183,14 @@ which the final stage checks. Their bases carry `org.usnewsmap.ubuntu-snapshot`
 where the Debian ones carry `org.usnewsmap.debian-snapshot`. Each contains the whole
 llama.cpp image, so the CUDA ones are several gigabytes.
 
-`scripts/ci/apt-base.sh --app native|iris|qwen|surya` turns a lock into build
+`scripts/ci/apt-base.sh --app native|qwen|surya` turns a lock into build
 arguments and, with `--check-label`, checks each base's snapshot and
 `org.usnewsmap.apt-recipe` labels against the Containerfile. The recipe is the hash
-of the `apt-*` stages and of what else they install from: for iris `runtime.lock`,
-for qwen and surya the install script and the llama.cpp digests the stages start
+of the `apt-*` stages and of what else they install from: for qwen and surya the install script and the llama.cpp digests the stages start
 from (`LLAMA_DIGEST` in the Qwen Containerfile; `LLAMA_DIGEST` and
 `LLAMA_VULKAN_DIGEST` in Surya's `engine.lock`). `--only KEY` checks and prints one
-base of a lock: a Surya build uses one of its two. `boinc-ocr-native.yml`,
-`boinc-iris.yml` and the `boinc-qwen-build` and `boinc-surya-build` actions pass the
+base of a lock: a Surya build uses one of its two. `boinc-ocr-native.yml`
+and the `boinc-qwen-build` and `boinc-surya-build` actions pass the
 arguments. The rebuild steps above apply: empty the lock when the Containerfile's
 `SNAPSHOT`, its `apt-*` stages or one of those other inputs changes, run the
 workflow, check provenance, and put the `lock` job's lines for each app in a pull
