@@ -441,8 +441,7 @@ def check_gpu_profile(job_tomls):
             return
     except PreflightError as error:
         raise SetupError(str(error)) from error
-    raise SetupError("--gpu needs a --job-toml with use_gpu = true (for example boinc/apps/qwen/job-gpu.toml "
-                     "or boinc/apps/train/job.toml) so the preflight verifies GPU access in a container.")
+    raise SetupError("--gpu needs a --job-toml with use_gpu = true (for example boinc/apps/qwen/job-gpu.toml) so the preflight verifies GPU access in a container.")
 
 
 def setup(service, data_dir, image, apply=False, job_toml=None, job_tomls=None, ocr_node=False, dedicated_node=False, ncpus=None,

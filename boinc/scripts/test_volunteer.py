@@ -774,7 +774,7 @@ class SetupTest(unittest.TestCase):
         for tomls in [[], [root / "boinc/apps/job.toml"]]:
             with self.assertRaisesRegex(setup.SetupError, "use_gpu"):
                 setup.check_gpu_profile(tomls)
-        for gpu_toml in ["boinc/apps/qwen/job-gpu.toml", "boinc/apps/train/job.toml"]:
+        for gpu_toml in ["boinc/apps/qwen/job-gpu.toml"]:
             setup.check_gpu_profile([root / "boinc/apps/job.toml", root / gpu_toml])
         with self.assertRaisesRegex(setup.SetupError, "use_gpu"):
             setup.setup("boinc-client.service", Path("/var/lib/boinc"), IMAGE, gpu=True)
