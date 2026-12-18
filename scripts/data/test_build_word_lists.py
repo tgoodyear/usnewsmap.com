@@ -50,10 +50,13 @@ class Fold(unittest.TestCase):
         body = src[src.index("fn push_folded"):]
         body = body[:body.index("\n}\n")]
         rust = {}
-        for arm in re.finditer(r"((?:'.'\s*\|?\s*)+)=>\s*out\.push(_str)?\(([^)]*)\)", body):
-            chars = re.findall(r"'(.)'", arm.group(1))
-            target = arm.group(3).strip("'\"")
-            rust.update({c: target for c in chars})
+        for line in body.splitlines():
+            pattern, arrow, arm = line.partition("=>")
+            chars = re.findall(r"'(.)'", pattern)
+            pushed = re.search(r"""out\.push(?:_str)?\(['"]([^'"]*)['"]\)""", arm)
+            if arrow and chars and pushed:
+                rust.update({c: pushed.group(1) for c in chars})
+        self.assertGreater(len(rust), 5)
         self.assertEqual(rust, english.SPECIAL)
 
 
