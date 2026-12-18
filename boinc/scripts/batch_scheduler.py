@@ -6312,17 +6312,27 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
     def only_terminal_failures(error, found):
         """Whether a failed collect left nothing behind but pages whose BOINC workunit failed for
-        good: in the journals read after it (`found`), every job it was given is published or at
-        failed, and at least one is at failed. A job left at any other stage, or evidence of the
-        failure that could not be kept, is not that."""
+        good: in the journals read after it (`found`), every job it was given is published, at
+        failed, or one a collect has nothing to publish for, and at least one is at failed. Those
+        last are a job the collect kept under a held scope (#835, `kept_by_policy`), and a page
+        that failed in its OCR bundle and that the bridge put back to reserved before this tick
+        (#1059: `requeued`, the bridge's journal as the inventory had it): its collect ends at the
+        marker and reads no result. A job left at any other stage, or evidence of the failure
+        that could not be kept, is not that."""
         if found is None or isinstance(error, FailureReceiptError):
             return False
+        requeued = {job_id for job_id, _ in to_collect
+                    if (server.get(job_id) or {}).get("stage") == "reserved"}
         stages = {}
         for record in found:
             if record.get("plan") == config["plan"]:
-                stages.setdefault(record["job"]["id"], set()).add(record.get("stage"))
+                job_id, stage = record["job"]["id"], record.get("stage")
+                if stage not in ("published", "failed") and (
+                        kept_by_policy(record) or (stage == "reserved" and job_id in requeued)):
+                    stage = "nothing to publish"
+                stages.setdefault(job_id, set()).add(stage)
         given = [stages.get(job_id, set()) for job_id, _ in to_collect]
-        return (all(stage and stage <= {"published", "failed"} for stage in given)
+        return (all(stage and stage <= {"published", "failed", "nothing to publish"} for stage in given)
                 and any("failed" in stage for stage in given))
 
     attempted = None  # the jobs a failed collect got to, when it stops at the first failure
