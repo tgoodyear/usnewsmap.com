@@ -5,7 +5,8 @@ The OCR work queues moved from Azure Storage Queues to PostgreSQL with the
 exit on 19 November 2026 (#1367) these are prod's queues: the BOINC hand-off
 environment file and the batch container's `ocr-sync` settings both carry a
 `postgres://` queue URL (checked 18 December 2026), and the three queues
-exist and hold messages. The database
+exist; the priority and bulk queues held messages and the dead-letter queue
+was empty. The database
 runs in its own container, created by home-infra's
 `scripts/lab/queue-ct.sh`: PostgreSQL 17, pgmq 1.13.0, TLS 1.3, and client
 certificates only.
