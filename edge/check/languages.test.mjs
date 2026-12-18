@@ -155,3 +155,23 @@ test("the three Cherokee files caption Ꮎ in the letter key as G-shaped at the 
   const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
   assert.match(app, /fontCfg\.key_notes\[g\]/, "letterLists reads key_notes for each letter");
 });
+
+test("sync compares configurations by content: key order is ignored, array order and types are not", async () => {
+  const { canonical } = await import("./sync-languages.mjs");
+  assert.equal(canonical({ a: { y: 1, x: 2 } }), canonical({ a: { x: 2, y: 1 } }));
+  assert.notEqual(canonical({ a: ["x", "y"] }), canonical({ a: ["y", "x"] }), "a reordered list is a change");
+  assert.notEqual(canonical({ n: 1 }), canonical({ n: "1" }));
+  assert.notEqual(canonical({ n: null }), canonical({}), "an explicit null is not an absent field");
+  assert.notEqual(canonical([]), canonical({}));
+  assert.notEqual(canonical({ k: 'a","b' }), canonical({ k: "a", b: "" }), "quotes in a value cannot forge another key");
+});
+
+test("sync's desired configuration copes with a site that has no examples or no row yet", async () => {
+  const { desired, sent, umbrella } = await import("./sync-languages.mjs");
+  const repo = { intro: "i", name: "N", title: "T", min_examples: 3 };
+  assert.deepEqual(desired(repo, null), { intro: "i", name: "N", title: "T" });
+  assert.deepEqual(desired(repo, { intro: "old" }), { intro: "i", name: "N", title: "T" }, "no examples on the site, none invented");
+  assert.deepEqual(desired(repo, { examples: {} }).examples, {}, "an empty set of examples is still kept");
+  assert.ok(!("examples" in sent({ examples: { a: [] }, name: "N" })));
+  assert.equal(umbrella({ includes: "en-read" }), false, "includes must be a list");
+});
