@@ -1038,8 +1038,6 @@ jobs:
   # them, as before. Their check jobs run with the read-only token of the called workflow's top-level
   # `permissions`; the `packages: write` below is only the ceiling GitHub requires for the called
   # file's dispatch-only publish jobs, which never run from here.
-  # boinc-surya.yml is not called: the app is retired, and since 7 December 2026 its image builds
-  # only on a manual dispatch of that workflow (docs/boinc/apps/surya.md, "Retirement").
   boinc-worker:
     name: boinc-worker
     needs: changes
@@ -1130,9 +1128,8 @@ jobs:
         run: scripts/ci/no-shared-keys.sh
       - name: Scripts and CLIs take named arguments, not positional ones (#277)
         run: scripts/ci/no-positional-args.py
-      # The Surya image's pins live in boinc/apps/surya/engine.lock and the NDLOCR-Lite commit in its
-      # models.lock; this checks the places that can't read them (the Containerfiles, the adapter's
-      # COMMIT, the engine catalog). Its unit test runs with the others below.
+      # The NDLOCR-Lite commit is pinned in its models.lock; this checks the places that can't read
+      # it (the Containerfiles, the adapter's COMMIT, the engine catalog). Its unit test runs with the others below.
       - name: Engine pins written in more than one place agree
         if: needs.changes.outputs.infra == 'true'
         run: scripts/ci/check-engine-pins.py

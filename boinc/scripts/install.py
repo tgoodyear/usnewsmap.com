@@ -23,9 +23,7 @@ TEMPLATES = {
     # The gold check (#462): same worker image. `usnm-boinc gold submit` writes the input
     # template, which depends on the bundle.
     "usnm_gold": ["usnm_gold_out"],
-    # The Surya 2 test (#516): its own worker image, a CPU and a GPU version.
     "usnm_ndlocr": ["usnm_ndlocr_in", "usnm_ndlocr_out"],
-    "usnm_surya": ["usnm_surya_in", "usnm_surya_out"],
     # The OCR quality estimate (#522): the CPU app runs in the worker image under the docker
     # class; the Qwen app has its own image, a CPU and a GPU version. usnm_quality_qe_in adds
     # the quality measure's per-language resource file (qe.bin, sticky) for units that carry it;
@@ -73,9 +71,6 @@ JOB_TOML = {
     ("usnm_ocr", "docker_lines"): "boinc/apps/job.toml",
     ("usnm_gold", "docker_lines"): "boinc/apps/job.toml",
     ("usnm_ndlocr", "docker"): "boinc/apps/ndlocr-lite/job.toml",
-    ("usnm_surya", "docker_mt"): "boinc/apps/surya/job-cpu.toml",
-    ("usnm_surya", "docker_nvidia_cuda"): "boinc/apps/surya/job-gpu.toml",
-    ("usnm_surya", "docker_intel_vulkan"): "boinc/apps/surya/job-intel.toml",
     ("usnm_quality", "docker"): "boinc/apps/job.toml",
     ("usnm_qwen", "docker_mt_2b"): "boinc/apps/qwen/job-cpu.toml",
     ("usnm_qwen", "docker_nvidia_cuda_8b"): "boinc/apps/qwen/job-gpu.toml",

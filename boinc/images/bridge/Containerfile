@@ -34,8 +34,7 @@ COPY --from=bin /usnm-boinc /usr/local/bin/usnm-boinc
 # The assessment (#456): script_validator's scripts, and the #435 report's scoring scripts,
 # unchanged, for the assess-collect step.
 COPY boinc/images/bridge/usnm_assess_check boinc/images/bridge/usnm_assess_compare \
-     boinc/images/bridge/usnm_gold_check boinc/images/bridge/usnm_surya_check \
-     boinc/images/bridge/usnm_surya_compare \
+     boinc/images/bridge/usnm_gold_check \
      boinc/images/bridge/usnm_quality_check boinc/images/bridge/usnm_quality_compare \
      boinc/images/bridge/usnm_qwen_check boinc/images/bridge/usnm_qwen_compare \
      boinc/images/bridge/usnm_ndlocr_check boinc/images/bridge/usnm_ndlocr_compare \

@@ -49,7 +49,7 @@
 #                               against the committed lock and writes <campaign>/bundle.tar
 #                               (gold-bundle.sh; the gold bundle job, bridge image only)
 #
-# The Surya 2 test (#516, docs/boinc/apps/surya.md), under $SHARE_DIR/surya/<SURYA_CAMPAIGN> (same
+# The retired Surya 2 test (#516), under $SHARE_DIR/surya/<SURYA_CAMPAIGN> (same
 # name rule as ASSESS_CAMPAIGN):
 #   BRIDGE_STEP=surya-stage     SURYA_PAGES=group:lang:doc_id:batch[+batch...],... (at most
 #                               SURYA_MAX, default 20; batches as <name>_ver<NN>), or

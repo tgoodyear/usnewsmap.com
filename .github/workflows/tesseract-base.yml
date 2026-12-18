@@ -11,8 +11,7 @@ name: tesseract-base
 # The same run builds the apt bases of the native Tesseract build (boinc/apps/native, apt-native)
 # on amd64, which is all it supports (#1683). They go to the same package under their own tags and
 # are pinned in boinc/apps/native/base.lock (scripts/ci/apt-base.sh), and the same
-# for the usnm_qwen and usnm_surya images' Ubuntu apt stages (boinc/apps/qwen/base.lock,
-# boinc/apps/surya/base.lock).
+# for the usnm_qwen image's Ubuntu apt stage (boinc/apps/qwen/base.lock).
 run-name: ${{ format('tesseract-base ({0})', inputs.correlation) }}
 on:
   workflow_dispatch:
@@ -150,8 +149,6 @@ jobs:
           - {app: native, name: native, target: apt-native, context: boinc/apps/native, distro: debian}
           # On llama.cpp's Ubuntu images, from snapshot.ubuntu.com (boinc/apps/apt-ubuntu-snapshot.sh).
           - {app: qwen, name: qwen, target: apt-qwen, context: ., distro: ubuntu}
-          - {app: surya, name: surya-cuda, target: apt-surya-cuda, context: ., distro: ubuntu}
-          - {app: surya, name: surya-vulkan, target: apt-surya-vulkan, context: ., distro: ubuntu}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -178,18 +175,12 @@ jobs:
           CONTEXT: ${{ matrix.context }}
           DISTRO: ${{ matrix.distro }}
         run: |
-          # The Containerfile's own base and snapshot. Only usnm_surya is passed anything: its
-          # llama.cpp digests are in engine.lock and have no default in the Containerfile.
+          # The Containerfile's own base and snapshot.
           snapshot=$(sed -n 's/^ARG SNAPSHOT=//p' "boinc/apps/$APP/Containerfile")
           [[ $snapshot =~ ^[0-9]{8}T[0-9]{6}Z$ ]]
           recipe=$(scripts/ci/apt-base.sh --app "$APP" --print-recipe)
-          pins=()
-          if [ "$APP" = surya ]; then
-            while IFS= read -r pin; do pins+=(--build-arg "$pin"); done < <(grep -E '^LLAMA_(VULKAN_)?DIGEST=' boinc/apps/surya/engine.lock)
-            [ "${#pins[@]}" -eq 4 ] || { echo "::error::no llama.cpp digests in boinc/apps/surya/engine.lock"; exit 1; }
-          fi
           tag="$IMAGE:$GITHUB_SHA-$NAME-amd64"
-          docker build --platform linux/amd64 --target "$TARGET" "${pins[@]}" \
+          docker build --platform linux/amd64 --target "$TARGET" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label "org.usnewsmap.apt-recipe=$recipe" \
@@ -208,11 +199,6 @@ jobs:
               docker run --rm --network=none --entrypoint sh "$tag" -c 'test -f /src/tesseract-5.5.0/src/tesseract.cpp'
               ;;
             qwen)
-              grep -q $'^procps\t' "$list"
-              ;;
-            surya-cuda | surya-vulkan)
-              grep -q $'^python3-venv\t' "$list"
-              grep -q $'^libgl1\t' "$list"
               grep -q $'^procps\t' "$list"
               ;;
           esac
@@ -284,12 +270,10 @@ jobs:
             echo "$lines"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: The lines for the native, qwen and surya base.lock files
+      - name: The lines for the native and qwen base.lock files
         run: |
           [ "$(wc -l < bases/lock/app-native.txt)" -eq 1 ] || { echo "::error::no native base"; exit 1; }
           [ "$(wc -l < bases/lock/app-qwen.txt)" -eq 1 ] || { echo "::error::no qwen base"; exit 1; }
-          surya=$(cat bases/lock/app-surya-cuda.txt bases/lock/app-surya-vulkan.txt | sort)
-          [ "$(wc -l <<< "$surya")" -eq 2 ] || { echo "::error::expected two surya bases, got: $surya"; exit 1; }
           {
             echo "### boinc/apps/native/base.lock"
             echo
@@ -301,11 +285,5 @@ jobs:
             echo
             echo '```'
             cat bases/lock/app-qwen.txt
-            echo '```'
-            echo
-            echo "### boinc/apps/surya/base.lock"
-            echo
-            echo '```'
-            echo "$surya"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

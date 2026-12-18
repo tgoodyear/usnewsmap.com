@@ -22,9 +22,6 @@ ALL_IMAGES = ["api", "ingest", "ja-ocr"]
 # What the Qwen workflow's `publish` job builds; a pull request or a push builds the first alone
 # when its change reaches only the usnm-boinc build stage the two share (#1585).
 QWEN_MODELS = ["2b", "8b"]
-# What the Surya workflow's `publish` job builds. Nothing selects them: the app is retired and its
-# workflow runs only on a manual dispatch.
-SURYA_VARIANTS = ["cuda", "vulkan"]
 # The worker's architectures: a pull request builds amd64 alone unless the recipe changed.
 WORKER_ARCHES = ["amd64", "arm64"]
 
@@ -80,7 +77,6 @@ class Dispatch(unittest.TestCase):
         self.assertIn("quickwit_suites=[]", result.stdout)
         self.assertIn("images=[]", result.stdout)
         self.assertIn("boinc_qwen_models=[]", result.stdout)
-        self.assertNotIn("boinc_surya", result.stdout)
         self.assertIn("boinc_worker_arches=[]", result.stdout)
         self.assertEqual(flags["image"], "false")
         self.assertEqual(flags["contrib"], "false")
@@ -105,8 +101,6 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(flags["queue"], "true")
                 self.assertIn('images=["api","ingest","ja-ocr"]', result.stdout)
                 self.assertIn('boinc_qwen_models=["2b","8b"]', result.stdout)
-                # The retired Surya image builds on no run of ci, a full dispatch included.
-                self.assertNotIn("boinc_surya", result.stdout)
                 self.assertIn('boinc_worker_arches=["amd64","arm64"]', result.stdout)
 
     def test_unknown_dispatch_scope_fails_closed(self):
@@ -472,8 +466,6 @@ class BuildInputs(unittest.TestCase):
             self.assertEqual(self.images, ALL_IMAGES)
         self.qwen_models = output_list("boinc_qwen_models")
         self.worker_arches = output_list("boinc_worker_arches")
-        # The retired Surya image has no output on any event.
-        self.assertNotIn("boinc_surya", output)
         for flag, built, every in [("boinc_qwen", self.qwen_models, QWEN_MODELS),
                                    ("boinc_worker", self.worker_arches, WORKER_ARCHES)]:
             self.assertEqual(flag in on, bool(built))
@@ -703,22 +695,11 @@ class BuildInputs(unittest.TestCase):
         on = self.select("boinc/apps/usnm_qwen_benchmark_in")
         self.assertGreaterEqual(on, BOINC_IMAGES)
         self.assertFalse(on & (DASHBOARD | {"ocr_worker"}), on)
-        # usnm-boinc embeds the Surya image's pins (the default of `surya stage --engine-surya`),
-        # so it rebuilds every image that links it; the rest of boinc/apps/surya/ is the Surya
-        # image's alone, which no run of ci builds.
+        # usnm-boinc embeds the retired Surya app's pins (the default of `surya stage
+        # --engine-surya`), so it rebuilds every image that links it.
         on = self.select("boinc/apps/surya/engine.lock")
         self.assertGreaterEqual(on, BOINC_IMAGES)
         self.assertFalse(on & (DASHBOARD | {"ocr_worker"}), on)
-
-    def test_the_retired_surya_images_own_files_build_no_image(self):
-        # The app is retired and boinc-surya.yml runs only on a manual dispatch, so its recipe,
-        # workflow and build action start no build, on a pull request or on main.
-        for path in ["boinc/apps/surya/run.py", "boinc/apps/surya/Containerfile", "boinc/apps/surya/base.lock",
-                     ".github/workflows/boinc-surya.yml", ".github/actions/boinc-surya-build/action.yml"]:
-            for event in ["pull_request", "push"]:
-                with self.subTest(path=path, event=event):
-                    on = self.select(path, event=event)
-                    self.assertFalse(on & (BOINC_IMAGES | DASHBOARD | NATIVE | {"ocr_worker", "image"}), on)
 
     def test_an_images_own_recipe_runs_that_image_only(self):
         for path, image in [
@@ -754,14 +735,13 @@ class BuildInputs(unittest.TestCase):
         on = self.select("boinc/apps/native/base.lock")
         self.assertIn("boinc_ocr_native", on)
         self.assertFalse(on & {"boinc_worker", "boinc_qwen", "boinc_ndlocr", "image"}, on)
-        # The script reads the Qwen lock as well, so it starts that build too. It also reads the
-        # retired Surya image's lock, which starts no build.
+        # The script reads the Qwen lock as well, so it starts that build too.
         on = self.select("scripts/ci/apt-base.sh")
         self.assertEqual(on & (BOINC_IMAGES | {"image"}), {"boinc_ocr_native", "boinc_qwen"}, on)
 
     def test_the_qwen_build_runs_for_its_apt_base(self):
-        # #1683: the lock is under the app's directory; the script that installs the Qwen and
-        # Surya apt packages from the Ubuntu snapshot starts the Qwen build and nothing else.
+        # #1683: the lock is under the app's directory; the script that installs the Qwen
+        # apt packages from the Ubuntu snapshot starts the Qwen build and nothing else.
         for path in ["boinc/apps/qwen/base.lock", "boinc/apps/apt-ubuntu-snapshot.sh"]:
             with self.subTest(path=path):
                 on = self.select(path)
@@ -906,7 +886,7 @@ class BuildInputs(unittest.TestCase):
             (["crates/usnm-boinc/src/lib.rs", "boinc/apps/qwen/Containerfile"], QWEN_MODELS),
             ([".github/workflows/boinc-qwen.yml"], QWEN_MODELS),
             ([".github/actions/boinc-qwen-build/action.yml"], QWEN_MODELS),
-            (["docs/boinc/apps/quality.md", "docs/boinc/apps/surya.md", "boinc/apps/qwen/README.md"], []),
+            (["docs/boinc/apps/quality.md", "boinc/apps/qwen/README.md"], []),
         ]:
             with self.subTest(paths=paths):
                 self.select(*paths, event="pull_request")
@@ -1344,29 +1324,6 @@ class Wiring(unittest.TestCase):
         lines = re.findall(r"(?m)^ +model: (.+)$", publish)
         built = [item.strip() for line in lines for item in line.strip("[]").split(",")]
         self.assertEqual(built, QWEN_MODELS)
-
-    def test_the_retired_surya_workflow_runs_only_on_a_manual_dispatch(self):
-        # The app was retired on 2 November 2026. Since 7 December 2026 no pull request or push
-        # builds its image: the workflow has one trigger, ci.yml doesn't call it and the selector
-        # has no output for it. A dispatch on main still builds, checks and pushes both variants.
-        text = self.workflow("boinc-surya.yml")
-        triggers = text.split("\npermissions:", 1)[0]
-        self.assertEqual(re.findall(r"(?m)^  (\w+):$", triggers.split("\non:\n", 1)[1]), ["workflow_dispatch"])
-        self.assertNotIn("paths:", triggers)
-        self.assertIn("permissions:\n  contents: read\n", text.split("\njobs:\n", 1)[0])
-        self.assertEqual(re.findall(r"(?m)^  ([a-z0-9_-]+):$", text.split("\njobs:\n", 1)[1]), ["publish"])
-        publish = job_text(text, "publish")
-        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'", publish)
-        self.assertIn("      packages: write\n", publish)
-        self.assertEqual(re.findall(r"(?m)^ +- variant: (\w+)$", publish.split("    steps:", 1)[0]),
-                         SURYA_VARIANTS)
-        # The build action, with its checks, runs before the push.
-        self.assertLess(publish.index("uses: ./.github/actions/boinc-surya-build"), publish.index("docker push"))
-        for name in ["ci.yml", "boinc-worker.yml", "boinc-qwen.yml", "boinc-ndlocr-lite.yml"]:
-            with self.subTest(workflow=name):
-                self.assertNotIn("boinc-surya", re.sub(r"(?m)^\s*#.*$", "", self.workflow(name)))
-                self.assertNotIn("boinc_surya", self.workflow(name))
-        self.assertNotIn("boinc_surya", (ROOT / "scripts/ci/changes.sh").read_text())
 
     def test_ci_reports_every_required_check_on_every_pull_request(self):
         # The names the "Protect main" ruleset requires. A job skipped by its `if:` reports as

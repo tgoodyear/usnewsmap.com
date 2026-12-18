@@ -1,10 +1,6 @@
-# The pins of the usnm_surya worker image (#516, #842): the one place each is written. One KEY=value per
-# line, the keys named as the Containerfile's build arguments, so a build passes a line as it is:
-#   pins=$(sed -n 's/^[A-Z][A-Z_]*=/--build-arg &/p' boinc/apps/surya/engine.lock)
-#   docker build -f boinc/apps/surya/Containerfile $pins -t usnm-boinc-surya .
-# .github/actions/boinc-surya-build passes them the same way. usnm-boinc compiles SURYA_VERSION in as
-# the default of `surya ... --engine-surya`. scripts/ci/check-engine-pins.py checks this file against
-# weights.lock and the Containerfile.
+# The pins of the retired usnm_surya worker image (#516, #842). The image, its Containerfile and its
+# build action have been removed; usnm-boinc still compiles SURYA_VERSION in as the default of
+# `surya ... --engine-surya`, and reads the other pins when it stages a campaign. One KEY=value per line.
 #
 # surya-ocr, installed from PyPI; the image's USNM_SURYA_VERSION, and the version a unit is staged for.
 SURYA_VERSION=0.22.1

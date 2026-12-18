@@ -522,9 +522,8 @@ fake migration.
    classes (`docker`, `docker_mt`, `docker_nvidia_cuda`, `docker_mt_2b`, `docker_nvidia_cuda_8b`).
    - `usnm_ocr`, `usnm_assess`, `usnm_gold` and container `usnm_quality` use `--plan-class docker`
      (the default) and `images.worker` from `boinc/infra/boinc/env/<env>.json`.
-   - `usnm_surya` (#516) and container `usnm_qwen` (#522) have their own worker images
-     (`.github/workflows/boinc-surya.yml` and `.github/workflows/boinc-qwen.yml`). Surya retains
-     `docker_mt` and `docker_nvidia_cuda`; Qwen uses **separate immutable 2B/8B images** with
+   - Container `usnm_qwen` (#522) has its own worker images
+     (`.github/workflows/boinc-qwen.yml`). Qwen uses **separate immutable 2B/8B images** with
      `docker_mt_2b` and `docker_nvidia_cuda_8b`, passed with `--plan-class` and the
      corresponding digest-pinned `--worker-image`. Qwen release checks reject legacy dual-model
      or wrong-model images using anonymous config metadata; signing is unchanged. See

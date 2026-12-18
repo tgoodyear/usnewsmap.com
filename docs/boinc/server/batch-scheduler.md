@@ -758,7 +758,7 @@ Delivery is at-least-once; `ocr-sync` and the ledger tolerate a page read twice.
 
 ## Surya waves
 
-A plan with `"app": "usnm_surya"` keeps a Surya campaign's queue topped up ([#968](https://github.com/tgoodyear/usnewsmap.com/issues/968), [boinc-surya.md](../apps/surya.md)), with no manifest, scan push, OCR queue, hand-off job or journal; stage the quality campaign's pages first (`quality-stage`). `usnm_surya` was retired on 2 November 2026 ([boinc-surya.md](../apps/surya.md#retirement-2-november-2026)); the plan kind stays for reruns.
+A plan with `"app": "usnm_surya"` keeps a Surya campaign's queue topped up ([#968](https://github.com/tgoodyear/usnewsmap.com/issues/968)), with no manifest, scan push, OCR queue, hand-off job or journal; stage the quality campaign's pages first (`quality-stage`). `usnm_surya` was retired on 2 November 2026; the plan kind stays for reruns.
 
 ```json
 {

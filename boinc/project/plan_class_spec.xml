@@ -43,7 +43,7 @@
         <min_batch>1621</min_batch>
         <max_batch>1621</max_batch>
     </plan_class>
-    <!-- usnm_surya (#516, docs/boinc/apps/surya.md). CPU: 4 to 8 threads; the scheduler reserves them
+    <!-- usnm_surya (#516, retired). CPU: 4 to 8 threads; the scheduler reserves them
          and the stock docker_wrapper passes them to the container as cpus. Hosts with fewer than
          4 usable CPUs get no CPU version. -->
     <plan_class>
@@ -74,8 +74,8 @@
     </plan_class>
     <!-- usnm_surya on an Intel Xe / Iris GPU through llama.cpp Vulkan (#842). BOINC detects
          Intel GPUs through OpenCL (<gpu_type>intel</gpu_type> + <opencl/>); use_gpu is false in
-         boinc/apps/surya/job-intel.toml because stock docker_wrapper's generic GPU switch is
-         NVIDIA-only, so job-intel.toml passes /dev/dri directly. The worker lists Vulkan devices
+         the app's job.toml because stock docker_wrapper's generic GPU switch is
+         NVIDIA-only, so that job file passed /dev/dri directly. The worker lists Vulkan devices
          with llama-server, selects the BOINC-assigned Intel adapter by vendor ordinal, and ends
          no_gpu when that device is not visible in the container, never falling back to the CPU or
          another adapter. Closed by default (min_wu_id=2, max_wu_id=1) because the Vulkan worker

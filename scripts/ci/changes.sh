@@ -80,8 +80,6 @@
 # resolves) builds them once on main, after the merge, which a manual publish
 # from main rebuilds anyway (#1585). The native apps and the dashboard keep
 # the crate closure on pull requests too.
-# The retired usnm_surya image has no output: boinc-surya.yml runs only on a
-# manual dispatch (since 7 December 2026), so nothing here selects it.
 # boinc_worker_arches: the worker's architectures, as a JSON list. A pull
 # request builds amd64 alone unless the worker's recipe changed (its
 # Containerfile, the engine's Containerfile, the apt bases' lock or the script

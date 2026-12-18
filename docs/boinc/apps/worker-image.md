@@ -170,27 +170,22 @@ their own tags:
 - the `usnm_qwen` image, `boinc/apps/qwen/Containerfile`: `apt-qwen` is the
   llama.cpp CUDA image plus `procps`. Pinned in `boinc/apps/qwen/base.lock` as
   `QWEN_BASE`;
-- the `usnm_surya` image, `boinc/apps/surya/Containerfile`: `apt-surya-cuda` and
-  `apt-surya-vulkan` are the two llama.cpp images plus Python and Surya's system
-  libraries. Pinned in `boinc/apps/surya/base.lock` as `SURYA_CUDA_BASE` and
-  `SURYA_VULKAN_BASE`, both or neither.
 
-The llama.cpp images are Ubuntu, so the last two install from
+The llama.cpp image is Ubuntu, so the Qwen base installs from
 `snapshot.ubuntu.com` at the Containerfile's `SNAPSHOT`, through
 `boinc/apps/apt-ubuntu-snapshot.sh`: it reads only the snapshot, not the image's own
 sources, and leaves the snapshot's source lines in `/etc/apt/usnm-snapshot.list`,
-which the final stage checks. Their bases carry `org.usnewsmap.ubuntu-snapshot`
-where the Debian ones carry `org.usnewsmap.debian-snapshot`. Each contains the whole
-llama.cpp image, so the CUDA ones are several gigabytes.
+which the final stage checks. Its base carries `org.usnewsmap.ubuntu-snapshot`
+where the Debian ones carry `org.usnewsmap.debian-snapshot`. It contains the whole
+llama.cpp image, so it is several gigabytes.
 
-`scripts/ci/apt-base.sh --app native|qwen|surya` turns a lock into build
+`scripts/ci/apt-base.sh --app native|qwen` turns a lock into build
 arguments and, with `--check-label`, checks each base's snapshot and
 `org.usnewsmap.apt-recipe` labels against the Containerfile. The recipe is the hash
-of the `apt-*` stages and of what else they install from: for qwen and surya the install script and the llama.cpp digests the stages start
-from (`LLAMA_DIGEST` in the Qwen Containerfile; `LLAMA_DIGEST` and
-`LLAMA_VULKAN_DIGEST` in Surya's `engine.lock`). `--only KEY` checks and prints one
-base of a lock: a Surya build uses one of its two. `boinc-ocr-native.yml`
-and the `boinc-qwen-build` and `boinc-surya-build` actions pass the
+of the `apt-*` stages and of what else they install from: for qwen the install script and the llama.cpp digest the stages start
+from (`LLAMA_DIGEST` in the Qwen Containerfile). `--only KEY` checks and prints one
+base of a lock. `boinc-ocr-native.yml`
+and the `boinc-qwen-build` action pass the
 arguments. The rebuild steps above apply: empty the lock when the Containerfile's
 `SNAPSHOT`, its `apt-*` stages or one of those other inputs changes, run the
 workflow, check provenance, and put the `lock` job's lines for each app in a pull
