@@ -167,9 +167,13 @@ class LeaseBreak(unittest.TestCase):
                 # instead of guessing how long a busy machine needs to start it. The limit only
                 # stops a hang.
                 limit = time.monotonic() + 600
-                while (subprocess.run(["flock", "-n", str(Path(folder) / "tick.lock"), "true"]).returncode == 0
-                       and time.monotonic() < limit):
-                    time.sleep(0.05)
+                held = False
+                while not held and time.monotonic() < limit:
+                    held = subprocess.run(
+                        ["flock", "-n", str(Path(folder) / "tick.lock"), "true"]).returncode != 0
+                    if not held:
+                        time.sleep(0.05)
+                self.assertTrue(held, "the holder never took the lock")
                 bin_dir = fake_az(folder, "exit 0")
                 log = Path(folder) / "az.log"
                 done = subprocess.run(
