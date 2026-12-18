@@ -131,9 +131,12 @@ out.write_bytes((pathlib.Path(os.environ['MODEL_REPLIES']) / model).read_bytes()
         )
 
     def run_script(self, *args, env=None):
+        # The scripts under test end by themselves; no file or process state says when one is done,
+        # so this limit only stops a hang. A step takes about 10 s of work on an idle machine and
+        # took over 100 s on a busy shared runner, so it is set well above that.
         return subprocess.run(
             args, cwd=self.work, env=env or self.env, text=True,
-            capture_output=True, timeout=30, check=False,
+            capture_output=True, timeout=600, check=False,
         )
 
     def events(self):
