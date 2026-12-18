@@ -820,4 +820,58 @@ mod engine_placement {
         assert!(text.contains("real"), "{text}");
         assert!(text.contains("Operation not permitted"), "{text}");
     }
+
+    #[test]
+    fn the_engine_is_laid_out_with_its_models_configs_and_a_link_to_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("project");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut paths = BTreeMap::new();
+        for (name, body, mode) in [
+            (format!("{MODEL_PREFIX}eng.traineddata"), "eng", 0o644),
+            (format!("{MODEL_PREFIX}fra.traineddata"), "fra", 0o644),
+            // Not a model: a notice stays out of the model directory.
+            (format!("{NOTICE_PREFIX}eng_LICENSE"), "licence", 0o644),
+            (TESSERACT_FILE.to_owned(), "engine", 0o755),
+            (WORKER_FILE.to_owned(), "worker", 0o755),
+        ] {
+            let path = src.join(&name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            paths.insert(name, path);
+        }
+        let work = dir.path().join("slot");
+        std::fs::create_dir_all(&work).unwrap();
+        // A leftover of an earlier run in the slot is cleared, not mixed in.
+        let old = work.join(ENGINE_DIR).join("tessdata");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("stale.traineddata"), "old").unwrap();
+
+        let (engine_dir, real) = prepare_engine(&work, &paths).unwrap();
+        assert_eq!(engine_dir, work.join(ENGINE_DIR));
+        assert_eq!(real, engine_dir.join(TESSERACT_FILE));
+        assert_eq!(std::fs::read(&real).unwrap(), b"engine");
+        let tessdata = engine_dir.join("tessdata");
+        assert_eq!(
+            std::fs::read(tessdata.join("eng.traineddata")).unwrap(),
+            b"eng"
+        );
+        assert_eq!(
+            std::fs::read(tessdata.join("fra.traineddata")).unwrap(),
+            b"fra"
+        );
+        assert!(!tessdata.join("stale.traineddata").exists());
+        assert!(!tessdata.join("eng_LICENSE").exists());
+        for (name, text) in CONFIGS {
+            assert_eq!(
+                std::fs::read_to_string(tessdata.join("configs").join(name)).unwrap(),
+                text
+            );
+        }
+        // `tesseract` is the worker itself, which the unit's engine launch recognises.
+        assert_eq!(
+            std::fs::read_link(engine_dir.join("tesseract")).unwrap(),
+            paths[WORKER_FILE]
+        );
+    }
 }

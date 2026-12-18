@@ -479,4 +479,166 @@ mod tests {
         // A line that isn't a request ends the adapter.
         assert!(serve(&hello(), &mut Fake, &root, &b"garbage\n"[..], Vec::new()).is_err());
     }
+
+    /// A reader that answers with what the image file says: `unsupported`, `bad_input`,
+    /// `timeout`, `fail` (not worth a restart), `alto`, `boxes`, or `unread` to panic.
+    struct Scripted;
+
+    impl Reader for Scripted {
+        fn read(
+            &mut self,
+            _: &PageRequest,
+            image: &Path,
+            _: Instant,
+        ) -> Result<Reading, ReadError> {
+            match std::fs::read_to_string(image).unwrap().as_str() {
+                "unsupported" => Err(ReadError::Unsupported("no such script".into())),
+                "bad_input" => Err(ReadError::BadInput("not an image".into())),
+                "timeout" => Err(ReadError::Timeout),
+                "fail" => Err(ReadError::Failed {
+                    kind: "engine".into(),
+                    message: "it broke".into(),
+                    restart: false,
+                }),
+                "alto" => Ok(Reading::Alto {
+                    alto: b"<alto/>".to_vec(),
+                    text: "alto text".into(),
+                    dpi: 400,
+                }),
+                "boxes" => Ok(Reading::Boxes {
+                    boxes: page_boxes("one\n\ntwo", 200, 100),
+                    markup: Markup::None,
+                }),
+                other => panic!("the reader should not have been called for {other}"),
+            }
+        }
+    }
+
+    fn page(
+        root: &Path,
+        run: &str,
+        image: &str,
+        options: &[(&str, serde_json::Value)],
+    ) -> PageRequest {
+        std::fs::create_dir_all(root.join("in")).unwrap();
+        std::fs::create_dir_all(root.join("out").join(run)).unwrap();
+        std::fs::write(root.join("in").join(format!("{run}.jpg")), image).unwrap();
+        PageRequest {
+            deadline_ms: 10_000,
+            image: Image {
+                dpi: 300,
+                dpi_source: DpiSource::Assumed,
+                height: 100,
+                path: format!("/in/{run}.jpg"),
+                sha256: "00".into(),
+                width: 200,
+            },
+            language: "eng".into(),
+            options: options
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+            out: format!("/out/{run}/"),
+            profile: "eng".into(),
+            run_id: run.into(),
+            script: None,
+        }
+    }
+
+    #[test]
+    fn each_reader_error_becomes_its_own_status_and_only_a_failure_can_ask_for_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root(dir.path().to_owned());
+        for (image, status, kind) in [
+            ("unsupported", Status::Unsupported, "unsupported"),
+            ("bad_input", Status::BadInput, "bad_input"),
+            ("timeout", Status::Timeout, "timeout"),
+            ("fail", Status::Failed, "engine"),
+        ] {
+            let req = page(dir.path(), image, image, &[]);
+            let r = answer(&hello(), &mut Scripted, &root, &req);
+            assert_eq!(r.status, status, "{image}");
+            assert_eq!(r.error.as_ref().unwrap().kind, kind, "{image}");
+            assert!(
+                r.layout.is_none() && r.text.is_none() && !r.restart,
+                "{image}"
+            );
+            assert_eq!(r.run_id, image);
+        }
+    }
+
+    #[test]
+    fn engine_alto_and_boxes_are_written_beside_the_page_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root(dir.path().to_owned());
+        let req = page(dir.path(), "a1", "alto", &[]);
+        let r = answer(&hello(), &mut Scripted, &root, &req);
+        assert_eq!(r.status, Status::Ok);
+        let layout = r.layout.unwrap();
+        assert_eq!((layout.kind, layout.alto_dpi), (Layout::Alto, Some(400.0)));
+        assert_eq!(layout.path, "/out/a1/layout.xml");
+        assert_eq!(r.text.unwrap().path, "/out/a1/page.txt");
+        assert_eq!(
+            std::fs::read(dir.path().join("out/a1/layout.xml")).unwrap(),
+            b"<alto/>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/a1/page.txt")).unwrap(),
+            "alto text"
+        );
+
+        let req = page(dir.path(), "b1", "boxes", &[]);
+        let r = answer(&hello(), &mut Scripted, &root, &req);
+        let layout = r.layout.unwrap();
+        assert_eq!((layout.kind, layout.alto_dpi), (Layout::Boxes, None));
+        assert_eq!(layout.path, "/out/b1/boxes.json");
+        // The text is the engine's own, from its boxes.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/b1/page.txt")).unwrap(),
+            boxes_text(&page_boxes("one\n\ntwo", 200, 100))
+        );
+    }
+
+    #[test]
+    fn an_option_the_profile_does_not_tune_is_refused_before_the_engine_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root(dir.path().to_owned());
+        // "unread" panics if the reader is called.
+        let req = page(dir.path(), "o1", "unread", &[("beam", 5.into())]);
+        let r = answer(&hello(), &mut Scripted, &root, &req);
+        assert_eq!(r.status, Status::Unsupported);
+        let e = r.error.unwrap();
+        assert_eq!(e.kind, "option");
+        assert!(e.message.contains("beam"), "{}", e.message);
+        // A profile the adapter does not have is refused the same way.
+        let mut req = page(dir.path(), "o2", "unread", &[]);
+        req.profile = "fra".into();
+        let r = answer(&hello(), &mut Scripted, &root, &req);
+        assert_eq!(
+            (r.status, r.error.unwrap().kind),
+            (Status::Unsupported, "profile".to_owned())
+        );
+        // The tunable one is read.
+        let req = page(dir.path(), "o3", "alto", &[("psm", 6.into())]);
+        assert_eq!(
+            answer(&hello(), &mut Scripted, &root, &req).status,
+            Status::Ok
+        );
+    }
+
+    #[test]
+    fn output_is_never_written_over_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root(dir.path().to_owned());
+        let req = page(dir.path(), "w1", "alto", &[]);
+        std::fs::write(dir.path().join("out/w1/page.txt"), "planted").unwrap();
+        let r = answer(&hello(), &mut Scripted, &root, &req);
+        assert_eq!(r.status, Status::Failed);
+        assert_eq!(r.error.unwrap().kind, "output");
+        assert!(r.layout.is_none());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out/w1/page.txt")).unwrap(),
+            "planted"
+        );
+    }
 }
