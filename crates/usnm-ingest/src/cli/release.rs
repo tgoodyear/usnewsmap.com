@@ -245,6 +245,10 @@ async fn release_locked(
         ..MergeWait::default()
     };
     let ingest = IngestApi::from_env()?;
+    if let Some(cluster) = writer_cluster(t)? {
+        let mut sink = cluster_sink(cli, t, cluster, wait, ingest)?;
+        return r.run_reporting(&mut sink, lease, report).await;
+    }
     let mut sink: Box<dyn IndexSink> = match (&t.index_dir, &t.quickwit_url, &t.quickwit_bin) {
         (Some(dir), None, None) => Box::new(JsonlSink::new(dir)),
         (None, Some(_), None) if ingest == IngestApi::V1 => bail!(
@@ -260,7 +264,7 @@ async fn release_locked(
             let dir = cli.work_dir.join("quickwit");
             std::fs::create_dir_all(&dir)?;
             remove_stale_spill(&dir)?;
-            check_free_disk(&dir, t.min_free_gib)?;
+            check_free_disk(&dir, t.min_free_gib, StaleData::Removed)?;
             // Before the writer starts: Kafka needs the v1 ingest API.
             let kafka = usnm_ingest::kafka::Kafka::from_env()?;
             ingest.check_kafka(kafka.is_some())?;
@@ -315,6 +319,7 @@ async fn release_finish(
     report: &Reporter,
 ) -> anyhow::Result<Option<Published>> {
     use usnm_ingest::finish::{AsOf, Resume};
+    let cluster = writer_cluster(t)?;
     if t.quickwit_url.is_some() {
         bail!("release-finish runs its own writer on the run's data: use --quickwit-bin");
     }
@@ -356,6 +361,10 @@ async fn release_finish(
             report: report.clone(),
             ..MergeWait::default()
         };
+        if let Some(cluster) = cluster {
+            let mut sink = cluster_sink(cli, t, cluster, wait, IngestApi::from_env()?)?;
+            return r.finish(&mut sink, &lease, report, &resume).await;
+        }
         match (&t.index_dir, &t.quickwit_bin) {
             (Some(dir), None) => {
                 let mut sink = JsonlSink::new(dir);
@@ -370,7 +379,7 @@ async fn release_finish(
                 let dir = cli.work_dir.join("quickwit");
                 std::fs::create_dir_all(&dir)?;
                 remove_stale_spill(&dir)?;
-                check_free_disk(&dir, t.min_free_gib)?;
+                check_free_disk(&dir, t.min_free_gib, StaleData::Removed)?;
                 let kafka = usnm_ingest::kafka::Kafka::from_env()?;
                 ingest.check_kafka(kafka.is_some())?;
                 let n =
@@ -398,6 +407,69 @@ async fn release_finish(
     Ok(published)
 }
 
+/// The writer cluster to write through, when `--writer-cluster-url`
+/// (`USNM_WRITER_CLUSTER_URL`) is set: it is a target of its own, so none of
+/// the others may be set with it.
+fn writer_cluster(t: &IndexTarget) -> anyhow::Result<Option<merges::ClusterWriter>> {
+    let Some(cluster) = merges::ClusterWriter::from_env(t.writer_cluster_url.as_deref())? else {
+        return Ok(None);
+    };
+    let others: Vec<&str> = [
+        (t.index_dir.is_some(), "--index-dir (USNM_INDEX_DIR)"),
+        (
+            t.quickwit_url.is_some(),
+            "--quickwit-url (USNM_QUICKWIT_URL)",
+        ),
+        (
+            t.quickwit_bin.is_some(),
+            "--quickwit-bin (USNM_QUICKWIT_BIN)",
+        ),
+        (
+            t.quickwit_metastore.is_some(),
+            "--quickwit-metastore (USNM_QUICKWIT_METASTORE)",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(set, name)| set.then_some(name))
+    .collect();
+    if !others.is_empty() {
+        bail!(
+            "--writer-cluster-url ({}) writes through a cluster this command doesn't run: \
+             unset {} (the cluster's nodes have their own metastore setting)",
+            merges::cluster::URL_VAR,
+            others.join(", ")
+        );
+    }
+    root(t)?;
+    Ok(Some(cluster))
+}
+
+/// The sink of a release or a finish on a writer cluster: the scratch
+/// directory checked as for a writer node (the decade files still go
+/// there), and no node started.
+fn cluster_sink(
+    cli: &Stores,
+    t: &IndexTarget,
+    cluster: merges::ClusterWriter,
+    wait: MergeWait,
+    ingest: IngestApi,
+) -> anyhow::Result<QuickwitSink> {
+    let dir = cli.work_dir.join("quickwit");
+    std::fs::create_dir_all(&dir)?;
+    remove_stale_spill(&dir)?;
+    // Nothing here removes `qwdata`: a cluster's nodes keep their own data.
+    check_free_disk(&dir, t.min_free_gib, StaleData::Stays)?;
+    let kafka = usnm_ingest::kafka::Kafka::from_env()?;
+    ingest.check_kafka(kafka.is_some())?;
+    cluster.log();
+    tracing::info!(api = ingest.name(), "writer ingest api");
+    Ok(QuickwitSink::new(&cluster.url, root(t)?)?
+        .cluster(cluster, &dir)
+        .merges(wait)
+        .ingest(ingest)
+        .kafka(kafka))
+}
+
 /// Remove the decade files (`decade_order::SPILL_DIR`) a release that
 /// stopped left in `dir`, whatever this release builds: only a partitioned
 /// base would remove them otherwise, and the free-disk check must see the
@@ -411,16 +483,29 @@ fn remove_stale_spill(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether a previous writer's data in the scratch directory (`qwdata`) is
+/// removed before anything is indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleData {
+    /// A writer node the command starts: its data directory is emptied first.
+    Removed,
+    /// A writer cluster: the command starts no node and removes nothing.
+    Stays,
+}
+
 /// Fail before indexing anything if `dir` has less than `min_gib` free. A
-/// previous writer's data in `dir/qwdata` is about to be removed, so it
-/// counts as free.
-fn check_free_disk(dir: &std::path::Path, min_gib: u64) -> anyhow::Result<()> {
+/// previous writer's data in `dir/qwdata` counts as free when it is about to
+/// be removed (`stale`), and only then.
+fn check_free_disk(dir: &std::path::Path, min_gib: u64, stale: StaleData) -> anyhow::Result<()> {
     if min_gib == 0 {
         return Ok(());
     }
     let free = usnm_ingest::progress::disk_free(dir)
         .with_context(|| format!("reading the free space of {}", dir.display()))?;
-    let stale = dir_size(&dir.join("qwdata"));
+    let stale = match stale {
+        StaleData::Removed => dir_size(&dir.join("qwdata")),
+        StaleData::Stays => 0,
+    };
     let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
     if free.saturating_add(stale) < min_gib.saturating_mul(1 << 30) {
         bail!(
@@ -570,15 +655,58 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn a_writer_cluster_is_a_target_of_its_own() {
+        let target = |url: Option<&str>| IndexTarget {
+            writer_cluster_url: url.map(str::to_owned),
+            quickwit_index_root: Some("file:///data/release/qw".into()),
+            ..IndexTarget::default()
+        };
+        assert!(writer_cluster(&target(None)).unwrap().is_none());
+        let c = writer_cluster(&target(Some("http://indexer-1:7280")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.url, "http://indexer-1:7280");
+
+        // Not with a writer the command would run, or another target.
+        let mut t = target(Some("http://indexer-1:7280"));
+        t.quickwit_bin = Some("/usr/local/bin/quickwit".into());
+        t.quickwit_metastore = Some("file:///data/release/qw".into());
+        let err = writer_cluster(&t).unwrap_err().to_string();
+        assert!(err.contains("--quickwit-bin"), "{err}");
+        assert!(err.contains("--quickwit-metastore"), "{err}");
+        // And it needs to know where the cluster creates indexes.
+        let mut t = target(Some("http://indexer-1:7280"));
+        t.quickwit_index_root = None;
+        let err = writer_cluster(&t).unwrap_err().to_string();
+        assert!(err.contains("--quickwit-index-root"), "{err}");
+        assert!(writer_cluster(&target(Some("indexer-1"))).is_err());
+
+        // The commands take it as a named option.
+        let cli = Cli::try_parse_from([
+            "usnm-ingest",
+            "--curated",
+            "c",
+            "--reference",
+            "r",
+            "release",
+            "--writer-cluster-url",
+            "http://indexer-1:7280",
+        ]);
+        assert!(cli.is_ok(), "{:?}", cli.err().map(|e| e.to_string()));
+    }
+
+    #[test]
     fn a_writer_needs_its_scratch_disk() {
         let dir = tempfile::tempdir().unwrap();
-        check_free_disk(dir.path(), 0).unwrap();
-        check_free_disk(dir.path(), 1).unwrap();
-        // More than any test machine has: the volume isn't mounted.
-        let err = check_free_disk(dir.path(), 1 << 30)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("scratch volume"), "{err}");
+        for stale in [StaleData::Removed, StaleData::Stays] {
+            check_free_disk(dir.path(), 0, stale).unwrap();
+            check_free_disk(dir.path(), 1, stale).unwrap();
+            // More than any test machine has: the volume isn't mounted.
+            let err = check_free_disk(dir.path(), 1 << 30, stale)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("scratch volume"), "{err}");
+        }
     }
 
     #[test]

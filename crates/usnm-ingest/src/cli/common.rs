@@ -50,6 +50,14 @@ pub(super) struct IndexTarget {
     /// Run a Quickwit writer node from this binary for the length of the release.
     #[arg(long, env = "USNM_QUICKWIT_BIN")]
     pub quickwit_bin: Option<PathBuf>,
+    /// Write through a Quickwit cluster that is already running, at this
+    /// REST URL (`http://indexer-1:7280`), in place of a writer node the
+    /// release runs: nothing starts or restarts a Quickwit process. Needs
+    /// --quickwit-index-root; `USNM_WRITER_CLUSTER_NODES`, `_QUIET_SECS` and
+    /// `_MAX_SPLITS` tune it (docs/operations/rebuild-and-index-storage.md).
+    /// For a release or a finish only: `prune` refuses it.
+    #[arg(long, env = "USNM_WRITER_CLUSTER_URL")]
+    pub writer_cluster_url: Option<String>,
     /// Metastore URI for the writer node (`azure://qw-index` in Azure).
     #[arg(long, env = "USNM_QUICKWIT_METASTORE")]
     pub quickwit_metastore: Option<String>,

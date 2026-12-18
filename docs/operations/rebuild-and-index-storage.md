@@ -246,6 +246,48 @@ When a release stops after its main index passed the exact count (usually the me
 
 It replans and requires the same run record (names, batches, pages, rollback, features, templates, writer tuning, Quickwit) and that each title's documents carry the catalog's place, place shard, state, languages and ordinal. For a title with places by date, every document's `day` must fall in a period of its place, so a catalog that gained a period or moved a boundary past a built page is refused. Curated listings are read as of the run's start (`--listed-before` overrides), so our OCR's later parts don't count. It restarts the writer on the run's data, marks leftover staged splits for deletion, and resets a leftover `merge_factor` 2. It rebuilds every document without sending it, from the lake, and requires each batch's `our OCR for the batch's titles` and `American Stories' text for the batch` lines, planning lines, totals and per-decade counts to match. It then waits for merges (`USNM_FINISH_MERGE_TIMEOUT_SECS`, default 24 hours), removes any Kafka source and topic, and writes our OCR's files, the Japanese index, the layout, the snapshot, the pending pointer and the run record. It can be rerun; delete any Japanese index from the run first if asked.
 
+#### Writer cluster
+
+Optional, and off unless `USNM_WRITER_CLUSTER_URL` is set. With it, `release` and `finish` write through a Quickwit cluster that is already running, and start and restart no Quickwit process. The cluster is operated outside this repository. Nothing here has run against a real cluster yet: the unit tests use fake nodes, so rehearse with `seed --sample 1pct` first.
+
+```sh
+export USNM_WRITER_CLUSTER_URL=http://indexer-1:7280
+export USNM_WRITER_CLUSTER_NODES=http://indexer-1:7280,http://indexer-2:7280,http://indexer-3:7280
+export USNM_WRITER_INGEST=v1 USNM_WRITER_KAFKA=kafka-1:9092 USNM_WRITER_KAFKA_PARTITIONS=8
+scripts/onprem/release.sh --run-dir "$R" --step release --expect-revoked N
+scripts/onprem/release.sh --run-dir "$R" --step finish --index-version pages-v<date>-<n> --expect-revoked N
+```
+
+| Setting                          | Meaning                                                                                                                                                                                                           |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `USNM_WRITER_CLUSTER_URL`        | REST URL of one cluster node (`usnm-ingest --writer-cluster-url`). Every request but the merge gauges goes there. `http://host:port` only, no path.                                                               |
+| `USNM_WRITER_CLUSTER_NODES`      | REST URLs of every indexer, separated by commas. Default: the cluster URL alone.                                                                                                                                  |
+| `USNM_WRITER_CLUSTER_QUIET_SECS` | How long no listed node may run or queue a merge, and the published split list may not change, before an index counts as merged. Default 600.                                                                     |
+| `USNM_WRITER_CLUSTER_MAX_SPLITS` | `report` (default): log the split counts and warn over the merge policy's ceiling. `policy`: fail over that ceiling, as a release with its own writer does. A number: fail when a decade has more splits (below). |
+
+The three other settings are refused without the URL. `release.sh` then passes `--writer-cluster-url` and `--quickwit-index-root file://DIR/qw`, and needs no `USNM_QUICKWIT_BIN`. `usnm-ingest` refuses the URL together with `--index-dir`, `--quickwit-url`, `--quickwit-bin` or `--quickwit-metastore`. `usnm-ingest prune` refuses the URL too: it runs its own node, and the `prune` step keeps the setting from it.
+
+A number for `USNM_WRITER_CLUSTER_MAX_SPLITS` counts splits by their decade tag, not by Quickwit partition, so it means the same with and without `--partition-decade`. A split that holds several decades counts in each of them, and a split with no decade tag counts in every decade. An index that tags no decades (Japanese, Congress) isn't held to the number: its count is logged, with a warning over the policy's ceiling.
+
+**What the cluster must provide.**
+
+- `metastore_uri` and `default_index_root_uri` both `file://DIR/qw`, with `DIR` the run directory on shared storage at the same path on every node and on the release host. `publish` reads `DIR/qw/<index id>/metastore.json` and the split files from there, so the cluster is set up for one run directory.
+- One metastore node. Indexers whose `indexer.cpu_capacity` adds up to at least 4 CPUs for each Kafka partition, since the index's source asks for one pipeline per partition (`USNM_WRITER_KAFKA_PARTITIONS`).
+- The node at the cluster URL runs the indexer and searcher services. The last pages, the Japanese and Congress indexes and any delta go through its v1 ingest API, whose queue is on that node, and the exact count is a search. Give it the queue settings the release's own writer has: `ingest_api.max_queue_memory_usage` and `max_queue_disk_usage` of 4 GiB.
+- `USNM_WRITER_KAFKA` is written into the index's source, so the address must reach the same brokers from the release host and from every indexer. A loopback address works only when everything is on one host.
+
+**What changes.**
+
+- The index, its merge policy, `--split-docs` and the Kafka source are created as before. Kafka still requires `USNM_WRITER_INGEST=v1`.
+- A stalled Kafka source fails the release after `USNM_WRITER_KAFKA_STALL_SECS`, naming the cluster. Nothing is restarted. A release that stalls while it sends or drains hasn't reached its merge wait, so `finish` refuses it: fix the indexers and release again in a new run directory. Only a run whose log has the `release merges` line can be finished.
+- Sealing waits instead of restarting. A release's producer already waits until the source's checkpoint holds every record; a `finish` reads each partition's end from Kafka and waits for the checkpoint to reach it. A finish whose stopped release already deleted the Kafka source has no checkpoint to wait for, and skips that. Reading the ends from Kafka fails after 120 s. Then the release waits for the quiet period, within `USNM_MERGE_TIMEOUT_SECS` (`USNM_FINISH_MERGE_TIMEOUT_SECS` for a finish), and makes the exact document count. The quiet period starts at a poll that finds every node idle, and starts over at one that doesn't; a node that fails a poll counts as still merging. The `release merges` line is logged when the wait starts, so a run whose wait never sees an idle cluster can still be finished.
+- With Kafka, the source and topic are deleted only after that wait, since Quickwit merges a source's splits while the source exists. The wait then runs once more, with its own time limit, before the split counts are checked.
+- The free-disk check (`--min-free-gib`) counts the scratch volume's free space as it is: a writer's leftover `qwdata` there isn't removed, so it isn't counted as free.
+- A node's merge gauges cover only that node. An indexer missing from `USNM_WRITER_CLUSTER_NODES` is covered only by the quiet period, which must then be longer than the cluster's longest merge.
+- No final merges are forced (v1's need a writer restart), so an index keeps more small splits than the release's own writer leaves. `writer cluster: splits after merging` logs the count for each decade either way.
+- `finish` attaches to the cluster and starts no writer. It doesn't mark leftover staged splits for deletion, since a running cluster's staged splits may be in use. `publish` refuses an index that has staged splits, so they must be gone first (the cluster's janitor service deletes old ones).
+- Every index sealed through the cluster waits the quiet period, the small ones too.
+
 #### Restoring serving to Azure
 
 `restore` (#1061) copies a version that serves on-prem into the index account, as in a disaster recovery ([09 §9.6](../design/09-operations-security-cost.md#96-backup-and-disaster-recovery)) after the account and apps are reprovisioned. [ADR-0027](../design/adr/0027-onprem-serving-behind-cloudflare.md) Phase 4 planned to delete them; under [ADR-0029](../design/adr/0029-onprem-primary-azure-failover.md) the index account keeps one current release for the Azure spare. `publish` can't do this, since after promotion `current.json` names the release itself. Run it like `publish`, from the version's run directory (keep its `state.json`, `reference/index-storage-pending.json` and `qw/` on the release container's dataset), with `USNM_ONPREM_RELEASE` and `USNM_INDEX_STORAGE` provisioned.
