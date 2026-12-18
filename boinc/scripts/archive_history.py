@@ -2001,29 +2001,41 @@ def bridge(args):
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
             write_json(plan_path, plan)
-        for job, files in plan["jobs"].items():
-            for entry in files:
-                move(handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"], entry)
-            remove_empty(handoff_dir / "jobs" / job)
-        for entry in plan["spool"]:
-            move(results / entry["path"], batch / "spool" / entry["path"], entry)
-        left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
-        require(not left, f"{len(left)} of the batch's bridge journals are still in place")
-        journals = archived_entries(batch / "bridge/jobs")
-        spool = archived_entries(batch / "spool")
-        after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
-        after_entries = sum(1 for _ in walk(results))
-        receipt = {
-            "schema_version": SCHEMA_VERSION, "step": "bridge", "batch": batch.name, "complete": True,
-            "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
-            "plan_sha256": sha256_file(plan_path), "before": plan["before"],
-            "after": {"server_jobs": after_jobs, "results_entries": after_entries},
-            "journals": {"jobs": len(plan["jobs"]), "absent_jobs": len(plan["absent_jobs"]),
-                         "files": len(journals), "archive_digest": tree_digest(journals)},
-            "spool": {"files": len(spool), "archive_digest": tree_digest(spool)},
-            "drained_bundles": plan["drained_bundles"], "workunits": plan["workunits"],
-        }
-        write_json(receipt_path, receipt)
+        if plan_path.is_file() and receipt_path.is_file():
+            # The step finished: the receipt was written after every planned file was checked in
+            # the archive. A retry (the caller never saw the receipt) gives it again, and does
+            # not look for the files, since handoff_retention.py prune-job-pages may have freed
+            # archived `page` copies since (#2508).
+            receipt = read_json(receipt_path)
+            require(receipt.get("complete") is True and receipt.get("step") == "bridge"
+                    and receipt.get("batch") == batch.name
+                    and receipt.get("manifest_sha256") == manifest_sha256
+                    and receipt.get("plan_sha256") == sha256_file(plan_path),
+                    "receipts/bridge.json is not the receipt of this batch's bridge plan")
+        else:
+            for job, files in plan["jobs"].items():
+                for entry in files:
+                    move(handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"], entry)
+                remove_empty(handoff_dir / "jobs" / job)
+            for entry in plan["spool"]:
+                move(results / entry["path"], batch / "spool" / entry["path"], entry)
+            left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
+            require(not left, f"{len(left)} of the batch's bridge journals are still in place")
+            journals = archived_entries(batch / "bridge/jobs")
+            spool = archived_entries(batch / "spool")
+            after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
+            after_entries = sum(1 for _ in walk(results))
+            receipt = {
+                "schema_version": SCHEMA_VERSION, "step": "bridge", "batch": batch.name, "complete": True,
+                "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
+                "plan_sha256": sha256_file(plan_path), "before": plan["before"],
+                "after": {"server_jobs": after_jobs, "results_entries": after_entries},
+                "journals": {"jobs": len(plan["jobs"]), "absent_jobs": len(plan["absent_jobs"]),
+                             "files": len(journals), "archive_digest": tree_digest(journals)},
+                "spool": {"files": len(spool), "archive_digest": tree_digest(spool)},
+                "drained_bundles": plan["drained_bundles"], "workunits": plan["workunits"],
+            }
+            write_json(receipt_path, receipt)
     emit({"event": "boinc_archive_bridge", "apply": True,
           **{key: value for key, value in receipt.items() if key != "workunits"},
           "workunits": len(receipt["workunits"])})

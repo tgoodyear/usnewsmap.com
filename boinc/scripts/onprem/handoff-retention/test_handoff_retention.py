@@ -343,7 +343,8 @@ class Pages:
         return self.kept / "keep" / "b_one" / "sn1" / "1890-01-01" / "1" / f"{n}.jp2"
 
     def job(self, n, *, scan=None, stage="submitted", dispatch="published", age=30, held=None,
-            dispatch_held=None, kept=True, confirm=True, jobs=None, dispatch_dir=None):
+            dispatch_held=None, kept=True, confirm=True, jobs=None, dispatch_dir=None,
+            dispatch_plan="plan-a"):
         """One job directory with its page, journal and dispatch record, all `age` days old, and
         (with `kept`) the same scan in the kept store."""
         scan = b"scan %d" % n * 50 if scan is None else scan
@@ -353,7 +354,7 @@ class Pages:
                 "message": {"page": f"sn1/1890-01-01/ed-1/seq-{n}", "batch": "b_one"}}
         d = (jobs or self.root / "jobs") / job
         d.mkdir(parents=True)
-        record = {"job": body, "stage": stage, "stamp": stamp(age)}
+        record = {"job": body, "stage": stage, "stamp": stamp(age), "plan": "plan-a"}
         if held:
             record["held"] = held
         (d / "record.json").write_text(json.dumps(record))
@@ -364,7 +365,7 @@ class Pages:
         if dispatch:
             dd = (dispatch_dir or self.dispatch) / job
             dd.mkdir(parents=True)
-            other = {"job": body, "stage": dispatch, "stamp": stamp(age)}
+            other = {"job": body, "stage": dispatch, "stamp": stamp(age), "plan": dispatch_plan}
             if dispatch_held:
                 other["held"] = dispatch_held
             (dd / "record.json").write_text(json.dumps(other))
@@ -527,14 +528,76 @@ class PruneJobPages(unittest.TestCase):
         self.p.kept_path(1).symlink_to(other / "page")
         self.kept(d, hr.NO_PRIMARY)
 
-    def test_a_kept_copy_hard_linked_to_the_page_survives_and_no_space_is_counted_freed(self):
+    def test_a_kept_copy_that_is_a_hard_link_to_the_page_keeps_the_page(self):
+        # The same inode is not a second copy, wherever its other name is.
         d = self.p.job(1, kept=False)
         self.p.kept_path(1).parent.mkdir(parents=True)
         os.link(d / "page", self.p.kept_path(1))
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_kept_link_to_the_page_keeps_it_when_jobs_is_reached_by_another_name(self):
+        # <root>/jobs is a link to a directory outside the root and the archive, and the kept
+        # path resolves to the page there: still the page itself.
+        d = self.p.job(1, kept=False)
+        elsewhere = Path(self.tmp.name) / "elsewhere"
+        (self.p.root / "jobs").rename(elsewhere)
+        (self.p.root / "jobs").symlink_to(elsewhere, target_is_directory=True)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        self.p.kept_path(1).symlink_to(elsewhere / d.name / "page")
         summary = self.p.run("--delete")
-        self.assertEqual((summary["pages"], summary["bytes_freed"], summary["still_linked"]), (1, 0, 1))
-        self.assertFalse((d / "page").exists())
-        self.assertEqual(len(self.p.kept_path(1).read_bytes()), 300)
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.NO_PRIMARY: 1}))
+        self.assertTrue((elsewhere / d.name / "page").exists())
+
+    def test_a_kept_copy_that_is_a_named_pipe_keeps_the_page_and_does_not_wait(self):
+        d = self.p.job(1, kept=False)
+        self.p.kept_path(1).parent.mkdir(parents=True)
+        os.mkfifo(self.p.kept_path(1))
+        self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
+        self.p.job(1, dispatch_plan="plan-b")
+        d = self.p.job(2)
+        path = self.p.dispatch / d.name / "record.json"
+        other = json.loads(path.read_text())
+        other["job"] = dict(other["job"], message={"page": "sn1/1890-01-01/ed-1/seq-9", "batch": "b_one"})
+        old = path.stat().st_mtime
+        path.write_text(json.dumps(other))
+        os.utime(path, (old, old))
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"dispatch record is of another dispatch": 2}))
+
+    def test_an_archived_job_is_judged_by_the_dispatch_record_archived_with_it(self):
+        batch = self.p.batch("0001")
+        d = self.p.job(1, jobs=batch / "bridge" / "jobs", dispatch="reserved",
+                       dispatch_dir=batch / "handoff" / "dispatch" / "jobs")
+        # The same job id, published, in the live dispatch root.
+        live = self.p.dispatch / d.name
+        live.mkdir()
+        record = json.loads((batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json").read_text())
+        (live / "record.json").write_text(json.dumps(dict(record, stage="published")))
+        os.utime(live / "record.json", (time.time() - 30 * DAY,) * 2)
+        self.kept(d, "dispatch record is reserved")
+
+    def test_an_archive_without_batches_stops_the_run(self):
+        d = self.p.job(1)
+        (self.p.archive / "batches").rmdir()  # what an archive that is not mounted looks like
+        for delete in ((), ("--delete",)):
+            with self.assertRaises(SystemExit):
+                self.p.run(*delete)
+        self.assertTrue((d / "page").exists())
+
+    def test_max_checks_counts_kept_pages_and_resume_after_goes_past_them(self):
+        refused = [self.p.job(n, kept=False) for n in (1, 2)]
+        good = self.p.job(3)
+        summary = self.p.run("--delete", "--max-checks", "2")
+        self.assertEqual((summary["pages"], summary["checked"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(summary["last"], f"live/{refused[1].name}")
+        self.assertTrue((good / "page").exists())
+        summary = self.p.run("--delete", "--max-checks", "2", "--resume-after", summary["last"])
+        self.assertEqual((summary["pages"], summary["checked"], summary["stopped"]), (1, 1, None))
+        self.assertFalse((good / "page").exists())
+        with self.assertRaises(SystemExit):
+            self.p.run("--resume-after", "somewhere")
 
     def test_an_archived_page_goes_under_the_same_conditions(self):
         batch = self.p.batch("0001")

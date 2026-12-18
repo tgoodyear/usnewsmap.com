@@ -46,7 +46,7 @@ root on the BOINC host: the files are root's 0600.
       --kept-root DIR [--kept-root DIR ...] --confirmed FILE --journal FILE
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
-      [--max-jobs N] [--max-bytes N]
+      [--max-jobs N] [--max-bytes N] [--max-checks N] [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
 archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
@@ -58,23 +58,27 @@ kept store (--kept-root: a directory holding keep/ and buffer/, as scan_confirm.
 is opened and read, the `page` is read, and both sha256 values are computed and must be equal
 and equal to the digest the job's record names. The confirmation list, the record and the
 sidecars are not trusted for this. A kept copy that is missing, unreadable, not a regular
-file, or that resolves to a path inside --root or --archive (so it would be the `page` itself,
-or a link that this step could remove) keeps the `page`, counted as "kept: no confirmed
-primary". A kept copy that is another hard link to the same data is accepted, since that link
-stays in the kept store.
+file, that resolves to a path inside --root or --archive, or that is the same inode as the
+`page` (a link to it, another name for its directory, or a hard link: none is a second copy)
+keeps the `page`, counted as "kept: no confirmed primary".
 
 A `page` goes only when all of these hold as well:
   - the bridge's journal (`record.json` beside it) is in stage `submitted`, and names no hold;
   - the job's dispatch record (<dispatch-jobs>/<id>/record.json, or for an archived job
     batches/NNNN/handoff/dispatch/jobs/<id>/record.json under --archive or a
-    --dispatch-archive) is in stage `published` and names no hold. A `reserved` or `failed`
-    job, a held one, and one with no dispatch record are never touched;
+    --dispatch-archive, which is read first) is in stage `published`, names no hold, and names
+    the journal's plan and page (a job id can come back under a later plan). A `reserved` or
+    `failed` job, a held one, and one with no dispatch record are never touched;
   - the journal's stamp, the journal file, the dispatch record file and the `page` are all at
     least --min-age-days old (default 14, at least 5). The dispatch record has no collection
     time, so its file's modification time stands for when it was published. The controller
     draws a page for a spot check once, when its result is first seen back or published, and
     gives up a replay not made within 96 hours (NATIVE_SPOT_MAX_AGE and
-    CONTAINER_SPOT_MAX_AGE in batch_scheduler.py); the replay reads `page` when it is made;
+    CONTAINER_SPOT_MAX_AGE in batch_scheduler.py); the replay reads `page` when it is made. A
+    controller that published a page and then completed no tick for longer than the minimum
+    age can still draw that page afterwards: its replay then cannot be made, and the scan is
+    still in the kept store. Do not run this step while the controller has been stopped that
+    long;
   - the scan's sha256 is on the --confirmed list, as for prune-bundles. This is a cheap first
     test; the read described above is the one that counts;
   - no archive batch whose bridge step is unfinished (a bridge-plan.json without
@@ -86,7 +90,10 @@ host's two step locks, then <root>/.lock, the bridge's own) for the whole run, s
 cannot go between that step's plan and its moves, and no bridge step reads a job while its
 `page` goes. A lock still held after --lock-wait-mins (default 10) ends the run with nothing
 deleted. Each unlink is journalled before and after, as for prune-bundles. --max-jobs (default
-2000) and --max-bytes (default 200 GB) bound a run and the time the locks are held.
+2000) and --max-bytes (default 200 GB) bound what a run frees, and --max-checks (default 4000)
+bounds the pages it reads, kept or freed, and so the time the locks are held. A run that stops
+at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
+looked at. A missing <archive>/batches (an archive that is not mounted) ends the run.
 
 The archive hard-links a job's files into its batch when both are on one filesystem, so a
 `page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
@@ -94,7 +101,8 @@ gives `bytes` (the size of every `page` unlinked) and `bytes_freed` (only those 
 went); `still_linked` counts the rest, whose space is freed when the other name goes. An
 archived batch's `receipts/bridge.json` keeps the digest of the tree as it was archived
 (`journals.archive_digest`); after this step that tree no longer holds the freed `page` files,
-which the journal lists.
+which the journal lists. `archive_history.py bridge --apply` on a batch whose receipt is written
+gives that receipt again and does not look for the planned files.
 """
 import argparse
 import calendar
@@ -323,6 +331,13 @@ KEPT_SETS = ("keep", "buffer")
 DEFAULT_STEP_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lock")
 LOCK_RETRY_SECS = 5
 NO_PRIMARY = "kept: no confirmed primary"
+LIVE = "live"
+CURSOR = re.compile(r"(live|[0-9]{4})/([0-9a-f]{64})")
+
+
+def cursor_key(place, job):
+    """Orders a (place, job) as job_dirs yields them: the live jobs, then each batch."""
+    return ("" if place == LIVE else place, job)
 MAX_RECORD_BYTES = 4 << 20
 
 
@@ -371,8 +386,9 @@ def read_record(path):
 
 def batch_dirs(archive):
     base = os.path.join(archive, "batches")
-    if not os.path.isdir(base):
-        return []
+    if os.path.islink(base) or not os.path.isdir(base):
+        # An archive that is not mounted leaves its empty mount point: no plan could be read.
+        sys.exit(f"error: {base} is not a directory: is the archive mounted? nothing deleted")
     return [os.path.join(base, name) for name in sorted(os.listdir(base))
             if BATCH_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))
             and not os.path.islink(os.path.join(base, name))]
@@ -397,12 +413,13 @@ def unfinished_batch_jobs(archive):
 
 
 def job_dirs(a):
-    """(job id, its directory, where its dispatch record may be) for the live jobs, then the
-    archived ones of each batch whose bridge step is complete."""
+    """(place, job id, its directory, where its dispatch record may be) for the live jobs
+    (place `live`), then the archived ones of each batch whose bridge step is complete (place:
+    the batch's number), in an order that --resume-after can name a point in."""
     live = os.path.join(a.root, "jobs")
     for name in sorted(os.listdir(live)):
         if BUNDLE_ID.fullmatch(name):
-            yield name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
+            yield LIVE, name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
     for batch in batch_dirs(a.archive):
         if not os.path.isfile(os.path.join(batch, "receipts", "bridge.json")):
             continue
@@ -412,10 +429,12 @@ def job_dirs(a):
         number = os.path.basename(batch)
         for name in sorted(os.listdir(jobs)):
             if BUNDLE_ID.fullmatch(name):
-                yield name, os.path.join(jobs, name), [
-                    os.path.join(a.dispatch_jobs, name, "record.json")] + [
+                # The record archived with this batch first: the live one may be a later
+                # dispatch of the same job.
+                yield number, name, os.path.join(jobs, name), [
                     os.path.join(root, "batches", number, "handoff", "dispatch", "jobs", name, "record.json")
-                    for root in [a.archive] + a.dispatch_archive]
+                    for root in [a.archive] + a.dispatch_archive] + [
+                    os.path.join(a.dispatch_jobs, name, "record.json")]
 
 
 def stamp_time(record):
@@ -457,6 +476,8 @@ def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now):
             break
     if dispatch is None:
         return st, None, "no dispatch record"
+    if not same_dispatch(record, dispatch):
+        return st, None, "dispatch record is of another dispatch"
     if dispatch["stage"] != "published":
         return st, None, f"dispatch record is {dispatch['stage']}"
     if dispatch.get("held") is not None:
@@ -475,6 +496,17 @@ def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now):
     if sha not in confirmed:
         return st, None, NO_PRIMARY
     return st, sha, None
+
+
+def same_dispatch(record, dispatch):
+    """Whether the dispatch record is of the dispatch the bridge's journal is of: the same plan
+    (both name one, as a string) and the same page. A job id can come back under a later plan."""
+    plan = record.get("plan")
+    if not isinstance(plan, str) or not plan or dispatch.get("plan") != plan:
+        return False
+    pages = [r["job"]["message"].get("page") if isinstance(r["job"].get("message"), dict) else None
+             for r in (record, dispatch)]
+    return isinstance(pages[0], str) and pages[0] == pages[1]
 
 
 def kept_paths(record, roots):
@@ -532,12 +564,16 @@ def primary_confirmed(a, directory, st, sha):
         if any(inside(real, mine) for mine in own):
             continue
         try:
-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
+            # Non-blocking: a named pipe here must not hold the run, and the locks, open.
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             continue
         try:
             kept_st = os.fstat(fd)
-            if stat.S_ISREG(kept_st.st_mode) and kept_st.st_size == st.st_size and file_sha256(fd) == sha:
+            # The same inode as the page is not a second copy, whatever path led to it (a link
+            # to the page, another name for its directory, a hard link): the page stays.
+            if stat.S_ISREG(kept_st.st_mode) and not os.path.samestat(kept_st, st) \
+                    and kept_st.st_size == st.st_size and file_sha256(fd) == sha:
                 return True
         except OSError:
             continue
@@ -549,7 +585,8 @@ def primary_confirmed(a, directory, st, sha):
 def prune_job_pages(a):
     now = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-    totals = {"pages": 0, "bytes": 0, "bytes_freed": 0, "still_linked": 0, "kept": {}, "stopped": None}
+    totals = {"pages": 0, "bytes": 0, "bytes_freed": 0, "still_linked": 0, "kept": {}, "stopped": None,
+              "checked": 0, "last": None}
     confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
     locks = list(a.lock_file or DEFAULT_STEP_LOCKS) + [os.path.join(a.root, ".lock")]
     with contextlib.ExitStack() as stack:
@@ -560,17 +597,25 @@ def prune_job_pages(a):
         # Read under the locks: the archive's bridge step writes its plan while it holds them.
         unfinished = unfinished_batch_jobs(a.archive)
         unlinked = {}  # (device, inode) -> names a dry run has counted as removed
-        for job, directory, dispatch_paths in job_dirs(a):
+        after = cursor_key(*CURSOR.fullmatch(a.resume_after).groups()) if a.resume_after else None
+        for place, job, directory, dispatch_paths in job_dirs(a):
+            if after is not None and cursor_key(place, job) <= after:
+                continue
             st, sha, why = examine(a, job, directory, dispatch_paths, unfinished, confirmed, now)
             if st is None and why is None:
                 continue
             if why is None:
-                if totals["pages"] >= a.max_jobs or totals["bytes"] + st.st_size > a.max_bytes:
+                # --max-checks counts every page read, kept or freed: the reads are what take
+                # the time the locks are held.
+                if totals["pages"] >= a.max_jobs or totals["bytes"] + st.st_size > a.max_bytes \
+                        or totals["checked"] >= a.max_checks:
                     totals["stopped"] = "bound reached"
                     break
+                totals["checked"] += 1
                 # Last, and at delete time: the only test that reads the scans.
                 if not primary_confirmed(a, directory, st, sha):
                     why = NO_PRIMARY
+            totals["last"] = f"{place}/{job}"
             if why:
                 totals["kept"][why] = totals["kept"].get(why, 0) + 1
                 continue
@@ -594,7 +639,9 @@ def prune_job_pages(a):
     summary = {"time": stamp, "step": "prune-job-pages", "deleted": bool(a.delete),
                "pages": totals["pages"], "bytes": totals["bytes"], "bytes_freed": totals["bytes_freed"],
                "gib_freed": round(totals["bytes_freed"] / 2**30, 2), "still_linked": totals["still_linked"],
-               "kept": totals["kept"], "stopped": totals["stopped"]}
+               "kept": totals["kept"], "stopped": totals["stopped"], "checked": totals["checked"],
+               # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
+               "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
     return 0
 
@@ -635,6 +682,9 @@ def main(argv=None):
     pj.add_argument("--delete", action="store_true")
     pj.add_argument("--max-jobs", type=int, default=2000)
     pj.add_argument("--max-bytes", type=int, default=200 * 10**9)
+    pj.add_argument("--max-checks", type=int, default=4000,
+                    help="stop after reading this many pages and their kept copies, freed or kept")
+    pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
     a = ap.parse_args(argv)
     if a.cmd == "prune-job-pages":
         if os.path.islink(a.root) or not os.path.isdir(os.path.join(a.root, "jobs")):
@@ -645,6 +695,8 @@ def main(argv=None):
         for path in a.kept_root:
             if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
                 sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
+        if a.resume_after and not CURSOR.fullmatch(a.resume_after):
+            sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
         if a.min_age_days < 5:
             sys.exit("error: --min-age-days is at least 5 (a spot-check replay can be made up to "
                      "96 hours after its page is published)")
