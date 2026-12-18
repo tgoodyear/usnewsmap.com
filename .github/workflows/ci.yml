@@ -122,15 +122,23 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Workspace tests
-        shell: bash
-        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"
-      - name: Test binary timings
-        if: always()
+      # cargo-nextest runs each test in its own process, many at once, where `cargo test` runs one
+      # test binary after another (settings: .config/nextest.toml). A pinned release binary, as
+      # for Bicep: no sudo, no compile, no marketplace action.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.154
         run: |
-          if [ -f "$RUNNER_TEMP/rust-tests.log" ]; then
-            python3 scripts/ci/rust-test-times.py --log "$RUNNER_TEMP/rust-tests.log" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
+      - name: Workspace tests
+        run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run doctests.
+      - name: Workspace doctests
+        run: cargo test --doc --workspace --locked
       # The stored ALTO profile (13 §13.8.2): the writer's golden pages
       # against LoC's ALTO 3.1 schema.
       - name: Stored ALTO against alto-3-1.xsd
@@ -147,7 +155,22 @@ jobs:
       # The damage metric and its word lists are behind a feature nothing in
       # the workspace turns on yet (12 §12.5 Step 4).
       - run: cargo clippy -p usnm-core --all-targets --features damage --locked -- -D warnings
-      - run: cargo test -p usnm-core --features damage --locked
+      - run: cargo nextest run -p usnm-core --features damage --locked --profile ci-damage
+      - run: cargo test --doc -p usnm-core --features damage --locked
+      # nextest keeps its reports under the workspace's target/, not under CARGO_TARGET_DIR.
+      - name: Test binary timings
+        if: always()
+        run: |
+          reports=()
+          for report in ci ci-damage; do
+            path="target/nextest/$report/junit.xml"
+            if [ -f "$path" ]; then
+              reports+=(--junit "$path")
+            fi
+          done
+          if [ "${#reports[@]}" -gt 0 ]; then
+            python3 scripts/ci/rust-test-times.py "${reports[@]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The OCR work queues in PostgreSQL + pgmq (#967): usnm-store's PgmqQueue against a real
   # database set up like the queue container (TLS 1.3, client certificates, setup.sql, the
