@@ -34,7 +34,7 @@ Every path from an app or job to storage or Cosmos already used managed identiti
 
 - About **+$17/month** (2 endpoints, 2 DNS zones, per-GB processing). The typical month is ~$72, and a press-spike month ~$114 (see [09 §9.5](../09-operations-security-cost.md#95-cost-model-monthly-usd-list-prices-confirm-with-the-azure-pricing-calculator)).
 - The **2 vCPU search lever no longer fits under $80** without dropping private endpoints or raising the ceiling. This is flagged as a maintainer decision in [10 §10.4](../10-roadmap-and-risks.md#104-open-questions-for-the-maintainer).
-- The Azure portal's Data Explorer and Storage Browser can't reach the data from the internet in steady state. Maintainers use the in-VNet `usnm-ingest admin` job, or open a short recorded window.
+- The Azure portal's Data Explorer and Storage Browser can't reach the data from the internet in steady state. Maintainers use the in-VNet `usnm-ingest admin` job, or open a short recorded window. _Note, 18 December 2026: `usnm-ingest` has no `admin` subcommand and no such job was built; no Bicep grants a maintainer a Cosmos data-plane role. Pipeline state is read on the status page (`GET /v1/status`, [06 §6.3.6](../06-api-design.md#636-get-v1status)). Prod has had no private endpoints since [ADR-0030](0030-remove-private-networking-in-prod.md)._
 - The environment must be created with VNet integration from the start.
 
 ## Amendment, October 2026: the on-prem Serial Set runner (#229)

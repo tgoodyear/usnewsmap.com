@@ -1,24 +1,21 @@
 #!/usr/bin/env bash
-# The pinned apt bases of the native Tesseract build and the usnm_iris, usnm_qwen and usnm_surya
-# images (#1683), as build arguments. The same pattern as scripts/ci/tesseract-base.sh (#1681).
+# The pinned apt bases of the native Tesseract build and the usnm_qwen
+# image (#1683), as build arguments. The same pattern as scripts/ci/tesseract-base.sh (#1681).
 #
 #   scripts/ci/apt-base.sh --app APP [--only KEY] [--check-label docker|podman] [--lock FILE]
 #   scripts/ci/apt-base.sh --app APP --print-recipe
 #
-# APP is native, iris, qwen or surya. Prints the lines of boinc/apps/<app>/base.lock
-# (NATIVE_BASE=<image>@sha256:<digest>; IRIS_TOOLS_BASE=... and IRIS_BASE=...; QWEN_BASE=...;
-# SURYA_CUDA_BASE=... and SURYA_VULKAN_BASE=...), one per line, for `--build-arg`. Prints nothing
+# APP is native or qwen. Prints the lines of boinc/apps/<app>/base.lock
+# (NATIVE_BASE=<image>@sha256:<digest>; QWEN_BASE=...), one per line, for `--build-arg`. Prints nothing
 # while the app is not pinned: the Containerfile's defaults then install from the snapshot, as
 # before. With --only KEY the whole lock is still checked, and only that base is pulled, checked
-# and printed: a usnm_surya build uses one of its two bases.
+# and printed.
 #
-# A base records what it was built from in two labels: org.usnewsmap.debian-snapshot (native and
-# iris, on Debian) or org.usnewsmap.ubuntu-snapshot (qwen and surya, on llama.cpp's Ubuntu images),
+# A base records what it was built from in two labels: org.usnewsmap.debian-snapshot (native,
+# on Debian) or org.usnewsmap.ubuntu-snapshot (qwen, on llama.cpp's Ubuntu image),
 # the Containerfile's SNAPSHOT, and org.usnewsmap.apt-recipe, the sha256 of the text of the
-# Containerfile's apt-* stages and of what else they install from: for iris runtime.lock, whose
-# .debs apt-iris installs; for qwen and surya boinc/apps/apt-ubuntu-snapshot.sh and the llama.cpp
-# image digests the stages start from (the Containerfile's LLAMA_DIGEST default, or engine.lock's
-# LLAMA_DIGEST and LLAMA_VULKAN_DIGEST). --print-recipe prints it
+# Containerfile's apt-* stages and of what else they install from: for qwen boinc/apps/apt-ubuntu-snapshot.sh and the llama.cpp
+# image digest the stages start from (the Containerfile's LLAMA_DIGEST default). --print-recipe prints it
 # (.github/workflows/tesseract-base.yml sets it). --check-label pulls each pinned base with that
 # tool and fails unless both labels match the checkout, so a base from another snapshot or with
 # other packages fails the build. The builds check the snapshot in the base's apt sources as well,
@@ -34,7 +31,7 @@ image=ghcr.io/tgoodyear/usnm-tesseract-base
 app='' tool='' lock='' only='' print_recipe=false
 
 die() { echo "apt-base.sh: $*" >&2; exit 1; }
-usage() { die "usage: scripts/ci/apt-base.sh --app native|iris|qwen|surya [--only KEY] [--check-label docker|podman] [--lock FILE] | --app native|iris|qwen|surya --print-recipe"; }
+usage() { die "usage: scripts/ci/apt-base.sh --app native|qwen [--only KEY] [--check-label docker|podman] [--lock FILE] | --app native|qwen --print-recipe"; }
 while [ $# -gt 0 ]; do
   case $1 in
     --app) [ $# -ge 2 ] || usage; app=$2; shift 2 ;;
@@ -48,9 +45,7 @@ done
 
 case $app in
   native) keys='NATIVE_BASE' distro=debian ;;
-  iris) keys='IRIS_TOOLS_BASE IRIS_BASE' distro=debian ;;
   qwen) keys='QWEN_BASE' distro=ubuntu ;;
-  surya) keys='SURYA_CUDA_BASE SURYA_VULKAN_BASE' distro=ubuntu ;;
   *) usage ;;
 esac
 if [ -n "$only" ]; then
@@ -62,25 +57,16 @@ containerfile=$dir/Containerfile
 [ -n "$lock" ] || lock=$dir/base.lock
 
 # The text of the apt-* stages, from each `FROM ... AS apt-...` line to the next FROM, without
-# comments or blank lines, then runtime.lock's hash for iris, and for qwen and surya the install
-# script's hash and the llama.cpp digests.
+# comments or blank lines, then, for qwen, the install
+# script's hash and the llama.cpp digest.
 recipe() {
   local text sum
   text=$(awk '/^FROM /{on = ($0 ~ / AS apt-[a-z-]+$/)} on && !/^#/ && NF' "$containerfile")
   [ -n "$text" ] || die "no apt-* stages in $containerfile"
-  if [ "$app" = iris ]; then
-    sum=$(sha256 < "$dir/runtime.lock")
-    text="$text"$'\n'"runtime.lock $sum"
-  fi
   if [ "$distro" = ubuntu ]; then
     local llama
     sum=$(sha256 < "$root/boinc/apps/apt-ubuntu-snapshot.sh")
-    if [ "$app" = qwen ]; then
-      llama=$(grep -E '^ARG LLAMA_DIGEST=sha256:[0-9a-f]{64}$' "$containerfile") || die "no ARG LLAMA_DIGEST=sha256:<64 hex> in $containerfile"
-    else
-      llama=$(grep -E '^LLAMA_(VULKAN_)?DIGEST=sha256:[0-9a-f]{64}$' "$dir/engine.lock") || true
-      [ "$(grep -c . <<< "$llama")" -eq 2 ] || die "$dir/engine.lock must have LLAMA_DIGEST and LLAMA_VULKAN_DIGEST"
-    fi
+    llama=$(grep -E '^ARG LLAMA_DIGEST=sha256:[0-9a-f]{64}$' "$containerfile") || die "no ARG LLAMA_DIGEST=sha256:<64 hex> in $containerfile"
     text="$text"$'\n'"apt-ubuntu-snapshot.sh $sum"$'\n'"$llama"
   fi
   printf '%s\n' "$text" | sha256

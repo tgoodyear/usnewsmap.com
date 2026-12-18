@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MeasureToggle } from "./MeasureToggle";
 import { SkewLegend } from "./SkewLegend";
-import { clearest, LANGUAGE_EXPLAINER, skewCsv, SkewLists, StateTable, type SkewRow } from "./SkewPanels";
+import { clearest, DownloadCsv, LANGUAGE_EXPLAINER, skewCsv, SkewLists, StateTable, type SkewRow } from "./SkewPanels";
 import { useListLengths } from "./ListLength";
 import { PlaceTable } from "./PlaceTable";
 import type { SkewInfo } from "../lib/skewText";
@@ -358,5 +358,31 @@ describe("Clearest differences: Show more", () => {
     fireEvent.click(tip);
     expect(tip.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByRole("note").textContent).toBe("Of its 2 papers, 2 are in German." + LANGUAGE_EXPLAINER);
+  });
+});
+
+describe("DownloadCsv", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("saves the rows as a CSV file with the name it is given", async () => {
+    let blob: Blob | undefined;
+    URL.createObjectURL = vi.fn((b: Blob) => {
+      blob = b;
+      return "blob:rates";
+    });
+    URL.revokeObjectURL = vi.fn();
+    const saved: { name: string; href: string }[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push({ name: this.download, href: this.href });
+    });
+    const rows = [row("P1", info(2, 1.5, 2.5))];
+    render(<DownloadCsv rows={rows} filename="places.csv" />);
+    fireEvent.click(screen.getByRole("button", { name: "Download CSV" }));
+    expect(saved).toEqual([{ name: "places.csv", href: "blob:rates" }]);
+    expect(blob!.type).toBe("text/csv");
+    expect(await blob!.text()).toBe(skewCsv(rows));
   });
 });

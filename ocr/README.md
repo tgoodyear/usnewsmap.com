@@ -52,24 +52,23 @@ A test in `usnm-ocr-contract` fails when the files differ from the types. A chan
 
 Moved to [`boinc/apps/`](../boinc/apps). The files define the volunteer apps. The stock BOINC server runs them; `usnm-boinc` stages, validates and collects them.
 
-| Path                                 | What                                                                                                                                                                                                                                                                                          |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Containerfile`, `job.toml`          | The worker image (Tesseract plus `usnm-boinc work`) and the docker-wrapper job file for `usnm_ocr`, `usnm_assess`, `usnm_gold` and the docker version of `usnm_quality`                                                                                                                       |
-| `daemons.xml`, `plan_class_spec.xml` | Fragments merged into a project's daemons and plan classes                                                                                                                                                                                                                                    |
-| `usnm_<app>_in`, `usnm_<app>_out`    | BOINC input and output templates for `usnm_ocr`, `usnm_assess`, `usnm_ndlocr`, `usnm_surya`, `usnm_quality`, `usnm_qwen`, `usnm_qwen_train` and `usnm_iris`, and the output template of `usnm_gold` (`usnm-boinc gold submit` writes its input template)                                      |
-| `iris/`                              | `usnm_iris`: Qwen3-VL-4B INT4 on OpenVINO for an Intel Iris Xe GPU. `bench.py` is an experiment and is not in the image. See [the pilot note](../docs/notes/2026-10-16-boinc-iris-pilot.md).                                                                                                  |
-| `ndlocr-lite/`                       | `usnm_ndlocr`: the Japanese NDLOCR-Lite app. See [docs/boinc/apps/ndlocr-lite.md](../docs/boinc/apps/ndlocr-lite.md).                                                                                                                                                                         |
-| `qwen/`                              | `usnm_qwen`: Qwen3-VL on llama.cpp; the model, llama.cpp and disk-policy locks, CPU and GPU job files and one CI measurement. See [docs/boinc/apps/quality.md](../docs/boinc/apps/quality.md).                                                                                                |
-| `surya/`                             | `usnm_surya`: Surya 2 on llama.cpp, with CPU, NVIDIA and Intel job files; `engine.lock` holds the image's pins (surya-ocr, the llama.cpp images, the weights digest) and `weights.lock` the weights. Retired on 2 November 2026. See [docs/boinc/apps/surya.md](../docs/boinc/apps/surya.md). |
-| `train/`                             | `usnm_qwen_train`: bounded LoRA transcription trials. See [the transcription note](../docs/notes/2026-10-16-boinc-transcription.md).                                                                                                                                                          |
+| Path                                 | What                                                                                                                                                                                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Containerfile`, `job.toml`          | The worker image (Tesseract plus `usnm-boinc work`) and the docker-wrapper job file for `usnm_ocr`, `usnm_assess`, `usnm_gold` and the docker version of `usnm_quality`                                                               |
+| `daemons.xml`, `plan_class_spec.xml` | Fragments merged into a project's daemons and plan classes                                                                                                                                                                            |
+| `usnm_<app>_in`, `usnm_<app>_out`    | BOINC input and output templates for `usnm_ocr`, `usnm_assess`, `usnm_ndlocr`, `usnm_surya`, `usnm_quality`, `usnm_qwen` and `usnm_iris`, and the output template of `usnm_gold` (`usnm-boinc gold submit` writes its input template) |
+| `iris/`                              | `usnm_iris` (retired): the job, result and bundle contracts the bridge image uses to read its results. See [the pilot note](../docs/notes/2026-10-16-boinc-iris-pilot.md).                                                            |
+| `ndlocr-lite/`                       | `usnm_ndlocr`: the Japanese NDLOCR-Lite app. See [docs/boinc/apps/ndlocr-lite.md](../docs/boinc/apps/ndlocr-lite.md).                                                                                                                 |
+| `qwen/`                              | `usnm_qwen`: Qwen3-VL on llama.cpp; the model, llama.cpp and disk-policy locks, CPU and GPU job files and one CI measurement. See [docs/boinc/apps/quality.md](../docs/boinc/apps/quality.md).                                        |
+| `surya/`                             | `engine.lock`: the retired `usnm_surya` image's pins, which `usnm-boinc` still compiles in. Retired on 2 November 2026.                                                                                                               |
 
 Status of each app: see the document in its row, and [docs/boinc/README.md](../docs/boinc/README.md) for the pilot as a whole.
 
 Read by:
 
-- `boinc/scripts/install.py` installs templates and job files into a project; `boinc/scripts/boinc-app-release.sh` builds the worker image and stages the files; `boinc/images/bridge/Containerfile` copies templates and the Iris and training helpers into the bridge image.
+- `boinc/scripts/install.py` installs templates and job files into a project; `boinc/scripts/boinc-app-release.sh` builds the worker image and stages the files; `boinc/images/bridge/Containerfile` copies templates and the Iris helpers into the bridge image.
 - `usnm-boinc` and `usnm-qwen-app` embed the Qwen locks, the disk policy and the benchmark template.
-- One workflow builds each image: `boinc-worker.yml`, `boinc-ndlocr-lite.yml`, `boinc-qwen.yml`, `boinc-surya.yml`, `boinc-iris.yml` and `boinc-train.yml`. Each builds without publishing on a pull request that touches what it is built from, and publishes only from a manual run on `main`. The exception is `boinc-surya.yml`: its app is retired, so it runs only by hand (see [docs/boinc/apps/surya.md](../docs/boinc/apps/surya.md#retirement-2-november-2026)).
+- One workflow builds each image: `boinc-worker.yml`, `boinc-ndlocr-lite.yml` and `boinc-qwen.yml`. Each builds without publishing on a pull request that touches what it is built from, and publishes only from a manual run on `main`.
 
 ## `bench/`
 
@@ -90,7 +89,7 @@ The page images and the raw native result archives are not tracked. They are the
 Read by:
 
 - `usnm-ocr-survey` (`bench-build`, `bench-verify`, `bench-select`, `bench-score`) builds and verifies releases from `spec.json`, `inputs.sha256` and `releases.json`, and scores outputs against a release.
-- `scripts/ocr-bench/fetch` downloads and verifies a release from the entry in `releases.json`; `scripts/ocr-bench/release-ci.sh` builds, checks and publishes them; `scripts/ocr-bench/serialset-pilot.py` works on `serialset-pilot/`; `boinc/scripts/surya-benchmark.py` reads `releases.json`.
+- `scripts/ocr-bench/fetch` downloads and verifies a release from the entry in `releases.json`; `scripts/ocr-bench/release-ci.sh` builds, checks and publishes them; `scripts/ocr-bench/serialset-pilot.py` works on `serialset-pilot/`.
 - The `ocr-bench` workflow runs on a pull request that touches this directory, `scripts/ocr-bench/` or `crates/usnm-ocr-survey/`, and publishes a release on `main` when its GitHub release does not exist yet.
 - `adapters/` and `results/` are cited by [the candidate feasibility note](../docs/notes/2026-10-18-ocr-bench-candidate-feasibility.md). The scripts that produced them are in [`scripts/archive/2026-10/`](../scripts/archive/README.md).
 

@@ -112,3 +112,54 @@ describe("send", () => {
     });
   });
 });
+
+describe("trackPageView", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  /** A fresh copy of the module, as a new page load has: its first report carries the landing page's tags. */
+  async function load(flag: string | undefined, nav: Record<string, unknown> = {}) {
+    vi.resetModules();
+    if (flag === undefined) vi.unstubAllEnvs();
+    else vi.stubEnv("VITE_PAGE_VIEWS", flag);
+    const sendBeacon = vi.fn(() => true);
+    vi.stubGlobal("navigator", { sendBeacon, ...nav });
+    window.history.replaceState(null, "", "/?utm_source=Newsletter");
+    const mod = await import("./pageview");
+    return { sendBeacon, trackPageView: mod.trackPageView };
+  }
+  const sent = (sendBeacon: ReturnType<typeof vi.fn>) =>
+    sendBeacon.mock.calls.map((c) => JSON.parse(c[1] as string) as Record<string, string>);
+
+  afterEach(() => window.history.replaceState(null, "", "/"));
+
+  it("sends nothing from a development or test build", async () => {
+    const { sendBeacon, trackPageView } = await load(undefined);
+    trackPageView("search");
+    expect(sendBeacon).not.toHaveBeenCalled();
+  });
+
+  it("reports the first page with the landing tags and later pages as internal", async () => {
+    const { sendBeacon, trackPageView } = await load("1");
+    trackPageView("search");
+    trackPageView("datasets");
+    const [first, second] = sent(sendBeacon);
+    expect(first).toMatchObject({ route: "search", utm_source: "newsletter" });
+    expect(second).toEqual({ route: "datasets", title: expect.any(String), referrer_origin: "internal" });
+  });
+
+  it("sends nothing, and does not use up the first report, when the visitor has asked not to be tracked", async () => {
+    const { sendBeacon, trackPageView } = await load("1", { doNotTrack: "1" });
+    trackPageView("search");
+    expect(sendBeacon).not.toHaveBeenCalled();
+  });
+
+  it("stays off when the flag says 0, even with no privacy signal", async () => {
+    const { sendBeacon, trackPageView } = await load("0");
+    trackPageView("search");
+    expect(sendBeacon).not.toHaveBeenCalled();
+  });
+});

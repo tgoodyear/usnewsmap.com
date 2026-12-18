@@ -447,12 +447,7 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(qwen_cpu.pids, 1024)
         self.assertFalse(qwen_cpu.use_gpu)
 
-        surya_cpu = pre.limits_from_job_toml(repo / "boinc/apps/surya/job-cpu.toml")
-        self.assertEqual(surya_cpu.memory, 12 * 1024 ** 3)
-        self.assertEqual(surya_cpu.pids, 1024)
-        self.assertFalse(surya_cpu.use_gpu)
-
-        for gpu_path in [repo / "boinc/apps/surya/job-gpu.toml", repo / "boinc/apps/qwen/job-gpu.toml"]:
+        for gpu_path in [repo / "boinc/apps/qwen/job-gpu.toml"]:
             gpu_limits = pre.limits_from_job_toml(gpu_path)
             self.assertTrue(gpu_limits.use_gpu)
             self.assertEqual(gpu_limits.pids, 1024)
@@ -553,11 +548,6 @@ class PreflightTest(unittest.TestCase):
             self.assertEqual(ocr_limits.memory, 1536 * 1024 * 1024)
             self.assertEqual(ocr_limits.pids, 64)
             self.assertFalse(ocr_limits.use_gpu)
-
-            surya_cpu = pre.limits_from_job_toml(repo / "boinc/apps/surya/job-cpu.toml")
-            self.assertEqual(surya_cpu.memory, 12 * 1024 ** 3)
-            self.assertEqual(surya_cpu.pids, 1024)
-            self.assertFalse(surya_cpu.use_gpu)
 
             qwen_gpu = pre.limits_from_job_toml(repo / "boinc/apps/qwen/job-gpu.toml")
             self.assertEqual(qwen_gpu.memory, 6 * 1024 ** 3)
@@ -774,7 +764,7 @@ class SetupTest(unittest.TestCase):
         for tomls in [[], [root / "boinc/apps/job.toml"]]:
             with self.assertRaisesRegex(setup.SetupError, "use_gpu"):
                 setup.check_gpu_profile(tomls)
-        for gpu_toml in ["boinc/apps/qwen/job-gpu.toml", "boinc/apps/train/job.toml"]:
+        for gpu_toml in ["boinc/apps/qwen/job-gpu.toml"]:
             setup.check_gpu_profile([root / "boinc/apps/job.toml", root / gpu_toml])
         with self.assertRaisesRegex(setup.SetupError, "use_gpu"):
             setup.setup("boinc-client.service", Path("/var/lib/boinc"), IMAGE, gpu=True)

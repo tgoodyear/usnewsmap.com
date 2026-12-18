@@ -1,7 +1,6 @@
 """usnm_iris v1 job/result contract: pure Python standard library, no OpenVINO.
 
-Shared by the worker inside the image (boinc/apps/iris/worker.py) and by the server's staging and
-validation, which import it without the engine. Every check raises ContractError (a ValueError).
+Shared by the server's staging and validation and by `bundle.py`; it needs no engine. Every check raises ContractError (a ValueError).
 
 Job (iris.json, exactly these keys, any JSON encoding up to MAX_JOB_BYTES; identity is semantic):
   v 1 | id sha256 hex of canonical JSON of the job without "id" (sort_keys, compact, ensure_ascii)

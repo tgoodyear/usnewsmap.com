@@ -1,7 +1,12 @@
 # OCR work queues in PostgreSQL + pgmq
 
-The OCR work queues move from Azure Storage Queues to PostgreSQL with the
-[pgmq](https://github.com/pgmq/pgmq) extension on-prem (#967). The database
+The OCR work queues moved from Azure Storage Queues to PostgreSQL with the
+[pgmq](https://github.com/pgmq/pgmq) extension on-prem (#967). Since the Azure
+exit on 19 November 2026 (#1367) these are prod's queues: the BOINC hand-off
+environment file and the batch container's `ocr-sync` settings both carry a
+`postgres://` queue URL (checked 18 December 2026), and the three queues
+exist; the priority and bulk queues held messages and the dead-letter queue
+was empty. The database
 runs in its own container, created by home-infra's
 `scripts/lab/queue-ct.sh`: PostgreSQL 17, pgmq 1.13.0, TLS 1.3, and client
 certificates only.
@@ -81,7 +86,7 @@ never through a workstation. Azure queue URLs do not add certificate mounts.
 `--what-if` checks the files without opening a connection or consuming work.
 Rust's queue client still verifies TLS, server identity and client credentials.
 
-This mount support is a prerequisite, **not an authorized backend cutover**.
+The paragraph below is the gate that applied before the cutover. This mount support was a prerequisite, **not an authorized backend cutover**.
 Existing claim-v1 records carry backend-specific message IDs/pop receipts
 without recording the backend. Do not change `QUEUE_URL` while unresolved
 Azure claims exist: finish/release would send their receipts to PostgreSQL.

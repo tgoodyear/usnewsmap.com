@@ -31,29 +31,22 @@ RUN echo "security refresh $SECURITY_REFRESH" \
  && if ! dpkg --compare-versions "$apache_version" ge "$APACHE_FLOOR"; then \
       echo "apache2 $apache_version is older than $APACHE_FLOOR" >&2; exit 1; fi
 COPY --from=bin /usnm-boinc /usr/local/bin/usnm-boinc
-# The assessment (#456): script_validator's scripts, and the #435 report's scoring scripts,
-# unchanged, for the assess-collect step.
-COPY boinc/images/bridge/usnm_assess_check boinc/images/bridge/usnm_assess_compare \
-     boinc/images/bridge/usnm_gold_check boinc/images/bridge/usnm_surya_check \
-     boinc/images/bridge/usnm_surya_compare \
+# script_validator's scripts for the live apps.
+COPY boinc/images/bridge/usnm_gold_check \
      boinc/images/bridge/usnm_quality_check boinc/images/bridge/usnm_quality_compare \
      boinc/images/bridge/usnm_qwen_check boinc/images/bridge/usnm_qwen_compare \
-     boinc/images/bridge/usnm_qwen_train_check \
      boinc/images/bridge/usnm_ndlocr_check boinc/images/bridge/usnm_ndlocr_compare \
      /usr/local/lib/usnm-boinc/
-COPY boinc/apps/train/worker.py boinc/apps/train/campaign.py boinc/apps/train/check.py \
-     /usr/local/lib/usnm-boinc/train/
 COPY boinc/apps/usnm_ndlocr_in boinc/apps/usnm_ndlocr_out /usr/local/lib/usnm-boinc/
 # OCR bundles (#1059): several usnm_ocr pages in one workunit; submit-remote installs these.
 COPY boinc/apps/usnm_ocr_bundle_in boinc/apps/usnm_ocr_bundle_out /usr/local/lib/usnm-boinc/
-COPY boinc/apps/usnm_qwen_train_in boinc/apps/usnm_qwen_train_out /usr/local/lib/usnm-boinc/
 COPY boinc/apps/usnm_iris_in boinc/apps/usnm_iris_out boinc/apps/usnm_iris_bundle_in boinc/apps/usnm_iris_bundle_out boinc/images/bridge/usnm_iris_check /usr/local/lib/usnm-boinc/
 COPY boinc/apps/iris/contract.py boinc/apps/iris/bundle.py boinc/scripts/iris-campaign.py boinc/scripts/iris-bundle-campaign.py boinc/scripts/iris-check.py boinc/scripts/acceptance_server.py /usr/local/lib/usnm-boinc/iris/
 RUN mv /usr/local/lib/usnm-boinc/iris/iris-check.py /usr/local/lib/usnm-boinc/iris/check.py \
  && chmod 0755 /usr/local/lib/usnm-boinc/usnm_iris_check \
  && python3 /usr/local/lib/usnm-boinc/iris/iris-campaign.py --help >/dev/null \
  && python3 /usr/local/lib/usnm-boinc/iris/iris-bundle-campaign.py --help >/dev/null
-RUN chmod 0755 /usr/local/lib/usnm-boinc/usnm_qwen_train_check
+# The #435 report's scoring scripts, for the assess-collect step.
 COPY docs/reports/2026-10-jp2-vs-jpeg-ocr/score.py docs/reports/2026-10-jp2-vs-jpeg-ocr/aggregate.py \
      /usr/local/lib/usnm-boinc/assess/
 # The gold-bundle step (docs/boinc/server/gold-check.md#build-the-gold-bundle): gold.py with Pillow and bsdtar
