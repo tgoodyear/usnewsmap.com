@@ -108,7 +108,7 @@ The fail-closed behaviour of the controller, the archive and the feeder is uncha
 
 The 7-day p50 is 62 s and the p90 552 s, but both mostly describe the days before the 16 Nov change to 150-page refills and a dispatch-journal count near 9,000, which made every tick list and push far more; they are not what a tick takes now. The baseline is therefore the 18 Nov median, 660 s, not the 7-day one. Over the 36 hours to 02:20 UTC on 19 Nov, the p50 of the trailing hour exceeded 1,320 s in 15% of evaluations, never for more than 40 minutes at a stretch with two ticks or more, so it would not have fired: the old p90 rule (630 s) was over its limit in 52 of the 140 hours with ticks in the last seven days. Ticks lengthened as the journals grew (4,279 dispatch journals at 4:46 UTC on 17 Nov, 9,231 at 00:35 UTC on 19 Nov, while the daily p50 went from 309 s to 998 s), so when the held-page archive keeps `dispatch_journals` low the p50 should fall back well under the baseline; re-derive the constant from the same journal read then, and lower it. `controller_tick`'s slow limit (15 minutes) no longer makes a finished tick a failure: a tick that takes 40 minutes and succeeds is `tick_trend`'s concern only.
 
-**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`), `source:controller` (`controller_tick`, `main_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
+**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`, `server_root_disk`), `source:controller` (`controller_tick`, `main_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
 
 **Rotation window (#1687).** A planned plan rotation onto a new app version stops the controller and leaves the queue empty for a while. `feed_status.py --rotation-start --state-dir DIR --minutes N --reason TEXT` (N at most 240) writes `rotation.json` in the evaluator's state directory. Until it ends, `cpu_shortage`, `usnm_ocr_no_work` and, when it is on, `main_timer_stopped` stay pending (the check carries `rotation_until`) and fire at its end if still true, and a missing controller tick doesn't count towards `collection`. The controller's checks stay unknown but carry `excused`, and the alert sends no row for them, even while another source's outage fires `collection`. Every other check, and a controller tick that fails, fires as usual. `--rotation-end --state-dir DIR` closes it early; an expired or malformed file is ignored. The order a rotation follows is in [boinc-ocr-bundles.md](../apps/ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version).
 
@@ -225,6 +225,29 @@ To turn it on, in this order:
 3. Add `--timer-state` to the controller source's `SOURCE_ARGS` and check that `controller.json` has `timer_active`.
 4. Set `"main_timer_stopped": true` in the evaluator config. That resets the durations once.
 
+#### Server root disk
+
+On 16 Dec 2026 a controller tick failed in submit because the BOINC server's root filesystem was full (#2508). No check watched its free space.
+
+With `--root-disk PATH` (use `/`), the server source adds `root_disk`: the bytes `statvfs` reports as available to an unprivileged writer on the filesystem that holds the path, and that filesystem's size (`root_disk` in `feed_collect.py`, which reads and changes nothing). The source runs on the BOINC host, so the path is a host path. A path that can't be measured is reported as `unknown` with reason `disk_unreadable` and leaves the rest of the server source intact.
+
+With `"server_root_disk": true` in the evaluator config it becomes a check:
+
+- It is healthy while at least the floor is free.
+- It fires at once, with reason `root_disk_low`, when less than the floor is free. There is no hold, because space does not come back without someone freeing it.
+- It is unknown with `disk_unreadable` or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
+
+The floor is `server_root_disk_min_free_gb` in the evaluator config, in GB of 1024³ bytes (default 50; a whole number from 1 to 1000000). 50 GB is the free space at which the Qwen feed already holds its shipments (`--min-free-gb` in `qwen_feed.py`), so the alert and that hold start at the same level. Raise it if the alert should leave more time: the hand-off `jobs` directory had grown by about 10 GB a day before the incident (541 GB in 52 days). `collect()` passes the floor to the evaluator as `server_root_disk_limits`, and `ROOT_DISK_MIN_FREE_BYTES` in `feed_status.py` is the default.
+
+`free_gb` and `threshold_gb` ride on the check, and `feed-health.prom` carries `boinc_feed_free_gb{check="server_root_disk"}`. The check measures one filesystem. A hand-off root or archive on another mount needs its own path and is not covered.
+
+To turn it on, in this order:
+
+1. Deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`).
+2. Update the feed monitor's scripts on the server source's host and on the evaluator's host.
+3. Add `--root-disk /` to the server source's `SOURCE_ARGS` and check that `server.json` has `root_disk` with status `ok`.
+4. Set `"server_root_disk": true` in the evaluator config, with `server_root_disk_min_free_gb` if 50 is not the floor wanted. That resets the durations once.
+
 ### Outputs
 
 `feed-health.prom` has one-hot `boinc_feed_check{check,state}` gauges (`healthy`, `pending`, `firing`, `unknown`), their durations and `boinc_feed_observed_at_seconds`. The dashboard reads `feed-health.json` through `USNM_OCRDASH_FEED_HEALTH`, shows the checks under **BOINC feed / stale data**, includes them in `/api/view.json`, and treats evidence older than 180 s as unknown.
@@ -249,6 +272,7 @@ SOURCE_ARGS="server --project [host-project-path] --window-env /etc/usnm-boinc/q
 # Optional feeder allocation check (#1462), after a server image that ships the guard:
 # append --feeder-guard /usr/local/lib/usnm-boinc/feeder-slot-guard.py to the server SOURCE_ARGS.
 PUSH_URL="http://[existing-dashboard]/api/feed-source/server"
+# Optional root filesystem check (#2508): append --root-disk / to the server SOURCE_ARGS; see "Server root disk".
 # controller: SOURCE_ARGS="controller --unit usnm-boinc-priority-controller@main.service --maintenance-unit usnm-boinc-held-archive.service --archive-runs"
 # (--unit is the live plan's own unit, #1690; a host still on the shared service names usnm-boinc-priority-controller.service.)
 # (--maintenance-unit, #835: the daily held-page archive pauses the controller; its failures fire `controller_tick` only when the controller then has no good tick for 30 minutes.)

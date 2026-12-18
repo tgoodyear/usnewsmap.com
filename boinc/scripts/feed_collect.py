@@ -60,6 +60,12 @@ HANDOFF_R2_TIMER = "usnm-handoff-r2-copy.timer"
 # "handoff_r2_interval_s" setting names that interval; its thresholds are multiples of it.
 HANDOFF_R2_INTERVAL_S = 1800
 HANDOFF_R2_STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+# The server's root filesystem (#2508): the space left on the filesystem that holds --root-disk,
+# from statvfs. "unknown" is a path that can't be measured.
+ROOT_DISK_STATUSES = ("ok", "unknown")
+# The evaluator's "server_root_disk_min_free_gb" setting: the check fires under this much free.
+# 50 GB is the floor the Qwen feed already holds shipments at (qwen_feed.py --min-free-gb).
+ROOT_DISK_MIN_FREE_GB = 50
 GUARD_UNAVAILABLE = {"status": "unknown", "reason": "guard_unavailable", "app_ids": []}
 # The plan policy against the newest native cohort journal (#1715): native-qwen-cohort.php writes a
 # record to <project>/ops-issue-559/native-cohort before each policy change, with the classes the
@@ -684,6 +690,16 @@ def valid(document, now, kind):
                 raise ValueError("invalid handoff R2 copy")
             if copy["finished_at"] is not None and natural(copy["finished_at"]) > now:
                 raise ValueError("handoff R2 copy from the future")
+        if "root_disk" in document:
+            disk = document["root_disk"]
+            if (not isinstance(disk, dict) or set(disk) != {"status", "reason", "free_bytes", "total_bytes"}
+                    or disk["status"] not in ROOT_DISK_STATUSES
+                    or not isinstance(disk["reason"], str) or not NAME.fullmatch(disk["reason"])
+                    or (disk["free_bytes"] is None) != (disk["status"] == "unknown")
+                    or (disk["total_bytes"] is None) != (disk["status"] == "unknown")):
+                raise ValueError("invalid root disk")
+            if disk["status"] == "ok" and not 0 <= natural(disk["free_bytes"]) <= natural(disk["total_bytes"]):
+                raise ValueError("root disk free space over its size")
         if "general_admission" in document:
             record = document["general_admission"]
             if (not isinstance(record, dict) or set(record) != {"status", "reason", "plan_classes"}
@@ -1034,9 +1050,23 @@ def handoff_r2_copy(status_file, timer=None):
     return {"status": line["result"], "reason": "copy_" + line["result"], "finished_at": finished}
 
 
+def root_disk(path):
+    """The server's root filesystem (#2508): what statvfs says is left for an unprivileged writer
+    on the filesystem that holds `path`, and that filesystem's size. Read-only, and never fails
+    the server source: a path that can't be measured is "unknown" with a fixed reason."""
+    try:
+        usage = os.statvfs(path)
+        free, total = usage.f_bavail * usage.f_frsize, usage.f_blocks * usage.f_frsize
+        if not 0 <= free <= total <= 2**53:
+            raise ValueError("free space outside the valid range")
+    except (OSError, ValueError):
+        return {"status": "unknown", "reason": "disk_unreadable", "free_bytes": None, "total_bytes": None}
+    return {"status": "ok", "reason": "measured", "free_bytes": free, "total_bytes": total}
+
+
 def server(project, env_file, container=None, container_project="/project/usnmocr", feeder_guard=None,
            cohort_unit=None, cohort_timer=None, handoff_r2_status=None, handoff_r2_timer_unit=None,
-           admission_journal=False):
+           admission_journal=False, root_disk_path=None):
     # PHP validates config in its own namespace; only inventory crosses the container boundary.
     # Each stage's failure is its own fixed code (SERVER_FAILURES), so a failing minute says where.
     with stage("policy_unreadable"):
@@ -1081,6 +1111,8 @@ def server(project, env_file, container=None, container_project="/project/usnmoc
         data["cohort"] = cohort(cohort_unit, cohort_timer or cohort_unit.rsplit(".", 1)[0] + ".timer")
     if handoff_r2_status:
         data["handoff_r2_copy"] = handoff_r2_copy(handoff_r2_status, handoff_r2_timer_unit)
+    if root_disk_path:
+        data["root_disk"] = root_disk(root_disk_path)
     return data
 
 
@@ -2548,6 +2580,14 @@ def collect(config):
     timer_check = config.get("main_timer_stopped", False)
     if type(timer_check) is not bool:
         raise ValueError("main_timer_stopped must be true or false")
+    # Opt-in (#2508): free space on the server's root filesystem, from the server source's
+    # root_disk record (--root-disk). Set it only once the dashboard accepts the check.
+    disk_check = config.get("server_root_disk", False)
+    if type(disk_check) is not bool:
+        raise ValueError("server_root_disk must be true or false")
+    min_free_gb = config.get("server_root_disk_min_free_gb", ROOT_DISK_MIN_FREE_GB)
+    if type(min_free_gb) is not int or not 1 <= min_free_gb <= 1000000:
+        raise ValueError("server_root_disk_min_free_gb must be a number of GB from 1 to 1000000")
     interval = config.get("handoff_r2_interval_s", HANDOFF_R2_INTERVAL_S)
     if type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError("handoff_r2_interval_s must be a number of seconds from 60 to 86400")
@@ -2709,6 +2749,11 @@ def collect(config):
         facts["handoff_r2_copy"] = documents.get("server", {}).get(
             "handoff_r2_copy", {"status": "unknown", "reason": reason, "finished_at": None})
         facts["handoff_r2_limits"] = {"max_age_s": 4 * interval, "failed_hold_s": interval * 3 // 2}
+    if disk_check:
+        reason = "not_reported" if "server" in documents else "server_unavailable"
+        facts["server_root_disk"] = documents.get("server", {}).get(
+            "root_disk", {"status": "unknown", "reason": reason, "free_bytes": None, "total_bytes": None})
+        facts["server_root_disk_limits"] = {"min_free_bytes": min_free_gb * 1024**3}
     if timer_check:
         # The timer's state comes with a tick or with the no-recent-tick envelope a stopped timer
         # leaves. Unsent counts every usnm_ocr result the server source lists as not yet sent.
@@ -2782,6 +2827,8 @@ def main(argv=None):
                    "/var/lib/usnm-handoff-r2/status.json), read-only and reported as handoff_r2_copy")
     p.add_argument("--handoff-r2-timer", default=HANDOFF_R2_TIMER, help="The copy's timer unit (default "
                    "%(default)s); a copy whose timer is not installed or not on is reported as off")
+    p.add_argument("--root-disk", type=Path, help="A path on the server's root filesystem (such as /), "
+                   "read-only (statvfs) and reported as root_disk for the optional server_root_disk check")
     p = sub.add_parser("client")
     p.add_argument("--data-dir", type=Path, required=True)
     p.add_argument("--port", type=int, default=31416)
@@ -2829,7 +2876,8 @@ def main(argv=None):
                                  args.feeder_guard, args.cohort_unit,
                                  handoff_r2_status=args.handoff_r2_status,
                                  handoff_r2_timer_unit=args.handoff_r2_timer,
-                                 admission_journal=args.admission_journal))
+                                 admission_journal=args.admission_journal,
+                                 root_disk_path=args.root_disk))
         elif args.source == "client":
             session = args.output.with_name(args.output.stem + ".session.json")
             client_deadline = time.monotonic() + CLIENT_BUDGET_S

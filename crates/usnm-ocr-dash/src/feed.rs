@@ -15,10 +15,10 @@ const CHECKS: [&str; 7] = [
     "controller_tick",
     "collection",
 ];
-/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, and the BOINC database's backups and replica): each appears
+/// Opt-in checks (#1462, #1698, #1715, #1898, #2118, #2508, and the BOINC database's backups and replica): each appears
 /// at most once, and no other code is accepted. Deploy a dashboard that knows a code before an
 /// evaluator config turns it on.
-const OPTIONAL_CHECKS: [&str; 12] = [
+const OPTIONAL_CHECKS: [&str; 13] = [
     "feeder_allocation",
     "general_admission",
     "controller_cap",
@@ -31,6 +31,7 @@ const OPTIONAL_CHECKS: [&str; 12] = [
     "db_drill",
     "handoff_r2_copy",
     "main_timer_stopped",
+    "server_root_disk",
 ];
 const MAX_BYTES: u64 = 65536;
 /// feed_collect's own-client limit: a shortage check can't exclude more hosts than that.
@@ -137,6 +138,10 @@ pub struct Check {
     pub p50_s: Option<f64>,
     pub threshold_p50_s: Option<f64>,
     pub ownership_conflicts: Option<u64>,
+    /// server_root_disk (#2508): GB free on the server's root filesystem, and the floor it
+    /// fires under.
+    pub free_gb: Option<f64>,
+    pub threshold_gb: Option<f64>,
     /// The source an unknown check waits on, such as "source:server".
     pub cause: Option<String>,
     /// cpu_shortage and gpu_shortage (#1698): own hosts left out because their running tasks
@@ -442,6 +447,24 @@ mod tests {
         let copy = view.checks.last().unwrap();
         assert_eq!(copy.reason.as_deref(), Some("copy_stale"));
         assert_eq!(copy.seconds, Some(9000.0));
+        value["checks"].as_array_mut().unwrap().push(check);
+        assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
+    }
+
+    #[test]
+    fn the_server_root_disk_check_is_accepted_once() {
+        let now = Utc::now();
+        let mut value = document(now.timestamp());
+        let check = json!({
+            "code": "server_root_disk", "state": "firing", "duration_s": 0, "threshold_s": 0,
+            "reason": "root_disk_low", "free_gb": 12.3, "threshold_gb": 50.0
+        });
+        value["checks"].as_array_mut().unwrap().push(check.clone());
+        let view = parse(&serde_json::to_vec(&value).unwrap(), now).unwrap();
+        assert_eq!(view.checks.len(), CHECKS.len() + 1);
+        let disk = view.checks.last().unwrap();
+        assert_eq!(disk.reason.as_deref(), Some("root_disk_low"));
+        assert_eq!((disk.free_gb, disk.threshold_gb), (Some(12.3), Some(50.0)));
         value["checks"].as_array_mut().unwrap().push(check);
         assert!(parse(&serde_json::to_vec(&value).unwrap(), now).is_err());
     }

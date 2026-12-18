@@ -1784,7 +1784,8 @@ class CollectionTests(unittest.TestCase):
                         str(Path(folder) / "server.json"), "--handoff-r2-status", str(status)])
             self.assertEqual(server.call_args.kwargs, {"handoff_r2_status": status,
                                                        "handoff_r2_timer_unit": C.HANDOFF_R2_TIMER,
-                                                       "admission_journal": False})
+                                                       "admission_journal": False,
+                                                       "root_disk_path": None})
 
     def test_handoff_r2_copy_follows_the_timer_before_the_status_file(self):
         line = ('{"event":"boinc_handoff_r2_copy","result":"%s","rclone_exit":%d,'
@@ -1825,6 +1826,64 @@ class CollectionTests(unittest.TestCase):
                                  {"status": "unknown", "reason": "timer_unreadable", "finished_at": None})
             with patch.object(C, "run", return_value=b"LoadState=error\n"):
                 self.assertEqual(C.handoff_r2_copy(status, C.HANDOFF_R2_TIMER)["reason"], "timer_unreadable")
+
+    def test_the_root_disk_record_is_what_statvfs_reports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            usage = os.statvfs(folder)
+            record = C.root_disk(Path(folder))
+            self.assertEqual((record["status"], record["reason"], record["total_bytes"]),
+                             ("ok", "measured", usage.f_blocks * usage.f_frsize))
+            self.assertTrue(0 <= record["free_bytes"] <= record["total_bytes"])
+            fake = os.statvfs_result((4096, 4096, 1000, 400, 300, 0, 0, 0, 0, 255))
+            with patch.object(C.os, "statvfs", return_value=fake):
+                self.assertEqual(C.root_disk(Path(folder)), {"status": "ok", "reason": "measured",
+                                                             "free_bytes": 300 * 4096, "total_bytes": 1000 * 4096})
+            unknown = {"status": "unknown", "reason": "disk_unreadable", "free_bytes": None, "total_bytes": None}
+            self.assertEqual(C.root_disk(Path(folder) / "missing"), unknown)
+            with patch.object(C.os, "statvfs", side_effect=PermissionError):
+                self.assertEqual(C.root_disk(Path(folder)), unknown)
+            # The server source reports it only when asked to, and passes the path through.
+            with patch.object(C, "server", return_value={}) as server, patch.object(C, "fresh"):
+                C.main(["server", "--project", folder, "--window-env", folder, "--output",
+                        str(Path(folder) / "server.json"), "--root-disk", "/"])
+            self.assertEqual(server.call_args.kwargs["root_disk_path"], Path("/"))
+
+    def test_server_root_disk_is_opt_in_and_invalid_records_fail_the_server_source(self):
+        docs = self.documents()
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"server_root_disk": True}
+        gb = 1024**3
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("server_root_disk", C.collect(config))
+            self.assertNotIn("server_root_disk_limits", C.collect(config))
+            facts = C.collect(watched)
+            self.assertEqual(facts["server_root_disk"], {"status": "unknown", "reason": "not_reported",
+                                                         "free_bytes": None, "total_bytes": None})
+            self.assertEqual(facts["server_root_disk_limits"], {"min_free_bytes": 50 * gb})
+            self.assertEqual(C.collect(watched | {"server_root_disk_min_free_gb": 120})["server_root_disk_limits"],
+                             {"min_free_bytes": 120 * gb})
+            record = {"status": "ok", "reason": "measured", "free_bytes": 80 * gb, "total_bytes": 900 * gb}
+            for good in (record, record | {"free_bytes": 0}, record | {"free_bytes": 900 * gb},
+                         {"status": "unknown", "reason": "disk_unreadable", "free_bytes": None, "total_bytes": None}):
+                docs["/server"]["root_disk"] = good
+                self.assertEqual(C.collect(watched)["server_root_disk"], good)
+                self.assertNotIn("server_root_disk", C.collect(config))
+            for bad in (record | {"status": "fine"}, record | {"reason": "a b"}, record | {"free_bytes": None},
+                        record | {"total_bytes": None}, record | {"free_bytes": -1}, record | {"free_bytes": "1"},
+                        record | {"free_bytes": 1.5}, record | {"free_bytes": 900 * gb + 1}, record | {"extra": 1},
+                        record | {"status": "unknown"}, "ok"):
+                with self.subTest(bad=bad):
+                    docs["/server"]["root_disk"] = bad
+                    facts = C.collect(watched)
+                    self.assertIn("server", facts["errors"])
+                    self.assertEqual(facts["server_root_disk"]["reason"], "server_unavailable")
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"server_root_disk": value})
+            for value in (0, 1000001, "50", 50.0, True, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"server_root_disk_min_free_gb": value})
 
     def test_the_handoff_r2_interval_sets_the_alert_limits(self):
         docs = self.documents()
