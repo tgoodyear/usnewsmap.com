@@ -806,7 +806,7 @@ Node 2's GPUs aren't known. Before Turing, vLLM and mistral.rs prebuilds are out
 ## 13.13 Open questions
 
 - **Licences.** Nothing checked so far is undecided (§13.7.2). The credits page tiers 1 and 2 require is `/credits` (#372); `engines.toml` and the shared gate are implemented (§13.11 step 7, #371).
-- **wordfreq's data** is CC BY-SA 4.0 plus the Google Books Ngram terms. Exported lists keep that licence, with a README naming wordfreq 3.1.1 and its sources, and the crate's licence metadata notes the data files (12 Step 4), as for `crates/usnm-core/data/english-words.txt.zst` and `english-shared-words.txt` on main. The export follows `scripts/data/build-english-words.py`; the port carries `ocr/ja-ocr/wordlists/haw.txt` (CC0) and `yi.txt` (CC BY-SA 4.0) with their licences.
+- **wordfreq's data** is CC BY-SA 4.0 plus the Google Books Ngram terms. Exported lists keep that licence, with a README naming wordfreq 3.1.1 and its sources, and the crate's licence metadata notes the data files (12 Step 4), as for `crates/usnm-core/data/english-words.txt.zst` and `english-shared-words.txt.zst` on main. The export follows `scripts/data/build-english-words.py`; the port carries `ocr/ja-ocr/wordlists/haw.txt` (CC0) and `yi.txt` (CC BY-SA 4.0) with their licences.
 - **Tesseract profiles:** whether `deu_latf+deu` or another profile wins on German pages.
 - **Node 2's GPUs**, which decide the model server and the vision-language candidates.
 - Closed with the worker (#966): the spike, the registry token exchange with an Arc identity, `podman --remote` without a home, and instance counts on node 1.

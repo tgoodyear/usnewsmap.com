@@ -1,6 +1,6 @@
 # Reports
 
-One directory per report, named `<year>-<month>-<topic>`. A report is `report.md` (or `README.md`), the scripts that built it, and its figures. Its data (CSV, JSON, JSONL, parquet, archives, PDFs) is published as a GitHub release asset and fetched back into place when someone needs it. The source-rights notice and inventory remain in the tree.
+One directory per report, named `<year>-<month>-<topic>`. A report is `report.md` (or `README.md`), the scripts that built it, and its figures. One report, `2026-10-29-beyond-words-baseline.md`, is a single file; its evaluator lives in `scripts/pictures/`. Its data (CSV, JSON, JSONL, parquet, archives, PDFs) is published as a GitHub release asset and fetched back into place when someone needs it. The source-rights notice and inventory remain in the tree.
 
 | Report                                                                  | What it is                                                                                                                                                 |
 | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
