@@ -78,10 +78,24 @@ if [ -n "$QUEUE$OCR_OUT$QUARANTINE" ]; then
     die "--queue: no password in the URL; the queue takes client certificates only"
   [[ $QUEUE =~ ^postgres(ql)?://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9_]+\?[A-Za-z0-9._/=\&-]+$ ]] ||
     die "--queue: expected postgres://<host>/<database>?user=<role>&sslcert=<file>&sslkey=<file>&sslrootcert=<file>"
-  query="&${QUEUE#*\?}&"
+  # Only what usnm_store::pgmq's parser takes, so a URL this script writes opens: each of
+  # the four parameters once, and sslmode, if given, only as verify-full.
+  seen=" "
+  IFS='&' read -r -a params <<< "${QUEUE#*\?}"
+  for param in "${params[@]}"; do
+    k=${param%%=*} v=${param#*=}
+    [[ $param == *=* && -n $v ]] || die "--queue: \"$param\" isn't name=value"
+    [[ $seen != *" $k "* ]] || die "--queue: $k= is given twice"
+    seen+="$k "
+    case $k in
+      user) ;;
+      sslcert | sslkey | sslrootcert) [[ $v == /* ]] || die "--queue: $k= is an absolute file as the container sees it" ;;
+      sslmode) [ "$v" = verify-full ] || die "--queue: sslmode= can only be verify-full" ;;
+      *) die "--queue: unsupported parameter $k=; the queue client takes user, sslcert, sslkey, sslrootcert and sslmode=verify-full" ;;
+    esac
+  done
   for k in user sslcert sslkey sslrootcert; do
-    [[ $query =~ \&$k=([^\&]+)\& ]] || die "--queue: no $k= in the URL"
-    [ "$k" = user ] || [[ ${BASH_REMATCH[1]} == /* ]] || die "--queue: $k= is an absolute file as the container sees it"
+    [[ $seen == *" $k "* ]] || die "--queue: no $k= in the URL"
   done
 fi
 cd "$(dirname "$0")/../.."

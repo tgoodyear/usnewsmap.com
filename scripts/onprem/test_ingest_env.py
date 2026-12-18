@@ -159,10 +159,22 @@ class IngestEnv(unittest.TestCase):
             QUEUE.replace("sslcert=/etc", "sslcert=etc"),
             QUEUE + " x",
             QUEUE + "'",
+            # What usnm_store::pgmq's parser refuses: a weaker TLS mode, a parameter it
+            # doesn't know, a parameter given twice, one with no value.
+            QUEUE + "&sslmode=disable",
+            QUEUE + "&sslmode=require",
+            QUEUE + "&connect_timeout=10",
+            QUEUE + "&user=other",
+            QUEUE + "&sslkey=/etc/usnm/queue/other.key",
+            QUEUE + "&sslmode=verify-full&sslmode=verify-full",
+            QUEUE + "&sslmode",
+            QUEUE + "&sslmode=",
+            QUEUE + "&",
         ):
             self.assertIn("--queue", self.refused("--queue", url, *LOCAL[2:]), url)
-        port = QUEUE.replace("queue.example/", "queue.example:5432/")
-        self.assertEqual(self.written("--queue", port, *LOCAL[2:])["USNM_OCR_QUEUE_URL"], port)
+        for url in (QUEUE.replace("queue.example/", "queue.example:5432/"), QUEUE + "&sslmode=verify-full",
+                    QUEUE.replace("postgres://", "postgresql://")):
+            self.assertEqual(self.written("--queue", url, *LOCAL[2:])["USNM_OCR_QUEUE_URL"], url)
 
 
 if __name__ == "__main__":
