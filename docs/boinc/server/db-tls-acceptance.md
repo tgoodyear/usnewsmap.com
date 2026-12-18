@@ -471,9 +471,8 @@ which includes that endpoint and the reconciled metrics. Existing main bundle an
 upload limits, linear-space alignment and single-threaded execution are unchanged. Thus the override cannot
 silently strand production on the old additive image after a rebuild.
 
-The existing production bridge default is `BRIDGE_STEP=iris-bundle-collect`,
-`IRIS_CAMPAIGN=overproof-100-v12`; root Bicep preserves these values and the actual
-200-GiB project-share quota. Signed app-version and worker pins are not changed.
+The bridge job has no default step environment (the retired Iris collect default was
+removed); root Bicep preserves the actual 200-GiB project-share quota. Signed app-version and worker pins are not changed.
 The independently operated quality job is **not managed by this root stack**.
 Its observed configuration is 2 CPU / 4 GiB, 86400-second timeout, zero retries,
 manual parallelism/completion count 1, live lifecycle bridge image, and the
@@ -495,7 +494,7 @@ production or mistake an image rollout for migration of copied files.
 
 Normal provisioning registers applications with an execution-only override of the
 complete bridge template, protected by the existing per-job start lease. Only that
-execution receives `BRIDGE_STEP=register-apps`; persisted Iris defaults, secret
+execution receives `BRIDGE_STEP=register-apps`; persisted secret
 references, resources, and project mounts remain unchanged. Legacy quality results
 that lack the added image measurements export null, not fabricated numeric zero.
 

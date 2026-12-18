@@ -127,14 +127,6 @@
 #                               [QWEN_DOC_IDS=legacy|sample] as for qwen-benchmark-stage
 #   BRIDGE_STEP=qwen-benchmark-collect QWEN_SPOOL=<canonical assimilator directory>
 #                               writes coverage and CER/WER to <campaign>/out
-#   BRIDGE_STEP=iris-bundle-stage IRIS_CAMPAIGN=<name> IRIS_WORKER_IMAGE=<public digest>
-#                               IRIS_ARCHIVE_URL=<release tar> IRIS_ARCHIVE_SHA256=<hex>
-#                               [IRIS_SUBSET=legacy/overproof-en-100] [IRIS_BUNDLE_SIZE=16]
-#                               bundles the benchmark subset for host 9 (usnm_iris 1.1); no database
-#   BRIDGE_STEP=iris-bundle-submit IRIS_CAMPAIGN=<name>   [IRIS_APPLY=1] (else a dry run)
-#   BRIDGE_STEP=iris-bundle-collect IRIS_CAMPAIGN=<name>  per-crop CER and drift from 1.0 results
-#   BRIDGE_STEP=iris-bundle-cancel IRIS_CAMPAIGN=<name>   [IRIS_APPLY=1] cancels the workunits of a
-#                               batch-105 campaign, which the scheduler can never send (dry run without)
 #
 # The remote hand-off (#469, docs/boinc/server/scan-cache-handoff.md#one-page-from-the-scan-cache), through the
 # hand-off container HANDOFF_URL=https://<account>.blob.core.windows.net/boinc-handoff, read
@@ -411,11 +403,6 @@ qwen_doc_ids_args() {
     *) fail "QWEN_DOC_IDS must be legacy or sample" ;;
   esac
 }
-IRIS=""
-if [[ "$step" == iris-bundle-* ]]; then
-  [[ "${IRIS_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "IRIS_CAMPAIGN must be 1-41 of [a-z0-9-]"
-  IRIS="$SHARE_DIR/iris-bundle/$IRIS_CAMPAIGN"
-fi
 GOLD=""
 if [[ "$step" == gold-* ]]; then
   [[ "${GOLD_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "GOLD_CAMPAIGN must be 1-41 of [a-z0-9-]"
@@ -425,18 +412,6 @@ assess_mode() {
   case "${ASSESS_MODE:-}" in ocr|crash) ;; *) fail "ASSESS_MODE must be ocr or crash" ;; esac
 }
 case "$step" in
-  iris-bundle-stage)
-    # No database or secrets: downloads the pinned public benchmark release and writes the share.
-    [[ "${IRIS_SUBSET:-legacy/overproof-en-100}" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "bad IRIS_SUBSET"
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" stage --out "$IRIS" \
-      --archive-url "${IRIS_ARCHIVE_URL:?set IRIS_ARCHIVE_URL}" \
-      --archive-sha256 "${IRIS_ARCHIVE_SHA256:?set IRIS_ARCHIVE_SHA256}" \
-      --subset "${IRIS_SUBSET:-legacy/overproof-en-100}" \
-      --worker-image "${IRIS_WORKER_IMAGE:?set IRIS_WORKER_IMAGE}" \
-      --bundle-size "${IRIS_BUNDLE_SIZE:-16}" ;;
-  iris-bundle-collect)
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" collect --root "$IRIS" --seen "$PROJ/iris/seen" \
-      --v1-seen "$PROJ/iris/seen" ;;
   assess-stage)
     # No database or secrets: this step only reads the scan archive and LoC and writes the share.
     assess_mode
@@ -686,7 +661,7 @@ if [ "$step" != assess-submit ] && [ "$step" != gold-submit ] && [ "$step" != su
   [ "$step" != quality-submit ] && [ "$step" != qwen-submit ] &&
   [ "$step" != register-apps ] && [ "$step" != work-volume ] && [ "$step" != batch-inventory ] &&
   [ "$step" != wu-terminal ] && [ "$step" != host-eligibility ] && [ "$step" != app-version-outcomes ] &&
-  [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] && [ "$step" != iris-bundle-submit ] && [ "$step" != iris-bundle-cancel ] &&
+  [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] &&
   [ "$step" != native-spot ] && [ "$step" != container-spot ]; then
   : "${JOB_ID:?set JOB_ID}" "${HANDOFF_DIR:?}"
   [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]+$ ]] || fail "JOB_ID has characters outside [A-Za-z0-9_-]"
@@ -959,25 +934,6 @@ set_fail_for_good() {
   [ "$rows" = 1 ] || fail "workunit $wu was created but does not have max_error_results 0 (found $rows rows)"
 }
 case "$step" in
-  iris-bundle-cancel)
-    apply=()
-    [ "${IRIS_APPLY:-}" = 1 ] && apply=(--apply)
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" cancel-stranded --root "$IRIS" --project "$PROJ" \
-      ${apply[@]+"${apply[@]}"} ;;
-  iris-bundle-submit)
-    for template in usnm_iris_bundle_in usnm_iris_bundle_out; do
-      cp "$TEMPLATES/$template" "$PROJ/templates/$template"
-      chmod 0664 "$PROJ/templates/$template"
-    done
-    apply=()
-    [ "${IRIS_APPLY:-}" = 1 ] && apply=(--apply)
-    stamp="$(mktemp)"
-    rc=0
-    python3 "$TEMPLATES/iris/iris-bundle-campaign.py" submit --root "$IRIS" --project "$PROJ" \
-      ${apply[@]+"${apply[@]}"} || rc=$?
-    share_readable "$stamp" "$PROJ/download" "$PROJ/templates" "$PROJ/iris"
-    rm -f "$stamp"
-    exit "$rc" ;;
   assess-submit)
     assess_mode
     stamp="$(mktemp)"
@@ -1206,5 +1162,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, iris-bundle-stage, iris-bundle-submit, iris-bundle-cancel or iris-bundle-collect" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc or native-spot" ;;
 esac

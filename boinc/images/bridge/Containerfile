@@ -40,12 +40,6 @@ COPY boinc/images/bridge/usnm_gold_check \
 COPY boinc/apps/usnm_ndlocr_in boinc/apps/usnm_ndlocr_out /usr/local/lib/usnm-boinc/
 # OCR bundles (#1059): several usnm_ocr pages in one workunit; submit-remote installs these.
 COPY boinc/apps/usnm_ocr_bundle_in boinc/apps/usnm_ocr_bundle_out /usr/local/lib/usnm-boinc/
-COPY boinc/apps/usnm_iris_in boinc/apps/usnm_iris_out boinc/apps/usnm_iris_bundle_in boinc/apps/usnm_iris_bundle_out boinc/images/bridge/usnm_iris_check /usr/local/lib/usnm-boinc/
-COPY boinc/apps/iris/contract.py boinc/apps/iris/bundle.py boinc/scripts/iris-campaign.py boinc/scripts/iris-bundle-campaign.py boinc/scripts/iris-check.py boinc/scripts/acceptance_server.py /usr/local/lib/usnm-boinc/iris/
-RUN mv /usr/local/lib/usnm-boinc/iris/iris-check.py /usr/local/lib/usnm-boinc/iris/check.py \
- && chmod 0755 /usr/local/lib/usnm-boinc/usnm_iris_check \
- && python3 /usr/local/lib/usnm-boinc/iris/iris-campaign.py --help >/dev/null \
- && python3 /usr/local/lib/usnm-boinc/iris/iris-bundle-campaign.py --help >/dev/null
 # The #435 report's scoring scripts, for the assess-collect step.
 COPY docs/reports/2026-10-jp2-vs-jpeg-ocr/score.py docs/reports/2026-10-jp2-vs-jpeg-ocr/aggregate.py \
      /usr/local/lib/usnm-boinc/assess/
