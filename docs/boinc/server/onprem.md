@@ -689,7 +689,7 @@ amendment gives the hand-off job's grants. The container mounts only the Arc age
 directory, with no project tree, database or Key Vault. It takes `HANDOFF_STEP` and only that
 step's inputs, over ssh or as root.
 
-Before the Azure exit (19 November 2026, #1367), `/etc/usnm-boinc/handoff.env` held the Azure job's settings, in the form of the example below. Prod's file now points `HANDOFF_URL`, `CURATED_URL`, `REFERENCE_URL` and `OUT_URL` at local paths (`/handoff-state`, `/lake-state/curated`, `/lake-state/reference`, `/lake-state/ocr-out`; see [local state](local-state.md#local-lake-mounts)) and `QUEUE_URL` at the pgmq database; `COSMOS_ENDPOINT` still names the Azure Cosmos DB account. The file has the Azure job's settings, without its Container Apps
+Before the Azure exit (19 November 2026, #1367), `/etc/usnm-boinc/handoff.env` held the Azure job's settings, in the form of the example below. Prod's file now points `HANDOFF_URL`, `CURATED_URL`, `REFERENCE_URL` and `OUT_URL` at local directories on the BOINC host (hand-off state, curated lake, reference and `ocr-out`; see [local state](local-state.md#local-lake-mounts)) and `QUEUE_URL` at the pgmq database; `COSMOS_ENDPOINT` still names the Azure Cosmos DB account. The file has the Azure job's settings, without its Container Apps
 `AZURE_CLIENT_ID`, plus the Arc endpoints, and nothing else (`usnm-boinc-step` refuses any
 other name). The Azure form:
 
