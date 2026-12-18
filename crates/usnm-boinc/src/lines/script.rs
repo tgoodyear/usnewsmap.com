@@ -431,11 +431,6 @@ pub fn assemble(words: &[Word], english: &[Option<English>], latin: &[bool]) -> 
         .join(" ")
 }
 
-/// Whether `c` is a Latin letter or digit: what the English engine's words are made of.
-pub fn is_latin_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-}
-
 /// How many words of `text` have a Latin letter in them and no syllabary letter: the Latin words
 /// a reading holds.
 pub fn latin_words(text: &str) -> usize {

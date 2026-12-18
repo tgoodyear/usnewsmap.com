@@ -76,9 +76,6 @@ use super::StateRef;
 /// GovInfo: the links on hits, and where the fetch goes by default.
 pub const GOVINFO: &str = "https://www.govinfo.gov";
 
-/// About one request a second (#229 design §7).
-pub const DELAY: Duration = Duration::from_secs(1);
-
 /// Who is asking, and why, on every request.
 pub const USER_AGENT: &str = concat!(
     "usnm-ingest/",

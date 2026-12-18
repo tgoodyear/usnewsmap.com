@@ -80,9 +80,6 @@ use chrono::{DateTime, Utc};
 
 /// The curated store's prefix for our OCR.
 pub const ROOT: &str = "ocr-local";
-/// The exchange account's containers and queues (ADR-0015).
-pub const OUT_CONTAINER: &str = "ocr-out";
-pub const QUARANTINE_CONTAINER: &str = "ocr-quarantine";
 /// The reference store's status file.
 pub const STATUS_PATH: &str = "status/ocr-local.json";
 /// The Cosmos lock overlapping runs take (`ops/ocr-sync`).

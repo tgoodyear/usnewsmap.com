@@ -1095,12 +1095,6 @@ fn join(f: &mut fmt::Formatter<'_>, children: &[Node], sep: &str) -> fmt::Result
     Ok(())
 }
 
-/// Fold a user string the same way terms are folded with `analyzer` (for
-/// display/highlighting).
-pub fn fold_text(s: &str, analyzer: Analyzer) -> String {
-    fold(s, analyzer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
