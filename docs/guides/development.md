@@ -249,6 +249,10 @@ To bump the toolchain, change these in one pull request:
 
 To find out whether a new stable exists, run `rustup check` (it prints the current stable version), or look at the Rust blog's release announcements (a new stable comes out every six weeks). Dependabot's `rust-toolchain` ecosystem in `.github/dependabot.yml` opens a weekly pull request that edits `channel`; it does not run clippy fixes, so that pull request needs step 2 before it merges.
 
+### Rust test coverage
+
+To measure Rust test coverage, install `cargo-llvm-cov` (`rustup component add llvm-tools-preview`, then `cargo install --locked cargo-llvm-cov`) and run `scripts/ci/rust-coverage.sh --json-out coverage.json`. It runs the same tests as CI's workspace test step, instrumented, and prints a summary for each file. `--html-out DIR` writes a browsable report and `--package NAME` (repeatable) limits the run. Instrumented builds are large, so set `CARGO_TARGET_DIR` to a disk with room. Tests that need a database or another service are skipped as in CI, so their code counts as uncovered. CI does not run this script.
+
 ### Script tests
 
 Use Python 3.12 in a virtual environment and install the pinned picture-test dependency before running the generic suite. Its automatically discovered picture tests read real Parquet fixtures with PyArrow; CI performs the same installation.
