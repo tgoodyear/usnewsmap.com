@@ -72,6 +72,12 @@ start() {
   echo "$node_pid" > "$work/quickwit.pid"
   for _ in $(seq 1 60); do
     curl -sf --max-time 5 "$url/api/v1/version" > /dev/null && return 0
+    # The example build is already running against the time limit while the
+    # writer starts, so the limit holds here too.
+    if [ "$1" = writer ] && [ "$SECONDS" -ge "$deadline" ]; then
+      echo "the writer was not ready within the ${load_timeout}s time limit" >&2
+      break
+    fi
     sleep 1
   done
   cat "$work/$1.log" >&2
@@ -84,16 +90,24 @@ pids=()
 all_pids=()
 build_pid=""
 node_pid=""
+# `stop_tree PID` ends PID's descendants, deepest first, and then PID.
+stop_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2> /dev/null); do
+    stop_tree "$child"
+  done
+  kill "$1" 2> /dev/null || true
+}
 cleanup_failed() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
   trap - EXIT INT TERM
   local p
-  # The jobs are subshells: stop what they started (cargo, curl) before them,
-  # then reap them, so nothing of this run outlives it.
+  # The jobs are subshells: stop everything beneath them (cargo, curl, the
+  # shells of a pipeline) and then them, and reap them, so nothing of this
+  # run outlives it.
   for p in ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"}; do
-    pkill -P "$p" 2> /dev/null || true
-    kill "$p" 2> /dev/null || true
+    stop_tree "$p"
   done
   for p in ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"}; do
     wait "$p" 2> /dev/null || true
@@ -109,6 +123,9 @@ cleanup_failed() {
       kill -0 "$p" 2> /dev/null || break
       sleep 1
     done
+    # A node that will not stop must still give the port back.
+    kill -KILL "$p" 2> /dev/null || true
+    wait "$p" 2> /dev/null || true
   fi
   return "$rc"
 }
