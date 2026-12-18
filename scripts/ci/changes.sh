@@ -335,16 +335,24 @@ edge='^edge/(fallback-worker|boinc-feed|validator-container)/'
 # check.usnewsmap.com: everything under edge/check/ but its Markdown.
 # shellcheck disable=SC2034 # read by name through ${!part}
 check='^edge/check/'
+# The workspace's `cargo metadata`, read once for every closure helper below. The closures run in
+# subshells, which couldn't pass a copy read on first use back, so it is read before the first
+# `narrow`. Empty when cargo can't say: the helpers then fail, and the part runs.
+workspace_metadata=
+read_workspace_metadata() {
+  workspace_metadata=$(cargo metadata --format-version 1 --no-deps --offline) || workspace_metadata=
+}
 # closure_crates ROOT...: the directories of the workspace crates the roots
 # depend on, directly or not (normal, build and dev dependencies: path
 # dependencies in their manifests), from cargo metadata, so a new dependency
 # can't leave the list stale.
 closure_crates() {
-  cargo metadata --format-version 1 --no-deps --offline | jq -r --arg root "$PWD/" --args '
+  [ -n "$workspace_metadata" ] || return 1
+  jq -r --arg root "$PWD/" --args '
     (.packages | map({key: .name, value: .}) | from_entries) as $p
     | def close: . as $s | ([$s[], ($s[] | $p[.].dependencies[] | select(.path) | .name)] | unique) as $n
         | if $n == $s then $s else $n | close end;
-    $ARGS.positional | close | .[] | $p[.].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' "$@"
+    $ARGS.positional | close | .[] | $p[.].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' "$@" <<< "$workspace_metadata"
 }
 # closure_build_crates DEV ROOT...: the directories of the workspace crates a
 # build of the roots compiles: the roots and their normal and build
@@ -354,14 +362,15 @@ closure_crates() {
 # roots' own dev-dependencies (a build of their examples compiles them).
 closure_build_crates() {
   local dev=$1; shift
-  cargo metadata --format-version 1 --no-deps --offline | jq -r --arg root "$PWD/" --argjson dev "$dev" --args '
+  [ -n "$workspace_metadata" ] || return 1
+  jq -r --arg root "$PWD/" --argjson dev "$dev" --args '
     (.packages | map({key: .name, value: .}) | from_entries) as $p
     | def build_deps: map($p[.].dependencies[] | select(.path and .kind != "dev") | .name);
       def close: . as $s | (($s + ($s | build_deps)) | unique) as $n
         | if $n == $s then $s else $n | close end;
     $ARGS.positional as $r
     | (if $dev then $r + ($r | map($p[.].dependencies[] | select(.path) | .name)) else $r end | unique) | close
-    | .[] | $p[.].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' "$@"
+    | .[] | $p[.].manifest_path | ltrimstr($root) | rtrimstr("Cargo.toml")' "$@" <<< "$workspace_metadata"
 }
 # closure_embeds DIR...: the repository files the crates in DIR... embed in
 # their binaries with include_str! or include_bytes! (a literal path, relative
@@ -512,6 +521,7 @@ _narrow() {
 narrow() { _narrow test "$@"; }
 narrow_release() { _narrow release "$@"; }
 narrow_examples() { _narrow examples "$@"; }
+read_workspace_metadata
 narrow quickwit_parity usnm-search usnm-ingest
 narrow quickwit_pipeline usnm-ingest
 narrow image usnm-api usnm-ingest
