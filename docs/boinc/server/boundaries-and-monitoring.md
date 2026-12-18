@@ -389,14 +389,14 @@ flowchart LR
     CTRL[Priority controller<br/>claim · export · collect]
     SRV[BOINC server<br/>boinc.usnewsmap.com]
     SYNC[ocr-sync pickup<br/>hourly]
+    OUT[(ocr-out<br/>tank pool)]
+    HO[(Hand-off state<br/>journals · lease)]
+    LAKE[(Curated lake<br/>tank pool)]
     REL[Release build]
     API[API and searcher]
   end
   subgraph AZ["Azure"]
-    HO[(boinc-handoff<br/>journals · lease)]
     Q[(ocr-priority · ocr-bulk<br/>Storage queues)]
-    OUT[(ocr-out)]
-    LAKE[(Curated lake)]
   end
   V[Volunteers<br/>pinned worker]
   R2[(R2 · Qwen model files)]
@@ -412,7 +412,7 @@ flowchart LR
   OUT --> SYNC --> LAKE --> REL --> API
 ```
 
-The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. The hand-off state in `boinc-handoff` is moving to the BOINC host ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367); [local hand-off journals](onprem.md#local-handoff-journals)).
+The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. Since 19 November 2026 ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367)) `ocr-out` is a directory on the `tank` pool of the storage host, mounted over NFS on the BOINC host and the batch container ([local lake mounts](local-state.md#local-lake-mounts)), and the hand-off state is on the BOINC host ([local hand-off journals](onprem.md#local-handoff-journals)).
 
 ## Boundaries
 
