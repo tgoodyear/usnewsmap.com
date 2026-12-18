@@ -68,7 +68,8 @@ start() {
   fi
   node_config "$1" > "$work/$1.yaml"
   "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
-  echo $! > "$work/quickwit.pid"
+  node_pid=$!
+  echo "$node_pid" > "$work/quickwit.pid"
   for _ in $(seq 1 60); do
     curl -sf --max-time 5 "$url/api/v1/version" > /dev/null && return 0
     sleep 1
@@ -82,6 +83,7 @@ start() {
 pids=()
 all_pids=()
 build_pid=""
+node_pid=""
 cleanup_failed() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
@@ -98,8 +100,10 @@ cleanup_failed() {
   done
   # The node takes about half a minute to stop; wait, so the port is free
   # when this script returns.
-  if [ -e "$work/quickwit.pid" ]; then
-    p="$(cat "$work/quickwit.pid")"
+  # Only a node this run started: a quickwit.pid left in the directory by an
+  # earlier run may be a searcher someone is using.
+  if [ -n "$node_pid" ]; then
+    p="$node_pid"
     kill "$p" 2> /dev/null || true
     for _ in $(seq 1 180); do
       kill -0 "$p" 2> /dev/null || break
