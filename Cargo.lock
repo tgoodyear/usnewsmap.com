@@ -3718,7 +3718,6 @@ dependencies = [
 name = "usnm-alto"
 version = "0.1.0"
 dependencies = [
- "clap",
  "quick-xml",
  "schemars",
  "serde",
@@ -3882,7 +3881,6 @@ dependencies = [
  "anyhow",
  "clap",
  "image",
- "serde",
  "serde_json",
  "usnm-alto",
  "usnm-core",
@@ -4070,7 +4068,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "unicode-normalization",
  "usnm-alto",
  "usnm-core",
@@ -4101,7 +4098,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "unicode-normalization",
  "usnm-alto",
  "usnm-core",
  "usnm-ocr-contract",
@@ -4178,13 +4174,9 @@ name = "usnm-quality-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "image",
- "serde",
  "serde_json",
- "sha2 0.11.3",
  "tempfile",
- "usnm-alto",
  "usnm-core",
  "usnm-ocr-contract",
  "usnm-ocr-quality",
@@ -4221,7 +4213,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "usnm-core",
 ]
 

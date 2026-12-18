@@ -3282,6 +3282,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decades_are_counted_for_the_documents_that_have_one() {
+        let mut by = finish::DecadeDocs::new();
+        count_decades(
+            &mut by,
+            &[
+                json!({"decade": 1890}),
+                json!({"decade": 1890}),
+                json!({"decade": 1900}),
+                // No decade, a decade that is not a number, and one too large for a u16.
+                json!({"doc_id": "x"}),
+                json!({"decade": "1890"}),
+                json!({"decade": -10}),
+                json!({"decade": 70_000}),
+            ],
+        );
+        assert_eq!(by, finish::DecadeDocs::from([(1890, 2), (1900, 1)]));
+        // Counts add to what is there.
+        count_decades(&mut by, &[json!({"decade": 1900})]);
+        assert_eq!(by[&1900], 2);
+    }
+
+    #[test]
+    fn language_baselines_keep_each_sets_places_with_days_in_order() {
+        let by: page_lang::BySet = BTreeMap::from([(
+            vec!["eng".to_owned(), "ger".to_owned()],
+            BTreeMap::from([("P1".to_owned(), BTreeMap::from([(70_001, 3), (70_000, 5)]))]),
+        )]);
+        let b = language_baselines(by);
+        assert_eq!(b.sets.len(), 1);
+        assert_eq!(b.sets[0].languages, ["eng", "ger"]);
+        assert_eq!(b.sets[0].baselines["P1"], [(70_000, 5), (70_001, 3)]);
+        assert!(language_baselines(BTreeMap::new()).sets.is_empty());
+    }
+
     /// A sink that never answers, like a writer that stopped taking pages.
     struct Stuck;
 

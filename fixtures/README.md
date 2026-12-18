@@ -16,6 +16,13 @@ Regenerate with `python3 fixtures/generate.py` (deterministic).
 
 `page-language/` is separate too, and not synthetic: real text of known language, from Wikipedia (CC BY-SA 4.0) and Wikisource (public domain in the US), for the page-language detector's ground-truth test (`crates/usnm-core/tests/page_language_samples.rs`, [05 §5.5.8](../docs/design/05-search-and-storage.md)). Its [README](page-language/README.md) has the sources, their licences and how to regenerate it.
 
+## Other fixtures
+
+- `curated/ocr-local/alto/`: a synthetic curated store with ALTO for the API's layout and page-text tests (`crates/usnm-api/tests/api/layout.rs` and `page_text.rs`).
+- `ocr-gold/`: gold-set selections, the gold bundle lock files `usnm-boinc` reads, and the crop manifests of the `cze-srp-pol-rus` set ([gold set](../docs/ocr/gold-set.md)).
+- `page-titles.json`: the titles of the site's pages, which the API's page head (`crates/usnm-api/src/site/head.rs`) and the web app (`web/src/state/pageTitle.test.ts`) are both tested against.
+- `decades.rs`, `loc_original.rs` and `page_language.rs`: Rust sources the Quickwit fixture examples and the parity test include with `#[path]`, so both backends see the same pages. They spread the fixture pages over several decades, give them LoC's original text beside our own, and give them languages of their own.
+
 ## Recorded Congress responses (`congress/unt/`)
 
 `congress/unt/` is **not** synthetic: it holds responses recorded from the UNT Digital Library on 11 October 2026 for the Congressional Globe fetch (`usnm_congress::globe`, #229), hand-trimmed so the tests never touch the network. The Globe is a US government publication in the public domain; UNT's metadata describes it.

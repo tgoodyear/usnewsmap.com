@@ -160,7 +160,7 @@ Rebuild the bases when `SNAPSHOT` or a package the `apt-*` stages install change
    runs build both images on both architectures from the new bases.
 6. Publish the worker image as usual once that merges.
 
-The same workflow run builds the apt bases of three more images (#1683), on amd64
+The same workflow run builds the apt bases of two more images (#1683), on amd64
 only, which is all they support, and publishes them to the same package under
 their own tags:
 
@@ -169,7 +169,7 @@ their own tags:
   needs no mirror. Pinned in `boinc/apps/native/base.lock` as `NATIVE_BASE`;
 - the `usnm_qwen` image, `boinc/apps/qwen/Containerfile`: `apt-qwen` is the
   llama.cpp CUDA image plus `procps`. Pinned in `boinc/apps/qwen/base.lock` as
-  `QWEN_BASE`;
+  `QWEN_BASE`.
 
 The llama.cpp image is Ubuntu, so the Qwen base installs from
 `snapshot.ubuntu.com` at the Containerfile's `SNAPSHOT`, through

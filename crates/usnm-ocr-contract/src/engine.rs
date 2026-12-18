@@ -47,7 +47,6 @@ pub mod engine_files {
 /// checks 1 and 4 of 12 Step 8). The worker and the pickup share them, so a
 /// page the worker uploads can't be quarantined for its size.
 pub mod limits {
-    pub const STORED_ALTO: usize = 32 << 20;
     pub const PART: usize = 1 << 20;
     pub const RUNS: usize = 1 << 20;
     pub const TEXT: usize = 512 << 10;

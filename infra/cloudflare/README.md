@@ -16,7 +16,8 @@ reads them from there. To change one, edit the file and open a pull request.
 The Workers, and the routes, custom domains, observability and route failure mode their deploys set, stay
 with `wrangler` and the deploy scripts (`edge/*/`). `edge-drift` still checks those against
 `edge/fallback-worker/zone-expected.json`. `southernblackout.usnewsmap.com` belongs to the
-great-southern-blackout repository's Terraform.
+great-southern-blackout repository's Terraform, and `nativeground.usnewsmap.com` to the native-ground
+repository's.
 
 Tunnels aren't here. The ingress of all three (`usnm-serving`, `usnm-boinc`, `usnm-ocrdash`) is in the private home-infra repository
 (`scripts/lab/apply-tunnel-ingress.sh`), applied by an operator with the home-address-only token, so this

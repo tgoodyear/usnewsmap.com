@@ -21,7 +21,6 @@ sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "time"] }
-unicode-normalization.workspace = true
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate"] }
 
 [lints]

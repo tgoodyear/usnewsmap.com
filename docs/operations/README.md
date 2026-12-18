@@ -6,7 +6,7 @@ Running the pipeline and the site: the backfill, releases, full rebuilds, search
 - **Ingest** has no Azure jobs in prod (`USNM_INGEST_JOBS` is `false`). The `usnm-ingest` commands, the hourly OCR pickup and the releases run on on-prem hosts with their own Arc identities ([environments and deploys](environments-and-deploys.md), [full rebuild on-prem](rebuild-and-index-storage.md#full-rebuild-on-prem)). The Container Apps jobs, `caj-usnm-ingest-{env}` (`usnm-ingest run`: new LoC batches, the title catalog and a release) and `caj-usnm-backfill-{env}` (parallel `curate` workers), exist only where the setting is on, as in dev's settings. Commands below that start them apply only there.
 - **OCR** runs only through BOINC ([BOINC pages](../boinc/README.md)).
 
-The data stays in Azure: the Blob lake, Cosmos DB and the OCR exchange account. How it is deployed is in [`infra/README.md`](../../infra/README.md); the design is in [08](../design/08-azure-infrastructure.md) and [04](../design/04-data-sources-and-ingestion.md).
+The pipeline's state stays in Azure in Cosmos DB, beside the Blob lake and the OCR exchange account. The on-prem API reads a local lake ([serving](../../scripts/onprem/serving/README.md)), and prod's OCR work queues are PostgreSQL with pgmq ([queues](../../scripts/onprem/queue/README.md)). How it is deployed is in [`infra/README.md`](../../infra/README.md); the design is in [08](../design/08-azure-infrastructure.md) and [04](../design/04-data-sources-and-ingestion.md).
 
 Every command below uses your own `az` sign-in. CI can only roll the API onto new images, so starting jobs and changing settings is always a person's action.
 
@@ -34,3 +34,8 @@ names remain pinned until their migration and rebuild windows.
 - [Pictures](pictures.md): Newspaper Navigator's picture boxes in the curated store.
 - [Japanese OCR and the OCR quality audit](japanese-ocr.md): mixed pages and English text, checking Japanese search, the OCR quality audit, the text that search can't reach, and the Japanese OCR on an OCR node.
 - [On-prem OCR](onprem-ocr.md): the ocr-sync pickup, our OCR in releases, the OCR dashboard, and the Arc lifecycle of the retired OCR nodes (OCR itself runs through BOINC).
+- [Shadow science-pipeline inventory](boinc-shadow-inventory.md): a read-only reconciliation boundary for #1334, not a new feeder.
+- [Retained original-source selection](boinc-source-availability.md): the Qwen feeder selects damaged non-English pages only from indexed scans whose archive file is retained locally.
+- [Single-input source requests](boinc-source-requests.md): the Temporal `ScienceSourceV1` entry point for one newspaper, batch version or page.
+- [LoC proxy and the fetch queue](loc-proxy.md): the request budgets for reads from loc.gov (#2140, #1413). The pacer file and the fetch queue keep separate budgets today.
+- [Production origin TLS](origin-tls.md): the public DNS-01 certificate and its weekly renewal.
