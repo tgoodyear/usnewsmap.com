@@ -54,7 +54,11 @@ class Dispatch(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertIn("  workflow_call:", triggers)
                 self.assertIn("  workflow_dispatch:", triggers)
-                self.assertNotRegex(triggers, r"(?m)^  (pull_request|push|schedule):")
+                self.assertNotRegex(triggers, r"(?m)^  (pull_request|push):")
+                # The native OCR build also runs weekly, to build from the pinned sources on
+                # the current runner image and save the caches pull requests read.
+                if name != "boinc-ocr-native.yml":
+                    self.assertNotRegex(triggers, r"(?m)^  schedule:")
                 self.assertNotIn("paths:", triggers)
                 self.assertNotRegex(text, r"(?m)^  inputs:")
                 self.assertNotIn("scripts/ci/changes.sh", text)

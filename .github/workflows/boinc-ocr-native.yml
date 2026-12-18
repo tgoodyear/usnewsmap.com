@@ -191,22 +191,27 @@ jobs:
           PATCHED_SOURCES: ${{ hashFiles('boinc/apps/native/build-tesseract-macos.sh', 'boinc/apps/native/static-sources.lock', 'boinc/apps/native/tesseract-patches.lock', 'boinc/apps/native/patches/**') }}
           STOCK_SOURCES: ${{ hashFiles('boinc/apps/native/build-tesseract-macos.sh', 'boinc/apps/native/static-sources.lock') }}
         run: |
-          # A missing tool fails the step, not just changes the hash.
-          shopt -s inherit_errexit
           # Apple clang, Xcode (its ar, strip, codesign and otool), the SDK, the linker, the macOS
-          # build the compiler targets, then CMake, make and git.
-          tools=$(
-            {
-              clang --version
-              xcodebuild -version
-              echo "sdk $(xcrun --show-sdk-version) $(xcrun --show-sdk-build-version)"
-              ld -v 2>&1 | head -n 1
-              echo "macos $(sw_vers -productVersion) $(sw_vers -buildVersion)"
-              cmake --version | head -n 1
-              /usr/bin/make --version | head -n 1
-              git --version
-            } | tee /dev/stderr | shasum -a 256 | cut -d' ' -f1
-          )
+          # build the compiler targets, then CMake, make and git. Each value is read on its own
+          # line, so a missing tool fails the step and does not just change the hash (the
+          # runner's Bash is 3.2, which has no inherit_errexit).
+          sdk=$(xcrun --show-sdk-version)
+          sdk_build=$(xcrun --show-sdk-build-version)
+          os=$(sw_vers -productVersion)
+          os_build=$(sw_vers -buildVersion)
+          list="$RUNNER_TEMP/tesseract-tools.txt"
+          {
+            clang --version
+            xcodebuild -version
+            echo "sdk $sdk $sdk_build"
+            ld -v 2>&1 | head -n 1
+            echo "macos $os $os_build"
+            cmake --version | head -n 1
+            /usr/bin/make --version | head -n 1
+            git --version
+          } > "$list"
+          cat "$list"
+          tools=$(shasum -a 256 < "$list" | cut -d' ' -f1)
           prefix="tesseract-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-$tools"
           echo "patched=$prefix-patched-$PATCHED_SOURCES" >> "$GITHUB_OUTPUT"
           # The stock build ignores the patches, so its key leaves them out.
