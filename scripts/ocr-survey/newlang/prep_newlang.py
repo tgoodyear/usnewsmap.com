@@ -34,7 +34,7 @@ LANGS = (("fra", "fr"), ("ces", "cs"), ("rus", "ru"), ("dan", "da"), ("fin", "fi
 ap = argparse.ArgumentParser()
 ap.add_argument("--tsv", required=True); ap.add_argument("--held-root", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--titles", help="titles.json (lccn, name) for labels; the lccn is shown without it")
-ap.add_argument("--scans", default="/data/ocr-scans-cold/keep", help="local scan tree: <batch>/<lccn>/<date>/<ed>/<seq>.jp2")
+ap.add_argument("--scans", default="/data/ocr-scans-cold/keep", help="local scan tree: <batch>/<lccn>/<date>/<ed>/<seq>.jp2 (or .jpg)")
 ap.add_argument("--locbulk", default="/data/locbulk/ocr", help="folder of LoC's bulk OCR archives")
 ap.add_argument("--n", type=int, default=150); ap.add_argument("--seed", default="1")
 ap.add_argument("--draw-only", action="store_true")
@@ -52,8 +52,10 @@ rows = [dict(zip(hdr, l.split("\t"))) for l in lines[1:]]
 
 
 def scan_path(r):
+    """The page's local scan: the .jp2, else the scan fetcher's .jpg; the .jp2 path when neither is there."""
     lccn, date, ed, seq = r["doc_id"].split("_")
-    return os.path.join(a.scans, r["loc_batch"], lccn, date, ed.split("-")[1], seq.split("-")[1] + ".jp2")
+    stem = os.path.join(a.scans, r["loc_batch"], lccn, date, ed.split("-")[1], seq.split("-")[1])
+    return stem + ".jpg" if not os.path.exists(stem + ".jp2") and os.path.exists(stem + ".jpg") else stem + ".jp2"
 
 
 for lang, code in LANGS:
