@@ -4,7 +4,10 @@ import hashlib
 import importlib.util
 import io
 import json
+import fcntl
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -638,6 +641,53 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual((summary["pages"], summary["stopped"], summary["last"]),
                          (0, "kept store did not answer", None))
         self.assertTrue((first / "page").exists() and (second / "page").exists())
+
+    def test_a_stop_at_the_first_job_of_a_resumed_run_keeps_its_cursor(self):
+        first, second = self.p.job(1), self.p.job(2)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2", "--resume-after", f"live/{first.name}")
+        self.assertEqual((summary["stopped"], summary["last"]), ("kept store did not answer", f"live/{first.name}"))
+        self.assertTrue((second / "page").exists())
+
+    def test_a_page_that_cannot_be_read_in_time_ends_the_run(self):
+        d = self.p.job(1)
+        self.assertEqual(self.p.run()["pages"], 1)
+        real = hr.KEPT_READER
+        slow = [sys.executable, "-c", "import sys, time; time.sleep(60 if '--page' in sys.argv else 0)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2")
+        self.assertEqual((self.p.code, summary["stopped"]), (1, "kept store did not answer"))
+        self.assertTrue((d / "page").exists())
+        self.assertEqual(real[:2], [sys.executable, "-I"])
+        self.assertEqual(hr.WATCHDOG[:2], [sys.executable, "-I"])
+
+    def test_a_dispatch_archive_with_no_batches_stops_the_run(self):
+        d = self.p.job(1)
+        empty = Path(self.tmp.name) / "not-mounted"
+        empty.mkdir()
+        with self.assertRaises(SystemExit) as stop:
+            self.p.run("--delete", "--dispatch-archive", str(empty))
+        self.assertIn("is it mounted", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_run_that_stalls_under_the_locks_is_killed_and_frees_them(self):
+        d = self.p.job(1)
+        self.assertEqual(self.p.run()["pages"], 1)
+        fifo = Path(self.tmp.name) / "journal.fifo"
+        os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
+        run = subprocess.run(
+            [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+             "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
+             "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+             "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
+             "--kept-read-secs", "0.5", "--stall-secs", "1", "--delete"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        self.assertIn("while it held the locks", run.stderr)
+        self.assertTrue((d / "page").exists())
+        with open(self.p.step_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
         self.p.job(1, dispatch_plan="plan-b")

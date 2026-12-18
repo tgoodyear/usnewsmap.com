@@ -47,7 +47,7 @@ root on the BOINC host: the files are root's 0600.
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
       [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
-      [--kept-read-secs S] [--resume-after PLACE/ID]
+      [--kept-read-secs S] [--stall-secs S] [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
 archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
@@ -104,11 +104,17 @@ is a link, and a bridge receipt that is not the complete receipt of its batch's 
 plan each end the run with nothing deleted. The run reads every batch's receipt, manifest and
 plan once before it takes the locks, and under them reads again only a batch whose files changed.
 A receipt, manifest or plan that cannot be looked up for any reason other than not being there
-ends the run with nothing deleted. Every look at the kept store is made by a child process
-(the `kept-digest` subcommand, which is not for operators) under a time limit: when the kept
-store takes longer than --kept-read-secs (default 60) over one job's scan, the run stops with
-that job's `page` and every later one in place, prints its summary with `stopped` set to
-"kept store did not answer", and exits 1.
+ends the run with nothing deleted, and so does a --dispatch-archive with no batches/ directory.
+The `page` is read and every look at the kept store is made by a child process (the
+`kept-digest` subcommand, run with -I, which is not for operators) under a time limit: when
+the two reads of one job's scan take longer than --kept-read-secs (default 60), the run stops
+with that job's `page` and every later one in place, prints its summary with `stopped` set to
+"kept store did not answer", and exits 1. Its other reads (the journals, the dispatch records,
+the directory listings) have no time limit of their own, so with --delete a watchdog process
+kills the run when it has not moved on to the next job for --stall-secs (default 300, more
+than --kept-read-secs): the locks are released with it, no summary is printed, and the journal
+lists what went. A run that stops for any reason gives the --resume-after value it was started
+with as `last` when it looked at no job past it.
 
 The archive hard-links a job's files into its batch when both are on one filesystem, so a
 `page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
@@ -641,45 +647,37 @@ def inside(path, directory):
 def primary_confirmed(a, directory, st, sha):
     """True only when, read now, a kept-store copy and the page both hash to `sha`, and the kept
     copy is a file this step cannot remove. Nothing recorded is trusted here."""
-    page = os.path.join(directory, PAGE)
     record, _ = read_record(os.path.join(directory, "record.json"))
     if record is None:
         return False
-    try:
-        fd = os.open(page, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return False
-    try:
-        now_st = os.fstat(fd)
-        if not stat.S_ISREG(now_st.st_mode) or not os.path.samestat(now_st, st) or file_sha256(fd) != sha:
-            return False
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
     candidates = list(kept_paths(record, a.kept_root))
     if not candidates:
+        return False
+    page, copies = scan_digests(a, os.path.join(directory, PAGE), candidates, st.st_size)
+    if page != {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size, "sha256": sha}:
         return False
     # The same inode as the page is not a second copy, whatever path led to it (a link to the
     # page, another name for its directory, a hard link): the page stays.
     return any(copy.get("sha256") == sha and copy.get("bytes") == st.st_size
                and (copy.get("dev"), copy.get("ino")) != (st.st_dev, st.st_ino)
-               for copy in kept_copies(a, candidates, st.st_size))
+               for copy in copies)
 
 
 class KeptStoreSilent(Exception):
-    """The kept store did not answer within --kept-read-secs."""
+    """The page or the kept store did not answer within --kept-read-secs."""
 
 
-KEPT_READER = [sys.executable, os.path.abspath(__file__), "kept-digest"]
+# -I, as handoff-retention.sh runs this script: no PYTHONPATH, no user site, no script directory.
+KEPT_READER = [sys.executable, "-I", os.path.abspath(__file__), "kept-digest"]
 
 
-def kept_copies(a, candidates, size):
-    """What `kept-digest` finds at the candidate paths. Every look at the kept store (resolving
-    the path, opening and reading the file) is made in a child process with a time limit: a
-    kept store that stops answering must not hold this run, and so the bridge's locks, open.
-    The child does not inherit the lock files."""
-    argv = KEPT_READER + ["--bytes", str(size)]
+def scan_digests(a, page, candidates, size):
+    """What `kept-digest` finds at the page and at the candidate paths: (the page, the kept
+    copies). Both scans are read, and every look at the kept store is made (resolving the path,
+    opening and reading the file), in a child process with a time limit: an archive or a kept
+    store that stops answering must not hold this run, and so the bridge's locks, open. The
+    child does not inherit the lock files."""
+    argv = KEPT_READER + ["--bytes", str(size), "--page", page]
     for own in (a.root, a.archive):
         argv += ["--own", own]
     for candidate in candidates:
@@ -696,17 +694,30 @@ def kept_copies(a, candidates, size):
             child.wait(timeout=1)
         raise KeptStoreSilent() from None
     if child.returncode != 0:
-        return []
+        return None, []
     try:
-        copies = json.loads(out)
-    except ValueError:
-        return []
-    return [c for c in copies if isinstance(c, dict)] if isinstance(copies, list) else []
+        found = json.loads(out)
+        page, copies = found["page"], found["copies"]
+    except (ValueError, KeyError, TypeError):
+        return None, []
+    return page, [c for c in copies if isinstance(c, dict)] if isinstance(copies, list) else []
 
 
 def kept_digest(a):
-    """The child of `kept_copies`: one line, a list with the device, inode, size and sha256 of
-    each candidate that is a regular file of the wanted size outside --own and the staging tree."""
+    """The child of `scan_digests`: one line with the device, inode, size and sha256 of the page
+    (null when it is not a regular file that can be read) and of each candidate that is a
+    regular file of the wanted size outside --own and the staging tree."""
+    page = None
+    try:
+        fd = os.open(a.page, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                page = {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size, "sha256": file_sha256(fd)}
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
     own = [os.path.realpath(path) for path in a.own]
     copies = []
     for candidate in a.candidate:
@@ -729,29 +740,61 @@ def kept_digest(a):
             continue
         finally:
             os.close(fd)
-    print(json.dumps(copies))
+    print(json.dumps({"page": page, "copies": copies}))
     return 0
+
+
+# Ends the run (SIGKILL, which also ends a read that a dead network mount holds) when it has
+# not said it is alive for the given time, and ends itself when the run ends. A killed run's
+# locks are released with it.
+WATCHDOG = [sys.executable, "-I", "-c", """
+import os, select, signal, sys
+pid, secs = int(sys.argv[1]), float(sys.argv[2])
+while select.select([0], [], [], secs)[0]:
+    if not os.read(0, 4096):
+        sys.exit(0)
+sys.stderr.write("error: prune-job-pages did nothing for %g s while it held the locks: ended\\n" % secs)
+os.kill(pid, signal.SIGKILL)
+sys.exit(1)
+"""]
+
+
+@contextlib.contextmanager
+def watched(secs):
+    """Yields the call that tells the watchdog the run is alive. The run reads the hand-off
+    root and the archive while it holds the bridge's locks, and a read on a mount that stops
+    answering has no time limit of its own."""
+    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs)], stdin=subprocess.PIPE, close_fds=True)
+    try:
+        yield lambda: os.write(dog.stdin.fileno(), b".")
+    finally:
+        dog.stdin.close()
+        dog.wait()
 
 
 def prune_job_pages(a):
     now = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     totals = {"pages": 0, "bytes": 0, "bytes_freed": 0, "still_linked": 0, "kept": {}, "stopped": None,
-              "checked": 0, "examined": 0, "last": None}
+              "checked": 0, "examined": 0, "last": a.resume_after}
     confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
     locks = list(a.lock_file or DEFAULT_STEP_LOCKS) + [os.path.join(a.root, ".lock")]
     with contextlib.ExitStack() as stack:
         journal = None
+        alive = time.time  # a dry run holds no lock: nothing watches it
         if a.delete:
             # Before the locks: read every batch's receipt, manifest and plan once.
             unfinished_batch_jobs(a.archive)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
+            alive = stack.enter_context(watched(a.stall_secs))
             journal = stack.enter_context(open(a.journal, "a"))
+            alive()
         # Read under the locks: the archive's bridge step writes its plan while it holds them.
         unfinished = unfinished_batch_jobs(a.archive)
         unlinked = {}  # (device, inode) -> names a dry run has counted as removed
         after = cursor_key(*CURSOR.fullmatch(a.resume_after).groups()) if a.resume_after else None
         for place, job, directory, dispatch_paths in job_dirs(a):
+            alive()
             if after is not None and cursor_key(place, job) <= after:
                 continue
             # --max-examined counts every job looked at, whatever came of it: each one's records
@@ -853,11 +896,14 @@ def main(argv=None):
                     help="stop after reading this many pages and their kept copies, freed or kept")
     pj.add_argument("--kept-read-secs", type=float, default=60.0,
                     help="end the run when the kept store takes longer than this over one job's scan")
+    pj.add_argument("--stall-secs", type=float, default=300.0,
+                    help="with --delete, kill the run when it does not move on to the next job for this long")
     pj.add_argument("--max-examined", type=int, default=50000,
                     help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
     kd = sub.add_parser("kept-digest", help="internal: prune-job-pages runs it to read the kept store")
     kd.add_argument("--bytes", type=int, required=True)
+    kd.add_argument("--page", required=True)
     kd.add_argument("--own", action="append", default=[])
     kd.add_argument("--candidate", action="append", default=[])
     a = ap.parse_args(argv)
@@ -869,6 +915,13 @@ def main(argv=None):
         for option, path in (("--dispatch-jobs", a.dispatch_jobs), ("--archive", a.archive)):
             if not os.path.isdir(path):
                 sys.exit(f"error: {option} {path} is not a directory")
+        for path in a.dispatch_archive:
+            base = os.path.join(path, "batches")
+            if os.path.islink(base) or not os.path.isdir(base):
+                # Not mounted, its records would read as absent, and a live record of a later
+                # dispatch could stand in for a held or unpublished one archived there.
+                sys.exit(f"error: --dispatch-archive {path} holds no batches/ directory: is it mounted? "
+                         "nothing deleted")
         for path in a.kept_root:
             if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
                 sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
@@ -878,10 +931,12 @@ def main(argv=None):
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
         for option, value in (("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
-                              ("--kept-read-secs", a.kept_read_secs),
+                              ("--kept-read-secs", a.kept_read_secs), ("--stall-secs", a.stall_secs),
                               ("--max-confirmed-age-hours", a.max_confirmed_age_hours)):
             if not math.isfinite(value) or value < 0:
                 sys.exit(f"error: {option} takes a finite number, not {value}")
+        if not 0 < a.kept_read_secs < a.stall_secs:
+            sys.exit("error: --kept-read-secs is more than 0 and less than --stall-secs")
         if not a.min_age_days >= 5:
             sys.exit("error: --min-age-days is at least 5 (a spot-check replay can be made up to "
                      "96 hours after its page is published)")
