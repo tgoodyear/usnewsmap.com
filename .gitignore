@@ -49,3 +49,5 @@ ocr/bench/**/*.png
 ocr/bench/**/*.tar.gz
 ocr/bench/**/*.tgz
 web/public/basemap/
+
+web/coverage/
