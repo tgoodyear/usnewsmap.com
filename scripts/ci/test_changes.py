@@ -552,6 +552,9 @@ class BuildInputs(unittest.TestCase):
                 self.assertEqual(on & {"quickwit_parity", "quickwit_pipeline"},
                                  {f"quickwit_{s}" for s in suites})
 
+    def test_the_nextest_settings_run_the_rust_job(self):
+        self.assertIn("rust", self.select(".config/nextest.toml"))
+
     def test_quickwit_runtime_inputs_still_run_for_site_changes(self):
         for path in [
             "crates/usnm-search/src/lib.rs",
