@@ -113,8 +113,7 @@ class EveryTestFileRuns(unittest.TestCase):
     def test_excluded_files_are_named_by_a_workflow_step(self):
         # EXCLUDE says "a CI step of its own runs this"; check the step exists.
         lost = [rel for rel in sorted(self.excluded)
-                if not rel.startswith(ARCHIVED)
-                                if not is_named(rel, self.text, self.dirs)]
+                if not rel.startswith(ARCHIVED) and not is_named(rel, self.text, self.dirs)]
         self.assertEqual(lost, [], "left out of run-unit-tests.py but named by no workflow step: "
                          "add the step, or drop the EXCLUDE entry so the generic run takes it")
 

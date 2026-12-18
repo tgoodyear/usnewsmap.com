@@ -25,6 +25,11 @@ describe("languageName", () => {
   it("does not throw on an empty code", () => {
     expect(languageName("")).toBe("");
   });
+
+  it("treats a name every object inherits as an unlisted code", () => {
+    expect(languageName("constructor")).toBe("Constructor");
+    expect(languageName("toString", "fallback")).toBe("fallback");
+  });
 });
 
 describe("languageLabel", () => {
