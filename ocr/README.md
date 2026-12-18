@@ -89,7 +89,7 @@ The page images and the raw native result archives are not tracked. They are the
 Read by:
 
 - `usnm-ocr-survey` (`bench-build`, `bench-verify`, `bench-select`, `bench-score`) builds and verifies releases from `spec.json`, `inputs.sha256` and `releases.json`, and scores outputs against a release.
-- `scripts/ocr-bench/fetch` downloads and verifies a release from the entry in `releases.json`; `scripts/ocr-bench/release-ci.sh` builds, checks and publishes them; `scripts/ocr-bench/serialset-pilot.py` works on `serialset-pilot/`; `boinc/scripts/surya-benchmark.py` reads `releases.json`.
+- `scripts/ocr-bench/fetch` downloads and verifies a release from the entry in `releases.json`; `scripts/ocr-bench/release-ci.sh` builds, checks and publishes them; `scripts/ocr-bench/serialset-pilot.py` works on `serialset-pilot/`.
 - The `ocr-bench` workflow runs on a pull request that touches this directory, `scripts/ocr-bench/` or `crates/usnm-ocr-survey/`, and publishes a release on `main` when its GitHub release does not exist yet.
 - `adapters/` and `results/` are cited by [the candidate feasibility note](../docs/notes/2026-10-18-ocr-bench-candidate-feasibility.md). The scripts that produced them are in [`scripts/archive/2026-10/`](../scripts/archive/README.md).
 

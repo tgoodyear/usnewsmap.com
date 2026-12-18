@@ -159,7 +159,7 @@ rerunning setup to change paths. Never switch a running task's runtime path.
 The preflight (`boinc/scripts/volunteer_preflight.py`) runs in `ExecStartPre` as the service user, with the same service restrictions the client will have. It uses a disposable slot, the pinned worker image, and the task's `job.toml` runtime options (`boinc/apps/job.toml` by default, or any app's job file via `--job-toml`) to check:
 
 - a mode-0600 input can be read through the same mount the wrapper uses, and a mode-0644 output is readable by the host;
-- the **kernel** cgroup v2 files (`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`) match the limits requested by the selected `job.toml` (1 CPU, 1536 MiB memory, no extra swap, and 64 processes for `boinc/apps/job.toml`; multi-CPU `--cpus`, 6 GiB memory, no extra swap, 1024 PIDs, and `--gpus all` device visibility when testing `boinc/apps/surya/job-*.toml` or `boinc/apps/qwen/job-*.toml` with `--job-toml`);
+- the **kernel** cgroup v2 files (`cpu.max`, `memory.max`, `memory.swap.max`, `pids.max`) match the limits requested by the selected `job.toml` (1 CPU, 1536 MiB memory, no extra swap, and 64 processes for `boinc/apps/job.toml`; multi-CPU `--cpus`, 6 GiB memory, no extra swap, 1024 PIDs, and `--gpus all` device visibility when testing `boinc/apps/qwen/job-*.toml` with `--job-toml`);
 - the root filesystem is read-only and the container has no network routes;
 - Podman actually enters paused and running states, and its probe can be removed.
 
@@ -605,7 +605,7 @@ trusted volunteers, not identity verification or malicious-host protection.
 
 ## 4. Resources, network and privacy
 
-Per container task, from `boinc/apps/job.toml` (`usnm_ocr`, `usnm_assess`, `usnm_gold`, and container `usnm_quality`): one CPU, 1536 MiB of memory with no extra swap, at most 64 processes, a read-only root filesystem, a 512 MiB `/tmp`, all capabilities dropped except `DAC_OVERRIDE`, and `--network=none`. `usnm_surya` and container `usnm_qwen` (`boinc/apps/surya/job-*.toml`, `boinc/apps/qwen/job-*.toml`) use 6 GiB of memory with no extra swap, at most 1024 processes, `--cpus` from the plan class (`4`–`8` for `docker_mt`, `2` plus `--gpus all` for `docker_nvidia_cuda`), a read-only root filesystem, and `--network=none`. Every container sees only the task's slot directory. Native `usnm_quality` runs single-threaded on the slot's files with no network calls; native `usnm_qwen` spawns `llama-server` bound exclusively to `127.0.0.1` on an ephemeral loopback port.
+Per container task, from `boinc/apps/job.toml` (`usnm_ocr`, `usnm_assess`, `usnm_gold`, and container `usnm_quality`): one CPU, 1536 MiB of memory with no extra swap, at most 64 processes, a read-only root filesystem, a 512 MiB `/tmp`, all capabilities dropped except `DAC_OVERRIDE`, and `--network=none`. Container `usnm_qwen` (`boinc/apps/qwen/job-*.toml`) uses 6 GiB of memory with no extra swap, at most 1024 processes, `--cpus` from the plan class (`4`–`8` for `docker_mt`, `2` plus `--gpus all` for `docker_nvidia_cuda`), a read-only root filesystem, and `--network=none`. Every container sees only the task's slot directory. Native `usnm_quality` runs single-threaded on the slot's files with no network calls; native `usnm_qwen` spawns `llama-server` bound exclusively to `127.0.0.1` on an ephemeral loopback port.
 
 Network, step by step:
 
