@@ -81,6 +81,8 @@ if [ -n "$QUEUE$OCR_OUT$QUARANTINE" ]; then
   # Only what usnm_store::pgmq's parser takes, so a URL this script writes opens: each of
   # the four parameters once, and sslmode, if given, only as verify-full.
   seen=" "
+  # read drops an empty last field, so a trailing & is refused here.
+  [[ $QUEUE != *\& ]] || die "--queue: the URL ends with an empty parameter"
   IFS='&' read -r -a params <<< "${QUEUE#*\?}"
   for param in "${params[@]}"; do
     k=${param%%=*} v=${param#*=}
