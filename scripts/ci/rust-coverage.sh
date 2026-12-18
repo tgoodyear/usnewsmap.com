@@ -47,6 +47,9 @@ if [ ${#packages[@]} -eq 0 ]; then
 else
   scope=("${packages[@]}")
 fi
+# `--no-report` keeps what an earlier run left, so clear the workspace's profile data and
+# instrumented builds first: the report is then for the tests this run ran, and no others.
+cargo llvm-cov clean --workspace
 cargo llvm-cov --no-report "${scope[@]}" --locked
 cargo llvm-cov report
 if [ -n "$json_out" ]; then
