@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
@@ -75,26 +75,26 @@ vi.mock("openseadragon", () => ({
   default: { Viewer: fake.FakeViewer, Point: fake.Point, Rect: fake.Rect },
 }));
 
-import { DeepZoom, type DeepZoomHandle } from "./DeepZoom";
+import { DeepZoom, type DeepZoomHandle, type DeepZoomState } from "./DeepZoom";
 
 type Props = Partial<{
   iiifBase: string;
   width: number;
   height: number;
-  onZoom: ReturnType<typeof vi.fn>;
-  onFail: ReturnType<typeof vi.fn>;
-  onLayer: ReturnType<typeof vi.fn>;
-  onWordClick: ReturnType<typeof vi.fn>;
+  onZoom: Mock<(state: DeepZoomState) => void>;
+  onFail: Mock<() => void>;
+  onLayer: Mock<() => void>;
+  onWordClick: Mock<(index: number) => void>;
   children: ReactNode;
   handle: { current: DeepZoomHandle | null };
 }>;
 
 function mount(p: Props = {}) {
   const spies = {
-    onZoom: p.onZoom ?? vi.fn(),
-    onFail: p.onFail ?? vi.fn(),
-    onLayer: p.onLayer ?? vi.fn(),
-    onWordClick: p.onWordClick ?? vi.fn(),
+    onZoom: p.onZoom ?? vi.fn<(state: DeepZoomState) => void>(),
+    onFail: p.onFail ?? vi.fn<() => void>(),
+    onLayer: p.onLayer ?? vi.fn<() => void>(),
+    onWordClick: p.onWordClick ?? vi.fn<(index: number) => void>(),
   };
   const view = render(
     <DeepZoom
