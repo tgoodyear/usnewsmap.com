@@ -11,7 +11,8 @@ The [design documents](docs/design/README.md) explain how the system works and w
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo nextest run --workspace --locked   # cargo install --locked cargo-nextest; `cargo test --workspace --locked` also works, more slowly
+cargo test --doc --workspace --locked    # nextest does not run doctests
 
 cd web
 npm ci

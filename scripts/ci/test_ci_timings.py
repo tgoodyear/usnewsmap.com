@@ -81,3 +81,10 @@ class RustTimings(unittest.TestCase):
             (2.5, "FAILED", "tests/b.rs (target/b)"),
             (1.2, "ok", "tests/a.rs (target/a)"), (0.0, "ok", "crate_a"),
         ])
+
+    def test_nextest_junit_sums_each_binary_and_flags_failures(self):
+        report = """<testsuites>
+          <testsuite name="a::lib"><testcase name="x" time="1.5"/><testcase name="y" time="0.5"/></testsuite>
+          <testsuite name="b::api"><testcase name="z" time="0.25"><failure message="boom"/></testcase></testsuite>
+        </testsuites>"""
+        self.assertEqual(rust.junit_timings(report), [(2.0, "ok", "a::lib"), (0.25, "FAILED", "b::api")])

@@ -120,17 +120,31 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      # The self-hosted runners keep their target directory between jobs. Remove the last job's
+      # test reports first, so "Test binary timings" can only show this job's.
+      - name: Remove earlier test reports
+        run: rm -rf "${CARGO_TARGET_DIR:-target}/nextest" target/nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Workspace tests
-        shell: bash
-        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"
-      - name: Test binary timings
-        if: always()
+      # cargo-nextest runs each test in its own process, many at once, where `cargo test` runs one
+      # test binary after another (settings: .config/nextest.toml). A pinned release binary, as
+      # for Bicep: no sudo, no compile, no marketplace action.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.154
+          NEXTEST_SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
         run: |
-          if [ -f "$RUNNER_TEMP/rust-tests.log" ]; then
-            python3 scripts/ci/rust-test-times.py --log "$RUNNER_TEMP/rust-tests.log" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tgz" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
+      - name: Workspace tests
+        run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run doctests.
+      - name: Workspace doctests
+        run: cargo test --doc --workspace --locked
       # The stored ALTO profile (13 §13.8.2): the writer's golden pages
       # against LoC's ALTO 3.1 schema.
       - name: Stored ALTO against alto-3-1.xsd
@@ -147,7 +161,25 @@ jobs:
       # The damage metric and its word lists are behind a feature nothing in
       # the workspace turns on yet (12 §12.5 Step 4).
       - run: cargo clippy -p usnm-core --all-targets --features damage --locked -- -D warnings
-      - run: cargo test -p usnm-core --features damage --locked
+      - run: cargo nextest run -p usnm-core --features damage --locked --profile ci-damage
+      - run: cargo test --doc -p usnm-core --features damage --locked
+      # nextest writes its reports under the target directory, as nextest/<profile>/junit.xml.
+      - name: Test binary timings
+        if: always()
+        run: |
+          reports=()
+          for report in ci ci-damage; do
+            for dir in "${CARGO_TARGET_DIR:-target}" target; do
+              path="$dir/nextest/$report/junit.xml"
+              if [ -f "$path" ]; then
+                reports+=(--junit "$path")
+                break
+              fi
+            done
+          done
+          if [ "${#reports[@]}" -gt 0 ]; then
+            python3 scripts/ci/rust-test-times.py "${reports[@]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The OCR work queues in PostgreSQL + pgmq (#967): usnm-store's PgmqQueue against a real
   # database set up like the queue container (TLS 1.3, client certificates, setup.sql, the

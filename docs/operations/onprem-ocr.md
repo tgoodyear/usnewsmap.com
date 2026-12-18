@@ -361,10 +361,17 @@ scripts/azure/settings.sh --env prod --key USNM_OCR_SEED_MAX_PAGES --value 3000
 scripts/azure/settings.sh --env prod --key USNM_OCR_BULK_WINDOW --value 1000
 scripts/azure/provision.sh --env prod
 # The batch container reads its own copy of the settings: write it again.
-scripts/onprem/ingest-env.sh --env prod --curated <local curated dir> | ssh root@<proxmox-host> /root/batch-ct-ingest.sh --env-file -
+# It writes the whole file. Save it, compare it with the installed one, then install it.
+scripts/onprem/ingest-env.sh --env prod --curated <local curated dir> --handoff <held-pages view dir> \
+  --queue 'postgres://<queue host>/<database>?user=<role>&sslcert=<client.crt>&sslkey=<client.key>&sslrootcert=<ca.pem>' \
+  --ocr-out <local ocr-out dir> --quarantine <local quarantine dir> > ingest.env
+ssh root@<proxmox-host> pct exec <batch container id> -- cat /etc/usnm/ingest.env | diff - ingest.env
+ssh root@<proxmox-host> /root/batch-ct-ingest.sh --env-file - < ingest.env
 ```
 
-**Do not run that last line against prod as it stands.** `scripts/onprem/ingest-env.sh` still writes the Azure queue and blob endpoints from the stack's outputs as `USNM_OCR_QUEUE_URL`, `USNM_OCR_OUT_URL` and `USNM_OCR_QUARANTINE_URL`. Prod's file was set by hand at the cutover of 19 November 2026 to the PostgreSQL queue and the local directories, so writing it again from the script would point the batch container back at Azure. Until the script can write the local settings (#2532), change a single setting by editing the file in the batch container.
+Install the file only when every line `diff` shows is one you mean to change: the first comment line carries the time and always differs, and a line the installed file has for a reason (a local reference store, say) needs its flag or an edit to `ingest.env` first.
+
+`--queue`, `--ocr-out` and `--quarantine` go together and write the on-prem form of `USNM_OCR_QUEUE_URL`, `USNM_OCR_OUT_URL` and `USNM_OCR_QUARANTINE_URL`: the PostgreSQL queue ([`scripts/onprem/queue/README.md`](../../scripts/onprem/queue/README.md)) and two local directories as the batch container sees them (#2532). The queue URL is the client-certificate form only; the script refuses one with a password, because the file is not a secret. Without the three flags the script writes the Azure exchange account's endpoints from the stack's outputs, which is right only for a stack that still uses that account. `--reference <dir>` writes a local directory as `USNM_REFERENCE_URL` in place of the lake's `reference` container. `--handoff` is described under "Settled pages" above; without it the file has no `USNM_OCR_HANDOFF_URL`.
 
 **Quarantine.** Rejects stay 30 days as `rejects/<run>/<source path>` (dead letters `rejects/<run>/deadletter/<message id>.txt`) with a `.reason.json` (reason, source, ETag, size, creation time; never content; oversized sources get only the record). Read them with an operator's own sign-in from an allowed IP (the firewall allows the node IPs and the subnet). After a fix, put one reason's rejects back where they came from; the same run checks them again:
 
