@@ -73,11 +73,12 @@ stop() {
   local pid
   pid="$(cat "$work/quickwit.pid")"
   kill "$pid"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 180); do
     kill -0 "$pid" 2> /dev/null || return 0
     sleep 1
   done
   echo "quickwit writer did not stop" >&2
+  tail -n 60 "$work/writer.log" >&2
   exit 1
 }
 

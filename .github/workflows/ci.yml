@@ -584,7 +584,13 @@ jobs:
         run: scripts/ci/install-quickwit.sh
       - name: Load fixtures, serve them from a read-only searcher
         if: matrix.suite == 'parity'
-        run: echo "QUICKWIT_URL=$(scripts/dev/quickwit-fixtures.sh --workdir "$RUNNER_TEMP/qw")" >> "$GITHUB_ENV"
+        # The assignment is its own command so that a failed script fails the
+        # step: inside `echo "...$(...)"` its exit status is lost, and the
+        # parity tests skip without a URL.
+        run: |
+          url=$(scripts/dev/quickwit-fixtures.sh --workdir "$RUNNER_TEMP/qw")
+          [ -n "$url" ]
+          echo "QUICKWIT_URL=$url" >> "$GITHUB_ENV"
       - name: Search parity
         if: matrix.suite == 'parity'
         shell: bash
