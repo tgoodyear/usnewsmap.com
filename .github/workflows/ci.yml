@@ -120,6 +120,10 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      # The self-hosted runners keep their target directory between jobs. Remove the last job's
+      # test reports first, so "Test binary timings" can only show this job's.
+      - name: Remove earlier test reports
+        run: rm -rf "${CARGO_TARGET_DIR:-target}/nextest" target/nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # cargo-nextest runs each test in its own process, many at once, where `cargo test` runs one
