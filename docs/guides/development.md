@@ -28,8 +28,6 @@ USNM_BACKEND=quickwit USNM_QUICKWIT_URL=$url cargo run -p usnm-api
 kill "$(cat /tmp/qw/quickwit.pid)"
 ```
 
-By default the script loads one index at a time (`FIXTURE_JOBS`, 1 to 64, sets how many load at once; four at once failed three ingests on a CI runner) and gives the loads and its example build 900 s together (`FIXTURE_TIMEOUT`). It will not start if something already answers on `QUICKWIT_PORT`, and a run that fails stops the node and the jobs it started.
-
 Without `QUICKWIT_URL`, the parity tests skip; CI runs them in the `quickwit` job. Quickwit has no fuzzy term queries, so on this backend `/v1/meta` reports `"fuzzy": false` and fuzzy queries return 422 (05 §5.5.1).
 
 ## Ingest pipeline
