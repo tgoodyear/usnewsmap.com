@@ -15,9 +15,10 @@ cargo test --workspace --locked
 
 cd web
 npm ci
-npm audit --audit-level=high
+npx --yes audit-ci@7.1.0 --config audit-ci.jsonc
 npm run lint
 npm run format:check
+python3 ../scripts/ci/check-doc-links.py
 npm run typecheck
 npm test
 npm run build
@@ -46,7 +47,7 @@ scripts/ci/build-bicep.sh
 AZURE_ENV_NAME=dev USNM_VNET_ADDRESS_PREFIX=192.0.2.0/24 bicep build-params infra/main.bicepparam --stdout > /dev/null
 ```
 
-`scripts/ci/no-private-addresses.sh` runs on every pull request, documentation included. The gold set and OCR node tests need `pillow`; the `infra` job also runs shellcheck over the OCR node install scripts and the fetch service's installer (see [the CI map](docs/guides/development.md#what-ci-runs)).
+`scripts/ci/no-private-addresses.sh` runs on every pull request, documentation included, with `scripts/ci/check-rust-toolchain.py`, `scripts/ci/no-case-collisions.py` and `scripts/ci/base-images.sh --check`. The gold set and OCR node tests need `pillow`; the `infra` job also runs shellcheck over the OCR node install scripts and the fetch service's installer (see [the CI map](docs/guides/development.md#what-ci-runs), which also lists the checks and tests that run in CI and are not in the commands above).
 
 Use Bicep CLI v0.48.1, the single version pinned in `scripts/ci/bicep-version`; CI installs that release. The lint and build helpers above verify the pinned compiler and cover every tracked `.bicep` template. The checks on the JSON data files are listed in the [development guide](docs/guides/development.md#json-data-files). The end-to-end tests are described in [`web/README.md`](web/README.md), and the Quickwit parity tests in the [development guide](docs/guides/development.md#against-quickwit).
 
