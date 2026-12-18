@@ -84,7 +84,7 @@ It replaces code and units atomically, records `COMMIT`, keeps rollback copies u
 
 ### Exchange account and nodes' group
 
-The exchange account `stusnmo<suffix>` holds the OCR queues and `ocr-out`, which [`ocr-sync`](#ocr-pickup-ocr-sync-296) copies into `curated`. Its firewall allows `USNM_OCR_NODE_IPS` (the nodes' public IP; a list or CIDR ranges also work), kept private in the settings store and never in the repository ([Settings](environments-and-deploys.md#settings)). The provision adds a Microsoft.Storage service endpoint to `snet-cae`, which drops open connections from the subnet to storage public endpoints (not the lake's private endpoint), so run it while no ingest job runs.
+The exchange account `stusnmo<suffix>` holds `ocr-out` and, on the Azure Storage Queues backend, the OCR queues; prod's work queues are PostgreSQL with pgmq ([queues](../../scripts/onprem/queue/README.md)), so the queue steps below that name Azure roles describe the Azure backend. `ocr-out` is what [`ocr-sync`](#ocr-pickup-ocr-sync-296) copies into `curated`. Its firewall allows `USNM_OCR_NODE_IPS` (the nodes' public IP; a list or CIDR ranges also work), kept private in the settings store and never in the repository ([Settings](environments-and-deploys.md#settings)). The provision adds a Microsoft.Storage service endpoint to `snet-cae`, which drops open connections from the subnet to storage public endpoints (not the lake's private endpoint), so run it while no ingest job runs.
 
 ```sh
 scripts/azure/settings.sh --env prod --key USNM_OCR_NODE_IPS --value 203.0.113.7   # the nodes' public IP, private: the settings store

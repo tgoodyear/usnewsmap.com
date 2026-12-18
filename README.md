@@ -63,28 +63,29 @@ flowchart LR
     api["Rust API + Quickwit searcher<br/>serves /v1 and the site"]
     pipeline["Ingest, OCR pickup<br/>and index releases"]
     boinc["BOINC server<br/>and controller"]
+    local[("Local lake and<br/>OCR queues, PostgreSQL + pgmq")]
   end
 
   subgraph azure["Azure"]
-    data[("Blob lake, Cosmos DB,<br/>OCR queues, registry")]
+    data[("Blob lake, Cosmos DB,<br/>registry")]
     spare["Cold spare: API + searcher<br/>at zero replicas"]
   end
 
   browser --> worker
   worker -->|"tunnel, while on-prem is healthy"| api
   worker -.->|"only when on-prem is down"| spare
-  api --> data
+  api --> local
   spare -.-> data
   loc --> pipeline
   pipeline -->|"curated corpus"| data
   pipeline -->|"releases"| api
-  data <-->|"OCR work and results"| boinc
+  local <-->|"OCR work and results"| boinc
   boinc <--> volunteers
 ```
 
 Public traffic reaches [Cloudflare](https://www.cloudflare.com/), which caches what it can and sends the rest through a Cloudflare Tunnel to one on-prem container. There, a Rust API ([axum](https://github.com/tokio-rs/axum)) that also serves the site runs beside a [Quickwit](https://quickwit.io/) searcher that reads the index from local disk. A Cloudflare Worker checks that origin's readiness every minute and before each request; when on-prem is down, it wakes a copy of the API and searcher in Azure Container Apps, which otherwise stays at zero replicas ([ADR-0029](docs/design/adr/0029-onprem-primary-azure-failover.md)).
 
-The Rust ingest pipeline runs on-prem. It turns the Library of Congress's bulk OCR into curated Parquet in Azure Blob Storage, builds the search indexes and publishes each release to the on-prem searcher and to the Azure spare. Pages that need new OCR go out to volunteers through a [BOINC](https://boinc.berkeley.edu/) project whose server runs on-prem, and the results come back into the curated corpus. Azure still holds the shared state both origins use: the data lake, Cosmos DB, the OCR queues, the container registry, Key Vault and the monitoring. Azure resources are defined in Bicep and sign in with Entra ID managed identities; on-prem hosts get theirs through Azure Arc. The [architecture overview](docs/design/03-architecture-overview.md) has the design, and [search serving](docs/operations/search-serving.md) covers the spare.
+The Rust ingest pipeline runs on-prem. It turns the Library of Congress's bulk OCR into curated Parquet in Azure Blob Storage, builds the search indexes and publishes each release to the on-prem searcher and to the Azure spare. Pages that need new OCR go out to volunteers through a [BOINC](https://boinc.berkeley.edu/) project whose server runs on-prem, and the results come back into the curated corpus. The on-prem API reads a local lake ([serving](scripts/onprem/serving/README.md)) and the OCR work queues are PostgreSQL with pgmq ([queues](scripts/onprem/queue/README.md)). Azure still holds the Blob lake, the pipeline's state in Cosmos DB, the container registry, Key Vault and the monitoring. Azure resources are defined in Bicep and sign in with Entra ID managed identities; on-prem hosts get theirs through Azure Arc. The [architecture overview](docs/design/03-architecture-overview.md) has the design, and [search serving](docs/operations/search-serving.md) covers the spare.
 
 ## Quick start
 
