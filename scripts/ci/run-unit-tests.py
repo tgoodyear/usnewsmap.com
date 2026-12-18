@@ -33,7 +33,8 @@ EXCLUDE = {
 # for the modules that took ten seconds or more. The other 168 took 158 seconds between them, so
 # they and new modules weigh 1.
 WEIGHTS = {
-    "scripts/ci/test_changes.py": 250,
+    "scripts/ci/test_changes_build_inputs.py": 360,
+    "scripts/ci/test_changes.py": 240,
     "boinc/scripts/onprem/test_held_archive.py": 129,
     "boinc/scripts/test_boinc_scripts.py": 128,
     "scripts/azure/test_env_scripts.py": 125,

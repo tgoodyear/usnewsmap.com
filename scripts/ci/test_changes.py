@@ -160,60 +160,32 @@ def require_cargo(test: unittest.TestCase) -> None:
         test.skipTest("cargo is not on PATH (try ~/.cargo/bin): changes.sh would fail open")
 
 
-def commit_all(repo: Path, message: str) -> str:
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
-        "commit", "-q", "--allow-empty", "-m", message)
-    return git(repo, "rev-parse", "HEAD")
-
-
-# The scratch clone every test here commits into, and the commit each one starts from. One clone
-# serves the whole module: a clone for each test copied the checkout over a hundred times, which
-# was most of the ten minutes this module took in CI.
-_scratch: tuple[Path, str] | None = None
-
-
-def scratch_repo() -> tuple[Path, str]:
-    """The scratch clone and its first commit: this checkout's HEAD under the working tree's
-    changes.sh, ci.yml and Cargo manifests, committed or not."""
-    global _scratch
-    if _scratch is None:
-        repo = Path(tempfile.mkdtemp()) / "repo"
-        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(repo)], check=True)
-        for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
-                    "Cargo.toml", "Cargo.lock"]:
-            shutil.copy(ROOT / rel, repo / rel)
-        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
-            rel_dir = manifest.parent.relative_to(ROOT)
-            if (repo / rel_dir).exists():
-                shutil.copy(manifest, repo / manifest.relative_to(ROOT))
-            else:
-                shutil.copytree(manifest.parent, repo / rel_dir)
-        _scratch = (repo, commit_all(repo, "this changes.sh"))
-    return _scratch
-
-
-def tearDownModule():
-    if _scratch is not None:
-        shutil.rmtree(_scratch[0].parent, ignore_errors=True)
-
-
 class Quickwit(unittest.TestCase):
     def setUp(self):
         require_cargo(self)
-        # The test's own files (changes.sh's output, a stubbed tool) stay out of the clone.
         self.tmp = Path(tempfile.mkdtemp())
-        self.repo, base = scratch_repo()
-        # What the last test committed, left untracked or pointed the pull request base at.
-        git(self.repo, "reset", "-q", "--hard", base)
-        git(self.repo, "clean", "-q", "-fdx")
-        git(self.repo, "update-ref", "-d", "refs/remotes/origin/pr-base")
+        self.repo = self.tmp / "repo"
+        subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(ROOT), str(self.repo)], check=True)
+        # The working tree's changes.sh and Cargo manifests, committed or not.
+        for rel in ["scripts/ci/changes.sh", ".github/workflows/ci.yml",
+                    "Cargo.toml", "Cargo.lock"]:
+            shutil.copy(ROOT / rel, self.repo / rel)
+        for manifest in (ROOT / "crates").glob("*/Cargo.toml"):
+            rel_dir = manifest.parent.relative_to(ROOT)
+            if (self.repo / rel_dir).exists():
+                shutil.copy(manifest, self.repo / manifest.relative_to(ROOT))
+            else:
+                shutil.copytree(manifest.parent, self.repo / rel_dir)
+        self.commit("this changes.sh")
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
     def commit(self, message: str) -> str:
-        return commit_all(self.repo, message)
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com",
+            "commit", "-q", "--allow-empty", "-m", message)
+        return git(self.repo, "rev-parse", "HEAD")
 
     def outputs(self) -> dict:
         before = git(self.repo, "rev-parse", "HEAD")
@@ -335,10 +307,6 @@ class Quickwit(unittest.TestCase):
         flags = self.outputs()
         self.assertTrue(flags["quickwit_pipeline"])
         self.assertTrue(flags["quickwit_parity"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BoincPages(unittest.TestCase):
@@ -1525,3 +1493,19 @@ class Wiring(unittest.TestCase):
                      "dist/usnm-ocr-tesseract.image-id"]:
             self.assertIn(file, check)
             self.assertIn(file, release)
+
+
+def load_tests(loader, tests, pattern):
+    """Every class here but BuildInputs, which test_changes_build_inputs.py runs.
+
+    One module runs in one script-test shard, and this one took longer than a third of all the
+    script tests together, so its largest class runs as a module of its own. Leaving the class
+    out here runs each of its tests once.
+    """
+    cases = [value for value in globals().values()
+             if isinstance(value, type) and issubclass(value, unittest.TestCase) and value is not BuildInputs]
+    return unittest.TestSuite(loader.loadTestsFromTestCase(case) for case in cases)
+
+
+if __name__ == "__main__":
+    unittest.main()
