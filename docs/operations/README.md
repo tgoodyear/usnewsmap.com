@@ -34,3 +34,8 @@ names remain pinned until their migration and rebuild windows.
 - [Pictures](pictures.md): Newspaper Navigator's picture boxes in the curated store.
 - [Japanese OCR and the OCR quality audit](japanese-ocr.md): mixed pages and English text, checking Japanese search, the OCR quality audit, the text that search can't reach, and the Japanese OCR on an OCR node.
 - [On-prem OCR](onprem-ocr.md): the ocr-sync pickup, our OCR in releases, the OCR dashboard, and the Arc lifecycle of the retired OCR nodes (OCR itself runs through BOINC).
+- [Shadow science-pipeline inventory](boinc-shadow-inventory.md): a read-only reconciliation boundary for #1334, not a new feeder.
+- [Retained original-source selection](boinc-source-availability.md): the Qwen feeder selects damaged non-English pages only from indexed scans whose archive file is retained locally.
+- [Single-input source requests](boinc-source-requests.md): the Temporal `ScienceSourceV1` entry point for one newspaper, batch version or page.
+- [LoC proxy and the fetch queue](loc-proxy.md): one request budget for all reads from loc.gov (#2140, #1413).
+- [Production origin TLS](origin-tls.md): the public DNS-01 certificate and its weekly renewal.

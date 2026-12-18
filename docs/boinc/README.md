@@ -30,6 +30,12 @@ cached pages with bounded queue backpressure; operators activate it separately.
 The [post-training pilot](../notes/2026-10-16-boinc-transcription.md) evaluates public-gold
 baselines and adapted models with `usnm_qwen`.
 
+## Design and facts
+
+- [Server hosting design](design.md): the design of the stock BOINC server's hosting.
+- [Interface to PR #441](interface.md): what the hosting and the files in `boinc/` assume of #441's client and bridge, and what #441 can assume of the server.
+- [BOINC and Azure facts](verified-facts.md): the facts the hosting design depends on, each with its source and fetch date.
+
 ## Volunteers
 
 - [Volunteer guide](volunteer/README.md): what volunteers run, the apps, limits and troubleshooting.
