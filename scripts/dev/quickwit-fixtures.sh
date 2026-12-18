@@ -10,11 +10,13 @@
 #
 # Without --workdir it works in a new temporary directory.
 #
-# QUICKWIT_BIN   path to the quickwit binary (default: quickwit on PATH)
-# QUICKWIT_PORT  REST port (default 7280)
+# QUICKWIT_BIN     path to the quickwit binary (default: quickwit on PATH)
+# QUICKWIT_PORT    REST port (default 7280)
+# FIXTURE_JOBS     how many indexes load at once, 1 to 64 (default 4)
+# FIXTURE_TIMEOUT  seconds the loads and the example build may take (default 900)
 set -euo pipefail
 
-usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,16s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 # The positional form (`quickwit-fixtures.sh DIR`) works for one release,
 # with a warning (#277).
 if [ $# -eq 1 ] && [[ $1 != -* ]]; then
@@ -83,11 +85,24 @@ build_pid=""
 cleanup_failed() {
   local rc=$?
   [ "$rc" -eq 0 ] && return 0
-  kill ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"} 2> /dev/null || true
+  trap - EXIT INT TERM
+  local p
+  # The jobs are subshells: stop what they started (cargo, curl) before them,
+  # then reap them, so nothing of this run outlives it.
+  for p in ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"}; do
+    pkill -P "$p" 2> /dev/null || true
+    kill "$p" 2> /dev/null || true
+  done
+  for p in ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"}; do
+    wait "$p" 2> /dev/null || true
+  done
   [ -e "$work/quickwit.pid" ] && kill "$(cat "$work/quickwit.pid")" 2> /dev/null || true
   return "$rc"
 }
 trap cleanup_failed EXIT
+# An interrupt or a termination goes through the same cleanup.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 stop() {
   local pid
@@ -107,12 +122,16 @@ stop() {
 # (the indexing pipeline starts for it and flushes), and one after another
 # they were most of this script's time. FIXTURE_JOBS bounds them (default 4).
 max_jobs="${FIXTURE_JOBS:-4}"
+# One to 64: digits only, short enough to be a number the shell can hold, and
+# read as decimal ("08" is not octal, "00" is not a positive number).
 case "$max_jobs" in
-  "" | *[!0-9]* | 0)
-    echo "FIXTURE_JOBS must be a positive whole number, not '$max_jobs'" >&2
-    exit 2
-    ;;
+  "" | *[!0-9]* | ???*) max_jobs=0 ;;
+  *) max_jobs=$((10#$max_jobs)) ;;
 esac
+if [ "$max_jobs" -lt 1 ] || [ "$max_jobs" -gt 64 ]; then
+  echo "FIXTURE_JOBS must be a whole number from 1 to 64, not '${FIXTURE_JOBS:-}'" >&2
+  exit 2
+fi
 rm -f "$work/failed"
 
 # `spawn FUNCTION ARGS...` runs it in the background when fewer than
