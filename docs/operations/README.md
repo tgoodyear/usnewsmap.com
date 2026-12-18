@@ -37,5 +37,5 @@ names remain pinned until their migration and rebuild windows.
 - [Shadow science-pipeline inventory](boinc-shadow-inventory.md): a read-only reconciliation boundary for #1334, not a new feeder.
 - [Retained original-source selection](boinc-source-availability.md): the Qwen feeder selects damaged non-English pages only from indexed scans whose archive file is retained locally.
 - [Single-input source requests](boinc-source-requests.md): the Temporal `ScienceSourceV1` entry point for one newspaper, batch version or page.
-- [LoC proxy and the fetch queue](loc-proxy.md): one request budget for all reads from loc.gov (#2140, #1413).
+- [LoC proxy and the fetch queue](loc-proxy.md): the request budgets for reads from loc.gov (#2140, #1413). The pacer file and the fetch queue keep separate budgets today.
 - [Production origin TLS](origin-tls.md): the public DNS-01 certificate and its weekly renewal.
