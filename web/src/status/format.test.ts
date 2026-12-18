@@ -104,6 +104,28 @@ describe("status formatting", () => {
     expect(health(status({ backfill, stale: true }), NOW).level).toBe("problem");
   });
 
+  it("says how far a release being built has got", () => {
+    const indexing = {
+      available: true as const,
+      current_version: "v5",
+      writer: { held: true, holder: "job-1", until: "2026-09-29T12:30:00Z" },
+      release: { percent: 42 },
+      last_published_at: "2026-09-29T10:00:00Z",
+      failed_runs: 0,
+      failed_since_last_publish: 0,
+      runs: [],
+    } as unknown as Status["indexing"];
+    const h = health(status({ backfill, indexing }), NOW);
+    expect(h.parts).toContain("Release building (42%)");
+  });
+
+  it("says when every listed batch is curated, and when batches are waiting with nothing running", () => {
+    const idle = { ...backfill, in_progress: 0, throughput: { ...backfill.throughput, remaining: 7 } };
+    expect(health(status({ backfill: idle }), NOW).parts[0]).toBe("Backfill idle, 7 batches waiting");
+    const done = { ...backfill, in_progress: 0, throughput: { ...backfill.throughput, remaining: 0 } };
+    expect(health(status({ backfill: done }), NOW).parts[0]).toBe("All listed batches curated");
+  });
+
   it("doesn't count index runs a later publish superseded", () => {
     const indexing = {
       available: true as const,

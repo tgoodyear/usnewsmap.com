@@ -318,11 +318,7 @@ if [ -n "$existing_bridge" ]; then
   if [ -n "$active_bridge" ]; then
     bridge_template=$(baz containerapp job show --name "$existing_bridge" --resource-group "$BOINC_RG" --query properties.template -o json) ||
       die "could not read $existing_bridge template while active execution (${active_bridge//$'\n'/ }) is running"
-    bridge_extra_env='[]'
-    if [ "$ENV_NAME" = prod ]; then
-      bridge_extra_env='[{"name":"BRIDGE_STEP","value":"iris-bundle-collect"},{"name":"IRIS_CAMPAIGN","value":"overproof-100-v12"}]'
-    fi
-    if ! bridge_job_template_matches "$bridge_template" 0.5 1Gi "$bridge_extra_env"; then
+    if ! bridge_job_template_matches "$bridge_template" 0.5 1Gi '[]'; then
       die "$existing_bridge already has an active execution (${active_bridge//$'\n'/ }) and its template would change; wait for it to finish before updating the bridge template"
     fi
   fi

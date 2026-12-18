@@ -12,6 +12,9 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "docs/reports/2026-11-gpu-studies/scripts"
+# Every script run here ends by itself and nothing observable says when, so this limit only stops
+# a hang. One run takes a second or two on an idle machine and over 30 s on a busy shared runner.
+HANG_GUARD_SECONDS = 600
 WORK = Path.cwd() / f".gpu-study-analysis-tests-{os.getpid()}"
 
 FAKE_SCORER = r"""#!/usr/bin/env python3
@@ -129,7 +132,7 @@ class Study3AnalysisTests(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPTS / "analyze-3.sh")],
             cwd=REPO, env={**self.env, **extra_env}, capture_output=True, text=True,
-            timeout=30, check=False,
+            timeout=HANG_GUARD_SECONDS, check=False,
         )
 
     def events(self):
@@ -210,7 +213,7 @@ class Study3AnalysisTests(unittest.TestCase):
         command = ["python3", str(SCRIPTS / "decode-american-stories.py")]
         result = subprocess.run(
             [*command, "--input", str(self.raw), "--output", str(out)],
-            cwd=REPO, env=self.env, capture_output=True, text=True, timeout=30, check=False,
+            cwd=REPO, env=self.env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(out.read_text()), {"id": "crop:1", "text": "synthetic"})
@@ -219,7 +222,7 @@ class Study3AnalysisTests(unittest.TestCase):
                 out.write_text("unchanged\n", encoding="utf-8")
                 result = subprocess.run(
                     [*command, *args], cwd=REPO, env=self.env,
-                    capture_output=True, text=True, timeout=30, check=False,
+                    capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(out.read_text(), "unchanged\n")
@@ -355,7 +358,7 @@ class Study3AnalysisTests(unittest.TestCase):
         del env["AMERICAN_STORIES_REFERENCE"]
         result = subprocess.run(
             ["bash", str(script)], cwd=REPO, env=env, capture_output=True,
-            text=True, timeout=30, check=False,
+            text=True, timeout=HANG_GUARD_SECONDS, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.events()), 3)
@@ -423,7 +426,7 @@ class Study3AnalysisTests(unittest.TestCase):
             return subprocess.run(
                 ["bash", str(SCRIPTS / "decode.sh"), "--kind", "qwen",
                  "--in", str(source), "--out", str(out)],
-                cwd=REPO, env=env, capture_output=True, text=True, timeout=30, check=False,
+                cwd=REPO, env=env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False,
             )
 
         read_error = decode(self.work / "no-such-receipt", self.env)
@@ -469,7 +472,7 @@ class Study3AnalysisTests(unittest.TestCase):
                 result = subprocess.run(
                     ["bash", str(SCRIPTS / "decode.sh"), "--kind", "american-stories",
                      "--in", str(self.raw), "--out", str(out)],
-                    cwd=REPO, env=self.env, capture_output=True, text=True, timeout=30, check=False,
+                    cwd=REPO, env=self.env, capture_output=True, text=True, timeout=HANG_GUARD_SECONDS, check=False,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("line 2:", result.stderr)

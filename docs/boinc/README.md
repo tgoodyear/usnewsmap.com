@@ -16,8 +16,8 @@ the model lock and language routing. It publishes native ALTO and Parquet to
 - `usnm_assess`: [JP2 versus IIIF JPEG comparison](../notes/2026-10-16-boinc-assessment.md) (#456).
   Retired on 2 November 2026; it never sent work.
 - `usnm_gold`: [score a host's engine on public ground truth](server/gold-check.md#gold-check).
-- `usnm_surya`: [Surya 2 on CPUs, NVIDIA GPUs, and Intel GPUs](apps/surya.md) (#516, #842).
-  Retired on 2 November 2026; it sends no work.
+- `usnm_surya` (Surya 2, #516, #842): retired on 2 November 2026; it sends no work, and its
+  worker image and notes have been removed.
 - `usnm_ndlocr`: [Japanese NDLOCR-Lite/default-route CPU work](apps/ndlocr-lite.md),
   two-reading character-similarity validation and collection into `ocr-ja`.
 - `usnm_iris` (Iris Xe 4B pilot, #703) and `usnm_qwen_train` (LoRA training, #583): retired on
@@ -49,7 +49,6 @@ baselines and adapted models with `usnm_qwen`.
 - [Native OCR](apps/native-ocr.md): `usnm_ocr` and `usnm_gold` without a container runtime.
 - [Japanese OCR with NDLOCR-Lite](apps/ndlocr-lite.md): `usnm_ndlocr`.
 - [AMD GPUs](apps/amd-gpu.md) and [Intel and NVIDIA GPUs](apps/intel-gpu.md) for `usnm_qwen`.
-- [Surya 2](apps/surya.md): retired; kept for reading its results.
 
 ## Server
 

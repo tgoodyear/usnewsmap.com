@@ -52,11 +52,13 @@ case "$*" in
     extra_secret='{"name":"PRIVATE_SETTING","secretRef":"runtime-secret"},'
     [ "${STUB_BRIDGE_CLEAN_ENV:-0}" != 1 ] || extra_secret=""
     storage_name=${STUB_DEPLOYED_STORAGE_NAME:-$STUB_PROJECT_STORAGE}
+    bridge_step=""
+    [ -z "${STUB_DEPLOYED_BRIDGE_STEP:-}" ] || bridge_step="{\"name\":\"BRIDGE_STEP\",\"value\":\"$STUB_DEPLOYED_BRIDGE_STEP\"},"
     mount_options=${STUB_DEPLOYED_MOUNT_OPTIONS:-mfsymlinks,uid=1000,gid=1000,dir_mode=0775,file_mode=0775,cache=strict}
     if [[ "$*" == *"--name gold "* ]]; then
       echo "{\"volumes\":[{\"name\":\"project\",\"storageType\":\"AzureFile\",\"storageName\":\"$storage_name\",\"mountOptions\":\"$mount_options\"}],\"containers\":[{\"name\":\"bridge\",\"image\":\"${STUB_DEPLOYED_GOLD_IMAGE:-fixture@sha256:unchanged}\",\"resources\":{\"cpu\":1,\"memory\":\"2Gi\"},\"volumeMounts\":[{\"volumeName\":\"project\",\"mountPath\":\"/project\"}],\"env\":[{\"name\":\"BRIDGE_STEP\",\"value\":\"${STUB_DEPLOYED_GOLD_STEP:-gold-bundle}\"},{\"name\":\"GOLD_CAMPAIGN\",\"value\":\"v1-tess550\"},${extra_secret}{\"name\":\"AZURE_CLIENT_ID\",\"value\":\"client\"},{\"name\":\"KEY_VAULT_NAME\",\"value\":\"vault\"},{\"name\":\"DB_HOST\",\"value\":\"db.example.org\"},{\"name\":\"DB_NAME\",\"value\":\"usnmocr\"},{\"name\":\"MASTER_HOST\",\"value\":\"boinc.usnewsmap.com\"},{\"name\":\"PROJECT_DIR\",\"value\":\"/project\"},{\"name\":\"HANDOFF_DIR\",\"value\":\"/project/handoff\"}]}]}"
     else
-      echo "{\"volumes\":[{\"name\":\"project\",\"storageType\":\"AzureFile\",\"storageName\":\"$storage_name\",\"mountOptions\":\"$mount_options\"}],\"containers\":[{\"name\":\"bridge\",\"image\":\"${STUB_DEPLOYED_BRIDGE_IMAGE:-fixture@sha256:unchanged}\",\"resources\":{\"cpu\":0.5,\"memory\":\"1Gi\"},\"volumeMounts\":[{\"volumeName\":\"project\",\"mountPath\":\"/project\"}],\"env\":[{\"name\":\"BRIDGE_STEP\",\"value\":\"${STUB_DEPLOYED_BRIDGE_STEP:-iris-bundle-collect}\"},{\"name\":\"IRIS_CAMPAIGN\",\"value\":\"overproof-100-v12\"},${extra_secret}{\"name\":\"AZURE_CLIENT_ID\",\"value\":\"client\"},{\"name\":\"KEY_VAULT_NAME\",\"value\":\"vault\"},{\"name\":\"DB_HOST\",\"value\":\"db.example.org\"},{\"name\":\"DB_NAME\",\"value\":\"usnmocr\"},{\"name\":\"MASTER_HOST\",\"value\":\"boinc.usnewsmap.com\"},{\"name\":\"PROJECT_DIR\",\"value\":\"/project\"},{\"name\":\"HANDOFF_DIR\",\"value\":\"/project/handoff\"}]}]}"
+      echo "{\"volumes\":[{\"name\":\"project\",\"storageType\":\"AzureFile\",\"storageName\":\"$storage_name\",\"mountOptions\":\"$mount_options\"}],\"containers\":[{\"name\":\"bridge\",\"image\":\"${STUB_DEPLOYED_BRIDGE_IMAGE:-fixture@sha256:unchanged}\",\"resources\":{\"cpu\":0.5,\"memory\":\"1Gi\"},\"volumeMounts\":[{\"volumeName\":\"project\",\"mountPath\":\"/project\"}],\"env\":[${bridge_step}${extra_secret}{\"name\":\"AZURE_CLIENT_ID\",\"value\":\"client\"},{\"name\":\"KEY_VAULT_NAME\",\"value\":\"vault\"},{\"name\":\"DB_HOST\",\"value\":\"db.example.org\"},{\"name\":\"DB_NAME\",\"value\":\"usnmocr\"},{\"name\":\"MASTER_HOST\",\"value\":\"boinc.usnewsmap.com\"},{\"name\":\"PROJECT_DIR\",\"value\":\"/project\"},{\"name\":\"HANDOFF_DIR\",\"value\":\"/project/handoff\"}]}]}"
     fi ;;
   "containerapp job update"*) ;;
   "containerapp job start"*)
@@ -185,7 +187,7 @@ python3() { printf '%s' "$LOG_ANALYTICS_QUERY_HOSTS" > "$FIXTURE_DIR/hosts"; ech
         self.assertNotIn("Directory Readers", result.stdout)
 
 
-    def test_registration_uses_complete_execution_override_without_replacing_iris_defaults(self):
+    def test_registration_uses_complete_execution_override_without_replacing_settings(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(call.startswith("containerapp job update") for call in self.calls()))
@@ -193,7 +195,6 @@ python3() { printf '%s' "$LOG_ANALYTICS_QUERY_HOSTS" > "$FIXTURE_DIR/hosts"; ech
         [container] = template["containers"]
         env = {v["name"]: v.get("value") for v in container["env"]}
         self.assertEqual(env["BRIDGE_STEP"], "register-apps")
-        self.assertEqual(env["IRIS_CAMPAIGN"], "overproof-100-v12")
         self.assertIn({"name": "PRIVATE_SETTING", "secretRef": "runtime-secret"}, container["env"])
         self.assertEqual(container["image"], "fixture@sha256:unchanged")
         self.assertEqual(container["resources"], {"cpu": 0.5, "memory": "1Gi"})
@@ -711,11 +712,11 @@ class ProductionReconciliation(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("keyVaultHomeAccess", result.stderr)
 
-    def test_live_iris_settings_quota_and_additive_endpoint_are_preserved(self):
+    def test_live_quota_and_additive_endpoint_are_preserved(self):
         source = (ROOT / "boinc/infra/boinc/main.bicep").read_text()
         bridge = source.split("module bridgeJob ")[1].split("module initJob ")[0]
-        self.assertIn("value: 'iris-bundle-collect'", bridge)
-        self.assertIn("value: 'overproof-100-v12'", bridge)
+        self.assertNotIn("iris", bridge.lower())
+        self.assertNotIn("extraEnv", bridge)
         # The live share quota (raised by hand from 200 GB after #858), so a provision never
         # shrinks it under live data.
         self.assertIn("shareQuotaGb: 250", source)

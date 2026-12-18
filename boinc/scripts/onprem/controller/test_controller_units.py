@@ -89,9 +89,21 @@ def fake_az(folder, script):
 
 @unittest.skipUnless(shutil.which("flock"), "needs flock (Linux)")
 class LeaseBreak(unittest.TestCase):
-    def run_break(self, az_script, *extra):
+    def run_break(self, az_script, *extra, real_pgrep=False):
+        """Runs break-stale-lease.sh against a fake az.
+
+        The script refuses to act while any process on the machine has "batch_scheduler" in its
+        command line (pgrep -f). On a shared CI host that includes other jobs' test runs of the
+        batch scheduler, which come and go during this one, so the tests of the az handling run
+        with a pgrep that finds nothing. Only the test that proves the check itself sets
+        real_pgrep and starts its own scheduler process.
+        """
         with tempfile.TemporaryDirectory() as folder:
             bin_dir = fake_az(folder, az_script)
+            if not real_pgrep:
+                pgrep = bin_dir / "pgrep"
+                pgrep.write_text("#!/bin/sh\nexit 1\n")
+                pgrep.chmod(0o755)
             log = Path(folder) / "az.log"
             done = subprocess.run(
                 ["bash", str(LEASE_BREAK), "--lock", str(Path(folder) / "tick.lock"), "--attempts", "3", "--delay", "0", *extra],
@@ -151,7 +163,17 @@ class LeaseBreak(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             holder = subprocess.Popen(["flock", str(Path(folder) / "tick.lock"), "sleep", "30"])
             try:
-                time.sleep(0.5)
+                # Wait until the holder has the lock (it is held when a non-blocking take fails)
+                # instead of guessing how long a busy machine needs to start it. The limit only
+                # stops a hang.
+                limit = time.monotonic() + 600
+                held = False
+                while not held and time.monotonic() < limit:
+                    held = subprocess.run(
+                        ["flock", "-n", str(Path(folder) / "tick.lock"), "true"]).returncode != 0
+                    if not held:
+                        time.sleep(0.05)
+                self.assertTrue(held, "the holder never took the lock")
                 bin_dir = fake_az(folder, "exit 0")
                 log = Path(folder) / "az.log"
                 done = subprocess.run(
@@ -172,7 +194,7 @@ class LeaseBreak(unittest.TestCase):
             proc = subprocess.Popen([sys.executable, str(fake)])
             try:
                 time.sleep(0.3)
-                done, calls = self.run_break("exit 0")
+                done, calls = self.run_break("exit 0", real_pgrep=True)
             finally:
                 proc.kill()
                 proc.wait()
@@ -336,7 +358,7 @@ class Fixture(unittest.TestCase):
              "--state-parent", str(root / "lib"), "--scheduler", str(root / "scheduler.py"),
              "--tick-lock", str(self.lock), "--held-archive-lock", str(root / "archive.lock"),
              "--lock-wait-secs", "2", *extra],
-            env=environment, capture_output=True, text=True, timeout=60)
+            env=environment, capture_output=True, text=True, timeout=600)  # only stops a hang
 
     def command(self, plan):
         done = self.tick(plan, "--print-command")
@@ -507,24 +529,39 @@ class Tick(Fixture):
         # Released when the tick ends.
         self.assertEqual(subprocess.run(["flock", "-n", str(self.lock), "true"]).returncode, 0)
 
-    def hold(self, path, seconds, then="", shared=False):
+    def hold(self, path, seconds, then="", shared=False, release=False):
+        """Holds `path` for `seconds`. With release=True the hold lasts until release_hold(), for a
+        test that needs the lock held for as long as its ticks take, however long a busy machine
+        makes them; `seconds` is then only the limit that ends an abandoned holder."""
         ready = self.root / "held"
         ready.unlink(missing_ok=True)
+        released = self.root / "released"
+        released.unlink(missing_ok=True)
+        wait = (f'n=0; while [ -d "{self.root}" ] && [ ! -e "{released}" ] && [ $n -lt {seconds * 20} ]; do sleep 0.05; n=$((n+1)); done'
+                if release else f"sleep {seconds}")
         holder = subprocess.Popen(["flock", *(["-s"] if shared else []), str(path), "sh", "-c",
-                                   f'touch "{ready}"; sleep {seconds}; {then}'])
-        for _ in range(100):
-            if ready.exists():
-                break
+                                   f'touch "{ready}"; {wait}; {then}'])
+        # Waits for the holder to start; the limit only stops a hang.
+        limit = time.monotonic() + 600
+        while not ready.exists() and time.monotonic() < limit:
             time.sleep(0.05)
         self.assertTrue(ready.exists(), "the holder never took the lock")
         self.addCleanup(holder.wait)
         self.addCleanup(holder.kill)
+        # The test's directory goes in tearDown, before the cleanups, and the holder stops when it
+        # is gone, so a missing file here is fine.
+        self.addCleanup(lambda: released.touch() if released.parent.exists() else None)
         return holder
+
+    def release_hold(self, holder):
+        (self.root / "released").touch()
+        holder.wait(timeout=600)  # the lock goes with the holder's whole process tree; this stops a hang
 
     def test_a_busy_lock_is_waited_for(self):
         self.flags("native-feed-4", NATIVE_FLAGS)
         self.hold(self.lock, 1)
-        done = self.tick("native-feed-4")
+        # The wait only has to outlast the 1 s hold, and a busy machine can make that much longer.
+        done = self.tick("native-feed-4", "--lock-wait-secs", "300")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual([run["lock_held"] for run in self.runs()], [True])
 
@@ -614,9 +651,9 @@ class Tick(Fixture):
         self.assertIn("systemctl list-units --plain --no-legend --state=active,activating,deactivating "
                       "usnm-held-archive-*", (self.root / "systemctl.log").read_text())
         # Any run of held-archive.sh, under whatever unit, holds its lock.
-        holder = self.hold(self.root / "archive.lock", 2)
+        holder = self.hold(self.root / "archive.lock", 600, release=True)
         self.skipped(self.tick("native-feed-4"), "held_archive_running")
-        holder.wait(timeout=30)  # the lock goes with the holder's whole process tree
+        self.release_hold(holder)
         self.assertEqual(self.runs(), [])
         self.assertEqual(self.tick("native-feed-4", FAKE_ARCHIVE_STATE="failed").returncode, 0)
         # main waits on the lock instead: the archive starts main's tick itself as it ends.
@@ -638,9 +675,9 @@ class Tick(Fixture):
                     plan, FAKE_ARCHIVE_UNITS="usnm-held-archive-queue-feed-11.service").returncode, 0)
         self.assertEqual(len(self.runs()), 4)
         # A batch is under way again: the lock is held, whatever the file says.
-        holder = self.hold(self.root / "archive.lock", 2)
+        holder = self.hold(self.root / "archive.lock", 600, release=True)
         self.skipped(self.tick("native-feed-4"), "held_archive_running")
-        holder.wait(timeout=30)
+        self.release_hold(holder)
         gap.unlink()
         self.skipped(self.tick("native-feed-4", FAKE_ARCHIVE_STATE="active"), "held_archive_running")
         self.assertEqual(len(self.runs()), 4)
@@ -664,10 +701,10 @@ class Tick(Fixture):
                 self.skipped(self.tick("native-feed-4", FAKE_ARCHIVE_STATE="activating",
                                        FAKE_ARCHIVE_INVOCATION=other), "held_archive_running")
         # Queued, but another archive's batch holds the archive lock: still skipped.
-        holder = self.hold(self.root / "archive.lock", 2)
+        holder = self.hold(self.root / "archive.lock", 600, release=True)
         self.skipped(self.tick("native-feed-4", FAKE_ARCHIVE_STATE="activating",
                                FAKE_ARCHIVE_INVOCATION=invocation), "held_archive_running")
-        holder.wait(timeout=30)
+        self.release_hold(holder)
         (queued / invocation).unlink()
         self.skipped(self.tick("native-feed-4", FAKE_ARCHIVE_STATE="activating",
                                FAKE_ARCHIVE_INVOCATION=invocation), "held_archive_running")
@@ -687,7 +724,7 @@ class Tick(Fixture):
 
     def test_a_tick_waiting_for_the_lock_skips_once_the_archive_starts(self):
         self.flags("native-feed-4", NATIVE_FLAGS)
-        self.hold(self.lock, 30)
+        self.hold(self.lock, 600, release=True)
         state = self.root / "archive-state"
         environment = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
                        "FAKE_LOG": str(self.root / "log"), "FAKE_SYSTEMCTL_LOG": str(self.root / "systemctl.log"),
@@ -697,13 +734,14 @@ class Tick(Fixture):
             ["bash", str(TICK), "--plan", "native-feed-4", "--config-dir", str(self.root / "etc"),
              "--state-parent", str(self.root / "lib"), "--scheduler", str(self.root / "scheduler.py"),
              "--tick-lock", str(self.lock), "--held-archive-lock", str(self.root / "archive.lock"),
-             "--lock-wait-secs", "20", "--lock-recheck-secs", "1"],
+             "--lock-wait-secs", "300", "--lock-recheck-secs", "1"],
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         time.sleep(1.5)
         state.write_text("activating\n")
-        out, err = waiting.communicate(timeout=30)
+        out, err = waiting.communicate(timeout=600)  # only stops a hang
         self.assertEqual(waiting.returncode, 0, err)
-        self.assertLess(time.monotonic() - started, 10)
+        # It skipped when the archive started, long before the 300 s the lock wait would allow.
+        self.assertLess(time.monotonic() - started, 100)
         self.assertEqual(json.loads(out)["reason"], "held_archive_running")
         self.assertEqual(self.runs(), [])
 
@@ -713,7 +751,7 @@ class Tick(Fixture):
         self.flags("native-feed-4", NATIVE_FLAGS)
         state = self.root / "archive-state"
         self.hold(self.lock, 1, f'echo activating > "{state}"')
-        done = self.tick("native-feed-4", "--lock-wait-secs", "20", "--lock-recheck-secs", "10",
+        done = self.tick("native-feed-4", "--lock-wait-secs", "300", "--lock-recheck-secs", "10",
                          FAKE_ARCHIVE_FILE=str(state))
         self.skipped(done, "held_archive_running")
         self.assertEqual(self.runs(), [])
@@ -736,7 +774,7 @@ class Install(unittest.TestCase):
     def install(self, *extra):
         env = {**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}"}
         return subprocess.run(["bash", str(INSTALL), "--root", str(self.root / "target"), *extra],
-                              env=env, capture_output=True, text=True, timeout=60)
+                              env=env, capture_output=True, text=True, timeout=600)  # only stops a hang
 
     def checkout(self):
         tick = self.root / "target/opt/usnm/boinc/scripts/onprem/controller/controller-tick.sh"

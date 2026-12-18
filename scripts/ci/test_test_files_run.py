@@ -28,7 +28,6 @@ ARCHIVED = "scripts/archive/"
 # Test files nothing runs today, path -> why. The list can only shrink: a file that starts to
 # run, or is deleted, must be removed from it (test_allowlist_holds_only_unrun_files).
 ALLOWED_UNRUN = {
-    "boinc/apps/surya/test_run.py": "retired app (docs/boinc/apps/surya.md, Retirement); kept for its history",
     "boinc/scripts/native_ocr_client_test.py": "an integration harness run by hand against a stock BOINC client, not a unit test",
     "docs/reports/2026-10-language-analysis/test_audit329.py": "study code kept with its dated report",
     "docs/reports/2026-11-cherokee/scripts/test_chr_advocate_oai.py": "study code kept with its dated report",
@@ -60,7 +59,7 @@ def tracked_test_files():
 
 # Tests an image runs by their path inside it, in-image directory -> the directory its
 # Containerfile copies them from.
-IMAGE_DIRS = {"/opt/train": "boinc/apps/train"}
+IMAGE_DIRS = {}
 
 def is_test_name(name):
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))

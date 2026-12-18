@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarizes boinc/scripts/iris-bench.sh trials (#736) into the issue's results table.
+"""Summarizes boinc/scripts/iris-bench.sh trials (the script has since been removed) (#736) into the issue's results table.
 
   iris-bench-report.py --dir DIR [--reference LABEL]
 

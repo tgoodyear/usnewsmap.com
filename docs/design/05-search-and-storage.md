@@ -485,7 +485,7 @@ One account (**free tier**, provisioned throughput, NoSQL API, `disableLocalAuth
 - **Commit order.** Cosmos transactions don't span containers, so a worker writes dependent items first (issue upserts, which are idempotent) and makes the batch's `status=curated` patch the **last** write, conditional on its lease. A crash at any point leaves the batch un-curated and retryable, never marked done with incomplete issue state.
 - **Progress and retries.** Every state transition is one patch (~10 RU). Failures record `last_error` and `attempts`, and a failed batch can be re-queued with a single query plus patch.
 - **Change feed.** The `index` job reads the `batches` change feed (pull model) to find batches that became `curated` since its last continuation token. This is a natural driver for incremental indexing. The Rust SDK added change-feed pull in 0.37.
-- **Operator queries.** `SELECT * FROM b WHERE b.status = 'failed'`, "titles with county-precision geocodes awaiting review", "issues not in the current index". These run from the Data Explorer or a tiny admin CLI subcommand.
+- **Operator queries.** `SELECT * FROM b WHERE b.status = 'failed'`, "titles with county-precision geocodes awaiting review", "issues not in the current index". These run from the Data Explorer; `usnm-ingest` has no admin subcommand.
 
 **Throughput budget.**
 

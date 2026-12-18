@@ -84,7 +84,7 @@ It replaces code and units atomically, records `COMMIT`, keeps rollback copies u
 
 ### Exchange account and nodes' group
 
-The exchange account `stusnmo<suffix>` holds `ocr-out` and, on the Azure Storage Queues backend, the OCR queues; prod's work queues are PostgreSQL with pgmq ([queues](../../scripts/onprem/queue/README.md)), so the queue steps below that name Azure roles describe the Azure backend. `ocr-out` is what [`ocr-sync`](#ocr-pickup-ocr-sync-296) copies into `curated`. Its firewall allows `USNM_OCR_NODE_IPS` (the nodes' public IP; a list or CIDR ranges also work), kept private in the settings store and never in the repository ([Settings](environments-and-deploys.md#settings)). The provision adds a Microsoft.Storage service endpoint to `snet-cae`, which drops open connections from the subnet to storage public endpoints (not the lake's private endpoint), so run it while no ingest job runs.
+The exchange account `stusnmo<suffix>` is what the provision creates for `ocr-out` and, on the Azure Storage Queues backend, the OCR queues. Prod no longer uses it for either since the Azure exit on 19 November 2026 (#1367): `ocr-out` is a local on-prem directory shared over NFS by the BOINC host and the batch container, and the work queues are PostgreSQL with pgmq ([queues](../../scripts/onprem/queue/README.md)). The Azure roles and firewall steps below describe the exchange account and the Azure queue backend; they do not describe where prod's `ocr-out` is. `ocr-out` is what [`ocr-sync`](#ocr-pickup-ocr-sync-296) copies into `curated`. Its firewall allows `USNM_OCR_NODE_IPS` (the nodes' public IP; a list or CIDR ranges also work), kept private in the settings store and never in the repository ([Settings](environments-and-deploys.md#settings)). The provision adds a Microsoft.Storage service endpoint to `snet-cae`, which drops open connections from the subnet to storage public endpoints (not the lake's private endpoint), so run it while no ingest job runs.
 
 ```sh
 scripts/azure/settings.sh --env prod --key USNM_OCR_NODE_IPS --value 203.0.113.7   # the nodes' public IP, private: the settings store
@@ -265,7 +265,7 @@ Keep-set scans are copied to Cold container `scans` in `SCAN_ARCHIVE_ACCOUNT` ([
 
 ## OCR pickup: ocr-sync (#296)
 
-`usnm-ingest ocr-sync` imports OCR output from `ocr-out` into the lake ([12 §12.5 Step 8](../design/12-onprem-ocr-pipeline.md)). Runs hold the Cosmos lock `ops/ocr-sync` (holder `usnm-batch-<pid>-<nanos>` on-prem, #1133). Logs carry page ids, paths and reason codes, never text.
+`usnm-ingest ocr-sync` imports OCR output from `ocr-out` into the lake ([12 §12.5 Step 8](../design/12-onprem-ocr-pipeline.md)). On-prem it reads `ocr-out` and writes `curated` as local on-prem directories in the batch container. Runs hold the Cosmos lock `ops/ocr-sync` (holder `usnm-batch-<pid>-<nanos>` on-prem, #1133). Logs carry page ids, paths and reason codes, never text.
 
 **Where it runs (#917).** With `USNM_OCR_SYNC_ONPREM` (prod), in the batch container, CT 215 on its Proxmox host, as the container's Arc identity (`USNM_BATCH_HOST`). Its `usnm-ocr-sync.timer` (home-infra `scripts/lab/batch-ct-ingest.sh`) runs `usnm-ingest ocr-sync --max-runtime-secs 3000` at minute 17 from a commit-pinned released binary, reading `/etc/usnm/ingest.env`, not the stack. After changing any setting below with `scripts/azure/settings.sh` and provisioning, rewrite that file with `scripts/onprem/ingest-env.sh` (shown under seeding). Journal: `journalctl -u usnm-ocr-sync`; metrics go to the environment's Application Insights. Grants (`infra/modules/ocr-sync-runner.bicep`):
 
@@ -364,6 +364,8 @@ scripts/azure/provision.sh --env prod
 scripts/onprem/ingest-env.sh --env prod --curated <local curated dir> | ssh root@<proxmox-host> /root/batch-ct-ingest.sh --env-file -
 ```
 
+**Do not run that last line against prod as it stands.** `scripts/onprem/ingest-env.sh` still writes the Azure queue and blob endpoints from the stack's outputs as `USNM_OCR_QUEUE_URL`, `USNM_OCR_OUT_URL` and `USNM_OCR_QUARANTINE_URL`. Prod's file was set by hand at the cutover of 19 November 2026 to the PostgreSQL queue and the local directories, so writing it again from the script would point the batch container back at Azure. Until the script can write the local settings (#2532), change a single setting by editing the file in the batch container.
+
 **Quarantine.** Rejects stay 30 days as `rejects/<run>/<source path>` (dead letters `rejects/<run>/deadletter/<message id>.txt`) with a `.reason.json` (reason, source, ETag, size, creation time; never content; oversized sources get only the record). Read them with an operator's own sign-in from an allowed IP (the firewall allows the node IPs and the subnet). After a fix, put one reason's rejects back where they came from; the same run checks them again:
 
 ```sh
@@ -382,7 +384,7 @@ pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --report
 
 - `usnm-ocrs-failed-alert-<env>` (severity 2, every 15 min): `ingest.command_failures` for `ocr-sync` in 30 minutes; the error is in the journal. Needs `usnm-ingest` from #1139 or later (`batch-ct-ingest.sh --install`); the other two work with any release.
 - `usnm-ocrs-stale-alert-<env>` (severity 2, every 15 min): no `ocr.out.oldest_age_s` for over 2 hours (2 h 20 min): a stopped timer, down container, killed run or lost telemetry.
-- `usnm-ocrs-backlog-alert-<env>` (severity 3, hourly): oldest part over 72 hours (`ocr.out.parts_left` has the count). `ocr-out` deletes blobs 30 days after last change, so an old backlog is lost.
+- `usnm-ocrs-backlog-alert-<env>` (severity 3, hourly): oldest part over 72 hours (`ocr.out.parts_left` has the count). On the Azure exchange account, `ocr-out` deletes blobs 30 days after last change, so an old backlog is lost.
 
 The Azure job instead uses `usnm-ingest-job-failed-alert-<env>` (severity 2; #308) and the backlog alert.
 
@@ -403,7 +405,7 @@ scripts/azure/provision.sh --env prod
 
 ### Re-read pages into search (#1415)
 
-Re-read text takes the path above. Nothing new goes into the index. BOINC's `usnm_ocr` and line jobs publish to `ocr-out`, the hourly `ocr-sync` checks and imports them into `curated/ocr-local/`, and a release with `USNM_OCR_LOCAL` (on in prod) puts our text in place of LoC's page by page: rule v1 for whole pages, `line-merge-v1` for line jobs. Each replaced page's engine and batch are in `ocr_local_pages.bin`, the counts by reason, language and engine in `ocr_local.json`, and LoC's text stays in the curated store. Published batches change only at a [full rebuild](rebuild-and-index-storage.md#full-rebuild-on-prem). The serving version on 12 November 2026, `pages-v20261026-1`, replaced 21,290 of 25,846 pages considered (`ocr_local.json`): 20,652 German `frak2021` pages, 636 English and 2 French. Re-reads imported since then, BOINC's and Cherokee's line jobs among them, wait for the next full rebuild.
+Re-read text takes the path above. Nothing new goes into the index. BOINC's `usnm_ocr` and line jobs publish to the local `ocr-out`, the hourly `ocr-sync` checks and imports them into `curated/ocr-local/`, and a release with `USNM_OCR_LOCAL` (on in prod) puts our text in place of LoC's page by page: rule v1 for whole pages, `line-merge-v1` for line jobs. Each replaced page's engine and batch are in `ocr_local_pages.bin`, the counts by reason, language and engine in `ocr_local.json`, and LoC's text stays in the curated store. Published batches change only at a [full rebuild](rebuild-and-index-storage.md#full-rebuild-on-prem). The serving version on 12 November 2026, `pages-v20261026-1`, replaced 21,290 of 25,846 pages considered (`ocr_local.json`): 20,652 German `frak2021` pages, 636 English and 2 French. Re-reads imported since then, BOINC's and Cherokee's line jobs among them, wait for the next full rebuild.
 
 Before that rebuild:
 

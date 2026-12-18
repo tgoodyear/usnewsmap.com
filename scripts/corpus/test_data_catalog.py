@@ -232,9 +232,22 @@ class CatalogTests(unittest.TestCase):
             # Recording the batch becomes one long statement, as on a cold cache.
             conn.execute("""CREATE TRIGGER slow AFTER INSERT ON batches BEGIN SELECT count(*) FROM
                 (SELECT 1 FROM events a, events b, events c, events d LIMIT 100000000); END""")
-        with mock.patch.object(c, "REFRESH_SECONDS", 0.5):
+        path = self.throughput(ocr_import_pages=[1, 2, 3])
+        real_ingest = c.ingest
+
+        def ingest_with_short_deadline(db, batch, deadline=None):
+            # refresh_live reads and validates its inputs before it opens the catalog, and on a
+            # busy machine that alone can outlast a short REFRESH_SECONDS. What is proved here is
+            # that the deadline handed to ingest bounds the transaction, so ingest gets a deadline
+            # of 0.5 s counted from the moment it is called.
+            self.assertIsNotNone(deadline)
+            return real_ingest(db, batch, time.monotonic() + 0.5)
+
+        # The refresh's own deadline is long, so the steps before the ingest cannot run out of it.
+        with mock.patch.object(c, "REFRESH_SECONDS", 300), \
+                mock.patch.object(c, "ingest", ingest_with_short_deadline):
             with self.assertRaises(sqlite3.OperationalError) as caught:
-                self.refresh(self.throughput(ocr_import_pages=[1, 2, 3]))
+                self.refresh(path)
         self.assertEqual(c.failure_cause(caught.exception), "SQLITE_INTERRUPT")
         self.assertEqual(self.committed_batches(), before)
 

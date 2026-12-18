@@ -389,14 +389,12 @@ flowchart LR
     CTRL[Priority controller<br/>claim · export · collect]
     SRV[BOINC server<br/>boinc.usnewsmap.com]
     SYNC[ocr-sync pickup<br/>hourly]
+    Q[(ocr-priority · ocr-bulk<br/>PostgreSQL · pgmq)]
+    OUT[(ocr-out<br/>local NFS)]
+    HO[(Hand-off state<br/>journals · lease)]
+    LAKE[(Curated lake<br/>local NFS)]
     REL[Release build]
     API[API and searcher]
-  end
-  subgraph AZ["Azure"]
-    HO[(boinc-handoff<br/>journals · lease)]
-    Q[(ocr-priority · ocr-bulk<br/>Storage queues)]
-    OUT[(ocr-out)]
-    LAKE[(Curated lake)]
   end
   V[Volunteers<br/>pinned worker]
   R2[(R2 · Qwen model files)]
@@ -412,7 +410,9 @@ flowchart LR
   OUT --> SYNC --> LAKE --> REL --> API
 ```
 
-The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. The hand-off state in `boinc-handoff` is moving to the BOINC host ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367); [local hand-off journals](onprem.md#local-handoff-journals)).
+The OCR queues are PostgreSQL with pgmq on a queue host of their own: `ocr-sync` sends to them as `ingest_producer`, and the controller's `claim` and `collect` steps read and delete as `boinc_claim` ([queues](../../../scripts/onprem/queue/README.md)). The Azure Storage queues are not used by anything running today.
+
+The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. Since 19 November 2026 ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367)) `ocr-out` is a local on-prem directory shared over NFS by the BOINC host and the batch container ([local lake mounts](local-state.md#local-lake-mounts)), and the hand-off state is on the BOINC host ([local hand-off journals](onprem.md#local-handoff-journals)).
 
 ## Boundaries
 

@@ -233,9 +233,7 @@ Results already sent can still be reported, and workunits and signed versions st
 Rollback restores the saved `deprecated` values and needs the same reload and
 coordinated feeder refresh. Before you start, check that no controller plan, timer
 or feed still stages work for the app.
-`usnm_surya` was retired this way on 2 November 2026; its
-[retirement notes](../apps/surya.md#retirement-2-november-2026) list the steps and the
-state before and after.
+`usnm_surya` was retired this way on 2 November 2026.
 
 `usnm_assess`, `usnm_iris` and `usnm_qwen_train` were retired the same way later on
 2 November 2026 (#529), when two app names were also corrected:
@@ -271,7 +269,9 @@ does not itself refresh the slot map; coordinate the feeder-only boundary after 
 
 Retiring an app no longer leaves its daemons running. Restoring `usnm_surya`, `usnm_assess`,
 `usnm_iris` or `usnm_qwen_train` now also needs its daemons and validator links back in
-`render_config`, and a new server image.
+`render_config`, and a new server image. `usnm_iris` also needs, from before their removal in git history: its work-unit templates, job
+contracts and campaign scripts, the `usnm_iris_check` validator and `iris-check.py` with their
+build steps in the bridge image, and the `iris-bundle-*` commands in `bridge-job.sh`.
 
 ## Moving the project share
 

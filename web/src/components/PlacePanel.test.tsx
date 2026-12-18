@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
-import type { HitItem } from "../api/types";
-import { Hit } from "./PlacePanel";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ApiError, api, type SearchParams } from "../api/client";
+import type { HitItem, HitsResponse } from "../api/types";
+import { Hit, PlacePanel } from "./PlacePanel";
 
 const page: HitItem = {
   doc_id: "sn83025517_1945-01-01_ed-1_seq-4",
@@ -16,7 +18,10 @@ const page: HitItem = {
   links: { viewer: "https://www.loc.gov/resource/sn83025517/1945-01-01/ed-1/?sp=4" },
 };
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("Hit", () => {
   it("marks a page whose text is our own OCR and links to LoC's page image", () => {
@@ -179,5 +184,103 @@ describe("Hit", () => {
       expect(document.querySelectorAll(".badge")).toHaveLength(0);
       cleanup();
     }
+  });
+});
+
+describe("PlacePanel", () => {
+  const params: SearchParams = { q: "railroad", mode: "phrase", bucket: "auto" };
+  const response = (over: Partial<HitsResponse> = {}): HitsResponse => ({
+    index_version: "v1",
+    place: { id: "P1", name: "Macon", state: "GA" },
+    title: null,
+    total: 1234,
+    days: 1,
+    items: [page],
+    next_cursor: null,
+    ...over,
+  });
+
+  function open(props: Partial<React.ComponentProps<typeof PlacePanel>> = {}) {
+    const onSort = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <PlacePanel
+          params={params}
+          version="v1"
+          placeId="P1"
+          placeName="Macon"
+          sort="oldest"
+          onSort={onSort}
+          windowHits={1234}
+          synthetic={false}
+          onClose={onClose}
+          {...props}
+        />
+      </QueryClientProvider>,
+    );
+    return { onSort, onClose };
+  }
+
+  it("names the place from the answer and counts pages and days, with commas and a singular day", async () => {
+    vi.spyOn(api, "hits").mockResolvedValue(response());
+    open({ placeName: "P1" });
+    expect(screen.getByText("Loading…")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Macon, GA" })).toBeTruthy();
+    expect(screen.getByText("1,234 pages in this search on 1 day")).toBeTruthy();
+    expect(screen.getByRole("complementary", { name: "Pages from P1" })).toBeTruthy();
+  });
+
+  it("says how many pages fall up to the current date when that differs from the total", async () => {
+    vi.spyOn(api, "hits").mockResolvedValue(response({ days: 40 }));
+    open({ windowHits: 900 });
+    expect(await screen.findByText("1,234 pages in this search on 40 days · 900 up to the current date")).toBeTruthy();
+  });
+
+  it("marks the current order, reports a change, and closes", async () => {
+    vi.spyOn(api, "hits").mockResolvedValue(response());
+    const { onSort, onClose } = open({ sort: "newest" });
+    await screen.findByText(/pages in this search/);
+    const order = screen.getByRole("group", { name: "Order of pages" });
+    expect(within(order).getByRole("button", { name: "Newest first" }).getAttribute("aria-pressed")).toBe("true");
+    expect(within(order).getByRole("button", { name: "Oldest first" }).getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(within(order).getByRole("button", { name: "Most mentions" }));
+    expect(onSort).toHaveBeenCalledWith("relevant");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the next page of the list with the cursor, and stops offering more at the end", async () => {
+    const hits = vi
+      .spyOn(api, "hits")
+      .mockResolvedValueOnce(response({ next_cursor: "c2" }))
+      .mockResolvedValueOnce(
+        response({ items: [{ ...page, doc_id: "sn83025517_1945-01-02_ed-1_seq-1" }], next_cursor: null }),
+      );
+    open();
+    await screen.findByText(/pages in this search/);
+    expect(screen.getAllByRole("listitem")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await waitFor(() => expect(screen.getAllByRole("listitem")).toHaveLength(2));
+    expect(hits.mock.calls[1]![4]).toBe("c2");
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("shows the API's hint for a failure, else its message, else a plain sentence", async () => {
+    const problem = (hint?: string) =>
+      new ApiError({ type: "x", title: "t", status: 503, detail: "the index is busy", hint });
+    vi.spyOn(api, "hits").mockRejectedValueOnce(problem("Try again in a minute."));
+    open();
+    expect((await screen.findByRole("alert")).textContent).toBe("Try again in a minute.");
+    cleanup();
+
+    vi.spyOn(api, "hits").mockRejectedValueOnce(problem());
+    open();
+    expect((await screen.findByRole("alert")).textContent).toBe("the index is busy");
+    cleanup();
+
+    vi.spyOn(api, "hits").mockRejectedValueOnce(new TypeError("network"));
+    open();
+    expect((await screen.findByRole("alert")).textContent).toBe("Could not load pages.");
   });
 });
