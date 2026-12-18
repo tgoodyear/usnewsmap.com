@@ -1122,6 +1122,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("holds batch 0001's receipt", errors[-1]["error"])
 
+    def test_a_job_whose_page_was_freed_archives_without_it(self):
+        # handoff_retention.py prune-job-pages frees `page` and keeps the journals (#2508).
+        (self.handoff / "jobs" / job_id(1) / "page").unlink()
+        code, receipt, _ = run(self.argv("--apply", "--confirm-controller-paused"))
+        self.assertEqual(code, 0, receipt)
+        archived = self.batch / "bridge/jobs" / job_id(1)
+        self.assertEqual(sorted(path.name for path in archived.iterdir()), ["record.json", "request.json"])
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(2) / "page").exists())
+        self.assertFalse((self.handoff / "jobs" / job_id(1)).exists())
+
     def test_a_bridge_plan_resumes_only_with_its_own_manifest(self):
         argv = self.argv("--apply", "--confirm-controller-paused")
         with mock.patch.object(archive, "move", side_effect=archive.Refused("injected")):

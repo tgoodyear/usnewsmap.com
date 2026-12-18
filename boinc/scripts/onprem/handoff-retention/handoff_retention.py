@@ -41,8 +41,65 @@ it appends a journal line before each unlink and another after it, both fsynced,
 --commit the run came from. --max-bundles (default 5000) and --max-bytes (default 200 GB)
 bound a run; a file that would pass --max-bytes ends the run before it is touched. Run it as
 root on the BOINC host: the files are root's 0600.
+
+  handoff_retention.py prune-job-pages --root DIR --dispatch-jobs DIR --archive DIR
+      --kept-root DIR [--kept-root DIR ...] --confirmed FILE --journal FILE
+      [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
+      [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
+      [--max-jobs N] [--max-bytes N]
+
+Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
+archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
+else: `request.json`, `record.json` and the sidecars stay, and so does the directory.
+
+The invariant, which no option overrides: this step never deletes a scan, only a copy of one,
+because a scan must never be fetched twice. Just before a `page` is unlinked, the copy in the
+kept store (--kept-root: a directory holding keep/ and buffer/, as scan_confirm.py reads them)
+is opened and read, the `page` is read, and both sha256 values are computed and must be equal
+and equal to the digest the job's record names. The confirmation list, the record and the
+sidecars are not trusted for this. A kept copy that is missing, unreadable, not a regular
+file, or that resolves to a path inside --root or --archive (so it would be the `page` itself,
+or a link that this step could remove) keeps the `page`, counted as "kept: no confirmed
+primary". A kept copy that is another hard link to the same data is accepted, since that link
+stays in the kept store.
+
+A `page` goes only when all of these hold as well:
+  - the bridge's journal (`record.json` beside it) is in stage `submitted`, and names no hold;
+  - the job's dispatch record (<dispatch-jobs>/<id>/record.json, or for an archived job
+    batches/NNNN/handoff/dispatch/jobs/<id>/record.json under --archive or a
+    --dispatch-archive) is in stage `published` and names no hold. A `reserved` or `failed`
+    job, a held one, and one with no dispatch record are never touched;
+  - the journal's stamp, the journal file, the dispatch record file and the `page` are all at
+    least --min-age-days old (default 14, at least 5). The dispatch record has no collection
+    time, so its file's modification time stands for when it was published. The controller
+    draws a page for a spot check once, when its result is first seen back or published, and
+    gives up a replay not made within 96 hours (NATIVE_SPOT_MAX_AGE and
+    CONTAINER_SPOT_MAX_AGE in batch_scheduler.py); the replay reads `page` when it is made;
+  - the scan's sha256 is on the --confirmed list, as for prune-bundles. This is a cheap first
+    test; the read described above is the one that counts;
+  - no archive batch whose bridge step is unfinished (a bridge-plan.json without
+    receipts/bridge.json) names the job: that step checks each planned file when it resumes.
+
+Without --delete it takes no lock, changes nothing and reports what it would free. With
+--delete it holds the locks `archive_history.py bridge --apply` holds (--lock-file, default the
+host's two step locks, then <root>/.lock, the bridge's own) for the whole run, so a `page`
+cannot go between that step's plan and its moves, and no bridge step reads a job while its
+`page` goes. A lock still held after --lock-wait-mins (default 10) ends the run with nothing
+deleted. Each unlink is journalled before and after, as for prune-bundles. --max-jobs (default
+2000) and --max-bytes (default 200 GB) bound a run and the time the locks are held.
+
+The archive hard-links a job's files into its batch when both are on one filesystem, so a
+`page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
+gives `bytes` (the size of every `page` unlinked) and `bytes_freed` (only those whose last link
+went); `still_linked` counts the rest, whose space is freed when the other name goes. An
+archived batch's `receipts/bridge.json` keeps the digest of the tree as it was archived
+(`journals.archive_digest`); after this step that tree no longer holds the freed `page` files,
+which the journal lists.
 """
 import argparse
+import calendar
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -254,6 +311,294 @@ def prune_bundles(a):
     return 0
 
 
+# --- prune-job-pages -------------------------------------------------------------------------
+
+PAGE = "page"
+BATCH_NAME = re.compile(r"[0-9]{4}")
+PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(?P<ed>\d+)/seq-(?P<seq>\d+)")
+SAFE = re.compile(r"[A-Za-z0-9_-]+")
+STAMP = re.compile(r"\d{8}T\d{6}\d{6}Z")
+KEPT_SETS = ("keep", "buffer")
+# The locks `archive_history.py bridge --apply` holds besides <root>/.lock (DEFAULT_BRIDGE_LOCKS).
+DEFAULT_STEP_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lock")
+LOCK_RETRY_SECS = 5
+NO_PRIMARY = "kept: no confirmed primary"
+MAX_RECORD_BYTES = 4 << 20
+
+
+@contextlib.contextmanager
+def flocked(paths, existing, wait_secs):
+    """A non-blocking exclusive flock on every path, tried again until wait_secs have passed.
+    A try that finds one held lets go of those it took. The path in `existing` is never
+    created: its absence means it is not the lock its holder uses."""
+    deadline = time.monotonic() + wait_secs
+    while True:
+        with contextlib.ExitStack() as stack:
+            busy = None
+            for path in paths:
+                if path == existing and not os.path.isfile(path):
+                    sys.exit(f"error: {path} is missing: its holder would have created it; nothing deleted")
+                handle = stack.enter_context(open(path, "a"))
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy = path
+                    break
+                stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+            if busy is None:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            sys.exit(f"error: {busy} is locked: a controller tick or bridge step is running; nothing deleted")
+        time.sleep(min(LOCK_RETRY_SECS, max(0.0, deadline - time.monotonic())))
+
+
+def read_record(path):
+    """A job record (an object with a stage and a job), or None when there is no usable one."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RECORD_BYTES:
+            return None, None
+        with open(path) as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(record, dict) or not isinstance(record.get("stage"), str) \
+            or not isinstance(record.get("job"), dict):
+        return None, None
+    return record, st
+
+
+def batch_dirs(archive):
+    base = os.path.join(archive, "batches")
+    if not os.path.isdir(base):
+        return []
+    return [os.path.join(base, name) for name in sorted(os.listdir(base))
+            if BATCH_NAME.fullmatch(name) and os.path.isdir(os.path.join(base, name))
+            and not os.path.islink(os.path.join(base, name))]
+
+
+def unfinished_batch_jobs(archive):
+    """The jobs of every archive batch whose bridge step planned and did not finish."""
+    jobs = set()
+    for batch in batch_dirs(archive):
+        plan = os.path.join(batch, "bridge-plan.json")
+        if not os.path.lexists(plan) or os.path.isfile(os.path.join(batch, "receipts", "bridge.json")):
+            continue
+        try:
+            with open(plan) as f:
+                planned = json.load(f)["jobs"]
+            if not isinstance(planned, dict):
+                raise ValueError("jobs is not an object")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            sys.exit(f"error: {plan} is unreadable ({e}); nothing deleted")
+        jobs.update(planned)
+    return jobs
+
+
+def job_dirs(a):
+    """(job id, its directory, where its dispatch record may be) for the live jobs, then the
+    archived ones of each batch whose bridge step is complete."""
+    live = os.path.join(a.root, "jobs")
+    for name in sorted(os.listdir(live)):
+        if BUNDLE_ID.fullmatch(name):
+            yield name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
+    for batch in batch_dirs(a.archive):
+        if not os.path.isfile(os.path.join(batch, "receipts", "bridge.json")):
+            continue
+        jobs = os.path.join(batch, "bridge", "jobs")
+        if os.path.islink(jobs) or not os.path.isdir(jobs):
+            continue
+        number = os.path.basename(batch)
+        for name in sorted(os.listdir(jobs)):
+            if BUNDLE_ID.fullmatch(name):
+                yield name, os.path.join(jobs, name), [
+                    os.path.join(a.dispatch_jobs, name, "record.json")] + [
+                    os.path.join(root, "batches", number, "handoff", "dispatch", "jobs", name, "record.json")
+                    for root in [a.archive] + a.dispatch_archive]
+
+
+def stamp_time(record):
+    """The journal's stamp (`%Y%m%dT%H%M%S%6fZ`, UTC) as a time, or None."""
+    stamp = record.get("stamp")
+    if not isinstance(stamp, str) or not STAMP.fullmatch(stamp):
+        return None
+    try:
+        return calendar.timegm(time.strptime(stamp[:15], "%Y%m%dT%H%M%S"))
+    except ValueError:
+        return None
+
+
+def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now):
+    """(lstat of the page, the record's scan digest, None) for a page every recorded condition
+    lets go, else (lstat or None, None, why it is kept). (None, None, None): no page here."""
+    path = os.path.join(directory, PAGE)
+    try:
+        if not stat.S_ISDIR(os.lstat(directory).st_mode):
+            return None, None, "job directory is not a directory"
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None, None  # already freed, or moved by the archive
+    if not stat.S_ISREG(st.st_mode):
+        return None, None, "page is not a regular file"
+    record, record_st = read_record(os.path.join(directory, "record.json"))
+    if record is None or record["job"].get("id") != job:
+        return st, None, "no readable journal for this job"
+    if record["stage"] != "submitted":
+        return st, None, f"journal stage is {record['stage']}"
+    if record.get("held") is not None:
+        return st, None, "held"
+    dispatch = dispatch_st = None
+    for candidate in dispatch_paths:
+        if os.path.lexists(candidate):
+            dispatch, dispatch_st = read_record(candidate)
+            if dispatch is None or dispatch["job"].get("id") != job:
+                return st, None, "dispatch record is unreadable"
+            break
+    if dispatch is None:
+        return st, None, "no dispatch record"
+    if dispatch["stage"] != "published":
+        return st, None, f"dispatch record is {dispatch['stage']}"
+    if dispatch.get("held") is not None:
+        return st, None, "held"
+    stamped = stamp_time(record)
+    if stamped is None:
+        return st, None, "journal has no readable stamp"
+    if now - max(stamped, record_st.st_mtime, dispatch_st.st_mtime, st.st_mtime) < a.min_age_days * 86400:
+        return st, None, "newer than the minimum age"
+    if job in unfinished:
+        return st, None, "in an unfinished archive batch"
+    scan = record["job"].get("scan")
+    sha, size = (scan.get("sha256"), scan.get("bytes")) if isinstance(scan, dict) else (None, None)
+    if not isinstance(sha, str) or not BUNDLE_ID.fullmatch(sha) or size != st.st_size:
+        return st, None, "page is not the scan its journal names"
+    if sha not in confirmed:
+        return st, None, NO_PRIMARY
+    return st, sha, None
+
+
+def kept_paths(record, roots):
+    """Where the kept store can hold the job's scan, as scan_confirm.py lays it out."""
+    message = record["job"].get("message")
+    if not isinstance(message, dict):
+        return
+    m = PAGE_SLUG.fullmatch(str(message.get("page")))
+    batch = message.get("batch")
+    if not m or not isinstance(batch, str) or not SAFE.fullmatch(batch):
+        return
+    for root in roots:
+        for set_ in KEPT_SETS:
+            for ext in ("jp2", "jpg"):
+                yield os.path.join(root, set_, batch, m["lccn"], m["date"], m["ed"], f"{m['seq']}.{ext}")
+
+
+def file_sha256(fd):
+    digest = hashlib.sha256()
+    while True:
+        block = os.read(fd, 1 << 20)
+        if not block:
+            return digest.hexdigest()
+        digest.update(block)
+
+
+def inside(path, directory):
+    return os.path.commonpath([path, directory]) == directory
+
+
+def primary_confirmed(a, directory, st, sha):
+    """True only when, read now, a kept-store copy and the page both hash to `sha`, and the kept
+    copy is a file this step cannot remove. Nothing recorded is trusted here."""
+    page = os.path.join(directory, PAGE)
+    record, _ = read_record(os.path.join(directory, "record.json"))
+    if record is None:
+        return False
+    try:
+        fd = os.open(page, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        now_st = os.fstat(fd)
+        if not stat.S_ISREG(now_st.st_mode) or not os.path.samestat(now_st, st) or file_sha256(fd) != sha:
+            return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    own = [os.path.realpath(a.root), os.path.realpath(a.archive)]
+    for candidate in kept_paths(record, a.kept_root):
+        real = os.path.realpath(candidate)
+        # A kept copy under the hand-off root or the archive is the page, or a link this step
+        # could remove: it is not a primary.
+        if any(inside(real, mine) for mine in own):
+            continue
+        try:
+            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            kept_st = os.fstat(fd)
+            if stat.S_ISREG(kept_st.st_mode) and kept_st.st_size == st.st_size and file_sha256(fd) == sha:
+                return True
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return False
+
+
+def prune_job_pages(a):
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    totals = {"pages": 0, "bytes": 0, "bytes_freed": 0, "still_linked": 0, "kept": {}, "stopped": None}
+    confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
+    locks = list(a.lock_file or DEFAULT_STEP_LOCKS) + [os.path.join(a.root, ".lock")]
+    with contextlib.ExitStack() as stack:
+        journal = None
+        if a.delete:
+            stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
+            journal = stack.enter_context(open(a.journal, "a"))
+        # Read under the locks: the archive's bridge step writes its plan while it holds them.
+        unfinished = unfinished_batch_jobs(a.archive)
+        unlinked = {}  # (device, inode) -> names a dry run has counted as removed
+        for job, directory, dispatch_paths in job_dirs(a):
+            st, sha, why = examine(a, job, directory, dispatch_paths, unfinished, confirmed, now)
+            if st is None and why is None:
+                continue
+            if why is None:
+                if totals["pages"] >= a.max_jobs or totals["bytes"] + st.st_size > a.max_bytes:
+                    totals["stopped"] = "bound reached"
+                    break
+                # Last, and at delete time: the only test that reads the scans.
+                if not primary_confirmed(a, directory, st, sha):
+                    why = NO_PRIMARY
+            if why:
+                totals["kept"][why] = totals["kept"].get(why, 0) + 1
+                continue
+            path = os.path.join(directory, PAGE)
+            key = (st.st_dev, st.st_ino)
+            last_link = st.st_nlink - unlinked.get(key, 0) <= 1
+            record = {"time": stamp, "commit": a.commit, "job": job, "path": path, "file": PAGE,
+                      "bytes": st.st_size, "sha256": sha, "last_link": last_link}
+            if a.delete:
+                journal_line(journal, dict(record, action="deleting"))
+                os.unlink(path)
+                journal_line(journal, dict(record, action="deleted"))
+            else:
+                unlinked[key] = unlinked.get(key, 0) + 1
+            totals["pages"] += 1
+            totals["bytes"] += st.st_size
+            if last_link:
+                totals["bytes_freed"] += st.st_size
+            else:
+                totals["still_linked"] += 1
+    summary = {"time": stamp, "step": "prune-job-pages", "deleted": bool(a.delete),
+               "pages": totals["pages"], "bytes": totals["bytes"], "bytes_freed": totals["bytes_freed"],
+               "gib_freed": round(totals["bytes_freed"] / 2**30, 2), "still_linked": totals["still_linked"],
+               "kept": totals["kept"], "stopped": totals["stopped"]}
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -268,7 +613,42 @@ def main(argv=None):
     pb.add_argument("--delete", action="store_true")
     pb.add_argument("--max-bundles", type=int, default=5000)
     pb.add_argument("--max-bytes", type=int, default=200 * 10**9)
+    pj = sub.add_parser("prune-job-pages")
+    pj.add_argument("--root", required=True, help="the hand-off root: holds jobs/ and .lock")
+    pj.add_argument("--dispatch-jobs", required=True,
+                    help="the dispatch root's jobs directory: <id>/record.json for each job")
+    pj.add_argument("--archive", required=True,
+                    help="the archive directory the bridge step writes: holds batches/NNNN/")
+    pj.add_argument("--dispatch-archive", action="append", default=[],
+                    help="another archive directory that holds batches/NNNN/handoff/dispatch/jobs (repeat)")
+    pj.add_argument("--kept-root", action="append", required=True,
+                    help="a kept-store directory holding keep/ and buffer/ (repeat for each)")
+    pj.add_argument("--confirmed", required=True,
+                    help="scan_confirm.py's list of the scans with another copy")
+    pj.add_argument("--journal", required=True)
+    pj.add_argument("--min-age-days", type=float, default=14.0)
+    pj.add_argument("--max-confirmed-age-hours", type=float, default=24.0)
+    pj.add_argument("--lock-file", action="append",
+                    help=f"a bridge step lock to hold (default: {', '.join(DEFAULT_STEP_LOCKS)})")
+    pj.add_argument("--lock-wait-mins", type=float, default=10.0)
+    pj.add_argument("--commit", default="unknown")
+    pj.add_argument("--delete", action="store_true")
+    pj.add_argument("--max-jobs", type=int, default=2000)
+    pj.add_argument("--max-bytes", type=int, default=200 * 10**9)
     a = ap.parse_args(argv)
+    if a.cmd == "prune-job-pages":
+        if os.path.islink(a.root) or not os.path.isdir(os.path.join(a.root, "jobs")):
+            sys.exit(f"error: {a.root} is not a hand-off root (a real directory with jobs/)")
+        for option, path in (("--dispatch-jobs", a.dispatch_jobs), ("--archive", a.archive)):
+            if not os.path.isdir(path):
+                sys.exit(f"error: {option} {path} is not a directory")
+        for path in a.kept_root:
+            if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
+                sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
+        if a.min_age_days < 5:
+            sys.exit("error: --min-age-days is at least 5 (a spot-check replay can be made up to "
+                     "96 hours after its page is published)")
+        return prune_job_pages(a)
     if os.path.islink(a.root) or not os.path.isdir(os.path.join(a.root, "jobs")) \
             or not os.path.isdir(os.path.join(a.root, "bundles")):
         sys.exit(f"error: {a.root} is not a hand-off root (a real directory with jobs/ and bundles/)")
