@@ -81,110 +81,164 @@ stop() {
   exit 1
 }
 
-start writer
-for index in pages-base-fixture pages-delta-fixture-1 pages-ja-fixture congress-fixture; do
-  # The Japanese pages (#139) and the Congress pages (#229) have their own
-  # mappings.
-  template=pages-index.yaml
-  [ "$index" = pages-ja-fixture ] && template=pages-ja-index.yaml
-  [ "$index" = congress-fixture ] && template=congress-index.yaml
-  sed -e "s|\${INDEX_ID}|${index}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${index}|" \
-    "$root/infra/quickwit/$template" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
-  # The main pages get `text_cg` (05 §5.5.3), and `text_as_cg` where they have
-  # American Stories' `text_as` (05 §5.5.4), from the same code as a release.
+# Each index below is created and loaded on its own, so a few load at once:
+# a forced commit takes about five seconds whatever the size of the index
+# (the indexing pipeline starts for it and flushes), and one after another
+# they were most of this script's time. FIXTURE_JOBS bounds them (default 4).
+max_jobs="${FIXTURE_JOBS:-4}"
+pids=()
+all_pids=()
+rm -f "$work/failed"
+
+# `spawn FUNCTION ARGS...` runs it in the background when fewer than
+# $max_jobs are running; a failed one leaves $work/failed.
+spawn() {
+  local live p
+  while :; do
+    live=()
+    for p in ${pids[@]+"${pids[@]}"}; do
+      if kill -0 "$p" 2> /dev/null; then live+=("$p"); fi
+    done
+    pids=(${live[@]+"${live[@]}"})
+    [ "${#pids[@]}" -lt "$max_jobs" ] && break
+    sleep 0.2
+  done
+  { "$@" || touch "$work/failed"; } &
+  pids+=($!)
+  all_pids+=($!)
+}
+
+# `create_index NAME` reads the index config on stdin.
+create_index() {
+  curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
+    "$url/api/v1/indexes" > /dev/null || { echo "creating $1 failed" >&2; return 1; }
+}
+
+# `ingest_docs NAME FILE`: a forced commit, so the documents are searchable
+# when it returns.
+ingest_docs() {
+  curl -sf -XPOST "$url/api/v1/$1/ingest?commit=force" --data-binary @"$2" |
+    grep -q '"num_rejected_docs": 0' || { echo "ingest of $1 rejected documents" >&2; return 1; }
+}
+
+# `config_for NAME` fills NAME into the index config on stdin.
+config_for() {
+  sed -e "s|\${INDEX_ID}|$1|" -e "s|\${INDEX_URI}|file://${work}/indexes/$1|"
+}
+
+# The main pages, the Japanese pages (#139) and the Congress pages (#229);
+# the last two have their own mappings. The main pages get `text_cg` (05
+# §5.5.3), and `text_as_cg` where they have American Stories' `text_as` (05
+# §5.5.4), from the same code as a release.
+load_main() {
+  local index=$1 template=$2 docs
+  config_for "$index" < "$root/infra/quickwit/$template" | create_index "$index" || return 1
   docs="$root/fixtures/data/indexes/${index}.jsonl"
   if [ "$template" = pages-index.yaml ] || [ "$template" = congress-index.yaml ]; then
     cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg \
-      < "$docs" > "$work/${index}.jsonl"
+      < "$docs" > "$work/${index}.jsonl" || return 1
     docs="$work/${index}.jsonl"
   fi
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
-    --data-binary @"$docs" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
-done
+  ingest_docs "$index" "$docs"
+}
+
 # The same base and delta with their common-word pairs at version 1 (05
 # §5.5.3), as the indexes built before #168 have them: the parity test
 # searches them with queries parsed for that version.
-for index in pages-base-fixture pages-delta-fixture-1; do
-  copy="${index}-cg1"
-  sed -e "s|\${INDEX_ID}|${copy}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${copy}|" \
-    "$root/infra/quickwit/pages-index.yaml" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
+load_cg1() {
+  local index=$1 copy="$1-cg1"
+  config_for "$copy" < "$root/infra/quickwit/pages-index.yaml" | create_index "$copy" || return 1
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg -- --common-grams-version 1 \
-    < "$root/fixtures/data/indexes/${index}.jsonl" > "$work/${copy}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${copy}/ingest?commit=force" \
-    --data-binary @"$work/${copy}.jsonl" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${copy} rejected documents" >&2; exit 1; }
-done
+    < "$root/fixtures/data/indexes/${index}.jsonl" > "$work/${copy}.jsonl" || return 1
+  ingest_docs "$copy" "$work/${copy}.jsonl"
+}
+
 # The same base and delta laid out by decade (05 §5.5.5): their pages moved
 # over four decades (fixtures/decades.rs), the base partitioned and the
 # delta tagged, as a release builds them.
-for pair in pages-base-fixture:partitioned pages-delta-fixture-1:tagged; do
-  index="${pair%%:*}-decades"
-  layout="${pair##*:}"
+load_decades() {
+  local from=$1 layout=$2 index="$1-decades"
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example decade_fixture -- \
     --template "$layout" < "$root/infra/quickwit/pages-index.yaml" |
-    sed -e "s|\${INDEX_ID}|${index}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${index}|" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
+    config_for "$index" | create_index "$index" || return 1
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example decade_fixture -- \
-    --docs < "$root/fixtures/data/indexes/${pair%%:*}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
-    --data-binary @"$work/${index}.jsonl" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
-done
+    --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl" || return 1
+  ingest_docs "$index" "$work/${index}.jsonl"
+}
+
 # The same base and delta with one searched field for both texts (05
 # §5.5.7, #283): the mapping and the `text_all` fields as a release writes
 # them.
-for from in pages-base-fixture pages-delta-fixture-1; do
-  index="${from}-single"
+load_single() {
+  local from=$1 index="$1-single"
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --template < "$root/infra/quickwit/pages-index.yaml" |
-    sed -e "s|\${INDEX_ID}|${index}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${index}|" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
+    config_for "$index" | create_index "$index" || return 1
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
-    --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
-    --data-binary @"$work/${index}.jsonl" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
-done
+    --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl" || return 1
+  ingest_docs "$index" "$work/${index}.jsonl"
+}
+
 # The same base and delta with one searched field for all the texts and LoC's
 # original text of the pages our OCR replaced it on (05 §5.5.7, #925): the
 # layout 3 mapping, `text_loc` on those pages (fixtures/loc_original.rs),
 # and `text_all` holding three texts where a page has them.
-for from in pages-base-fixture pages-delta-fixture-1; do
-  index="${from}-loc"
+load_loc() {
+  local from=$1 index="$1-loc"
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --template --loc-original < "$root/infra/quickwit/pages-index.yaml" |
-    sed -e "s|\${INDEX_ID}|${index}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${index}|" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
+    config_for "$index" | create_index "$index" || return 1
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
-    --docs --loc-original < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
-    --data-binary @"$work/${index}.jsonl" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
-done
+    --docs --loc-original < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl" || return 1
+  ingest_docs "$index" "$work/${index}.jsonl"
+}
+
 # The same base and delta with page languages (05 §5.5.8, #289): the two
 # fields in the mapping and on every page (fixtures/page_language.rs), as a
 # release writes them.
-for from in pages-base-fixture pages-delta-fixture-1; do
-  index="${from}-page-language"
+load_page_language() {
+  local from=$1 index="$1-page-language"
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example page_language_fixture -- \
     --template < "$root/infra/quickwit/pages-index.yaml" |
-    sed -e "s|\${INDEX_ID}|${index}|" -e "s|\${INDEX_URI}|file://${work}/indexes/${index}|" |
-    curl -sf -XPOST -H 'content-type: application/yaml' --data-binary @- \
-      "$url/api/v1/indexes" > /dev/null
+    config_for "$index" | create_index "$index" || return 1
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example page_language_fixture -- \
-    --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
-    --data-binary @"$work/${index}.jsonl" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
+    --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl" || return 1
+  ingest_docs "$index" "$work/${index}.jsonl"
+}
+
+# Compile the example programs while the writer starts and the first indexes
+# load; the ones that need usnm-ingest's examples wait for it (cargo's build
+# lock), and it takes longer than all the loading before them.
+{
+  cargo build -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg &&
+    cargo build -q --manifest-path "$root/Cargo.toml" -p usnm-ingest \
+      --example decade_fixture --example page_language_fixture --example single_field_fixture
+} &
+build_pid=$!
+
+start writer
+spawn load_main pages-ja-fixture pages-ja-index.yaml
+spawn load_main congress-fixture congress-index.yaml
+spawn load_main pages-base-fixture pages-index.yaml
+spawn load_main pages-delta-fixture-1 pages-index.yaml
+for index in pages-base-fixture pages-delta-fixture-1; do
+  spawn load_cg1 "$index"
 done
+for pair in pages-base-fixture:partitioned pages-delta-fixture-1:tagged; do
+  spawn load_decades "${pair%%:*}" "${pair##*:}"
+done
+for from in pages-base-fixture pages-delta-fixture-1; do
+  spawn load_single "$from"
+  spawn load_loc "$from"
+  spawn load_page_language "$from"
+done
+for pid in "${all_pids[@]}" "$build_pid"; do
+  wait "$pid" || touch "$work/failed"
+done
+if [ -e "$work/failed" ]; then
+  cat "$work/writer.log" >&2
+  exit 1
+fi
 stop
 start searcher
 echo "$url"
