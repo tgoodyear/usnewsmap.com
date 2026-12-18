@@ -615,3 +615,91 @@ pub(super) fn content_type(path: &str) -> &'static str {
         "application/octet-stream"
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn json_files_are_published_as_json_and_the_rest_as_bytes() {
+        assert_eq!(content_type("current.json"), "application/json");
+        assert_eq!(content_type("ref-1/places.json"), "application/json");
+        for other in ["split.split", "idx/meta.json.gz", "notes.JSON", "json", ""] {
+            assert_eq!(content_type(other), "application/octet-stream", "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_restore_of_the_version_the_lake_serves_passes() {
+        let serving = json!({"index_version": "v2", "indexes": ["b", "a"]});
+        let pointer = json!({"previous_version": "v1"});
+        ensure_restorable(&serving, &pointer, "v2", &ids(&["a", "b"])).unwrap();
+    }
+
+    #[test]
+    fn the_indexes_are_compared_whatever_their_order() {
+        let serving = json!({"index_version": "v2", "indexes": ["c", "a", "b"]});
+        ensure_restorable(&serving, &json!({}), "v2", &ids(&["b", "c", "a"])).unwrap();
+    }
+
+    #[test]
+    fn the_indexes_of_the_ja_and_congress_blocks_count_too() {
+        let serving = json!({
+            "index_version": "v2",
+            "indexes": ["main"],
+            "ja": {"indexes": ["ja"]},
+            "congress": {"indexes": ["congress"]},
+        });
+        ensure_restorable(
+            &serving,
+            &json!({}),
+            "v2",
+            &ids(&["main", "ja", "congress"]),
+        )
+        .unwrap();
+        let err = ensure_restorable(&serving, &json!({}), "v2", &ids(&["main"])).unwrap_err();
+        assert!(err.to_string().contains("holds [\"main\"]"), "{err}");
+    }
+
+    #[test]
+    fn a_lake_serving_another_version_is_refused() {
+        let serving = json!({"index_version": "v3", "indexes": ["a"]});
+        let err = ensure_restorable(&serving, &json!({}), "v2", &ids(&["a"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("serves v3, not v2"), "{msg}");
+        assert!(!msg.contains("rollback"), "{msg}");
+    }
+
+    #[test]
+    fn a_lake_serving_the_releases_rollback_is_told_to_publish_without_restore() {
+        let serving = json!({"index_version": "v1", "indexes": ["a"]});
+        let pointer = json!({"previous_version": "v1"});
+        let err = ensure_restorable(&serving, &pointer, "v2", &ids(&["a"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("this release's rollback"), "{msg}");
+        assert!(msg.contains("without --restore"), "{msg}");
+    }
+
+    #[test]
+    fn a_different_set_of_indexes_is_refused_with_both_lists() {
+        let serving = json!({"index_version": "v2", "indexes": ["a", "b"]});
+        let err = ensure_restorable(&serving, &json!({}), "v2", &ids(&["a", "c"])).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[\"a\", \"b\"]") && msg.contains("[\"a\", \"c\"]"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn a_pointer_with_an_unsafe_index_id_is_refused() {
+        let serving = json!({"index_version": "v2", "indexes": ["../etc"]});
+        let err = ensure_restorable(&serving, &json!({}), "v2", &ids(&["../etc"])).unwrap_err();
+        assert!(format!("{err:#}").contains("isn't an index id"), "{err:#}");
+    }
+}
