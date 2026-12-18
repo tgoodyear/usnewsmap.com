@@ -251,7 +251,7 @@ To find out whether a new stable exists, run `rustup check` (it prints the curre
 
 ### Rust test coverage
 
-To measure Rust test coverage, install `cargo-llvm-cov` (`rustup component add llvm-tools-preview`, then `cargo install --locked cargo-llvm-cov`) and run `scripts/ci/rust-coverage.sh --json-out coverage.json`. It runs the same tests as CI's workspace test step, instrumented, and prints a summary for each file. `--html-out DIR` writes a browsable report and `--package NAME` (repeatable) limits the run. Instrumented builds are large, so set `CARGO_TARGET_DIR` to a disk with room. Tests that need a database or another service are skipped as in CI, so their code counts as uncovered. CI does not run this script.
+To measure Rust test coverage, install `cargo-llvm-cov` (`rustup component add llvm-tools-preview`, then `cargo install --locked cargo-llvm-cov`) and run `scripts/ci/rust-coverage.sh --json-out coverage.json`. Without `--package` it runs the same tests as CI's workspace test step, instrumented, and prints a summary for each file. `--html-out DIR` writes a browsable report and `--package NAME` (repeatable) limits the run. Instrumented builds are large, so set `CARGO_TARGET_DIR` to a disk with room. Tests that need a database or another service are skipped, as in CI's workspace test step, so their code counts as uncovered. CI does not run this script.
 
 ### Script tests
 
