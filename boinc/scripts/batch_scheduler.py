@@ -1076,6 +1076,8 @@ LOCK_TTL_SECS = 300
 LOCK_DISPATCH_MARGIN_SECS = 150
 # Read steps that run on the BOINC host without a container (--ssh-reads).
 HOST_READ_STEPS = frozenset(("read-object", "read-journals", "write-held-pages"))
+# How long one read-journals call may take (the host's --wait-mins and this side's timeout).
+JOURNAL_READ_WAIT_MINS = 10
 # The hand-off steps that change state; with the local lock each carries the holder and
 # generation, and the host refuses it if the record has moved on.
 FENCED_HANDOFF_STEPS = frozenset(("claim", "renew", "retire-settled", "release", "dead-letter", "collect", "export",
@@ -1462,6 +1464,11 @@ class Transport:
                 and self.lock_fence is not None):
             variables["LOCK_HOLDER"], variables["LOCK_GENERATION"] = self.lock_fence
         wait_mins, timeout, extra = (2, 120, []) if lock_step else (30, 2100, [])
+        if lock_step and step == "read-journals":
+            # One read of every dispatch journal. Two minutes suited 10,000 journals; at the
+            # raised cap (--max-journals, over 100,000) the read takes up to 40 s on a quiet host
+            # and passed 120 s on a busy one, which failed the whole tick before its refill.
+            wait_mins, timeout = JOURNAL_READ_WAIT_MINS, JOURNAL_READ_WAIT_MINS * 60
         if onprem and self.config.get("step_command") and (target, step) == NATIVE_SPOT_STEP:
             # Seconds, in place of the host's setting and of --step-lock-wait-secs: the spot
             # check runs after submit and is skipped for the tick when the lock stays held.

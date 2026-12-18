@@ -6382,8 +6382,12 @@ class TimingsTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
         # Its own 2 minutes, plus the 20 of the wait.
         self.assertEqual(argv[argv.index("--wait-mins") + 1], "22")
-        argv, _, _ = transport._step_argv("handoff", "read-journals", {})
+        argv, timeout, _ = transport._step_argv("handoff", "read-journals", {})
         self.assertNotIn("--lock-wait-secs", argv)
+        # 17-18 Dec 2026: with over 100,000 journals the read passed the old 120 s on a busy host.
+        self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("10", 600))
+        argv, timeout, _ = transport._step_argv("handoff", "read-object", {})
+        self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("2", 120))
 
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):
