@@ -12,7 +12,7 @@
 #
 # QUICKWIT_BIN     path to the quickwit binary (default: quickwit on PATH)
 # QUICKWIT_PORT    REST port (default 7280)
-# FIXTURE_JOBS     how many indexes load at once, 1 to 64 (default 4)
+# FIXTURE_JOBS     how many indexes load at once, 1 to 64 (default 1)
 # FIXTURE_TIMEOUT  seconds the loads and the example build may take (default 900)
 set -euo pipefail
 
@@ -147,11 +147,12 @@ stop() {
   exit 1
 }
 
-# Each index below is created and loaded on its own, so a few load at once:
+# Each index below is created and loaded on its own, so several can load at once:
 # a forced commit takes about five seconds whatever the size of the index
 # (the indexing pipeline starts for it and flushes), and one after another
-# they were most of this script's time. FIXTURE_JOBS bounds them (default 4).
-max_jobs="${FIXTURE_JOBS:-4}"
+# they were most of this script's time. FIXTURE_JOBS bounds them. The default is one
+# at a time: on a busy CI runner, with four at once, a node failed three ingests in one run.
+max_jobs="${FIXTURE_JOBS:-1}"
 # One to 64: digits only, short enough to be a number the shell can hold, and
 # read as decimal ("08" is not octal, "00" is not a positive number).
 case "$max_jobs" in
@@ -205,8 +206,13 @@ create_index() {
 # `ingest_docs NAME FILE`: a forced commit, so the documents are searchable
 # when it returns.
 ingest_docs() {
-  curl -sf --max-time 600 -XPOST "$url/api/v1/$1/ingest?commit=force" --data-binary @"$2" |
-    grep -q '"num_rejected_docs": 0' || { echo "ingest of $1 rejected documents" >&2; return 1; }
+  # Print the answer on a failure: a refused request (curl prints the HTTP status) and rejected
+  # documents are different faults.
+  local answer
+  answer=$(curl -sS --fail-with-body --max-time 600 -XPOST "$url/api/v1/$1/ingest?commit=force" --data-binary @"$2") ||
+    { echo "ingest of $1 failed: ${answer:0:400}" >&2; return 1; }
+  grep -q '"num_rejected_docs": 0' <<< "$answer" ||
+    { echo "ingest of $1 rejected documents: ${answer:0:400}" >&2; return 1; }
 }
 
 # `config_for NAME` fills NAME into the index config on stdin.
