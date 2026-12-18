@@ -141,7 +141,25 @@ def raise_transport_errors(errors):
         raise FailureReceiptError("; ".join(dict.fromkeys(
             str(error) for error in [errors[0], *receipt_errors]
         )))
+    errors[0].errors = list(errors)
     raise errors[0]
+
+
+def collect_failed_jobs(error):
+    """The jobs a failed collect step says it failed on, or None when its output doesn't prove
+    which: every command that failed must be a batch collect whose output holds its
+    count ("collect failed for N of M jobs") and exactly N "collect failed for <job>" lines."""
+    failed = set()
+    for each in getattr(error, "errors", [error]):
+        text = getattr(each, "collect_failed_lines", None)
+        if not isinstance(text, str):
+            return None
+        counts = re.findall(r"collect failed for (\d+) of \d+ jobs", text)
+        jobs = set(re.findall(r"collect failed for ([0-9a-f]{64})\b", text))
+        if len(counts) != 1 or len(jobs) != int(counts[0]):
+            return None
+        failed |= jobs
+    return failed
 
 
 # The percentage of a lifetime cap past which a tick warns that history needs archiving (#1483).
@@ -1376,7 +1394,12 @@ class Transport:
             if step_lock_timeout(done.returncode, done.stderr):
                 raise StepLockTimeout(f"{label} failed: the BOINC host's step lock stayed held; "
                                       "nothing ran")
-            raise RuntimeError(f"{label} failed; inspect the execution privately before retrying")
+            failure = RuntimeError(f"{label} failed; inspect the execution privately before retrying")
+            # Kept off the message, which is logged: the tick reads which jobs a collect failed on.
+            # Those lines only, from all of its output: the receipt's tail can start after them.
+            text = done.stderr.decode("utf-8", errors="replace") if isinstance(done.stderr, bytes) else done.stderr or ""
+            failure.collect_failed_lines = "\n".join(re.findall(r"collect failed for (?:[0-9a-f]{64}\b|\d+ of \d+ jobs)", text))
+            raise failure
         return done.stdout
 
     def az(self, *args, timeout=2100):
@@ -6317,12 +6340,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         last are a job the collect kept under a held scope (#835, `kept_by_policy`), and a page
         that failed in its OCR bundle and that the bridge put back to reserved before this tick
         (#1059: `requeued`, the bridge's journal as the inventory had it): its collect ends at the
-        marker and reads no result. A job left at any other stage, or evidence of the failure
+        marker and reads no result, which counts only when the collect's own output shows that it
+        did not fail on that job (`collect_failed_jobs`). A job left at any other stage, or evidence of the failure
         that could not be kept, is not that."""
         if found is None or isinstance(error, FailureReceiptError):
             return False
-        requeued = {job_id for job_id, _ in to_collect
-                    if (server.get(job_id) or {}).get("stage") == "reserved"}
+        collect_failed = collect_failed_jobs(error)
+        requeued = set() if collect_failed is None else {
+            job_id for job_id, _ in to_collect
+            if (server.get(job_id) or {}).get("stage") == "reserved" and job_id not in collect_failed}
         stages = {}
         for record in found:
             if record.get("plan") == config["plan"]:

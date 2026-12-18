@@ -3609,7 +3609,7 @@ class QueueModeTests(unittest.TestCase):
         terminal, other = sorted(self.fake.jobs)[:2]
         fresh = copy.deepcopy((self.state, self.fake.rows, self.fake.jobs))
 
-        def tick(outcome, bridge_stage):
+        def tick(outcome, bridge_stage, said=None):
             self.state, self.fake.rows, self.fake.jobs = copy.deepcopy(fresh)
             for job_id in (terminal, other):
                 self.fake.jobs[job_id]["spool"] = "/project/usnmocr/results/batch1"
@@ -3623,7 +3623,11 @@ class QueueModeTests(unittest.TestCase):
                         row["stage"] = "failed"
                     elif outcome == "held":
                         row["held"] = "scope pol/pol is held from publication: not calibrated"
-                raise RuntimeError("collect failed; inspect the execution privately before retrying")
+                error = RuntimeError("collect failed; inspect the execution privately before retrying")
+                if said is not None:
+                    error.collect_failed_lines = "".join(f"usnm-boinc-handoff: collect failed for {job_id}\n" for job_id in said[0]) + (
+                        f"usnm-boinc-handoff: collect failed for {said[1]} of {len(pairs)} jobs\n")
+                raise error
 
             self.fake.collect_batch = collect_batch
             stderr = io.StringIO()
@@ -3638,11 +3642,18 @@ class QueueModeTests(unittest.TestCase):
         # Its own result is in and its scope is held: the collect kept it.
         tick("held", "submitted")
         # The bridge put it back to reserved before this tick: the collect ends at the marker.
-        tick("left", "reserved")
+        # The collect's own output says it failed on the terminal page alone.
+        tick("left", "reserved", ([terminal], 1))
+        # A reserved journal alone doesn't prove the collect got to the marker: when the collect
+        # failed on that job too (a transfer error, say), when its output names fewer jobs than
+        # it counts, or when there is no output to read, the tick fails.
+        for said in (([terminal, other], 2), ([terminal], 2), None):
+            with self.assertRaisesRegex(RuntimeError, "collect failed"):
+                tick("left", "reserved", said)
         # Left as it was with the bridge's journal at submitted, nothing explains it: the tick
         # fails, as it did before.
         with self.assertRaisesRegex(RuntimeError, "collect failed"):
-            tick("left", "submitted")
+            tick("left", "submitted", ([terminal], 1))
 
     def test_a_collect_that_fails_only_on_terminal_failures_does_not_cost_the_tick(self):
         # On the server the collect step marks a failed-for-good page's journal failed and then
