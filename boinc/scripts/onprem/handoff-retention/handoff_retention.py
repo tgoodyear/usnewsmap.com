@@ -47,7 +47,7 @@ root on the BOINC host: the files are root's 0600.
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
       [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
-      [--resume-after PLACE/ID]
+      [--kept-read-secs S] [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
 archived job directories <archive>/batches/NNNN/bridge/jobs/<id>/ (#2508). It removes nothing
@@ -70,7 +70,9 @@ A `page` goes only when all of these hold as well:
   - the job's dispatch record (<dispatch-jobs>/<id>/record.json, or for an archived job
     batches/NNNN/handoff/dispatch/jobs/<id>/record.json under --archive or a
     --dispatch-archive, which is read first) is in stage `published`, names no hold, and names
-    the journal's plan and page (a job id can come back under a later plan). A `reserved` or
+    the journal's plan and its whole queue message, `queued_at` included (a job id can come
+    back under a later plan or a later message). A record that is there and cannot be looked
+    up or read keeps the `page`: a later candidate does not stand in for it. A `reserved` or
     `failed` job, a held one, and one with no dispatch record are never touched;
   - the journal's stamp, the journal file, the dispatch record file and the `page` are all at
     least --min-age-days old (default 14, at least 5). The dispatch record has no collection
@@ -101,6 +103,12 @@ looked at. A missing <archive>/batches (an archive that is not mounted), a batch
 is a link, and a bridge receipt that is not the complete receipt of its batch's manifest and
 plan each end the run with nothing deleted. The run reads every batch's receipt, manifest and
 plan once before it takes the locks, and under them reads again only a batch whose files changed.
+A receipt, manifest or plan that cannot be looked up for any reason other than not being there
+ends the run with nothing deleted. Every look at the kept store is made by a child process
+(the `kept-digest` subcommand, which is not for operators) under a time limit: when the kept
+store takes longer than --kept-read-secs (default 60) over one job's scan, the run stops with
+that job's `page` and every later one in place, prints its summary with `stopped` set to
+"kept store did not answer", and exits 1.
 
 The archive hard-links a job's files into its batch when both are on one filesystem, so a
 `page` can have two names for a moment during a bridge step, and a copy otherwise. The summary
@@ -121,6 +129,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
 
@@ -431,22 +440,28 @@ def bridge_finished(batch):
     receipt_path = os.path.join(batch, "receipts", "bridge.json")
     # The run reads every batch once before it takes the locks, and under them reads again only
     # a batch whose files changed since: the locks are not held for a walk of the whole archive.
-    look = []
-    for path in (receipt_path, os.path.join(batch, "manifest.json"), os.path.join(batch, "bridge-plan.json")):
-        try:
-            st = os.lstat(path)
-            look.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
-        except OSError:
-            look.append(None)
+    look = [file_look(path) for path in
+            (receipt_path, os.path.join(batch, "manifest.json"), os.path.join(batch, "bridge-plan.json"))]
     if FINISHED.get(batch, (None,))[0] == look:
         return FINISHED[batch][1]
-    FINISHED[batch] = (look, _bridge_finished(batch, receipt_path))
+    FINISHED[batch] = (look, look[0] is not None and _bridge_finished(batch, receipt_path))
     return FINISHED[batch][1]
 
 
+def file_look(path):
+    """What the file looks like now, or None when no file has this name. Any other failure to
+    look (an I/O error, no permission) stops the run: a file that cannot be seen is not absent,
+    and an unfinished plan read as absent would let a job it names be freed."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        sys.exit(f"error: {path} cannot be looked up ({e}); nothing deleted")
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _bridge_finished(batch, receipt_path):
-    if not os.path.lexists(receipt_path):
-        return False
     try:
         with open(receipt_path) as f:
             receipt = json.load(f)
@@ -467,11 +482,7 @@ PLANNED = {}  # batch -> (what its unfinished plan looked like, the jobs it name
 
 
 def plan_look(batch):
-    try:
-        st = os.lstat(os.path.join(batch, "bridge-plan.json"))
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    except OSError:
-        return None
+    return file_look(os.path.join(batch, "bridge-plan.json"))
 
 
 def unfinished_batch_jobs(archive):
@@ -482,7 +493,7 @@ def unfinished_batch_jobs(archive):
             jobs.update(PLANNED[batch][1])
             continue
         plan = os.path.join(batch, "bridge-plan.json")
-        if bridge_finished(batch) or not os.path.lexists(plan):
+        if bridge_finished(batch) or plan_look(batch) is None:
             continue
         try:
             with open(plan) as f:
@@ -553,11 +564,17 @@ def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now):
         return st, None, "held"
     dispatch = dispatch_st = None
     for candidate in dispatch_paths:
-        if os.path.lexists(candidate):
-            dispatch, dispatch_st = read_record(candidate)
-            if dispatch is None or dispatch["job"].get("id") != job:
-                return st, None, "dispatch record is unreadable"
-            break
+        try:
+            os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Not known to be absent: a later candidate must not stand in for this record.
+            return st, None, "dispatch record is unreadable"
+        dispatch, dispatch_st = read_record(candidate)
+        if dispatch is None or dispatch["job"].get("id") != job:
+            return st, None, "dispatch record is unreadable"
+        break
     if dispatch is None:
         return st, None, "no dispatch record"
     if not same_dispatch(record, dispatch):
@@ -584,13 +601,13 @@ def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now):
 
 def same_dispatch(record, dispatch):
     """Whether the dispatch record is of the dispatch the bridge's journal is of: the same plan
-    (both name one, as a string) and the same page. A job id can come back under a later plan."""
+    (both name one, as a string) and the same queue message, whole. A job id does not cover the
+    message's `queued_at`, so a later message for the same page and plan has the same id."""
     plan = record.get("plan")
     if not isinstance(plan, str) or not plan or dispatch.get("plan") != plan:
         return False
-    pages = [r["job"]["message"].get("page") if isinstance(r["job"].get("message"), dict) else None
-             for r in (record, dispatch)]
-    return isinstance(pages[0], str) and pages[0] == pages[1]
+    mine, other = record["job"].get("message"), dispatch["job"].get("message")
+    return isinstance(mine, dict) and isinstance(mine.get("page"), str) and mine == other
 
 
 def kept_paths(record, roots):
@@ -640,30 +657,80 @@ def primary_confirmed(a, directory, st, sha):
         return False
     finally:
         os.close(fd)
-    own = [os.path.realpath(a.root), os.path.realpath(a.archive)]
-    for candidate in kept_paths(record, a.kept_root):
-        real = os.path.realpath(candidate)
-        # A kept copy under the hand-off root or the archive is the page, or a link this step
-        # could remove: it is not a primary.
-        if any(inside(real, mine) for mine in own) or staged(os.path.dirname(real)):
-            continue
+    candidates = list(kept_paths(record, a.kept_root))
+    if not candidates:
+        return False
+    # The same inode as the page is not a second copy, whatever path led to it (a link to the
+    # page, another name for its directory, a hard link): the page stays.
+    return any(copy.get("sha256") == sha and copy.get("bytes") == st.st_size
+               and (copy.get("dev"), copy.get("ino")) != (st.st_dev, st.st_ino)
+               for copy in kept_copies(a, candidates, st.st_size))
+
+
+class KeptStoreSilent(Exception):
+    """The kept store did not answer within --kept-read-secs."""
+
+
+KEPT_READER = [sys.executable, os.path.abspath(__file__), "kept-digest"]
+
+
+def kept_copies(a, candidates, size):
+    """What `kept-digest` finds at the candidate paths. Every look at the kept store (resolving
+    the path, opening and reading the file) is made in a child process with a time limit: a
+    kept store that stops answering must not hold this run, and so the bridge's locks, open.
+    The child does not inherit the lock files."""
+    argv = KEPT_READER + ["--bytes", str(size)]
+    for own in (a.root, a.archive):
+        argv += ["--own", own]
+    for candidate in candidates:
+        argv += ["--candidate", candidate]
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        out, _ = child.communicate(timeout=a.kept_read_secs)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.stdout.close()
+        # A child stuck in the kernel may not die: give it a moment, then leave it.
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        raise KeptStoreSilent() from None
+    if child.returncode != 0:
+        return []
+    try:
+        copies = json.loads(out)
+    except ValueError:
+        return []
+    return [c for c in copies if isinstance(c, dict)] if isinstance(copies, list) else []
+
+
+def kept_digest(a):
+    """The child of `kept_copies`: one line, a list with the device, inode, size and sha256 of
+    each candidate that is a regular file of the wanted size outside --own and the staging tree."""
+    own = [os.path.realpath(path) for path in a.own]
+    copies = []
+    for candidate in a.candidate:
         try:
-            # Non-blocking: a named pipe here must not hold the run, and the locks, open.
+            real = os.path.realpath(candidate)
+            # A kept copy under the hand-off root or the archive is the page, or a link this
+            # step could remove: it is not a primary.
+            if any(inside(real, mine) for mine in own) or staged(os.path.dirname(real)):
+                continue
+            # Non-blocking: a named pipe here must not hold the read open.
             fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             continue
         try:
-            kept_st = os.fstat(fd)
-            # The same inode as the page is not a second copy, whatever path led to it (a link
-            # to the page, another name for its directory, a hard link): the page stays.
-            if stat.S_ISREG(kept_st.st_mode) and not os.path.samestat(kept_st, st) \
-                    and kept_st.st_size == st.st_size and file_sha256(fd) == sha:
-                return True
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_size == a.bytes:
+                copies.append({"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size,
+                               "sha256": file_sha256(fd)})
         except OSError:
             continue
         finally:
             os.close(fd)
-    return False
+    print(json.dumps(copies))
+    return 0
 
 
 def prune_job_pages(a):
@@ -707,8 +774,14 @@ def prune_job_pages(a):
                     break
                 totals["checked"] += 1
                 # Last, and at delete time: the only test that reads the scans.
-                if not primary_confirmed(a, directory, st, sha):
-                    why = NO_PRIMARY
+                try:
+                    if not primary_confirmed(a, directory, st, sha):
+                        why = NO_PRIMARY
+                except KeptStoreSilent:
+                    # This job's page stays, and so does every later one: a resumed run
+                    # starts with it.
+                    totals["stopped"], totals["last"] = "kept store did not answer", before
+                    break
             if why:
                 totals["kept"][why] = totals["kept"].get(why, 0) + 1
                 continue
@@ -737,7 +810,7 @@ def prune_job_pages(a):
                # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
                "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
-    return 0
+    return 1 if totals["stopped"] == "kept store did not answer" else 0
 
 
 def main(argv=None):
@@ -778,10 +851,18 @@ def main(argv=None):
     pj.add_argument("--max-bytes", type=int, default=200 * 10**9)
     pj.add_argument("--max-checks", type=int, default=4000,
                     help="stop after reading this many pages and their kept copies, freed or kept")
+    pj.add_argument("--kept-read-secs", type=float, default=60.0,
+                    help="end the run when the kept store takes longer than this over one job's scan")
     pj.add_argument("--max-examined", type=int, default=50000,
                     help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
+    kd = sub.add_parser("kept-digest", help="internal: prune-job-pages runs it to read the kept store")
+    kd.add_argument("--bytes", type=int, required=True)
+    kd.add_argument("--own", action="append", default=[])
+    kd.add_argument("--candidate", action="append", default=[])
     a = ap.parse_args(argv)
+    if a.cmd == "kept-digest":
+        return kept_digest(a)
     if a.cmd == "prune-job-pages":
         if os.path.islink(a.root) or not os.path.isdir(os.path.join(a.root, "jobs")):
             sys.exit(f"error: {a.root} is not a hand-off root (a real directory with jobs/)")
@@ -797,6 +878,7 @@ def main(argv=None):
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
         for option, value in (("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
+                              ("--kept-read-secs", a.kept_read_secs),
                               ("--max-confirmed-age-hours", a.max_confirmed_age_hours)):
             if not math.isfinite(value) or value < 0:
                 sys.exit(f"error: {option} takes a finite number, not {value}")

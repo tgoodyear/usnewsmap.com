@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -345,14 +346,15 @@ class Pages:
 
     def job(self, n, *, scan=None, stage="submitted", dispatch="published", age=30, held=None,
             dispatch_held=None, kept=True, confirm=True, jobs=None, dispatch_dir=None,
-            dispatch_plan="plan-a"):
+            dispatch_plan="plan-a", dispatch_queued_at=None):
         """One job directory with its page, journal and dispatch record, all `age` days old, and
         (with `kept`) the same scan in the kept store."""
         scan = b"scan %d" % n * 50 if scan is None else scan
         job = f"{n:064x}"
         sha = hashlib.sha256(scan).hexdigest()
         body = {"id": job, "scan": {"sha256": sha, "bytes": len(scan)},
-                "message": {"page": f"sn1/1890-01-01/ed-1/seq-{n}", "batch": "b_one"}}
+                "message": {"page": f"sn1/1890-01-01/ed-1/seq-{n}", "batch": "b_one",
+                            "queued_at": "2026-01-01T00:00:00Z"}}
         d = (jobs or self.root / "jobs") / job
         d.mkdir(parents=True)
         record = {"job": body, "stage": stage, "stamp": stamp(age), "plan": "plan-a"}
@@ -367,6 +369,8 @@ class Pages:
             dd = (dispatch_dir or self.dispatch) / job
             dd.mkdir(parents=True)
             other = {"job": body, "stage": dispatch, "stamp": stamp(age), "plan": dispatch_plan}
+            if dispatch_queued_at:
+                other["job"] = dict(body, message=dict(body["message"], queued_at=dispatch_queued_at))
             if dispatch_held:
                 other["held"] = dispatch_held
             (dd / "record.json").write_text(json.dumps(other))
@@ -400,7 +404,7 @@ class Pages:
                 "# " + json.dumps({"v": 1, "confirmed": len(shas)}) + "\n" + "".join(x + "\n" for x in shas))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            hr.main(["prune-job-pages", "--root", str(self.root), "--dispatch-jobs", str(self.dispatch),
+            self.code = hr.main(["prune-job-pages", "--root", str(self.root), "--dispatch-jobs", str(self.dispatch),
                      "--archive", str(self.archive), "--kept-root", str(self.kept),
                      "--confirmed", str(self.confirmed_path), "--journal", str(self.journal),
                      "--lock-file", str(self.step_lock), "--lock-wait-mins", "0", *extra])
@@ -587,6 +591,53 @@ class PruneJobPages(unittest.TestCase):
         self.p.kept_path(1).parent.mkdir(parents=True)
         os.mkfifo(self.p.kept_path(1))
         self.kept(d, hr.NO_PRIMARY)
+
+    def test_a_dispatch_record_of_a_later_queue_message_is_kept(self):
+        d = self.p.job(1, dispatch_queued_at="2026-02-02T00:00:00Z")
+        self.kept(d, "dispatch record is of another dispatch")
+
+    def test_a_dispatch_record_that_cannot_be_looked_up_is_kept(self):
+        batch = self.p.batch("0001")
+        d = self.p.job(1, jobs=batch / "bridge" / "jobs", dispatch_dir=batch / "handoff" / "dispatch" / "jobs")
+        (self.p.dispatch / d.name).mkdir()
+        (self.p.dispatch / d.name / "record.json").write_text(
+            (batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json").read_text())
+        archived = str(batch / "handoff" / "dispatch" / "jobs" / d.name / "record.json")
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == archived:
+                raise OSError(5, "Input/output error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat):
+            self.kept(d, "dispatch record is unreadable")
+
+    def test_a_plan_that_cannot_be_looked_up_stops_the_run(self):
+        batch = self.p.batch("0001", complete=False)
+        d = self.p.job(1)
+        plan = str(batch / "bridge-plan.json")
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if str(path) == plan:
+                raise PermissionError(13, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "lstat", lstat), self.assertRaises(SystemExit) as stop:
+            self.p.run("--delete")
+        self.assertIn("cannot be looked up", str(stop.exception))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_kept_store_that_does_not_answer_ends_the_run(self):
+        first, second = self.p.job(1), self.p.job(2)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.p.run("--delete", "--kept-read-secs", "0.2")
+        self.assertEqual(self.p.code, 1)
+        self.assertEqual((summary["pages"], summary["stopped"], summary["last"]),
+                         (0, "kept store did not answer", None))
+        self.assertTrue((first / "page").exists() and (second / "page").exists())
 
     def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
         self.p.job(1, dispatch_plan="plan-b")
