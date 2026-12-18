@@ -392,4 +392,4 @@ boinc/scripts/native_ocr_client_test.py --boinc boinc --boinccmd boinccmd --buil
   --fixture native_fixture --scan page.jpg --language eng --scenario plain --work client
 ```
 
-`.github/workflows/boinc-ocr-native.yml` runs the build and the smoke test, checks and stages the build for both apps as a release would (everything but the signatures), and keeps the build as an artifact.
+`.github/workflows/boinc-ocr-native.yml` runs the build and the smoke test, checks and stages the build for both apps as a release would (everything but the signatures), and keeps the build as an artifact. On a pull request only, the macOS and Windows jobs restore the pinned-source and the stock Tesseract builds from `actions/cache` when the build script, the source and patch locks, the patch files and the runner image's tools are unchanged, and the comparison and every later check still run on them. A run on main or a manual run, whose build a challenge or a release takes, always builds Tesseract from the pinned sources.

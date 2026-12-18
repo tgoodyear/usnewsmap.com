@@ -169,9 +169,37 @@ jobs:
         run: >-
           cargo build --release --locked --target "${{ matrix.target }}"
           -p usnm-ocr-app --bin usnm_ocr --example native_fixture
-      - name: Build Tesseract from the pinned sources
+      # Pull requests only: a run on main or a manual run (the ones whose build a release or a
+      # challenge takes, native-challenge-macos.yml) never reads or writes these caches, and builds
+      # Tesseract from the pinned sources every time. The key is the build's every input: the
+      # script, the source and patch locks and the patch files, the runner image and the tools the
+      # script takes from it. A change to any of them misses, and nothing else is restored (no
+      # restore-keys). Only a job that passed saves, so a build the comparison below rejects is
+      # never cached. Each pull request has its own caches: its first run builds, a later push
+      # restores.
+      - name: Read the Tesseract build tools
+        if: github.event_name == 'pull_request'
+        id: tools
+        shell: bash
         run: |
-          boinc/apps/native/build-tesseract-macos.sh --out engine --work "$RUNNER_TEMP/tesseract"
+          : "${ImageVersion:?this is not a GitHub-hosted runner image, so its tools are not known}"
+          tools=$(printf '%s\n' "$ImageVersion" "$(clang --version)" "$(xcrun --show-sdk-version)" \
+            "$(cmake --version | head -n 1)" "$(/usr/bin/make --version | head -n 1)" "$(git --version)" |
+            shasum -a 256 | cut -d' ' -f1)
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
+      - name: Restore the Tesseract built from the pinned sources
+        if: github.event_name == 'pull_request'
+        id: tesseract-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine
+          key: tesseract-patched-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-${{ steps.tools.outputs.tools }}-${{ hashFiles('boinc/apps/native/build-tesseract-macos.sh', 'boinc/apps/native/static-sources.lock', 'boinc/apps/native/tesseract-patches.lock', 'boinc/apps/native/patches/**') }}
+      - name: Build Tesseract from the pinned sources
+        # Skipped only on a cache hit, which a run outside pull requests cannot have.
+        if: steps.tesseract-cache.outputs.cache-hit != 'true'
+        run: boinc/apps/native/build-tesseract-macos.sh --out engine --work "$RUNNER_TEMP/tesseract"
+      - name: Stage the Tesseract
+        run: |
           mkdir build
           cp engine/usnm_tesseract build/usnm_tesseract
           cat engine/usnm_tesseract.sources
@@ -199,9 +227,20 @@ jobs:
           for name in NOTICE.md LICENSE-Apache-2.0.txt; do
             cp "$name" "$GITHUB_WORKSPACE/build/notice_chr_phoenix_$name"
           done
-      - name: Build the stock Tesseract and compare it with the patched build
+      # The stock build ignores the patches, so its key leaves them out.
+      - name: Restore the stock Tesseract
+        if: github.event_name == 'pull_request'
+        id: stock-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine-stock
+          key: tesseract-stock-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.runner }}-${{ steps.tools.outputs.tools }}-${{ hashFiles('boinc/apps/native/build-tesseract-macos.sh', 'boinc/apps/native/static-sources.lock') }}
+      - name: Build the stock Tesseract
+        if: steps.stock-cache.outputs.cache-hit != 'true'
+        run: boinc/apps/native/build-tesseract-macos.sh --no-patches --out engine-stock --work "$RUNNER_TEMP/tesseract-stock"
+      # The comparison always runs, on cached builds too.
+      - name: Compare the stock Tesseract with the patched build
         run: |
-          boinc/apps/native/build-tesseract-macos.sh --no-patches --out engine-stock --work "$RUNNER_TEMP/tesseract-stock"
           python3 boinc/scripts/compare-native-builds.py --tessdata tessdata --images \
             web/public/og-image.png crates/usnm-ocr-dash/assets/og.png docs/images/ocr-dash-step-throughput.png \
             docs/design/images/legacy-ui-local-render.png \
@@ -277,10 +316,40 @@ jobs:
       - name: Check the worker imports only system DLLs
         shell: pwsh
         run: boinc/apps/native/check-windows-imports.ps1 -Exe target/x86_64-pc-windows-msvc/release/usnm_ocr.exe
-      - name: Build Tesseract from the pinned sources
+      # Pull requests only, as on macOS: a run on main or a manual run builds Tesseract from the
+      # pinned sources every time. The key covers the script and what it runs, the locks, the
+      # patch files and the runner image with its Visual Studio tools, CMake and git; nothing else
+      # is restored.
+      - name: Read the Tesseract build tools
+        if: github.event_name == 'pull_request'
+        id: tools
         shell: pwsh
         run: |
-          boinc/apps/native/build-tesseract-windows.ps1 -Out engine -Work "$env:RUNNER_TEMP\tesseract"
+          if (-not $env:ImageVersion) { throw 'this is not a GitHub-hosted runner image, so its tools are not known' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          $msvc = (Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Sort-Object Name | Select-Object -Last 1).Name
+          $sdk = (Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory | Sort-Object Name | Select-Object -Last 1).Name
+          $cmake = (cmake --version | Select-Object -First 1)
+          $git = (git --version)
+          $text = @($env:ImageVersion, $msvc, $sdk, $cmake, $git) -join "`n"
+          $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLower()
+          "tools=$hash" >> $env:GITHUB_OUTPUT
+      - name: Restore the Tesseract built from the pinned sources
+        if: github.event_name == 'pull_request'
+        id: tesseract-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine
+          key: tesseract-patched-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.tools }}-${{ hashFiles('boinc/apps/native/build-tesseract-windows.ps1', 'boinc/apps/native/check-windows-imports.ps1', 'boinc/apps/native/static-sources.lock', 'boinc/apps/native/tesseract-patches.lock', 'boinc/apps/native/patches/**') }}
+      - name: Build Tesseract from the pinned sources
+        # Skipped only on a cache hit, which a run outside pull requests cannot have.
+        if: steps.tesseract-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: boinc/apps/native/build-tesseract-windows.ps1 -Out engine -Work "$env:RUNNER_TEMP\tesseract"
+      - name: Stage the Tesseract
+        shell: pwsh
+        run: |
           New-Item -ItemType Directory build | Out-Null
           Copy-Item engine/usnm_tesseract.exe build/usnm_tesseract
           Get-Content engine/usnm_tesseract.sources
@@ -310,10 +379,20 @@ jobs:
           for name in NOTICE.md LICENSE-Apache-2.0.txt; do
             cp "$name" "$GITHUB_WORKSPACE/build/notice_chr_phoenix_$name"
           done
-      - name: Build the stock Tesseract and compare it with the patched build
+      - name: Restore the stock Tesseract
+        if: github.event_name == 'pull_request'
+        id: stock-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: engine-stock
+          key: tesseract-stock-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.tools.outputs.tools }}-${{ hashFiles('boinc/apps/native/build-tesseract-windows.ps1', 'boinc/apps/native/check-windows-imports.ps1', 'boinc/apps/native/static-sources.lock') }}
+      - name: Build the stock Tesseract
+        if: steps.stock-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: boinc/apps/native/build-tesseract-windows.ps1 -NoPatches -Out engine-stock -Work "$env:RUNNER_TEMP\tesseract-stock"
+      - name: Compare the stock Tesseract with the patched build
         shell: pwsh
         run: |
-          boinc/apps/native/build-tesseract-windows.ps1 -NoPatches -Out engine-stock -Work "$env:RUNNER_TEMP\tesseract-stock"
           python boinc/scripts/compare-native-builds.py --tessdata tessdata --images `
             web/public/og-image.png crates/usnm-ocr-dash/assets/og.png docs/images/ocr-dash-step-throughput.png `
             docs/design/images/legacy-ui-local-render.png `
