@@ -364,6 +364,8 @@ scripts/azure/provision.sh --env prod
 scripts/onprem/ingest-env.sh --env prod --curated <local curated dir> | ssh root@<proxmox-host> /root/batch-ct-ingest.sh --env-file -
 ```
 
+**Do not run that last line against prod as it stands.** `scripts/onprem/ingest-env.sh` still writes the Azure queue and blob endpoints from the stack's outputs as `USNM_OCR_QUEUE_URL`, `USNM_OCR_OUT_URL` and `USNM_OCR_QUARANTINE_URL`. Prod's file was set by hand at the cutover of 19 November 2026 to the PostgreSQL queue and the local directories, so writing it again from the script would point the batch container back at Azure. Until the script can write the local settings (#2532), change a single setting by editing the file in the batch container.
+
 **Quarantine.** Rejects stay 30 days as `rejects/<run>/<source path>` (dead letters `rejects/<run>/deadletter/<message id>.txt`) with a `.reason.json` (reason, source, ETag, size, creation time; never content; oversized sources get only the record). Read them with an operator's own sign-in from an allowed IP (the firewall allows the node IPs and the subnet). After a fix, put one reason's rejects back where they came from; the same run checks them again:
 
 ```sh
