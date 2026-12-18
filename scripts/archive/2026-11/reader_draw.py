@@ -18,7 +18,7 @@ import hashlib
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parents[2] / "scripts/ocr-survey"
+HERE = Path(__file__).resolve().parents[2] / "ocr-survey"
 sys.path.insert(0, str(HERE))
 
 import gold  # noqa: E402
