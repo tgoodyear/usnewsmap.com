@@ -58,16 +58,36 @@ YAML
 }
 
 start() {
+  # Another node already answering here would take the requests meant for
+  # this one (a leftover of an earlier run, or another job on this host).
+  if curl -sf --max-time 5 "$url/api/v1/version" > /dev/null; then
+    echo "error: something already answers at $url; set QUICKWIT_PORT" >&2
+    exit 1
+  fi
   node_config "$1" > "$work/$1.yaml"
   "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
   echo $! > "$work/quickwit.pid"
   for _ in $(seq 1 60); do
-    curl -sf "$url/api/v1/version" > /dev/null && return 0
+    curl -sf --max-time 5 "$url/api/v1/version" > /dev/null && return 0
     sleep 1
   done
   cat "$work/$1.log" >&2
   exit 1
 }
+
+# A failed run leaves nothing behind: its node would otherwise keep the port
+# (and a later job on the same host would talk to it).
+pids=()
+all_pids=()
+build_pid=""
+cleanup_failed() {
+  local rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  kill ${all_pids[@]+"${all_pids[@]}"} ${build_pid:+"$build_pid"} 2> /dev/null || true
+  [ -e "$work/quickwit.pid" ] && kill "$(cat "$work/quickwit.pid")" 2> /dev/null || true
+  return "$rc"
+}
+trap cleanup_failed EXIT
 
 stop() {
   local pid
@@ -93,8 +113,6 @@ case "$max_jobs" in
     exit 2
     ;;
 esac
-pids=()
-all_pids=()
 rm -f "$work/failed"
 
 # `spawn FUNCTION ARGS...` runs it in the background when fewer than
@@ -124,7 +142,7 @@ create_index() {
 # `ingest_docs NAME FILE`: a forced commit, so the documents are searchable
 # when it returns.
 ingest_docs() {
-  curl -sf -XPOST "$url/api/v1/$1/ingest?commit=force" --data-binary @"$2" |
+  curl -sf --max-time 600 -XPOST "$url/api/v1/$1/ingest?commit=force" --data-binary @"$2" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of $1 rejected documents" >&2; return 1; }
 }
 
@@ -241,11 +259,29 @@ for from in pages-base-fixture pages-delta-fixture-1; do
   spawn load_loc "$from"
   spawn load_page_language "$from"
 done
+# Wait for the loads and the build, but not for ever: a job stuck on the
+# node must fail the script with the node's log, not hang its caller.
+load_timeout="${FIXTURE_TIMEOUT:-900}"
+deadline=$((SECONDS + load_timeout))
+while :; do
+  running=()
+  for p in "${all_pids[@]}" "$build_pid"; do
+    if kill -0 "$p" 2> /dev/null; then running+=("$p"); fi
+  done
+  [ "${#running[@]}" -eq 0 ] && break
+  if [ "$SECONDS" -ge "$deadline" ]; then
+    echo "fixture loading did not finish in ${load_timeout}s; still running: ${running[*]}" >&2
+    ps -o pid,etime,args -p "$(IFS=,; echo "${running[*]}")" >&2 || true
+    tail -n 60 "$work/writer.log" >&2
+    exit 1
+  fi
+  sleep 1
+done
 for pid in "${all_pids[@]}" "$build_pid"; do
   wait "$pid" || touch "$work/failed"
 done
 if [ -e "$work/failed" ]; then
-  cat "$work/writer.log" >&2
+  tail -n 100 "$work/writer.log" >&2
   exit 1
 fi
 stop
