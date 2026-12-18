@@ -1189,6 +1189,9 @@ jobs:
             boinc/scripts/onprem/feed-monitor/*.sh scripts/ci/feed-monitor-release.sh \
             boinc/scripts/onprem/controller/*.sh
           sudo python3 -m unittest -v boinc/scripts/onprem/test_lan_tls_sync.py
+      - name: The CI scripts pass shellcheck
+        if: needs.changes.outputs.infra == 'true'
+        run: shellcheck -x -S warning scripts/ci/*.sh scripts/ci/ocr-engine-contract/contract-test-adapter.sh
       # Every setting infra/main.bicepparam reads is in the schema, and the
       # committed files hold only known public ones, typed and sorted (#295).
       - name: Each environment's committed settings match infra/env/schema.json

@@ -231,21 +231,28 @@ rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/)|$ru
 # normal/build source closure excludes ingest's API dev-dependency; resolution
 # still includes dev-dependencies, which Cargo builds for examples.
 quickwit_common='^(rust-toolchain\.toml$|fixtures/|infra/quickwit/|scripts/dev/quickwit-fixtures\.sh$|scripts/ci/(install-quickwit\.sh|rust-test-times\.py)$)'
+# shellcheck disable=SC2034 # read by name through ${!part}
 quickwit_parity="$quickwit_common|^crates/usnm-search/tests/quickwit_parity\.rs$"
+# shellcheck disable=SC2034 # read by name through ${!part}
 quickwit_pipeline="$quickwit_common|^crates/usnm-ingest/tests/pipeline/"
 # The web job also checks the format, so Prettier's config counts.
 web='^(web/|ocr/engines/engines\.toml$|ocr/engines/tesseract/models\.lock$|fixtures/|scripts/ci/(web-e2e|start-api-fixtures)\.sh$|\.prettier(rc\.json|ignore)$)'
 # The Quickwit pin is the ingest image's base, so a new one republishes it.
 # Crates count for these two below, by closure.
+# shellcheck disable=SC2034 # read by name through ${!part}
 e2e="$rust_files|$web"
+# shellcheck disable=SC2034 # read by name through ${!part}
 image="$rust_files|^(web/|ocr/ja-ocr/|docker/|\.dockerignore$|infra/quickwit-image\.json$|scripts/data/build-page-language-words\.py$|scripts/ci/(check-(api|ingest|ja-ocr)-image|quickwit-image|roll-api|head-of-main|indexnow)\.sh$)"
 # What each image's build and smoke test read, for a pull request's matrix. Crates count by
 # what a release build of the image's root compiles (narrow_release, below), so usnm-ingest's
 # dev-dependency on usnm-api doesn't rebuild the ingest image for an API change. The Japanese
 # OCR image is Python; its tests also read usnm-core's page-language word list and parity
 # fixtures, and the script that writes the list.
+# shellcheck disable=SC2034 # read by name through ${!part}
 image_api="$rust_files|^(web/|docker/Dockerfile\.api$|\.dockerignore$|scripts/ci/check-api-image\.sh$)"
+# shellcheck disable=SC2034 # read by name through ${!part}
 image_ingest="$rust_files|^(docker/Dockerfile\.ingest$|\.dockerignore$|infra/quickwit-image\.json$|scripts/ci/check-ingest-image\.sh$)"
+# shellcheck disable=SC2034 # read by name through ${!part}
 image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/ci/check-ja-ocr-image\.sh$|scripts/data/build-page-language-words\.py$|crates/usnm-core/(data/page-language-words\.txt|tests/data/(damage|page-language)-parity\.jsonl\.zst)$)'
 # The BOINC integration tests execute this wrapper at run time. Its changes
 # need the Rust tests, but it is not an input to the serving/ingest images above.
@@ -254,11 +261,13 @@ rust="$rust|^boinc/images/server/bridge-job\.sh$|^scripts/ci/rust-test-times\.py
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
 # loader (#962), and usnm-ocr-worker's fetch queue against its schema (#1413). No crate reads
 # these scripts, so they are not the rust job's.
+# shellcheck disable=SC2034 # read by name through ${!part}
 queue='^(rust-toolchain\.toml$|scripts/onprem/(queue|quality|fetch)/)'
 # The profile lock and the NDLOCR-Lite pins it hashes: `routes check`'s
 # tests read them (#1481).
 rust="$rust|^ocr/engines/(profiles|ndlocr-lite/models)\.lock$"
 # The synthetic corpus must match its generator.
+# shellcheck disable=SC2034 # read by name through ${!part}
 fixtures='^fixtures/'
 # The OCR worker's EL9 build, RHEL 10 check and release, and the LAN dashboard's
 # EL9 build. The crates each builds are a closure (narrow_release, below); what
@@ -266,51 +275,65 @@ fixtures='^fixtures/'
 # routes the worker reads, the toolchain and the release script. The dashboard
 # shares the release but not the engine: it reads the engine catalog, the
 # Tesseract models lock and the routes only through the worker crate it links.
+# shellcheck disable=SC2034 # read by name through ${!part}
 ocr_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|ocr/routing/|ocr/contract/fixtures/|rust-toolchain\.toml$|scripts/ci/(ocr-worker-release\.sh|tesseract-base\.sh|ocr-engine-cgroup-smoke\.py|ocr-engine-contract/.*)$)'
 ocr_dash='^(ocr/engines/engines\.toml$|ocr/engines/tesseract/models\.lock$|rust-toolchain\.toml$)'
 # ocr-dashboard.yml builds the same binary for musl, from the same inputs.
+# shellcheck disable=SC2034 # read by name through ${!part}
 ocr_dashboard=$ocr_dash
 # The BOINC worker images (.github/workflows/boinc-*.yml) build usnm-boinc from
 # the checkout (COPY . .), so what each one adds to the crates is its own
 # Containerfile, its smoke tests and what they download or pin. The worker and
 # NDLOCR images also build usnm-boinc's examples (narrow_examples).
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_worker='^(ocr/engines/tesseract/|ocr/engines/engines\.toml$|boinc/apps/Containerfile$|boinc/scripts/smoke-worker\.py$|scripts/ci/tesseract-base\.sh$|rust-toolchain\.toml$|\.dockerignore$)'
 # The Qwen image also reads its pinned apt base with scripts/ci/apt-base.sh and installs it with
 # boinc/apps/apt-ubuntu-snapshot.sh (#1683).
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_qwen='^(boinc/apps/qwen/|boinc/apps/apt-ubuntu-snapshot\.sh$|scripts/ci/apt-base\.sh$|boinc/scripts/qwen_(disk|cold_cache)\.py$|rust-toolchain\.toml$|\.dockerignore$)'
 # What sets the second Qwen model (8b) apart from the first, so a pull request builds it too
 # (#1585): the image's own directory, whose pins usnm-boinc also embeds (the Qwen weights and disk
 # policy), and the scripts that check each Qwen payload. Crates, the files they embed elsewhere,
 # the toolchain and .dockerignore reach only the build stage and context the two share.
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_qwen_8b='^(boinc/apps/qwen/|boinc/scripts/qwen_(disk|cold_cache)\.py$)'
 # What the worker's arm64 build reads that amd64's doesn't already check: the two Containerfiles,
 # whose bases and Rust image differ by architecture, the pinned apt bases, one per architecture,
 # and the script that reads them (#1681), and the build context's filter (#1585).
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_worker_arm64='^(boinc/apps/Containerfile$|ocr/engines/tesseract/(Containerfile|base\.lock)$|scripts/ci/tesseract-base\.sh$|\.dockerignore$)'
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_ndlocr='^(ocr/engines/ndlocr-lite/|boinc/apps/ndlocr-lite/|boinc/scripts/smoke-ndlocr(-worker)?\.py$|ocr/ja-ocr/(testdata/|alto\.py$|jaocr\.py$|undigitized\.py$)|rust-toolchain\.toml$|\.dockerignore$)'
 # The native apps (boinc-quality-native.yml) build usnm-quality-app and
 # usnm-qwen-app and test those and the two crates they share with the engines;
 # usnm-ocr-contract's tests read the v1 contract files. The Linux NVIDIA 2B release inputs
 # are assembled by qwen_vulkan_bundle.py within the disk policy's bundle bound and checked
 # against the 6 GB release's runtime (#1234).
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_native='^(ocr/contract/|boinc/apps/qwen/(amd-device-map\.cpp|disk-policy\.json|libgomp\.lock)$|boinc/apps/qwen/licenses/|boinc/scripts/(test_amd_device_map\.py|patch_amd_vulkan_identity\.py|build_amd_vulkan_runtime\.ps1|(test_)?qwen_vulkan_bundle\.py|qwen_variants\.toml)$|boinc/infra/boinc/releases/prod-onprem-usnm_qwen-nvidia_vulkan_6gb_8b\.json$|rust-toolchain\.toml$)'
 # The native OCR app (boinc-ocr-native.yml) builds usnm-ocr-app and the static Tesseract,
 # fetches the locked models for its smoke test, and checks and stages the build as a release
 # would, against the container engine's version.
+# shellcheck disable=SC2034 # read by name through ${!part}
 boinc_ocr_native='^(boinc/apps/native/|boinc/scripts/(smoke-native-ocr\.(sh|ps1)|check-native-ocr-build\.py|compare-native-builds\.py|install\.py)$|scripts/ci/apt-base\.sh$|boinc/images/appver/check_appver\.py$|ocr/engines/tesseract/(models\.lock|Containerfile)$|rust-toolchain\.toml$|\.dockerignore$)'
 # The page-language detector's test on text of known language (05 §5.5.8):
 # the detector, its word lists and the language table it reads them by, its
 # crate's manifest and the lock file, the samples and their test, and the
 # scripts that write the lists and the samples.
+# shellcheck disable=SC2034 # read by name through ${!part}
 page_language='^(crates/usnm-core/src/page_language/|crates/usnm-core/src/lang\.rs$|crates/usnm-core/data/page-language-words\.txt$|crates/usnm-core/Cargo\.toml$|Cargo\.lock$|crates/usnm-core/tests/page_language_samples\.rs$|fixtures/page-language/|scripts/data/(page-language-samples|build-page-language-words)\.py$)'
 # The BOINC server hosting: its scripts, templates and Bicep (its Markdown counts as
 # documentation, above), and the workflow, which matches earlier.
+# shellcheck disable=SC2034 # read by name through ${!part}
 contrib='^(boinc/|web/public/\.well-known/|fixtures/ocr-gold/(selections/|bundle-v[12]\.lock\.json$)|scripts/ocr-survey/transcription\.py$|infra/workbooks/boinc\.json$|crates/usnm-boinc/|scripts/ci/(check-boinc-server-image|registry-retry)\.sh$)'
+# shellcheck disable=SC2034 # read by name through ${!part}
 ocr_gold='^(scripts/ocr-survey/|fixtures/ocr-gold/|crates/usnm-ocr-survey/tests/golden/)'
 # The fallback Worker and the BOINC dashboard feed Worker: their source, tests, fixtures, Wrangler
 # configs and deploy script (their READMEs count as documentation, above).
+# shellcheck disable=SC2034 # read by name through ${!part}
 edge='^edge/(fallback-worker|boinc-feed|validator-container)/'
 # check.usnewsmap.com: everything under edge/check/ but its Markdown.
+# shellcheck disable=SC2034 # read by name through ${!part}
 check='^edge/check/'
 # closure_crates ROOT...: the directories of the workspace crates the roots
 # depend on, directly or not (normal, build and dev dependencies: path

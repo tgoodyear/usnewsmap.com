@@ -3,7 +3,7 @@
 These scripts decide what CI runs, build and check the images, and gate merges, so a quoting
 or unset-variable slip in one fails quietly. A script is covered when a `shellcheck` command in a
 workflow or composite action names it, by path or by a glob that matches it. Otherwise it must
-be in NOT_CHECKED below, which can only shrink: a script that becomes covered, or is deleted,
+be in ALLOWED_UNCHECKED below, which can only shrink: a script that becomes covered, or is deleted,
 has to be removed from the list. scripts/ci/workflow_commands.py reads the commands.
 """
 import glob
@@ -16,35 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("workflow_commands", Path(__file__).with_name("workflow_commands.py"))
 workflow = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(workflow)
-NOT_CHECKED = "not yet shellchecked"
 # Script -> why no workflow shellchecks it.
-ALLOWED_UNCHECKED = {rel: NOT_CHECKED for rel in (
-    "scripts/ci/apt-base.sh",
-    "scripts/ci/base-images.sh",
-    "scripts/ci/build-bicep.sh",
-    "scripts/ci/changes.sh",
-    "scripts/ci/check-api-image.sh",
-    "scripts/ci/check-bicep-version.sh",
-    "scripts/ci/check-boinc-server-image.sh",
-    "scripts/ci/check-ingest-image.sh",
-    "scripts/ci/check-ja-ocr-image.sh",
-    "scripts/ci/codeql-languages.sh",
-    "scripts/ci/commit-image-tags.sh",
-    "scripts/ci/head-of-main.sh",
-    "scripts/ci/indexnow.sh",
-    "scripts/ci/install-bicep.sh",
-    "scripts/ci/install-quickwit.sh",
-    "scripts/ci/lint-bicep.sh",
-    "scripts/ci/no-private-addresses.sh",
-    "scripts/ci/no-shared-keys.sh",
-    "scripts/ci/ocr-engine-contract/contract-test-adapter.sh",
-    "scripts/ci/ocr-worker-release.sh",
-    "scripts/ci/quickwit-image.sh",
-    "scripts/ci/roll-api.sh",
-    "scripts/ci/start-api-fixtures.sh",
-    "scripts/ci/tesseract-base.sh",
-    "scripts/ci/web-e2e.sh",
-)}
+ALLOWED_UNCHECKED = {}
 
 
 def ci_scripts():
