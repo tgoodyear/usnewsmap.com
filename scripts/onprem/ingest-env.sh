@@ -70,6 +70,18 @@ if [ -n "$QUEUE$OCR_OUT$QUARANTINE" ]; then
     die "--queue, --ocr-out and --quarantine go together: all three for the on-prem queue and directories, none for the Azure exchange account"
   [[ $OCR_OUT == /* ]] || die "--ocr-out: an absolute directory, not \"$OCR_OUT\""
   [[ $QUARANTINE == /* ]] || die "--quarantine: an absolute directory, not \"$QUARANTINE\""
+  # One spelling per directory, so the comparison below is of directories and not of
+  # strings: no . or .. part, single slashes, no slash at the end. Nothing is resolved on
+  # this machine, since the paths are the container's.
+  plain() {
+    local dir=$2
+    [[ ! $dir/ =~ /\.\.?/ ]] || die "$1: no . or .. part in \"$2\""
+    while [[ $dir == *//* ]]; do dir=${dir//\/\//\/}; done
+    [ "$dir" = / ] || dir=${dir%/}
+    printf '%s' "$dir"
+  }
+  OCR_OUT=$(plain --ocr-out "$OCR_OUT") || exit 1
+  QUARANTINE=$(plain --quarantine "$QUARANTINE") || exit 1
   [ "$OCR_OUT" != "$QUARANTINE" ] || die "--ocr-out and --quarantine: two directories, not one"
   # The file is not a secret, so the URL must not hold one. The value isn't echoed in
   # these two messages, since it may.

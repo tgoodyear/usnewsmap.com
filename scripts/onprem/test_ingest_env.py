@@ -133,7 +133,19 @@ class IngestEnv(unittest.TestCase):
     def test_local_directories_are_absolute_and_distinct(self):
         self.assertIn("--ocr-out", self.refused("--queue", QUEUE, "--ocr-out", "ocr-out", "--quarantine", "/q"))
         self.assertIn("--quarantine", self.refused("--queue", QUEUE, "--ocr-out", "/o", "--quarantine", "q"))
-        self.assertIn("two directories", self.refused("--queue", QUEUE, "--ocr-out", "/o", "--quarantine", "/o"))
+        # Other spellings of one directory.
+        for out, quarantine in (("/o", "/o"), ("/o", "/o/"), ("/o/", "/o"), ("/srv//o", "/srv/o"),
+                                ("//srv/o//", "/srv/o"), ("/", "//")):
+            self.assertIn("two directories", self.refused(
+                "--queue", QUEUE, "--ocr-out", out, "--quarantine", quarantine), (out, quarantine))
+        for flag, other in (("--ocr-out", "--quarantine"), ("--quarantine", "--ocr-out")):
+            for path in ("/srv/./o", "/srv/../o", "/srv/o/..", "/srv/o/."):
+                self.assertIn(flag + ": no . or ..", self.refused("--queue", QUEUE, flag, path, other, "/q"), path)
+        # A name that only starts like the other is a different directory, and the file
+        # carries the plain spelling.
+        got = self.written("--queue", QUEUE, "--ocr-out", "/srv//ocr-out/", "--quarantine", "/srv/ocr-out-quarantine/")
+        self.assertEqual(got["USNM_OCR_OUT_URL"], "/srv/ocr-out")
+        self.assertEqual(got["USNM_OCR_QUARANTINE_URL"], "/srv/ocr-out-quarantine")
         # A store URL is not a directory.
         self.assertIn("--ocr-out", self.refused(
             "--queue", QUEUE, "--ocr-out", "https://exchangeexample.blob.core.windows.net/ocr-out",
