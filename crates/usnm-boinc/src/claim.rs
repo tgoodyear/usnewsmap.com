@@ -1857,3 +1857,63 @@ pub fn read_local(dir: &Path, doc_id: &str) -> anyhow::Result<Claim> {
         .with_context(|| format!("no claim for {doc_id}"))?;
     Claim::load(&bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_lives_under_claims_by_doc_id() {
+        assert_eq!(
+            path("sn1-1900-01-01-1_0001"),
+            "claims/sn1-1900-01-01-1_0001.json"
+        );
+    }
+
+    #[test]
+    fn receipts_are_named_by_job_and_message_digest() {
+        assert_eq!(
+            superseding_path("job1", "abc"),
+            "dispatch/jobs/job1/superseding/abc.json"
+        );
+        assert_eq!(
+            deadline_retry_path("job1", "abc"),
+            "dispatch/jobs/job1/deadline-retry/abc.json"
+        );
+        assert_eq!(retired_path("job1", "abc"), "claims/retired/job1/abc.json");
+    }
+
+    #[test]
+    fn a_priority_message_that_only_waits_here_is_hidden_for_its_reason() {
+        assert_eq!(
+            priority_hide("untrusted_language"),
+            Some(PRIORITY_UNTRUSTED_HIDE)
+        );
+        assert_eq!(priority_hide("no_cached_scan"), Some(PRIORITY_NO_SCAN_HIDE));
+        // A fetched scan shows up within minutes; a language is not trusted for an hour.
+        assert!(PRIORITY_NO_SCAN_HIDE < PRIORITY_UNTRUSTED_HIDE);
+    }
+
+    #[test]
+    fn a_priority_message_skipped_for_any_other_reason_is_not_hidden() {
+        for why in ["", "no_route", "UNTRUSTED_LANGUAGE", "untrusted_language "] {
+            assert_eq!(priority_hide(why), None, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn outcome_words_are_the_ones_the_summaries_print() {
+        assert_eq!(DeadLettered::Done.word(), "dead_lettered");
+        assert_eq!(DeadLettered::Already.word(), "already ended");
+        assert_eq!(DeadLettered::LeaseLost.word(), "lease_lost");
+        assert_eq!(RetiredDone::Retirable.word(), "retirable");
+        assert_eq!(RetiredDone::Retired.word(), "retired");
+        assert_eq!(RetiredDone::Already.word(), "already_retired");
+        assert_eq!(Reread::Deleted.word(), "deleted");
+        assert_eq!(Reread::LeaseLost.word(), "lease_lost");
+        assert_eq!(Renewed::LeaseLost.word(), "lease_lost");
+        assert_eq!(Renewed::ClaimedAgain.word(), "claimed_again");
+        assert_eq!(Renewed::Ended("finished".into()).word(), "ended");
+        assert_eq!(Renewed::NoClaim.word(), "no_claim");
+    }
+}
