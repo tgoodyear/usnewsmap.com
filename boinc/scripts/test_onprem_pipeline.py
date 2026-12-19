@@ -206,7 +206,7 @@ ssh_host() {
 
     def test_supervisor_keeps_exclusion_after_outer_helper_is_killed(self):
         program = self.directory / "child.py"
-        ready, release = self.directory / "ready", self.directory / "release"
+        ready, hold = self.directory / "ready", self.directory / "hold"
         program.write_text(f"""import argparse, os, time
 from pathlib import Path
 parser = argparse.ArgumentParser()
@@ -214,8 +214,9 @@ parser.add_argument('--operation')
 parser.add_argument('--payload')
 parser.add_argument('--lock-fd', type=int)
 args = parser.parse_args()
-Path({str(ready)!r}).write_text(str(os.getpid()))
-while not Path({str(release)!r}).exists():
+Path({str(ready)!r}).touch()
+deadline = time.monotonic() + 30
+while Path({str(hold)!r}).exists() and time.monotonic() < deadline:
     time.sleep(.01)
 os.close(args.lock_fd)
 """)
@@ -228,20 +229,19 @@ with open({str(lock_path)!r}, 'a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     artifacts.supervise(argparse.Namespace(operation='verify', payload='{{}}'), lock, {str(program)!r})
 """)
+        hold.touch()
         process = subprocess.Popen([sys.executable, str(wrapper)], cwd=self.directory)
-        child = None
         try:
             deadline = time.monotonic() + 5
             while not ready.exists() and time.monotonic() < deadline:
                 time.sleep(.01)
             self.assertTrue(ready.exists())
-            child = int(ready.read_text())
             process.kill()
             process.wait(timeout=5)
             with lock_path.open("a") as lock:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                release.write_text("finished")
+                hold.unlink()
                 deadline = time.monotonic() + 5
                 while True:
                     try:
@@ -252,15 +252,10 @@ with open({str(lock_path)!r}, 'a') as lock:
                             self.fail("completed operation did not release exclusion")
                         time.sleep(.01)
         finally:
-            release.write_text("finished")
+            hold.unlink(missing_ok=True)
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
-            if child is not None:
-                try:
-                    os.kill(child, 15)
-                except ProcessLookupError:
-                    pass
 
     def test_ephemeral_azure_client_rejected_before_resource_operations(self):
         self.acceptance.write_text('{"client":{"mode":"ephemeral"}}')
