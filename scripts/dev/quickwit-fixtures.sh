@@ -90,8 +90,8 @@ start() {
   "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
   node_pid=$!
   echo "$node_pid" > "$work/quickwit.pid"
-  # The REST server answers before the node is ready in its cluster, and until
-  # then no indexing is scheduled: an ingest sent in that gap can wait for good.
+  # The REST server may answer before the node is ready in its cluster. An
+  # ingest sent in that gap may never be answered (one CI run hung this way).
   for _ in $(seq 1 120); do
     [ "$(curl -sf --max-time 5 "$url/health/readyz")" = true ] && return 0
     kill -0 "$node_pid" 2> /dev/null || break
@@ -107,8 +107,8 @@ stop() {
   pid="$(cat "$work/quickwit.pid")"
   kill "$pid"
   # The writer takes 30 to 45 s to stop (it decommissions its ingester). Now
-  # and then it never does (quickwit-oss/quickwit#6616 describes one such
-  # case). Every ingest was sent with commit=force, so its splits are
+  # and then it never does (quickwit-oss/quickwit#6616 may be the same
+  # hang). Every ingest is sent with commit=force, so its splits are
   # published before it answers and nothing is lost by ending the writer.
   for _ in $(seq 1 120); do
     kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
