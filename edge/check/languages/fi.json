@@ -1,0 +1,126 @@
+{
+  "confusions": [
+    [
+      "c",
+      "e"
+    ],
+    [
+      "n",
+      "u"
+    ],
+    [
+      "i",
+      "l"
+    ],
+    [
+      "h",
+      "b"
+    ],
+    [
+      "r",
+      "t"
+    ],
+    [
+      "a",
+      "ä"
+    ],
+    [
+      "o",
+      "ö"
+    ]
+  ],
+  "glyph_font": "IM Fell English",
+  "glyphs": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "ä",
+    "ö",
+    "å",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "Ä",
+    "Ö",
+    "Å",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9"
+  ],
+  "insert_chars": [
+    "ä",
+    "ö",
+    "å",
+    "Ä",
+    "Ö",
+    "Å",
+    "”",
+    "½",
+    "¢",
+    "¼",
+    "¾",
+    "⅓",
+    "⅔",
+    "⅛"
+  ],
+  "intro": "These words come from Finnish-language newspapers printed in the United States, from the 1900s to the 1960s. ä and a, ö and o are different letters, and Finnish words often double a letter (tuli and tuuli, kansa and kanssa), so count the letters as well as the dots. Pick the reading that matches the print, letter for letter.",
+  "marks": {
+    "̈": "two dots",
+    "̊": "ring above"
+  },
+  "name": "Finnish",
+  "title": "Finnish newspapers"
+}
