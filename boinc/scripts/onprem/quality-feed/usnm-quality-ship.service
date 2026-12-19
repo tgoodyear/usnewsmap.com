@@ -1,4 +1,4 @@
-# The quality shipper on the laptop host (#962): copies the feeder's READY chunks from the batch container's
+# The quality shipper on the batch container's host (#962): copies the feeder's READY chunks from the batch container's
 # outbox to the BOINC server container over the host trust, then stages and submits them
 # with usnm-boinc-step. Settings in /etc/usnm/quality-ship.env.
 [Unit]

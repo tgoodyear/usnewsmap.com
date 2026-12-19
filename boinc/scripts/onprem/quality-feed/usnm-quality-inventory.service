@@ -1,4 +1,4 @@
-# On the laptop host: refresh the partial loader's full scheduling inventory. It reads units and spool
+# On the batch container's host: refresh the partial loader's full scheduling inventory. It reads units and spool
 # files only, takes no step lock, and runs apart from usnm-quality-results.service so its 13
 # minutes or more never stop that service from loading. The loader runs with --no-inline-inventory
 # once this timer is on.

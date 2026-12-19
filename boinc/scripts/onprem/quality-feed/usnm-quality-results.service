@@ -1,4 +1,4 @@
-# On the laptop host: upsert one verified partial scope under the BOINC server container's bridge lock.
+# On the batch container's host: upsert one verified partial scope under the BOINC server container's bridge lock.
 # Complete campaign outputs are not replaced. Never runs on the storage host.
 [Unit]
 Description=usnewsmap bounded partial canonical quality results into usnm_quality

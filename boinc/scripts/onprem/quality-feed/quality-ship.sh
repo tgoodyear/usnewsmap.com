@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Ships the quality feeder's chunks from the laptop host to the BOINC server and submits them (#962).
-# Runs on the laptop host as root (usnm-quality-ship.service, from its timer), over the host trust
-# laptop host -> the host of the BOINC server container (home-infra scripts/host-ssh-trust.sh).
+# Ships the quality feeder's chunks from the batch container's host to the BOINC server and submits them (#962).
+# Runs on the batch container's host as root (usnm-quality-ship.service, from its timer), over the host trust
+# the batch container's host -> the host of the BOINC server container (home-infra scripts/host-ssh-trust.sh).
 # No usnm data leaves the LAN.
 #
 #   quality-ship.sh --campaign NAME --engine-image sha256:<worker digest>

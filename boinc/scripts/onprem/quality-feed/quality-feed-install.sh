@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the on-prem quality feeder (#962) from a checkout: the feeder in the batch
-# container on the laptop host and the shipper on the laptop host itself. Run from the operator's
+# container and the shipper on the batch container's host itself. Run from the operator's
 # machine; it copies only this directory's code, never data. Safe to run again.
 #
 #   quality-feed-install.sh --campaign NAME --engine-image sha256:<worker digest>
@@ -10,13 +10,13 @@
 #     [--max-unsent 300] [--max-chunks 30] [--bundle-size 500] [--enable]
 #     [--follow [--strata 1] [--pass-pages 2000] [--pass-batches /srv/locstats/bucket-batches.tsv]]
 #
-# --host is the laptop host, --ctid the batch container on it, --scan-server the scan fetcher,
+# --host is the batch container's host, --ctid the batch container on it, --scan-server the scan fetcher,
 # --server-host the host that holds the BOINC server container and --server-ct that container's
 # id; all five are required. The last two and --ctid are written to /etc/usnm/quality-ship.env
 # as SERVER_HOST, SERVER_CT and CTID, which the shipper and the results loaders read.
 #
-# Before it: home-infra's scripts/host-ssh-trust.sh from the laptop host to the host of the
-# BOINC server container, and scripts/lab/batch-ct-quality.sh --mounts on the laptop host (the curated copy at /srv/curated
+# Before it: home-infra's scripts/host-ssh-trust.sh from the batch container's host to the host of the
+# BOINC server container, and scripts/lab/batch-ct-quality.sh --mounts on the batch container's host (the curated copy at /srv/curated
 # and the outbox in the container). In the container it installs python3-venv and
 # postgresql-client, a venv at /opt/usnm-quality-feed/venv from requirements.txt (hashes
 # required), quality_feed.py, the unit usnm-quality-feed.service and

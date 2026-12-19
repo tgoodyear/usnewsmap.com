@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copies a quality campaign's collected results from the BOINC server container into the batch
-# container on the laptop host, for scripts/onprem/quality/load.py (#962). Runs on the laptop host as
+# container, for scripts/onprem/quality/load.py (#962). Runs on the batch container's host as
 # root over the host trust; host to host, nothing passes through a workstation.
 #
 #   quality-results-pull.sh --campaign NAME [--server-host HOST] [--server-ct ID]

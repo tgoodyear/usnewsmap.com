@@ -1,8 +1,8 @@
 #!/bin/bash
 # Gives the BOINC server container the quality_text_writer login that qe-text-collect writes
-# quality.qe_loc_scores with. Run as root on the laptop host, where the batch container holds the
+# quality.qe_loc_scores with. Run as root on the batch container's host, where the batch container holds the
 # role's client certificate and key (/etc/usnm/quality-text-db: ca.pem, client.crt, client.key,
-# dsn). They are copied node to node over the host trust laptop host -> the host of the BOINC
+# dsn). They are copied node to node over the host trust the batch container's host -> the host of the BOINC
 # server container into /project/qetext/writer in that container (root only, mode 600), and the
 # DSN file's certificate paths are rewritten for the server container. Nothing is printed.
 # Usage: qe_loc_writer_setup.sh --src-ct <batch-ct> --dst-host <onprem-host> --dst-ct <onprem-ct>
