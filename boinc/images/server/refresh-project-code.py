@@ -123,8 +123,23 @@ def retired(rows):
     return [row for row in rows if row.get("kind") == "retired-link"]
 
 
-def is_link_to(path, target):
-    return path.is_symlink() and os.readlink(path) == target
+def open_bin(project):
+    """The project's bin directory, opened without following a link at either step."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root = os.open(project, flags)
+    try:
+        return os.open("bin", flags, dir_fd=root)
+    finally:
+        os.close(root)
+
+
+def link_target(directory, name):
+    """What the link `name` in the open directory points at, None when nothing has that name.
+    An entry that is no link raises OSError."""
+    try:
+        return os.readlink(name, dir_fd=directory)
+    except FileNotFoundError:
+        return None
 
 
 def rollback(project, backup, only=None):
@@ -168,19 +183,33 @@ def rollback(project, backup, only=None):
     for row in links:
         # A removed retired link is made again as it was. Anything else now at that name is
         # left alone and reported.
-        target = project / row["path"]
+        name = Path(row["path"]).name
+        if Path(row["path"]).parent != Path("bin") or name not in RETIRED_LINKS:
+            failures.append(f"not a retired link: {row['path']}")
+            continue
         try:
-            if Path(row["path"]).parent != Path("bin") or target.name not in RETIRED_LINKS:
-                failures.append(f"not a retired link: {row['path']}")
-            elif is_link_to(target, row["target"]):
-                continue
-            elif os.path.lexists(target):
-                failures.append(f"rollback conflict: {row['path']}")
-            else:
-                os.symlink(row["target"], target)
-                os.lchown(target, row["uid"], row["gid"])
+            # Through the open bin directory, so a bin swapped for a link is never followed.
+            directory = open_bin(project)
         except OSError:
             failures.append(f"rollback link restore failed: {row['path']}")
+            continue
+        try:
+            try:
+                current = link_target(directory, name)
+            except OSError:
+                current = False
+            if current is None:
+                os.symlink(row["target"], name, dir_fd=directory)
+            elif current != row["target"]:
+                failures.append(f"rollback conflict: {row['path']}")
+                continue
+            # Also for a link that was already there: an earlier rollback may have made it
+            # and then failed to set its owner.
+            os.chown(name, row["uid"], row["gid"], dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            failures.append(f"rollback link restore failed: {row['path']}")
+        finally:
+            os.close(directory)
     if failures:
         raise ValueError("; ".join(failures))
     if any(digest(project / row["path"]) != row["before"] for row in rows):
@@ -211,13 +240,23 @@ def apply(project, source, templates, backup):
             completed.append(row["path"])
         if any(digest(project / row["path"]) != row["after"] for row in changed(rows)):
             raise ValueError("migration verification failed")
-        for row in retired(rows):
-            target = project / row["path"]
-            if not is_link_to(target, row["target"]):
-                raise ValueError("runtime code changed after inventory")
-            # Listed before the removal, so a failure here still has the link put back.
-            completed.append(row["path"])
-            target.unlink()
+        if retired(rows):
+            # Through the open bin directory, so a bin swapped for a link is never followed.
+            directory = open_bin(project)
+            try:
+                for row in retired(rows):
+                    name = Path(row["path"]).name
+                    try:
+                        current = link_target(directory, name)
+                    except OSError:
+                        current = None
+                    if current != row["target"]:
+                        raise ValueError("runtime code changed after inventory")
+                    # Listed before the removal, so a failure here still has the link put back.
+                    completed.append(row["path"])
+                    os.unlink(name, dir_fd=directory)
+            finally:
+                os.close(directory)
     except Exception:
         rollback(project, backup, only=completed)
         raise

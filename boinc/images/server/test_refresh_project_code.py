@@ -115,7 +115,7 @@ class RefreshProjectCode(unittest.TestCase):
 
     def test_a_failure_after_a_link_was_removed_puts_it_back(self):
         self.retired_links()
-        unlink, calls = Path.unlink, []
+        unlink, calls = os.unlink, []
 
         def fail_on_third(path, *args, **kwargs):
             calls.append(path)
@@ -123,7 +123,7 @@ class RefreshProjectCode(unittest.TestCase):
                 raise OSError("busy")
             return unlink(path, *args, **kwargs)
 
-        with patch.object(Path, "unlink", fail_on_third), self.assertRaises(OSError):
+        with patch.object(code.os, "unlink", fail_on_third), self.assertRaises(OSError):
             code.apply(self.project, self.source, self.templates, self.backup)
         for name in self.RETIRED:
             self.assertEqual(os.readlink(self.project / "bin" / name), str(self.templates / name))
@@ -137,6 +137,54 @@ class RefreshProjectCode(unittest.TestCase):
             code.rollback(self.project, self.backup)
         self.assertEqual((self.project / "bin" / self.RETIRED[0]).read_text(), "new")
         self.assertTrue((self.project / "bin" / self.RETIRED[1]).is_symlink())
+
+    def test_rollback_sets_the_owner_again_on_a_link_an_earlier_rollback_left_half_done(self):
+        self.retired_links()
+        code.apply(self.project, self.source, self.templates, self.backup)
+        with patch.object(code.os, "chown", side_effect=OSError("denied")):
+            with self.assertRaisesRegex(ValueError, "rollback link restore failed: bin/usnm_assess_check"):
+                code.rollback(self.project, self.backup)
+        # The links are there now, with an owner nobody set.
+        self.assertTrue((self.project / "bin" / self.RETIRED[0]).is_symlink())
+        with patch.object(code.os, "chown") as chown:
+            code.rollback(self.project, self.backup)
+        self.assertEqual(sorted(call.args[0] for call in chown.call_args_list), sorted(self.RETIRED))
+        own = (os.getuid(), os.getgid())
+        for call in chown.call_args_list:
+            self.assertEqual((call.args[1:], call.kwargs["follow_symlinks"]), (own, False))
+
+    def test_a_bin_swapped_for_a_link_is_never_followed_to_remove_or_make_links(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        self.retired_links()
+        rows = code.inventory(self.project.resolve(), self.source.resolve(), self.templates.resolve())
+
+        def swap():
+            (self.project / "bin").rename(self.root / "bin-aside")
+            (self.project / "bin").symlink_to(outside)
+
+        # Apply: the swap comes after the inventory, and the outside directory has links of
+        # the same names and targets.
+        for name in self.RETIRED:
+            (outside / name).symlink_to(self.templates.resolve() / name)
+
+        def inventory_then_swap(*args):
+            swap()
+            return rows
+
+        only_links = [row for row in rows if row.get("kind") == "retired-link"]
+        with patch.object(code, "inventory", inventory_then_swap), patch.object(code, "changed", lambda rows: []):
+            with self.assertRaises(OSError):
+                code.apply(self.project, self.source, self.templates, self.backup)
+        self.assertEqual(len(only_links), 6)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), sorted(self.RETIRED))
+        # Rollback: the links are gone from the outside directory and must not be made there.
+        for name in self.RETIRED:
+            (outside / name).unlink()
+        with patch.object(code, "changed", lambda rows: []):
+            with self.assertRaisesRegex(ValueError, "rollback link restore failed"):
+                code.rollback(self.project, self.backup)
+        self.assertEqual(list(outside.iterdir()), [])
 
     def test_rollback_after_an_apply_that_wrote_no_manifest_changes_nothing(self):
         (self.project / "bin/usnm_unknown").symlink_to(self.templates / "usnm_unknown")
