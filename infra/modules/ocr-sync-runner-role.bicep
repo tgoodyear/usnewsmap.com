@@ -1,6 +1,6 @@
 // The on-prem OCR pickup's roles (#917): `usnm-ingest ocr-sync` and its one-off
-// siblings (ocr-seed, ocr-enqueue, ocr-requeue) on the batch container (pve-laptop
-// CT 215, usnm-batch) as its own Arc machine identity, in place of the Azure job
+// siblings (ocr-seed, ocr-enqueue, ocr-requeue) on the batch container
+// as its own Arc machine identity, in place of the Azure job
 // usnm-ocrs-caj-<env>. Two custom roles, both with data actions only (no container
 // or control-plane actions, which Storage Blob Data Contributor would add):
 // - lake: blob read, write and create, no delete (curated, reference, ocr-requests;

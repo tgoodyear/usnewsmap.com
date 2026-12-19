@@ -1,5 +1,5 @@
 // The on-prem OCR damage tables' writer (#296, 12 §12.5 Step 6): `usnm-ingest
-// ocr-damage` on an on-prem host (pve-laptop CT 215, usnm-batch) as that host's own
+// ocr-damage` in the batch container as that container's own
 // Arc machine identity, in place of a one-off execution of caj-usnm-ingest. It reads
 // curated and reference through the on-prem hosts' group (jaocr-runner.bicep, with
 // jaOcrOnPrem); this module adds only the writes.

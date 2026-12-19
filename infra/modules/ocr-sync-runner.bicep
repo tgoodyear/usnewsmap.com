@@ -1,6 +1,6 @@
 // The on-prem OCR pickup's access (#917, 12 §12.5 Step 8): `usnm-ingest ocr-sync`
-// hourly, and ocr-seed, ocr-enqueue and ocr-requeue by hand, on the batch container
-// (pve-laptop CT 215, usnm-batch) as that container's own Arc machine identity, in
+// hourly, and ocr-seed, ocr-enqueue and ocr-requeue by hand, in the batch container
+// as that container's own Arc machine identity, in
 // place of the Azure job usnm-ocrs-caj-<env> and its identity id-usnm-ingest. Its own
 // identity, not the on-prem hosts' group: only one host consumes ocr-out and the dead
 // letters. Only what those commands touch (crates/usnm-ocr-local, sync.rs):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The BOINC server container's side of the live MySQL replica on the storage host (home-infra
+# The BOINC server container's side of the live MySQL replica (home-infra
 # scripts/lab/boinc-db-replica-ct.sh). Run as root in the BOINC server container. Online only: it changes no MySQL
 # setting that needs a restart, and restarts nothing.
 #

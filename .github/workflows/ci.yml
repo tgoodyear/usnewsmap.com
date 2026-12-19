@@ -819,7 +819,7 @@ jobs:
           cache-key: el9
       # --version prints the commit (USNM_GIT_SHA at build time).
       # The LAN dashboard (usnm-ocrdash, 12 §12.2.5) ships in the same
-      # release; its container on pve-big is Debian 12 (glibc 2.36).
+      # release; its container on the storage host is Debian 12 (glibc 2.36).
       - name: Build
         run: |
           packages=(-p usnm-ocr-dash)

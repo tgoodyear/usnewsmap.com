@@ -1,5 +1,5 @@
 // Native on-prem Japanese runs (#1164), independent of retired Azure ingest jobs.
-// The existing supervisor uses CT215's existing Entra telemetry grant, not a new
+// The existing supervisor uses the batch container's existing Entra telemetry grant, not a new
 // grant to all on-prem hosts. Freshness is explicitly armed only for planned runs.
 param location string
 param tags object
