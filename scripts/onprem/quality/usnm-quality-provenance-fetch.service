@@ -6,7 +6,8 @@ RequiresMountsFor=/var/lib/usnm-quality-feed/outbox
 
 [Service]
 Type=oneshot
-# On pve-laptop (the host). ssh to pve uses the host's existing key (~/.ssh/config).
+# In the batch container. ssh to the BOINC server's host uses the container's existing key
+# (~/.ssh/config).
 ExecStart=/opt/usnm-quality-feed/provenance-export-fetch.sh
 Nice=10
 TimeoutStartSec=30min
