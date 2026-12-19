@@ -448,7 +448,7 @@ class PruneBundles(unittest.TestCase):
             return found
 
         with mock.patch.object(hr, "bundle_scans", then_rewritten):
-            self.kept_no_primary()
+            self.assertEqual(self.r.run("--delete")["kept"], {hr.PAGES_DIFFER: 1})
         self.assertEqual((d / "pages").read_bytes(), b"abcdeX")
 
         def then_gone(directory, pages_path, size):
@@ -553,6 +553,55 @@ class PruneBundles(unittest.TestCase):
         kept.symlink_to(outside / "copy")
         self.kept_no_primary()
         self.assertTrue((outside / d.name / "pages").exists())
+
+    def test_pages_written_to_while_they_are_read_are_kept(self):
+        _, d = self.r.bundle(1, scans=[b"abc", b"def"])
+        real = hr.scan_digests
+
+        def then_appended(a, page, *args, **kwargs):
+            found = real(a, page, *args, **kwargs)
+            with open(page, "ab") as f:
+                f.write(b"more")  # bytes no one hashed
+            return found
+
+        with mock.patch.object(hr, "scan_digests", then_appended):
+            self.kept_no_primary()
+        self.assertTrue((d / "pages").read_bytes().startswith(b"abcdef"))
+        # The same size and inode with a later change time is not the file that was read.
+        _, d2 = self.r.bundle(2)
+        self.r.write_confirmed()
+
+        def then_touched(a, page, *args, **kwargs):
+            found = real(a, page, *args, **kwargs)
+            os.utime(page, ns=(1, 1))
+            return found
+
+        with mock.patch.object(hr, "scan_digests", then_touched):
+            summary = self.r.run("--delete")
+        self.assertEqual(summary["bundles"], 0)
+        self.assertTrue((d2 / "pages").exists())
+
+    def test_a_second_delete_run_at_the_same_time_ends_with_nothing_deleted(self):
+        _, d = self.r.bundle(1)
+        self.r.journal.write_text("")
+        with open(self.r.journal, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with self.assertRaises(SystemExit) as stop:
+                self.r.run("--delete")
+            self.assertIn("another run", str(stop.exception))
+            self.assertEqual(self.r.run()["bundles"], 1)  # a dry run takes no lock
+        self.assertTrue((d / "pages").exists())
+
+    def test_the_cursor_moves_past_bundles_the_list_keeps_and_not_past_one_left_unread(self):
+        dirs = {n: self.r.bundle(n, pages=b"scan %d" % n, confirm=n > 2)[1] for n in range(1, 5)}
+        cursor = Path(self.tmp.name) / "cursor"
+        summary = self.r.run("--delete", "--max-checks", "1", "--cursor", str(cursor))
+        self.assertEqual((summary["bundles"], summary["stopped"]), (1, "bound reached"))
+        # Bundle 4 was not read: the next run starts with it.
+        self.assertEqual(cursor.read_text().strip(), dirs[3].name)
+        self.assertEqual(self.r.run("--delete", "--max-checks", "1", "--cursor", str(cursor))["bundles"], 1)
+        self.assertFalse((dirs[4] / "pages").exists())
+        self.assertEqual(list(Path(self.tmp.name).glob("cursor.*")), [])
 
     def test_the_run_starts_past_the_cursor_and_comes_round(self):
         dirs = {n: self.r.bundle(n, kept=n > 2)[1] for n in range(1, 5)}

@@ -30,9 +30,10 @@ A bundle's `pages` goes only when:
   - every scan in it is on the confirmation list. scan_confirm.py runs on the storage host
     and writes --confirmed: the sha256 of each scan it found under keep/ or buffer/ of
     /tank/ocr/scans or /cold/ocr-scans, matched to the fetcher's index-full.jsonl, with the
-    file's size and sidecar digest. Here the bundle's ocr_bundle.json is read, `pages` is cut
-    by it and each slice's sha256 must equal the manifest's and be in --confirmed. A bundle
-    with a scan not confirmed, a `pages` that does not match its manifest, or no manifest is
+    file's size and sidecar digest. Here the bundle's ocr_bundle.json is read, it must lay
+    its scans out end to end over the whole size of `pages`, and each scan's sha256 must be
+    in --confirmed. A bundle with a scan not confirmed, a manifest that does not describe
+    its `pages`, or no manifest is
     kept and, with --delete, journalled once as "kept: no other copy" (or the reason). A
     --confirmed file that is missing, malformed or older than --max-confirmed-age-hours
     (default 24) stops the run before anything is deleted. This is a cheap first test, and
@@ -46,7 +47,10 @@ A bundle's `pages` goes only when:
     unreadable, not a regular file, of another size, that resolves to a path inside --root
     (or its jobs/ or bundles/, wherever those lead) or into the scan staging tree, or that
     is the same inode as `pages` is not a second
-    copy. One scan without such a copy keeps the whole `pages`, counted and, with --delete,
+    copy. A slice of `pages` that does not hash to the manifest's digest keeps the file as
+    "pages differs from its manifest's scans" (the parent no longer reads `pages` itself).
+    `pages` is looked up before and after the reads, and one whose inode, size or times
+    changed meanwhile is kept. One scan without such a copy keeps the whole `pages`, counted and, with --delete,
     journalled once as "kept: no confirmed primary" with the digests that were not proven.
     The dry run makes the same reads. So the step needs the kept store readable where it
     runs: without --kept-root, or with one that holds neither keep/ nor buffer/ (a store
@@ -65,10 +69,12 @@ store (is each --kept-root there, and not the staging tree) are made by a child 
 --kept-read-secs, for both prune steps. A bound is tested before a bundle's kept copies are
 read. The summary's `checked` counts the bundles whose kept copies were read, and --max-checks
 (default 1000) bounds them, freed or kept. A bundle kept for want of a kept copy is read again
-on later runs, so with --cursor FILE a --delete run writes the bundle it is about to read to
-that file, and the next run starts past it, in name order, and comes round to the rest last:
+on later runs, so with --cursor FILE a --delete run writes each bundle that is old enough and
+submitted to that file before it reads anything of it (and puts the earlier value back when a
+bound stops it before the reads), and the next run starts past it, in name order, and comes round to the rest last:
 bundles that stay kept do not hold up the ones after them. A dry run reads the file and does
-not write it.
+not write it. A --delete run holds a lock on the journal file until it ends: a second one at
+the same time ends with an error and nothing deleted.
 The journals are all read first; a job directory that is not a directory, or whose record.json
 is missing, unreadable or not a job record (an object with a stage), stops the run before anything is deleted. Only a job directory that has
 vanished (the archive moved it) is skipped. Without --delete it changes nothing and reports what it would free. With --delete
@@ -253,10 +259,11 @@ def load_confirmed(path, max_age, now):
 
 def bundle_scans(directory, pages_path, size):
     """The manifest's scans for a bundle, each (sha256, bytes, offset, job), after checking
-    `pages` is what it describes.
+    that they lay out a `pages` of this size. `pages` is not read here: `bundle_unproven`
+    has each slice hashed by the time-limited child.
 
-    Returns (scans, None), or (None, why not): no readable manifest, or `pages` not the
-    manifest's scans end to end.
+    Returns (scans, None), or (None, why not): no readable manifest, or one that does not
+    describe a file of this size end to end.
     """
     try:
         with open(os.path.join(directory, "ocr_bundle.json")) as f:
@@ -278,12 +285,6 @@ def bundle_scans(directory, pages_path, size):
         expected += n
     if expected != size:
         return None, "pages is not the size its manifest gives"
-    with open(pages_path, "rb") as f:
-        for sha, n, offset, _ in scans:
-            f.seek(offset)
-            data = f.read(n)
-            if len(data) != n or hashlib.sha256(data).hexdigest() != sha:
-                return None, "pages differs from its manifest's scans"
     return scans, None
 
 
@@ -359,35 +360,67 @@ def read_cursor(path):
 
 
 def write_cursor(path, bundle):
-    with open(path + ".tmp", "w") as f:
+    """Puts the bundle in the cursor file, or takes the file away for None."""
+    if bundle is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    # A name of its own: a dry run or a second run never shares the temporary file.
+    temporary = f"{path}.{os.getpid()}.tmp"
+    with open(temporary, "w") as f:
         f.write(bundle + "\n")
-    os.replace(path + ".tmp", path)
+    os.replace(temporary, path)
+
+
+PAGES_DIFFER = "pages differs from its manifest's scans"
 
 
 def bundle_unproven(a, path, size, entries, alive):
-    """The digests of the bundle's scans that have no kept-store primary, read now: for each
-    scan the manifest names, its slice of `pages` and a kept copy must both hash to the
-    manifest's digest, and the kept copy must be a file this step cannot remove. Nothing
-    recorded is trusted here. Every digest is returned when `pages` is no longer the file that
-    was examined."""
+    """Why the bundle's `pages` must stay, or None, and the digests of its scans that have no
+    kept-store primary, read now: for each scan the manifest names, its slice of `pages` and a
+    kept copy must both hash to the manifest's digest, and the kept copy must be a file this
+    step cannot remove. Nothing recorded is trusted here. Every digest is returned when
+    `pages` is not, before and after the reads, the one unchanged file that was examined."""
     digests = [sha for sha, _, _, _ in entries]
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return digests
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != size:
-        return digests
-    unproven = []
+
+    def look():
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != size:
+            return None
+        return st
+
+    def same(one, other):
+        return all(getattr(one, name) == getattr(other, name)
+                   for name in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns"))
+
+    st = look()
+    if st is None:
+        return NO_PRIMARY, digests
+    differs, unproven = False, []
     for sha, n, offset, job in entries:
         alive()
         kept = list(kept_paths({"job": job}, a.kept_root))
-        page, copies = scan_digests(a, path, kept, n, own=own_trees(a), offset=offset) if kept else (None, [])
+        # With no place to look the slice is still read: a `pages` that differs is said to.
+        page, copies = scan_digests(a, path, kept, n, own=own_trees(a), offset=offset)
+        if isinstance(page, dict) and (page.get("dev"), page.get("ino")) == (st.st_dev, st.st_ino) \
+                and (page.get("bytes"), page.get("sha256")) != (n, sha):
+            differs = True
+        elif page != {"dev": st.st_dev, "ino": st.st_ino, "bytes": n, "sha256": sha}:
+            unproven.append(sha)  # the reader gave nothing, or read another file
         # The same inode as `pages` is not a second copy, whatever path led to it.
-        if page != {"dev": st.st_dev, "ino": st.st_ino, "bytes": n, "sha256": sha} or not any(
-                copy.get("sha256") == sha and copy.get("bytes") == n
-                and (copy.get("dev"), copy.get("ino")) != (st.st_dev, st.st_ino) for copy in copies):
+        elif not any(copy.get("sha256") == sha and copy.get("bytes") == n
+                     and (copy.get("dev"), copy.get("ino")) != (st.st_dev, st.st_ino) for copy in copies):
             unproven.append(sha)
-    return unproven
+    # Bytes written to `pages` while it was read were hashed by no one: it is looked at again.
+    after = look()
+    if after is None or not same(st, after):
+        return NO_PRIMARY, digests
+    if differs:
+        return PAGES_DIFFER, []
+    return (NO_PRIMARY, unproven) if unproven else (None, [])
 
 
 def prune_bundles(a):
@@ -403,6 +436,11 @@ def prune_bundles(a):
             seen = journalled_keeps(a.journal)
             journal = stack.enter_context(open(a.journal, "a"))
             alive()
+            try:
+                # Held until the run ends: two runs that delete never work at once.
+                fcntl.flock(journal, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                sys.exit(f"error: another run holds {a.journal}; nothing deleted")
 
         def keep_once(bundle, size, action, **more):
             if journal and (bundle, action) not in seen:
@@ -411,10 +449,16 @@ def prune_bundles(a):
                 seen.add((bundle, action))
 
         after = read_cursor(a.cursor) if a.cursor else None
+        moves = bool(a.cursor and a.delete)
         for bundle, path, size, why in candidates(a.root, a.min_age_hours * 3600, now, alive, after):
             alive()
             entries = None
             if not why:
+                if moves:
+                    # Before anything of the bundle is read: a run that is killed over it
+                    # starts past it next time, and comes round to it after the others.
+                    before, after = after, bundle
+                    write_cursor(a.cursor, bundle)
                 # After the cheap checks, so only a bundle otherwise ready to go reads its pages.
                 entries, why = bundle_scans(os.path.dirname(path), path, size)
                 if entries is not None:
@@ -433,23 +477,24 @@ def prune_bundles(a):
             if totals["bundles"] >= a.max_bundles or totals["bytes"] + size > a.max_bytes \
                     or totals["checked"] >= a.max_checks:
                 totals["stopped"] = "bound reached"
+                if moves:
+                    write_cursor(a.cursor, before)  # not read: the next run starts with it
                 break
             totals["checked"] += 1
-            if a.cursor and a.delete:
-                # Before the reads: a run that is killed over this bundle starts past it next
-                # time, and comes round to it after the others.
-                write_cursor(a.cursor, bundle)
             # Last, and at delete time: the only test that reads the kept copies.
             try:
-                unproven = bundle_unproven(a, path, size, entries, alive)
+                why, unproven = bundle_unproven(a, path, size, entries, alive)
             except KeptStoreSilent:
                 # This bundle's pages stay, and so do every later one's.
                 totals["stopped"] = "kept store did not answer"
                 break
-            if unproven:
+            if why == NO_PRIMARY:
                 keep_once(bundle, size, NO_PRIMARY, scans=len(entries), unproven=len(unproven),
                           unproven_sha256=sorted(set(unproven)))
-                totals["kept"][NO_PRIMARY] = totals["kept"].get(NO_PRIMARY, 0) + 1
+            elif why:
+                keep_once(bundle, size, "kept: " + why)
+            if why:
+                totals["kept"][why] = totals["kept"].get(why, 0) + 1
                 continue
             record = {"time": stamp, "commit": a.commit, "bundle": bundle, "file": PAGES,
                       "bytes": size}
