@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Installs the on-prem quality feeder (#962) from a checkout: the feeder in the batch
-# container on pve-laptop and the shipper on pve-laptop itself. Run from the operator's
+# container on the laptop host and the shipper on the laptop host itself. Run from the operator's
 # machine; it copies only this directory's code, never data. Safe to run again.
 #
 #   quality-feed-install.sh --campaign NAME --engine-image sha256:<worker digest>
-#     [--host pve-laptop.tjg.fyi] [--ctid 215] [--scan-server http://usnm-scanfetch.tjg.fyi:8380]
+#     --host <laptop-host> --ctid <batch-ct> --scan-server http://<scanfetch-host>:<port>
+#     --server-host <onprem-host> --server-ct <onprem-ct>
 #     [--chunk-pages 500] [--max-pending 8] [--workers 4]
 #     [--max-unsent 300] [--max-chunks 30] [--bundle-size 500] [--enable]
 #     [--follow [--strata 1] [--pass-pages 2000] [--pass-batches /srv/locstats/bucket-batches.tsv]]
 #
-# Before it: home-infra's scripts/host-ssh-trust.sh --from pve-laptop.tjg.fyi --to pve.tjg.fyi
-# and scripts/lab/batch-ct-quality.sh --mounts on pve-laptop (the curated copy at /srv/curated
+# --host is the laptop host, --ctid the batch container on it, --scan-server the scan fetcher,
+# --server-host the host that holds the BOINC server container and --server-ct that container's
+# id; all five are required. The last two and --ctid are written to /etc/usnm/quality-ship.env
+# as SERVER_HOST, SERVER_CT and CTID, which the shipper and the results loaders read.
+#
+# Before it: home-infra's scripts/host-ssh-trust.sh from the laptop host to the host of the
+# BOINC server container, and scripts/lab/batch-ct-quality.sh --mounts on the laptop host (the curated copy at /srv/curated
 # and the outbox in the container). In the container it installs python3-venv and
 # postgresql-client, a venv at /opt/usnm-quality-feed/venv from requirements.txt (hashes
 # required), quality_feed.py, the unit usnm-quality-feed.service and
@@ -25,7 +31,7 @@
 # installs quality-ship.sh, quality_receive.py,
 # usnm-quality-ship.{service,timer} and /etc/usnm/quality-ship.env, plus
 # usnm-quality-results.{service,timer} to collect canonical results into the certificate-
-# authenticated quality database every 15 minutes, once CT215's loader DSN exists.
+# authenticated quality database every 15 minutes, once the batch container's loader DSN exists.
 # The campaign's page list
 # (/var/lib/usnm-quality-feed/<campaign>/pages.jsonl in the container, from
 # quality_feed.py select) must be there before --enable starts the feeder and the timer.
@@ -39,7 +45,7 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" 
 die() { echo "error: $*" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-CAMPAIGN="" ENGINE="" HOST=pve-laptop.tjg.fyi CTID=215 SCAN_SERVER=http://usnm-scanfetch.tjg.fyi:8380
+CAMPAIGN="" ENGINE="" HOST="" CTID="" SCAN_SERVER="" SERVER_HOST="" SERVER_CT=""
 CHUNK=500 PENDING=8 WORKERS=4 MAX_UNSENT=300 MAX_CHUNKS=30 BUNDLE=500 ENABLE=false
 FOLLOW=false STRATA=1 PASS_PAGES=2000 PASS_BATCHES=""
 while [ $# -gt 0 ]; do
@@ -49,6 +55,8 @@ while [ $# -gt 0 ]; do
     --host) HOST=${2:-}; shift 2 ;;
     --ctid) CTID=${2:-}; shift 2 ;;
     --scan-server) SCAN_SERVER=${2:-}; shift 2 ;;
+    --server-host) SERVER_HOST=${2:-}; shift 2 ;;
+    --server-ct) SERVER_CT=${2:-}; shift 2 ;;
     --chunk-pages) CHUNK=${2:-}; shift 2 ;;
     --max-pending) PENDING=${2:-}; shift 2 ;;
     --workers) WORKERS=${2:-}; shift 2 ;;
@@ -67,10 +75,18 @@ while [ $# -gt 0 ]; do
 done
 [[ $CAMPAIGN =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "--campaign: 1-41 of [a-z0-9-]"
 [[ $ENGINE =~ ^sha256:[0-9a-f]{64}$ ]] || die "--engine-image: sha256:<64 hex>"
+for required in host ctid scan-server server-host server-ct; do
+  case $required in
+    host) value=$HOST ;; ctid) value=$CTID ;; scan-server) value=$SCAN_SERVER ;;
+    server-host) value=$SERVER_HOST ;; server-ct) value=$SERVER_CT ;;
+  esac
+  [ -n "$value" ] || die "--$required is required"
+done
 [[ $HOST =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--host: a host name"
+[[ $SERVER_HOST =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [[ $SCAN_SERVER =~ ^http://[a-z0-9][a-z0-9.-]*:[0-9]+$ ]] || die "--scan-server: http://<host>:<port>"
 [[ -z $PASS_BATCHES || $PASS_BATCHES =~ ^/[A-Za-z0-9._/-]+$ ]] || die "--pass-batches: an absolute path in the container"
-for n in "$CTID" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES"; do
+for n in "$CTID" "$SERVER_CT" "$CHUNK" "$PENDING" "$WORKERS" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$STRATA" "$PASS_PAGES"; do
   [[ $n =~ ^[0-9]+$ ]] || die "numbers only: $n"
 done
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 "root@$HOST")
@@ -94,10 +110,10 @@ scp -q "$HERE/quality_feed.py" "$HERE/scan_quarantine.py" "$HERE/quality_campaig
   "$HERE/../ocr-feed/usnm-quality-build.service" "$HERE/../ocr-feed/usnm-quality-build.timer" "root@$HOST:$stage/"
 
 "${SSH[@]}" bash -s -- "$CTID" "$stage" "$CAMPAIGN" "$SCAN_SERVER" "$CHUNK" "$PENDING" "$WORKERS" \
-  "$ENGINE" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$ENABLE" "$FOLLOW" "$STRATA" "$PASS_PAGES" "$PASS_BATCHES" <<'REMOTE'
+  "$ENGINE" "$MAX_UNSENT" "$MAX_CHUNKS" "$BUNDLE" "$ENABLE" "$FOLLOW" "$STRATA" "$PASS_PAGES" "$SERVER_HOST" "$SERVER_CT" "$PASS_BATCHES" <<'REMOTE'
 set -euo pipefail
 ct=$1 stage=$2 campaign=$3 scan=$4 chunk=$5 pending=$6 workers=$7 engine=$8 unsent=$9 chunks=${10} bundle=${11} enable=${12}
-follow=${13} strata=${14} pass_pages=${15} pass_batches=${16:-}  # ssh drops an empty last argument
+follow=${13} strata=${14} pass_pages=${15} server_host=${16} server_ct=${17} pass_batches=${18:-}  # ssh drops an empty last argument
 in_ct() { pct exec "$ct" -- "$@"; }
 in_ct test -d /srv/curated/pages || { echo "error: no curated copy in CT $ct: run batch-ct-quality.sh --mounts" >&2; exit 1; }
 in_ct bash -c 'export DEBIAN_FRONTEND=noninteractive; apt-get install -y -q python3-venv postgresql-client > /dev/null'
@@ -167,8 +183,8 @@ install -m 0755 "$stage/quality_results.py" "$stage/quality_results_partial.py" 
 install -m 0644 "$stage/usnm-quality-results.service" "$stage/usnm-quality-results.timer" \
   "$stage/usnm-quality-inventory.service" "$stage/usnm-quality-inventory.timer" /etc/systemd/system/
 printf 'CTID=%s\n' "$ct" > /etc/usnm/quality-results.env
-printf 'CAMPAIGN=%s\nENGINE_IMAGE=%s\nMAX_UNSENT=%s\nMAX_CHUNKS=%s\nBUNDLE_SIZE=%s\n' \
-  "$campaign" "$engine" "$unsent" "$chunks" "$bundle" > /etc/usnm/quality-ship.env
+printf 'CAMPAIGN=%s\nENGINE_IMAGE=%s\nMAX_UNSENT=%s\nMAX_CHUNKS=%s\nBUNDLE_SIZE=%s\nSERVER_HOST=%s\nSERVER_CT=%s\nCTID=%s\n' \
+  "$campaign" "$engine" "$unsent" "$chunks" "$bundle" "$server_host" "$server_ct" "$ct" > /etc/usnm/quality-ship.env
 systemctl daemon-reload
 if in_ct test -s /etc/usnm/quality-db/dsn; then
   systemctl enable --now usnm-quality-results.timer usnm-quality-inventory.timer

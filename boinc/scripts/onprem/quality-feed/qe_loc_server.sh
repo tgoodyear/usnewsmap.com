@@ -1,5 +1,5 @@
 #!/bin/bash
-# CT 230 side of the qe-loc-v1 pipeline (qe_loc_pipeline.sh calls it over `pct exec`). Installed as
+# The BOINC server container's side of the qe-loc-v1 pipeline (qe_loc_pipeline.sh calls it over `pct exec`). Installed as
 # /usr/local/sbin/qe-loc-server. One command a call:
 #   --command status               in-flight results, units waiting to be submitted, free GB,
 #                                  and units whose files were pruned but are needed again
@@ -58,7 +58,7 @@ collect)
   ;;
 prune)
   # A collected unit's job and resource file go; its markers stay, and a unit sent again after a
-  # failed host is shipped from pve-big once more (status lists it under need).
+  # failed host is shipped from the storage host once more (status lists it under need).
   n=0
   for m in $(find "$Q"/units -mindepth 2 -maxdepth 2 -name collected -mtime +"$days" 2>/dev/null); do
     d=$(dirname "$m")

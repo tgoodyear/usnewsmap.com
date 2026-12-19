@@ -1,5 +1,5 @@
 # Rebuilds usnm_quality's stored page summary (#962) as quality_loader, in the batch
-# container CT215, so new results (the text agreement's hourly loads, unit results, OCR
+# container, so new results (the text agreement's hourly loads, unit results, OCR
 # runs) reach the ranking queries. Concurrent: readers keep the old copy meanwhile.
 [Unit]
 Description=usnewsmap usnm_quality page summary refresh (#962)

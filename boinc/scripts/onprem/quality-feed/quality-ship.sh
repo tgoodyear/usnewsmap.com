@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Ships the quality feeder's chunks from pve-laptop to the BOINC server and submits them (#962).
-# Runs on pve-laptop as root (usnm-quality-ship.service, from its timer), over the host trust
-# pve-laptop -> pve (home-infra scripts/host-ssh-trust.sh). No usnm data leaves the LAN.
+# Ships the quality feeder's chunks from the laptop host to the BOINC server and submits them (#962).
+# Runs on the laptop host as root (usnm-quality-ship.service, from its timer), over the host trust
+# laptop host -> the host of the BOINC server container (home-infra scripts/host-ssh-trust.sh).
+# No usnm data leaves the LAN.
 #
 #   quality-ship.sh --campaign NAME --engine-image sha256:<worker digest>
-#     [--outbox /var/lib/usnm-quality-feed/outbox] [--server-host pve.tjg.fyi] [--server-ct 230]
+#     [--outbox /var/lib/usnm-quality-feed/outbox] [--server-host HOST] [--server-ct ID]
+#     (--server-host: the ssh host that holds the BOINC server container, else SERVER_HOST;
+#     --server-ct: that container's id, else SERVER_CT. One of each is required)
 #     [--readers loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract]
 #     [--bundle-size 500] [--max-unsent 300] [--max-chunks 1] [--min-free-gb 40] [--what-if]
 #     [--qwen-engine-plan /project/.../plan.json --qwen-models /project/.../models]
@@ -41,10 +44,10 @@
 #
 # For each READY chunk under <outbox>/<campaign>/, oldest first, at most --max-chunks a run:
 #  1. Stops while usnm_quality has more than --max-unsent results ready to send (the public
-#     server_status.php?xml=1), or while CT230's
+#     server_status.php?xml=1), or while the BOINC server container's
 #     project tree has less than --min-free-gb free. Native Qwen instead preflights strict
 #     fresh-pair capacity plus the whole READY reservation before transfer (exit 75 defers).
-#  2. Copies the chunk into CT230's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
+#  2. Copies the chunk into the BOINC server container's <share>/quality/<campaign>/incoming/<chunk>/ (tar over ssh).
 #  3. Runs quality_receive.py there: every file against SHA256SUMS, every page's scan present
 #     (so quality-stage never falls back to tile.loc.gov), then files the scans and texts.
 #  4. usnm-boinc-step quality-stage with QUALITY_SCANS_DIR, then `usnm-boinc quality submit` in
@@ -76,7 +79,7 @@ for arg in "$@"; do
   fi
 done
 
-CAMPAIGN="" ENGINE="" OUTBOX=/var/lib/usnm-quality-feed/outbox SERVER=pve.tjg.fyi CT=230
+CAMPAIGN="" ENGINE="" OUTBOX=/var/lib/usnm-quality-feed/outbox SERVER=${SERVER_HOST:-} CT=${SERVER_CT:-}
 READERS=loc-hist,as,ours-ndlocr,ours-paddle,ours-surya,ours-tesseract
 BUNDLE=500 MAX_UNSENT=300 MAX_CHUNKS=1 MIN_FREE=40 WHAT_IF=false
 SHARE=/srv/usnm-boinc/project STEP=/usr/local/sbin/usnm-boinc-step
@@ -119,6 +122,8 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
+[ -n "$SERVER" ] || die "the BOINC server's host is not set: pass --server-host or set SERVER_HOST"
+[ -n "$CT" ] || die "the BOINC server container's id is not set: pass --server-ct or set SERVER_CT"
 [[ $CAMPAIGN =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || die "--campaign: 1-41 of [a-z0-9-]"
 [[ $ENGINE =~ ^sha256:[0-9a-f]{64}$ ]] || die "--engine-image: sha256:<64 hex>"
 [[ $READERS =~ ^[a-z0-9_,-]+$ ]] || die "--readers: comma-separated reader names"
@@ -201,7 +206,7 @@ run_step() {
   exit 75
 }
 
-# Copies chunk DIR into CT230's incoming/ for TARGET and runs quality_receive.py there, which
+# Copies chunk DIR into the BOINC server container's incoming/ for TARGET and runs quality_receive.py there, which
 # prints the sample's path, its languages and its page count.
 receive() {
   local dir=$1 target=$2 chunk inc
@@ -223,7 +228,7 @@ next_ready() {
     return 0
   done
 }
-# Whether usnm_quality has room for chunk $1: unsent results and CT230's free space. Sets
+# Whether usnm_quality has room for chunk $1: unsent results and the BOINC server container's free space. Sets
 # UNSENT. Native Qwen has its own checks below.
 room_for() {
   UNSENT=$(curl -fsS --max-time 30 -A usnewsmap-quality-ship/1 "$STATUS_URL" |

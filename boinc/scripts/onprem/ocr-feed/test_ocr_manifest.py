@@ -4,6 +4,7 @@ import datetime as dt
 import importlib.util
 import io
 import threading
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -38,6 +39,19 @@ def read_parquet(data):
 def q(doc, reason, hour, batch="b"):
     return {"doc_id": doc, "batch": batch, "batch_version": 1, "reason": reason, "language": "eng",
             "queued_at": dt.datetime(2026, 10, 24, hour, tzinfo=UTC)}
+
+
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
 
 
 class PendingTest(unittest.TestCase):
@@ -733,6 +747,44 @@ class QuarantineExclusionTest(unittest.TestCase):
                     "--queue-decode-repairs", "on"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--queue-decode-repairs", output.getvalue())
+
+
+class ScanServerSettingTest(unittest.TestCase):
+    """--scan-server, else SCAN_SERVER, else an error: the script has no built-in scan server."""
+
+    def run_main(self, env, *argv):
+        without = {k: v for k, v in os.environ.items() if k != "SCAN_SERVER"}
+        with mock.patch.dict(os.environ, {**without, **env}, clear=True), mock.patch.object(m, "cmd_build") as build, \
+                mock.patch.object(m, "cmd_build_quality") as quality, contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                m.main(list(argv))
+                code = None
+            except SystemExit as exit:
+                code = exit.code
+        return code, err.getvalue(), build, quality
+
+    def test_the_environment_is_used_when_there_is_no_flag(self):
+        for argv, which in ((["build", "--state", "x"], 2), (["build-quality", "--state", "x", "--dsn", "d"], 3)):
+            with self.subTest(argv=argv):
+                code, _, build, quality = self.run_main({"SCAN_SERVER": "http://env.example.invalid:1"}, *argv)
+                self.assertIsNone(code)
+                called = build if which == 2 else quality
+                self.assertEqual(called.call_args.args[0].scan_server, "http://env.example.invalid:1")
+
+    def test_the_flag_wins(self):
+        code, _, build, _ = self.run_main({"SCAN_SERVER": "http://env.example.invalid:1"}, "build", "--state", "x",
+                                          "--scan-server", "http://flag.example.invalid:2")
+        self.assertEqual(build.call_args.args[0].scan_server, "http://flag.example.invalid:2")
+
+    def test_with_neither_it_names_both_and_builds_nothing(self):
+        for argv in (["build", "--state", "x"], ["build-quality", "--state", "x", "--dsn", "d"]):
+            with self.subTest(argv=argv):
+                code, err, build, quality = self.run_main({}, *argv)
+                self.assertEqual(code, 2)
+                self.assertIn("--scan-server", err)
+                self.assertIn("SCAN_SERVER", err)
+                build.assert_not_called()
+                quality.assert_not_called()
 
 
 if __name__ == "__main__":

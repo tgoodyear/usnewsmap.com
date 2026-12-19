@@ -19,6 +19,19 @@ partial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(partial)
 
 
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
+
+
 class CtExecTest(unittest.TestCase):
     def test_argv_numeric_and_local(self):
         for module in (ct_exec, partial):

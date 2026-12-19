@@ -79,6 +79,12 @@ CURATED_URL=https://<data account>.blob.core.windows.net/curated
 BOINC_EXPORT=/opt/usnm-quality-feed/provenance-export-unpack.sh
 ```
 
+`provenance-export-fetch.sh` has no built-in host or container: it takes the host that holds the
+BOINC server container and that container's id from `--boinc-host` and `--boinc-ct`, else from
+`SERVER_HOST` and `SERVER_CT`, and exits with an error when neither is set. The fetch unit reads
+both from `/etc/usnm/quality-ship.env` in the batch container, the settings file of the quality
+shipper.
+
 Then `systemctl enable --now usnm-quality-provenance.timer usnm-quality-provenance-fetch.timer`
 in the batch container. It must run before `db_purge` starts removing
 the OCR workunits (about 24 November 2026).

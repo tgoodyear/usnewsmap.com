@@ -25,6 +25,19 @@ results = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(results)
 
 
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
+
+
 class ResultsTest(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ, {"CTID": "101"})
@@ -41,7 +54,7 @@ class ResultsTest(unittest.TestCase):
 
     def args(self):
         return types.SimpleNamespace(campaign="v1-test", engine_image="sha256:" + "a" * 64,
-                                     server_host="server.example", server_ct=230, ctid=216,
+                                     server_host="server.example", server_ct=103, ctid=102,
                                      qwen_campaign=None, incremental=False, max_dirty_units=8,
                                      collector="usnm-boinc", step_lock_wait_secs=0)
 
@@ -175,8 +188,8 @@ class ResultsTest(unittest.TestCase):
             self.assertIn("--spool /project/usnmocr/results/0", collect[-1])
             self.assertIn("--snapshot-only", pull)
             self.assertEqual(pull[pull.index("--snapshot-id") + 1], "a" * 32)
-            self.assertEqual(pull[pull.index("--ctid") + 1], "216")
-            self.assertEqual(load[:4], ["pct", "exec", "216", "--"])
+            self.assertEqual(pull[pull.index("--ctid") + 1], "102")
+            self.assertEqual(load[:4], ["pct", "exec", "102", "--"])
             self.assertIn('$(cat /etc/usnm/quality-db/dsn)', load[-1])
             self.assertIn("/results/v1-test/snapshots/" + "a" * 32 + "/out/pages.parquet", load[-1])
             self.assertEqual(cleanup[-1], "/var/lib/usnm-quality-feed/results/v1-test/snapshots/" + "a" * 32)

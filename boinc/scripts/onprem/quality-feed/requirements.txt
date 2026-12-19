@@ -1,4 +1,4 @@
-# The feeder's Python packages in CT215 (Debian 12, CPython 3.11), installed with
+# The feeder's Python packages in the batch container (Debian 12, CPython 3.11), installed with
 # pip install --require-hashes --no-deps --only-binary :all: -r requirements.txt.
 # Pillow 13.0.0 is the bridge image's (boinc/images/bridge/Containerfile),
 # so page.jpg is made the way the quality runner makes it.

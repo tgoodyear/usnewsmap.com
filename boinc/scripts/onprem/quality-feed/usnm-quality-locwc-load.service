@@ -1,6 +1,6 @@
 # Loads LoC's own word confidence per page (#962) into usnm_quality as quality_loader, in the
-# batch container CT215: every loc-alto-stats Parquet file under the read-only /srv/locstats
-# (pve-big's tank/locstats over NFS, written by usnm-loc-alto-stats in CT211), skipping the
+# batch container: every loc-alto-stats Parquet file under the read-only /srv/locstats
+# (the storage host's tank/locstats over NFS, written by usnm-loc-alto-stats in the scan-fetch container), skipping the
 # files already loaded; then LoC's OCR software per batch (usnm-ocr-worker loc-software's
 # software/loc-software.parquet there) into quality.loc_software, when it is new or changed.
 [Unit]

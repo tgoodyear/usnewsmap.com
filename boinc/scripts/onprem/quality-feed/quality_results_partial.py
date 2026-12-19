@@ -640,7 +640,7 @@ def verified_load(args):
 
 
 def host_refresh_inventory(args):
-    """Refresh the scheduling inventory at most once per interval, without CT230's step lock.
+    """Refresh the scheduling inventory at most once per interval, without the BOINC server container's step lock.
     A failed refresh is reported and retried after the interval; passes keep the last one."""
     marker = args.state_dir / args.campaign / "inventory-refresh.json"
     last = json.loads(marker.read_bytes()) if marker.exists() else {}
@@ -939,8 +939,10 @@ def main(argv=None):
     parser.add_argument("--out-of-time-passes", type=int, default=OUT_OF_TIME_PASSES,
                         help="a unit whose collection runs out of time defers its pass; this many in a "
                              "row for one unit fail the run")
-    parser.add_argument("--server-host", default="pve.tjg.fyi")
-    parser.add_argument("--server-ct", type=int, default=230)
+    parser.add_argument("--server-host", default=os.environ.get("SERVER_HOST") or None,
+                        help="ssh host of the BOINC server container (else SERVER_HOST)")
+    parser.add_argument("--server-ct", type=int, default=os.environ.get("SERVER_CT") or None,
+                        help="the BOINC server container's id (else SERVER_CT)")
     parser.add_argument("--ctid", type=ctid_arg, default=default_ctid(),
                         help="batch container id, or 'local' when running inside it")
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/usnm-quality-feed/partial-results"))
@@ -948,8 +950,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.campaign)
             or (args.qwen_campaign and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.qwen_campaign))
-            or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", args.server_host)
-            or args.server_ct < 1
+            or (args.server_host is not None and not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", args.server_host))
+            or (args.server_ct is not None and args.server_ct < 1)
             or (args.after and not UNIT.fullmatch(args.after))
             or (args.through and not UNIT.fullmatch(args.through))
             or not re.fullmatch(r"/project/[A-Za-z0-9_./-]+", args.collector)
@@ -967,6 +969,13 @@ def main(argv=None):
             or (args.load and args.snapshot_dir is None)):
         parser.error("invalid partial collection arguments")
     os.umask(0o077)
+    if args.refresh_inventory_only or not (args.remote_inventory or args.remote or args.remote_warm or args.load):
+        # The host-side modes reach the BOINC server container over ssh; the modes that run
+        # inside it or the batch container never use these.
+        if not args.server_host:
+            parser.error("the BOINC server's host is not set: pass --server-host or set SERVER_HOST")
+        if args.server_ct is None:
+            parser.error("the BOINC server container's id is not set: pass --server-ct or set SERVER_CT")
     if args.remote_inventory:
         report = refresh_inventory(args)
     elif args.refresh_inventory_only:

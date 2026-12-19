@@ -1,5 +1,5 @@
-# The quality feeder in the batch container CT215 on pve-laptop (#962): quality_feed.py run
-# over one campaign's page list. It makes no LoC request (scans from pve-big's scan server,
+# The quality feeder in the batch container on the laptop host (#962): quality_feed.py run
+# over one campaign's page list. It makes no LoC request (scans from the storage host's scan server,
 # texts from the read-only curated copy) and waits while the host's shipper is behind.
 # Settings in /etc/usnm/quality-feed.env (quality-feed-install.sh writes it).
 [Unit]

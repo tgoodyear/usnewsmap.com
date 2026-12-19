@@ -1,4 +1,4 @@
-# The full image pass's next manifest (#962), in the batch container CT215: ocr_manifest.py
+# The full image pass's next manifest (#962), in the batch container: ocr_manifest.py
 # build-quality takes the next issues from usnm_quality's ranking (worst first, round-robin
 # over title and decade, whole issues) and queues their pages behind OCR's as
 # queue-quality-<stamp>, once the last one is mostly fetched. Settings in

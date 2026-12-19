@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# The quality retention step on the storage host (pve-big): lists finished usnm_quality
-# workunits from the BOINC server (CT 230 on pve, read-only DB) and frees their download
+# The quality retention step on the storage host: lists finished usnm_quality
+# workunits from the BOINC server container (read-only DB) and frees their download
 # copies with quality_retention.py prune, as the share's owner, never root.
 #
-#   quality-retention.sh [--server-host pve.tjg.fyi] [--server-ct 230]
+#   quality-retention.sh [--server-host HOST] [--server-ct ID]
 #     [--code /opt/usnm-quality-retention] [--state /var/lib/usnm-quality-retention]
 #     [--share /tank/boinc-bulk]
 #     [--owner 101000]
 #     [--max-bytes 400000000000] [--unit-campaign NAME] [--unit-max-bytes 400000000000]
 #     [--what-if]
+#
+# --server-host is the ssh host that holds the BOINC server container (else SERVER_HOST);
+# --server-ct is that container's id (else SERVER_CT). Both are required.
 #
 # <code> is root's: quality_retention.py, this script, COMMIT (the commit they were installed
 # from) and run/eligible.jsonl, the last list. Root writes nothing anywhere else. <state>
@@ -19,7 +22,7 @@
 # from the server container's host into <code>/run/results/NAME first, as it does the list.
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
-SERVER=pve.tjg.fyi CT=230 CODE=/opt/usnm-quality-retention STATE=/var/lib/usnm-quality-retention SHARE=/tank/boinc-bulk
+SERVER=${SERVER_HOST:-} CT=${SERVER_CT:-} CODE=/opt/usnm-quality-retention STATE=/var/lib/usnm-quality-retention SHARE=/tank/boinc-bulk
 OWNER=101000
 MAX_BYTES=400000000000 WHAT_IF=false UNIT_CAMPAIGN="" UNIT_MAX_BYTES=400000000000
 while [ $# -gt 0 ]; do
@@ -37,6 +40,8 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
+[ -n "$SERVER" ] || die "the BOINC server's host is not set: pass --server-host or set SERVER_HOST"
+[ -n "$CT" ] || die "the BOINC server container's id is not set: pass --server-ct or set SERVER_CT"
 [[ $SERVER =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--server-host: a host name"
 [[ $CT =~ ^[0-9]+$ && $OWNER =~ ^[0-9]+$ && $MAX_BYTES =~ ^[0-9]+$ && $UNIT_MAX_BYTES =~ ^[0-9]+$ ]] ||
   die "--server-ct, --owner, --max-bytes and --unit-max-bytes: numbers"
