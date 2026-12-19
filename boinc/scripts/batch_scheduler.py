@@ -231,7 +231,7 @@ GOLD_REQUIRED = {"campaign", "language", "profile", "engine_base"}
 GOLD_OPTIONAL = {"engine_version", "max_hosts", "interval_minutes", "image"}
 GOLD_DEFAULT_INTERVAL_MINUTES = 60
 # While results are held at collection, a scope's wait is cut to at most this. An hour, not ten
-# minutes: a gold run takes about 12 minutes on CT 230, so a shorter wait ran it on every tick and
+# minutes: a gold run takes about 12 minutes in the BOINC server container, so a shorter wait ran it on every tick and
 # kept ticks past controller_tick's 15-minute limit. Held results from hosts gold can't calibrate
 # never clear, so the shorter wait never ended.
 GOLD_HELD_INTERVAL_SECONDS = 60 * 60
@@ -4488,7 +4488,7 @@ NATIVE_SPOT_THIRD_ATTEMPTS = 3
 # Compared pair statuses, for the pair log.
 # A first-reading pair under NATIVE_SPOT_TRIP_MIN_F1 is no trip on its own (16 Nov 2026, second
 # ruling): the controller scores both readings against LoC's text for the page (server side, from
-# the bulk OCR archives on CT 211), and the host is at fault only when its reading is at least
+# the bulk OCR archives in the scan-fetch container), and the host is at fault only when its reading is at least
 # NATIVE_SPOT_LOC_GAP below the peer's in word F1. Both far from LoC is a hard page: logged, no
 # trip. With no LoC text the first such pair only alerts, and a second one in the host's window
 # of NATIVE_SPOT_WINDOW pairs holds the feed. At most NATIVE_SPOT_LOC_PER_TICK pages are scored a
@@ -5283,7 +5283,7 @@ def native_spot_trip(state, host, now):
 
 def loc_page_text(page):
     """LoC's text of `page` for the controller's low-F1 scoring: boinc/scripts/native_spot_loc.py,
-    which reads the bulk OCR archives on the controller's own host (CT 211) and never the BOINC
+    which reads the bulk OCR archives on the controller's own host and never the BOINC
     server's. It runs as a child with a wall-clock limit, so a stalled read can't hold the tick.
     None when it has none."""
     script = Path(__file__).with_name("native_spot_loc.py")
@@ -6250,7 +6250,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                               held=bool(held_jobs), room=room, recount=recount)
         # The gold units just issued are in flight too, for this tick's refill.
         snapshot = {**snapshot, "pending_workunits": snapshot["pending_workunits"] + reserved}
-        # A gold run takes about 9 minutes on CT 230: with a refill on top, the tick ran past
+        # A gold run takes about 9 minutes in the BOINC server container: with a refill on top, the tick ran past
         # controller_tick's 15-minute limit, which fires while it still runs. The next tick refills.
         gold_ran = any(run["steps"].get("gold-onboard") != GOLD_SKIPPED_AT_CAP for run in gold_runs)
         if gold_ran:

@@ -821,7 +821,7 @@ class DiskContainer:
     @lease_blob_state.setter
     def lease_blob_state(self, state):
         if state == "leased":
-            self.holder = self.lock.acquire(self.root, "a-tick", "ct211", 1, 3600, plan=self.plan)
+            self.holder = self.lock.acquire(self.root, "a-tick", "host-a", 1, 3600, plan=self.plan)
         else:
             self.lock.release(self.root, "a-tick", self.holder["generation"], self.plan)
 

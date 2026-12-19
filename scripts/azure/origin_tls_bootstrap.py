@@ -16,7 +16,7 @@ else:
 
 ACCOUNT = "14b06d73ae737d2512564c89dfb1e4a3"
 PRINCIPAL = "4d3deafd-dffb-4bc6-98ee-484b2bf61c89"
-# CT230's Arc machine identity, usnm-boinc-arcs-prod (#1357): it reads only the
+# the BOINC server container's Arc machine identity, usnm-boinc-arcs-prod (#1357): it reads only the
 # BOINC LAN deploy secret.
 BOINC_HOST_PRINCIPAL = "0dd45a40-23bb-45e0-b205-b704bd10f3c6"
 VAULT_SCOPE = (

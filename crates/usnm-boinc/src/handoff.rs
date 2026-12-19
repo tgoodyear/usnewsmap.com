@@ -1,7 +1,7 @@
 //! The remote hand-off (#469): one blob container (`boinc-handoff` on the OCR exchange
 //! account) between three places that share no filesystem.
 //!
-//! - The scan fetcher (CT 211) pushes scans it already fetched, with their sidecars, under
+//! - The scan fetcher pushes scans it already fetched, with their sidecars, under
 //!   `scans/`, and the prefetch manifest under `manifests/`
 //!   (`scripts/ocr-node/push-boinc-scan.sh`).
 //! - The hand-off job (in the main Container Apps environment, which reaches Cosmos and the

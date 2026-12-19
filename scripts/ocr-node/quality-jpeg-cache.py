@@ -4,7 +4,7 @@
 The quality wave runner turns each archived page into the worker's page.jpg with
 one recipe (grayscale, JPEG q75, JPEG2000 over 4000 px decoded at half
 resolution). Decoding JPEG2000 is most of its CPU, and its Container Apps job
-has 2 vCPUs. This does the same conversion in the scan-fetch container (CT 211),
+has 2 vCPUs. This does the same conversion in the scan-fetch container,
 which holds the masters, and puts each result in the BOINC hand-off container as
 
     quality-jpeg/<recipe>/<blob name>.jpg

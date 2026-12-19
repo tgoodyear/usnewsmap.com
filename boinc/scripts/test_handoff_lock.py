@@ -42,13 +42,13 @@ class RecordTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_acquire_records_the_holder_and_a_second_acquire_is_refused(self):
-        record = lock.acquire(self.root, "a-1", "ct211", 42, 300)
+        record = lock.acquire(self.root, "a-1", "host-a", 42, 300)
         self.assertEqual((record["holder"], record["host"], record["pid"], record["generation"]),
-                         ("a-1", "ct211", 42, 1))
+                         ("a-1", "host-a", 42, 1))
         for key in ("acquired_at", "renewed_at", "expires_at"):
             self.assertIn(key, record)
-        with self.assertRaisesRegex(lock.LockError, "held: holder a-1 on host ct211"):
-            lock.acquire(self.root, "b-2", "ct212", 7)
+        with self.assertRaisesRegex(lock.LockError, "held: holder a-1 on host host-a"):
+            lock.acquire(self.root, "b-2", "host-b", 7)
 
     def test_expired_lock_is_taken_with_the_next_generation(self):
         lock.acquire(self.root, "a-1", "h", 1, 300)
@@ -175,11 +175,11 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(lock.acquire(self.root, "b-2", "h", 2)["generation"], 2)
 
     def test_status_cli_prints_holder_and_expiry(self):
-        lock.acquire(self.root, "a-1", "ct211", 1)
+        lock.acquire(self.root, "a-1", "host-a", 1)
         with patch("sys.stdout") as out:
             self.assertEqual(lock.main(["--root", str(self.root), "status"]), 0)
         printed = "".join(call.args[0] for call in out.write.call_args_list)
-        self.assertIn("holder a-1 on host ct211", printed)
+        self.assertIn("holder a-1 on host host-a", printed)
         self.assertIn("expires_at", printed)
 
     def test_bad_inputs_are_refused(self):
@@ -213,12 +213,12 @@ class StepTests(unittest.TestCase):
         return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
 
     def test_lock_steps_acquire_status_renew_release(self):
-        done = self.step("lock-acquire", "LOCK_HOLDER=a-1", "LOCK_HOST=ct211", "LOCK_PID=5", "LOCK_TTL=300")
+        done = self.step("lock-acquire", "LOCK_HOLDER=a-1", "LOCK_HOST=host-a", "LOCK_PID=5", "LOCK_TTL=300")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)["generation"], 1)
-        busy = self.step("lock-acquire", "LOCK_HOLDER=b-2", "LOCK_HOST=ct212", "LOCK_PID=6")
+        busy = self.step("lock-acquire", "LOCK_HOLDER=b-2", "LOCK_HOST=host-b", "LOCK_PID=6")
         self.assertNotEqual(busy.returncode, 0)
-        self.assertIn("held: holder a-1 on host ct211", busy.stderr)
+        self.assertIn("held: holder a-1 on host host-a", busy.stderr)
         status = json.loads(self.step("lock-status").stdout)
         self.assertEqual(status["lock"]["holder"], "a-1")
         self.assertFalse(status["expired"])

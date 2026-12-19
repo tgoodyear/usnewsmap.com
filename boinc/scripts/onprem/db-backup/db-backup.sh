@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Off-site backups of the on-prem BOINC MySQL to the R2 bucket usnm-boinc-db-backup. Runs as root
-# on the BOINC host (CT 230), from usnm-boinc-db-dump.timer (nightly) and
+# in the BOINC server container, from usnm-boinc-db-dump.timer (nightly) and
 # usnm-boinc-db-binlog-ship.timer (every 5 minutes); install.sh installs both.
 #
 #   db-backup.sh --dump [options]
@@ -17,7 +17,7 @@
 #   refuses changes to objects younger than 7 days, and its lifecycle deletes dumps after 31
 #   days and binlogs after 32, so every dump kept has the binlogs to roll it forward.
 #
-# Options (defaults are CT 230's):
+# Options (defaults are the BOINC server container's):
 #   --bucket NAME          R2 bucket (usnm-boinc-db-backup)
 #   --r2-env FILE          R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT
 #                          (/etc/usnm-boinc/secrets/r2-db-backup.env)

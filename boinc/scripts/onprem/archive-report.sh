@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The nightly archive report (#2008) on the controller host (CT 211), as
+# The nightly archive report (#2008) on the controller host, as
 # usnm-boinc-archive-report.timer runs it: a dry run of one archive batch and a report of it.
 #
 # It never applies. docs/boinc/server/batch-scheduler.md "Archive drained history (#1483)" has

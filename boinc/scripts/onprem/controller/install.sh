@@ -4,7 +4,7 @@
 # held-page archive's units (the main plan's, and the per-plan template
 # usnm-boinc-held-archive@.service and .timer for every other plan, #2052), and the boot-time stale-lease break (usnm-boinc-controller-lease-break.service,
 # #1698; enable it once with `systemctl enable`). Run it
-# as root on the controller host (CT 211) from the pinned checkout the units run
+# as root on the controller host from the pinned checkout the units run
 # (/opt/usnm), after the checkout has moved to a commit with these files. Safe to run again.
 #
 #   install.sh [--root DIR]
