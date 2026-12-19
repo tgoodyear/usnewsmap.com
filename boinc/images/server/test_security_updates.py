@@ -22,11 +22,11 @@ SERVING = [
     IMAGES / "server" / "amd-885.Containerfile",
     IMAGES / "server" / "security-overlay.Containerfile",
 ]
-# DSA-6255-1: php8.2 8.2.35-1~deb12u1. DSA-6323-1: apache2 2.4.67-1~deb12u3.
-MIN_PHP_PATCH = 35
+# DLA-4993-1: php8.2 8.2.37-1~deb12u1. DSA-6323-1: apache2 2.4.67-1~deb12u3.
+MIN_PHP_PATCH = 37
 MIN_APACHE = (67, 3)
 # What the stubbed image has installed when it is at the floors.
-PHP_NOW = "8.2.35-1~deb12u1"
+PHP_NOW = "8.2.37-1~deb12u1"
 APACHE_NOW = "2.4.67-1~deb12u3"
 
 
@@ -76,7 +76,7 @@ class SecurityUpdates(unittest.TestCase):
         self.assertEqual(len(floors), 1, path)
         return floors[0]
 
-    def test_floors_agree_and_meet_dsa_6255_1(self):
+    def test_floors_agree_and_meet_dla_4993_1(self):
         floors = {self.floor(path) for path in SERVING}
         self.assertEqual(len(floors), 1, floors)
         match = re.fullmatch(r"8\.2\.(\d+)-\S+", floors.pop())
@@ -119,7 +119,7 @@ class SecurityUpdates(unittest.TestCase):
             with self.subTest(path=path.relative_to(IMAGES)):
                 self.assertEqual(self.run_stubbed(path).returncode, 0)
                 # bookworm's own suite can be ahead of bookworm-security (2.4.68 against 2.4.67).
-                newer = self.run_stubbed(path, php="8.2.36-1~deb12u1", apache="2.4.68-1~deb12u1")
+                newer = self.run_stubbed(path, php="8.2.38-1~deb12u1", apache="2.4.68-1~deb12u1")
                 self.assertEqual(newer.returncode, 0, newer.stderr)
 
     def test_build_fails_below_the_php_floor(self):
