@@ -34,7 +34,7 @@ An exception to ADR-0009 covers exactly these Cloudflare credentials:
 3. **The Cloudflare API token** used to manage the zone, the tunnel and the bucket. It is limited
    to one client IP and is never given to a workload.
 4. **The tunnel token** for the `usnm-ocrdash` tunnel (added 25 October 2026). `cloudflared` in the
-   LAN OCR dashboard's container (CT 212) runs the remotely managed tunnel with it. Its ingress is
+   LAN OCR dashboard's container runs the remotely managed tunnel with it. Its ingress is
    `ocr.usnewsmap.com` → the dashboard's public read-only listener on loopback, which serves only
    the page and its JSON, with lab host names, container numbers, paths and Azure IDs left out.
    Key Vault home-kv, secret `cloudflare-tunnel-usnm-ocrdash-token`; on the host,

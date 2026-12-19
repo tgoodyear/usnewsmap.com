@@ -66,10 +66,10 @@ scripts/azure/provision.sh --env prod --api-tag=<tag>   # deploy <tag> over the 
 
 **Prod has no Azure ingest jobs** (#917): `USNM_INGEST_JOBS` is `false`, so no `caj-usnm-ingest`, `caj-usnm-backfill`, `usnm-ocrs-caj`, `id-usnm-ingest` or its grants, ingest alerts or pipeline workbook. The hourly OCR pickup, one-off ingest commands and backfill run on-prem as an Arc identity (`USNM_OCR_SYNC_ONPREM`, `USNM_INGEST_ONPREM`, `USNM_BACKFILL_ONPREM`; home-infra `docs/lab.md`, "Ingest commands"); releases are built on-prem ([Full rebuild on-prem](rebuild-and-index-storage.md#full-rebuild-on-prem)). Re-enabling restores the jobs with a new identity id.
 
-**Backfill in prod:** set `USNM_BACKFILL_ONPREM` `true` and provision (allowing creates under `curated/pages/` and Cosmos `batches`/`issues` writes), then start a worker or two. Run this as root on the Proxmox host that holds the batch container (home-infra `docs/lab.md`). Each worker drains the Cosmos queue until it is empty or out of time; a dead worker's batch returns when its lease expires.
+**Backfill in prod:** set `USNM_BACKFILL_ONPREM` `true` and provision (allowing creates under `curated/pages/` and Cosmos `batches`/`issues` writes), then start a worker or two. Run this as root on the Proxmox host that holds the batch container (home-infra `docs/lab.md`); `<batch-ct>` in the command is that container's ID. Each worker drains the Cosmos queue until it is empty or out of time; a dead worker's batch returns when its lease expires.
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command curate -- --enqueue --max-runtime-secs 79200
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command curate -- --enqueue --max-runtime-secs 79200
 ```
 
 Set `USNM_BACKFILL_ONPREM` back to `false` when the queue is empty. Prod has no raw store, so nothing is archived.

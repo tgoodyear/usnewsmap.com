@@ -2388,6 +2388,88 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual([c.split("--job ")[1].split()[0] for c in collects], [j1, j2, j3])
         self.assertTrue(all("--host-id 8" in c for c in collects))
 
+    def terminal_stub(self, terminal, broken=(), unwritten=()):
+        """A usnm-boinc whose spool for each of `terminal` holds the error marker and whose
+        collect of it ends as the real one does once the journal says failed (status 10).
+        `broken` jobs fail in collect, and the journal of an `unwritten` job can't go back."""
+        marks = "".join(f'    [ "$job" != {j} ] || : > "$spool/usnm_{j}_error"\n' for j in terminal)
+        ends = "".join(f'    [ "$job" != {j} ] || exit 10\n' for j in terminal)
+        ends += "".join(f'    [ "$job" != {j} ] || exit 1\n' for j in broken)
+        puts = "".join(f'  "handoff put "*"dispatch/jobs/{j}"*) exit 1 ;;\n' for j in unwritten)
+        self.stub('to="" job="" spool=""; for ((i = 1; i <= $#; i++)); do j=$((i + 1))\n'
+                  '  case ${!i} in --to) to=${!j} ;; --job) job=${!j} ;; --spool) spool=${!j} ;; esac; done\n'
+                  'case "$*" in\n'
+                  '  "handoff get-file"*) mkdir -p "$(dirname "$to")" && : > "$to" ;;\n'
+                  '  "handoff get-spool"*) mkdir -p "$spool"\n' + marks +
+                  '    for a in "$@"; do [ "$prev" = --trust-out ] && echo "{}" > "$a"; prev=$a; done; echo 8 ;;\n'
+                  '  "collect"*)\n' + ends + '    ;;\n' + puts +
+                  'esac')
+        with open(os.path.join(self.tmp, "bin", "sleep"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(self.tmp, "bin", "sleep"), 0o755)
+
+    def test_handoff_collect_batch_counts_a_page_that_failed_for_good_as_handled(self):
+        # #2518: a job whose workunit failed for good no longer fails the step. Its journal is
+        # marked failed and written back in the same run, and the step says how many there were.
+        j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
+        for parallel in ("1", "2"):
+            with self.subTest(parallel=parallel):
+                self.terminal_stub([j2])
+                # A second run finds the same journal and ends the same way.
+                for _ in range(2):
+                    if os.path.exists(self.log):
+                        os.unlink(self.log)
+                    r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stderr.count(f"collect recorded a terminal failure for {j2}"), 1)
+                    self.assertIn("collect recorded 1 of 3 jobs as failed for good", r.stderr)
+                    self.assertNotIn("collect failed for", r.stderr)
+                    calls = self.calls()
+                    # The failed job is collected with no host and no trust list, its journal goes
+                    # back once, and its queue message is left for the dead letter.
+                    failed = [c for c in calls if c.startswith("collect ") and f"--job {j2}" in c]
+                    self.assertEqual(len(failed), 1)
+                    self.assertNotIn("--trust", failed[0])
+                    self.assertEqual(len([c for c in calls if c.startswith("handoff put ")
+                                          and c.endswith(f"--prefix dispatch/jobs/{j2}")]), 1)
+                    self.assertEqual(len([c for c in calls if c.startswith("collect ")]), 3)
+
+    def test_handoff_collect_batch_still_fails_on_any_other_failure(self):
+        j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
+        for parallel in ("1", "2"):
+            # A page that failed for good beside a collect that could not do its work.
+            with self.subTest(parallel=parallel, case="terminal and broken"):
+                self.terminal_stub([j2], broken=[j3])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("collect recorded 1 of 3 jobs as failed for good", r.stderr)
+                self.assertIn(f"collect failed for {j3}", r.stderr)
+                self.assertNotIn(f"collect failed for {j2}", r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+            # A failed job whose journal can't be written back is not handled.
+            with self.subTest(parallel=parallel, case="journal not written"):
+                self.terminal_stub([j2], unwritten=[j2])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(f"could not write dispatch/jobs/{j2} back", r.stderr)
+                self.assertIn(f"collect failed for {j2}", r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+                self.assertNotIn("as failed for good", r.stderr)
+            # A collect that fails with no page failed for good, as before.
+            with self.subTest(parallel=parallel, case="broken alone"):
+                self.terminal_stub([], broken=[j3])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+                self.assertNotIn("as failed for good", r.stderr)
+
+    def test_handoff_collect_of_one_job_that_failed_for_good_keeps_a_status_of_its_own(self):
+        j1 = "1" * 64
+        self.terminal_stub([j1])
+        r = self.handoff("collect", JOB_ID=j1)
+        self.assertEqual(r.returncode, 10, r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("claim finish")])
+
     def test_handoff_collect_batch_rejects_mixed_or_malformed_ids(self):
         j1 = "1" * 64
         for extra in ({"JOB_IDS": j1, "JOB_ID": j1}, {"JOB_IDS": "not-a-job"},
@@ -2664,7 +2746,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
                     "json.dump({'nonce': args[args.index('--nonce') + 1]}, open(args[args.index('--out') + 1], 'w'))\n")
-        script = ('fail() { echo "error: $*" >&2; exit 1; }\nvalidate_handoff_location() { :; }\n'
+        # #2518: the step that gives a timed out single page one attempt runs before the inventory.
+        with open(os.path.join(templates, "single-page-timeouts.py"), "w") as f:
+            f.write("import os, sys\nopen(os.environ['STUB_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(int(os.environ.get('SET_ASIDE_EXIT', '0')))\n")
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "log: $*" >&2; }\n'
+                  'validate_handoff_location() { :; }\n'
                   'mycnf=/dev/null\nDB_NAME=usnmocr\nPROJ=/project/usnmocr\n' + helpers +
                   "if true; then :\n" + block + "fi\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
@@ -2678,6 +2765,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
 
         # The native trusted hosts (#1780) are listed first, from the BOINC host's trust list.
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
+        settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
+                  " --deadline-secs 120 --journal /share/maintenance/single-page-timeouts.jsonl")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -2686,13 +2775,36 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
+                             [trusted, settle + " --apply",
+                              f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
+                             [trusted, settle + " --apply",
+                              f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
+        # The switch in bridge.env: preview writes nothing, 0 skips the step. A failed step is
+        # logged and the inventory is still written.
+        put = f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"
+        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", put]),
+                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", put])):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertEqual("could not set aside" in r.stderr, "SET_ASIDE_EXIT" in extra)
+        # Only the three values are read. Anything else, an empty value too, skips the step.
+        for value in ("", "off", "Preview", "previw", "true", "2"):
+            with self.subTest(value=value):
+                r = run(USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                self.assertIn("must be 1, preview or 0", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)

@@ -76,7 +76,7 @@ Do not delete the previous managed certificates until cutover is validated.
 `origin_tls.py --target boinc-lan` issues a separate certificate for `boinc.usnewsmap.com`
 over the same DNS-01 path, with its own ACME state (`usnm-prod-boinc-lan-acme-state`). It never
 touches Azure ingress: it writes the private key and full chain only to the deploy secret
-`usnm-prod-boinc-lan-tls`, which CT230's Arc identity can read (Secrets User on that secret
+`usnm-prod-boinc-lan-tls`, which the BOINC server container's Arc identity can read (Secrets User on that secret
 alone). The weekly workflow renews it after the origin certificate. Grants:
 `origin_tls_bootstrap.py --boinc-lan`. The host side is in [boinc-onprem.md](../boinc/server/onprem.md#lan-access-1357).
 

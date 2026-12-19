@@ -527,6 +527,29 @@ backs up changed code with hashes, modes and ownership. It does not run upstream
 `tools/upgrade` (which also invokes schema upgrade), touch the database, copy
 credentials, or restore queues, applications, uploads or scientific state.
 
+**Links of retired apps.** A project made by an older image keeps `bin` links
+for apps the image no longer carries. The helper has a named list of them,
+`RETIRED_LINKS`: `usnm_assess_check`, `usnm_assess_compare`, `usnm_iris_check`,
+`usnm_qwen_train_check`, `usnm_surya_check` and `usnm_surya_compare`. `apply`
+removes a `bin` entry only when it is a link, has one of these names and points
+into the image's own directory. It lists them under `removed_retired_links` and
+records them in the manifest, so `rollback` makes them again. A regular file
+with such a name, a link that points elsewhere and any other unknown link are
+refused as before. A change that removes an app's link target from the image
+adds its name to the list.
+
+A removal moves the link to `<name>.usnm-retired-stage` first and deletes it
+there. If that delete fails, `rollback` puts the link back and deletes the
+staged copy, or fails and names the copy that remains. A later `apply` removes
+such a leftover itself and lists it under `removed_stage_leftovers`. Its
+rollback does not make the leftover again.
+
+**Rollback with no manifest.** `apply` inventories the whole project and writes
+the manifest before it changes anything in it. A `rollback` that finds no
+`manifest.json` in the backup therefore reports that nothing was changed and
+ends well. Check the backup path first, because a mistyped path gives the same
+report.
+
 With the maintainer's approval, through the session that owns production and
 under the documented controller lease, stop only the server app
 revisions during the short shared-code replacement (never stop a job execution).

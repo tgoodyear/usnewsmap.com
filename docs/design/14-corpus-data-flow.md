@@ -173,7 +173,7 @@ adapter and timestamp. Until connected, the corresponding stage is unknown.
    failures and execution/acceptance separation.
 3. Add dashboard snapshot support and remove intentionally retired node 4 from
    active OCR polling. Preserve host monitoring, TLS and access restrictions.
-4. Review and merge scoped PRs; deploy the dashboard on existing CT 212 with a
+4. Review and merge scoped PRs; deploy the dashboard on the existing dashboard container with a
    preserved binary/config rollback. Seed only evidence observed from real
    sources, showing all unconnected stages as unknown.
 5. Activate adapters and worker emission on approved hosts without interrupting
@@ -226,15 +226,15 @@ file stat does not replace that dated acceptance or prove current cloud presence
 
 ## Deployed baseline and run ingestion
 
-CT 212 runs `usnm-data-catalog.service` on `127.0.0.1:8764`, beside the
+The dashboard container runs `usnm-data-catalog.service` on `127.0.0.1:8764`, beside the
 dashboard and five-minute observer. The database and retained evidence are under
 `/var/lib/usnm-data-flow`; executables are under `/usr/local/lib/usnm-data-flow`.
 The query listener is not exposed through the LAN dashboard. Administrators can
-query it through the existing host access:
+query it through the existing host access (`<onprem-host>` is the storage host and `<dashboard-ct>` the dashboard container's ID):
 
 ```bash
-ssh root@pve-big.tjg.fyi \
-  'pct exec 212 -- curl --fail --silent http://127.0.0.1:8764/health'
+ssh root@<onprem-host> \
+  'pct exec <dashboard-ct> -- curl --fail --silent http://127.0.0.1:8764/health'
 ```
 
 `/page?page_id=loc%3A<doc_id>` returns page evidence; `/runs` and `/executions`
@@ -356,7 +356,7 @@ other subcommands; the unit's two-minute `TimeoutStartSec` still bounds the
 process. The 60 seconds cover the ingest transaction and each wait for a lock,
 including the commit's: before each wait the busy timeout is set to what is left,
 and once none is left the run fails with `catalog deadline exceeded`. Two seconds
-was too short once deployed (#1436). On CT 212 the first run failed after 2.5
+was too short once deployed (#1436). On the dashboard container the first run failed after 2.5
 seconds and the two runs in the next 10 minutes passed in about 1.5 seconds, but
 from the next hour every hourly run failed after 2.3 to 2.5 seconds with about 0.5
 seconds of CPU. The error named no cause; a missed deadline on a cold page cache,
