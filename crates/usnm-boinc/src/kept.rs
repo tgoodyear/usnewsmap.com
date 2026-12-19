@@ -9,7 +9,8 @@
 //!
 //! The kept store is named by `USNM_KEPT_SCANS`: one directory or several, separated as `PATH`
 //! is, each holding `keep/` and `buffer/` with a scan at
-//! `<batch>/<lccn>/<date>/<ed>/<seq>.jp2` or `.jpg`, as `scan_confirm.py` reads them.
+//! `<batch>/<lccn>/<date>/<ed>/<seq>.jp2` or `.jpg`, as `scan_confirm.py` reads them. On the
+//! BOINC host `onprem-step.sh` sets it from the host's `kept-scans` file.
 
 use anyhow::{bail, ensure, Context};
 use std::{
@@ -140,7 +141,15 @@ fn relative(job: &boinc::Job) -> anyhow::Result<PathBuf> {
 /// The file's bytes when it is a regular file of `bytes` bytes, None when there is no such
 /// file. A link is followed: the cold mover leaves one where it moved a batch.
 fn read_kept(path: &Path, bytes: u64) -> anyhow::Result<Option<Vec<u8>>> {
-    let file = match std::fs::File::open(path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        // A named pipe must not hold the open: it is refused below as not a regular file.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),

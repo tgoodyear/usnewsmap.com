@@ -985,7 +985,10 @@ pub(super) mod tests {
         // Moved to cold storage: the buffer holds a link to it.
         let cold = tmp.path().join("cold.jp2");
         std::fs::write(&cold, b"the scan").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(&cold, kept_path(&kept, "buffer")).unwrap();
+        #[cfg(not(unix))]
+        std::fs::copy(&cold, kept_path(&kept, "buffer")).unwrap();
         assert_eq!(
             crate::kept::job_page_from(&dir, &job, &roots).unwrap(),
             b"the scan"
@@ -1016,6 +1019,25 @@ pub(super) mod tests {
             );
             assert!(refused.contains("is not the job's scan"), "{refused}");
             assert!(job_inputs(&jobs, &job).is_err());
+        }
+        // A named pipe is refused without waiting for a writer, and does not hide a good copy.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(kept_path(&kept, "keep")).unwrap();
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                kept_path(&kept, "keep"),
+                rustix::fs::FileType::Fifo,
+                rustix::fs::Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            let refused = crate::kept::job_page_from(&dir, &job, std::slice::from_ref(&kept));
+            assert!(format!("{:#}", refused.unwrap_err()).contains("is not the job's scan"));
+            std::fs::write(kept_path(&kept, "buffer"), b"the scan").unwrap();
+            let read = crate::kept::job_page_from(&dir, &job, std::slice::from_ref(&kept));
+            assert_eq!(read.unwrap(), b"the scan");
+            std::fs::remove_file(kept_path(&kept, "buffer")).unwrap();
         }
         // A page name that is not lccn/date/ed-N/seq-N names no kept path.
         let mut odd = job.clone();

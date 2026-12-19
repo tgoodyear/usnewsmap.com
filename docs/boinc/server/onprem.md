@@ -337,7 +337,10 @@ child's job id.
 record (the live hand-off's page is used when it is not). The step mounts that directory
 read-only; it must be under `/var/lib/usnm-priority-controller-evidence` or the local hand-off root
 (`USNM_BOINC_RETRY_JOURNAL_ROOTS` changes the list). A copy that lives on another host, such as a
-hand-off archive, is copied to one of those first. Nothing is ever written to it.
+hand-off archive, is copied to one of those first. Nothing is ever written to it. When neither
+the copy nor the live hand-off has the page (`prune-job-pages` frees the page of a published
+job), the step reads the kept copy of the same scan from the directories the host's `kept-scans`
+file names, and uses it only when its sha256 is the one in the job's request.
 
 **Terminal proof** is the BOINC database's, not the journal's. `wu-terminal` writes
 `scheduler/wu-terminal.json` (each workunit's id, `error_mask`, `canonical_resultid` and
