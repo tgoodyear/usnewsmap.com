@@ -1080,7 +1080,11 @@ case "$step" in
     [[ "${CONTAINER_SPOT_CHECK:-}" =~ ^($check(,$check){0,99})?$ ]] && [[ "${CONTAINER_SPOT_CHECK:-}" != *..* ]] ||
       fail "CONTAINER_SPOT_CHECK is up to 100 <job>=<source>:<target>:<spool under $PROJ/results>"
     host='[1-9][0-9]{0,9}'
-    [[ "${CONTAINER_SPOT_ACTIVE:-0}" =~ ^($host(,$host){0,999}|0)$ ]] || fail "CONTAINER_SPOT_ACTIVE is up to 1000 host ids"
+    # The count is checked apart from the pattern: macOS regex caps a repeat at 255.
+    active=${CONTAINER_SPOT_ACTIVE:-0}
+    no_commas=${active//,/}
+    [[ $active =~ ^($host(,$host)*|0)$ ]] && [ "$((${#active} - ${#no_commas}))" -le 999 ] ||
+      fail "CONTAINER_SPOT_ACTIVE is up to 1000 host ids"
     [[ "${CONTAINER_SPOT_BUDGET_SECS:-60}" =~ ^[1-9][0-9]{0,2}$ ]] && [ "${CONTAINER_SPOT_BUDGET_SECS:-60}" -le 600 ] ||
       fail "CONTAINER_SPOT_BUDGET_SECS is 1 to 600"
     [ -n "${CONTAINER_SPOT_SUBMIT:-}${CONTAINER_SPOT_CHECK:-}" ] || fail "set CONTAINER_SPOT_SUBMIT or CONTAINER_SPOT_CHECK"

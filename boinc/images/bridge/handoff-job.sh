@@ -346,7 +346,10 @@ case "${HANDOFF_STEP:-}" in
     if [ -n "${HANDOFF_PAGE_BATCHES:-}" ]; then
       [ -z "${HANDOFF_BATCH:-}" ] && [ "${HANDOFF_CLAIMS:-}" = 1 ] && [ -z "${HANDOFF_LINE_READ:-}" ] ||
         fail "HANDOFF_PAGE_BATCHES is for queue-fed pages, in place of HANDOFF_BATCH"
-      [[ $HANDOFF_PAGE_BATCHES =~ ^[a-z]{2,10}_[A-Za-z0-9_]+(,[a-z]{2,10}_[A-Za-z0-9_]+){0,499}$ ]] ||
+      # The count is checked apart from the pattern: macOS regex caps a repeat at 255.
+      no_commas=${HANDOFF_PAGE_BATCHES//,/}
+      [[ $HANDOFF_PAGE_BATCHES =~ ^[a-z]{2,10}_[A-Za-z0-9_]+(,[a-z]{2,10}_[A-Za-z0-9_]+)*$ ]] &&
+        [ "$((${#HANDOFF_PAGE_BATCHES} - ${#no_commas}))" -le 499 ] ||
         fail "HANDOFF_PAGE_BATCHES is 1 to 500 comma-separated base batches"
     else
       : "${HANDOFF_BATCH:?set HANDOFF_BATCH}"
@@ -488,7 +491,8 @@ case "${HANDOFF_STEP:-}" in
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
-      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,499}$ ]] ||
+      no_commas=${HANDOFF_DEADLINE_RETRIES//,/}
+      [[ $HANDOFF_DEADLINE_RETRIES =~ ^[0-9a-f]{64}(,[0-9a-f]{64})*$ ]] && [ "$((${#HANDOFF_DEADLINE_RETRIES} - ${#no_commas}))" -le 499 ] ||
         fail "HANDOFF_DEADLINE_RETRIES is 1 to 500 comma-separated job ids"
       IFS=, read -r -a retried <<< "$HANDOFF_DEADLINE_RETRIES"
       for id in "${retried[@]}"; do
@@ -609,11 +613,12 @@ case "${HANDOFF_STEP:-}" in
     # Settled claims retired (stale-claim design, 13 Dec 2026): a dry run unless RETIRE_CONFIRM=1.
     [[ ${RETIRE_NONCE:-} =~ ^[A-Za-z0-9]{8,64}$ ]] || fail "RETIRE_NONCE is 8 to 64 letters or digits"
     [ -n "${HANDOFF_RETIRE:-}${HANDOFF_SETTLED:-}" ] || fail "HANDOFF_RETIRE or HANDOFF_SETTLED names the claims"
+    # An empty array is unbound to bash 3.2 under set -u, so the loops below expand it with ${a[@]+...}.
     retire_claims=()
     [ -z "${HANDOFF_RETIRE:-}" ] || IFS=, read -r -a retire_claims <<< "$HANDOFF_RETIRE"
     [ "${#retire_claims[@]}" -le 100 ] || fail "HANDOFF_RETIRE is at most 100 claims"
     retire_args=()
-    for c in "${retire_claims[@]}"; do
+    for c in ${retire_claims[@]+"${retire_claims[@]}"}; do
       [[ $c =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9a-f]{64}$ ]] ||
         fail "HANDOFF_RETIRE is <doc_id>:<message sha256>:<job id>[,...]"
       retire_args+=(--claim "$c")
@@ -642,7 +647,7 @@ case "${HANDOFF_STEP:-}" in
       retire_rereads=()
       [ -z "${HANDOFF_REREAD:-}" ] || IFS=, read -r -a retire_rereads <<< "$HANDOFF_REREAD"
       [ "${#retire_rereads[@]}" -le 100 ] || fail "HANDOFF_REREAD is at most 100 re-reads"
-      for r in "${retire_rereads[@]}"; do
+      for r in ${retire_rereads[@]+"${retire_rereads[@]}"}; do
         [[ $r =~ ^[A-Za-z0-9_-]+:[0-9a-f]{64}:[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z:[0-9a-f]{64}$ ]] ||
           fail "HANDOFF_REREAD is <doc_id>:<message sha256>:<claimed_at>:<job id>[,...]"
         retire_args+=(--reread "$r")
