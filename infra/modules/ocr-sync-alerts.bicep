@@ -106,7 +106,7 @@ var rules = [
   {
     name: alertNames.backlog
     displayName: 'OCR output waiting over 72 hours'
-    description: 'The on-prem OCR pickup\'s last run left node output in ocr-out that is more than 72 hours old; Detail says since when; the query results link has how many parts and how old. ocr-out deletes blobs 30 days after their last change. Next: reference/status/ocr-local.json (parts_left, oldest_age_s) and, in CT 215, journalctl -u usnm-ocr-sync; raise --max-parts, or start extra runs with usnm-ingest-run ocr-sync.'
+    description: 'The on-prem OCR pickup\'s last run left node output in ocr-out that is more than 72 hours old; Detail says since when; the query results link has how many parts and how old. ocr-out deletes blobs 30 days after their last change. Next: reference/status/ocr-local.json (parts_left, oldest_age_s) and, in the batch container, journalctl -u usnm-ocr-sync; raise --max-parts, or start extra runs with usnm-ingest-run ocr-sync.'
     severity: 3
     frequency: 'PT1H'
     window: 'PT3H'
