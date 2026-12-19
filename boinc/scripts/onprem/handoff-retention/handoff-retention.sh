@@ -58,7 +58,8 @@ script=$CODE/handoff_retention.py
 commit=$(cat "$CODE/COMMIT" 2> /dev/null || echo unknown)
 install -d -m 0700 "$STATE"
 args=(prune-bundles --root "$ROOT" --journal "$STATE/journal.jsonl" --commit "$commit" --confirmed "$CONFIRMED"
-  --min-age-hours "$MIN_AGE" --max-bundles "$MAX_BUNDLES" --max-bytes "$MAX_BYTES")
+  --min-age-hours "$MIN_AGE" --max-bundles "$MAX_BUNDLES" --max-bytes "$MAX_BYTES"
+  --cursor "$STATE/prune-bundles.cursor")
 for kept in "${KEPT[@]}"; do args+=(--kept-root "$kept"); done
 [ "$WHAT_IF" = true ] || args+=(--delete)
 exec python3 -I "$script" "${args[@]}"

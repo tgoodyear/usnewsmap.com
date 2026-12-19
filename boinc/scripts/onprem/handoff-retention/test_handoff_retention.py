@@ -541,6 +541,56 @@ class PruneBundles(unittest.TestCase):
         self.assertIn("prune-bundles did nothing for 1 s: ended", run.stderr)
         self.assertTrue((d / "pages").exists())
 
+    def test_a_kept_path_into_a_jobs_or_bundles_tree_outside_the_root_is_not_a_second_copy(self):
+        # bundles/ is a link that leads out of the hand-off root: what it holds is still ours.
+        outside = Path(self.tmp.name) / "outside"
+        (self.r.root / "bundles").rename(outside)
+        (self.r.root / "bundles").symlink_to(outside)
+        _, d = self.r.bundle(1)
+        (outside / "copy").write_bytes(b"scans")
+        kept = self.r.kept_path(1)
+        kept.unlink()
+        kept.symlink_to(outside / "copy")
+        self.kept_no_primary()
+        self.assertTrue((outside / d.name / "pages").exists())
+
+    def test_the_run_starts_past_the_cursor_and_comes_round(self):
+        dirs = {n: self.r.bundle(n, kept=n > 2)[1] for n in range(1, 5)}
+        cursor = Path(self.tmp.name) / "cursor"
+        # Bundles 1 and 2 have no kept copy. Two reads a run: the first run only gets to them.
+        summary = self.r.run("--delete", "--max-checks", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["bundles"], summary["checked"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(cursor.read_text().strip(), dirs[2].name)
+        # A dry run starts past the cursor and leaves it.
+        self.assertEqual(self.r.run("--max-checks", "2", "--cursor", str(cursor))["bundles"], 2)
+        self.assertEqual(cursor.read_text().strip(), dirs[2].name)
+        summary = self.r.run("--delete", "--max-checks", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["bundles"], summary["kept"]), (2, {}))
+        self.assertFalse((dirs[3] / "pages").exists() or (dirs[4] / "pages").exists())
+        # The next run comes round to the kept ones.
+        summary = self.r.run("--delete", "--max-checks", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["checked"], summary["kept"]), (2, {hr.NO_PRIMARY: 2}))
+        # A cursor that is not a bundle id is passed over.
+        cursor.write_text("junk\n")
+        self.assertEqual(self.r.run("--delete", "--cursor", str(cursor))["checked"], 2)
+
+    def test_the_watchdog_is_told_of_each_journal_and_bundle_entry(self):
+        for n in range(1, 4):
+            self.r.job(n)
+            self.r.bundle(n, age=time.time() - 60)  # too new: skipped without a read
+        calls = []
+        list(hr.candidates(self.r.root, 7200, time.time(), lambda: calls.append(1)))
+        self.assertEqual(len(calls), 6)
+
+    def test_a_kept_store_that_does_not_answer_the_first_look_ends_the_run(self):
+        _, d = self.r.bundle(1)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_CHECKER", slow):
+            with self.assertRaises(SystemExit) as stop:
+                self.r.run("--delete", "--kept-read-secs", "0.2")
+        self.assertIn("did not answer", str(stop.exception))
+        self.assertTrue((d / "pages").exists())
+
     def test_the_wrapper_names_the_kept_store_or_ends_with_a_clear_error(self):
         wrapper = str(HERE / "handoff-retention.sh")
         code = Path(self.tmp.name) / "code"
@@ -984,8 +1034,9 @@ class PruneJobPages(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 hr.main(["kept-digest", "--bytes", "1", "--page", str(self.p.kept / "none"),
                          "--candidate", str(self.p.kept_path(1))])
+            # The first look at the kept store, which the run makes in a child.
             with self.assertRaises(SystemExit):
-                self.p.run("--delete")
+                hr.main(["kept-check", "--kept-root", str(self.p.kept)])
         self.assertTrue((d / "page").exists())
 
     def test_a_dispatch_record_of_another_plan_or_page_is_kept(self):
