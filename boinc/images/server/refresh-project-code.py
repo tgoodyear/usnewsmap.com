@@ -50,7 +50,13 @@ def inventory(project, source, templates):
                 # own directory. A file of that name or a link elsewhere is still refused.
                 is_retired = (not allowed and tree == "bin" and path.parent == root and path.name in RETIRED_LINKS
                            and path.resolve().is_relative_to(templates.resolve()))
-                if is_retired:
+                # What a removal that failed half way left: a retired link under its stage name.
+                is_stage = (tree == "bin" and path.parent == root and path.name.endswith(STAGE)
+                            and path.name[:-len(STAGE)] in RETIRED_LINKS
+                            and path.resolve().is_relative_to(templates.resolve()))
+                if is_stage:
+                    row.update(kind="retired-stage", target=target)
+                elif is_retired:
                     row.update(kind="retired-link", target=target, uid=path.lstat().st_uid, gid=path.lstat().st_gid)
                 elif not allowed:
                     raise ValueError(f"unrecognized runtime link: {rel}")
@@ -121,6 +127,23 @@ def changed(rows):
 
 def retired(rows):
     return [row for row in rows if row.get("kind") == "retired-link"]
+
+
+def staged(rows):
+    return [row for row in rows if row.get("kind") == "retired-stage"]
+
+
+def remove_staged(directory, stage, target):
+    """Remove what is left under a stage name if it is the link with `target`. True when the
+    name is free afterwards, False when something else has it, which is left alone."""
+    pinned, current = pinned_target(directory, stage)
+    if pinned is None:
+        return True
+    os.close(pinned)
+    if current != target:
+        return False
+    os.unlink(stage, dir_fd=directory)
+    return True
 
 
 def open_bin(project):
@@ -262,6 +285,15 @@ def rollback(project, backup, only=None):
             failure = restore_link(directory, row)
             if failure:
                 failures.append(failure)
+                continue
+            # A removal that failed after its first step left the link under the stage name.
+            # The link is back under its own name now, so that copy goes.
+            try:
+                cleared = remove_staged(directory, name + STAGE, row["target"])
+            except OSError:
+                cleared = False
+            if not cleared:
+                failures.append(f"rollback incomplete, bin/{name}{STAGE} remains")
         except OSError:
             failures.append(f"rollback link restore failed: {row['path']}")
         finally:
@@ -296,10 +328,15 @@ def apply(project, source, templates, backup):
             completed.append(row["path"])
         if any(digest(project / row["path"]) != row["after"] for row in changed(rows)):
             raise ValueError("migration verification failed")
-        if retired(rows):
+        if retired(rows) or staged(rows):
             # Through the open bin directory, so a bin swapped for a link is never followed.
             directory = open_bin(project)
             try:
+                # First what an earlier failed removal left under a stage name. Rollback does
+                # not make these again.
+                for row in staged(rows):
+                    if not remove_staged(directory, Path(row["path"]).name, row["target"]):
+                        raise ValueError("runtime code changed after inventory")
                 for row in retired(rows):
                     # Listed before the removal, so a failure here still has the link put back.
                     completed.append(row["path"])
@@ -315,7 +352,8 @@ def apply(project, source, templates, backup):
         rollback(project, backup, only=completed)
         raise
     return {"case": "project-code-refresh", "inventoried": len(rows), "replaced": len(changed(rows)),
-            "removed_retired_links": [row["path"] for row in retired(rows)]}
+            "removed_retired_links": [row["path"] for row in retired(rows)],
+            "removed_stage_leftovers": [row["path"] for row in staged(rows)]}
 
 
 def main():

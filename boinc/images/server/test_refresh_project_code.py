@@ -188,12 +188,76 @@ class RefreshProjectCode(unittest.TestCase):
         chown.assert_not_called()
         self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), ("another writer", 0o640))
 
-    def test_an_entry_left_under_the_stage_name_stops_the_next_apply(self):
+    def stage_names(self):
+        return sorted(p.name for p in (self.project / "bin").iterdir() if p.name.endswith(code.STAGE))
+
+    def test_a_removal_that_fails_after_its_first_step_leaves_no_stage_entry_after_rollback(self):
         self.retired_links()
-        (self.project / "bin" / (self.RETIRED[0] + code.STAGE)).symlink_to(self.templates / self.RETIRED[0])
-        with self.assertRaises(ValueError):
+        unlink = os.unlink
+
+        def fail_once(path, *args, **kwargs):
+            if path == self.RETIRED[2] + code.STAGE and not failed:
+                failed.append(path)
+                raise OSError("busy")
+            return unlink(path, *args, **kwargs)
+
+        failed = []
+        with patch.object(code.os, "unlink", fail_once), self.assertRaises(OSError):
             code.apply(self.project, self.source, self.templates, self.backup)
-        self.assertTrue((self.project / "bin" / self.RETIRED[0]).is_symlink())
+        self.assertEqual((failed, self.stage_names()), ([self.RETIRED[2] + code.STAGE], []))
+        for name in self.RETIRED:
+            self.assertEqual(os.readlink(self.project / "bin" / name), str(self.templates / name))
+        again = code.apply(self.project, self.source, self.templates, self.root / "backup2")
+        self.assertEqual((len(again["removed_retired_links"]), again["removed_stage_leftovers"]), (6, []))
+
+    def test_a_stage_entry_that_rollback_cannot_remove_is_reported_and_the_next_apply_recovers(self):
+        self.retired_links()
+        unlink = os.unlink
+        stage = self.RETIRED[2] + code.STAGE
+
+        def never_the_stage(path, *args, **kwargs):
+            if path == stage:
+                raise OSError("busy")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(code.os, "unlink", never_the_stage):
+            with self.assertRaisesRegex(ValueError, f"rollback incomplete, bin/{stage} remains"):
+                code.apply(self.project, self.source, self.templates, self.backup)
+            # An explicit rollback says the same and does not report success.
+            with self.assertRaisesRegex(ValueError, f"rollback incomplete, bin/{stage} remains"):
+                code.rollback(self.project, self.backup)
+        self.assertEqual(self.stage_names(), [stage])
+        self.assertTrue((self.project / "bin" / self.RETIRED[2]).is_symlink())
+        # The rollback clears it once the cause is gone.
+        self.assertEqual(code.rollback(self.project, self.backup)["restored_links"], 6)
+        self.assertEqual(self.stage_names(), [])
+        # Without that rollback, the next apply takes the leftover away itself.
+        (self.project / "bin" / stage).symlink_to(self.templates / self.RETIRED[2])
+        result = code.apply(self.project, self.source, self.templates, self.root / "backup2")
+        self.assertEqual(result["removed_stage_leftovers"], ["bin/" + stage])
+        self.assertEqual(len(result["removed_retired_links"]), 6)
+        self.assertEqual([p.name for p in (self.project / "bin").iterdir() if p.is_symlink()], ["usnm_ocr_check"])
+        # Its rollback makes the six links again and not the leftover.
+        self.assertEqual(code.rollback(self.project, self.root / "backup2")["restored_links"], 6)
+        self.assertEqual(self.stage_names(), [])
+
+    def test_a_stage_name_is_refused_unless_it_is_a_leftover_retired_link(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.write_text("x")
+        cases = {
+            "a regular file": (self.RETIRED[0] + code.STAGE, lambda p: p.write_text("another writer")),
+            "a link out of the image directory": (self.RETIRED[0] + code.STAGE, lambda p: p.symlink_to(elsewhere)),
+            "a name that is not retired": ("usnm_other_check" + code.STAGE, lambda p: p.symlink_to(self.templates / "x")),
+        }
+        for label, (name, make) in cases.items():
+            with self.subTest(label):
+                path = self.project / "bin" / name
+                make(path)
+                with self.assertRaises(ValueError):
+                    code.apply(self.project, self.source, self.templates, self.backup)
+                self.assertFalse(self.backup.exists())
+                self.assertTrue(os.path.lexists(path))
+                path.unlink()
 
     def test_a_bin_swapped_for_a_link_is_never_followed_to_remove_or_make_links(self):
         outside = self.root / "outside"

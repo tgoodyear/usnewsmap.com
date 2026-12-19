@@ -538,6 +538,12 @@ with such a name, a link that points elsewhere and any other unknown link are
 refused as before. A change that removes an app's link target from the image
 adds its name to the list.
 
+A removal moves the link to `<name>.usnm-retired-stage` first and deletes it
+there. If that delete fails, `rollback` puts the link back and deletes the
+staged copy, or fails and names the copy that remains. A later `apply` removes
+such a leftover itself and lists it under `removed_stage_leftovers`. Its
+rollback does not make the leftover again.
+
 **Rollback with no manifest.** `apply` inventories the whole project and writes
 the manifest before it changes anything in it. A `rollback` that finds no
 `manifest.json` in the backup therefore reports that nothing was changed and
