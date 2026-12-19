@@ -64,7 +64,9 @@ stop_node_on_failure() {
   local rc=$?
   [ "$rc" -eq 0 ] || [ -z "$node_pid" ] && return 0
   trap - EXIT INT TERM
-  [ -e "$work/writer.log" ] && tail -n 60 "$work/writer.log" >&2
+  # The whole log: it is the only record of why a node hung.
+  [ -e "$work/writer.log" ] && cat "$work/writer.log" >&2
+  echo "readiness at failure: $(curl -s --max-time 5 "$url/health/readyz" || echo "no answer")" >&2
   kill "$node_pid" 2> /dev/null || true
   for _ in $(seq 1 180); do
     kill -0 "$node_pid" 2> /dev/null || break
@@ -88,11 +90,15 @@ start() {
   "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
   node_pid=$!
   echo "$node_pid" > "$work/quickwit.pid"
-  for _ in $(seq 1 60); do
-    curl -sf --max-time 5 "$url/api/v1/version" > /dev/null && return 0
+  # The REST server may answer before the node is ready in its cluster. An
+  # ingest sent in that gap may never be answered (one CI run hung this way).
+  for _ in $(seq 1 120); do
+    [ "$(curl -sf --max-time 5 "$url/health/readyz")" = true ] && return 0
+    kill -0 "$node_pid" 2> /dev/null || break
     sleep 1
   done
-  cat "$work/$1.log" >&2
+  echo "quickwit $1 did not become ready" >&2
+  [ "$1" = writer ] || cat "$work/$1.log" >&2
   exit 1
 }
 
@@ -100,13 +106,22 @@ stop() {
   local pid
   pid="$(cat "$work/quickwit.pid")"
   kill "$pid"
-  # The writer takes 30 to 40 s to stop (it decommissions its ingester), longer on a busy machine.
-  for _ in $(seq 1 180); do
+  # The writer takes 30 to 45 s to stop (it decommissions its ingester). Now
+  # and then it never does (quickwit-oss/quickwit#6616 may be the same
+  # hang). Every ingest is sent with commit=force, so its splits are
+  # published before it answers and nothing is lost by ending the writer.
+  for _ in $(seq 1 120); do
     kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
     sleep 1
   done
-  echo "quickwit writer did not stop" >&2
-  tail -n 60 "$work/writer.log" >&2
+  echo "quickwit writer did not stop in 120 s; ending it. The end of its log:" >&2
+  tail -n 20 "$work/writer.log" >&2
+  kill -KILL "$pid" 2> /dev/null || true
+  for _ in $(seq 1 30); do
+    kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
+    sleep 1
+  done
+  echo "quickwit writer could not be ended" >&2
   exit 1
 }
 
