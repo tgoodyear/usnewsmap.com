@@ -306,6 +306,8 @@ pub(crate) mod tests {
     #[derive(Debug, Default)]
     pub(crate) struct Fake {
         pub fail: Vec<u8>,
+        /// Pages that run past the engine's time limit, with the worker's own message.
+        pub slow: Vec<u8>,
         pub calls: AtomicUsize,
     }
     #[async_trait::async_trait]
@@ -319,6 +321,9 @@ pub(crate) mod tests {
         async fn ocr(&self, image: &Path, _: &str, _: &Path) -> Result<EngineOutput, EngineError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let n = std::fs::read(image).map_err(anyhow::Error::from)?[0];
+            if self.slow.contains(&n) {
+                return Err(anyhow::anyhow!("tesseract took over 1800s").into());
+            }
             if self.fail.contains(&n) {
                 return Err(anyhow::anyhow!("tesseract exited 1 on page {n}").into());
             }

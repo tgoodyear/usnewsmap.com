@@ -563,6 +563,21 @@ The tick claims `min(batch_size, target - pending)` (or the [refill cap](#refill
 
 The Tesseract page deadline (`engine.timeout_secs`, export `--timeout-secs`) defaults to 1800 s, max 3600; it was 600 s before 25 October (#1159). It's part of the job identity. When a workunit's error mask is set, `collect` marks the journal `failed` and the tick stops. With `--dead-letter-failed` (#1154) the controller runs hand-off `dead-letter` (`JOB_IDS`): a v2 `permanent` letter on `ocr-deadletter` with the journal's `error`, message deleted, claim `ended: dead_lettered`. The controller records the job in its state and passes over its journal, which stays in `dispatch/`, and `ocr-sync` drains the letter. Needs the on-prem host's Message Sender role on `ocr-deadletter`. The claim and the failed journal stay with the plan on purpose: the superseding dead letter and the deadline retry below both start from them. So if a producer feeds the page again as a new message and another plan claims it, the two plans collide; [reconcile](#a-page-two-plans-claim-1685) gives the page back once the first plan is draining.
 
+### A single page that runs past the Tesseract limit (#2518)
+
+A page that runs past the Tesseract limit in a bundle goes back to the queue and is submitted alone ([Partial failure](../apps/ocr-bundles.md#the-server)). Alone it usually runs past the limit again. An ordinary unit allows three error results, so the page could hold a core for the whole limit on three hosts. A single-page unit now gets one attempt at the limit.
+
+`boinc/images/server/single-page-timeouts.py settle` runs in the bridge's `batch-inventory` step, before the inventory is written. It reads the open single-page `usnm_ocr` units (`usnm_<job id>`, error mask 0, no canonical result) that have a client error result whose output holds `tesseract took over` and have no result in progress. If the output also has the worker's `usnm_engine_failure` line, its class must be `timeout`. For each unit it sets `max_error_results` to 0 and `transition_time` to now, in one statement that only matches a unit that is still open. The transitioner then sets the error mask, the unsent replacement result ends as not needed, and the page takes the failed-page path above (`collect`, then the dead letter with `--dead-letter-failed`).
+
+- Each unit set aside is one line in `maintenance/single-page-timeouts.jsonl` on the project share, appended after the update is confirmed: `reason` (`single-page tesseract timeout`), `workunit`, `job`, `page` (from the server's journal record, or null), `host`, `result`, `exit_status`, `error_results` and `set_aside_at`.
+- `python3 /usr/local/lib/usnm-boinc/single-page-timeouts.py list --journal <file>` prints the lines. It reads no database. These are the pages to send by another route later.
+- `USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE` in the BOINC host's `bridge.env` is the switch: unset or `1` applies, `preview` prints what would be set aside and writes nothing, `0` skips the step. If the step fails, the bridge logs it and still writes the inventory.
+- A unit with a result in progress is left until that result ends. A replacement that was sent before the step ran therefore gets its attempt, so the limit is one attempt only when the step runs between the failure and the next send.
+- A unit that failed for another reason isn't matched and keeps its three error results. A bundle unit (`usnm_ocrb_<id>`) is never matched, so a bundle page that runs past the limit is still split out and submitted alone.
+- Nothing is deleted: no result row, no spool file, no scan. The step never sets an error mask by hand.
+
+The tests are `boinc/images/server/test_single_page_timeouts.py`.
+
 ### How the engine ended on a failed page (#1869)
 
 A worker ends a failed unit's stderr with one `usnm_engine_failure {json}` line ([A page that is too slow](../apps/native-ocr.md#a-page-that-is-too-slow-1919)). With `USNM_RECORD_ENGINE_FAILURE=1` in the BOINC host's `bridge.env`, `spool-out` reads the failed result from the BOINC database, for a page's own unit (`usnm_<job id>`) whose spool has an `_error` or `_no_output_files` marker:

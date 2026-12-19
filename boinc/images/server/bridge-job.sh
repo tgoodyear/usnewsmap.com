@@ -183,6 +183,12 @@
 #                               read-only queue/host/journal/spool inventory to scheduler/, or
 #                               with BATCH_SCOPE=<plan> to scheduler/plans/<plan>/ (#1836), as
 #                               native-spot and container-spot do their reports
+#                               Before the inventory it gives a single page that ran past the
+#                               Tesseract limit one attempt (#2518): single-page-timeouts.py
+#                               closes the workunit to further results and lists it in
+#                               maintenance/single-page-timeouts.jsonl on the project share
+#                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
+#                               preview only prints)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -825,6 +831,20 @@ PY
       log "could not list the native trusted hosts; the inventory leaves them out"
       trusted_args=()
     }
+    # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
+    # closed to further results and listed in a journal, before the inventory counts the queue.
+    # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: 0 skips the step, preview only prints
+    # what it would do. A failure here never stops the inventory.
+    set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE:-1}
+    if [ "$set_aside" != 0 ]; then
+      set_aside_args=(--apply)
+      [ "$set_aside" = preview ] && set_aside_args=()
+      python3 "$TEMPLATES/single-page-timeouts.py" settle --mysql-defaults-file "$mycnf" \
+        --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
+        --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
+        ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
+        log "could not set aside the timed out single pages; the inventory carries on"
+    fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}

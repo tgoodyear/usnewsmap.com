@@ -44,6 +44,8 @@ COPY boinc/images/server/prepare-prefs.py boinc/images/server/refresh-scheduler.
      boinc/images/server/refresh-plan-policy.py boinc/images/server/refresh-project-code.py \
      boinc/images/server/feeder-slot-guard.py boinc/images/server/register-apps.php \
      /usr/local/lib/usnm-boinc/
+# One attempt for a single page that runs past the Tesseract limit (#2518; docs/boinc/server/batch-scheduler.md).
+COPY boinc/images/server/single-page-timeouts.py /usr/local/lib/usnm-boinc/
 COPY boinc/scripts/qwen-amd-reservation.py /usr/local/lib/usnm-boinc/
 # Hold or release a usnm_ocr or usnm_gold app version, journaled (#1687; docs/boinc/apps/app-release.md).
 COPY boinc/scripts/app-version-hold.php /usr/local/lib/usnm-boinc/

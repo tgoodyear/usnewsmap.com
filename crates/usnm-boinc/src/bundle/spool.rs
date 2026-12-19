@@ -125,6 +125,19 @@ mod tests {
     /// Runs the bundle the server submitted, as a host would, and spools its result the way
     /// the assimilator does. Returns the spool directory.
     async fn returned(s: &Server, bundle_id: &str, fail: Vec<u8>) -> std::path::PathBuf {
+        returned_from(
+            s,
+            bundle_id,
+            Fake {
+                fail,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// As [`returned`], with the engine the host ran.
+    async fn returned_from(s: &Server, bundle_id: &str, engine: Fake) -> std::path::PathBuf {
         let work = tempfile::tempdir().unwrap();
         let held = bundle_dir(&s.root, bundle_id).unwrap();
         std::fs::copy(held.join("pages"), work.path().join("pages")).unwrap();
@@ -134,10 +147,7 @@ mod tests {
         crate::bundle::work::run_with(
             work.path(),
             &bundle,
-            &Fake {
-                fail,
-                ..Default::default()
-            },
+            &engine,
             &ok,
         )
         .await
@@ -184,6 +194,40 @@ mod tests {
         assert_eq!(load(&s.root, &ids[2]).unwrap().stage, Stage::Submitted);
         // A page that isn't bundled any more has no share of the bundle.
         assert!(split(&s.root, &spool, &ids[1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_page_past_the_time_limit_in_a_bundle_still_goes_back_alone() {
+        // #2518: one attempt is the rule for a page's own unit. A time limit in a bundle is
+        // not that attempt: the page is split out and submitted alone, as any failed page is.
+        let (s, ids) = Server::new(&[1, 2]);
+        let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        let engine = Fake {
+            slow: vec![2],
+            ..Default::default()
+        };
+        let spool = returned_from(&s, &bundle_id, engine).await;
+        assert!(matches!(
+            split(&s.root, &spool, &ids[0]).unwrap(),
+            PageOutput::Ok { .. }
+        ));
+        let PageOutput::Failed(why) = split(&s.root, &spool, &ids[1]).unwrap() else {
+            panic!("page 2 ran past the limit")
+        };
+        assert_eq!(requeue(&s.root, &ids[1], &why).unwrap(), bundle_id);
+        let r = load(&s.root, &ids[1]).unwrap();
+        assert_eq!(
+            (r.stage, r.unbundled.as_deref()),
+            (Stage::Reserved, Some(bundle_id.as_str()))
+        );
+        let again = submit(&s.root, &s.project, &ids[1..2], Some(106))
+            .await
+            .unwrap();
+        assert_eq!(again.alone, vec![ids[1].clone()]);
     }
 
     #[tokio::test]

@@ -110,7 +110,9 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   `spool/<id>/requeued`. The hand-off `collect` sees only that marker, changes nothing and
   succeeds. The dispatch record stays `reserved`, so the next tick submits the page again as a
   single-page unit. If that unit fails too, the page ends as a terminal failure, as it would
-  have before.
+  have before. A single-page unit that runs past the Tesseract limit gets one attempt and is
+  then set aside
+  ([A single page that runs past the Tesseract limit](../server/batch-scheduler.md#a-single-page-that-runs-past-the-tesseract-limit-2518)).
 - **Reconciliation.** An uncertain bundle submission leaves every member `submitting`, and
   the controller stops as it does for a page. `usnm-boinc status` names the bundle's
   workunit. Reconciling any member reconciles all of them; `--found absent` also takes them

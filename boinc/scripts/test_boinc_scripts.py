@@ -2664,7 +2664,12 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         with open(os.path.join(templates, "batch-inventory.py"), "w") as f:
             f.write("import json, sys\nargs = sys.argv[1:]\n"
                     "json.dump({'nonce': args[args.index('--nonce') + 1]}, open(args[args.index('--out') + 1], 'w'))\n")
-        script = ('fail() { echo "error: $*" >&2; exit 1; }\nvalidate_handoff_location() { :; }\n'
+        # #2518: the step that gives a timed out single page one attempt runs before the inventory.
+        with open(os.path.join(templates, "single-page-timeouts.py"), "w") as f:
+            f.write("import os, sys\nopen(os.environ['STUB_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(int(os.environ.get('SET_ASIDE_EXIT', '0')))\n")
+        script = ('fail() { echo "error: $*" >&2; exit 1; }\nlog() { echo "log: $*" >&2; }\n'
+                  'validate_handoff_location() { :; }\n'
                   'mycnf=/dev/null\nDB_NAME=usnmocr\nPROJ=/project/usnmocr\n' + helpers +
                   "if true; then :\n" + block + "fi\n")
         env = {**self.env, "PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_LOG": self.log,
@@ -2678,6 +2683,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
 
         # The native trusted hosts (#1780) are listed first, from the BOINC host's trust list.
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
+        settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
+                  " --journal /share/maintenance/single-page-timeouts.jsonl")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")
@@ -2686,13 +2693,27 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
+                             [trusted, settle + " --apply",
+                              f"handoff put --from {scoped} --to-url /handoff-state --prefix scheduler/plans/native-feed-9"])
         r = run()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.exists(os.path.join(handoff, "scheduler", "inventory.json")))
         with open(self.log) as f:
             self.assertEqual(f.read().splitlines(),
-                             [trusted, f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
+                             [trusted, settle + " --apply",
+                              f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"])
+        # The switch in bridge.env: preview writes nothing, 0 skips the step. A failed step is
+        # logged and the inventory is still written.
+        put = f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"
+        for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, put]),
+                             ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", put])):
+            with self.subTest(extra=extra):
+                r = run(**extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), lines)
+                self.assertEqual("could not set aside" in r.stderr, "SET_ASIDE_EXIT" in extra)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)
