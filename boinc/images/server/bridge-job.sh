@@ -183,6 +183,12 @@
 #                               read-only queue/host/journal/spool inventory to scheduler/, or
 #                               with BATCH_SCOPE=<plan> to scheduler/plans/<plan>/ (#1836), as
 #                               native-spot and container-spot do their reports
+#                               Before the inventory it gives a single page that ran past the
+#                               Tesseract limit one attempt (#2518): single-page-timeouts.py
+#                               closes the workunit to further results and lists it in
+#                               maintenance/single-page-timeouts.jsonl on the project share
+#                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
+#                               preview only prints)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -825,6 +831,28 @@ PY
       log "could not list the native trusted hosts; the inventory leaves them out"
       trusted_args=()
     }
+    # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
+    # closed to further results and listed in a journal, before the inventory counts the queue.
+    # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: unset or 1 applies, preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A
+    # failure here never stops the inventory.
+    set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE-1}
+    case "$set_aside" in
+      1) set_aside_args=(--apply) ;;
+      preview) set_aside_args=() ;;
+      0) set_aside=skip ;;
+      *) log "USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE must be 1, preview or 0; the step is skipped"
+         set_aside=skip ;;
+    esac
+    if [ "$set_aside" != skip ]; then
+      # The step stops itself after 120 s. The outer limit is for a step that cannot.
+      timeout 180 python3 "$TEMPLATES/single-page-timeouts.py" settle \
+        --mysql-defaults-file "$mycnf" --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
+        --deadline-secs 120 \
+        --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
+        ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
+        log "could not set aside the timed out single pages; the inventory carries on"
+    fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
