@@ -19,6 +19,9 @@ deletes a row or a file, and never touches a scan.
 `list` prints the pages set aside, one line each, with the reason
 "single-page tesseract timeout". It reads the journal and no database.
 
+Each run also checks the units set aside before, and ends a result the transitioner added
+after the fact. A run has a time limit of its own (`--deadline-secs`).
+
 A workunit that failed for any other reason is not matched and keeps its three attempts. A
 bundle workunit is never matched: its name has another form.
 """
@@ -31,6 +34,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 REASON = "single-page tesseract timeout"
 APP = "usnm_ocr"
@@ -51,9 +55,16 @@ MAX_LIMIT = 5000
 PAGE = 500
 MAX_PAGES = 40
 CHUNK = 100
+# One run's time in seconds, so the inventory that follows always has its own.
+DEFAULT_DEADLINE = 120
+MAX_DEADLINE = 600
+# The newest pages set aside whose units are checked again on each run (`SWEEP`).
+SWEEP_UNITS = 1000
 
 # A unit with a result in progress, or one that came back as a success and waits for the
-# validator, is not matched: that attempt finishes.
+# validator, is not matched: that attempt finishes. The time limit must be the unit's newest
+# client error, which is the one `spool-out` records for the page (#1869). If a later attempt
+# failed another way, the unit keeps its ordinary retries.
 CANDIDATES = """
 SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
        (SELECT COUNT(*) FROM result e
@@ -70,6 +81,9 @@ SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
    AND r.server_state = {over}
    AND r.outcome = {client_error}
    AND r.stderr_out LIKE '%{text}%'
+   AND r.id = (SELECT MAX(l.id) FROM result l
+                WHERE l.workunitid = w.id AND l.server_state = {over}
+                  AND l.outcome = {client_error})
    AND NOT EXISTS (SELECT 1 FROM result p
                     WHERE p.workunitid = w.id
                       AND (p.server_state = {in_progress}
@@ -107,15 +121,50 @@ SELECT '{name}', @closed;
 
 CLOSED = "SELECT name FROM workunit WHERE name IN ({names}) AND max_error_results = 0"
 
+# The transitioner reads a unit and writes its results in two steps. If it read a unit just
+# before the step closed it, it can still add a replacement result after the step's commit.
+# Each run therefore checks the units it set aside before: an unsent result of a closed unit
+# is ended as not needed, and a unit whose error mask is still unset is handed to the
+# transitioner again.
+SWEEP = """
+UPDATE result r JOIN workunit w ON w.id = r.workunitid
+   SET r.server_state = {over}, r.outcome = {didnt_need}
+ WHERE w.name IN ({names}) AND w.max_error_results = 0 AND w.canonical_resultid = 0
+   AND r.server_state = {unsent};
+UPDATE workunit SET transition_time = UNIX_TIMESTAMP()
+ WHERE name IN ({names}) AND max_error_results = 0 AND error_mask = 0
+   AND canonical_resultid = 0;
+"""
 
-def mysql(defaults_file, database):
-    """Runs one statement with the mysql client and returns its rows as lists of fields."""
+
+class Deadline:
+    """The time one run may take."""
+
+    def __init__(self, seconds):
+        self.end = time.monotonic() + seconds
+
+    def left(self):
+        return self.end - time.monotonic()
+
+    def over(self):
+        return self.left() <= 0
+
+
+def mysql(defaults_file, database, deadline):
+    """Runs one statement with the mysql client and returns its rows as lists of fields.
+
+    A statement gets what is left of the run's time. One that is still running then is
+    stopped, and its open transaction is rolled back by the server.
+    """
     def run(statement):
+        if deadline.over():
+            raise TimeoutError("the run's time is used up")
         out = subprocess.run(
             ["mysql", f"--defaults-extra-file={defaults_file}", "--ssl",
              "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
              "--batch", "--skip-column-names", f"--database={database}", "--execute", statement],
-            check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120,
+            check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=deadline.left(),
         ).stdout
         return [line.split("\t") for line in out.splitlines() if line]
     return run
@@ -155,15 +204,18 @@ def page_of(handoff, job):
         return None
 
 
-def find(sql, limit):
+def find(sql, limit, deadline=None):
     """Up to `limit` workunits to set aside, in the order their first timeout was read.
 
     The limit counts accepted workunits. Rows that are rejected here are passed over by
-    reading on from the last result id, for at most MAX_PAGES queries.
+    reading on from the last result id, for at most MAX_PAGES queries and until the run's
+    time is used up.
     """
     found = {}
     after = 0
     for _ in range(MAX_PAGES):
+        if deadline and deadline.over():
+            break
         rows = sql(CANDIDATES.format(
             tail=TAIL_BYTES, over=OVER, client_error=CLIENT_ERROR, in_progress=IN_PROGRESS,
             success=SUCCESS, app=APP, text=TIMEOUT_TEXT, after=after, page=PAGE))
@@ -201,14 +253,18 @@ def reconcile(sql, journal, out, now):
     """Finishes what an interrupted run left: a planned line with no outcome after it.
 
     The unit is read again. If it is closed, the page is recorded as set aside. If not, the
-    line is closed as left open, and the next search finds the unit again.
+    line is closed as left open, and the next search finds the unit again. Returns the lines
+    recovered as set aside, and the newest units set aside before.
     """
     pending = {}
-    for line in read_journal(journal):
+    earlier = []
+    for line in read_journal(journal, repair=True):
         if line.get("state") == "planned":
             pending[line["workunit"]] = line
-        else:
-            pending.pop(line.get("workunit"), None)
+            continue
+        pending.pop(line.get("workunit"), None)
+        if line.get("state") == "set_aside" and NAME.fullmatch(str(line.get("workunit"))):
+            earlier.append(line["workunit"])
     names = [name for name in pending if NAME.fullmatch(name)]
     recovered = []
     for start in range(0, len(names), CHUNK):
@@ -221,22 +277,32 @@ def reconcile(sql, journal, out, now):
             write(out, line)
             if state == "set_aside":
                 recovered.append(line)
-    return recovered
+    return recovered, earlier[-SWEEP_UNITS:]
 
 
-def settle(sql, journal, handoff, limit, apply, now):
+def sweep(sql, names):
+    """Ends a result the transitioner added to a unit after it was set aside (`SWEEP`)."""
+    for start in range(0, len(names), CHUNK):
+        sql(SWEEP.format(names=", ".join(f"'{name}'" for name in names[start:start + CHUNK]),
+                         over=OVER, didnt_need=DIDNT_NEED, unsent=UNSENT))
+
+
+def settle(sql, journal, handoff, limit, apply, now, deadline=None):
     """Sets the found workunits aside. Returns (found, set aside)."""
     if not apply:
-        return find(sql, limit), []
+        return find(sql, limit, deadline), []
     os.makedirs(os.path.dirname(journal) or ".", exist_ok=True)
     # The journal's lock keeps two runs apart. Each unit is written to the journal as planned
     # and synced before its update, and its outcome is written after, so a run that stops in
     # between leaves a line the next run finishes (`reconcile`).
     with open(journal, "a", encoding="utf-8") as out:
         fcntl.flock(out, fcntl.LOCK_EX)
-        done = reconcile(sql, journal, out, now)
-        found = find(sql, limit)
+        done, earlier = reconcile(sql, journal, out, now)
+        sweep(sql, earlier + [line["workunit"] for line in done])
+        found = find(sql, limit, deadline)
         for start in range(0, len(found), CHUNK):
+            if deadline and deadline.over():
+                break
             chunk = found[start:start + CHUNK]
             for entry in chunk:
                 entry["reason"] = REASON
@@ -255,13 +321,24 @@ def settle(sql, journal, handoff, limit, apply, now):
     return found, done
 
 
-def read_journal(journal):
-    """Every line of the journal. A missing journal is an empty list."""
+def read_journal(journal, repair=False):
+    """Every line of the journal. A missing journal is an empty list.
+
+    A write that was cut short leaves a last line with no newline. That line is passed over,
+    and with `repair` (under the journal's lock) it is cut off the file, so the next line
+    starts clean. Its unit was not updated yet: the planned line is synced before the update.
+    Any other line that cannot be read is an error, and nothing is written.
+    """
     try:
-        with open(journal, encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+        with open(journal, "rb") as f:
+            data = f.read()
     except FileNotFoundError:
         return []
+    whole = data.rfind(b"\n") + 1
+    if repair and whole < len(data):
+        os.truncate(journal, whole)
+    return [json.loads(line) for line in data[:whole].decode("utf-8").splitlines()
+            if line.strip()]
 
 
 def read_list(journal):
@@ -279,6 +356,8 @@ def main(argv=None, sql=None, out=sys.stdout):
     settle_args.add_argument("--handoff", default="",
                              help="the server's hand-off directory, to name each page")
     settle_args.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    settle_args.add_argument("--deadline-secs", type=int, default=DEFAULT_DEADLINE,
+                             help="the time the run may take")
     settle_args.add_argument("--apply", action="store_true",
                              help="write the journal and the workunits (default: preview)")
     list_args = sub.add_parser("list", help="print the pages set aside so far")
@@ -292,10 +371,14 @@ def main(argv=None, sql=None, out=sys.stdout):
         parser.error(f"--limit must be 1 to {MAX_LIMIT}")
     if not re.fullmatch(r"[A-Za-z0-9_]+", args.database):
         parser.error("invalid database name")
+    if not 1 <= args.deadline_secs <= MAX_DEADLINE:
+        parser.error(f"--deadline-secs must be 1 to {MAX_DEADLINE}")
+    deadline = Deadline(args.deadline_secs)
     if sql is None:
-        sql = mysql(args.mysql_defaults_file, args.database)
+        sql = mysql(args.mysql_defaults_file, args.database, deadline)
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now)
+    found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now,
+                         deadline)
     print(json.dumps({"reason": REASON, "applied": args.apply, "found": len(found),
                       "set_aside": len(done),
                       "recovered": sum(1 for line in done if line.get("recovered")),

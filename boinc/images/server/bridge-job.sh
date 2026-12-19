@@ -845,8 +845,10 @@ PY
          set_aside=skip ;;
     esac
     if [ "$set_aside" != skip ]; then
-      python3 "$TEMPLATES/single-page-timeouts.py" settle --mysql-defaults-file "$mycnf" \
-        --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
+      # The step stops itself after 120 s. The outer limit is for a step that cannot.
+      timeout 180 python3 "$TEMPLATES/single-page-timeouts.py" settle \
+        --mysql-defaults-file "$mycnf" --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
+        --deadline-secs 120 \
         --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
         ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
         log "could not set aside the timed out single pages; the inventory carries on"

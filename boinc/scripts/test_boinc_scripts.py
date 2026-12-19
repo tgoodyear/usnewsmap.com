@@ -2684,7 +2684,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         # The native trusted hosts (#1780) are listed first, from the BOINC host's trust list.
         trusted = "host-trust native-trusted --trust /share/gold/trust.json"
         settle = ("settle --mysql-defaults-file /dev/null --database usnmocr --handoff " + handoff +
-                  " --journal /share/maintenance/single-page-timeouts.jsonl")
+                  " --deadline-secs 120 --journal /share/maintenance/single-page-timeouts.jsonl")
         r = run(BATCH_SCOPE="native-feed-9")
         self.assertEqual(r.returncode, 0, r.stderr)
         scoped = os.path.join(handoff, "scheduler-plans", "native-feed-9")

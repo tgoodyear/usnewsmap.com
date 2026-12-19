@@ -31,6 +31,7 @@ class Database:
         self.workunits = {}
         self.results = []
         self.updates = []
+        self.sweeps = []
         self.before_update = None
 
     def workunit(self, name, max_error_results=3, error_mask=0, canonical=0, app="usnm_ocr"):
@@ -66,6 +67,14 @@ class Database:
                             r["server_state"], r["outcome"] = 5, 5
                 rows.append([name, "1" if closed else "0"])
             return rows
+        if statement.lstrip().startswith("UPDATE result r JOIN workunit w"):
+            self.sweeps.append(statement)
+            for name in set(MODULE.re.findall(r"'(usnm_[0-9a-f]{64})'", statement)):
+                if self.workunits[name]["max_error_results"] == 0:
+                    for r in self.results:
+                        if r["name"] == name and r["server_state"] == 2:
+                            r["server_state"], r["outcome"] = 5, 5
+            return []
         if statement.startswith("SELECT name FROM workunit WHERE name IN"):
             return [[name] for name in MODULE.re.findall(r"'(usnm_[0-9a-z_]+)'", statement)
                     if self.workunits.get(name, {}).get("max_error_results") == 0]
@@ -79,6 +88,9 @@ class Database:
                     or not self.open(name) or result["id"] <= after
                     or result["server_state"] != 5 or result["outcome"] != 3
                     or MODULE.TIMEOUT_TEXT not in result["stderr"]):
+                continue
+            if result["id"] != max(r["id"] for r in self.results if r["name"] == name
+                                   and r["server_state"] == 5 and r["outcome"] == 3):
                 continue
             errors = sum(1 for r in self.results
                          if r["name"] == name and r["server_state"] == 5 and r["outcome"] == 3)
@@ -279,6 +291,64 @@ class SinglePageTimeouts(unittest.TestCase):
         self.assertEqual(summary["set_aside"], 1)
         self.assertEqual(self.db.workunits[third]["max_error_results"], 3)
 
+    def test_a_later_failure_of_another_kind_keeps_the_retries(self):
+        # The page's record takes the newest client error (#1869). If that is not the time
+        # limit, the unit is not set aside for it.
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.db.result(f"usnm_{JOB}", "Error: download failed\n")
+        self.assertEqual(self.settle("--apply")["found"], 0)
+        self.assertEqual(self.db.updates, [])
+
+    def test_a_result_the_transitioner_adds_after_the_fact_is_ended_on_the_next_run(self):
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.assertEqual(self.settle("--apply")["set_aside"], 1)
+        # The transitioner had read the unit before it was closed, and adds a replacement.
+        self.db.result(f"usnm_{JOB}", "", server_state=2, outcome=0)
+        summary = self.settle("--apply")
+        self.assertEqual((summary["found"], summary["set_aside"]), (0, 0))
+        self.assertEqual((self.db.results[-1]["server_state"], self.db.results[-1]["outcome"]), (5, 5))
+        self.assertIn("transition_time = UNIX_TIMESTAMP()", self.db.sweeps[-1])
+        self.assertEqual(len(self.listed()), 1)
+
+    def test_a_line_cut_short_is_removed_and_an_unreadable_earlier_line_stops_the_run(self):
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.assertEqual(self.settle("--apply")["set_aside"], 1)
+        whole = Path(self.journal).read_bytes()
+        self.db.workunit(f"usnm_{OTHER}")
+        self.db.result(f"usnm_{OTHER}", TIMEOUT)
+        with open(self.journal, "ab") as journal:
+            journal.write(b'{"workunit": "usnm_' + OTHER.encode() + b'", "state": "plan')
+        # The list passes over the cut line. The next run cuts it off and carries on.
+        self.assertEqual(len(self.listed()), 1)
+        self.assertEqual(self.settle("--apply")["set_aside"], 1)
+        text = Path(self.journal).read_bytes()
+        self.assertTrue(text.startswith(whole) and text.endswith(b"\n"))
+        self.assertEqual([json.loads(line)["state"] for line in text.decode().splitlines()],
+                         ["planned", "set_aside", "planned", "set_aside"])
+        # A damaged line that is not the last is an error, and nothing is written.
+        Path(self.journal).write_bytes(b"{not json\n" + text)
+        updates = len(self.db.updates)
+        with self.assertRaises(ValueError):
+            self.settle("--apply")
+        self.assertEqual(len(self.db.updates), updates)
+        self.assertEqual(Path(self.journal).read_bytes(), b"{not json\n" + text)
+
+    def test_a_run_out_of_time_starts_nothing_more(self):
+        class Over:
+            def over(self):
+                return True
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.assertEqual(MODULE.settle(self.db, self.journal, "", 10, True, "t0", Over()), ([], []))
+        self.assertEqual(self.db.updates, [])
+        with self.assertRaises(TimeoutError):
+            MODULE.mysql("unused", "usnm", Over())("SELECT 1")
+        with self.assertRaises(SystemExit):
+            self.settle("--deadline-secs", "0")
+
     def test_two_timeouts_on_one_workunit_make_one_line(self):
         self.db.workunit(f"usnm_{JOB}")
         self.db.result(f"usnm_{JOB}", TIMEOUT, host=3)
@@ -286,7 +356,7 @@ class SinglePageTimeouts(unittest.TestCase):
         self.assertEqual(self.settle("--apply")["set_aside"], 1)
         listed = self.listed()
         self.assertEqual(len(listed), 1)
-        self.assertEqual((listed[0]["host"], listed[0]["error_results"]), (3, 2))
+        self.assertEqual((listed[0]["host"], listed[0]["error_results"]), (4, 2))
         self.assertIsNone(listed[0]["page"])
 
     def test_a_row_with_an_odd_name_is_never_written_into_a_statement(self):
@@ -332,7 +402,7 @@ class MySQLTests(unittest.TestCase):
         # 1 a timeout and an unsent replacement. 2 a replacement in progress. 3 a replacement
         # back as a success, not validated yet. 4 a bundle. 5 failed already. 6 has a canonical
         # result. 7 another error. 8 the native app. 9 another class that quotes the message.
-        # 10 closed already. 11 a timeout and nothing else.
+        # 10 closed already. 11 a timeout and nothing else. 12 a timeout, then another error.
         self.sql(f"""
 CREATE TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
 CREATE TABLE workunit (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL, appid INTEGER NOT NULL,
@@ -343,7 +413,7 @@ CREATE TABLE result (id INTEGER NOT NULL PRIMARY KEY, workunitid INTEGER NOT NUL
 INSERT INTO app VALUES (1,'usnm_ocr'),(2,'usnm_ocr_native');
 INSERT INTO workunit (id, name, appid) VALUES (1,'{name("1")}',1),(2,'{name("2")}',1),(3,'{name("3")}',1),
  (4,'usnm_ocrb_{"4" * 64}',1),(5,'{name("5")}',1),(6,'{name("6")}',1),(7,'{name("7")}',1),(8,'{name("8")}',2),
- (9,'{name("9")}',1),(10,'{name("a")}',1),(11,'{name("b")}',1);
+ (9,'{name("9")}',1),(10,'{name("a")}',1),(11,'{name("b")}',1),(12,'{name("c")}',1);
 UPDATE workunit SET error_mask = 2 WHERE id = 5;
 UPDATE workunit SET canonical_resultid = 99 WHERE id = 6;
 UPDATE workunit SET max_error_results = 0 WHERE id = 10;
@@ -354,7 +424,8 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
  (40,4,5,3,12,1,UNHEX('{timeout}')),(50,5,5,3,12,1,UNHEX('{timeout}')),
  (60,6,5,3,12,1,UNHEX('{timeout}')),(70,7,5,3,12,1,UNHEX('{other}')),
  (80,8,5,3,12,1,UNHEX('{timeout}')),(100,10,5,3,12,1,UNHEX('{timeout}')),
- (110,11,5,3,14,137,UNHEX('{timeout}'))""")
+ (110,11,5,3,14,137,UNHEX('{timeout}')),
+ (120,12,5,3,12,1,UNHEX('{timeout}')),(121,12,5,3,13,1,UNHEX('{other}'))""")
 
     def units(self):
         return {int(row[0]): (int(row[1]), int(row[2]) > 0) for row in self.sql(
@@ -371,15 +442,22 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
         self.assertEqual([line["workunit"] for line in done], [self.name("1"), self.name("b")])
         after = self.units()
         self.assertEqual((after[1], after[11]), ((0, True), (0, True)))
-        for unit in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+        for unit in (2, 3, 4, 5, 6, 7, 8, 9, 10, 12):
             self.assertEqual(after[unit], before[unit], unit)
         # The unsent replacement ended as not needed. No other result changed, none is gone.
         self.assertEqual(self.sql("SELECT id, server_state, outcome FROM result WHERE id IN (11, 21, 31)"
                                   " ORDER BY id"),
                          [["11", "5", "5"], ["21", "4", "0"], ["31", "5", "1"]])
-        self.assertEqual(self.sql("SELECT COUNT(*) FROM result"), [["14"]])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM result"), [["16"]])
+        # The transitioner adds a result to unit 1 after the fact, and unit 2 is not ours.
+        self.sql("INSERT INTO result VALUES (12,1,2,0,0,0,''),(22,2,2,0,0,0,'');"
+                 "UPDATE workunit SET transition_time = 1 WHERE id IN (1, 2)")
         self.assertEqual(MODULE.settle(self.sql, self.journal, "", 10, True, "t1"), ([], []))
         self.assertEqual(len(MODULE.read_list(self.journal)), 2)
+        self.assertEqual(self.sql("SELECT id, server_state, outcome FROM result WHERE id IN (12, 22) ORDER BY id"),
+                         [["12", "5", "5"], ["22", "2", "0"]])
+        self.assertEqual(self.sql("SELECT id, transition_time > 1 FROM workunit WHERE id IN (1, 2) ORDER BY id"),
+                         [["1", "1"], ["2", "0"]])
 
     def test_a_replacement_sent_after_the_search_keeps_the_unit_open(self):
         def sent_meanwhile(statement):
