@@ -78,8 +78,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 start() {
-  # A node already answering here would take the requests meant for this one.
-  if curl -sf --max-time 5 "$url/api/v1/version" > /dev/null; then
+  # Anything already answering here, with an error status too, would take the
+  # requests meant for this node.
+  if curl -s --max-time 5 "$url/api/v1/version" > /dev/null; then
     echo "error: something already answers at $url; set QUICKWIT_PORT" >&2
     exit 1
   fi
