@@ -1315,6 +1315,18 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual((summary["kept"], summary["dispatch_from_archive"]), ({"dispatch record is reserved": 1}, 0))
         self.assertTrue((d / "page").exists())
 
+    def test_a_live_dispatch_job_that_is_a_link_leading_nowhere_keeps_the_page(self):
+        whole, record = (self.p.job(n, dispatch=None) for n in (1, 2))
+        self.p.archived_record(1, "0001")
+        self.p.archived_record(2, "0001")
+        (self.p.dispatch / whole.name).symlink_to(self.p.dispatch / "nowhere")
+        (self.p.dispatch / record.name).mkdir()
+        (self.p.dispatch / record.name / "record.json").symlink_to(self.p.dispatch / "nowhere")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"], summary["dispatch_from_archive"]),
+                         (0, {"dispatch record is unreadable": 2}, 0))
+        self.assertTrue((whole / "page").exists() and (record / "page").exists())
+
     def test_the_archived_batches_are_listed_once_in_a_run(self):
         for n in range(1, 6):
             self.p.job(n, dispatch=None)

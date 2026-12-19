@@ -114,7 +114,8 @@ A `page` goes only when all of these hold as well:
     --dispatch-archive, which is read first) is in stage `published`, names no hold, and names
     the journal's plan and its whole queue message, `queued_at` included (a job id can come
     back under a later plan or a later message). A record that is there and cannot be looked
-    up or read keeps the `page`: a later candidate does not stand in for it. A `reserved` or
+    up or read keeps the `page`: a later candidate does not stand in for it. So does a job
+    directory or a record there that is a link leading nowhere. A `reserved` or
     `failed` job, a held one, and one with no dispatch record are never touched.
     The controller's archive step (`archive_history.py dispatch`) moves a published job's
     dispatch record into its batch, often long before the bridge's journal is archived. So a
@@ -799,6 +800,10 @@ def examine(a, job, directory, dispatch_paths, unfinished, confirmed, now, archi
         try:
             os.lstat(candidate)
         except FileNotFoundError:
+            # A link that leads nowhere reads as absent, and the record behind it is not known:
+            # no later candidate and no archived record stands in for it.
+            if os.path.islink(candidate) or os.path.islink(os.path.dirname(candidate)):
+                return st, None, "dispatch record is unreadable"
             continue
         except OSError:
             # Not known to be absent: a later candidate must not stand in for this record.
