@@ -23,7 +23,7 @@ In short:
 BOINC references are to the pinned commit `22bbebe` (`BOINC_COMMIT` in
 [`boinc/images/base/Containerfile`](../../../boinc/images/base/Containerfile)),
 which the server image builds. Commands assume the on-prem layout: the `usnm-boinc-server`
-container on CT 230 and the project at `/project/usnmocr`.
+podman container inside the BOINC server container and the project at `/project/usnmocr`.
 
 ## Why `reread_db` is not enough
 
@@ -125,7 +125,7 @@ The default bound is `N` = 3 restarts in any `W` = 3600 seconds. A feeder that f
 is started three times, five minutes apart, and held at the next run, 15 minutes after the loop
 first found it stopped: within one `maintenance_delay` (1200 s), the back-off every scheduler request
 gets while no feeder is ready. A rolling window, unlike a count of consecutive failures, also holds a
-feeder that starts, runs for a while and dies. On CT 230 between 21 October and 5 November 2026
+feeder that starts, runs for a while and dies. On the BOINC server container between 21 October and 5 November 2026
 the loop restarted the feeder once, and each database restart took less than one five-minute cycle
 ([the measurements](../../notes/2026-11-05-feeder-restart-bound.md)). The cost is that a database
 outage of more than about 15 minutes that doesn't restart the server leaves the project held after
@@ -181,7 +181,7 @@ reread, as five `have apps for` lines from `scan_tables`. The first five `have a
 the last `Executing command` line are that start's own scan; any later group of five is a reread. Cached results whose app differs from the slot's app in the
 current registry's interleave confirm the second case; the
 [proposed helper](#proposed-a-dry-run---plan-refresh-mode-not-implemented) would compute that. On
-5 November 2026 that comparison found none on CT 230
+5 November 2026 that comparison found none on the BOINC server container
 ([the measurements](../../notes/2026-11-05-feeder-restart-bound.md)).
 
 ## Preconditions
@@ -192,7 +192,7 @@ Coordination:
 
 - The maintainer has approved the refresh and its window, and it runs through the session that
   owns production. The evidence directory is named before the stop.
-- The project mutex, `/run/usnm-boinc-step.lock` on CT 230, is held through the restart and
+- The project mutex, `/run/usnm-boinc-step.lock` on the BOINC server container, is held through the restart and
   the readbacks of step 4. While it is held, bridge steps that take it fail fast, or wait at most
   `USNM_BOINC_STEP_LOCK_WAIT_SECS` (up to 300 s) where that is set. That covers
   `register-apps` (`bin/xadd`), publication through the step and steps that other hosts start,
@@ -315,14 +315,14 @@ reached over HTTP at all, there is no reply and no `request_delay`, and only the
 
 ## Procedure
 
-Run as root on CT 230, then as `boincadm` in the server container. Keep every readback in the
+Run as root on the BOINC server container, then as `boincadm` in the `usnm-boinc-server` container. Keep every readback in the
 evidence directory. It holds result and workunit IDs, so it stays on the server and never goes into
 the repository.
 
 ### 1. Take the project mutex and record the before state
 
 ```sh
-# CT 230, as root. The lock is held until this shell exits.
+# The BOINC server container, as root. The lock is held until this shell exits.
 flock --exclusive --wait 120 /run/usnm-boinc-step.lock \
   podman exec -it --user boincadm usnm-boinc-server bash
 ```
@@ -498,7 +498,7 @@ The mutex is released, but the registry writers stay paused until this step is d
 checks in a new shell without the lock, restoring the values from steps 1 and 4:
 
 ```sh
-# CT 230, as root. No lock this time.
+# The BOINC server container, as root. No lock this time.
 podman exec -it --user boincadm usnm-boinc-server bash
 ```
 
@@ -585,7 +585,7 @@ task, and the guard reports `maintenance`, which doesn't fail the host unit. The
 the approved window. Record the loop's own attempts made before the hold: every
 `Executing command: feeder` line in the feeder log after `$lines` that your `bin/start --cron`
 didn't make, which match the wrapper's `restart k of N` lines in
-`journalctl -u usnm-boinc-server.service` on CT 230. There are few, because the loop runs every five
+`journalctl -u usnm-boinc-server.service` on the BOINC server container. There are few, because the loop runs every five
 minutes and the hold follows the failure at once. If the loop has already held itself
 ([The loop's restart bound](#the-loops-restart-bound)), add `stop_maintenance` all the same and copy
 `$restart_hold` into the evidence directory.

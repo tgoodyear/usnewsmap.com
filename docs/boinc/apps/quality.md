@@ -76,7 +76,7 @@ On #529 version 2 raised image-checked Yiddish words from 23% to 59% and left En
 
 Version 5 is Xiaomi-OCR-0 (#1776) as Study 9 read with it: the prompt `Extract the text in the image.` before the image, thinking off, a 16,384-token context and at most 2,048 output tokens a crop, whatever its area. Only a job pinned to a Xiaomi-OCR-0 model reads with it, and such a job reads with nothing else.
 
-**Model pins.** A job's `model` names the model it must be read with (`xiaomi-ocr-0-q8`, `qwen3-vl-8b-q4km` or `qwen3-vl-2b-q8`). Jobs without one keep their identity and the plan class's choice. With one, `usnm_qwen` reads with that model's files or fails the unit (`model_pin_refused` in its `USNM_QWEN_FAILURE` report); it never falls back to another model, and a Qwen class never reads a Xiaomi-OCR-0 unit. The `_x08` classes (`mt_x08`, `apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`) take batch-108 units only, read pinned Xiaomi-OCR-0 units only and are closed. `native-qwen-cohort.php --plan-class x08 --root NAME [--root NAME ...] [--apply]` opens all five over the workunits of named Xiaomi-OCR-0 roots at once (#1867). The range runs from the roots' first workunit to their last, and the helper refuses it if any other batch-108 workunit lies inside. The #968 benchmark roots (`bench-968-x08-*`) open this way. A production root (`x08-*`) also needs `--production`. That switch stays off until the BOINC replicate is collected and scored: Xiaomi's BOINC CER must match the local CT 214 run within noise on the nine sets, with no blank-output cluster on any host class. `--plan-class x08 --stop` closes all five. The plan-policy refresh keeps an x08 range of any length. `qwen stage --model NAME` pins a root's jobs (version 5 by default for Xiaomi-OCR-0, whose engine lists it alone), and a root refuses a page staged for another reader, so 8B and 2B can be staged on the same crops in two roots (#968). `qwen submit --target native-xiaomi` sends them with `templates/usnm_qwen_x08_in`; Xiaomi-OCR-0's GGUF and projector are in `weights.lock` from 1.20 (served from R2 like the Qwen files, [Qwen model files on R2](../server/onprem.md#qwen-model-files-on-r2)). Xiaomi-OCR-0 is a benchmark reader only: no production feed or refill pins it. The validator never pairs a Xiaomi-OCR-0 result with another model's.
+**Model pins.** A job's `model` names the model it must be read with (`xiaomi-ocr-0-q8`, `qwen3-vl-8b-q4km` or `qwen3-vl-2b-q8`). Jobs without one keep their identity and the plan class's choice. With one, `usnm_qwen` reads with that model's files or fails the unit (`model_pin_refused` in its `USNM_QWEN_FAILURE` report); it never falls back to another model, and a Qwen class never reads a Xiaomi-OCR-0 unit. The `_x08` classes (`mt_x08`, `apple_gpu_x08`, `nvidia_vulkan_x08`, `intel_vulkan_x08`, `amd_vulkan_x08`) take batch-108 units only, read pinned Xiaomi-OCR-0 units only and are closed. `native-qwen-cohort.php --plan-class x08 --root NAME [--root NAME ...] [--apply]` opens all five over the workunits of named Xiaomi-OCR-0 roots at once (#1867). The range runs from the roots' first workunit to their last, and the helper refuses it if any other batch-108 workunit lies inside. The #968 benchmark roots (`bench-968-x08-*`) open this way. A production root (`x08-*`) also needs `--production`. That switch stays off until the BOINC replicate is collected and scored: Xiaomi's BOINC CER must match the local evaluation container run within noise on the nine sets, with no blank-output cluster on any host class. `--plan-class x08 --stop` closes all five. The plan-policy refresh keeps an x08 range of any length. `qwen stage --model NAME` pins a root's jobs (version 5 by default for Xiaomi-OCR-0, whose engine lists it alone), and a root refuses a page staged for another reader, so 8B and 2B can be staged on the same crops in two roots (#968). `qwen submit --target native-xiaomi` sends them with `templates/usnm_qwen_x08_in`; Xiaomi-OCR-0's GGUF and projector are in `weights.lock` from 1.20 (served from R2 like the Qwen files, [Qwen model files on R2](../server/onprem.md#qwen-model-files-on-r2)). Xiaomi-OCR-0 is a benchmark reader only: no production feed or refill pins it. The validator never pairs a Xiaomi-OCR-0 result with another model's.
 
 `qwen stage --prompt-version` and `qwen_submit.py --prompt-version` choose it (default 1). `qwen_submit.py` defers a chunk (exit 75, READY kept) while any dispatchable app version can't read the version, and refuses a second version in one root. The feed stages 3, and 4 for Yiddish ([Request versions on the feed](#request-versions-on-the-feed)).
 
@@ -308,12 +308,12 @@ A unit is settled once its first pair has disagreed: no canonical result or erro
 
 CI fixtures `boinc/scripts/db-tls/full.py` (server daemons, MariaDB) and `boinc/scripts/db-tls/mysql84.py` (production's MySQL, no daemons) cover row-locked units, running replicas and a concurrent `mark_as_sent`, and check that `mark_as_sent` then matches no row for a cancelled replica, so a stale feeder cache can't send it; with no daemons in the second, the first production run is bounded to one unit.
 
-Run as root on the BOINC host after the #1449 server-image roll:
+Run as root on the BOINC host after the #1449 server-image roll (`<onprem-ct>` is the BOINC server container's ID):
 
 1. `plan` (read-only: one `READ ONLY` transaction of `LIMIT`-bounded `SELECT`s):
 
    ```sh
-   pct exec 230 -- podman exec -i usnm-boinc-server python3 - plan \
+   pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - plan \
      --since 2026-10-21T00:00:00Z --until 2026-11-06T00:00:00Z --stop-tiebreakers yid:1 \
      < boinc/scripts/qwen-tiebreak-policy.py
    ```
@@ -322,7 +322,7 @@ Run as root on the BOINC host after the #1449 server-image roll:
 3. Apply under the project mutex with an append-only journal (prior state, every unit settled or skipped), starting with `--max-units 1`. After the transitioner's next pass, check its returns are NO_CHECK (`validate_state` 3) and `assimilate_state` is 1 or later, then raise the bound (for example `--max-units 500`).
 
    ```sh
-   pct exec 230 -- flock -x -w 120 /run/usnm-boinc-step.lock podman exec -i usnm-boinc-server python3 - settle \
+   pct exec <onprem-ct> -- flock -x -w 120 /run/usnm-boinc-step.lock podman exec -i usnm-boinc-server python3 - settle \
      --since 2026-10-21T00:00:00Z --until 2026-11-06T00:00:00Z --stop-tiebreakers yid:1 \
      --apply --max-units 1 --journal /project/usnmocr/qwen/tiebreak-journal.jsonl \
      < boinc/scripts/qwen-tiebreak-policy.py
@@ -568,11 +568,11 @@ setpriv --reuid 101000 --regid 101000 --clear-groups python3 -I quality_retentio
   --journal journal.jsonl --commit "$(git rev-parse HEAD)" [--delete --max-units N --max-bytes N]
 ```
 
-`quality-retention.sh --unit-campaign NAME` copies the campaign's `inventory.json` and `frontier.json` from CT230 into `/opt/usnm-quality-retention/run/results/NAME/` (root's, world-readable), then runs `prune-units` after `prune`, bounded by `--unit-max-bytes` (400 GB by default). The installed timer passes `--unit-campaign v1-wave10`. It needs the collector from #1747 or later at `/project/ops/quality-results/usnm-boinc` (deployed 11 November 2026), because an older collector still reads the image. Add another campaign only once its units have `dims.json` and that collector collects them.
+`quality-retention.sh --unit-campaign NAME` copies the campaign's `inventory.json` and `frontier.json` from the BOINC server container into `/opt/usnm-quality-retention/run/results/NAME/` (root's, world-readable), then runs `prune-units` after `prune`, bounded by `--unit-max-bytes` (400 GB by default). The installed timer passes `--unit-campaign v1-wave10`. It needs the collector from #1747 or later at `/project/ops/quality-results/usnm-boinc` (deployed 11 November 2026), because an older collector still reads the image. Add another campaign only once its units have `dims.json` and that collector collects them.
 
 A pruned unit still collects. These no longer work from it and stop with an error that says the image was pruned: `quality submit` (a submitted unit is skipped anyway), `qwen stage` and `surya stage-crops` when they read `units/` because the root has no `pages/`, and `quality estimate` on a unit directory (both `surya stage-crops` and `estimate` check before anything else about the unit). Restaging a page for Surya or Qwen takes its single-page unit in `pages/` (or a fresh stage), not the bundle. `quality rescore` skips bundles and `quality rehat` reads only ALTO and texts, so neither is affected.
 
-**Timer.** `usnm-quality-retention.timer` on the storage host runs `quality-retention.sh` every 6 hours: `list` in CT230 over the host trust (pve-big to pve), then `prune --delete` as uid 101000 with `--max-bytes` 400 GB a run, at idle I/O priority. Root keeps the code and the list in `/opt/usnm-quality-retention` and writes nowhere uid 101000 can; the journal is `/var/lib/usnm-quality-retention/journal.jsonl`. `prune` leaves single-page units alone: their `page.jpg` can be LoC's own JPEG. Install from a checkout:
+**Timer.** `usnm-quality-retention.timer` on the storage host runs `quality-retention.sh` every 6 hours: `list` in the BOINC server container over the host trust (the storage host to the Proxmox host), then `prune --delete` as uid 101000 with `--max-bytes` 400 GB a run, at idle I/O priority. Root keeps the code and the list in `/opt/usnm-quality-retention` and writes nowhere uid 101000 can; the journal is `/var/lib/usnm-quality-retention/journal.jsonl`. `prune` leaves single-page units alone: their `page.jpg` can be LoC's own JPEG. Install from a checkout:
 
 ```sh
 # Code is root's; uid 101000 owns only the journal directory.
@@ -703,7 +703,7 @@ Install the helpers from `boinc/scripts/onprem/quality-feed/` at the activity's 
 
 `archive_alto.py` never runs as root. On the archive host it runs as a dedicated unprivileged system account, `usnm-alto` (shell `/bin/sh` so the forced command can run, password locked), which can write only to the ALTO cache (`/tank/locstats/qwen-alto`) besides its own home directory, and reads the world-readable bulk archives in `/tank/locbulk/ocr`. The shipper's key is in that account's `~/.ssh/authorized_keys`, not root's, with `restrict` and the forced command `nice -n 19 ionice -c 3 python3 /opt/usnm-quality-feed/archive_alto.py --pages - --archives /tank/locbulk/ocr --out /tank/locstats/qwen-alto`. The shipper's `ARCHIVE_HOST` SSH alias, `usnm-qwen-archive`, sets `User usnm-alto`. Check it with an empty request: `printf '' | ssh usnm-qwen-archive` must return the inventory JSON.
 
-The pinned preparation venv suffices; no new packages or LoC clients. SSH destinations need verified host keys, never `StrictHostKeyChecking=no`. `/etc/usnm/qwen-feed.env` on the shipper: `CAMPAIGN` (a new campaign), `SERVER_HOST`, `ARCHIVE_HOST`, `SCAN_SERVER`, `ENGINE_IMAGE`, `QWEN_ENGINE_PLAN` (a reviewed `/project/.../plan.json` containing the pinned `engine`), `QWEN_MODELS` (the checksum-pinned shared-model directory, not another copy), `QWEN_MAX_READY` (default 1000 **fresh original replicas**, 500 untouched pairs; not the global unsent count). The feed keeps `--min-free-gb` (default 50 GB) free on the BOINC host's thin pool and share; the producer's outbox has its own floor, `--min-producer-free-gb` (default the same), for both preparing and shipping. Set it for a small outbox: CT 215's is a 24 GB volume, which under the 50 GB floor kept the feed in `storage_backpressure` from at least 21 November 2026 (#2159). After installing, verify the singleton's real ordinary run and native audit.
+The pinned preparation venv suffices; no new packages or LoC clients. SSH destinations need verified host keys, never `StrictHostKeyChecking=no`. `/etc/usnm/qwen-feed.env` on the shipper: `CAMPAIGN` (a new campaign), `SERVER_HOST`, `ARCHIVE_HOST`, `SCAN_SERVER`, `ENGINE_IMAGE`, `QWEN_ENGINE_PLAN` (a reviewed `/project/.../plan.json` containing the pinned `engine`), `QWEN_MODELS` (the checksum-pinned shared-model directory, not another copy), `QWEN_MAX_READY` (default 1000 **fresh original replicas**, 500 untouched pairs; not the global unsent count). The feed keeps `--min-free-gb` (default 50 GB) free on the BOINC host's thin pool and share; the producer's outbox has its own floor, `--min-producer-free-gb` (default the same), for both preparing and shipping. Set it for a small outbox: the batch container's is a 24 GB volume, which under the 50 GB floor kept the feed in `storage_backpressure` from at least 21 November 2026 (#2159). After installing, verify the singleton's real ordinary run and native audit.
 
 Each tick skips documents already in Qwen roots and completed source chunks, picks non-English **available** scans by descending page damage from `quality.page_summary` (`select --damage-dsn-file`), and prepares at most 100 pages. Original ALTO is extracted from the retained bulk archives into `/tank/locstats/qwen-alto` (read-only `/srv/locstats` in the preparation container), each XML with a SHA256 receipt naming archive, member and signature, carried in the checksummed source chunks; cached XML and provenance are re-verified on later ticks. Missing ALTO is deferred a day, never synthesised. Extraction yields after 30 minutes per tick (finishing at least one archive); unvisited pages return as `pending` and stay eligible.
 
@@ -728,10 +728,10 @@ A scan must match its indexed bytes and SHA256 before decoding (batch JP2s are a
 - The BOINC worker (`usnm_ocr`) fails that page before its engine runs; a bundle's other pages still run.
 - The queue-fed controller with `--skip-truncated-scans` dead-letters it before pushing ([A page whose JP2 LoC holds cut short](../server/batch-scheduler.md#a-page-whose-jp2-loc-holds-cut-short-1457)).
 
-State is in `/var/lib/usnm-quality-feed/<campaign>/decode-quarantine.sqlite3`. Inspect read-only:
+State is in `/var/lib/usnm-quality-feed/<campaign>/decode-quarantine.sqlite3`. Inspect read-only (`<batch-ct>` is the batch container's ID):
 
 ```sh
-pct exec 215 -- /opt/usnm-quality-feed/venv/bin/python -c \
+pct exec <batch-ct> -- /opt/usnm-quality-feed/venv/bin/python -c \
   'import json,sys; from pathlib import Path; sys.path.insert(0,"/opt/usnm-quality-feed"); from scan_quarantine import quarantined; print(json.dumps([{k:v for k,v in r.items() if k != "manifest_body"} for r in quarantined(Path("/var/lib/usnm-quality-feed/qwen-nonenglish-v1"))], indent=2))'
 ```
 
@@ -785,7 +785,7 @@ The quality pass is fetch-bound: `build-quality` leaves out every page already i
 - **Pacing.** Its own state (`/var/lib/usnm-ocr-manifest/held-only`) and timer (`usnm-quality-held-build.timer`, hourly), so it never takes the fetch pass's or OCR's turn. It writes no new manifest while fewer than 90% of the last one's pages have a staging record in `usnm_quality` (for up to 2 days); the shipper still holds at 300 `usnm_quality` unsent (`--max-unsent`), which is the target. `HELD_STRATA` (1) and `HELD_MAX_PAGES` (500) in `/etc/usnm/quality-build.env` set its size.
 - **Overlap with the follower.** `quality_feed.py follow` stages every indexed page no campaign has staged, in fetch order. Pages it reaches are staged before this pass ranks them (the ranking leaves out staged pages), but `run` doesn't check `usnm_quality`, so don't run both on the same pages at once: run held-only where the follower is stopped, or check `held-only-pages.jsonl` against `quality.staging` before each `run`.
 
-On prod (CT215, the preparation container; the server steps as in [On-prem feeder](#on-prem-feeder-v1-wave10-on)):
+On prod (the batch container; the server steps as in [On-prem feeder](#on-prem-feeder-v1-wave10-on)):
 
 ```sh
 # 1. The manifest builder and its units (from a checkout).
@@ -818,7 +818,7 @@ Every crop recipe cut its crops from the staged `page.jpg`, and `quality_feed.py
   - **Crop readings:** `quality collect` writes the root's resolution into `pages.parquet` and `crops.parquet` as the Parquet metadata `usnm.crop_res` and into `summary.md` ("VLM crop resolution"). The per-crop readings live in `crops.parquet`, which isn't loaded into the database. So the collected tables and the roots themselves are the record of which readings are which.
   - **Database:** `load.py results` loads `pages.parquet` into `quality.reader_scores` and copies `usnm.crop_res` onto the VLM readers' page-level rows (`reader_scores.crop_res`); other readers' rows read `half`, which means nothing for them.
   - **Follow-up:** loading per-crop readings with their resolution into the database would need a crop-level table loaded from both collection paths (`quality_results.py` and `quality_results_partial.py`). Nothing reads crop readings from the database yet.
-- **The crop rule.** `quality-ship.sh --qwen-crop-rule block-share-60` passes `--crop-rule` to `qwen stage` the same way (#2164). Both flags need a stage binary from this change on, and pve's forced-command gate must allow `--crop-rule`, `--crop-res` and `--reread-half` on `qwen_submit.py` (home-infra `scripts/lab/usnm-boinc-gate`).
+- **The crop rule.** `quality-ship.sh --qwen-crop-rule block-share-60` passes `--crop-rule` to `qwen stage` the same way (#2164). Both flags need a stage binary from this change on, and the Proxmox host's forced-command gate must allow `--crop-rule`, `--crop-res` and `--reread-half` on `qwen_submit.py` (home-infra `scripts/lab/usnm-boinc-gate`).
 - **Page mode** (`qwen stage --page-mode`, #1998) reads whole text blocks, not crops, and claims no root markers, so it refuses `--crop-rule` and `--crop-res`.
 - **Older stage binaries.** Unset, no flag is passed, so a feed on an older stage binary is unchanged.
 
@@ -856,7 +856,7 @@ Every step backs up the file it changes first.
    psql "$ADMIN_DSN" -tA -c "SELECT crop_res, count(*) FROM quality.reader_scores GROUP BY 1"   # half only
    ```
 
-2. **Binaries.** The x08 ships stage with `--qwen-stage-binary usnm-boinc`, the server image's own binary. It needs `--crop-res` and `--crop-rule`, so roll CT 230's bridge image to a build from this change, as for #2148. Or install a reviewed build as `/project/ops/qwen-feed/collect-<id>/usnm-boinc`, which the gate's `EXE` type accepts, and name it in `--qwen-stage-binary`. The collector that writes `usnm.crop_res` needs the same build, as `/project/ops/quality-results/usnm-boinc` or a `collect-<id>` copy. Install the gate change (home-infra) and the feed scripts (`quality_feed.py`, `qwen_feed.py`, `qwen_submit.py`, `quality-ship.sh`) on the producer at an idle point. `qwen_submit.py` also runs inside CT 230 (`/project/ops/qwen-feed/`): the inventory's `full_documents` comes from there.
+2. **Binaries.** The x08 ships stage with `--qwen-stage-binary usnm-boinc`, the server image's own binary. It needs `--crop-res` and `--crop-rule`, so roll the BOINC server container's bridge image to a build from this change, as for #2148. Or install a reviewed build as `/project/ops/qwen-feed/collect-<id>/usnm-boinc`, which the gate's `EXE` type accepts, and name it in `--qwen-stage-binary`. The collector that writes `usnm.crop_res` needs the same build, as `/project/ops/quality-results/usnm-boinc` or a `collect-<id>` copy. Install the gate change (home-infra) and the feed scripts (`quality_feed.py`, `qwen_feed.py`, `qwen_submit.py`, `quality-ship.sh`) on the producer at an idle point. `qwen_submit.py` also runs inside the BOINC server container (`/project/ops/qwen-feed/`): the inventory's `full_documents` comes from there.
 3. **English held campaign (`x08-eng-held-worst-first-v1`).**
    - **New root:** `x08-eng-held-worst-first-v1-full`. The existing root holds the half-resolution canary (WU 87729), stays as the baseline, and a root never mixes resolutions.
    - **Env:** a copy of the existing env with that root name. `QWEN_FEED_ARGS` gets `--full-res --reread-half`, so the canary's 25 pages can be read again, and `--pages` at the full English list. `QWEN_SHIP_ARGS` gets `--qwen-crop-res full --qwen-reread-half`.
@@ -920,7 +920,7 @@ QWEN_SHIP_ARGS="--prompt-version 3 --qwen-root NAME --qwen-yiddish-root NAME --y
 3. Warm it as root on the BOINC host into a scratch output (the real cache; the published snapshot isn't touched); repeat until it exits 0 instead of `collection cache warmed 8 dirty units; at least N deferred`:
 
    ```sh
-   pct exec 230 -- flock -w 60 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
+   pct exec <onprem-ct> -- flock -w 60 /run/usnm-boinc-step.lock podman exec usnm-boinc-server \
      timeout --signal=TERM --kill-after=30s 20m /project/ops/qwen-feed/request-guard-44465088/usnm-boinc \
      quality collect --campaign qwen-nonenglish-v1 --root /project/quality/qwen-nonenglish-v1 \
      --spool /project/usnmocr/results/0 --qwen-root /project/qwen/qwen-nonenglish-v1 \

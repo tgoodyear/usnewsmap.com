@@ -544,17 +544,17 @@ Fraktur type differs from paper to paper, so a language with `by_paper: true` in
 
 ## Loading a language
 
-On the build host (pve-big for Cherokee and Yiddish), make the files. For Cherokee:
+On the build host (the storage host for Cherokee and Yiddish), make the files. For Cherokee:
 
 ```sh
 python3 tools/from_tap_data.py --data data.json --lang chr --set phoenix-nt-v1 \
   --language-config languages/chr.json --out-dir check-out
 ```
 
-Then, from the operator's machine:
+Then, from the operator's machine (`<onprem-host>` is the storage host):
 
 ```sh
-edge/check/load.sh --vault usnmtlskvprodffapzy --host root@pve-big.tjg.fyi \
+edge/check/load.sh --vault usnmtlskvprodffapzy --host root@<onprem-host> \
   --dir /scratch/usnm-chr/testset/glyph-check/check-out --lang chr \
   --seed /scratch/usnm-chr/testset/glyph-check/check-out/seed.jsonl
 ```

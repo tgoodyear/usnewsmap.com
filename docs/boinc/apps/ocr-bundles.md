@@ -11,7 +11,7 @@ bridge and worker take the same single-page path as before.
 
 ## Measurement
 
-Measured on 24 October 2026 from CT 230's database and spool (read-only): 975 successful
+Measured on 24 October 2026 from the BOINC server container's database and spool (read-only): 975 successful
 `usnm_ocr` results over 14 days, each BOINC `elapsed_time` set against the worker's own
 Tesseract time (`elapsed_ms` in its `result.json`).
 
@@ -173,8 +173,8 @@ production. Times are US Eastern.
    Calibrate those with a separate campaign on the arm64 engine, submitted and promoted by
    hand, as `current247c-arm-calibration-20261017` was for `247c`.
 
-3. **Server.** Stop CT 211's controller timer and wait for any running tick to finish. Move
-   CT 230 to the new bridge image, as in the 24 October image switch on #529 (stop the server,
+3. **Server.** Stop the scan-fetch container's controller timer and wait for any running tick to finish. Move
+   the BOINC server container to the new bridge image, as in the 24 October image switch on #529 (stop the server,
    `refresh-project-code.py apply` with a backup, point `SERVER_IMAGE` at it, start, check
    `get_project_config` and the daemons). Install main's `onprem-step.sh` as
    `usnm-boinc-step`. Then:
@@ -184,11 +184,11 @@ production. Times are US Eastern.
    - The bundle templates go into `<project>/templates/` on the first `JOB_UNITS` submission
      (`submit-remote` copies them).
 4. **Hand-off image.** `collect` must understand `get-spool`'s `requeued` before any bundle can
-   fail. With `--onprem-handoff collect` (#967), collect runs from CT 230's `SERVER_IMAGE`, so
+   fail. With `--onprem-handoff collect` (#967), collect runs from the BOINC server container's `SERVER_IMAGE`, so
    step 3 covers it. Prod has had no Azure hand-off job since 6 November 2026 (#308); only an
    environment whose settings still name `USNM_BOINC_HANDOFF_IMAGE` needs it set to the new
    bridge image.
-5. **Canary plan.** Start a new plan on CT 211, `queue-feed-<n+1>`, once the old plan has
+5. **Canary plan.** Start a new plan on the scan-fetch container, `queue-feed-<n+1>`, once the old plan has
    drained or is left to drain under its own state. Only the plan name, image and the fields
    below change; keep everything else as in the live config:
 
@@ -297,13 +297,13 @@ Both run worker `sha256:840487b2aaa5a696dae61ded8fdcf0217cdf683e24c14e50ef0e7284
 Tesseract base is `sha256:942f5e0261c0cf465261515440972c1ff213ad0043831d32732895bf9c5839e5` on
 x86-64 and `sha256:e27b699ef219d4fdf291d6eb2f44f49e21f838d2abf92e0b22733bc2378f36ef` on arm64.
 
-Every step runs as root in CT 230 through `usnm-boinc-step` (`boinc/scripts/onprem-step.sh`),
+Every step runs as root in the BOINC server container through `usnm-boinc-step` (`boinc/scripts/onprem-step.sh`),
 which needs `--wait-mins`. Each production step needs the maintainer's approval and runs
-through the session that owns production. CT 211's controller never touches these jobs: they belong to their own plan, and
+through the session that owns production. The scan-fetch container's controller never touches these jobs: they belong to their own plan, and
 `batch_scheduler.py` skips every journal of another plan. So each step below is run by hand.
 Nothing here changes the live OCR plan, its pin (106) or the `docker` versions.
 
-**Before the first step**, CT 230 needs:
+**Before the first step**, the BOINC server container needs:
 
 - `<enable_assignment>1</enable_assignment>` in the project's `config.xml`, since the gold units
   and the line jobs are targeted (`gold submit` refuses without it). Set on 11 November.
@@ -490,11 +490,11 @@ usnm-boinc line-stage --pages docs/reports/2026-11-cherokee/phoenix-pages.jsonl 
   --loc-alto <the archives' ocr.xml, unpacked> --manifest-name chr-lines-1621-<n> --out <new dir>
 ```
 
-Send the tree to CT 230 from that host, never through a workstation:
+Send the tree to the BOINC server container from that host, never through a workstation:
 
 ```sh
 tar -C <tree> -c keep loc-alto manifests |
-  <to CT 230> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
+  <to the BOINC server container> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
 ```
 
 The receive step takes only that layout. Staged files are pruned 4 days after they arrive, by
@@ -625,7 +625,7 @@ ones. Everything else about the run is as above, with these differences:
 
 ### 6. Into the index
 
-`ocr-sync` (its timer in CT 215) imports BOINC's `ocr-out` parts into `curated/ocr-local/`
+`ocr-sync` (its timer in the batch container) imports BOINC's `ocr-out` parts into `curated/ocr-local/`
 ([onprem-ocr.md](../../operations/onprem-ocr.md), "OCR pickup: ocr-sync (#296)"). A release with
 `--ocr-local` admits a line job's page by `line-merge-v1` rather than rule v1
 (`usnm_ocr_local::rule::judge_row`). The _Phoenix_ batches are already published, and the weekly
@@ -701,7 +701,7 @@ usnm-boinc line-stage-ghn --ghn-pages docs/reports/2026-11-cherokee/ghn-pages.js
   --select pilot.txt --images <the GHN fetcher's output directory> \
   --line-boxes line-boxes --manifest-name chr-ghn-1622-pilot --out <new dir>
 tar -C <new dir> -c keep line-boxes manifests |
-  <to CT 230> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
+  <to the BOINC server container> usnm-boinc-step --env prod --target scans --step receive --wait-mins 10
 ```
 
 **Export** with `HANDOFF_LINE_WORDS=1`, the new worker and a plan of its own:
@@ -754,7 +754,7 @@ maintainer's approval and runs through the session that owns production. Steps i
 1. **Publish held.** Release the new `usnm_ocr` and `usnm_gold` versions for every platform
    the current ones have, with `--hold` (`--what-if` first). Hosts see no change: the
    versions are deprecated and the live plan keeps its pin.
-2. **Server.** Switch CT 230 to a server image built from a commit that has this change and
+2. **Server.** Switch the BOINC server container to a server image built from a commit that has this change and
    binds the new worker in `gold-engine-platforms.json`. A gold release refuses without the
    binding. An image without this change has no `ocr_app_versions` in its inventory (the
    controller only warns) and no `app-version-hold.php` (copy it in with `podman cp`).
@@ -785,7 +785,7 @@ maintainer's approval and runs through the session that owns production. Steps i
    the old version, and every collected result comes from a host trusted on the old image.
    Gold units already out for the old image are refused from the release on; let them expire.
 
-5. **Rotate OCR.** Stop CT 211's controller timer between ticks, then, together:
+5. **Rotate OCR.** Stop the scan-fetch container's controller timer between ticks, then, together:
    1. `app-version-hold.php --action min-version --min-version <old pin>`. The feeder then
       keeps the old version loaded beside the new one, so the old plan's unsent bundles still
       go out while it drains.

@@ -287,7 +287,7 @@ The project directory (`/project`: uploads, downloads, staging, results) is one 
    - Start it (`az containerapp job start`) while BOINC runs; repeat runs send only what changed. Files being written at that moment (logs, `run_state`, the web cache) fail and the execution shows Failed; that's expected while live.
    - The server isn't touched in this stage.
 2. **Cutover.** Make the tree still:
-   - stop the quality wave job and the batch controller in CT 211, and wait for running bridge executions;
+   - stop the quality wave job and the batch controller in the scan-fetch container, and wait for running bridge executions;
    - as `boincadm` in `/project/usnmocr`: `touch stop_maintenance`, `bin/stop`, then `touch stop_sched stop_upload`. `stop_maintenance` keeps the server image's startup wrapper (`boinc-daemons.sh`) from running `bin/start`, which would reopen the scheduler on the new revision before it is checked. The scheduler then answers "temporarily shut down for maintenance" and the upload handler refuses uploads with a transient error that clients retry. Apache keeps running, so the liveness probe (`get_project_config.php`) stays healthy;
    - wait a minute for requests already in flight to finish.
 

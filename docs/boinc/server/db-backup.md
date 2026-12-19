@@ -1,15 +1,15 @@
 # BOINC database backups
 
-The BOINC MySQL on the BOINC host (CT 230 on pve, [onprem.md](onprem.md)) has three copies
+The BOINC MySQL in the BOINC server container (on the Proxmox host, [onprem.md](onprem.md)) has three copies
 besides its own data directory:
 
-| Copy                               | Where                                       | How far behind  | Kept                               |
-| ---------------------------------- | ------------------------------------------- | --------------- | ---------------------------------- |
-| Nightly Proxmox snapshot of CT 230 | the backup server on pve-big                | up to a day     | as the backup job keeps it         |
-| Live replica                       | CT 237 ([db-replica.md](db-replica.md))     | seconds         | current only                       |
-| Dump and binlogs                   | R2 bucket `usnm-boinc-db-backup` (off site) | about 5 minutes | 30 nightly dumps, binlogs to match |
+| Copy                                                   | Where                                                       | How far behind  | Kept                               |
+| ------------------------------------------------------ | ----------------------------------------------------------- | --------------- | ---------------------------------- |
+| Nightly Proxmox snapshot of the BOINC server container | the backup server on the storage host                       | up to a day     | as the backup job keeps it         |
+| Live replica                                           | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds         | current only                       |
+| Dump and binlogs                                       | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes | 30 nightly dumps, binlogs to match |
 
-The replica protects against losing CT 230 or pve, and the R2 copy against losing the house.
+The replica protects against losing the BOINC server container or the Proxmox host, and the R2 copy against losing the house.
 Neither protects against a bad change that replicates: for that, restore from R2 to just before
 it (below).
 
@@ -17,7 +17,7 @@ The scripts are in `boinc/scripts/onprem/db-backup/`.
 
 ## What runs
 
-On CT 230 (installed by `install.sh`):
+On the BOINC server container (installed by `install.sh`):
 
 - `usnm-boinc-db-dump.timer`, daily at 08:20 UTC (03:20 US Eastern in winter):
   `db-backup.sh --dump` streams `mysqldump` of `usnmocr` (`--single-transaction`, `--routines`,
@@ -47,9 +47,9 @@ never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELE
   kept still has every binlog after it. Unfinished multipart uploads are aborted after a day.
 - Bucket lock `no-delete-7d`: no object can be deleted or overwritten in its first 7 days, by any
   key. A stolen writer key can't erase the last week.
-- Two account API tokens, each limited to this one bucket. Their S3 keys are in the home Key
-  Vault (`home-kv-bmfr6iwvyzs52`):
-  - writer (object read and write), for CT 230: `usnm-boinc-db-backup-r2-writer-access-key-id`,
+- Two account API tokens, each limited to this one bucket. Their S3 keys are in the maintainers'
+  private Key Vault:
+  - writer (object read and write), for the BOINC server container: `usnm-boinc-db-backup-r2-writer-access-key-id`,
     `usnm-boinc-db-backup-r2-writer-secret-access-key`
   - reader (object read), for restores and the drill: `usnm-boinc-db-backup-r2-reader-access-key-id`,
     `usnm-boinc-db-backup-r2-reader-secret-access-key`
@@ -58,17 +58,18 @@ never lands in the journal), as the user `usnmbackup@127.0.0.1` (TLS only; `SELE
 At about 100 MB of dump a night and 150 MB of compressed binlogs a day, the bucket holds about
 8 GB, inside R2's free 10 GB, and its operations stay inside the free tier.
 
-## Install or reinstall on CT 230
+## Install or reinstall on the BOINC server container
 
-From a checkout of reviewed main on a host with the Key Vault and root ssh to pve:
+From a checkout of reviewed main on a host with the Key Vault and root ssh to the Proxmox host:
 
 ```sh
-V=home-kv-bmfr6iwvyzs52
+# <key vault> holds the R2 keys; <Proxmox host> holds the BOINC server container, whose ID is <onprem-ct>.
+V=<key vault>
 s() { az keyvault secret show --vault-name $V --name "usnm-boinc-db-backup-r2-$1" --query value -o tsv; }
 { printf 'R2_ACCESS_KEY_ID=%s\n' "$(s writer-access-key-id)"
   printf 'R2_SECRET_ACCESS_KEY=%s\n' "$(s writer-secret-access-key)"
   printf 'R2_ENDPOINT=%s\n' "$(s endpoint)"; } |
-  ssh root@pve.example 'pct exec 230 -- <checkout>/boinc/scripts/onprem/db-backup/install.sh --r2-env-stdin'
+  ssh root@<Proxmox host> 'pct exec <onprem-ct> -- <checkout>/boinc/scripts/onprem/db-backup/install.sh --r2-env-stdin'
 ```
 
 `install.sh` installs the pinned rclone, `db-backup.sh`, the four units and the `usnmbackup`
@@ -89,7 +90,7 @@ on any host with podman, and never touches another server. It:
    `REPLICATE_DO_DB = (usnmocr)`. It fails if a binlog in the run is missing;
 4. writes row counts per table (`--counts-out`).
 
-The host also needs rclone at `/usr/local/lib/usnm-db-backup/rclone` (CT 230 has it; elsewhere,
+The host also needs rclone at `/usr/local/lib/usnm-db-backup/rclone` (the BOINC server container has it; elsewhere,
 install the release `install.sh` pins, or pass `--rclone`). Put the reader key on the host where
 you restore (mode 600), with the same three lines as
 above, using the reader names. Then:
@@ -115,11 +116,11 @@ restore again with `--until binlog.000123:<that Pos>`: the applier stops before 
 
 ### Replace the primary's database
 
-Use this when CT 230's data is lost and the replica can't be promoted. Promoting the replica
+Use this when the BOINC server container's data is lost and the replica can't be promoted. Promoting the replica
 ([db-replica.md](db-replica.md)) is faster and loses less.
 
-1. Stop the BOINC daemons and `usnm-boinc-mysql` on CT 230.
-2. Restore with `--keep` on CT 230 itself, to another port and work directory, and check the
+1. Stop the BOINC daemons and `usnm-boinc-mysql` on the BOINC server container.
+2. Restore with `--keep` on the BOINC server container itself, to another port and work directory, and check the
    counts.
 3. On the restored server, run `RESET REPLICA ALL` (a kept restore leaves its replay channel
    and relay logs in place). Stop the restored container, move its data directory to
@@ -134,8 +135,8 @@ Use this when CT 230's data is lost and the replica can't be promoted. Promoting
 ## Monthly drill
 
 `restore-drill.sh` runs on the Proxmox node that holds the replica CT, from
-`usnm-boinc-db-restore-drill.timer` (the 3rd of each month, 14:40 UTC). It makes scratch CT 9237,
-installs podman and the pinned rclone there, runs `restore.sh` with the reader key, compares each table's row count with the live replica (CT 237),
+`usnm-boinc-db-restore-drill.timer` (the 3rd of each month, 14:40 UTC). It makes a scratch container,
+installs podman and the pinned rclone there, runs `restore.sh` with the reader key, compares each table's row count with the live replica,
 and destroys the CT. The replica runs a few minutes ahead of the newest shipped binlog, so a
 table passes within 500 rows or 2%, whichever is larger. It logs one `boinc_db_restore_drill`
 line with `"pass"`; a failed drill fails the unit.

@@ -113,7 +113,7 @@ full (`models`, `route` and `contract` included): it is matched exactly, or by i
 The release finds a host's pages in `quality.boinc_page_provenance` in the quality database
 (`scripts/onprem/quality/provenance.sql`), which is built from the BOINC database while a page's
 workunit and result rows still exist; `db_purge` removes them 30 days after the workunit is
-done. It reads the table when it loads the revocations, on the replica (CT 236), as the
+done. It reads the table when it loads the revocations, on the read replica, as the
 read-only `quality_reader` role, from the DSN file named by `USNM_QUALITY_DSN_FILE`
 (`/etc/usnm/quality-reader/dsn` on the host that has the role's certificate). Nothing is
 exported to the lake. The release stops if a revocation names hosts and the variable is
@@ -147,7 +147,7 @@ row. A hold that matches nothing revokes nothing and says nothing, which is how 
 stored row, not from a job's `engine_tag()`. `--allow-zero-match` is for a reading that isn't
 stored yet (the row is marked `allow_zero_match` and the release does not stop on it). The
 tool writes with the DSN file named by `USNM_QUALITY_HOLDS_WRITER_DSN_FILE` (`postgres`, or a
-role with INSERT on the table, on the primary CT 231; the replica has the row a second later),
+role with INSERT on the table, on the queue container (the primary); the replica has the row a second later),
 and needs the same `--curated` as the release. The readers have `SELECT` only. Adding a row
 twice leaves one. Remove a row (`DELETE` as `postgres`) to give a reading back.
 
@@ -172,7 +172,7 @@ files, as above.
 
 ## Where the release reads it
 
-Releases run in the `usnm-release` container on pve-big, on the same LAN as the replica. The
+Releases run in the `usnm-release` container on the storage host, on the same LAN as the replica. The
 replica admits a role only over TLS with its client certificate (`hostssl usnm_quality all
 samenet cert`), so the container needs the `quality_reader` certificate, key and CA and a DSN
 file naming them, then `USNM_QUALITY_DSN_FILE` set in the release environment. The DSN file
@@ -208,4 +208,4 @@ no database and applies no hold rows. A non-zero `--expect-revoked` is an error 
 both flags need `--ocr-local`. The Azure ingest job (`infra/modules/ingestjobs.bicep`) has no route to
 the replica, so it passes `--no-db-holds`.
 
-On `usnm-release` (installed 14 November 2026) they are `/etc/usnm/quality-reader/{ca.pem,client.crt,client.key,dsn}` (root:usnm, key mode 0640) and `/etc/usnm/release.env`, which `release.sh` runs get through `systemd-run -p EnvironmentFile=/etc/usnm/release.env` (see the rebuild runbook). The certificate comes from `queue-ct.sh --issue-client --role quality_reader` on pve and is valid 825 days (renew before 2029-02). The container stays stopped between releases.
+On `usnm-release` (installed 14 November 2026) they are `/etc/usnm/quality-reader/{ca.pem,client.crt,client.key,dsn}` (root:usnm, key mode 0640) and `/etc/usnm/release.env`, which `release.sh` runs get through `systemd-run -p EnvironmentFile=/etc/usnm/release.env` (see the rebuild runbook). The certificate comes from `queue-ct.sh --issue-client --role quality_reader` on the Proxmox host and is valid 825 days (renew before 2029-02). The container stays stopped between releases.

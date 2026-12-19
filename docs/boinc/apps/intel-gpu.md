@@ -200,6 +200,14 @@ caps the total. After reviewing a settings change, pin it again with
 Until then the renewer exits with an error and the window lapses at its deadline;
 the feed monitor's `qwen_refill_window` check fires six hours before.
 
+The renewal timer has been off since 18 December 2026, so the schedule above is not
+running. The NVIDIA and Intel classes have both had general admission since 27 November,
+so the controller owns no window (`no-owned-window`). `ENABLED_UNTIL` lapsed on 28 November
+with no effect on admission. The renewer has refused since then because a later settings
+change was never pinned. To give the controller a bounded window again, review and pin the
+settings, then run `systemctl enable --now usnm-qwen-window-renew.timer`. The controller's
+own timer stays on because the feed monitor reads its report.
+
 `CONFIG_SHA256` is the SHA-256 of the live `/project/usnmocr/config.xml`. `render_config`
 rewrites that file at every container start, and so do the submit, reconcile and
 `register-apps` bridge steps (`bridge-job.sh`), with the `SERVER_IMAGE` in `/etc/usnm-boinc/server.env`. A tick that

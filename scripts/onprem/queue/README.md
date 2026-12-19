@@ -38,10 +38,10 @@ producer can't read, and the dashboard can't read.
 ## Client side
 
 `usnm_store::queue::open` takes a `postgres://` location and returns
-`usnm_store::pgmq::PgmqQueue`:
+`usnm_store::pgmq::PgmqQueue` (`<queue-host>` is the host name of the queue container):
 
 ```text
-postgres://usnm-queue.tjg.fyi/usnm_queue?user=boinc_claim&sslcert=<client.crt>&sslkey=<client.key>&sslrootcert=<ca.pem>
+postgres://<queue-host>/usnm_queue?user=boinc_claim&sslcert=<client.crt>&sslkey=<client.key>&sslrootcert=<ca.pem>
 ```
 
 - **Leases:** a received message's pop receipt is its visibility time.
