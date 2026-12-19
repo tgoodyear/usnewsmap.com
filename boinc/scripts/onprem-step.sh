@@ -900,16 +900,28 @@ KEPT_MOUNTS=()
 KEPT_SCANS=""
 if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
   kept_n=0
+  kept_seen=:
+  kept_mounted=:
   while IFS= read -r kept_dir || [ -n "$kept_dir" ]; do
     [ -n "$kept_dir" ] || continue
     [[ $kept_dir =~ ^/[A-Za-z0-9._/-]{1,200}$ && $kept_dir != *..* ]] ||
       die "$CONF/kept-scans: each line is an absolute path of letters, digits, . _ - and /, with no .."
+    # One spelling of each path, so no two mounts have the same destination (podman refuses
+    # that): no trailing slash, no empty or . part, and each directory once.
+    while [[ $kept_dir == */ ]]; do kept_dir=${kept_dir%/}; done
+    [[ -n $kept_dir && $kept_dir != *//* && ! $kept_dir =~ (^|/)\.(/|$) ]] ||
+      die "$CONF/kept-scans: a path has no empty or . part and is not /"
+    [[ $kept_seen != *":$kept_dir:"* ]] || continue
+    kept_seen+="$kept_dir:"
     [ "$kept_n" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
     if [ -d "$kept_dir" ]; then
       # Its real path as well when the name is a link, so the name works in the container.
       kept_real=$(readlink -f "$kept_dir")
-      KEPT_MOUNTS+=(-v "$kept_real:$kept_real:ro")
-      [ "$kept_real" = "$kept_dir" ] || KEPT_MOUNTS+=(-v "$kept_real:$kept_dir:ro")
+      for kept_to in "$kept_real" "$kept_dir"; do
+        [[ $kept_mounted != *":$kept_to:"* ]] || continue
+        kept_mounted+="$kept_to:"
+        KEPT_MOUNTS+=(-v "$kept_real:$kept_to:ro")
+      done
     else
       echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
     fi
