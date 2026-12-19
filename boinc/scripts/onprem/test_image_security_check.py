@@ -25,7 +25,7 @@ DOCS = REPO / "docs" / "boinc" / "server" / "onprem.md"
 IMAGES = REPO / "boinc" / "images"
 CONTAINERFILES = sorted(IMAGES.glob("server/*Containerfile")) + sorted(IMAGES.glob("bridge/*Containerfile"))
 
-PHP_FLOOR = "8.2.35-1~deb12u1"
+PHP_FLOOR = "8.2.37-1~deb12u1"
 APACHE_FLOOR = "2.4.67-1~deb12u3"
 IMAGE = "localhost/usnm-boinc-bridge:4b7405f115cc"
 MYSQL_TAG = "docker.io/library/mysql:8.4"
@@ -302,7 +302,7 @@ class ImageSecurityCheck(unittest.TestCase):
 
     def test_a_newer_package_than_the_floor_passes(self):
         # bookworm's own suite can be ahead of bookworm-security (apache2 2.4.68 against 2.4.67).
-        self.installed(php="8.2.36-1~deb12u1", apache="2.4.68-1~deb12u1")
+        self.installed(php="8.2.38-1~deb12u1", apache="2.4.68-1~deb12u1")
         done = self.run_check()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
