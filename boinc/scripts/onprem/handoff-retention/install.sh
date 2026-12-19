@@ -12,6 +12,10 @@
 # frees nothing without a fresh list. Start that timer and wait for the list first:
 #   systemctl start usnm-scan-confirm.service (on the storage host), then in the CT
 #   /opt/usnm-handoff-retention/handoff-retention.sh --what-if before --enable.
+# The step also reads each scan from the kept store before it frees a bundle's copy (#2508).
+# This script does not mount the store or name it: mount it read-only in the CT and list its
+# directories in /etc/usnm-handoff-retention/kept-scans there, one absolute path a line.
+# Until then the step ends with an error and frees nothing.
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
