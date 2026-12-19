@@ -79,8 +79,8 @@ CURATED_URL=https://<data account>.blob.core.windows.net/curated
 BOINC_EXPORT=/opt/usnm-quality-feed/provenance-export-unpack.sh
 ```
 
-Then `systemctl enable --now usnm-quality-provenance.timer` on the container and
-`usnm-quality-provenance-fetch.timer` on the host. It must run before `db_purge` starts removing
+Then `systemctl enable --now usnm-quality-provenance.timer usnm-quality-provenance-fetch.timer`
+in the batch container. It must run before `db_purge` starts removing
 the OCR workunits (about 24 November 2026).
 
 **Switching to weekly** once #1959 is deployed and verified: change `OnCalendar` in both timers
