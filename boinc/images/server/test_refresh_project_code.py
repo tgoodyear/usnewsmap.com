@@ -139,19 +139,61 @@ class RefreshProjectCode(unittest.TestCase):
         self.assertTrue((self.project / "bin" / self.RETIRED[1]).is_symlink())
 
     def test_rollback_sets_the_owner_again_on_a_link_an_earlier_rollback_left_half_done(self):
+        other = 12345 if os.getuid() == 0 else next((g for g in os.getgroups() if g != os.getgid()), None)
+        if other is None:
+            self.skipTest("no second group to give a link")
         self.retired_links()
+        for name in self.RETIRED:
+            os.chown(self.project / "bin" / name, -1, other, follow_symlinks=False)
         code.apply(self.project, self.source, self.templates, self.backup)
         with patch.object(code.os, "chown", side_effect=OSError("denied")):
             with self.assertRaisesRegex(ValueError, "rollback link restore failed: bin/usnm_assess_check"):
                 code.rollback(self.project, self.backup)
-        # The links are there now, with an owner nobody set.
+        # The links are there now, with the group of whoever ran the rollback.
+        self.assertEqual((self.project / "bin" / self.RETIRED[0]).lstat().st_gid, os.getgid())
+        self.assertEqual(code.rollback(self.project, self.backup)["restored_links"], 6)
+        for name in self.RETIRED:
+            self.assertEqual((self.project / "bin" / name).lstat().st_gid, other)
+        # The owner change is on the link, never on what it points at.
+        self.assertEqual((self.templates / "usnm_ocr_check").stat().st_gid, os.getgid())
+
+    def test_a_file_that_takes_a_link_name_after_the_check_is_never_deleted_or_changed(self):
+        self.retired_links()
+        name = self.RETIRED[2]
+        path = self.project / "bin" / name
+        rows = code.inventory(self.project.resolve(), self.source.resolve(), self.templates.resolve())
+
+        def inventory_then_replace(*args):
+            path.unlink()
+            path.write_text("another writer")
+            return rows
+
+        with patch.object(code, "inventory", inventory_then_replace):
+            with self.assertRaisesRegex(ValueError, "changed after inventory"):
+                code.apply(self.project, self.source, self.templates, self.backup)
+        self.assertEqual(path.read_text(), "another writer")
+        self.assertEqual([p.name for p in (self.project / "bin").iterdir() if p.name.endswith(code.STAGE)], [])
+        # The links removed before it are back, and the files too.
         self.assertTrue((self.project / "bin" / self.RETIRED[0]).is_symlink())
+        self.assertEqual((self.project / "bin/create_work").read_text(), "old bin/create_work")
+        # Rollback: the file is found through its own descriptor, reported, and keeps its mode.
+        path.unlink()
+        path.symlink_to(self.templates / name)
+        code.apply(self.project, self.source, self.templates, self.root / "backup3")
+        path.write_text("another writer")
+        os.chmod(path, 0o640)
         with patch.object(code.os, "chown") as chown:
-            code.rollback(self.project, self.backup)
-        self.assertEqual(sorted(call.args[0] for call in chown.call_args_list), sorted(self.RETIRED))
-        own = (os.getuid(), os.getgid())
-        for call in chown.call_args_list:
-            self.assertEqual((call.args[1:], call.kwargs["follow_symlinks"]), (own, False))
+            with self.assertRaisesRegex(ValueError, f"rollback conflict: bin/{name}"):
+                code.rollback(self.project, self.root / "backup3")
+        chown.assert_not_called()
+        self.assertEqual((path.read_text(), path.stat().st_mode & 0o777), ("another writer", 0o640))
+
+    def test_an_entry_left_under_the_stage_name_stops_the_next_apply(self):
+        self.retired_links()
+        (self.project / "bin" / (self.RETIRED[0] + code.STAGE)).symlink_to(self.templates / self.RETIRED[0])
+        with self.assertRaises(ValueError):
+            code.apply(self.project, self.source, self.templates, self.backup)
+        self.assertTrue((self.project / "bin" / self.RETIRED[0]).is_symlink())
 
     def test_a_bin_swapped_for_a_link_is_never_followed_to_remove_or_make_links(self):
         outside = self.root / "outside"

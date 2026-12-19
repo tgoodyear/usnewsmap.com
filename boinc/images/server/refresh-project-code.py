@@ -133,13 +133,78 @@ def open_bin(project):
         os.close(root)
 
 
-def link_target(directory, name):
-    """What the link `name` in the open directory points at, None when nothing has that name.
-    An entry that is no link raises OSError."""
+STAGE = ".usnm-retired-stage"
+
+
+def pinned_target(directory, name):
+    """Open the entry `name` of the open directory itself, never what it points at. Returns
+    (descriptor, target): the target is None when the entry is no link, and the descriptor is
+    None when nothing has that name. The descriptor stays on that one entry whatever takes
+    its name later, so a check and a change through it are about the same thing."""
     try:
-        return os.readlink(name, dir_fd=directory)
+        pinned = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
     except FileNotFoundError:
-        return None
+        return None, None
+    if not stat.S_ISLNK(os.fstat(pinned).st_mode):
+        return pinned, None
+    return pinned, os.readlink("", dir_fd=pinned)
+
+
+def remove_link(directory, name, target):
+    """Remove the link `name` only if it still points at `target`. The entry is first moved to
+    a name of our own in one step, then checked there, so whatever another writer put at
+    `name` in between is never deleted: it is moved back, or kept under the stage name."""
+    stage = name + STAGE
+    pinned, _ = pinned_target(directory, stage)
+    if pinned is not None:
+        os.close(pinned)
+        raise ValueError(f"left from an earlier run, look at it first: bin/{stage}")
+    try:
+        os.rename(name, stage, src_dir_fd=directory, dst_dir_fd=directory)
+    except FileNotFoundError:
+        raise ValueError("runtime code changed after inventory") from None
+    pinned, current = pinned_target(directory, stage)
+    if pinned is not None:
+        os.close(pinned)
+    if current == target:
+        os.unlink(stage, dir_fd=directory)
+        return
+    try:
+        # A hard link never replaces: it fails if something new has the name by now.
+        os.link(stage, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        os.unlink(stage, dir_fd=directory)
+    except OSError:
+        raise ValueError(f"runtime code changed after inventory, the entry is kept as bin/{stage}") from None
+    raise ValueError("runtime code changed after inventory")
+
+
+def restore_link(directory, row):
+    """Make the removed link again and give it its owner. Returns a failure text or None.
+    Making a link never replaces an entry, and the owner is set through a descriptor on the
+    link itself, after the check, so a file that took the name is neither changed nor counted
+    as restored."""
+    name = Path(row["path"]).name
+    try:
+        os.symlink(row["target"], name, dir_fd=directory)
+    except FileExistsError:
+        pass
+    pinned, current = pinned_target(directory, name)
+    if pinned is None:
+        return f"rollback link restore failed: {row['path']}"
+    try:
+        if current != row["target"]:
+            return f"rollback conflict: {row['path']}"
+        # Also for a link that was already there: an earlier rollback may have made it and
+        # then failed to set its owner.
+        found = os.fstat(pinned)
+        if (found.st_uid, found.st_gid) != (row["uid"], row["gid"]):
+            os.chown(f"/proc/self/fd/{pinned}", row["uid"], row["gid"])
+            found = os.fstat(pinned)
+            if (found.st_uid, found.st_gid) != (row["uid"], row["gid"]):
+                return f"rollback link restore failed: {row['path']}"
+    finally:
+        os.close(pinned)
+    return None
 
 
 def rollback(project, backup, only=None):
@@ -194,18 +259,9 @@ def rollback(project, backup, only=None):
             failures.append(f"rollback link restore failed: {row['path']}")
             continue
         try:
-            try:
-                current = link_target(directory, name)
-            except OSError:
-                current = False
-            if current is None:
-                os.symlink(row["target"], name, dir_fd=directory)
-            elif current != row["target"]:
-                failures.append(f"rollback conflict: {row['path']}")
-                continue
-            # Also for a link that was already there: an earlier rollback may have made it
-            # and then failed to set its owner.
-            os.chown(name, row["uid"], row["gid"], dir_fd=directory, follow_symlinks=False)
+            failure = restore_link(directory, row)
+            if failure:
+                failures.append(failure)
         except OSError:
             failures.append(f"rollback link restore failed: {row['path']}")
         finally:
@@ -245,16 +301,14 @@ def apply(project, source, templates, backup):
             directory = open_bin(project)
             try:
                 for row in retired(rows):
-                    name = Path(row["path"]).name
-                    try:
-                        current = link_target(directory, name)
-                    except OSError:
-                        current = None
-                    if current != row["target"]:
-                        raise ValueError("runtime code changed after inventory")
                     # Listed before the removal, so a failure here still has the link put back.
                     completed.append(row["path"])
-                    os.unlink(name, dir_fd=directory)
+                    try:
+                        remove_link(directory, Path(row["path"]).name, row["target"])
+                    except ValueError:
+                        # Refused: our link was not removed, so there is none to put back.
+                        completed.pop()
+                        raise
             finally:
                 os.close(directory)
     except Exception:
