@@ -762,6 +762,31 @@ class PruneJobPages(unittest.TestCase):
                 self.p.run(*delete)
         self.assertTrue((d / "page").exists())
 
+    def test_an_unlink_that_fails_ends_the_run_with_what_went_before_it(self):
+        first, second, third = (self.p.job(n) for n in (1, 2, 3))
+        unlink = os.unlink
+
+        def failing(path, *args, **kwargs):
+            if Path(path) == second / "page":
+                raise PermissionError(13, "Permission denied", str(path))
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "unlink", failing):
+            summary = self.p.run("--delete")
+        # The summary counts the page that went and not the one that did not.
+        self.assertEqual((self.p.code, summary["stopped"], summary["last"]), (1, "unlink failed", f"live/{first.name}"))
+        self.assertEqual((summary["pages"], summary["bytes"], summary["bytes_freed"]), (1, 300, 300))
+        self.assertEqual([(x.name, (x / "page").exists()) for x in (first, second, third)],
+                         [(first.name, False), (second.name, True), (third.name, True)])
+        lines = [json.loads(x) for x in self.p.journal.read_text().splitlines()]
+        self.assertEqual([(x["job"], x["action"]) for x in lines],
+                         [(first.name, "deleting"), (first.name, "deleted"),
+                          (second.name, "deleting"), (second.name, "unlink failed")])
+        self.assertIn("Permission denied", lines[-1]["error"])
+        # A resumed run starts with the job whose page stayed.
+        summary = self.p.run("--delete", "--resume-after", summary["last"])
+        self.assertEqual((self.p.code, summary["pages"], summary["stopped"]), (0, 2, None))
+
     def test_max_checks_counts_kept_pages_and_resume_after_goes_past_them(self):
         refused = [self.p.job(n, kept=False) for n in (1, 2)]
         good = self.p.job(3)

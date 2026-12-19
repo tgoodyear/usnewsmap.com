@@ -114,7 +114,9 @@ The `page` is read and every look at the kept store is made by a child process (
 `kept-digest` subcommand, run with -I, which is not for operators) under a time limit: when
 the two reads of one job's scan take longer than --kept-read-secs (default 60), the run stops
 with that job's `page` and every later one in place, prints its summary with `stopped` set to
-"kept store did not answer", and exits 1. Its other reads (the journals, the dispatch records,
+"kept store did not answer", and exits 1. When an unlink fails the run stops there too: it
+journals "unlink failed", prints its summary of the pages that went before with `stopped` set
+to "unlink failed", and exits 1. Its other reads (the journals, the dispatch records,
 the directory listings) have no time limit of their own, so with --delete a watchdog process
 kills the run when it has not moved on to the next job for --stall-secs (default 300, more
 than --kept-read-secs): the locks are released with it, no summary is printed, and the journal
@@ -868,7 +870,15 @@ def prune_job_pages(a):
                       "bytes": st.st_size, "sha256": sha, "last_link": last_link}
             if a.delete:
                 journal_line(journal, dict(record, action="deleting"))
-                os.unlink(path)
+                try:
+                    os.unlink(path)
+                except OSError as e:
+                    # This page was not freed and is counted nowhere. The pages freed before it
+                    # are: the run ends here with its summary, and a resumed run starts with
+                    # this job.
+                    journal_line(journal, dict(record, action="unlink failed", error=str(e)))
+                    totals["stopped"], totals["last"] = "unlink failed", before
+                    break
                 journal_line(journal, dict(record, action="deleted"))
             else:
                 unlinked[key] = unlinked.get(key, 0) + 1
@@ -886,7 +896,7 @@ def prune_job_pages(a):
                # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
                "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
-    return 1 if totals["stopped"] == "kept store did not answer" else 0
+    return 1 if totals["stopped"] in ("kept store did not answer", "unlink failed") else 0
 
 
 def main(argv=None):
