@@ -6470,6 +6470,27 @@ class TimingsTests(unittest.TestCase):
         argv, timeout, _ = transport._step_argv("handoff", "read-object", {})
         self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("2", 120))
 
+    def test_hand_off_collect_waits_out_a_slow_collect_ahead_of_it(self):
+        # 19 Dec 2026: a collect step held the hand-off lock for 876 s on slow storage, and the
+        # next collect failed its tick after the host's 100 s default.
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "boinc.example", "--"]
+        transport = batch.Transport(cfg, directory, step_lock_wait_secs=1200, onprem_handoff=("collect",))
+        argv, timeout, _ = transport._step_argv("handoff", "collect", {})
+        self.assertEqual(argv[:3], ["ssh", "boinc.example", "--"])
+        self.assertEqual(argv[argv.index("--lock-wait-secs") + 1], "1200")
+        # Its own 30 minutes, plus the 20 of the wait.
+        self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("50", 2100 + 1260))
+        # Without the flag it keeps the host's own wait.
+        argv, timeout, _ = batch.Transport(cfg, directory, onprem_handoff=("collect",))._step_argv(
+            "handoff", "collect", {})
+        self.assertNotIn("--lock-wait-secs", argv)
+        self.assertEqual((argv[argv.index("--wait-mins") + 1], timeout), ("30", 2100))
+        # On the cloud launcher the step takes no host lock, so nothing is asked.
+        argv, _, _ = batch.Transport(cfg, directory, step_lock_wait_secs=1200)._step_argv("handoff", "collect", {})
+        self.assertNotIn("--lock-wait-secs", argv)
+
     def test_scan_route_records_the_actual_queue_destination(self):
         for choices, route in (((), "azure/scans"), (("export",), "onprem/scans")):
             with self.subTest(choices=choices):

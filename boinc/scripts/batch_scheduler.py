@@ -877,11 +877,15 @@ class StepLockTimeout(RuntimeError):
 # the host's 100 s default every time main collected), so it waits as long as these do.
 # spool-out and batch-inventory take the same hand-off lock shared, and another plan's renew or
 # retire-settled holds it exclusively for a minute or more under load (14 Dec 2026: native ticks
-# failed at inventory after the 100 s default), so they wait as long too. The fence is checked
-# again after the wait, so a wait that outlasts the controller's lock ends the step unrun.
+# failed at inventory after the 100 s default), so they wait as long too.
+# The hand-off collect step waits for that lock as well, and a collect step ahead of it holds the
+# lock for as long as it runs: about 200 s for 100 jobs, but 876 s on slow storage (19 Dec 2026,
+# when the next collect gave up after the 100 s default and failed the tick), so it waits as
+# long too. The fence is checked again after the wait, so a wait that outlasts the controller's
+# lock ends the step unrun.
 LONG_LOCK_STEPS = {("bridge", "submit-remote"), ("bridge", "gold-onboard"), ("bridge", "gold-promote"),
                    ("bridge", "spool-out"), ("bridge", "batch-inventory"),
-                   ("handoff", "write-held-pages")}
+                   ("handoff", "write-held-pages"), ("handoff", "collect")}
 # The native spot-check step (#1919) is never one of them: it always asks for its plan's short
 # wait (native_spot_check.lock_wait_secs), and a busy lock skips it for the tick.
 NATIVE_SPOT_STEP = ("bridge", "native-spot")
