@@ -14,7 +14,7 @@ FROM ${BASE_IMAGE}
 # and DSA-6323-1 (CVE-2026-49975, 6 June 2026). The build fails below either; raise it after
 # the next PHP or Apache advisory, here, in the other Containerfiles and in
 # boinc/scripts/onprem/usnm-image-security-check.service.
-ARG SECURITY_REFRESH=2026-10-21
+ARG SECURITY_REFRESH=2026-12-17
 ARG PHP_FLOOR=8.2.37-1~deb12u1
 ARG APACHE_FLOOR=2.4.67-1~deb12u3
 RUN echo "security refresh $SECURITY_REFRESH" \

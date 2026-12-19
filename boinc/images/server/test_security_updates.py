@@ -76,7 +76,7 @@ class SecurityUpdates(unittest.TestCase):
         self.assertEqual(len(floors), 1, path)
         return floors[0]
 
-    def test_floors_agree_and_meet_dsa_6255_1(self):
+    def test_floors_agree_and_meet_dla_4993_1(self):
         floors = {self.floor(path) for path in SERVING}
         self.assertEqual(len(floors), 1, floors)
         match = re.fullmatch(r"8\.2\.(\d+)-\S+", floors.pop())
