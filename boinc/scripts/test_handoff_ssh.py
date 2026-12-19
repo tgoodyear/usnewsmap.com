@@ -30,7 +30,7 @@ S = load("handoff_ssh")
 A = load("handoff_archive")
 L = load("handoff_lock")
 JOB = "c" * 64
-COMMAND = ["ssh", "-i", "/root/.ssh/usnm-boinc-step", "root@usnm-boinc.tjg.fyi", "--"]
+COMMAND = ["ssh", "-i", "/root/.ssh/usnm-boinc-step", "root@boinc-server.example", "--"]
 FENCED = {"archive-delete", "archive-write"}
 
 

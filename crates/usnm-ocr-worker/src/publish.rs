@@ -1,7 +1,7 @@
 //! `usnm-ocr-worker publish-fetched` (12 Step 11, #368): relays the scan
 //! server's index to the exchange container, so the seeder, which runs in
 //! Azure and can't reach the LAN, queues only pages whose scans are on
-//! pve-big.
+//! the storage host.
 //!
 //! It reads `GET <scan server>/index/full.jsonl` (the fetcher's index, one
 //! JSON line per scan written), keeps the full-size scans' (batch, doc_id),

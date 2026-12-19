@@ -1,5 +1,5 @@
 //! `usnm-ocr-worker serve-scans` (#368): the prefetched scans over HTTP on
-//! the LAN, from the scan-fetch container on pve-big, so the OCR nodes read
+//! the LAN, from the scan-fetch container on the storage host, so the OCR nodes read
 //! them with the same async, time-bounded client they use for LoC and
 //! mount nothing (ADR-0015 decision 9).
 //!

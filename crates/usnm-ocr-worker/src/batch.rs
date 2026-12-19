@@ -467,7 +467,7 @@ nothex  data/sn1/1/1890050301/0001.jp2
             "https://tile.loc.gov/storage-services/service/ndnp/mdu/batch_mdu_garlic_ver02/data/sn83045081/0029602241A/1904072901/0812.jp2"
         );
         // The IIIF id from the batch path is the one the item API route gave
-        // for this page (its sidecar on pve-big).
+        // for this page (its sidecar on the storage host).
         let iiif =
             crate::loc::iiif_base("https://tile.loc.gov/image-services/iiif/", &jp2).unwrap();
         assert_eq!(

@@ -29,7 +29,7 @@ workunits created in a window. `settle` previews the same selection and
 changes nothing without `--apply`; with it, it needs `--max-units` and an
 append-only `--journal`. Both run as root inside the BOINC server container:
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - plan \
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - plan \
         --since 2026-10-21T00:00:00Z --until 2026-11-06T00:00:00Z --stop-tiebreakers yid:1' \
         < boinc/scripts/qwen-tiebreak-policy.py
 """

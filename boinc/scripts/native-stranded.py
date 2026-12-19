@@ -39,7 +39,7 @@ only.
 
 Run `plan` and `settle` inside the BOINC server container, as root:
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - plan' \\
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - plan' \\
         < boinc/scripts/native-stranded.py
 
 `settle --apply` needs `--max-units`, `--confirm-count` (the plan's total) and `--journal`

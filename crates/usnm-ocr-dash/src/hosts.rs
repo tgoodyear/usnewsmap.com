@@ -1,5 +1,5 @@
 //! The Proxmox hosts' stats (`scripts/ocr-node/hoststats.sh`): read from a
-//! file (pve-big's, bind-mounted read-only) or pushed by the host
+//! file (the storage host's, bind-mounted read-only) or pushed by the host
 //! (`PUT /api/host/<name>` from that host's address only).
 
 use std::collections::BTreeMap;

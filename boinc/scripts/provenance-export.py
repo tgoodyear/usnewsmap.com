@@ -11,7 +11,7 @@ Runs as root inside the BOINC server container, with the server's own database c
 It writes nothing in the container and takes no other credential. The database is read in one
 `START TRANSACTION READ ONLY` of bounded SELECTs (an id range at a time).
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - export' \
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - export' \
         < boinc/scripts/provenance-export.py > export.tar.gz
 
 The caller is scripts/onprem/quality/provenance-export-fetch.sh. Nothing passes through a

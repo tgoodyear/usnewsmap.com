@@ -5,7 +5,7 @@
 //! The location is a libpq-style URL with the client certificate's files:
 //!
 //! ```text
-//! postgres://usnm-queue.tjg.fyi/usnm_queue?user=boinc_claim
+//! postgres://queue-host.example/usnm_queue?user=boinc_claim
 //!     &sslcert=/etc/usnm/queue/client.crt&sslkey=/etc/usnm/queue/client.key
 //!     &sslrootcert=/etc/usnm/queue/ca.pem
 //! ```
@@ -416,12 +416,12 @@ impl Queue for PgmqQueue {
 mod tests {
     use super::*;
 
-    const GOOD: &str = "postgres://usnm-queue.tjg.fyi/usnm_queue?user=boinc_claim&sslcert=/c/client.crt&sslkey=/c/client.key&sslrootcert=/c/ca.pem";
+    const GOOD: &str = "postgres://queue-host.example/usnm_queue?user=boinc_claim&sslcert=/c/client.crt&sslkey=/c/client.key&sslrootcert=/c/ca.pem";
 
     #[test]
     fn parses_a_certificate_location() {
         let loc = Location::parse(GOOD).unwrap();
-        assert_eq!(loc.host, "usnm-queue.tjg.fyi");
+        assert_eq!(loc.host, "queue-host.example");
         assert_eq!(
             (loc.port, loc.database.as_str(), loc.user.as_str()),
             (5432, "usnm_queue", "boinc_claim")
@@ -435,9 +435,9 @@ mod tests {
 
     #[test]
     fn parses_the_keyword_dsn_of_a_role_file() {
-        let dsn = "host=usnm-queue-replica-psql-prod.tjg.fyi dbname=usnm_quality user=quality_reader sslmode=verify-full sslcert=/c/client.crt sslkey=/c/client.key sslrootcert=/c/ca.pem\n";
+        let dsn = "host=queue-replica.example dbname=usnm_quality user=quality_reader sslmode=verify-full sslcert=/c/client.crt sslkey=/c/client.key sslrootcert=/c/ca.pem\n";
         let loc = Location::parse(dsn).unwrap();
-        assert_eq!(loc.host, "usnm-queue-replica-psql-prod.tjg.fyi");
+        assert_eq!(loc.host, "queue-replica.example");
         assert_eq!(
             (loc.port, loc.database.as_str(), loc.user.as_str()),
             (5432, "usnm_quality", "quality_reader")

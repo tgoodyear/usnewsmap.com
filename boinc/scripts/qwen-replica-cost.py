@@ -9,7 +9,7 @@ unit's language and request version from its `qwen.json`, and prints one JSON
 snapshot. It writes nothing. `report` reads that snapshot and prints Markdown
 tables; it needs no database.
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - collect \
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - collect \
         --since 2026-10-21T00:00:00Z --until 2026-11-04T00:00:00Z' \
         < boinc/scripts/qwen-replica-cost.py > snapshot.json
     $ boinc/scripts/qwen-replica-cost.py report --snapshot snapshot.json

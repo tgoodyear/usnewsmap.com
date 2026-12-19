@@ -918,7 +918,7 @@ class OpenContainerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.config_path = self.root / "boinc-priority-controller.native-feed-7.json"
         self.switch = self.root / "side-by-side"
-        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@usnm-boinc.tjg.fyi", "--"]}
+        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@boinc-server.example", "--"]}
 
     def tearDown(self):
         self.tmp.cleanup()

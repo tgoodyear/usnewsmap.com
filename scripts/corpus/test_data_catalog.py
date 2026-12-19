@@ -504,7 +504,7 @@ class CatalogTests(unittest.TestCase):
         evidence = self.work / "cached-evidence.jsonl"
         self.cli("ingest-cached-scans", "--index", str(index), "--scan-root", str(scan_root), "--cache-set", "keep",
                  "--evidence-out", str(evidence), "--batch-id", "cached-1",
-                 "--source", "pve-big-stat")
+                 "--source", "storage-host-stat")
         item = c.query(self.db, "artifact", {})["items"][0]
         self.assertEqual(item["page_id"], "loc:" + doc)
         self.assertEqual(item["data"]["state"], "present")
@@ -516,25 +516,25 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(c.timestamp(fetched), fetched)
         scan.unlink()
         c.ingest_cached_scans(self.db, index, scan_root,
-                              self.work / "cached-missing.jsonl", "cached-2", "pve-big-stat", "keep")
+                              self.work / "cached-missing.jsonl", "cached-2", "storage-host-stat", "keep")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["state"], "missing")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["condition"], "absent")
         # Wrong-size files are not considered present either.
         scan.write_bytes(b"x")
         c.ingest_cached_scans(self.db, index, scan_root,
-                              self.work / "cached-size.jsonl", "cached-3", "pve-big-stat", "keep")
+                              self.work / "cached-size.jsonl", "cached-3", "storage-host-stat", "keep")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["state"], "missing")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["condition"], "size_mismatch")
         self.assertIn("artifact_size_mismatch", {i["code"] for i in c.snapshot(self.db)["issues"]})
         with self.assertRaises(c.CatalogError):
-            c.ingest_cached_scans(self.db, index, scan_root, evidence, "cached-4", "pve-big-stat", "keep")
+            c.ingest_cached_scans(self.db, index, scan_root, evidence, "cached-4", "storage-host-stat", "keep")
         self.assertEqual(c.ingest(self.db, evidence)["inserted"], 0)
         # Untrusted cache coordinates cannot traverse outside the provided root.
         row["batch"] = "../escape"
         index.write_text(c.canonical(row) + "\n")
         with self.assertRaises(c.CatalogError):
             c.ingest_cached_scans(self.db, index, scan_root,
-                                  self.work / "bad.jsonl", "bad", "pve-big-stat", "keep")
+                                  self.work / "bad.jsonl", "bad", "storage-host-stat", "keep")
         self.assertFalse((self.work / "bad.jsonl").exists())
 
     def test_actual_worker_capture_success_failures_roundtrip(self):
