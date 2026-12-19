@@ -40,6 +40,7 @@ pub mod failed_result;
 pub mod gold;
 pub mod handoff;
 pub mod host_trust;
+pub mod kept;
 pub mod lines;
 pub mod memgate;
 #[cfg(any(

@@ -799,7 +799,7 @@ if [ "$TARGET" = handoff ]; then
     [[ " ${BASE[*]} " == *" $v "* ]] || die "$SETTINGS doesn't set $v"
   done
 fi
-seen=" ${BASE[*]} BRIDGE_STEP HANDOFF_STEP HANDOFF_LOCAL_SCANS "
+seen=" ${BASE[*]} BRIDGE_STEP HANDOFF_STEP HANDOFF_LOCAL_SCANS USNM_KEPT_SCANS "
 REUSE=1
 case $STEP in
   surya-stage-crops) SSH_ALLOWED=$SSH_SURYA_CROPS_VARS ;;
@@ -889,6 +889,47 @@ if [ "$TARGET:$STEP" = handoff:retry ]; then
   fi
 fi
 
+# The kept-scans store (#2508), for a step that reads a job's scan after prune-job-pages freed
+# its page: a bridge step (the host retry, the spot-check replays) and the controller's retry.
+# $CONF/kept-scans, when the host has one, names its directories, one absolute path a line.
+# Each is mounted read-only at its own path, so that a link the cold mover left in one
+# directory still leads into another that is listed (list the cold directory too), and the
+# step gets the paths as USNM_KEPT_SCANS. A directory that is not there now is named and not
+# mounted: the step then says so if it needs it. Without the file nothing changes.
+KEPT_MOUNTS=()
+KEPT_SCANS=""
+if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
+  kept_n=0
+  kept_seen=:
+  kept_mounted=:
+  while IFS= read -r kept_dir || [ -n "$kept_dir" ]; do
+    [ -n "$kept_dir" ] || continue
+    [[ $kept_dir =~ ^/[A-Za-z0-9._/-]{1,200}$ && $kept_dir != *..* ]] ||
+      die "$CONF/kept-scans: each line is an absolute path of letters, digits, . _ - and /, with no .."
+    # One spelling of each path, so no two mounts have the same destination (podman refuses
+    # that): no trailing slash, no empty or . part, and each directory once.
+    while [[ $kept_dir == */ ]]; do kept_dir=${kept_dir%/}; done
+    [[ -n $kept_dir && $kept_dir != *//* && ! $kept_dir =~ (^|/)\.(/|$) ]] ||
+      die "$CONF/kept-scans: a path has no empty or . part and is not /"
+    [[ $kept_seen != *":$kept_dir:"* ]] || continue
+    kept_seen+="$kept_dir:"
+    [ "$kept_n" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
+    if [ -d "$kept_dir" ]; then
+      # Its real path as well when the name is a link, so the name works in the container.
+      kept_real=$(readlink -f "$kept_dir")
+      for kept_to in "$kept_real" "$kept_dir"; do
+        [[ $kept_mounted != *":$kept_to:"* ]] || continue
+        kept_mounted+="$kept_to:"
+        KEPT_MOUNTS+=(-v "$kept_real:$kept_to:ro")
+      done
+    else
+      echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
+    fi
+    KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
+    kept_n=$((kept_n + 1))
+  done < "$CONF/kept-scans"
+fi
+
 name="usnm-boinc-step-$(date -u +%Y%m%dT%H%M%SZ)-$STEP"
 # Scoped steps of two plans may start in the same second (#1836): the plan and this runner's pid
 # keep their container names apart.
@@ -904,10 +945,12 @@ if $WHAT_IF; then
       echo "  pgmq certificates mounted read-only at /etc/usnm/queue"
     fi
     [ -z "$RETRY_JOURNAL_HOST" ] || echo "  $RETRY_JOURNAL_HOST mounted read-only at /retry-journal"
+    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
     for v in ${VARS[@]+"${VARS[@]}"}; do echo "  $v"; done
   else
     echo "would run $IMAGE as $name with $CONF/bridge.env and:"
     echo "  BRIDGE_STEP=$STEP"
+    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
     for v in ${VARS[@]+"${VARS[@]}"}; do echo "  $v"; done
   fi
   exit 0
@@ -1069,9 +1112,11 @@ else
   { printf '%s\n' ${LINES[@]+"${LINES[@]}"}; echo "BRIDGE_STEP=$STEP"; for v in ${VARS[@]+"${VARS[@]}"}; do echo "$v"; done; } > "$envfile"
 fi
 
+[ -z "$KEPT_SCANS" ] || echo "USNM_KEPT_SCANS=$KEPT_SCANS" >> "$envfile"
 run=(podman run --rm --name "$name" --network host
   --log-driver journald --log-opt tag=usnm-boinc-step --env-file "$envfile"
   -v /var/opt/azcmagent/tokens:/var/opt/azcmagent/tokens:ro)
+run+=(${KEPT_MOUNTS[@]+"${KEPT_MOUNTS[@]}"})
 run+=(${QUEUE_MOUNTS[@]+"${QUEUE_MOUNTS[@]}"})
 run+=(${LAKE_MOUNTS[@]+"${LAKE_MOUNTS[@]}"})
 HANDOFF_ROOT=${USNM_BOINC_HANDOFF_ROOT:-/srv/usnm-boinc/handoff-state}

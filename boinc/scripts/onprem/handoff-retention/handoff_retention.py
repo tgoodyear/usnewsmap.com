@@ -82,9 +82,12 @@ A `page` goes only when all of these hold as well:
     gives up a replay not made within 96 hours (NATIVE_SPOT_MAX_AGE and
     CONTAINER_SPOT_MAX_AGE in batch_scheduler.py); the replay reads `page` when it is made. A
     controller that published a page and then completed no tick for longer than the minimum
-    age can still draw that page afterwards: its replay then cannot be made, and the scan is
-    still in the kept store. Do not run this step while the controller has been stopped that
-    long;
+    age can still draw that page afterwards: its replay, like a host retry of a parent whose
+    `page` is gone, then reads the scan from the kept store named by USNM_KEPT_SCANS and
+    uses it only when its sha256 is the one in the job's request (crates/usnm-boinc/src/
+    kept.rs). Where that variable is not set or the store is not mounted the replay is
+    refused, so until it is set do not run this step while the controller has been stopped
+    that long;
   - the scan's sha256 is on the --confirmed list, as for prune-bundles. This is a cheap first
     test; the read described above is the one that counts;
   - no archive batch whose bridge step is unfinished (a bridge-plan.json without

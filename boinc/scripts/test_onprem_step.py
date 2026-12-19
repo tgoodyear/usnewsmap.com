@@ -897,6 +897,42 @@ class OnpremStep(unittest.TestCase):
                 done = self.run_step(*base, "--var", var)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("takes only", done.stderr)
+        # The host's kept-scans file gives the retry the kept store (#2508): each directory that
+        # is there is mounted read-only, and one that is not is still named.
+        kept = (Path(self.conf.name) / "kept").resolve()
+        kept.mkdir()
+        kept_file = Path(self.conf.name) / "kept-scans"
+        kept_file.write_text(f"{kept}\n/nowhere/kept\n")
+        done = self.run_step(*base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # At their own paths: a link the cold mover left still leads into a listed directory.
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (1 mounted read-only", done.stdout)
+        self.assertIn("/nowhere/kept is not there", done.stderr)
+        done = self.run_step("--env", "prod", "--step", "native-spot", "--what-if")
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept", done.stdout + done.stderr)
+        done = self.run_step("--env", "prod", "--target", "handoff", "--step", "claim", "--what-if")
+        self.assertNotIn("USNM_KEPT_SCANS", done.stdout)
+        # A trailing slash, a repeat and a link to a listed directory give one mount each
+        # destination: two mounts would share one, which podman refuses.
+        alias = kept.parent / "kept-alias"
+        alias.symlink_to(kept)
+        kept_file.write_text(f"{kept}/\n{kept}\n{kept}//\n{alias}/\n")
+        done = self.run_step(*base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias} (2 mounted read-only", done.stdout)
+        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/."):
+            with self.subTest(bad=bad):
+                kept_file.write_text(bad + "\n")
+                done = self.run_step(*base)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("kept-scans:", done.stderr)
+        kept_file.write_text("relative/kept\n")
+        done = self.run_step(*base)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("kept-scans: each line is an absolute path", done.stderr)
+        kept_file.unlink()
+        done = self.run_step(*base)
+        self.assertNotIn("USNM_KEPT_SCANS", done.stdout)
         evidence = Path(self.conf.name) / "evidence"
         archive = evidence / "queue-feed-old"
         archive.mkdir(parents=True)

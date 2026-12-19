@@ -351,11 +351,17 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     let timeout = child_timeout(request.reason, &parent.job, request.timeout_secs)?;
     let page = match journal_page {
         Some(page) => page,
-        None => stores
+        None => match stores
             .handoff
             .get(&format!("dispatch/jobs/{id}/page"))
             .await?
-            .context("no page for the parent in the journal copy or the live hand-off")?,
+        {
+            Some(page) => page,
+            // Freed by prune-job-pages: the kept copy of the same scan, never a new fetch
+            // (#2508).
+            None => crate::kept::kept_scan(&parent.job, &crate::kept::roots())
+                .context("no page for the parent in the journal copy or the live hand-off")?,
+        },
     };
     ensure!(
         page.len() as u64 == parent.job.scan.bytes

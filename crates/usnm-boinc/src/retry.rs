@@ -578,7 +578,8 @@ pub async fn prepare(
         child
     };
     if matches!(record.stage, Stage::Prepared | Stage::Reserved) {
-        let scan = read(&previous_dir.join("page"), boinc::MAX_SCAN)?;
+        // The parent's page, or once that is freed the kept copy of the same scan (#2508).
+        let scan = crate::kept::job_page(&previous_dir, &record.job)?;
         ensure!(
             scan.len() as u64 == record.job.scan.bytes
                 && boinc::sha256(&scan) == record.job.scan.sha256,
