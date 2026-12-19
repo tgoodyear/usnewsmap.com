@@ -4,8 +4,9 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-# SERVER_HOST and SERVER_CT: the host that holds the BOINC server container, and its id.
-EnvironmentFile=/etc/usnm/quality-storage-host.env
+# SERVER_HOST and SERVER_CT: the host that holds the BOINC server container, and its id. Optional
+# here so a paused run still starts; the script refuses any other run without them.
+EnvironmentFile=-/etc/usnm/quality-storage-host.env
 ExecStart=/usr/local/sbin/qe_loc_pipeline.sh
 Nice=15
 IOSchedulingClass=best-effort

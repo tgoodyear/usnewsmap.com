@@ -44,19 +44,27 @@ say() { echo "qe-loc-pipeline: $*"; logger -t qe-loc-pipeline "$*" 2>/dev/null |
 srv() { $ssh_cmd -o BatchMode=yes -o ConnectTimeout=20 "$host" "pct exec $ct -- /usr/local/sbin/qe-loc-server $*"; }
 jget() { python3 -c 'import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print(d.get(sys.argv[1], 0) if not isinstance(d.get(sys.argv[1], 0), list) else len(d[sys.argv[1]]))' "$1"; }
 
+# Decided before anything is written: a paused run needs no server settings, any other run stops
+# here without them, before the state directory and the lock exist.
+paused=false
+if [ "$now" -ge "$(date -u -d 2026-11-18T14:00:00Z +%s)" ] && [ ! -e "$state/rebuild-done" ]; then
+  paused=true
+fi
+if [ "$paused" = false ]; then
+  if [ -z "$host" ]; then
+    echo "error: the BOINC server's host is not set: pass --ssh-host or set SERVER_HOST" >&2; exit 2
+  fi
+  if [ -z "$ct" ]; then
+    echo "error: the BOINC server container's id is not set: pass --ct or set SERVER_CT" >&2; exit 2
+  fi
+fi
 mkdir -p "$state/shipped"
 exec 9> "$state/pipeline.lock"
 flock -n 9 || { say "another run is going; nothing done"; exit 0; }
-if [ "$now" -ge "$(date -u -d 2026-11-18T14:00:00Z +%s)" ] && [ ! -e "$state/rebuild-done" ]; then
+if [ "$paused" = true ]; then
   say "paused for the rebuild (until $state/rebuild-done exists)"; exit 0
 fi
 
-if [ -z "$host" ]; then
-  echo "error: the BOINC server's host is not set: pass --ssh-host or set SERVER_HOST" >&2; exit 2
-fi
-if [ -z "$ct" ]; then
-  echo "error: the BOINC server container's id is not set: pass --ct or set SERVER_CT" >&2; exit 2
-fi
 status=$(srv --command status 2>&1) || { say "failed: status: $(echo "$status" | tail -1)"; exit 1; }
 val() { echo "$status" | sed -n "s/^$1=//p" | head -1; }
 inflight=$(val inflight); staged=$(val staged); free=$(val free_gb); need=$(val need)
