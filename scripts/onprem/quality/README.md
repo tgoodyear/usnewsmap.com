@@ -47,18 +47,18 @@ release time, on the replica, as `quality_reader` (`USNM_QUALITY_DSN_FILE`;
 docs/ocr/revoke-page-list.md); nothing is exported to the lake.
 
 `provenance-daily.sh` (with `usnm-quality-provenance.{service,timer}`) is the daily run in the batch
-container (on the laptop host): it skips the readings already `resolved`, resolves the new and
+container: it skips the readings already `resolved`, resolves the new and
 unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_load.sql`, as
 `quality_loader`; a resolved row is never lowered). Three pieces feed it, none with a new secret:
 
 - **BOINC export, read-only.** `boinc/scripts/provenance-export.py` runs inside the `usnm-boinc-server`
   container on the BOINC server container, with the server's own database login (`config.xml`), in a `READ ONLY`
   transaction, and writes `export.tar.gz` (`wu.tsv`, `av.tsv`, the bundle request files; about
-  4 MB) to stdout. `provenance-export-fetch.sh` runs on the **laptop host** (it has the key
-  for the Proxmox host; the container has none) from `usnm-quality-provenance-fetch.{service,timer}` at
-  05:00 UTC and keeps the file in the container's outbox mount,
+  4 MB) to stdout. `provenance-export-fetch.sh` runs in the **batch container** (over its ssh
+  access to the BOINC server's host) from `usnm-quality-provenance-fetch.{service,timer}` at
+  05:00 UTC and keeps the file in the container's outbox,
   `/var/lib/usnm-quality-feed/outbox/provenance/`. The walk of the download tree takes about
-  six minutes. Proxmox host to laptop host, nothing through a workstation.
+  six minutes. Nothing passes through a workstation.
 - **BOINC_EXPORT.** `provenance-export-unpack.sh --out-dir DIR` unpacks that file; it fails if the file is
   older than 36 hours, so a stopped fetch shows as a failed unit.
 - **Current pages.** `/srv/curated/ocr-local/pages` on the container is a mirror that stopped
@@ -69,7 +69,7 @@ unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_lo
 Install on the batch container (`/opt/usnm-quality-feed/`): `provenance-daily.sh`,
 `provenance-export-unpack.sh`, `sync_curated_pages.py`, `boinc_provenance.py`,
 `provenance_load.sql`; units `usnm-quality-provenance.{service,timer}` in `/etc/systemd/system/`.
-On the laptop host: `provenance-export-fetch.sh` and `boinc/scripts/provenance-export.py` in
+Also there: `provenance-export-fetch.sh` and `boinc/scripts/provenance-export.py` in
 `/opt/usnm-quality-feed/`, units `usnm-quality-provenance-fetch.{service,timer}`. Settings in
 `/etc/usnm/quality-provenance.env` on the container:
 
@@ -151,7 +151,7 @@ the client host (mode 0600). The loader's is in the batch container, `/etc/usnm/
 
 `load.py` runs where the files are, on-prem: the batch container, which mounts the curated copy read-only at
 `/srv/curated`. Campaign results come from the BOINC server first, host to host
-(`boinc/scripts/onprem/quality-feed/quality-results-pull.sh`, on the laptop host). Each load is COPY
+(`boinc/scripts/onprem/quality-feed/quality-results-pull.sh`). Each load is COPY
 into a temporary table and then `INSERT ... ON CONFLICT`, so a rerun replaces what it loaded.
 
 ```sh

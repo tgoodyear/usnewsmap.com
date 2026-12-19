@@ -9,7 +9,7 @@ besides its own data directory:
 | Live replica                                           | The BOINC database replica ([db-replica.md](db-replica.md)) | seconds         | current only                       |
 | Dump and binlogs                                       | R2 bucket `usnm-boinc-db-backup` (off site)                 | about 5 minutes | 30 nightly dumps, binlogs to match |
 
-The replica protects against losing the BOINC server container or the Proxmox host, and the R2 copy against losing the house.
+The replica protects against losing the BOINC server container or its host, and the R2 copy against losing the house.
 Neither protects against a bad change that replicates: for that, restore from R2 to just before
 it (below).
 

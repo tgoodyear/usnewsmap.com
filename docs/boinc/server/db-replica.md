@@ -1,7 +1,8 @@
 # BOINC database replica
 
-A live replica of the BOINC MySQL runs in the BOINC database replica container (`usnm-boinc-db-replica`) on the storage host, a
-different machine from the primary (the BOINC server container on the Proxmox host). It is asynchronous and read-only, and
+A live replica of the BOINC MySQL runs in the BOINC database replica container (`usnm-boinc-db-replica`), on a
+different Proxmox host from the primary (the BOINC server container). Keep them on different hosts, because a
+replica beside the primary is lost with it. It is asynchronous and read-only, and
 nothing fails over by itself. Backups to R2 are in [db-backup.md](db-backup.md).
 
 ## How it's built
@@ -34,7 +35,7 @@ nothing fails over by itself. Backups to R2 are in [db-backup.md](db-backup.md).
 
 ## Check it
 
-On the storage host:
+On the replica's host:
 
 ```sh
 <home-infra checkout>/scripts/lab/boinc-db-replica-ct.sh --status
@@ -52,7 +53,7 @@ attempts.
 
 ## Build or rebuild it
 
-1. On the storage host:
+1. On the replica's host:
 
    ```sh
    boinc-db-replica-ct.sh --create --image <image of the BOINC server container: podman inspect usnm-boinc-mysql --format '{{.ImageName}}'> --dir /root/boinc-db-replica/xfer
@@ -66,9 +67,9 @@ attempts.
    ```
 
    Bring `server-cert.pem`, `source-host-key` and the BOINC server container's `/srv/usnm-boinc/mysql-tls/ca.pem`
-   back to the directory on the storage host.
+   back to the directory on the replica's host.
 
-3. On the storage host, run `boinc-db-replica-ct.sh --install-cert --dir ...`.
+3. On the replica's host, run `boinc-db-replica-ct.sh --install-cert --dir ...`.
 4. On the BOINC server container, feed each password on stdin (32 hex characters, e.g. `openssl rand -hex 16`):
 
    ```sh
@@ -76,7 +77,7 @@ attempts.
    replica-source.sh --clone-donor on --password-stdin
    ```
 
-5. On the storage host, with `repl-password`, `clone-password` and `db-root` (the BOINC server container's
+5. On the replica's host, with `repl-password`, `clone-password` and `db-root` (the BOINC server container's
    `/etc/usnm-boinc/secrets/db-root`) in the directory, run
    `boinc-db-replica-ct.sh --clone --dir ...`. It moves them into the CT and deletes them from the directory. The clone of the
    ~4 GB data directory takes under a minute, capped at 40 MiB/s.
@@ -101,14 +102,14 @@ Moving the primary to GTIDs is online in MySQL 8.4, with no restart, one step at
    applied everything.
 5. `gtid_mode = ON`.
 
-Then run `boinc-db-replica-ct.sh --gtid-auto-position` on the storage host. It sets the replica's
+Then run `boinc-db-replica-ct.sh --gtid-auto-position` on the replica's host. It sets the replica's
 `gtid_mode` to ON and replication to `SOURCE_AUTO_POSITION = 1`. Nightly dumps from then on
 carry `gtid_purged`, and `restore.sh` starts its server with `gtid_mode = ON` for them.
 
 ## Failover
 
 Fail over when the primary's MySQL is lost (its data, or the BOINC server container's disk) and a BOINC host can
-run the daemons: the BOINC server container itself, or a rebuilt BOINC host. If the BOINC server container or the Proxmox host is down as a
+run the daemons: the BOINC server container itself, or a rebuilt BOINC host. If the BOINC server container or its host is down as a
 whole, BOINC is down whatever the database does: rebuild the BOINC host first, then point it
 here the same way.
 
@@ -122,10 +123,10 @@ restore from R2 ([db-backup.md](db-backup.md)) loses less than promoting.
 1. **Stop the writers.** Stop the BOINC daemons in `usnm-boinc-server` on the BOINC server container (the project's
    `bin/stop`) and the timers that write (feeds, bridge steps). Stop
    `usnm-boinc-mysql.service` if it still runs, so nothing writes to it and port 3306 is free.
-2. **Promote.** On the storage host, run `boinc-db-replica-ct.sh --promote`. It waits for the applier to
+2. **Promote.** On the replica's host, run `boinc-db-replica-ct.sh --promote`. It waits for the applier to
    finish its relay log, runs `STOP REPLICA; RESET REPLICA ALL`, removes the read-only settings
    and stops the tunnel.
-3. **Point the BOINC host at it.** On the storage host, run `boinc-db-replica-ct.sh --serve-primary-host`.
+3. **Point the BOINC host at it.** On the replica's host, run `boinc-db-replica-ct.sh --serve-primary-host`.
    It starts `usnm-boinc-db-failover-forward.service`, an `ssh -R` that makes 127.0.0.1:3306 on
    the BOINC server container reach the promoted server. The daemons' `config.xml` (`db_host` `usnm-boinc-mysql`,
    which is 127.0.0.1) and their CA stay as they are; the users and passwords came with the
