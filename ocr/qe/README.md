@@ -22,11 +22,11 @@ Words are letter runs after joining line-end hyphenation, lower-cased, long s fo
 - `scripts/onprem/quality/load.py results` loads the page columns into `quality.reader_scores`.
 - Other tools score text with the same code: `cargo run --release -p usnm-core --features qe --example qe -- --command score --resources DIR --rows FILE --out FILE`.
 
-Cost on a host: loading a file and checking its two `fst` checksums takes about 10 ms; a 40,000-character page takes about 27 ms per reader (CT 245). A 20-page bundle with 8 readers adds about 5 s.
+Cost on a host: loading a file and checking its two `fst` checksums takes about 10 ms; a 40,000-character page takes about 27 ms per reader (on the shared dev container). A 20-page bundle with 8 readers adds about 5 s.
 
 ## Resource files
 
-One file per language, `<lang>.qe`, pinned by [`resources.lock.json`](resources.lock.json). The files are on the lake at `pve-big:/tank/usnm-lake/qe-resources/qe-v1/`, each with `<lang>.NOTICE.txt` beside it; the notice is also inside the file, after the magic bytes. A file is immutable: a change is a new file, a new sha256 and a new lock entry.
+One file per language, `<lang>.qe`, pinned by [`resources.lock.json`](resources.lock.json). The files are on the lake, on the storage host, at `/tank/usnm-lake/qe-resources/qe-v1/`, each with `<lang>.NOTICE.txt` beside it; the notice is also inside the file, after the magic bytes. A file is immutable: a change is a new file, a new sha256 and a new lock entry.
 
 Each file holds the lexicon as an `fst` set and the character model as an `fst` map from each n-gram (and each history) to its packed counts. 4- and 5-grams seen fewer than 3 times are dropped; the truth-set check below is on the pruned files.
 

@@ -5,7 +5,7 @@ Status: proposal for review. Nothing here is implemented. The retry change in
 
 ## Problem
 
-The controller (CT 211) and the BOINC server (CT 230) are both on the home
+The controller (the scan-fetch container) and the BOINC server (the BOINC server container) are both on the home
 LAN, but a tick still depends on Azure Blob in three places:
 
 1. **Spool-out and collect** put and get objects in `boinc-handoff`
@@ -13,13 +13,13 @@ LAN, but a tick still depends on Azure Blob in three places:
    `handoff::put_spool`, `handoff::put` and the get functions in
    `crates/usnm-boinc/src/handoff.rs`. On 12 Nov (about 8:45 PM ET) and 13 Nov
    (2:08 AM ET) a connect timeout on one of these PUTs paused native-feed-4;
-   host 13 sat idle until a manual `--resume-native`. The NUC logged no NIC
+   host 13 sat idle until a manual `--resume-native`. The small Intel host logged no NIC
    fault, so the cause is upstream of the LAN.
 2. **The controller lock.** `Transport.lock` in `boinc/scripts/batch_scheduler.py`
    takes an infinite Azure blob lease on `scheduler/controller.lock`
    (`az storage blob lease acquire --lease-duration -1`). A killed tick leaves
-   it held forever. It went stale twice on 12 Nov (the pve-big power cycle,
-   then a CT 211 stop) and every plan's tick failed until it was broken by
+   it held forever. It went stale twice on 12 Nov (the storage host's power cycle,
+   then a scan-fetch container stop) and every plan's tick failed until it was broken by
    hand. #1872 added a boot-time breaker as a workaround (see #1698).
 3. **Azure CLI calls in `Transport`** for inventory, journals and
    `exists` checks, unless the plan sets `handoff_root`.
@@ -36,13 +36,13 @@ should not need a person.
   on-prem and carries `EXPECTED_HANDOFF_URL`. It requires the controller and
   the root on one filesystem (cross-host mounts are not qualified).
 - `--onprem-handoff claim|collect|export` sends those steps over
-  `step_command` (ssh to `usnm-boinc-step` on CT 230).
+  `step_command` (ssh to `usnm-boinc-step` on the BOINC server container).
 - `LocalStore` in `usnm-store` implements the same `ObjectStore` trait as
   `BlobStore`, so `handoff::put_spool` and friends work unchanged on a local
   directory.
 
 So most of the transport already exists. The gaps are: the lock has no expiry
-and `handoff_root` is not qualified across CT 211 and CT 230; spool-out and
+and `handoff_root` is not qualified across the scan-fetch container and the BOINC server container; spool-out and
 `alto/` writes still resolve `HANDOFF_URL` to Azure unless the root is set; and
 nothing copies the handoff to Azure afterwards.
 
@@ -50,14 +50,14 @@ nothing copies the handoff to Azure afterwards.
 
 ### 1. Every step over the existing path
 
-- The authoritative handoff root is a directory on CT 230 (the BOINC host),
+- The authoritative handoff root is a directory on the BOINC server container,
   `/srv/usnm-boinc/handoff-state`, mode `0700`, owned by the step runner's
   service user. `HANDOFF_URL=/handoff-state` in `handoff.env`, as the existing
   local mode specifies.
 - Spool-out, collect, claim, release, dead-letter, export and the inventory all
-  already run as `usnm-boinc-step` on CT 230. With the root local they read and
+  already run as `usnm-boinc-step` on the BOINC server container. With the root local they read and
   write it through `LocalStore`, with no network.
-- The controller on CT 211 stops reading the root directly. Where it reads
+- The controller on the scan-fetch container stops reading the root directly. Where it reads
   inventory or journals now (`Transport.blob`, `_local_object`), it asks a
   read step over the same ssh runner (`--target handoff --step inventory`,
   `--step read-object` with a validated relative path and a size cap). This
@@ -71,15 +71,15 @@ nothing copies the handoff to Azure afterwards.
   that layout, so a future cloud-hosted BOINC server plugs in on the
   BOINC-server side and no handoff interface is added.
 
-Alternative considered: move the controller to CT 230 so the existing flock
+Alternative considered: move the controller to the BOINC server container so the existing flock
 and `handoff_root` work as qualified. It removes the read steps but
-co-locates the controller with the BOINC database host and the CT 211 scan
-fetch/push roles (CT 211 also holds `ocr-out` and the priority controller).
+co-locates the controller with the BOINC database host and the scan
+fetch/push roles (the scan-fetch container also holds `ocr-out` and the priority controller).
 Not recommended unless the read-step cost proves too high.
 
 ### 2. A local expiring lock with a heartbeat
 
-Replace the Azure lease with a lock held on CT 230, in the handoff root, taken
+Replace the Azure lease with a lock held on the BOINC server container, in the handoff root, taken
 and renewed through the step runner.
 
 - **Record**, JSON in `scheduler/controller.lock.json`, written atomically
@@ -101,7 +101,7 @@ and renewed through the step runner.
   `LOCK_GENERATION` and refuses to run if the stored record has moved on to
   another holder or generation. This covers a controller that was paused
   (VM stop, ssh stall), expired, and then resumed beside its successor. The
-  existing `/run/usnm-boinc-handoff.lock` still serialises steps on CT 230.
+  existing `/run/usnm-boinc-handoff.lock` still serialises steps on the BOINC server container.
 - **Diagnosable.** `usnm-boinc-step --target handoff --step lock-status` prints
   holder, host, pid, generation, acquired, renewed and expiry (in the tick
   summary too, and in US Eastern for operators). A stale lock reads as
@@ -109,13 +109,13 @@ and renewed through the step runner.
 - **LAN only.** No lock dependency leaves the LAN. This also drops the
   Surya-plan special case in `Transport.lock`: each plan keeps its own tick
   lock, and the controller lock record is per environment.
-- The clock is CT 230's (`expires_at` is written and compared there), so CT 211
-  and CT 230 clock skew cannot shorten a lease. The renew step returns the
+- The clock is the BOINC server container's (`expires_at` is written and compared there), so clock skew between the scan-fetch
+  container and the BOINC server container cannot shorten a lease. The renew step returns the
   server-side expiry.
 
 ### 3. An optional, asynchronous R2 backup
 
-- A separate timer on CT 230 (not a tick step) copies the handoff root's
+- A separate timer on the BOINC server container (not a tick step) copies the handoff root's
   durable objects (journals, spool, trust, alto) one way to a Cloudflare R2
   bucket, using a bucket-scoped R2 API token (the repo's R2 docs pattern).
   Never the account-wide keys.
@@ -140,7 +140,7 @@ Each phase has one writer at a time. The batch scheduler's dry-run output shows
    fresh acquire after the TTL, heartbeat loss ends the tick, `LocalStore`
    spool-out/collect with injected failures, duplicate-free replay.
 2. **Seed.** With the controller timers stopped and the current tick finished,
-   copy the Azure `boinc-handoff` state to the CT 230 root (dispatch requests,
+   copy the Azure `boinc-handoff` state to the hand-off root on the BOINC server container (dispatch requests,
    journals including live pop receipts, claims, spools, trust, inventory,
    alto), verify counts and hashes, and keep Azure read-only. This reuses the
    11 Nov plan's `azcopy sync` receipts for `boinc-handoff`.
@@ -258,8 +258,8 @@ verify no writer remains).
 
 The maintainer decided the earlier open questions (PR #1884 comment):
 
-1. The controller stays on CT 211 and reads journals and inventory through
-   new ssh read steps on CT 230.
+1. The controller stays on the scan-fetch container and reads journals and inventory through
+   new ssh read steps on the BOINC server container.
 2. The lock uses a 30 s heartbeat and a 5 min TTL.
 3. The optional offsite async copy goes to Cloudflare R2, not Azure. R2 does
    not take Entra ID or managed identity, so the copy uses the scoped R2 API
@@ -307,10 +307,10 @@ known to have ended) leaves nothing to drain, so an ordinary tick never waits. A
 fenced step that failed, timed out or lost its ssh releases unmarked, and the next acquire drains.
 
 **Cutover order, updated from the 17 Nov survey (section 2.3).** Steps 1 to 5 stand as written
-there: refresh the staged copies, mount the lake and hand-off root on CT 230, install
+there: refresh the staged copies, mount the lake and hand-off root on the BOINC server container, install
 `handoff_lock.py`, `handoff_read.py` and `onprem-step.sh`, freeze every writer (feeders and
 producers, then every controller timer and the held-page archive, waiting for running ticks to end,
-then the CT 243 writes), settle in-flight claims, and migrate state with counts and hashes. The
+then the serving container writes), settle in-flight claims, and migrate state with counts and hashes. The
 changes are in what happens at the switch:
 
 1. No Azure plan lease needs breaking: with every tick stopped, the per-plan leases are

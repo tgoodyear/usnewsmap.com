@@ -9,7 +9,7 @@ checks, real-pixel preparation, READY chunks, native audited publication and
 independent-host quorum are unchanged. There is no competing submitter.
 
 `qwen_source.py` runs on the producer host, using its existing private SSH trust
-and preparation CT215. Registration is fsynced and keyed by the exact selector,
+and the batch container. Registration is fsynced and keyed by the exact selector,
 campaign and page cap; retries return the same hash-bound membership without
 reselecting. Each request defaults to at most 10,000 pages; hitting that cap is
 reported, not claimed as complete coverage of a larger newspaper. The manifest
@@ -78,8 +78,8 @@ Deploy `qwen_provenance.py` beside `qwen_submit.py` on the native server, and
 before activating the Temporal source entry. Replace `qwen_feed.py` only at an
 idle boundary; keep its existing service and receipts. Other callers can keep
 using the ordinary inventory/preflight/submit interfaces.
-Deploy `scan_quarantine.py` before the matching `quality_feed.py` in preparation
-CT215 so the helper import is available and new handoffs retain
+Deploy `scan_quarantine.py` before the matching `quality_feed.py` in the batch
+container so the helper import is available and new handoffs retain
 their original-image binding before native audit. Legacy READY chunks still ship,
 but their unverifiable original provenance remains explicit in source progress.
 
@@ -117,11 +117,12 @@ Run the reviewed verifier in a bounded maintenance directory on the preparation
 host, using its existing pinned Pillow/OpenJPEG environment and LAN scan server:
 
 ```sh
-# In a private maintenance directory in preparation CT215 on pve-laptop:
+# In a private maintenance directory in the batch container:
+# <scanfetch-host> is the host name of the scan-fetch container.
 install -m 0644 /path/to/reviewed/qwen_provenance.py /path/to/reviewed/qwen_submit.py .
 /opt/usnm-quality-feed/venv/bin/python qwen_provenance.py \
   verify --input targets.json --output verified.json \
-  --scan-server http://usnm-scanfetch.tjg.fyi:8380
+  --scan-server http://<scanfetch-host>:8380
 ```
 
 Verification checks the retained original against the frozen bytes/SHA256,
@@ -134,8 +135,8 @@ Transfer the reviewed proofs to a native maintenance directory, coordinate with
 the existing publication owner and install under the existing bridge mutex:
 
 ```sh
-# On pve.tjg.fyi, with the proofs already at this explicit container-visible path:
-pct exec 230 -- flock -x -w 120 /run/usnm-boinc-step.lock \
+# On the Proxmox host that holds the BOINC server container (`<onprem-ct>` is its ID), with the proofs already at this explicit container-visible path:
+pct exec <onprem-ct> -- flock -x -w 120 /run/usnm-boinc-step.lock \
   podman exec usnm-boinc-server python3 /project/ops/qwen-feed/qwen_provenance.py \
   install --input /project/ops/qwen-feed/maintenance/source-recovery/verified.json \
   --share /project

@@ -267,7 +267,7 @@ Keep-set scans are copied to Cold container `scans` in `SCAN_ARCHIVE_ACCOUNT` ([
 
 `usnm-ingest ocr-sync` imports OCR output from `ocr-out` into the lake ([12 §12.5 Step 8](../design/12-onprem-ocr-pipeline.md)). On-prem it reads `ocr-out` and writes `curated` as local on-prem directories in the batch container. Runs hold the Cosmos lock `ops/ocr-sync` (holder `usnm-batch-<pid>-<nanos>` on-prem, #1133). Logs carry page ids, paths and reason codes, never text.
 
-**Where it runs (#917).** With `USNM_OCR_SYNC_ONPREM` (prod), in the batch container, CT 215 on its Proxmox host, as the container's Arc identity (`USNM_BATCH_HOST`). Its `usnm-ocr-sync.timer` (home-infra `scripts/lab/batch-ct-ingest.sh`) runs `usnm-ingest ocr-sync --max-runtime-secs 3000` at minute 17 from a commit-pinned released binary, reading `/etc/usnm/ingest.env`, not the stack. After changing any setting below with `scripts/azure/settings.sh` and provisioning, rewrite that file with `scripts/onprem/ingest-env.sh` (shown under seeding). Journal: `journalctl -u usnm-ocr-sync`; metrics go to the environment's Application Insights. Grants (`infra/modules/ocr-sync-runner.bicep`):
+**Where it runs (#917).** With `USNM_OCR_SYNC_ONPREM` (prod), in the batch container on its Proxmox host (`<batch-ct>` in the commands below is its ID), as the container's Arc identity (`USNM_BATCH_HOST`). Its `usnm-ocr-sync.timer` (home-infra `scripts/lab/batch-ct-ingest.sh`) runs `usnm-ingest ocr-sync --max-runtime-secs 3000` at minute 17 from a commit-pinned released binary, reading `/etc/usnm/ingest.env`, not the stack. After changing any setting below with `scripts/azure/settings.sh` and provisioning, rewrite that file with `scripts/onprem/ingest-env.sh` (shown under seeding). Journal: `journalctl -u usnm-ocr-sync`; metrics go to the environment's Application Insights. Grants (`infra/modules/ocr-sync-runner.bicep`):
 
 - lake read/write/create (no delete) on `curated` (under `ocr-local/`), `reference` (`status/ocr-local.json` only) and `ocr-requests`;
 - exchange read/write/create/delete on `ocr-out` and `ocr-quarantine`;
@@ -297,14 +297,14 @@ Each run:
 **The scan gate.** No page goes on `ocr-priority` or `ocr-bulk` unless its scan is held: it must be on the newest list in `ocr-out/fetched/<version>/` (`USNM_OCR_SEED_FETCHED_LIST`, default `USNM_OCR_SEED_MANIFEST`, default the published version). This holds for hit requests, `ocr-enqueue`, `ocr-requeue`, the seeder's new pages and its retries. A page that isn't held still gets its ledger row, so it counts against the window and the daily user cap (a bulk page still times out after 14 days and is retried through the gate), but no message: it is written to `curated/ocr-local/awaiting/<day>/<run>.jsonl` and counted as `skipped.awaiting_scan`. Each `ocr-sync` run then sends the awaiting pages whose scans are now held (user requests first, at most 10,000 a run) and drops those imported, timed out or queued again since. It never sends a page the BOINC controller has settled (its held-pages lists, read through `USNM_OCR_HANDOFF_URL`): that page's row is recorded `not_sent`, and while the lists can't be read nothing is released. A seeded page whose row timed out while it waited isn't sent either: it no longer holds a slot in the bulk window, and the seeder queues it again if it has retries left (pages queued by hand aren't bound by the window and are sent). A seeded page on the pinned frozen page list (`USNM_OCR_SEED_FROZEN`) is never sent, even one parked before the list was pinned: it waits until its row times out, and the seeder never queues it again. While the pinned list can't be verified (missing, or bytes that don't hash to the pin), no seeded page is sent. Pages queued by hand and hit requests aren't bound by the list. Each page goes out under its batch's published version; a page whose batch is no longer published is recorded `not_sent`. A page a release writes a new row for but can't send (the run's deadline, a lost lock, or a failed put ahead of it) keeps that row and waits again; the page whose put failed or timed out may have gone out and is not sent again. Its status has a `scan_gate` block (`released`, `awaiting`, `dropped`, `deferred`, `settled`, `settled_unknown`, `expired`, `unpublished`, `frozen`, `frozen_unknown`). Without a readable list the gate fails closed: nothing is sent and an error is logged. `ocr-enqueue` and `ocr-requeue` read the list through `--out-url` (`USNM_OCR_OUT_URL`) and `--fetched-list` (default `--manifest`); without them every page waits.
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-enqueue -- --pages sn83045462_1890-05-03_ed-1_seq-7,... \
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-enqueue -- --pages sn83045462_1890-05-03_ed-1_seq-7,... \
   --reason bulk --plan pilot-german [--batch nbu_gage] [--dry-run]
 ```
 
 `ocr-requeue` requeues dead letters by cause (`dequeue_count`, `invalid` with kind, `permanent`, `unroutable`), skipping pages queued or imported since, or whose latest dead letter has another cause:
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-requeue -- --cause dequeue_count [--since 2026-10-20] [--dry-run]
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-requeue -- --cause dequeue_count [--since 2026-10-20] [--dry-run]
 ```
 
 `ocr-withdraw` takes a seed plan out of the queue: it records every outstanding bulk page the plan queued as `withdrawn` in the ledger. The seeder then stops counting those pages against the window and does not send them again under that plan; another plan may queue them. It writes only the ledger. Each queue message stays until a claim reads it, finds no outstanding row and deletes it, and until then the seeder leaves those messages out of `queue_ready` (`withdrawn_queued`). With `USNM_OCR_HANDOFF_URL` it reads the controller's held-pages lists, keeps each settled page (`kept.controller_settled`) and stops without writing if the lists cannot be read. Nothing records a page a controller has claimed but not yet settled, so use it only for a plan no controller is claiming (for example a language every plan skips). A plan never sends a page withdrawn from it again, even after another plan queued and withdrew the same page, and a damage-source plan goes through the finished units of a title once more after a page of that title is withdrawn from another plan (one pass per withdrawal, recorded under the plan's `reconsidered/`). A result that arrives later for a withdrawn page is not imported: `ocr-sync` quarantines it as `not_requested`, so withdrawing a claimed page does not keep its result. Run it with `--dry-run` first; it prints the page counts by language:
@@ -351,7 +351,7 @@ Preview with `ocr-seed --dry-run` first; the report's `fetched` block has `selec
 `ocr-seed` runs seeding alone; flags override settings and `--dry-run` prints the JSON plan. For a pilot, preview then set:
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-seed -- --dry-run --seed-plan pilot-deu --seed-pilot \
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-seed -- --dry-run --seed-plan pilot-deu --seed-pilot \
   --seed-languages deu --seed-years 1850-1919 --seed-max-pages 3000 --bulk-window 1000
 scripts/azure/settings.sh --env prod --key USNM_OCR_SEED_PLAN --value pilot-deu
 scripts/azure/settings.sh --env prod --key USNM_OCR_SEED_PILOT --value true
@@ -376,7 +376,7 @@ Install the file only when every line `diff` shows is one you mean to change: th
 **Quarantine.** Rejects stay 30 days as `rejects/<run>/<source path>` (dead letters `rejects/<run>/deadletter/<message id>.txt`) with a `.reason.json` (reason, source, ETag, size, creation time; never content; oversized sources get only the record). Read them with an operator's own sign-in from an allowed IP (the firewall allows the node IPs and the subnet). After a fix, put one reason's rejects back where they came from; the same run checks them again:
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --from-quarantine --reason not_requested
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --from-quarantine --reason not_requested
 ```
 
 Reason codes: `name`, `part_too_large`, `part_unreadable`, `rows`, `issue_mismatch`, `alto_missing`, `alto_too_large` (checks 1 and 2); `not_requested`, `batch_mismatch`, `reason_mismatch` (3); `text_null`, `text_too_large`, `text_control`, `text_mismatch` (4); `engine`, `engine_tag` (an `ocr_engine` with `image=local`, or not printable), `reason`, `batch_unpublished`, `title_unknown`, `title_japanese`, `image_url`, `engine_language` (a `usnm-xiaomi` row for a language `ocr/engines/xiaomi-languages.toml` does not list, which is every language until it does) (5); `alto_*` from the ALTO reader (6); `deadletter_*` for dead letters.
@@ -384,7 +384,7 @@ Reason codes: `name`, `part_too_large`, `part_unreadable`, `rows`, `issue_mismat
 **Gain estimate.** `ocr-sync --report` applies rule v1 (Step 9) to stored scores without importing and writes `curated/ocr-local/report/<run>.json` (considered, replaced, reasons LoC's text stays, by language and engine):
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --report
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --report
 ```
 
 **Alerts** (with alert emails). `USNM_OCR_SYNC_ALERTS` (on in prod with `USNM_OCR_SYNC_ONPREM`; #1139) deploys three log alerts on the environment's workspace from the run's Application Insights metrics (`infra/modules/ocr-sync-alerts.bicep`), so the batch container needs no agent. Each costs $0.50 a month, and each email's `Detail` gives the relevant time or day:

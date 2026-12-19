@@ -9,12 +9,12 @@ Status, 18 December 2026: since the Azure exit on 19 November 2026 (#1367), prod
 This is the route for one page (#469) when the scan cache, the services that reserve and
 publish work (Cosmos, the lake, `ocr-out`) and the BOINC server share no filesystem. One
 blob container, `boinc-handoff`, sits between them. Nothing reads `/tank/ocr` except the scan
-fetcher, and nothing asks LoC for a page again: the scan fetcher (CT 211) stays the only LoC
+fetcher, and nothing asks LoC for a page again: the scan-fetch container stays the only LoC
 fetcher, and volunteers download the page from our project server.
 
 | Who                                                                 | Runs                                                                                                                               | Reads                                                                 | Writes                                                                   |
 | ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Scan fetcher, CT 211 (Arc identity)                                 | `scripts/ocr-node/push-boinc-scan.sh` (az only)                                                                                    | `/tank/ocr/scans`, `/tank/ocr/manifests`                              | `scans/`, `manifests/`                                                   |
+| Scan-fetch container (Arc identity)                                 | `scripts/ocr-node/push-boinc-scan.sh` (az only)                                                                                    | `/tank/ocr/scans`, `/tank/ocr/manifests`                              | `scans/`, `manifests/`                                                   |
 | Hand-off steps (on-prem since 6 Nov 2026; until then the Azure job) | `handoff-job.sh`: `export`, later `collect --trust`; `claim` and `release` for [queue-fed work](batch-scheduler.md#queue-fed-work) | `scans/`, `manifests/`, `spool/`, `gold/`, `claims/`, the work queues | `dispatch/`, `claims/`, Cosmos lease, ledger, `ocr-out`, the work queues |
 | BOINC bridge step, on-prem host (`usnm-boinc-step`)                 | `submit-remote`, later `spool-out`                                                                                                 | `dispatch/jobs/<id>/`                                                 | `spool/<id>/`, `gold/trust.json`                                         |
 
@@ -88,7 +88,7 @@ archive's firewall) `scan-archive.bicep`'s.
 
 ### Runbook
 
-On CT 211, signed in with `az login --identity --allow-no-subscriptions`:
+On the scan-fetch container, signed in with `az login --identity --allow-no-subscriptions`:
 
 ```sh
 scripts/ocr-node/push-boinc-scan.sh --account stusnmoffapzy \
@@ -167,12 +167,13 @@ Set up once, from the operator's machine and the Proxmox host, after the BOINC s
 deployed (with `"server": "azure"`, the workspace grant needs `usnm-boinc-log-<env>` to exist):
 
 ```sh
-# On pve-big: the agent, locked down before it connects (no extensions, no
+# <scanfetch-ct> is the scan-fetch container's ID.
+# On the storage host: the agent, locked down before it connects (no extensions, no
 # machine configuration, no incoming connections), and az.
-pct exec 211 -- bash -c 'curl -fsSL -o /root/arc.sh https://aka.ms/azcmagent && bash /root/arc.sh'
-pct exec 211 -- azcmagent config set extensions.enabled false
-pct exec 211 -- azcmagent config set guestconfiguration.enabled false
-pct exec 211 -- azcmagent config set incomingconnections.enabled false
+pct exec <scanfetch-ct> -- bash -c 'curl -fsSL -o /root/arc.sh https://aka.ms/azcmagent && bash /root/arc.sh'
+pct exec <scanfetch-ct> -- azcmagent config set extensions.enabled false
+pct exec <scanfetch-ct> -- azcmagent config set guestconfiguration.enabled false
+pct exec <scanfetch-ct> -- azcmagent config set incomingconnections.enabled false
 # Connect with a short-lived ARM token in a root-only file (never on a command line),
 # --resource-group <the environment's group> --resource-name usnm-ocr-node5-arcs-prod
 # --tags environment=prod,project=usnewsmap,role=boinc-handoff --config <file>.
@@ -264,10 +265,10 @@ pages in `/var/lib/usnm-quality-jpeg-cache/done-l-q75-r2.txt`. The exchange acco
 pages 30 days after they are written (`expire-boinc-handoff-quality-jpeg`, #915), so a wave
 must bundle a page within 30 days of its conversion or the runner converts the master again. `usnm-quality-jpeg-cache.service`
 runs it under a dynamic user in the `himds` group, for the Arc token. It runs at low CPU
-and I/O priority, so the prefetcher and the scan server go first. CT 211 has 6 cores and
+and I/O priority, so the prefetcher and the scan server go first. The scan-fetch container has 6 cores and
 8 GiB for it (`WORKERS=6`), from 19 October 2026: with 2 cores it converted about 1.1
 pages a second, slower than the runner used pages, and with 6 about 2.9. This keeps the
-work on pve-big rather than adding vCPUs to the runner's job.
+work on the storage host rather than adding vCPUs to the runner's job.
 
 The Pillow 13 upgrade uses recipe `l-q75-r2` and a recipe-specific completion
 ledger so it neither reads Pillow 11's `l-q75-r1` blobs nor skips pages listed
@@ -282,17 +283,17 @@ extract into a fresh directory, not over the old Pillow installation.
 ```sh
 # On the operator's machine: the page list from the wave's manifest. --start-after s=k
 # starts shard s after its batch k (0-based; the batch its status file names now), so the
-# cache stays ahead of the runner. Copy the list, the script and the unit into CT 211's
+# cache stays ahead of the runner. Copy the list, the script and the unit into the scan-fetch container's
 # /root (pct push).
 # damage.txt: az storage blob list on the lake's curated container, --prefix audit/damage/v2/.
-# keep-files.txt: in CT 211, cd /tank/ocr/scans && find keep -type f (all formats: JPEG-only
+# keep-files.txt: in the scan-fetch container, cd /tank/ocr/scans && find keep -type f (all formats: JPEG-only
 # batches still take their turn in the rotation; only JPEG2000 pages are listed).
 scripts/ocr-node/quality-jpeg-list.py --manifest wave9_manifest.parquet --out pages.txt \
   --damage-index damage.txt --keep-files keep-files.txt \
   --current 0=dlc_friendship_ver03,1=dlc_eject_ver01,...
 # For later lists, add --done done-l-q75-r2.txt once that r2 ledger exists.
 # The first r2 list must not use an r1 ledger or a nonexistent r2 ledger.
-# In CT 211, as root: the pinned Pillow wheel, as the bridge image installs it.
+# In the scan-fetch container, as root: the pinned Pillow wheel, as the bridge image installs it.
 d=/usr/local/lib/usnm-quality-jpeg-cache
 mkdir -p "$d/py" && cd "$d"
 curl -fsSLo pillow.whl https://files.pythonhosted.org/packages/36/46/f509b74787f40ce0627501089d630b2c741b63b244c1f40b640b3b01e181/pillow-13.0.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
@@ -312,22 +313,22 @@ three things. The first is its Arc machine identity in the on-prem hosts' group,
 `usnm-onprem-grp-<env>` (`USNM_ONPREM_GROUP`, `scripts/ocr-node/group.sh --kind onprem`),
 which has the hand-off writer role (list, read, create; no delete). Not the OCR nodes'
 group: its member count sets the nodes' LoC pacing. The second is the host on the scan server's `--allow`
-(`USNM_SCANSERVE_ALLOW` in CT 211's `/etc/usnm/scanserve.env`, then restart
+(`USNM_SCANSERVE_ALLOW` in the scan-fetch container's `/etc/usnm/scanserve.env`, then restart
 `usnm-scanserve`). The third is its own share of the list: split the pages that remain
 alternately, so the two hosts never convert the same page and both stay just ahead of
 the runner. Install the Pillow 13.0.0 wheel for the host's Python, as above (cp313:
 `pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl`, sha256
 `5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582`). Before starting it,
-check that a few of its JPEGs match CT 211's byte for byte (`--what-if` prints the size;
+check that a few of its JPEGs match the scan-fetch container's byte for byte (`--what-if` prints the size;
 compare the sha256 of pages both convert).
 
 ```sh
-# Stop CT 211's converter first: it loads its whole list at start, so a split taken while
+# Stop the scan-fetch container's converter first: it loads its whole list at start, so a split taken while
 # it runs would leave pages queued on both hosts.
-pct exec 211 -- systemctl stop usnm-quality-jpeg-cache
-# On the operator's machine: what CT 211 hasn't done, split alternately.
+pct exec <scanfetch-ct> -- systemctl stop usnm-quality-jpeg-cache
+# On the operator's machine: what the scan-fetch container hasn't done, split alternately.
 grep -vxFf <(cut -f1 done-l-q75-r2.txt) pages.txt > left.txt
-awk 'NR % 2 == 1' left.txt > pages-ct211.txt
+awk 'NR % 2 == 1' left.txt > pages-scanfetch.txt
 awk 'NR % 2 == 0' left.txt > pages-remote.txt
 az ad group member add --group <USNM_ONPREM_GROUP> --member-id <host's Arc principal id>
 # Install each half as its host's LIST (/usr/local/lib/usnm-quality-jpeg-cache/pages.txt),
