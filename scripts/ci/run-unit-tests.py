@@ -85,6 +85,14 @@ def shard_files(files, index, count):
     return sorted(shards[index])
 
 
+def kill_group(proc):
+    """Kill the module's process group; it may already be gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def run_module(rel, timeout):
     """Run one test file; return (exit code, its output, whether it timed out).
 
@@ -93,16 +101,26 @@ def run_module(rel, timeout):
     the job's own timeout, and a timeout here could not have ended the wait either. The module
     gets its own process group, which is killed on a timeout.
     """
-    with tempfile.TemporaryFile("w+", errors="replace") as output:
-        proc = subprocess.Popen([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT,
-                                stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "output")
+        # Append mode, and a separate handle to read with: a child that outlives the module
+        # shares the writing handle, and could otherwise move the reader or write over output.
+        with open(path, "ab") as output:
+            proc = subprocess.Popen([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT,
+                                    stdout=output, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
         try:
             code, timed_out = proc.wait(timeout=timeout), False
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            kill_group(proc)
             code, timed_out = proc.wait(), True
-        output.seek(0)
-        return code, output.read(), timed_out
+        except BaseException:
+            # Its own session keeps the terminal's Ctrl-C from the module, so end it here.
+            kill_group(proc)
+            proc.wait()
+            raise
+        with open(path, errors="replace") as captured:
+            return code, captured.read(), timed_out
 
 
 def main(argv=None):
