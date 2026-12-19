@@ -15,8 +15,9 @@ jobs/ (durable recovery state: archive_history.py moves those, nothing deletes t
 every scan, staged or not.
 
   handoff_retention.py prune-bundles --root DIR --journal FILE --confirmed FILE
-      [--min-age-hours H] [--max-confirmed-age-hours H] [--commit SHA] [--delete]
-      [--max-bundles N] [--max-bytes N]
+      --kept-root DIR [--kept-root DIR ...] [--min-age-hours H]
+      [--max-confirmed-age-hours H] [--commit SHA] [--delete] [--max-bundles N]
+      [--max-bytes N] [--kept-read-secs S] [--stall-secs S]
 
 A bundle's `pages` goes only when:
   - the bundle's directory is a real directory named by a sha256, and `pages` in it is a
@@ -25,22 +26,46 @@ A bundle's `pages` goes only when:
   - no job journal under <root>/jobs names the bundle (`bundle`) in a stage before
     `submitted`: a `prepared`, `reserved` or `submitting` member is still being submitted.
     A bundle no journal names, because archive_history.py moved them, qualifies;
-  - every scan in it has another copy. The BOINC host cannot see /tank/ocr (and must not read
-    it), so scan_confirm.py runs on the storage host and writes --confirmed: the sha256 of
-    each scan it found under keep/ or buffer/ of /tank/ocr/scans or /cold/ocr-scans, matched to
-    the fetcher's index-full.jsonl, with the file's size and sidecar digest. Here the bundle's
-    ocr_bundle.json is read, `pages` is cut by it and each slice's sha256 must equal the
-    manifest's and be in --confirmed. A bundle with a scan not confirmed, a `pages` that does
-    not match its manifest, or no manifest is kept and, with --delete, journalled once as
-    "kept: no other copy" (or the reason). A --confirmed file that is missing, malformed or
-    older than --max-confirmed-age-hours (default 24) stops the run before anything is deleted.
+  - every scan in it is on the confirmation list. scan_confirm.py runs on the storage host
+    and writes --confirmed: the sha256 of each scan it found under keep/ or buffer/ of
+    /tank/ocr/scans or /cold/ocr-scans, matched to the fetcher's index-full.jsonl, with the
+    file's size and sidecar digest. Here the bundle's ocr_bundle.json is read, `pages` is cut
+    by it and each slice's sha256 must equal the manifest's and be in --confirmed. A bundle
+    with a scan not confirmed, a `pages` that does not match its manifest, or no manifest is
+    kept and, with --delete, journalled once as "kept: no other copy" (or the reason). A
+    --confirmed file that is missing, malformed or older than --max-confirmed-age-hours
+    (default 24) stops the run before anything is deleted. This is a cheap first test, and
+    not the proof;
+  - every scan in it is read, now, from the kept store (--kept-root: a directory holding
+    keep/ and buffer/, as for prune-job-pages below, whose invariant this step shares: it
+    never deletes a scan, only a copy of one, and no option overrides that). For each scan
+    the manifest names, the kept copy at <kept root>/{keep,buffer}/<batch>/<lccn>/<date>/
+    <edition>/<sequence>.{jp2,jpg} is opened and read, the scan's slice of `pages` is read
+    again, and both sha256 values must equal the manifest's. A kept copy that is missing,
+    unreadable, not a regular file, of another size, that resolves to a path inside --root
+    or into the scan staging tree, or that is the same inode as `pages` is not a second
+    copy. One scan without such a copy keeps the whole `pages`, counted and, with --delete,
+    journalled once as "kept: no confirmed primary" with the digests that were not proven.
+    The dry run makes the same reads. So the step needs the kept store readable where it
+    runs: without --kept-root, or with one that holds neither keep/ nor buffer/ (a store
+    that is not mounted), that cannot be resolved or that is the staging tree, the run ends
+    with an error before anything is read or deleted.
+The reads of `pages` slices and of the kept store are made by the `kept-digest` child under
+--kept-read-secs (default 60) a scan. When one takes longer the run stops with that bundle and
+every later one in place, prints its summary with `stopped` set to "kept store did not answer",
+and exits 1. When an unlink fails for any reason, a `pages` that has gone included, the run
+journals "unlink failed", prints its summary of the bundles that went before with `stopped`
+set to "unlink failed", and exits 1. With --delete a watchdog kills a run that has not moved
+on to the next scan or bundle for --stall-secs (default 300, more than --kept-read-secs): no
+summary is printed and the journal lists what went. A bound is tested before a bundle's kept
+copies are read. The summary's `checked` counts the bundles whose kept copies were read.
 The journals are all read first; a job directory that is not a directory, or whose record.json
 is missing, unreadable or not a job record (an object with a stage), stops the run before anything is deleted. Only a job directory that has
 vanished (the archive moved it) is skipped. Without --delete it changes nothing and reports what it would free. With --delete
 it appends a journal line before each unlink and another after it, both fsynced, with the
 --commit the run came from. --max-bundles (default 5000) and --max-bytes (default 200 GB)
 bound a run; a file that would pass --max-bytes ends the run before it is touched. Run it as
-root on the BOINC host: the files are root's 0600.
+root on the BOINC host, with the kept store mounted there read-only: the files are root's 0600.
 
   handoff_retention.py prune-job-pages --root DIR --dispatch-jobs DIR --archive DIR
       --kept-root DIR [--kept-root DIR ...] --confirmed FILE --journal FILE
@@ -216,38 +241,39 @@ def load_confirmed(path, max_age, now):
 
 
 def bundle_scans(directory, pages_path, size):
-    """The manifest's scan digests for a bundle, after checking `pages` is what it describes.
+    """The manifest's scans for a bundle, each (sha256, bytes, offset, job), after checking
+    `pages` is what it describes.
 
-    Returns (digests, None), or (None, why not): no readable manifest, or `pages` not the
+    Returns (scans, None), or (None, why not): no readable manifest, or `pages` not the
     manifest's scans end to end.
     """
     try:
         with open(os.path.join(directory, "ocr_bundle.json")) as f:
             manifest = json.load(f)
-        scans = [(p["job"]["scan"]["sha256"], p["job"]["scan"]["bytes"], p["offset"])
+        scans = [(p["job"]["scan"]["sha256"], p["job"]["scan"]["bytes"], p["offset"], p["job"])
                  for p in manifest["pages"]]
     except (OSError, ValueError, KeyError, TypeError):
         return None, "no readable ocr_bundle.json to name its scans"
     if not scans or not all(isinstance(s, str) and BUNDLE_ID.fullmatch(s) and isinstance(n, int)
-                            and isinstance(o, int) for s, n, o in scans):
+                            and isinstance(o, int) and isinstance(job, dict) for s, n, o, job in scans):
         return None, "ocr_bundle.json does not name its scans"
     # The manifest must account for every byte of `pages` exactly once: lengths above zero,
     # each scan starting where the last ended (the bundle contract's layout), so no byte of
     # `pages` goes unhashed and unconfirmed.
     expected = 0
-    for _, n, offset in scans:
+    for _, n, offset, _ in scans:
         if n <= 0 or offset != expected:
             return None, "ocr_bundle.json does not lay its scans out end to end"
         expected += n
     if expected != size:
         return None, "pages is not the size its manifest gives"
     with open(pages_path, "rb") as f:
-        for sha, n, offset in scans:
+        for sha, n, offset, _ in scans:
             f.seek(offset)
             data = f.read(n)
             if len(data) != n or hashlib.sha256(data).hexdigest() != sha:
                 return None, "pages differs from its manifest's scans"
-    return {sha for sha, _, _ in scans}, None
+    return scans, None
 
 
 def candidates(root, min_age, now):
@@ -297,59 +323,107 @@ def journalled_keeps(path):
     return seen
 
 
+def bundle_unproven(a, path, size, entries, alive):
+    """The digests of the bundle's scans that have no kept-store primary, read now: for each
+    scan the manifest names, its slice of `pages` and a kept copy must both hash to the
+    manifest's digest, and the kept copy must be a file this step cannot remove. Nothing
+    recorded is trusted here. Every digest is returned when `pages` is no longer the file that
+    was examined."""
+    digests = [sha for sha, _, _, _ in entries]
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return digests
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != size:
+        return digests
+    unproven = []
+    for sha, n, offset, job in entries:
+        alive()
+        kept = list(kept_paths({"job": job}, a.kept_root))
+        page, copies = scan_digests(a, path, kept, n, own=[a.root], offset=offset) if kept else (None, [])
+        # The same inode as `pages` is not a second copy, whatever path led to it.
+        if page != {"dev": st.st_dev, "ino": st.st_ino, "bytes": n, "sha256": sha} or not any(
+                copy.get("sha256") == sha and copy.get("bytes") == n
+                and (copy.get("dev"), copy.get("ino")) != (st.st_dev, st.st_ino) for copy in copies):
+            unproven.append(sha)
+    return unproven
+
+
 def prune_bundles(a):
     now = time.time()
-    totals = {"bundles": 0, "bytes": 0, "kept": {}, "stopped": None}
+    totals = {"bundles": 0, "bytes": 0, "kept": {}, "stopped": None, "checked": 0}
     confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
-    seen = journalled_keeps(a.journal) if a.delete else set()
-    journal = open(a.journal, "a") if a.delete else None
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-    try:
+    with contextlib.ExitStack() as stack:
+        journal, seen = None, set()
+        alive = time.time  # nothing watches a dry run
+        if a.delete:
+            alive = stack.enter_context(watched(a.stall_secs, "prune-bundles"))
+            seen = journalled_keeps(a.journal)
+            journal = stack.enter_context(open(a.journal, "a"))
+            alive()
+
+        def keep_once(bundle, size, action, **more):
+            if journal and (bundle, action) not in seen:
+                journal_line(journal, dict({"time": stamp, "commit": a.commit, "bundle": bundle,
+                                            "file": PAGES, "bytes": size, "action": action}, **more))
+                seen.add((bundle, action))
+
         for bundle, path, size, why in candidates(a.root, a.min_age_hours * 3600, now):
+            alive()
+            entries = None
             if not why:
-                # The last check, so only a bundle otherwise ready to go reads its pages.
-                scans, why = bundle_scans(os.path.dirname(path), path, size)
-                if scans is not None:
+                # After the cheap checks, so only a bundle otherwise ready to go reads its pages.
+                entries, why = bundle_scans(os.path.dirname(path), path, size)
+                if entries is not None:
+                    scans = {sha for sha, _, _, _ in entries}
                     have = scans & confirmed
                     if have != scans:
-                        action = "kept: no other copy"
                         why = "no other copy of a scan"
-                        if journal and (bundle, action) not in seen:
-                            journal_line(journal, {
-                                "time": stamp, "commit": a.commit, "bundle": bundle,
-                                "file": PAGES, "bytes": size, "action": action,
-                                "scans": len(scans), "unconfirmed": len(scans - have),
-                                "unconfirmed_sha256": sorted(scans - have)})
-                            seen.add((bundle, action))
-                elif journal and (bundle, "kept: " + why) not in seen:
-                    journal_line(journal, {"time": stamp, "commit": a.commit, "bundle": bundle,
-                                           "file": PAGES, "bytes": size, "action": "kept: " + why})
-                    seen.add((bundle, "kept: " + why))
+                        keep_once(bundle, size, "kept: no other copy", scans=len(scans),
+                                  unconfirmed=len(scans - have), unconfirmed_sha256=sorted(scans - have))
+                else:
+                    keep_once(bundle, size, "kept: " + why)
             if why:
                 totals["kept"][why] = totals["kept"].get(why, 0) + 1
                 continue
+            # Before the kept store is read: a bundle past the bound costs no read.
             if totals["bundles"] >= a.max_bundles or totals["bytes"] + size > a.max_bytes:
                 totals["stopped"] = "bound reached"
                 break
+            totals["checked"] += 1
+            # Last, and at delete time: the only test that reads the kept copies.
+            try:
+                unproven = bundle_unproven(a, path, size, entries, alive)
+            except KeptStoreSilent:
+                # This bundle's pages stay, and so do every later one's.
+                totals["stopped"] = "kept store did not answer"
+                break
+            if unproven:
+                keep_once(bundle, size, NO_PRIMARY, scans=len(entries), unproven=len(unproven),
+                          unproven_sha256=sorted(set(unproven)))
+                totals["kept"][NO_PRIMARY] = totals["kept"].get(NO_PRIMARY, 0) + 1
+                continue
             record = {"time": stamp, "commit": a.commit, "bundle": bundle, "file": PAGES,
                       "bytes": size}
             if a.delete:
                 journal_line(journal, dict(record, action="deleting"))
                 try:
                     os.unlink(path)
-                except FileNotFoundError:
-                    pass
+                except OSError as e:
+                    # This bundle was not freed and is counted nowhere. The ones freed before
+                    # it are: the run ends here with its summary.
+                    journal_line(journal, dict(record, action="unlink failed", error=str(e)))
+                    totals["stopped"] = "unlink failed"
+                    break
                 journal_line(journal, dict(record, action="deleted"))
             totals["bundles"] += 1
             totals["bytes"] += size
-    finally:
-        if journal:
-            journal.close()
     summary = {"time": stamp, "step": "prune-bundles", "deleted": bool(a.delete),
                "bundles": totals["bundles"], "gib": round(totals["bytes"] / 2**30, 2),
-               "kept": totals["kept"], "stopped": totals["stopped"]}
+               "kept": totals["kept"], "stopped": totals["stopped"], "checked": totals["checked"]}
     print(json.dumps(summary, sort_keys=True))
-    return 0
+    return 1 if totals["stopped"] in STOPPED_FAILURES else 0
 
 
 # --- prune-job-pages -------------------------------------------------------------------------
@@ -364,6 +438,8 @@ KEPT_SETS = ("keep", "buffer")
 DEFAULT_STEP_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lock")
 LOCK_RETRY_SECS = 5
 NO_PRIMARY = "kept: no confirmed primary"
+# A run that stops for one of these exits 1.
+STOPPED_FAILURES = ("kept store did not answer", "unlink failed")
 LIVE = "live"
 CURSOR = re.compile(r"(live|[0-9]{4})/([0-9a-f]{64})")
 
@@ -672,6 +748,19 @@ def file_sha256(fd):
         digest.update(block)
 
 
+def slice_sha256(fd, offset, size):
+    """(bytes read, their sha256) for up to `size` bytes of the file from `offset`."""
+    os.lseek(fd, offset, os.SEEK_SET)
+    digest, left = hashlib.sha256(), size
+    while left:
+        block = os.read(fd, min(left, 1 << 20))
+        if not block:
+            break
+        digest.update(block)
+        left -= len(block)
+    return size - left, digest.hexdigest()
+
+
 def inside(path, directory):
     return os.path.commonpath([path, directory]) == directory
 
@@ -703,15 +792,18 @@ class KeptStoreSilent(Exception):
 KEPT_READER = [sys.executable, "-I", os.path.abspath(__file__), "kept-digest"]
 
 
-def scan_digests(a, page, candidates, size):
+def scan_digests(a, page, candidates, size, own=None, offset=None):
     """What `kept-digest` finds at the page and at the candidate paths: (the page, the kept
-    copies). Both scans are read, and every look at the kept store is made (resolving the path,
+    copies). With `offset` the scan is the `size` bytes of the page file from there (a bundle's
+    `pages`). `own` names the trees a kept copy must be outside (default: --root and --archive). Both scans are read, and every look at the kept store is made (resolving the path,
     opening and reading the file), in a child process with a time limit: an archive or a kept
     store that stops answering must not hold this run, and so the bridge's locks, open. The
     child does not inherit the lock files."""
     argv = KEPT_READER + ["--bytes", str(size), "--page", page]
-    for own in (a.root, a.archive):
-        argv += ["--own", own]
+    if offset is not None:
+        argv += ["--offset", str(offset)]
+    for mine in (a.root, a.archive) if own is None else own:
+        argv += ["--own", mine]
     for candidate in candidates:
         argv += ["--candidate", candidate]
     child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -738,14 +830,18 @@ def scan_digests(a, page, candidates, size):
 def kept_digest(a):
     """The child of `scan_digests`: one line with the device, inode, size and sha256 of the page
     (null when it is not a regular file that can be read) and of each candidate that is a
-    regular file of the wanted size outside --own and the staging tree."""
+    regular file of the wanted size outside --own and the staging tree. With --offset the page
+    is --bytes of the file from there, and `bytes` is how many of them could be read."""
     page = None
     try:
         fd = os.open(a.page, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode):
+            if stat.S_ISREG(st.st_mode) and a.offset is None:
                 page = {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size, "sha256": file_sha256(fd)}
+            elif stat.S_ISREG(st.st_mode):
+                count, sha = slice_sha256(fd, a.offset, a.bytes)
+                page = {"dev": st.st_dev, "ino": st.st_ino, "bytes": count, "sha256": sha}
         finally:
             os.close(fd)
     except OSError:
@@ -782,13 +878,13 @@ def kept_digest(a):
 # locks are released with it.
 WATCHDOG = [sys.executable, "-I", "-c", """
 import os, select, signal, sys
-pid, secs = int(sys.argv[1]), float(sys.argv[2])
+pid, secs, step, held = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
 while select.select([0], [], [], secs)[0]:
     if not os.read(0, 4096):
         sys.exit(0)
 os.kill(pid, signal.SIGKILL)  # first: a message that cannot be written must not stop this
 try:
-    sys.stderr.write("error: prune-job-pages did nothing for %g s while it held the locks: ended\\n" % secs)
+    sys.stderr.write("error: %s did nothing for %g s%s: ended\\n" % (step, secs, held))
     sys.stderr.flush()
 except Exception:
     pass
@@ -797,11 +893,11 @@ os._exit(1)
 
 
 @contextlib.contextmanager
-def watched(secs):
+def watched(secs, step, held=""):
     """Yields the call that tells the watchdog the run is alive. The run reads the hand-off
-    root and the archive while it holds the bridge's locks, and a read on a mount that stops
-    answering has no time limit of its own."""
-    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs)], stdin=subprocess.PIPE, close_fds=True)
+    root and, for prune-job-pages, the archive while it holds the bridge's locks, and a read
+    on a mount that stops answering has no time limit of its own."""
+    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs), step, held], stdin=subprocess.PIPE, close_fds=True)
     try:
         yield lambda: os.write(dog.stdin.fileno(), b".")
     finally:
@@ -823,7 +919,7 @@ def prune_job_pages(a):
             # Before the locks: read every batch's receipt, manifest and plan once.
             unfinished_batch_jobs(a.archive)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
-            alive = stack.enter_context(watched(a.stall_secs))
+            alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks"))
             check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
             alive()
@@ -899,7 +995,32 @@ def prune_job_pages(a):
                # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
                "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
-    return 1 if totals["stopped"] in ("kept store did not answer", "unlink failed") else 0
+    return 1 if totals["stopped"] in STOPPED_FAILURES else 0
+
+
+def check_kept_roots(a):
+    """Ends the run unless every --kept-root is a kept store that is there: one that is not
+    mounted holds neither directory, and the staging tree is pruned."""
+    for path in a.kept_root:
+        if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
+            sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/: is it mounted? "
+                     "nothing deleted")
+        try:
+            real = os.path.realpath(path, strict=True)
+        except OSError as e:
+            sys.exit(f"error: --kept-root {path} cannot be resolved ({e}); nothing deleted")
+        if staged(real):
+            sys.exit(f"error: --kept-root {path} is the scan staging tree, which is pruned: "
+                     "name the kept store")
+
+
+def check_numbers(a, more):
+    for option, value in more + [("--kept-read-secs", a.kept_read_secs), ("--stall-secs", a.stall_secs),
+                                 ("--max-confirmed-age-hours", a.max_confirmed_age_hours)]:
+        if not math.isfinite(value) or value < 0:
+            sys.exit(f"error: {option} takes a finite number, not {value}")
+    if not 0 < a.kept_read_secs < a.stall_secs:
+        sys.exit("error: --kept-read-secs is more than 0 and less than --stall-secs")
 
 
 def main(argv=None):
@@ -916,6 +1037,13 @@ def main(argv=None):
     pb.add_argument("--delete", action="store_true")
     pb.add_argument("--max-bundles", type=int, default=5000)
     pb.add_argument("--max-bytes", type=int, default=200 * 10**9)
+    # Not required by the parser, so that a run without it ends with the message below.
+    pb.add_argument("--kept-root", action="append", default=[],
+                    help="a kept-store directory holding keep/ and buffer/ (repeat for each); needed")
+    pb.add_argument("--kept-read-secs", type=float, default=60.0,
+                    help="end the run when the kept store takes longer than this over one scan")
+    pb.add_argument("--stall-secs", type=float, default=300.0,
+                    help="with --delete, kill the run when it does not move on for this long")
     pj = sub.add_parser("prune-job-pages")
     pj.add_argument("--root", required=True, help="the hand-off root: holds jobs/ and .lock")
     pj.add_argument("--dispatch-jobs", required=True,
@@ -949,8 +1077,9 @@ def main(argv=None):
     pj.add_argument("--max-examined", type=int, default=50000,
                     help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
-    kd = sub.add_parser("kept-digest", help="internal: prune-job-pages runs it to read the kept store")
+    kd = sub.add_parser("kept-digest", help="internal: the prune steps run it to read the kept store")
     kd.add_argument("--bytes", type=int, required=True)
+    kd.add_argument("--offset", type=int)
     kd.add_argument("--page", required=True)
     kd.add_argument("--own", action="append", default=[])
     kd.add_argument("--candidate", action="append", default=[])
@@ -966,25 +1095,10 @@ def main(argv=None):
         # Not mounted, a dispatch archive's records would read as absent, and a live record of a
         # later dispatch could stand in for a held or unpublished one archived there.
         check_archives(a)
-        for path in a.kept_root:
-            if not any(os.path.isdir(os.path.join(path, set_)) for set_ in KEPT_SETS):
-                sys.exit(f"error: --kept-root {path} holds neither keep/ nor buffer/")
-            try:
-                real = os.path.realpath(path, strict=True)
-            except OSError as e:
-                sys.exit(f"error: --kept-root {path} cannot be resolved ({e})")
-            if staged(real):
-                sys.exit(f"error: --kept-root {path} is the scan staging tree, which is pruned: "
-                         "name the kept store")
+        check_kept_roots(a)
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
-        for option, value in (("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
-                              ("--kept-read-secs", a.kept_read_secs), ("--stall-secs", a.stall_secs),
-                              ("--max-confirmed-age-hours", a.max_confirmed_age_hours)):
-            if not math.isfinite(value) or value < 0:
-                sys.exit(f"error: {option} takes a finite number, not {value}")
-        if not 0 < a.kept_read_secs < a.stall_secs:
-            sys.exit("error: --kept-read-secs is more than 0 and less than --stall-secs")
+        check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins)])
         if not a.min_age_days >= 5:
             sys.exit("error: --min-age-days is at least 5 (a spot-check replay can be made up to "
                      "96 hours after its page is published)")
@@ -992,8 +1106,14 @@ def main(argv=None):
     if os.path.islink(a.root) or not os.path.isdir(os.path.join(a.root, "jobs")) \
             or not os.path.isdir(os.path.join(a.root, "bundles")):
         sys.exit(f"error: {a.root} is not a hand-off root (a real directory with jobs/ and bundles/)")
+    check_numbers(a, [("--min-age-hours", a.min_age_hours)])
     if a.min_age_hours < 0.5:
         sys.exit("error: --min-age-hours is at least 0.5")
+    if not a.kept_root:
+        sys.exit("error: prune-bundles needs --kept-root, the kept store (a directory holding keep/ "
+                 "and buffer/), mounted where this runs: a bundle's pages go only when each scan "
+                 "is read there and matches. nothing read or deleted")
+    check_kept_roots(a)
     return prune_bundles(a)
 
 

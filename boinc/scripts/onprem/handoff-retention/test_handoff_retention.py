@@ -32,17 +32,31 @@ class Root:
         self.confirmed_path = Path(base) / "confirmed.txt"
         # The digests of scans the storage host has confirmed another copy of.
         self.confirmed = set()
+        # The kept store, as scan_confirm.py reads it.
+        self.kept = Path(base) / "kept"
+        (self.kept / "keep").mkdir(parents=True)
+        self.code = None
 
-    def bundle(self, n, pages=b"scans", age=OLD, scans=None, confirm=True):
-        """A bundle holding `scans` (default: one scan, `pages`) back to back, with a manifest."""
+    def kept_path(self, n, i=0, set_="keep", ext="jp2"):
+        """Where the kept store holds scan `i` of bundle `n`."""
+        return self.kept / set_ / "b_one" / "sn1" / "1890-01-01" / "1" / f"{n * 100 + i}.{ext}"
+
+    def bundle(self, n, pages=b"scans", age=OLD, scans=None, confirm=True, kept=True):
+        """A bundle holding `scans` (default: one scan, `pages`) back to back, with a manifest,
+        and (with `kept`) each scan in the kept store."""
         scans = scans or [pages]
         bid = f"{n:064x}"
         d = self.root / "bundles" / bid
         d.mkdir()
         entries, offset = [], 0
-        for scan in scans:
+        for i, scan in enumerate(scans):
             sha = hashlib.sha256(scan).hexdigest()
-            entries.append({"job": {"scan": {"sha256": sha, "bytes": len(scan)}}, "offset": offset})
+            message = {"page": f"sn1/1890-01-01/ed-1/seq-{n * 100 + i}", "batch": "b_one"}
+            entries.append({"job": {"scan": {"sha256": sha, "bytes": len(scan)}, "message": message},
+                            "offset": offset})
+            if kept:
+                self.kept_path(n, i).parent.mkdir(parents=True, exist_ok=True)
+                self.kept_path(n, i).write_bytes(scan)
             offset += len(scan)
             if confirm:
                 self.confirmed.add(sha)
@@ -74,8 +88,8 @@ class Root:
             self.write_confirmed()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            hr.main(["prune-bundles", "--root", str(self.root), "--journal", str(self.journal),
-                     "--confirmed", str(self.confirmed_path), *extra])
+            self.code = hr.main(["prune-bundles", "--root", str(self.root), "--journal", str(self.journal),
+                                 "--confirmed", str(self.confirmed_path), "--kept-root", str(self.kept), *extra])
         return json.loads(out.getvalue())
 
     def journal_lines(self):
@@ -212,7 +226,7 @@ class PruneBundles(unittest.TestCase):
     def test_refuses_something_that_is_not_a_handoff_root(self):
         with self.assertRaises(SystemExit):
             hr.main(["prune-bundles", "--root", self.tmp.name, "--journal", "/dev/null",
-                     "--confirmed", str(self.r.confirmed_path)])
+                     "--confirmed", str(self.r.confirmed_path), "--kept-root", str(self.r.kept)])
         with self.assertRaises(SystemExit):
             self.r.run("--min-age-hours", "0")
 
@@ -302,7 +316,7 @@ class PruneBundles(unittest.TestCase):
         _, d = self.r.bundle(1)
         with self.assertRaises(SystemExit):
             hr.main(["prune-bundles", "--root", str(self.r.root), "--journal", str(self.r.journal),
-                     "--confirmed", str(self.r.confirmed_path), "--delete"])
+                     "--confirmed", str(self.r.confirmed_path), "--kept-root", str(self.r.kept), "--delete"])
         self.r.write_confirmed(age=30 * 3600)
         with self.assertRaises(SystemExit):
             self.r.run("--delete")
@@ -316,6 +330,250 @@ class PruneBundles(unittest.TestCase):
             self.r.run("--delete")
         self.assertTrue((d / "pages").exists())
         self.assertFalse(self.r.journal.exists())
+
+    # --- the kept-store proof (#2508): read at delete time, and nothing recorded stands in ---
+
+    def kept_no_primary(self, *extra):
+        """Runs with --delete and returns the summary, after checking nothing was freed."""
+        summary = self.r.run("--delete", *extra)
+        self.assertEqual((summary["bundles"], summary["kept"]), (0, {hr.NO_PRIMARY: 1}))
+        self.assertEqual(self.r.code, 0)
+        self.assertFalse(any(x["action"] in ("deleting", "deleted") for x in self.r.journal_lines()))
+        return summary
+
+    def test_the_proof_reads_every_scan_and_frees_the_bundle(self):
+        _, d = self.r.bundle(1, scans=[b"one", b"twotwo", b"three"])
+        self.r.kept_path(1, 1).rename(self.r.kept_path(1, 1, ext="jpg"))
+        (self.r.kept / "buffer").mkdir()
+        self.r.kept_path(1, 2, set_="buffer").parent.mkdir(parents=True)
+        self.r.kept_path(1, 2).rename(self.r.kept_path(1, 2, set_="buffer"))
+        summary = self.r.run("--delete")
+        self.assertEqual((summary["bundles"], summary["checked"], summary["stopped"], self.r.code), (1, 1, None, 0))
+        self.assertFalse((d / "pages").exists())
+        # The kept copies are read, never written or removed.
+        self.assertEqual(self.r.kept_path(1, 0).read_bytes(), b"one")
+        self.assertEqual(self.r.kept_path(1, 2, set_="buffer").read_bytes(), b"three")
+
+    def test_a_scan_missing_from_the_kept_store_keeps_the_bundle_and_is_journalled_once(self):
+        bid, d = self.r.bundle(1, scans=[b"one", b"two"])
+        self.r.kept_path(1, 1).unlink()  # on the confirmation list, and not in the store
+        self.kept_no_primary()
+        self.assertEqual((d / "pages").read_bytes(), b"onetwo")
+        self.kept_no_primary()
+        kept = [x for x in self.r.journal_lines() if x["action"] == hr.NO_PRIMARY]
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0]["bundle"], kept[0]["scans"], kept[0]["unproven"]), (bid, 2, 1))
+        self.assertEqual(kept[0]["unproven_sha256"], [hashlib.sha256(b"two").hexdigest()])
+        # A dry run makes the same reads and says the same.
+        summary = self.r.run()
+        self.assertEqual((summary["bundles"], summary["kept"], summary["checked"]), (0, {hr.NO_PRIMARY: 1}, 1))
+
+    def test_a_kept_copy_that_differs_keeps_the_bundle(self):
+        _, d = self.r.bundle(1, scans=[b"one", b"two"])
+        self.r.kept_path(1, 0).write_bytes(b"onX")  # same size, other content
+        self.kept_no_primary()
+        self.r.kept_path(1, 0).write_bytes(b"one!")  # other size
+        self.kept_no_primary()
+        self.assertTrue((d / "pages").exists())
+
+    def test_a_kept_copy_that_is_not_a_readable_file_keeps_the_bundle(self):
+        _, d = self.r.bundle(1)
+        kept = self.r.kept_path(1)
+        kept.unlink()
+        kept.mkdir()
+        self.kept_no_primary()
+        kept.rmdir()
+        kept.symlink_to(kept.parent / "gone")  # a link that leads nowhere
+        self.kept_no_primary()
+        kept.unlink()
+        os.mkfifo(kept)  # nothing writes to it: the read must not wait
+        self.kept_no_primary()
+        self.assertTrue((d / "pages").exists())
+
+    def test_a_kept_path_that_leads_back_to_the_handoff_root_is_not_a_second_copy(self):
+        _, d = self.r.bundle(1)
+        kept = self.r.kept_path(1)
+        kept.unlink()
+        kept.symlink_to(d / "pages")  # the bundle's own file
+        self.kept_no_primary()
+        kept.unlink()
+        other = self.r.root / "elsewhere"
+        other.write_bytes(b"scans")  # another file, and one this step's root holds
+        kept.symlink_to(other)
+        self.kept_no_primary()
+        self.assertTrue((d / "pages").exists())
+
+    def test_the_same_inode_is_not_a_second_copy(self):
+        _, d = self.r.bundle(1)
+        st = os.lstat(d / "pages")
+        same = {"dev": st.st_dev, "ino": st.st_ino, "bytes": 5, "sha256": hashlib.sha256(b"scans").hexdigest()}
+        with mock.patch.object(hr, "scan_digests", return_value=(same, [dict(same)])):
+            self.kept_no_primary()
+        with mock.patch.object(hr, "scan_digests", return_value=(same, [dict(same, ino=st.st_ino + 1)])):
+            self.assertEqual(self.r.run("--delete")["bundles"], 1)
+
+    def test_a_kept_copy_in_the_staging_tree_is_not_a_primary(self):
+        _, d = self.r.bundle(1)
+        staging = Path(self.tmp.name) / "staging"
+        (staging / "keep").mkdir(parents=True)
+        (staging / ".stage-scans.lock").write_text("")
+        (staging / "keep" / "scan.jp2").write_bytes(b"scans")
+        kept = self.r.kept_path(1)
+        kept.unlink()
+        kept.symlink_to(staging / "keep" / "scan.jp2")
+        self.kept_no_primary()
+        self.assertTrue((d / "pages").exists())
+        # And the staging tree is refused as the kept store.
+        with self.assertRaises(SystemExit) as stop:
+            self.r.run("--delete", "--kept-root", str(staging))
+        self.assertIn("staging tree", str(stop.exception))
+
+    def test_a_manifest_that_does_not_place_a_scan_keeps_the_bundle(self):
+        for n, message in enumerate([None, {"page": "sn1/1890-01-01/ed-1/seq-1"}, {"page": "../x", "batch": "b_one"},
+                                     {"page": "sn1/1890-01-01/ed-1/seq-1", "batch": "../keep"}], 1):
+            _, d = self.r.bundle(n)
+            manifest = json.loads((d / "ocr_bundle.json").read_text())
+            manifest["pages"][0]["job"]["message"] = message
+            (d / "ocr_bundle.json").write_text(json.dumps(manifest))
+        summary = self.r.run("--delete")
+        self.assertEqual((summary["bundles"], summary["kept"]), (0, {hr.NO_PRIMARY: 4}))
+
+    def test_pages_that_change_after_the_first_look_are_kept(self):
+        _, d = self.r.bundle(1, scans=[b"abc", b"def"])
+        real = hr.bundle_scans
+
+        def then_rewritten(directory, pages_path, size):
+            found = real(directory, pages_path, size)
+            Path(pages_path).write_bytes(b"abcdeX")
+            return found
+
+        with mock.patch.object(hr, "bundle_scans", then_rewritten):
+            self.kept_no_primary()
+        self.assertEqual((d / "pages").read_bytes(), b"abcdeX")
+
+        def then_gone(directory, pages_path, size):
+            found = real(directory, pages_path, size)
+            os.unlink(pages_path)
+            return found
+
+        _, d2 = self.r.bundle(2)
+        self.r.write_confirmed()
+        (d / "pages").unlink()
+        with mock.patch.object(hr, "bundle_scans", then_gone):
+            self.assertEqual(self.r.run("--delete")["kept"], {hr.NO_PRIMARY: 1})
+
+    def test_no_kept_store_ends_the_run_with_a_clear_error(self):
+        _, d = self.r.bundle(1)
+        self.r.write_confirmed()
+        base = ["prune-bundles", "--root", str(self.r.root), "--journal", str(self.r.journal),
+                "--confirmed", str(self.r.confirmed_path)]
+        for delete in ([], ["--delete"]):
+            with self.assertRaises(SystemExit) as stop:
+                hr.main(base + delete)
+            self.assertIn("needs --kept-root", str(stop.exception))
+        empty = Path(self.tmp.name) / "not-mounted"
+        empty.mkdir()
+        with self.assertRaises(SystemExit) as stop:
+            hr.main(base + ["--delete", "--kept-root", str(empty)])
+        self.assertIn("is it mounted", str(stop.exception))
+        with self.assertRaises(SystemExit) as stop:
+            hr.main(base + ["--delete", "--kept-root", str(self.r.kept), "--kept-root", str(empty / "gone")])
+        self.assertIn("is it mounted", str(stop.exception))
+        with self.assertRaises(SystemExit):
+            self.r.run("--delete", "--kept-read-secs", "0")
+        with self.assertRaises(SystemExit):
+            self.r.run("--delete", "--kept-read-secs", "10", "--stall-secs", "5")
+        self.assertTrue((d / "pages").exists())
+        self.assertFalse(self.r.journal.exists())
+
+    def test_a_kept_store_that_does_not_answer_stops_the_run(self):
+        _, d1 = self.r.bundle(1)
+        _, d2 = self.r.bundle(2)
+        slow = [sys.executable, "-c", "import time; time.sleep(60)"]
+        with mock.patch.object(hr, "KEPT_READER", slow):
+            summary = self.r.run("--delete", "--kept-read-secs", "0.2")
+        self.assertEqual((self.r.code, summary["stopped"], summary["bundles"]), (1, "kept store did not answer", 0))
+        self.assertTrue((d1 / "pages").exists() and (d2 / "pages").exists())
+
+    def test_a_reader_that_fails_or_says_nothing_keeps_the_bundle(self):
+        _, d = self.r.bundle(1)
+        for body in ("import sys; sys.exit(3)", "print('not json')", "print('{}')"):
+            with mock.patch.object(hr, "KEPT_READER", [sys.executable, "-c", body]):
+                self.assertEqual(self.r.run("--delete")["kept"], {hr.NO_PRIMARY: 1}, msg=body)
+        self.assertTrue((d / "pages").exists())
+
+    def test_a_failed_unlink_stops_the_run_with_its_summary(self):
+        _, d1 = self.r.bundle(1)
+        _, d2 = self.r.bundle(2)
+        _, d3 = self.r.bundle(3)
+        real = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if str(path) == str(d2 / "pages"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(hr.os, "unlink", unlink):
+            summary = self.r.run("--delete")
+        self.assertEqual((self.r.code, summary["stopped"], summary["bundles"]), (1, "unlink failed", 1))
+        self.assertFalse((d1 / "pages").exists())
+        self.assertTrue((d2 / "pages").exists() and (d3 / "pages").exists())
+        lines = self.r.journal_lines()
+        self.assertEqual([x["action"] for x in lines], ["deleting", "deleted", "deleting", "unlink failed"])
+        self.assertIn("Permission denied", lines[-1]["error"])
+
+    def test_a_bound_is_tested_before_the_kept_store_is_read(self):
+        for n in range(1, 4):
+            self.r.bundle(n, pages=b"x" * 10)
+        summary = self.r.run("--delete", "--max-bundles", "1")
+        self.assertEqual((summary["bundles"], summary["checked"], summary["stopped"]), (1, 1, "bound reached"))
+
+    def test_a_stalled_run_is_killed_by_the_watchdog(self):
+        _, d = self.r.bundle(1)
+        self.r.write_confirmed()
+        fifo = Path(self.tmp.name) / "journal.fifo"
+        os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
+        argv = [sys.executable, "-I", hr.__file__, "prune-bundles", "--root", str(self.r.root),
+                "--confirmed", str(self.r.confirmed_path), "--kept-root", str(self.r.kept),
+                "--journal", str(fifo), "--kept-read-secs", "0.5", "--stall-secs", "1", "--delete"]
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        self.assertIn("prune-bundles did nothing for 1 s: ended", run.stderr)
+        self.assertTrue((d / "pages").exists())
+
+    def test_the_wrapper_names_the_kept_store_or_ends_with_a_clear_error(self):
+        wrapper = str(HERE / "handoff-retention.sh")
+        code = Path(self.tmp.name) / "code"
+        code.mkdir()
+        base = ["bash", wrapper, "--what-if", "--root", str(self.r.root), "--code", str(code),
+                "--state", str(Path(self.tmp.name) / "state")]
+        run = subprocess.run(base + ["--kept-scans", str(code / "none")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("no kept store is named", run.stderr)
+        listed = code / "kept-scans"
+        listed.write_text("# the kept store\n\n")
+        run = subprocess.run(base + ["--kept-scans", str(listed)], capture_output=True, text=True)
+        self.assertIn("no kept store is named", run.stderr)
+        listed.write_text("relative/path\n")
+        run = subprocess.run(base + ["--kept-scans", str(listed)], capture_output=True, text=True)
+        self.assertIn("not an absolute path", run.stderr)
+        # With a store named it goes on to the next check (here: the script is not installed).
+        for named in (["--kept-scans", str(listed)], ["--kept-root", str(self.r.kept)]):
+            listed.write_text(f"# the kept store\n{self.r.kept}")
+            run = subprocess.run(base + named, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("is not installed", run.stderr)
+
+    def test_the_reader_hashes_only_the_slice(self):
+        _, d = self.r.bundle(1, scans=[b"abc", b"defg"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hr.main(["kept-digest", "--bytes", "4", "--offset", "3", "--page", str(d / "pages")])
+        self.assertEqual(json.loads(out.getvalue())["page"]["sha256"], hashlib.sha256(b"defg").hexdigest())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hr.main(["kept-digest", "--bytes", "9", "--offset", "3", "--page", str(d / "pages")])
+        self.assertEqual(json.loads(out.getvalue())["page"]["bytes"], 4)  # short: not the scan
 
 
 DAY = 86400
