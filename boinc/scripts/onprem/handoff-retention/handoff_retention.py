@@ -124,7 +124,12 @@ A `page` goes only when all of these hold as well:
     directory listing for each, before the locks are taken (under a watchdog of its own), and
     under the locks only the newest batch known and those made since are listed again, so the
     locks are not held for a walk of every batch. A run that starts past the live jobs lists
-    none. A link that leads nowhere on the way to a batch's records ends the run. Every copy found is read: a
+    none (with --cursor it still lists before the locks, since the file can change). The
+    archive step does not hold the bridge's locks, so each time an archived record is looked
+    for, the batches/ directory and the newest batch's records directory of each archive are
+    looked up, and when either has changed the newest batches are listed again first: a copy
+    made before the live record went is then read with the others, as far as the mount
+    reports the change. A link that leads nowhere on the way to a batch's records ends the run. Every copy found is read: a
     copy that cannot be read, a job directory there with no record, and copies in two batches
     that are not the same record ("archived dispatch records disagree") each keep the `page`,
     and a batch whose records cannot be listed ends the run. The age of an archived record is
@@ -857,19 +862,43 @@ class ArchivedDispatch:
     --dispatch-archive, as `archive_history.py dispatch` writes them. `listed` reads one
     listing per batch, not one lookup per job and batch, and holds only the live jobs' ids. It
     is called before the locks are taken and again under them, when it lists only the newest
-    batch it knew and those made since: the archive step adds records to no older batch."""
+    batch it knew and those made since: the archive step adds records to no older batch.
+    That step does not hold the bridge's locks, so each time a job's record is asked for, the
+    batches/ directory and the newest batch's records directory of every archive are looked up,
+    and a change in either lists the newest batches again before the answer is given: a copy
+    the archive step made before it took the live record away is then among those read."""
 
     def __init__(self, a):
-        self.a, self.index, self.newest, self.used = a, None, {}, 0
+        self.a, self.index, self.newest, self.used, self.seen, self.alive = a, None, {}, 0, None, time.time
+
+    def look(self):
+        """What the directories a new archived record must change look like now."""
+        seen = []
+        for root in dict.fromkeys([self.a.archive] + self.a.dispatch_archive):
+            base = os.path.join(root, "batches")
+            for path in (base, os.path.join(base, self.newest.get(root, ""), "handoff", "dispatch", "jobs")):
+                try:
+                    st = os.stat(path)
+                    seen.append((st.st_dev, st.st_ino, st.st_mtime_ns))
+                except FileNotFoundError:
+                    seen.append(None)
+                except OSError as e:
+                    sys.exit(f"error: {path} cannot be looked up ({e}); no page deleted after this")
+        return seen
 
     def __call__(self, job):
+        if self.look() != self.seen:
+            self.listed(self.alive)
         paths = sorted(self.index.get(job, ()))
         self.used += bool(paths)
         return paths
 
     def listed(self, alive):
         live = {name for name in os.listdir(os.path.join(self.a.root, "jobs")) if BUNDLE_ID.fullmatch(name)}
-        again, self.index = self.index is not None, self.index or {}
+        again, self.index, self.alive = self.index is not None, self.index or {}, alive
+        # Before the listing: a change made while it runs shows in the next look.
+        seen = self.look() if again else None
+        before = dict(self.newest)
         for root in dict.fromkeys([self.a.archive] + self.a.dispatch_archive):
             batches = batch_dirs(root)
             for batch in batches:
@@ -884,15 +913,18 @@ class ArchivedDispatch:
                     # that leads nowhere is not that: the records behind it are not known.
                     for part in (os.path.dirname(os.path.dirname(jobs)), os.path.dirname(jobs), jobs):
                         if os.path.islink(part):
-                            sys.exit(f"error: {part} is a link that leads nowhere; nothing deleted")
+                            sys.exit(f"error: {part} is a link that leads nowhere; no page deleted after this")
                     continue
                 except OSError as e:
                     # Not known to be empty: a record it holds could disagree with another batch's.
-                    sys.exit(f"error: {jobs} cannot be listed ({e}); nothing deleted")
+                    sys.exit(f"error: {jobs} cannot be listed ({e}); no page deleted after this")
                 for name in live.intersection(names):
                     self.index.setdefault(name, set()).add(os.path.join(jobs, name, "record.json"))
             if batches:
                 self.newest[root] = os.path.basename(batches[-1])
+        # A first listing, or one that found a newer batch, looked at other directories than the
+        # next look will: the next record asked for lists the newest batches once more.
+        self.seen = seen if again and before == self.newest else None
 
 
 def same_dispatch(record, dispatch):
@@ -1111,7 +1143,8 @@ def prune_job_pages(a):
             # Before the locks: read every batch's receipt, manifest and plan once, and list the
             # archived dispatch records, so that the locks are not held for a walk of every batch.
             unfinished_batch_jobs(a.archive)
-            if starts_live():
+            # With --cursor too: another run can take the file away before the locks are held.
+            if a.cursor or starts_live():
                 with watched(a.stall_secs, "prune-job-pages", " while it listed the archived batches") as listing:
                     archived.listed(listing)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))

@@ -678,8 +678,11 @@ class PruneBundles(unittest.TestCase):
 DAY = 86400
 
 
+CLOCK = time.time()  # one clock for every record's stamp: two copies of a record are the same record
+
+
 def stamp(age_days):
-    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age_days * DAY)) + "000000Z"
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(CLOCK - age_days * DAY)) + "000000Z"
 
 
 class Pages:
@@ -1352,6 +1355,60 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.RECORDS_DISAGREE: 1}))
         self.assertTrue((d / "page").exists())
 
+    def test_a_record_archived_after_the_locks_were_taken_is_read(self):
+        first, second = (self.p.job(n, dispatch=None) for n in (1, 2))
+        self.p.archived_record(1, "0001")
+        self.p.archived_record(2, "0001")
+        real = hr.examine
+
+        def examine(a, job, *args):
+            if job == second.name:
+                # The archive step, which does not hold these locks: once in the newest batch
+                # known, once in a new one.
+                self.p.archived_record(2, "0002", held="scope")
+            return real(a, job, *args)
+
+        with mock.patch.object(hr, "examine", examine):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (1, {hr.RECORDS_DISAGREE: 1}))
+        self.assertTrue((second / "page").exists())
+        # The same in the newest batch known, which makes no new batch directory.
+        third = self.p.job(3, dispatch=None)
+        self.p.archived_record(3, "0001")
+
+        def examine_third(a, job, *args):
+            if job == third.name:
+                self.p.archived_record(3, "0002", held="scope")
+            return real(a, job, *args)
+
+        with mock.patch.object(hr, "examine", examine_third):
+            summary = self.p.run("--delete", "--resume-after", f"live/{second.name}")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.RECORDS_DISAGREE: 1}))
+
+    def test_a_run_with_a_cursor_lists_before_the_locks_wherever_it_starts(self):
+        self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        cursor.write_text("0001/" + "0" * 64 + "\n")
+        real, order = hr.flocked, []
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                order.append("locked")
+                cursor.unlink()  # another run reached the end
+                yield
+
+        @contextlib.contextmanager
+        def watched(secs, step, held=""):
+            order.append(held)
+            yield lambda: None
+
+        with mock.patch.object(hr, "flocked", flocked), mock.patch.object(hr, "watched", watched):
+            summary = self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual(order, [" while it listed the archived batches", "locked", " while it held the locks"])
+        self.assertEqual(summary["pages"], 1)
+
     def test_a_link_that_leads_nowhere_in_a_batch_stops_the_run(self):
         d = self.p.job(1, dispatch=None)
         self.p.archived_record(1, "0001")
@@ -1361,7 +1418,7 @@ class PruneJobPages(unittest.TestCase):
             (batch / part).symlink_to(batch / "nowhere")
             with self.assertRaises(SystemExit) as stopped:
                 self.p.run("--delete")
-            self.assertIn("leads nowhere; nothing deleted", str(stopped.exception.code))
+            self.assertIn("leads nowhere", str(stopped.exception.code))
             (batch / part).unlink()
         self.assertTrue((d / "page").exists())
 
