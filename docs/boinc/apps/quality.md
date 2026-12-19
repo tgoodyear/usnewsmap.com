@@ -505,14 +505,19 @@ On-prem, quality units are fed from the feeder container's Proxmox host with no 
 scripts/host-ssh-trust.sh --from <feeder-proxmox-host> --to <server-proxmox-host>
 bash scripts/lab/batch-ct-quality.sh --mounts
 # From a checkout: the code and units.
+# --host and --ctid: the batch container's host and id. --server-host and --server-ct: the host
+# that holds the BOINC server container, and its id. None has a built-in value.
 boinc/scripts/onprem/quality-feed/quality-feed-install.sh --campaign v1-wave10 \
-  --engine-image sha256:<worker digest>
+  --engine-image sha256:<worker digest> --host <batch-host> --ctid <batch-ct> \
+  --scan-server http://<scanfetch-host>:<port> --server-host <onprem-host> --server-ct <onprem-ct>
 # In the feeder container: the campaign's page list (the staged list: every doc_id in the share's
 # quality/*/units/*/quality.json), then start.
 quality_feed.py select --index index-full.jsonl --staged staged-docs.txt --curated /srv/curated \
   --count 500 --out /var/lib/usnm-quality-feed/v1-wave10/pages.jsonl
 boinc/scripts/onprem/quality-feed/quality-feed-install.sh --campaign v1-wave10 \
-  --engine-image sha256:<worker digest> --enable
+  --engine-image sha256:<worker digest> --host <batch-host> --ctid <batch-ct> \
+  --scan-server http://<scanfetch-host>:<port> --server-host <onprem-host> --server-ct <onprem-ct> \
+  --enable
 ```
 
 #### Retention of derived bundle copies
@@ -582,6 +587,8 @@ install -m 0755 boinc/scripts/onprem/quality-feed/quality-retention.sh /opt/usnm
 git rev-parse HEAD > /opt/usnm-quality-retention/COMMIT
 install -d -o 101000 -g 101000 -m 0750 /var/lib/usnm-quality-retention
 install -m 0644 boinc/scripts/onprem/quality-feed/usnm-quality-retention.{service,timer} /etc/systemd/system/
+# The unit reads the BOINC server's host and container id from this file; it has no built-in value.
+printf 'SERVER_HOST=%s\nSERVER_CT=%s\n' <onprem-host> <onprem-ct> > /etc/usnm/quality-storage-host.env
 systemctl daemon-reload && systemctl enable --now usnm-quality-retention.timer
 ```
 
@@ -703,7 +710,7 @@ Install the helpers from `boinc/scripts/onprem/quality-feed/` at the activity's 
 
 `archive_alto.py` never runs as root. On the archive host it runs as a dedicated unprivileged system account, `usnm-alto` (shell `/bin/sh` so the forced command can run, password locked), which can write only to the ALTO cache (`/tank/locstats/qwen-alto`) besides its own home directory, and reads the world-readable bulk archives in `/tank/locbulk/ocr`. The shipper's key is in that account's `~/.ssh/authorized_keys`, not root's, with `restrict` and the forced command `nice -n 19 ionice -c 3 python3 /opt/usnm-quality-feed/archive_alto.py --pages - --archives /tank/locbulk/ocr --out /tank/locstats/qwen-alto`. The shipper's `ARCHIVE_HOST` SSH alias, `usnm-qwen-archive`, sets `User usnm-alto`. Check it with an empty request: `printf '' | ssh usnm-qwen-archive` must return the inventory JSON.
 
-The pinned preparation venv suffices; no new packages or LoC clients. SSH destinations need verified host keys, never `StrictHostKeyChecking=no`. `/etc/usnm/qwen-feed.env` on the shipper: `CAMPAIGN` (a new campaign), `SERVER_HOST`, `ARCHIVE_HOST`, `SCAN_SERVER`, `ENGINE_IMAGE`, `QWEN_ENGINE_PLAN` (a reviewed `/project/.../plan.json` containing the pinned `engine`), `QWEN_MODELS` (the checksum-pinned shared-model directory, not another copy), `QWEN_MAX_READY` (default 1000 **fresh original replicas**, 500 untouched pairs; not the global unsent count). The feed keeps `--min-free-gb` (default 50 GB) free on the BOINC host's thin pool and share; the producer's outbox has its own floor, `--min-producer-free-gb` (default the same), for both preparing and shipping. Set it for a small outbox: the batch container's is a 24 GB volume, which under the 50 GB floor kept the feed in `storage_backpressure` from at least 21 November 2026 (#2159). After installing, verify the singleton's real ordinary run and native audit.
+The pinned preparation venv suffices; no new packages or LoC clients. SSH destinations need verified host keys, never `StrictHostKeyChecking=no`. `/etc/usnm/qwen-feed.env` on the shipper: `CAMPAIGN` (a new campaign), `SERVER_HOST` and `SERVER_CT` (the host that holds the BOINC server container, and the container's id; neither has a built-in value), `ARCHIVE_HOST`, `SCAN_SERVER`, `ENGINE_IMAGE`, `QWEN_ENGINE_PLAN` (a reviewed `/project/.../plan.json` containing the pinned `engine`), `QWEN_MODELS` (the checksum-pinned shared-model directory, not another copy), `QWEN_MAX_READY` (default 1000 **fresh original replicas**, 500 untouched pairs; not the global unsent count). The feed keeps `--min-free-gb` (default 50 GB) free on the BOINC host's thin pool and share; the producer's outbox has its own floor, `--min-producer-free-gb` (default the same), for both preparing and shipping. Set it for a small outbox: the batch container's is a 24 GB volume, which under the 50 GB floor kept the feed in `storage_backpressure` from at least 21 November 2026 (#2159). After installing, verify the singleton's real ordinary run and native audit.
 
 Each tick skips documents already in Qwen roots and completed source chunks, picks non-English **available** scans by descending page damage from `quality.page_summary` (`select --damage-dsn-file`), and prepares at most 100 pages. Original ALTO is extracted from the retained bulk archives into `/tank/locstats/qwen-alto` (read-only `/srv/locstats` in the preparation container), each XML with a SHA256 receipt naming archive, member and signature, carried in the checksummed source chunks; cached XML and provenance are re-verified on later ticks. Missing ALTO is deferred a day, never synthesised. Extraction yields after 30 minutes per tick (finishing at least one archive); unvisited pages return as `pending` and stay eligible.
 
