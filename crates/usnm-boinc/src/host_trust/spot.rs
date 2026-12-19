@@ -1021,7 +1021,8 @@ pub(super) mod tests {
             assert!(job_inputs(&jobs, &job).is_err());
         }
         // A named pipe is refused without waiting for a writer, and does not hide a good copy.
-        #[cfg(unix)]
+        // (Made with mknodat, which the library has on Linux.)
+        #[cfg(target_os = "linux")]
         {
             std::fs::remove_file(kept_path(&kept, "keep")).unwrap();
             rustix::fs::mknodat(

@@ -892,9 +892,10 @@ fi
 # The kept-scans store (#2508), for a step that reads a job's scan after prune-job-pages freed
 # its page: a bridge step (the host retry, the spot-check replays) and the controller's retry.
 # $CONF/kept-scans, when the host has one, names its directories, one absolute path a line.
-# Each is mounted read-only and the step gets their container paths as USNM_KEPT_SCANS. A
-# directory that is not there now is named and not mounted: the step then says so if it needs
-# it. Without the file nothing changes.
+# Each is mounted read-only at its own path, so that a link the cold mover left in one
+# directory still leads into another that is listed (list the cold directory too), and the
+# step gets the paths as USNM_KEPT_SCANS. A directory that is not there now is named and not
+# mounted: the step then says so if it needs it. Without the file nothing changes.
 KEPT_MOUNTS=()
 KEPT_SCANS=""
 if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
@@ -905,11 +906,14 @@ if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = 
       die "$CONF/kept-scans: each line is an absolute path of letters, digits, . _ - and /, with no .."
     [ "$kept_n" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
     if [ -d "$kept_dir" ]; then
-      KEPT_MOUNTS+=(-v "$(readlink -f "$kept_dir"):/kept-scans/$kept_n:ro")
+      # Its real path as well when the name is a link, so the name works in the container.
+      kept_real=$(readlink -f "$kept_dir")
+      KEPT_MOUNTS+=(-v "$kept_real:$kept_real:ro")
+      [ "$kept_real" = "$kept_dir" ] || KEPT_MOUNTS+=(-v "$kept_real:$kept_dir:ro")
     else
       echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
     fi
-    KEPT_SCANS+="${KEPT_SCANS:+:}/kept-scans/$kept_n"
+    KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
     kept_n=$((kept_n + 1))
   done < "$CONF/kept-scans"
 fi
@@ -929,12 +933,12 @@ if $WHAT_IF; then
       echo "  pgmq certificates mounted read-only at /etc/usnm/queue"
     fi
     [ -z "$RETRY_JOURNAL_HOST" ] || echo "  $RETRY_JOURNAL_HOST mounted read-only at /retry-journal"
-    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS (${#KEPT_MOUNTS[@]} arguments of read-only mounts)"
+    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
     for v in ${VARS[@]+"${VARS[@]}"}; do echo "  $v"; done
   else
     echo "would run $IMAGE as $name with $CONF/bridge.env and:"
     echo "  BRIDGE_STEP=$STEP"
-    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS (${#KEPT_MOUNTS[@]} arguments of read-only mounts)"
+    [ -z "$KEPT_SCANS" ] || echo "  USNM_KEPT_SCANS=$KEPT_SCANS ($((${#KEPT_MOUNTS[@]} / 2)) mounted read-only at the same paths)"
     for v in ${VARS[@]+"${VARS[@]}"}; do echo "  $v"; done
   fi
   exit 0

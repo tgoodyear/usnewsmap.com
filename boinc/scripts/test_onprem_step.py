@@ -899,16 +899,17 @@ class OnpremStep(unittest.TestCase):
                 self.assertIn("takes only", done.stderr)
         # The host's kept-scans file gives the retry the kept store (#2508): each directory that
         # is there is mounted read-only, and one that is not is still named.
-        kept = Path(self.conf.name) / "kept"
+        kept = (Path(self.conf.name) / "kept").resolve()
         kept.mkdir()
         kept_file = Path(self.conf.name) / "kept-scans"
         kept_file.write_text(f"{kept}\n/nowhere/kept\n")
         done = self.run_step(*base)
         self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("USNM_KEPT_SCANS=/kept-scans/0:/kept-scans/1 (2 arguments", done.stdout)
+        # At their own paths: a link the cold mover left still leads into a listed directory.
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (1 mounted read-only", done.stdout)
         self.assertIn("/nowhere/kept is not there", done.stderr)
         done = self.run_step("--env", "prod", "--step", "native-spot", "--what-if")
-        self.assertIn("USNM_KEPT_SCANS=/kept-scans/0:/kept-scans/1", done.stdout + done.stderr)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept", done.stdout + done.stderr)
         done = self.run_step("--env", "prod", "--target", "handoff", "--step", "claim", "--what-if")
         self.assertNotIn("USNM_KEPT_SCANS", done.stdout)
         kept_file.write_text("relative/kept\n")
