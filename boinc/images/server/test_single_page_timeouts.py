@@ -496,7 +496,7 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
             MODULE.time.sleep(1)
             with self.assertRaises(subprocess.CalledProcessError):
                 self.sql(limits + MODULE.SET_ASIDE.format(
-                    name=name("1"), in_progress=4, over=5, success=1, didnt_need=5, unsent=2))
+                    name=self.name("1"), in_progress=4, over=5, success=1, didnt_need=5, unsent=2))
         finally:
             holder.wait()
         self.assertEqual(self.sql("SELECT max_error_results FROM workunit WHERE id = 1"), [["3"]])
