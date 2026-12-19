@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -27,7 +28,7 @@ def executable(path, text):
 class ProtocolFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.workspace = Path.cwd() / f".gpu-study-protocol-{os.getpid()}-{cls.__name__}"
+        cls.workspace = Path(tempfile.gettempdir()).resolve() / f".gpu-study-protocol-{os.getpid()}-{cls.__name__}"
         cls.workspace.mkdir()
 
     @classmethod

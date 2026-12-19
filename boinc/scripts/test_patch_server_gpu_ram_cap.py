@@ -99,7 +99,7 @@ int main() {
         with tempfile.TemporaryDirectory() as folder:
             binary = str(Path(folder) / "gpu-ram-cap")
             subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary],
-                           input=program, text=True, check=True, capture_output=True)
+                           input=program, text=True, check=True, capture_output=True, cwd=folder)
             subprocess.run([binary], check=True)
 
     @unittest.skipUnless(os.environ.get("BOINC_SOURCE_ROOT"), "BOINC_SOURCE_ROOT unset")

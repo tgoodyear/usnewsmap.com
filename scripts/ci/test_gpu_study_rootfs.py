@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 
 
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 JOBS = ROOT / "docs/reports/2026-11-gpu-studies/scripts/jobs"
 HELPER = JOBS / "rootfs-layer.py"
 WRAPPER = JOBS / "rootfs.sh"
-WORK = Path.cwd() / f".gpu-study-rootfs-test-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-rootfs-test-{os.getpid()}"
 
 
 def archive(entries, compressed=False, *, format=tarfile.PAX_FORMAT):

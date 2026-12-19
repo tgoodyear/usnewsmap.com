@@ -1,6 +1,7 @@
 """Offline bounded inventory and crash recovery tests; no image hashing or services."""
 
 import json
+import tempfile
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -8,7 +9,6 @@ import subprocess
 import sys
 import unittest
 from unittest import mock
-import uuid
 
 from scripts.corpus import data_catalog as c
 from scripts.corpus import scan_cache_inventory as inv
@@ -19,8 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class InventoryTests(unittest.TestCase):
     def setUp(self):
-        self.root = ROOT / (".inventory-test-" + uuid.uuid4().hex)
-        self.root.mkdir(mode=0o700)
+        self.root = Path(tempfile.mkdtemp(prefix="inventory-test-")).resolve()
         self.scans = self.root / "scans"
         self.scans.mkdir()
         self.index = self.root / "index.jsonl"

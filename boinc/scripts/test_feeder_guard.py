@@ -8,6 +8,7 @@ import select
 import shutil
 import socket
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -134,19 +135,18 @@ class FeederPatch(unittest.TestCase):
 class FeederState(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.binary = Path.cwd() / f".feeder-guard-test-{os.getpid()}"
+        cls.binary = Path(tempfile.gettempdir()) / f".feeder-guard-test-{os.getpid()}"
         if cls.binary.exists() or cls.binary.is_symlink():
             raise unittest.SkipTest("fixture binary path is already in use")
         cls.addClassCleanup(cls.binary.unlink, missing_ok=True)
         subprocess.run(
             ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(HERE),
              "-x", "c++", "-", "-o", str(cls.binary)],
-            input=HARNESS, text=True, check=True,
-            env={**os.environ, "TMPDIR": str(Path.cwd())},
+            input=HARNESS, text=True, check=True, cwd=tempfile.gettempdir(),
         )
 
     def setUp(self):
-        self.status = Path.cwd() / f".feeder-guard-status-{os.getpid()}"
+        self.status = Path(tempfile.gettempdir()) / f".feeder-guard-status-{os.getpid()}"
         if self.status.exists() or self.status.is_symlink():
             self.skipTest("fixture status path is already in use")
         self.addCleanup(self.status.unlink, missing_ok=True)

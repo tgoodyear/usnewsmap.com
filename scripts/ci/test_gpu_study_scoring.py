@@ -9,6 +9,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -50,7 +51,7 @@ def run_job(path, args, modules):
 class ScratchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.workspace = Path(f".gpu-study-review-{os.getpid()}-{cls.__name__}")
+        cls.workspace = Path(tempfile.gettempdir()).resolve() / f".gpu-study-review-{os.getpid()}-{cls.__name__}"
         cls.workspace.mkdir()
 
     @classmethod

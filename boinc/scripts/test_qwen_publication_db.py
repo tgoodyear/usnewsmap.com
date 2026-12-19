@@ -71,7 +71,7 @@ class BoincResult {
 class PublicationDatabase(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(shutil.which("php"), "PHP with mysqli is required for the live fixture")
-        self.directory = tempfile.TemporaryDirectory(prefix=".qwen-publication-db-", dir=ROOT)
+        self.directory = tempfile.TemporaryDirectory(prefix=".qwen-publication-db-")
         self.addCleanup(self.directory.cleanup)
         self.project = Path(self.directory.name)
         self.database = "usnm_qwen_race_" + uuid.uuid4().hex

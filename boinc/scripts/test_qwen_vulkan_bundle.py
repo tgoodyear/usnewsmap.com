@@ -54,7 +54,7 @@ def fake_deb(path, library):
 @unittest.skipUnless(shutil.which("zstd"), "needs zstd to read the libgomp package")
 class Bundle(unittest.TestCase):
     def setUp(self):
-        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-bundle-", dir=ROOT)
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-bundle-")
         self.dir = Path(self.folder.name)
         self.binary = self.dir / "usnm_qwen"
         self.binary.write_bytes(b"\x7fELF qwen")
@@ -379,7 +379,7 @@ class WindowsBundle(unittest.TestCase):
     CRT = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll"]
 
     def setUp(self):
-        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-win-bundle-", dir=ROOT)
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-win-bundle-")
         self.dir = Path(self.folder.name)
         self.artifact = self.dir / "artifact"
         self.artifact.mkdir()
@@ -616,7 +616,7 @@ class MacBundle(unittest.TestCase):
              "libmtmd.0.0.1.dylib", "llama-cli"]
 
     def setUp(self):
-        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-mac-bundle-", dir=ROOT)
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-mac-bundle-")
         self.dir = Path(self.folder.name)
         self.artifact = self.dir / "artifact"
         self.artifact.mkdir()

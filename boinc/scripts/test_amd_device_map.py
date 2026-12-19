@@ -6,8 +6,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import tarfile
+import tempfile
 import unittest
 import zipfile
 
@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class PinnedIdentityPatch(unittest.TestCase):
     def test_patch_rejects_unpinned_source_without_modifying_it(self):
         from boinc.scripts.patch_amd_vulkan_identity import patch
-        with tempfile.TemporaryDirectory(prefix=".amd-patch-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".amd-patch-") as folder:
             source = Path(folder) / "ggml-vulkan.cpp"
             source.write_text("unreviewed runtime")
             with self.assertRaisesRegex(ValueError, "unchanged pinned b12084"):
@@ -27,7 +27,7 @@ class PinnedIdentityPatch(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("AMD_PINNED_VULKAN_SOURCE"), "pinned Vulkan source required")
     def test_patch_actual_pinned_source_and_compile_identity_function(self):
         from boinc.scripts.patch_amd_vulkan_identity import patch
-        with tempfile.TemporaryDirectory(prefix=".amd-source-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".amd-source-") as folder:
             source = Path(folder) / "ggml-vulkan.cpp"
             shutil.copyfile(os.environ["AMD_PINNED_VULKAN_SOURCE"], source)
             patch(source)
@@ -103,7 +103,7 @@ class PinnedLibraries(unittest.TestCase):
     def test_actual_release_exports_match_helper_library_split(self):
         lock = json.loads((ROOT / "boinc/apps/qwen/llama.lock").read_text())
         archives = Path(os.environ["AMD_PINNED_LLAMA_ARCHIVES"])
-        with tempfile.TemporaryDirectory(prefix=".amd-pinned-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".amd-pinned-") as folder:
             for key in ("ubuntu-vulkan-x64", "win-vulkan-x64"):
                 asset = lock["assets"][key]
                 archive = archives / asset["file"]
@@ -136,7 +136,7 @@ class PinnedLibraries(unittest.TestCase):
         lock = json.loads((ROOT / "boinc/apps/qwen/llama.lock").read_text())
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
                          lock["assets"]["ubuntu-vulkan-x64"]["sha256"])
-        with tempfile.TemporaryDirectory(prefix=".amd-runtime-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".amd-runtime-") as folder:
             out = Path(folder)
             bundle = out / "llama-b12084"
             bundle.mkdir()
@@ -165,7 +165,7 @@ class AmdDeviceMap(unittest.TestCase):
     def test_pci_mapping_uses_opencl_index_not_vendor_or_vulkan_ordinal(self):
         self.assertEqual(json.loads((ROOT / "boinc/apps/qwen/llama.lock").read_text())["tag"], "b12084",
                          "Re-audit the helper's ggml device-properties ABI before changing the runtime pin")
-        with tempfile.TemporaryDirectory(prefix=".amd-map-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".amd-map-") as folder:
             root = Path(folder)
             helper = root / "usnm-amd-device-map"
             subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",

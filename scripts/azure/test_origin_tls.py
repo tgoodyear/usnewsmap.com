@@ -2,11 +2,11 @@ import base64
 import gzip
 import json
 import os
+import tempfile
 from pathlib import Path
 import shutil
 import unittest
 from unittest.mock import patch
-import uuid
 
 if __package__:
     from . import origin_tls as tls
@@ -18,8 +18,7 @@ else:
 
 class OriginTlsTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path.cwd() / (".origin-tls-test-" + uuid.uuid4().hex)
-        self.root.mkdir(mode=0o700)
+        self.root = Path(tempfile.mkdtemp(prefix="origin-tls-test-"))
         self.addCleanup(shutil.rmtree, self.root)
 
     def test_state_roundtrip_preserves_account_and_private_key(self):

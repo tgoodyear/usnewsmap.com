@@ -1,19 +1,18 @@
 """Exercise the shipper's Qwen admission forwarding without network or live state."""
 import json
 import os
+import tempfile
 from pathlib import Path
 import shutil
 import subprocess
 import unittest
-import uuid
 
 HERE = Path(__file__).resolve().parent
 
 
 class ShipperTest(unittest.TestCase):
     def setUp(self):
-        self.root = HERE / (".ship-test-" + uuid.uuid4().hex)
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="ship-test-"))
         self.addCleanup(shutil.rmtree, self.root)
         self.bin = self.root / "bin"
         self.bin.mkdir()

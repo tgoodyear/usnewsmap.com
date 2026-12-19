@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -20,7 +21,7 @@ import zipfile
 # few seconds on an idle machine and much later on a busy shared runner.
 HANG_GUARD_SECONDS = 600
 HERE = Path(__file__).resolve().parents[2] / "docs/reports/2026-11-gpu-studies/scripts/yiddish"
-WORK = Path.cwd() / f".study8-test-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".study8-test-{os.getpid()}"
 
 
 def executable(path, text):

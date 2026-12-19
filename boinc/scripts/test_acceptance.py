@@ -175,7 +175,7 @@ def evidence(run_id, **changes):
 
 class Workspace(unittest.TestCase):
     def setUp(self):
-        self.work = tempfile.TemporaryDirectory(prefix='.acceptance-test-', dir=ROOT)
+        self.work = tempfile.TemporaryDirectory(prefix='.acceptance-test-')
         self.addCleanup(self.work.cleanup)
         self.root = Path(self.work.name)
         handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
@@ -626,8 +626,11 @@ class ProvisioningHelper(Workspace):
     def test_caller_owned_workspace_is_private_empty_and_not_removed_by_child(self):
         auth = self.root / 'authenticator'
         auth.write_text('a' * 32)
-        workspace = self.root / 'private-provision'
-        workspace.mkdir(mode=0o700)
+        # The helper changes to the checkout and accepts only a workspace beneath it, so this one
+        # directory lives in target/, which git ignores, and is removed whatever the outcome.
+        (ROOT / 'target').mkdir(exist_ok=True)
+        workspace = Path(tempfile.mkdtemp(prefix='acceptance-workspace-', dir=ROOT / 'target'))
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
         args = ['--create', '--what-if', '--authenticator-file', str(auth), '--work-dir', str(workspace)]
         result = self.helper(*args)
         self.assertEqual(result.returncode, 0, result.stderr)

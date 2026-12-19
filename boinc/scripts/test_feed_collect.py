@@ -3,8 +3,8 @@ from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
-import tempfile
 import os
+import tempfile
 from pathlib import Path
 import re
 import shutil
@@ -36,8 +36,7 @@ def core(tick):
 
 @contextlib.contextmanager
 def fixture():
-    root = ROOT / (".feed-fixture-" + uuid.uuid4().hex)
-    root.mkdir()
+    root = Path(tempfile.mkdtemp(prefix="feed-fixture-"))
     try:
         yield root
     finally:

@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 STUDY = ROOT / "docs/reports/2026-11-gpu-studies/scripts"
-WORK = ROOT / f".gpu-study-endpoints-tests-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-endpoints-tests-{os.getpid()}"
 IMAGE = b"synthetic image bytes\n"
 
 

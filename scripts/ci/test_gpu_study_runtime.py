@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
@@ -15,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 STUDY = ROOT / "docs" / "reports" / "2026-11-gpu-studies" / "scripts"
-WORK = ROOT / f".gpu-study-runtime-test-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-runtime-test-{os.getpid()}"
 # The scripts and stubs here end by themselves and nothing observable says when, so these limits
 # only stop a hang. A script takes a few seconds on an idle machine and far longer on a busy shared
 # runner, where a fixed 10 s or 60 s was passed.

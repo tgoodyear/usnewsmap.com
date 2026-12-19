@@ -481,7 +481,7 @@ class TlsSettings(unittest.TestCase):
         settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
         self.assertIs(settings["requireSecureTransport"], False)
         for value in (None, False, True):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 candidate = dict(settings)
                 if value is None:
                     candidate.pop("requireSecureTransport")
@@ -496,7 +496,7 @@ class TlsSettings(unittest.TestCase):
     def test_explicit_null_strings_numbers_and_objects_are_rejected(self):
         settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
         for value in (None, "true", "false", 0, 1, {}, []):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "settings.json"
                 path.write_text(json.dumps({**settings, "requireSecureTransport": value}, sort_keys=True))
                 result = self.load(path)
@@ -515,7 +515,7 @@ class TlsSettings(unittest.TestCase):
         source = (ROOT / "boinc/scripts/provision-boinc.sh").read_text()
         writer = source[source.index("write_params() {"):source.index("STAGE=$(domain_stage)")]
         for value in ("true", "false"):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 setup = (
                     'set -eu; runtime_principal=x; secrets_principal=y; ASSESSMENT=false; '
                     'GOLD_BUNDLE=false; DNS_ZONE=example.org; REGISTRY_RG=rg; REGISTRY_NAME=registry; '
@@ -540,7 +540,7 @@ class ProductionReconciliation(unittest.TestCase):
         settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
         web = settings["images"]["web"]
         for value in ("absent", "", web, None, False, 42, "mutable:latest"):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 candidate = json.loads(json.dumps(settings))
                 if value == "absent":
                     candidate["images"].pop("web")
@@ -697,7 +697,7 @@ class ProductionReconciliation(unittest.TestCase):
         settings = json.loads((ROOT / "boinc/infra/boinc/env/prod.json").read_text())
         self.assertEqual(settings["server"], "onprem")
         for value in ("absent", False, "yes"):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
                 candidate = dict(settings)
                 if value == "absent":
                     candidate.pop("keyVaultHomeAccess")

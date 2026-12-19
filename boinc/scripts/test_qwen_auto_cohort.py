@@ -5,6 +5,7 @@ import os
 import configparser
 import importlib.util
 import json
+import tempfile
 from pathlib import Path
 import shutil
 import shlex
@@ -12,7 +13,6 @@ import subprocess
 import time
 from types import SimpleNamespace
 import unittest
-import uuid
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
@@ -28,7 +28,7 @@ HELPER = ROOT / "boinc/scripts/native-qwen-cohort.php"
 
 class AutomaticCohort(unittest.TestCase):
     def setUp(self):
-        self.root = ROOT / (".local-auto-cohort-tests-" + uuid.uuid4().hex)
+        self.root = Path(tempfile.mkdtemp(prefix="local-auto-cohort-tests-"))
         self.project = self.root / "usnmocr"
         self.project.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, self.root)

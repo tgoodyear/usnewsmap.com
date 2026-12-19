@@ -159,7 +159,9 @@ class Exceptions(unittest.TestCase):
 
 class Sources(unittest.TestCase):
     def check(self, text):
-        with tempfile.TemporaryDirectory(dir=cn.ROOT) as d:
+        # The checker reports paths relative to the checkout, so the file sits under target/, which git ignores.
+        (cn.ROOT / "target").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cn.ROOT / "target") as d:
             p = Path(d) / "m.bicep"
             p.write_text(text)
             return cn.check_sources([p])

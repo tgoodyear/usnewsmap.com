@@ -9,13 +9,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[2]
 JOBS = ROOT / "docs/reports/2026-11-gpu-studies/scripts/jobs"
-WORK = ROOT / f".gpu-study-git-pins-test-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-git-pins-test-{os.getpid()}"
 PINS = {"american-stories.sh": "f307e5c", "export-gguf.sh": "091b6a7fc"}
 MODEL_ARCHIVE = b"synthetic model archive; no network\n"
 READING = {"bboxes": [{"raw_text": "synthetic reading"}]}

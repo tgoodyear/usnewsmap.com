@@ -106,7 +106,7 @@ int main() {
                 subprocess.run(
                     ["c++", "-std=c++17", "-x", "c++", "-", "-o", binary],
                     input=source.replace("CACHE", loop), text=True,
-                    check=True, capture_output=True,
+                    check=True, capture_output=True, cwd=d,
                 )
                 result = subprocess.run([binary], check=False)
                 self.assertEqual(result.returncode == 0, patched)
@@ -215,7 +215,7 @@ int main() {
 """.replace("GATE", module.BATCH_INFEASIBLE_PATCHED)
         with tempfile.TemporaryDirectory() as d:
             binary = str(Path(d) / "scheduler-gate")
-            subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary], input=source, text=True, check=True, capture_output=True)
+            subprocess.run(["c++", "-std=c++17", "-x", "c++", "-", "-o", binary], input=source, text=True, check=True, capture_output=True, cwd=d)
             subprocess.run([binary], check=True)
 
     def test_patches_both_eligibility_and_dispatch_branches(self):

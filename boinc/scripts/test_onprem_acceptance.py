@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 from pathlib import Path
 import shutil
 import signal
@@ -12,7 +13,6 @@ import sys
 import time
 import unittest
 from unittest.mock import Mock, mock_open, patch
-import uuid
 
 SPEC = importlib.util.spec_from_file_location(
     "onprem_acceptance", Path(__file__).with_name("onprem_acceptance.py"))
@@ -108,8 +108,7 @@ class OnpremAcceptance(unittest.TestCase):
         self.assertEqual(self.runner.call_count, 2)
 
     def test_interrupted_transport_keeps_lock_until_backend_stops(self):
-        directory = Path(__file__).resolve().parents[2] / "target" / ("acceptance-lock-" + uuid.uuid4().hex)
-        directory.mkdir(parents=True)
+        directory = Path(tempfile.mkdtemp(prefix="acceptance-lock-"))
         self.addCleanup(shutil.rmtree, directory)
         marker, path = directory / "backend-pid", directory / "bridge.lock"
         backend = ("import os, pathlib, time\n"

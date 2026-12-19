@@ -3,11 +3,11 @@ import importlib.util
 import contextlib
 import io
 import json
+import tempfile
 from pathlib import Path
 import shutil
 import subprocess
 import unittest
-import uuid
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
@@ -29,8 +29,7 @@ LEASE = "a" * 32
 
 class AmdReservation(unittest.TestCase):
     def setUp(self):
-        self.root = ROOT / (".local-amd-reservation-tests-" + uuid.uuid4().hex)
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="local-amd-reservation-tests-"))
         self.addCleanup(shutil.rmtree, self.root)
         self.source = (ROOT / "boinc/project/plan_class_spec.xml").read_bytes()
         root, nodes = R.parse_policy(self.source)

@@ -519,7 +519,7 @@ class SearcherRollbackTemplate(unittest.TestCase):
 
     def test_slot_budget_rounds_down_and_sidecars_keep_the_budget(self):
         from pathlib import Path
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             (base / "template.bicep").write_text("param slots int\noutput actual int = slots\n")
             for budget, replicas, shared, expected in [

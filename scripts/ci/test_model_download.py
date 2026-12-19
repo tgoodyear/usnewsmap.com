@@ -19,7 +19,7 @@ BODY = b"pinned model fixture\n"
 
 class ModelDownloadTests(unittest.TestCase):
     def setUp(self):
-        self.scratch = tempfile.TemporaryDirectory(dir=ROOT)
+        self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.directory = Path(self.scratch.name)
         self.cert = self.directory / "cert.pem"

@@ -188,7 +188,7 @@ sys.exit("unexpected az command: " + repr(args))
             {"repository": "nested/image", "tag": "test", "digest": self.DIGEST, **changes}]}
 
     def invoke(self, runs=None, **env):
-        with tempfile.TemporaryDirectory(prefix=".acr-test-", dir=ROOT) as work:
+        with tempfile.TemporaryDirectory(prefix=".acr-test-") as work:
             stub = Path(work, "az")
             stub.write_text(self.STUB)
             stub.chmod(0o700)
@@ -1068,7 +1068,7 @@ class AppReleaseArgs(unittest.TestCase):
         self.assertIn("--signing-host must be a host name", r.stderr)
 
     def test_native_amd_allows_only_pinned_vulkan_platforms(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "usnm_qwen"
             binary.write_bytes(b"fixture")
             for platform in ("x86_64-pc-linux-gnu", "windows_x86_64",
@@ -1091,7 +1091,7 @@ class AppReleaseArgs(unittest.TestCase):
 
     def test_native_nvidia_vulkan_8b_classes_allow_linux_and_windows_x86_64(self):
         # nvidia_vulkan_8b and the 6 GB partial-offload class share the Windows Vulkan bundle (#1672).
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "usnm_qwen"
             binary.write_bytes(b"fixture")
             for plan in ("nvidia_vulkan_8b", "nvidia_vulkan_6gb_8b"):
@@ -1122,7 +1122,7 @@ class AppReleaseArgs(unittest.TestCase):
             "intel_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},
             "amd_vulkan_x08": {"x86_64-pc-linux-gnu", "windows_x86_64"},
         }
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "usnm_qwen"
             binary.write_bytes(b"fixture")
             for plan, ok in allowed.items():
@@ -1335,10 +1335,10 @@ class AppReleaseSigningKeyFile(unittest.TestCase):
             empty.chmod(0o600)
             r = self.run_check(str(empty))
             self.assertEqual((r.returncode, r.stdout.strip()), (1, "empty"))
-        with tempfile.TemporaryDirectory(dir=ROOT) as disk:
+        with tempfile.TemporaryDirectory() as disk:
             fs = subprocess.run(["stat", "-f", "-c", "%T", disk], capture_output=True, text=True).stdout.strip()
             if fs in ("tmpfs", "ramfs"):
-                self.skipTest("the checkout is on tmpfs")
+                self.skipTest("the temporary directory is on tmpfs")
             key = Path(disk, "code_sign_private")
             key.write_text("k")
             key.chmod(0o600)
