@@ -204,6 +204,17 @@ ssh_host() {
             artifacts.wait_for_jobs()
         self.assertEqual(sleep.call_count, 2)
 
+    @staticmethod
+    def alive(pid):
+        """Whether pid is a running process: a zombie that nothing has reaped yet is not."""
+        try:
+            os.kill(pid, 0)
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except ProcessLookupError:
+            return False
+        except OSError:  # no /proc here, and the process exists
+            return True
+
     def test_supervisor_keeps_exclusion_after_outer_helper_is_killed(self):
         program = self.directory / "child.py"
         ready, release = self.directory / "ready", self.directory / "release"
@@ -214,8 +225,17 @@ parser.add_argument('--operation')
 parser.add_argument('--payload')
 parser.add_argument('--lock-fd', type=int)
 args = parser.parse_args()
-Path({str(ready)!r}).write_text(str(os.getpid()))
+# The pid is written whole or not at all, so a reader never sees an empty file. The loop ends
+# when the test directory is gone, and after two minutes in any case: an orphan that waits for
+# a release that was deleted with the directory would hold the test runner's output pipe open
+# for as long as it lives.
+staged = Path({str(ready)!r}).with_suffix('.tmp')
+staged.write_text(str(os.getpid()))
+os.replace(staged, {str(ready)!r})
+deadline = time.monotonic() + 120
 while not Path({str(release)!r}).exists():
+    if not staged.parent.exists() or time.monotonic() > deadline:
+        raise SystemExit(3)
     time.sleep(.01)
 os.close(args.lock_fd)
 """)
@@ -256,11 +276,18 @@ with open({str(lock_path)!r}, 'a') as lock:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+            if child is None and ready.exists():
+                child = int(ready.read_text())
             if child is not None:
-                try:
-                    os.kill(child, 15)
-                except ProcessLookupError:
-                    pass
+                # The supervised child runs in its own session, so killing the outer process does
+                # not reach it. It holds this process's output pipe until it exits, so wait for it
+                # and end it if it does not.
+                deadline = time.monotonic() + 10
+                while self.alive(child):
+                    if time.monotonic() > deadline:
+                        os.kill(child, 9)
+                        break
+                    time.sleep(.02)
 
     def test_ephemeral_azure_client_rejected_before_resource_operations(self):
         self.acceptance.write_text('{"client":{"mode":"ephemeral"}}')
