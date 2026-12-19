@@ -678,8 +678,11 @@ class PruneBundles(unittest.TestCase):
 DAY = 86400
 
 
+CLOCK = time.time()  # one clock for every record's stamp: two copies of a record are the same record
+
+
 def stamp(age_days):
-    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(time.time() - age_days * DAY)) + "000000Z"
+    return time.strftime("%Y%m%dT%H%M%S", time.gmtime(CLOCK - age_days * DAY)) + "000000Z"
 
 
 class Pages:
@@ -743,6 +746,24 @@ class Pages:
         if confirm:
             self.confirmed.add(sha)
         return d
+
+    def archived_record(self, n, number, *, root=None, stage="published", age=30, held=None,
+                        queued_at="2026-01-01T00:00:00Z", plan="plan-a", text=None):
+        """The dispatch record of job `n` (as `job` makes it) as the controller's archive step
+        leaves it in batch `number` of `root`."""
+        scan = b"scan %d" % n * 50
+        job = f"{n:064x}"
+        body = {"id": job, "scan": {"sha256": hashlib.sha256(scan).hexdigest(), "bytes": len(scan)},
+                "message": {"page": f"sn1/1890-01-01/ed-1/seq-{n}", "batch": "b_one", "queued_at": queued_at}}
+        record = {"job": body, "stage": stage, "stamp": stamp(age), "plan": plan}
+        if held:
+            record["held"] = held
+        path = (root or self.archive) / "batches" / number / "handoff" / "dispatch" / "jobs" / job / "record.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(record) if text is None else text)
+        old = time.time() - age * DAY
+        os.utime(path, (old, old))
+        return path
 
     def batch(self, number, *, complete=True, plan=None):
         batch = self.archive / "batches" / number
@@ -1210,6 +1231,272 @@ class PruneJobPages(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.p.run("--delete", "--min-age-days", value)
         self.assertTrue((d / "page").exists())
+
+    def test_a_live_job_is_proved_by_its_archived_dispatch_record(self):
+        other = Path(self.tmp.name) / "controller-archive"
+        (other / "batches").mkdir(parents=True)
+        mine, theirs, none = (self.p.job(n, dispatch=None) for n in (1, 2, 3))
+        self.p.archived_record(1, "0002")  # under --archive
+        self.p.archived_record(2, "0007", root=other)  # under a --dispatch-archive
+        summary = self.p.run("--delete", "--dispatch-archive", str(other))
+        self.assertEqual((summary["pages"], summary["dispatch_from_archive"]), (2, 2))
+        self.assertEqual(summary["kept"], {"no dispatch record": 1})
+        self.assertEqual([(d / "page").exists() for d in (mine, theirs, none)], [False, False, True])
+
+    def test_an_archived_dispatch_record_meets_every_test_of_a_live_one(self):
+        cases = {1: (dict(stage="reserved"), "dispatch record is reserved"),
+                 2: (dict(stage="failed"), "dispatch record is failed"),
+                 3: (dict(held="scope"), "held"),
+                 4: (dict(queued_at="2026-02-02T00:00:00Z"), "dispatch record is of another dispatch"),
+                 5: (dict(plan="plan-b"), "dispatch record is of another dispatch"),
+                 6: (dict(age=1), "newer than the minimum age"),
+                 7: (dict(text="{"), "dispatch record is unreadable"),
+                 8: (dict(text=json.dumps({"job": {"id": "f" * 64}, "stage": "published"})),
+                     "dispatch record is unreadable")}
+        dirs = []
+        for n, (changes, _) in cases.items():
+            dirs.append(self.p.job(n, dispatch=None))
+            self.p.archived_record(n, "0001", **changes)
+        # A job directory in a batch with no record in it: not known to be published.
+        dirs.append(self.p.job(9, dispatch=None))
+        self.p.archived_record(9, "0001").unlink()
+        summary = self.p.run("--delete")
+        expected = {}
+        for why in [why for _, why in cases.values()] + ["dispatch record is unreadable"]:
+            expected[why] = expected.get(why, 0) + 1
+        self.assertEqual((summary["pages"], summary["kept"]), (0, expected))
+        self.assertTrue(all((d / "page").exists() for d in dirs))
+
+    def test_an_unreadable_archived_dispatch_record_keeps_the_page(self):
+        d = self.p.job(1, dispatch=None)
+        path = self.p.archived_record(1, "0001")
+        real = open
+
+        def refuse(file, *args, **kwargs):
+            if str(file) == str(path):
+                raise OSError(5, "Input/output error")
+            return real(file, *args, **kwargs)
+
+        with mock.patch("builtins.open", refuse):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {"dispatch record is unreadable": 1}))
+        self.assertTrue((d / "page").exists())
+
+    def test_archived_dispatch_records_in_two_batches_must_be_the_same_record(self):
+        other = Path(self.tmp.name) / "controller-archive"
+        (other / "batches").mkdir(parents=True)
+        same, differ, one_bad = (self.p.job(n, dispatch=None) for n in (1, 2, 3))
+        self.p.archived_record(1, "0001")
+        self.p.archived_record(1, "0001", root=other)
+        self.p.archived_record(2, "0001", root=other)
+        self.p.archived_record(2, "0004", root=other, held="scope")
+        self.p.archived_record(3, "0001")
+        self.p.archived_record(3, "0002", text="{")
+        summary = self.p.run("--delete", "--dispatch-archive", str(other))
+        self.assertEqual(summary["pages"], 1)
+        self.assertEqual(summary["kept"], {hr.RECORDS_DISAGREE: 1, "dispatch record is unreadable": 1})
+        self.assertEqual([(d / "page").exists() for d in (same, differ, one_bad)], [False, True, True])
+
+    def test_the_newest_copy_of_an_archived_dispatch_record_gives_its_age(self):
+        other = Path(self.tmp.name) / "controller-archive"
+        (other / "batches").mkdir(parents=True)
+        d = self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        young = self.p.archived_record(1, "0001", root=other)
+        os.utime(young, None)
+        summary = self.p.run("--delete", "--dispatch-archive", str(other))
+        self.assertEqual(summary["kept"], {"newer than the minimum age": 1})
+        self.assertTrue((d / "page").exists())
+
+    def test_a_live_dispatch_record_is_read_before_an_archived_one(self):
+        d = self.p.job(1, dispatch="reserved")
+        self.p.archived_record(1, "0001")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["kept"], summary["dispatch_from_archive"]), ({"dispatch record is reserved": 1}, 0))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_live_dispatch_job_that_is_a_link_leading_nowhere_keeps_the_page(self):
+        whole, record = (self.p.job(n, dispatch=None) for n in (1, 2))
+        self.p.archived_record(1, "0001")
+        self.p.archived_record(2, "0001")
+        (self.p.dispatch / whole.name).symlink_to(self.p.dispatch / "nowhere")
+        (self.p.dispatch / record.name).mkdir()
+        (self.p.dispatch / record.name / "record.json").symlink_to(self.p.dispatch / "nowhere")
+        summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"], summary["dispatch_from_archive"]),
+                         (0, {"dispatch record is unreadable": 2}, 0))
+        self.assertTrue((whole / "page").exists() and (record / "page").exists())
+
+    def test_the_archived_batches_are_listed_once_in_a_run(self):
+        for n in range(1, 6):
+            self.p.job(n, dispatch=None)
+            self.p.archived_record(n, f"000{1 + n % 2}")
+        self.p.job(6)  # its live record is there: no batch is listed for it
+        listed, real = [], os.listdir
+
+        def listdir(path="."):
+            listed.append(str(path))
+            return real(path)
+
+        with mock.patch.object(hr.os, "listdir", listdir):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["dispatch_from_archive"]), (6, 5))
+        # Every batch before the locks are taken, and under them only the newest one again.
+        self.assertEqual(sorted(x for x in listed if x.endswith("handoff/dispatch/jobs")),
+                         [str(self.p.archive / "batches" / number / "handoff/dispatch/jobs")
+                          for number in ("0001", "0002", "0002")])
+        # A run that starts past the live jobs lists no batch's records.
+        listed.clear()
+        with mock.patch.object(hr.os, "listdir", listdir):
+            self.p.run("--delete", "--resume-after", "0001/" + "0" * 64)
+        self.assertEqual([x for x in listed if x.endswith("handoff/dispatch/jobs")], [])
+
+    def test_a_record_archived_while_the_run_waited_for_the_locks_is_read(self):
+        d = self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                self.p.archived_record(1, "0002", held="scope")
+                yield
+
+        with mock.patch.object(hr, "flocked", flocked):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.RECORDS_DISAGREE: 1}))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_record_archived_after_the_locks_were_taken_is_read(self):
+        first, second = (self.p.job(n, dispatch=None) for n in (1, 2))
+        self.p.archived_record(1, "0001")
+        self.p.archived_record(2, "0001")
+        real = hr.examine
+
+        def examine(a, job, *args):
+            if job == second.name:
+                # The archive step, which does not hold these locks: once in the newest batch
+                # known, once in a new one.
+                self.p.archived_record(2, "0002", held="scope")
+            return real(a, job, *args)
+
+        with mock.patch.object(hr, "examine", examine):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (1, {hr.RECORDS_DISAGREE: 1}))
+        self.assertTrue((second / "page").exists())
+        # The same in the newest batch known, which makes no new batch directory.
+        third = self.p.job(3, dispatch=None)
+        self.p.archived_record(3, "0001")
+
+        def examine_third(a, job, *args):
+            if job == third.name:
+                self.p.archived_record(3, "0002", held="scope")
+            return real(a, job, *args)
+
+        with mock.patch.object(hr, "examine", examine_third):
+            summary = self.p.run("--delete", "--resume-after", f"live/{second.name}")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.RECORDS_DISAGREE: 1}))
+
+    def test_a_run_with_a_cursor_lists_before_the_locks_wherever_it_starts(self):
+        self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        cursor.write_text("0001/" + "0" * 64 + "\n")
+        real, order = hr.flocked, []
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                order.append("locked")
+                cursor.unlink()  # another run reached the end
+                yield
+
+        @contextlib.contextmanager
+        def watched(secs, step, held=""):
+            order.append(held)
+            yield lambda: None
+
+        with mock.patch.object(hr, "flocked", flocked), mock.patch.object(hr, "watched", watched):
+            summary = self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual(order, [" while it listed the archived batches", "locked", " while it held the locks"])
+        self.assertEqual(summary["pages"], 1)
+
+    def test_a_link_that_leads_nowhere_in_a_batch_stops_the_run(self):
+        d = self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        for depth, part in enumerate(("handoff", "handoff/dispatch", "handoff/dispatch/jobs")):
+            batch = self.p.archive / "batches" / f"000{depth + 2}"
+            (batch / part).parent.mkdir(parents=True)
+            (batch / part).symlink_to(batch / "nowhere")
+            with self.assertRaises(SystemExit) as stopped:
+                self.p.run("--delete")
+            self.assertIn("leads nowhere", str(stopped.exception.code))
+            (batch / part).unlink()
+        self.assertTrue((d / "page").exists())
+
+    def test_a_batch_whose_dispatch_records_cannot_be_listed_stops_the_run(self):
+        d = self.p.job(1, dispatch=None)
+        jobs = self.p.archived_record(1, "0001").parent.parent
+        self.p.archived_record(1, "0002")
+        real = os.listdir
+
+        def listdir(path="."):
+            if str(path) == str(jobs):
+                raise OSError(5, "Input/output error")
+            return real(path)
+
+        with mock.patch.object(hr.os, "listdir", listdir), self.assertRaises(SystemExit) as stopped:
+            self.p.run("--delete")
+        self.assertIn("cannot be listed", str(stopped.exception.code))
+        self.assertTrue((d / "page").exists())
+
+    def test_the_watchdog_hears_from_the_run_for_each_batch_listed(self):
+        self.p.job(1, dispatch=None)
+        for n in range(1, 5):
+            self.p.batch(f"000{n}")
+        beats = {}
+
+        @contextlib.contextmanager
+        def watched(secs, step, held=""):
+            yield lambda: beats.update({held: beats.get(held, 0) + 1})
+
+        with mock.patch.object(hr, "watched", watched):
+            self.p.run("--delete")
+        # Four batches before the locks. Under them: the start, the newest batch, the one job.
+        self.assertEqual(beats, {" while it listed the archived batches": 4, " while it held the locks": 3})
+
+    def test_a_cursor_file_carries_a_stopped_run_on_and_goes_when_the_end_is_reached(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        summary = self.p.run("--delete", "--max-examined", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["pages"], summary["stopped"]), (2, "bound reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[1].name}\n")
+        summary = self.p.run("--delete", "--max-examined", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]), (1, 1, None))
+        self.assertFalse(cursor.exists())
+        # The next run starts again at the first job.
+        summary = self.p.run("--delete", "--max-examined", "2", "--cursor", str(cursor))
+        self.assertEqual((summary["examined"], summary["stopped"]), (2, "bound reached"))
+        with self.assertRaises(SystemExit):
+            self.p.run("--cursor", str(cursor), "--resume-after", summary["last"])
+        # A run that waited for the locks starts where the run that held them stopped.
+        cursor.unlink()
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                cursor.write_text(f"live/{jobs[1].name}\n")
+                yield
+                self.assertFalse(cursor.exists())  # written before the locks are let go
+
+        with mock.patch.object(hr, "flocked", flocked):
+            summary = self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual((summary["examined"], summary["stopped"]), (1, None))
+        # A file that does not hold a job is not a place to start from.
+        cursor.write_text("somewhere\n")
+        summary = self.p.run("--max-examined", "5", "--cursor", str(cursor))
+        self.assertEqual((summary["examined"], summary["stopped"]), (3, None))
 
     def test_max_examined_counts_every_job_and_resume_after_goes_past_them(self):
         young = [self.p.job(n, age=1) for n in (1, 2)]
