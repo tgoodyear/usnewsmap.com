@@ -307,6 +307,8 @@ jobs:
       - name: The single-page time limit step's tests pass
         working-directory: .
         run: python3 -m unittest -v boinc/images/server/test_single_page_timeouts.py
+        env:
+          USNM_WORK_VOLUME_MYSQL_PORT: '3307'
       - name: The host-eligibility step's tests pass
         working-directory: .
         run: python3 -m unittest -v boinc/images/server/test_host_eligibility.py

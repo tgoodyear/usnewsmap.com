@@ -2707,6 +2707,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         put = f"handoff put --from {handoff}/scheduler --to-url /handoff-state --prefix scheduler"
         for extra, lines in (({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "preview"}, [trusted, settle, put]),
                              ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "0"}, [trusted, put]),
+                             ({"USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE": "1"}, [trusted, settle + " --apply", put]),
                              ({"SET_ASIDE_EXIT": "1"}, [trusted, settle + " --apply", put])):
             with self.subTest(extra=extra):
                 r = run(**extra)
@@ -2714,6 +2715,14 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 with open(self.log) as f:
                     self.assertEqual(f.read().splitlines(), lines)
                 self.assertEqual("could not set aside" in r.stderr, "SET_ASIDE_EXIT" in extra)
+        # Only the three values are read. Anything else, an empty value too, skips the step.
+        for value in ("", "off", "Preview", "previw", "true", "2"):
+            with self.subTest(value=value):
+                r = run(USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=value)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.log) as f:
+                    self.assertEqual(f.read().splitlines(), [trusted, put])
+                self.assertIn("must be 1, preview or 0", r.stderr)
         for bad in ("Native-9", "../x", "a/b", "-x"):
             with self.subTest(scope=bad):
                 r = run(BATCH_SCOPE=bad)

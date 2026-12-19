@@ -833,12 +833,18 @@ PY
     }
     # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
     # closed to further results and listed in a journal, before the inventory counts the queue.
-    # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: 0 skips the step, preview only prints
-    # what it would do. A failure here never stops the inventory.
-    set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE:-1}
-    if [ "$set_aside" != 0 ]; then
-      set_aside_args=(--apply)
-      [ "$set_aside" = preview ] && set_aside_args=()
+    # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: unset or 1 applies, preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A
+    # failure here never stops the inventory.
+    set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE-1}
+    case "$set_aside" in
+      1) set_aside_args=(--apply) ;;
+      preview) set_aside_args=() ;;
+      0) set_aside=skip ;;
+      *) log "USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE must be 1, preview or 0; the step is skipped"
+         set_aside=skip ;;
+    esac
+    if [ "$set_aside" != skip ]; then
       python3 "$TEMPLATES/single-page-timeouts.py" settle --mysql-defaults-file "$mycnf" \
         --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
         --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \

@@ -4,7 +4,10 @@ import importlib.util
 import io
 import json
 import tempfile
+import os
+import subprocess
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
@@ -19,12 +22,16 @@ TIMEOUT = ("Error: engine_timeout: tesseract took over 1800s\n"
 
 
 class Database:
-    """A stand-in for the mysql client: workunits and their results, as the step reads them."""
+    """A stand-in for the mysql client: workunits and their results, as the step reads them.
+
+    It keeps the same guards as the statements. `MySQLTests` runs the statements themselves.
+    """
 
     def __init__(self):
         self.workunits = {}
         self.results = []
         self.updates = []
+        self.before_update = None
 
     def workunit(self, name, max_error_results=3, error_mask=0, canonical=0, app="usnm_ocr"):
         self.workunits[name] = {"max_error_results": max_error_results,
@@ -37,29 +44,41 @@ class Database:
 
     def open(self, name):
         unit = self.workunits[name]
+        held = any(r["name"] == name and (r["server_state"] == 4 or
+                                          (r["server_state"] == 5 and r["outcome"] == 1))
+                   for r in self.results)
         return (unit["error_mask"] == 0 and unit["canonical"] == 0
-                and unit["max_error_results"] > 0)
+                and unit["max_error_results"] > 0 and not held)
 
     def __call__(self, statement):
-        names = MODULE.re.findall(r"'(usnm_[0-9a-z_]+)'", statement)
-        if statement.lstrip().startswith("UPDATE"):
+        if "START TRANSACTION" in statement:
+            if self.before_update:
+                self.before_update()
             self.updates.append(statement)
-            assert "error_mask = 0" in statement and "DELETE" not in statement
-            for name in names:
-                if name in self.workunits and self.open(name):
+            assert "SET error_mask" not in statement and "DELETE" not in statement
+            rows = []
+            for name in MODULE.re.findall(r"WHERE name = '([^']+)' FOR UPDATE", statement):
+                closed = name in self.workunits and self.open(name)
+                if closed:
                     self.workunits[name]["max_error_results"] = 0
-            return []
-        if "max_error_results = 0" in statement:
-            return [[name] for name in names
+                    for r in self.results:
+                        if r["name"] == name and r["server_state"] == 2:
+                            r["server_state"], r["outcome"] = 5, 5
+                rows.append([name, "1" if closed else "0"])
+            return rows
+        if statement.startswith("SELECT name FROM workunit WHERE name IN"):
+            return [[name] for name in MODULE.re.findall(r"'(usnm_[0-9a-z_]+)'", statement)
                     if self.workunits.get(name, {}).get("max_error_results") == 0]
+        after = int(MODULE.re.search(r"r\.id > (\d+)", statement).group(1))
+        page = int(MODULE.re.search(r"LIMIT (\d+)", statement).group(1))
         rows = []
         for result in self.results:
             name = result["name"]
             unit = self.workunits[name]
-            busy = any(r["name"] == name and r["server_state"] == 4 for r in self.results)
             if (unit["app"] != "usnm_ocr" or not MODULE.re.fullmatch(r"usnm_[0-9a-f]{64}", name)
-                    or not self.open(name) or busy or result["server_state"] != 5
-                    or result["outcome"] != 3 or MODULE.TIMEOUT_TEXT not in result["stderr"]):
+                    or not self.open(name) or result["id"] <= after
+                    or result["server_state"] != 5 or result["outcome"] != 3
+                    or MODULE.TIMEOUT_TEXT not in result["stderr"]):
                 continue
             errors = sum(1 for r in self.results
                          if r["name"] == name and r["server_state"] == 5 and r["outcome"] == 3)
@@ -67,7 +86,7 @@ class Database:
             rows.append([name, str(result["id"]), str(result["host"]),
                          str(result["exit_status"]), binascii.hexlify(tail).decode().upper(),
                          str(errors)])
-        return rows
+        return rows[:page]
 
 
 class SinglePageTimeouts(unittest.TestCase):
@@ -105,11 +124,14 @@ class SinglePageTimeouts(unittest.TestCase):
         # No further result can be made: the workunit allows no error result at all.
         self.assertEqual(self.db.workunits[f"usnm_{JOB}"]["max_error_results"], 0)
         self.assertEqual(len(self.db.updates), 1)
-        self.assertIn("transition_time = UNIX_TIMESTAMP()", self.db.updates[0])
-        self.assertNotIn("SET error_mask", self.db.updates[0])
+        self.assertIn("w.transition_time = UNIX_TIMESTAMP()", self.db.updates[0])
+        # The unsent replacement is ended as not needed, so no host can be sent it.
+        self.assertEqual([(r["server_state"], r["outcome"]) for r in self.db.results],
+                         [(5, 3), (5, 5)])
         listed = self.listed()
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["reason"], "single-page tesseract timeout")
+        self.assertEqual(listed[0]["state"], "set_aside")
         self.assertEqual(listed[0]["workunit"], f"usnm_{JOB}")
         self.assertEqual(listed[0]["job"], JOB)
         self.assertEqual(listed[0]["page"], "sn1/1900-01-01/ed-1/seq-1")
@@ -169,6 +191,94 @@ class SinglePageTimeouts(unittest.TestCase):
         self.assertEqual((summary["found"], summary["set_aside"]), (0, 0))
         self.assertEqual(self.db.updates, [])
 
+    def test_a_replacement_that_came_back_or_was_sent_meanwhile_finishes(self):
+        # A success that waits for the validator has no canonical result yet.
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.db.result(f"usnm_{JOB}", "", server_state=5, outcome=1)
+        self.assertEqual(self.settle("--apply")["found"], 0)
+        # The replacement is sent between the search and the update: the unit is checked
+        # again under its locks and left open.
+        self.db.workunit(f"usnm_{OTHER}")
+        self.db.result(f"usnm_{OTHER}", TIMEOUT)
+        self.db.result(f"usnm_{OTHER}", "", server_state=2, outcome=0)
+
+        def sent():
+            self.db.results[-1]["server_state"] = 4
+        self.db.before_update = sent
+        summary = self.settle("--apply")
+        self.assertEqual((summary["found"], summary["set_aside"]), (1, 0))
+        self.assertEqual(self.db.workunits[f"usnm_{OTHER}"]["max_error_results"], 3)
+        self.assertEqual(self.listed(), [])
+        states = [json.loads(line)["state"] for line in Path(self.journal).read_text().splitlines()]
+        self.assertEqual(states, ["planned", "left_open"])
+
+    def test_a_run_that_stopped_after_its_update_is_finished_by_the_next(self):
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        self.db.workunit(f"usnm_{OTHER}")
+        self.db.result(f"usnm_{OTHER}", TIMEOUT)
+        real = self.db.__call__
+        state = {"fail": True}
+
+        class Stop(Exception):
+            pass
+
+        def stops_after_update(statement):
+            rows = real(statement)
+            if "START TRANSACTION" in statement and state["fail"]:
+                raise Stop()
+            return rows
+        with self.assertRaises(Stop):
+            MODULE.settle(stops_after_update, self.journal, "", 10, True, "t0")
+        # Both units are closed and neither is listed yet: only the planned lines exist.
+        self.assertEqual(self.listed(), [])
+        state["fail"] = False
+        summary = self.settle("--apply")
+        self.assertEqual((summary["found"], summary["set_aside"], summary["recovered"]), (0, 2, 2))
+        self.assertEqual(sorted(line["workunit"] for line in self.listed()),
+                         [f"usnm_{JOB}", f"usnm_{OTHER}"])
+        # A planned line whose update never ran is closed as left open, and found again.
+        third = "usnm_" + "e" * 64
+        with open(self.journal, "a") as journal:
+            journal.write(json.dumps({"workunit": third, "job": "e" * 64, "state": "planned"}) + "\n")
+        self.db.workunit(third)
+        self.db.result(third, TIMEOUT)
+        summary = self.settle("--apply")
+        self.assertEqual((summary["found"], summary["set_aside"], summary["recovered"]), (1, 1, 0))
+        self.assertEqual(len(self.listed()), 3)
+        self.assertEqual(self.settle("--apply")["set_aside"], 0)
+
+    def test_the_failure_line_is_read_as_the_server_reads_it(self):
+        timed_out = MODULE.timed_out
+        took = "Error: tesseract took over 1800s\n"
+        # A wrapper's prefix before the marker, and text after the JSON.
+        self.assertTrue(timed_out(took + 'wrapper: usnm_engine_failure {"class":"timeout"}</stderr_txt>\n'))
+        self.assertFalse(timed_out(took + 'wrapper: usnm_engine_failure {"class":"memory"}</stderr_txt>\n'))
+        # The last line with the marker counts.
+        self.assertFalse(timed_out(took + 'usnm_engine_failure {"class":"timeout"}\n'
+                                   'usnm_engine_failure {"class":"exit"}\n'))
+        # A line that cannot be read is no line.
+        self.assertTrue(timed_out(took + 'usnm_engine_failure {"class":"tim'))
+        self.assertTrue(timed_out(took + "usnm_engine_failure [1]\n"))
+        self.assertFalse(timed_out('usnm_engine_failure {"class":"timeout"}\n'))
+
+    def test_rejected_results_do_not_use_up_the_limit(self):
+        # An older result of another class that quotes the message comes first on every run.
+        self.db.workunit(f"usnm_{OTHER}")
+        self.db.result(f"usnm_{OTHER}", "note: tesseract took over 5s to start\n"
+                                        'usnm_engine_failure {"class":"memory"}\n')
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        third = "usnm_" + "e" * 64
+        self.db.workunit(third)
+        self.db.result(third, TIMEOUT)
+        with unittest.mock.patch.object(MODULE, "PAGE", 1):
+            summary = self.settle("--apply", "--limit", "1")
+        self.assertEqual(summary["workunits"], [f"usnm_{JOB}"])
+        self.assertEqual(summary["set_aside"], 1)
+        self.assertEqual(self.db.workunits[third]["max_error_results"], 3)
+
     def test_two_timeouts_on_one_workunit_make_one_line(self):
         self.db.workunit(f"usnm_{JOB}")
         self.db.result(f"usnm_{JOB}", TIMEOUT, host=3)
@@ -187,6 +297,105 @@ class SinglePageTimeouts(unittest.TestCase):
     def test_the_limit_is_bounded(self):
         with self.assertRaises(SystemExit):
             self.settle("--limit", "0")
+
+
+@unittest.skipUnless(os.environ.get("USNM_WORK_VOLUME_MYSQL_PORT"),
+                     "set USNM_WORK_VOLUME_MYSQL_PORT for the isolated MySQL fixture")
+class MySQLTests(unittest.TestCase):
+    """The statements themselves, against a MySQL server, in a database of their own."""
+
+    DATABASE = f"usnm_single_page_timeouts_{os.getpid()}"
+
+    @classmethod
+    def client(cls, statement, database="mysql"):
+        out = subprocess.run(
+            ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
+             f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
+             f"--database={database}", "--batch", "--skip-column-names", "--execute", statement],
+            text=True, capture_output=True, check=True).stdout
+        return [line.split("\t") for line in out.splitlines() if line]
+
+    def sql(self, statement):
+        return self.client(statement, self.DATABASE)
+
+    def setUp(self):
+        self.client(f"DROP DATABASE IF EXISTS {self.DATABASE}; CREATE DATABASE {self.DATABASE}")
+        self.addCleanup(self.client, f"DROP DATABASE IF EXISTS {self.DATABASE}")
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.journal = str(Path(self.dir.name) / "single-page-timeouts.jsonl")
+        timeout = binascii.hexlify(TIMEOUT.encode()).decode()
+        other = binascii.hexlify(b'Error: tesseract exited 1\nusnm_engine_failure {"class":"exit"}\n').decode()
+        quoted = binascii.hexlify(b'tesseract took over 5s to start\nusnm_engine_failure {"class":"memory"}\n').decode()
+        name = lambda letter: "usnm_" + letter * 64  # noqa: E731
+        self.name = name
+        # 1 a timeout and an unsent replacement. 2 a replacement in progress. 3 a replacement
+        # back as a success, not validated yet. 4 a bundle. 5 failed already. 6 has a canonical
+        # result. 7 another error. 8 the native app. 9 another class that quotes the message.
+        # 10 closed already. 11 a timeout and nothing else.
+        self.sql(f"""
+CREATE TABLE app (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL);
+CREATE TABLE workunit (id INTEGER NOT NULL PRIMARY KEY, name VARCHAR(254) NOT NULL, appid INTEGER NOT NULL,
+ error_mask INTEGER NOT NULL DEFAULT 0, canonical_resultid INTEGER NOT NULL DEFAULT 0,
+ max_error_results INTEGER NOT NULL DEFAULT 3, transition_time INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE result (id INTEGER NOT NULL PRIMARY KEY, workunitid INTEGER NOT NULL, server_state INTEGER NOT NULL,
+ outcome INTEGER NOT NULL, hostid INTEGER NOT NULL DEFAULT 0, exit_status INTEGER NOT NULL DEFAULT 0, stderr_out BLOB);
+INSERT INTO app VALUES (1,'usnm_ocr'),(2,'usnm_ocr_native');
+INSERT INTO workunit (id, name, appid) VALUES (1,'{name("1")}',1),(2,'{name("2")}',1),(3,'{name("3")}',1),
+ (4,'usnm_ocrb_{"4" * 64}',1),(5,'{name("5")}',1),(6,'{name("6")}',1),(7,'{name("7")}',1),(8,'{name("8")}',2),
+ (9,'{name("9")}',1),(10,'{name("a")}',1),(11,'{name("b")}',1);
+UPDATE workunit SET error_mask = 2 WHERE id = 5;
+UPDATE workunit SET canonical_resultid = 99 WHERE id = 6;
+UPDATE workunit SET max_error_results = 0 WHERE id = 10;
+INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
+ (10,1,5,3,12,1,UNHEX('{timeout}')),(11,1,2,0,0,0,''),
+ (20,2,5,3,12,1,UNHEX('{timeout}')),(21,2,4,0,13,0,''),
+ (30,3,5,3,12,1,UNHEX('{timeout}')),(31,3,5,1,13,0,''),
+ (40,4,5,3,12,1,UNHEX('{timeout}')),(50,5,5,3,12,1,UNHEX('{timeout}')),
+ (60,6,5,3,12,1,UNHEX('{timeout}')),(70,7,5,3,12,1,UNHEX('{other}')),
+ (80,8,5,3,12,1,UNHEX('{timeout}')),(100,10,5,3,12,1,UNHEX('{timeout}')),
+ (110,11,5,3,14,137,UNHEX('{timeout}'))""")
+
+    def units(self):
+        return {int(row[0]): (int(row[1]), int(row[2]) > 0) for row in self.sql(
+            "SELECT id, max_error_results, transition_time FROM workunit ORDER BY id")}
+
+    def test_only_an_open_single_page_unit_with_a_timeout_and_nothing_pending_is_closed(self):
+        with unittest.mock.patch.object(MODULE, "PAGE", 2):
+            found = MODULE.find(self.sql, 10)
+        self.assertEqual([(e["workunit"], e["result"], e["host"], e["exit_status"], e["error_results"])
+                          for e in found],
+                         [(self.name("1"), 10, 12, 1, 1), (self.name("b"), 110, 14, 137, 1)])
+        before = self.units()
+        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t0")
+        self.assertEqual([line["workunit"] for line in done], [self.name("1"), self.name("b")])
+        after = self.units()
+        self.assertEqual((after[1], after[11]), ((0, True), (0, True)))
+        for unit in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+            self.assertEqual(after[unit], before[unit], unit)
+        # The unsent replacement ended as not needed. No other result changed, none is gone.
+        self.assertEqual(self.sql("SELECT id, server_state, outcome FROM result WHERE id IN (11, 21, 31)"
+                                  " ORDER BY id"),
+                         [["11", "5", "5"], ["21", "4", "0"], ["31", "5", "1"]])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM result"), [["14"]])
+        self.assertEqual(MODULE.settle(self.sql, self.journal, "", 10, True, "t1"), ([], []))
+        self.assertEqual(len(MODULE.read_list(self.journal)), 2)
+
+    def test_a_replacement_sent_after_the_search_keeps_the_unit_open(self):
+        def sent_meanwhile(statement):
+            if "START TRANSACTION" in statement:
+                self.sql("UPDATE result SET server_state = 4, hostid = 15 WHERE id = 11")
+            return self.sql(statement)
+        found, done = MODULE.settle(sent_meanwhile, self.journal, "", 10, True, "t0")
+        self.assertEqual(len(found), 2)
+        self.assertEqual([line["workunit"] for line in done], [self.name("b")])
+        self.assertEqual(self.units()[1], (3, False))
+        self.assertEqual(self.sql("SELECT server_state, outcome FROM result WHERE id = 11"), [["4", "0"]])
+        # A run that stopped after its update is finished by the next one.
+        Path(self.journal).write_text(json.dumps(
+            {"workunit": self.name("b"), "job": "b" * 64, "state": "planned"}) + "\n")
+        found, done = MODULE.settle(self.sql, self.journal, "", 10, True, "t1")
+        self.assertEqual([(line["workunit"], line["recovered"]) for line in done], [(self.name("b"), True)])
 
 
 if __name__ == "__main__":

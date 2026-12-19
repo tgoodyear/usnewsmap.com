@@ -144,14 +144,9 @@ mod tests {
         std::fs::copy(held.join(JOB_FILE), work.path().join(JOB_FILE)).unwrap();
         let bundle = crate::bundle::work::load(work.path()).unwrap();
         let ok = |_: &Job| Ok(());
-        crate::bundle::work::run_with(
-            work.path(),
-            &bundle,
-            &engine,
-            &ok,
-        )
-        .await
-        .unwrap();
+        crate::bundle::work::run_with(work.path(), &bundle, &engine, &ok)
+            .await
+            .unwrap();
         let (results, texts, layouts) = outputs(work.path());
         let spool = s.project.join("results/0");
         std::fs::create_dir_all(&spool).unwrap();

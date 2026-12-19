@@ -9,14 +9,15 @@ gives such a page one attempt.
 `settle` reads the single-page `usnm_ocr` workunits that are still open, have a result that
 ended as a client error whose output holds the Tesseract time limit message, and have no
 result in progress. Without `--apply` it prints what it would do and writes nothing. With
-`--apply` it appends one line per workunit to the journal, then sets `max_error_results` to 0
-and `transition_time` to now, in one statement that only matches a workunit that is still
-open. The transitioner then marks the workunit as failed, the unsent replacement result ends
-as not needed, and the page takes the ordinary failed-page path. The step never sets
-`error_mask`, never deletes a row or a file, and never touches a scan.
+`--apply` it writes each workunit to the journal as planned, then, in one transaction per
+workunit that locks the unit and its results and checks them again, sets `max_error_results`
+to 0 and `transition_time` to now and ends the unsent replacement result as not needed. The
+outcome is then written to the journal. The transitioner marks the workunit as failed and
+the page takes the ordinary failed-page path. The step never sets `error_mask`, never
+deletes a row or a file, and never touches a scan.
 
-`list` prints the journal: one line per page set aside, with the reason
-"single-page tesseract timeout". It reads no database.
+`list` prints the pages set aside, one line each, with the reason
+"single-page tesseract timeout". It reads the journal and no database.
 
 A workunit that failed for any other reason is not matched and keeps its three attempts. A
 bundle workunit is never matched: its name has another form.
@@ -39,13 +40,20 @@ NAME = re.compile(r"usnm_([0-9a-f]{64})")
 TIMEOUT_TEXT = "tesseract took over"
 # The worker's last line on a failed run (#1869), when it prints one.
 FAILURE_LINE = "usnm_engine_failure "
-OVER, IN_PROGRESS, CLIENT_ERROR = 5, 4, 3
+UNSENT, IN_PROGRESS, OVER = 2, 4, 5
+SUCCESS, CLIENT_ERROR, DIDNT_NEED = 1, 3, 5
 # The end of a result's output is enough: the error and the failure line are its last lines.
 TAIL_BYTES = 4096
 DEFAULT_LIMIT = 500
 MAX_LIMIT = 5000
+# Result rows read per query, and the most queries one run makes, so a run of results that
+# only quote the message cannot hide the time limit failures behind it.
+PAGE = 500
+MAX_PAGES = 40
 CHUNK = 100
 
+# A unit with a result in progress, or one that came back as a success and waits for the
+# validator, is not matched: that attempt finishes.
 CANDIDATES = """
 SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
        (SELECT COUNT(*) FROM result e
@@ -58,23 +66,46 @@ SELECT w.name, r.id, r.hostid, r.exit_status, HEX(RIGHT(r.stderr_out, {tail})),
    AND w.error_mask = 0
    AND w.canonical_resultid = 0
    AND w.max_error_results > 0
+   AND r.id > {after}
    AND r.server_state = {over}
    AND r.outcome = {client_error}
    AND r.stderr_out LIKE '%{text}%'
    AND NOT EXISTS (SELECT 1 FROM result p
-                    WHERE p.workunitid = w.id AND p.server_state = {in_progress})
+                    WHERE p.workunitid = w.id
+                      AND (p.server_state = {in_progress}
+                           OR (p.server_state = {over} AND p.outcome = {success})))
  ORDER BY r.id
- LIMIT {limit}
+ LIMIT {page}
 """
 
+# One unit, in one transaction. The unit's row and its result rows are locked first, so the
+# scheduler cannot send a result while the unit is checked again and closed. The unsent
+# replacement is ended as not needed in the same transaction, as the transitioner would end
+# it, so nothing can be sent after the commit either. The last statement prints the name and
+# 1 when this transaction closed the unit.
 SET_ASIDE = """
-UPDATE workunit
-   SET max_error_results = 0, transition_time = UNIX_TIMESTAMP()
- WHERE name IN ({names})
-   AND error_mask = 0
-   AND canonical_resultid = 0
-   AND max_error_results > 0
+SET @wid = NULL, @closed = 0;
+START TRANSACTION;
+SELECT id INTO @wid FROM workunit WHERE name = '{name}' FOR UPDATE;
+SELECT COUNT(*) INTO @locked FROM result WHERE workunitid = @wid FOR UPDATE;
+UPDATE workunit w
+   SET w.max_error_results = 0, w.transition_time = UNIX_TIMESTAMP()
+ WHERE w.id = @wid
+   AND w.error_mask = 0
+   AND w.canonical_resultid = 0
+   AND w.max_error_results > 0
+   AND NOT EXISTS (SELECT 1 FROM result q
+                    WHERE q.workunitid = w.id
+                      AND (q.server_state = {in_progress}
+                           OR (q.server_state = {over} AND q.outcome = {success})));
+SET @closed = ROW_COUNT();
+UPDATE result SET server_state = {over}, outcome = {didnt_need}
+ WHERE workunitid = @wid AND server_state = {unsent} AND @closed = 1;
+COMMIT;
+SELECT '{name}', @closed;
 """
+
+CLOSED = "SELECT name FROM workunit WHERE name IN ({names}) AND max_error_results = 0"
 
 
 def mysql(defaults_file, database):
@@ -94,18 +125,23 @@ def timed_out(tail):
     """Whether a result's output says Tesseract ran past its limit.
 
     The time limit message must be there. When the worker also printed its failure line, the
-    class on the last such line must be "timeout", so another failure that only quotes the
-    message is left alone.
+    class there must be "timeout", so another failure that only quotes the message is left
+    alone. The line is read as the server reads it (`EngineFailure::last_in`): the last line
+    that holds the marker counts, wherever the marker is on it, and the first JSON value
+    after the marker is the failure. A line that cannot be read is no line.
     """
     if TIMEOUT_TEXT not in tail:
         return False
-    lines = [line for line in tail.splitlines() if line.startswith(FAILURE_LINE)]
+    lines = [line for line in tail.splitlines() if FAILURE_LINE in line]
     if not lines:
         return True
     try:
-        return json.loads(lines[-1][len(FAILURE_LINE):]).get("class") == "timeout"
-    except (ValueError, AttributeError):
-        return False
+        failure, _ = json.JSONDecoder().raw_decode(lines[-1].split(FAILURE_LINE, 1)[1].lstrip())
+    except ValueError:
+        return True
+    if not isinstance(failure, dict) or "class" not in failure:
+        return True
+    return failure["class"] == "timeout"
 
 
 def page_of(handoff, job):
@@ -120,28 +156,72 @@ def page_of(handoff, job):
 
 
 def find(sql, limit):
-    """The workunits to set aside, one entry each, in the order their first timeout was read."""
-    rows = sql(CANDIDATES.format(tail=TAIL_BYTES, over=OVER, client_error=CLIENT_ERROR,
-                                 in_progress=IN_PROGRESS, app=APP, text=TIMEOUT_TEXT,
-                                 limit=int(limit)))
+    """Up to `limit` workunits to set aside, in the order their first timeout was read.
+
+    The limit counts accepted workunits. Rows that are rejected here are passed over by
+    reading on from the last result id, for at most MAX_PAGES queries.
+    """
     found = {}
-    for row in rows:
-        if len(row) != 6:
-            continue
-        name, result, host, exit_status, tail_hex, errors = row
-        match = NAME.fullmatch(name)
-        if not match or name in found:
-            continue
-        try:
-            tail = binascii.unhexlify(tail_hex).decode("utf-8", "replace")
-        except (binascii.Error, ValueError):
-            continue
-        if not timed_out(tail):
-            continue
-        found[name] = {"workunit": name, "job": match.group(1), "result": int(result),
-                       "host": int(host), "exit_status": int(exit_status),
-                       "error_results": int(errors)}
+    after = 0
+    for _ in range(MAX_PAGES):
+        rows = sql(CANDIDATES.format(
+            tail=TAIL_BYTES, over=OVER, client_error=CLIENT_ERROR, in_progress=IN_PROGRESS,
+            success=SUCCESS, app=APP, text=TIMEOUT_TEXT, after=after, page=PAGE))
+        for row in rows:
+            if len(row) != 6 or not row[1].isdigit():
+                continue
+            name, result, host, exit_status, tail_hex, errors = row
+            after = max(after, int(result))
+            match = NAME.fullmatch(name)
+            if not match or name in found:
+                continue
+            try:
+                tail = binascii.unhexlify(tail_hex).decode("utf-8", "replace")
+                entry = {"workunit": name, "job": match.group(1), "result": int(result),
+                         "host": int(host), "exit_status": int(exit_status),
+                         "error_results": int(errors)}
+            except (binascii.Error, ValueError):
+                continue
+            if timed_out(tail):
+                found[name] = entry
+                if len(found) >= limit:
+                    return list(found.values())
+        if len(rows) < PAGE:
+            break
     return list(found.values())
+
+
+def write(out, line):
+    out.write(json.dumps(line, sort_keys=True) + "\n")
+    out.flush()
+    os.fsync(out.fileno())
+
+
+def reconcile(sql, journal, out, now):
+    """Finishes what an interrupted run left: a planned line with no outcome after it.
+
+    The unit is read again. If it is closed, the page is recorded as set aside. If not, the
+    line is closed as left open, and the next search finds the unit again.
+    """
+    pending = {}
+    for line in read_journal(journal):
+        if line.get("state") == "planned":
+            pending[line["workunit"]] = line
+        else:
+            pending.pop(line.get("workunit"), None)
+    names = [name for name in pending if NAME.fullmatch(name)]
+    recovered = []
+    for start in range(0, len(names), CHUNK):
+        chunk = names[start:start + CHUNK]
+        closed = {row[0] for row in sql(CLOSED.format(
+            names=", ".join(f"'{name}'" for name in chunk)))}
+        for name in chunk:
+            state = "set_aside" if name in closed else "left_open"
+            line = {**pending[name], "state": state, "set_aside_at": now, "recovered": True}
+            write(out, line)
+            if state == "set_aside":
+                recovered.append(line)
+    return recovered
 
 
 def settle(sql, journal, handoff, limit, apply, now):
@@ -149,37 +229,44 @@ def settle(sql, journal, handoff, limit, apply, now):
     if not apply:
         return find(sql, limit), []
     os.makedirs(os.path.dirname(journal) or ".", exist_ok=True)
-    done = []
-    # The journal is opened before any update, so a page is never set aside without a place
-    # to record it. Its lock keeps two runs from recording the same workunit twice.
+    # The journal's lock keeps two runs apart. Each unit is written to the journal as planned
+    # and synced before its update, and its outcome is written after, so a run that stops in
+    # between leaves a line the next run finishes (`reconcile`).
     with open(journal, "a", encoding="utf-8") as out:
         fcntl.flock(out, fcntl.LOCK_EX)
+        done = reconcile(sql, journal, out, now)
         found = find(sql, limit)
         for start in range(0, len(found), CHUNK):
             chunk = found[start:start + CHUNK]
-            names = ", ".join(f"'{entry['workunit']}'" for entry in chunk)
-            sql(SET_ASIDE.format(names=names))
-            closed = {row[0] for row in sql(
-                f"SELECT name FROM workunit WHERE name IN ({names}) AND max_error_results = 0")}
             for entry in chunk:
-                if entry["workunit"] not in closed:
-                    continue
-                line = {"reason": REASON, "set_aside_at": now,
-                        "page": page_of(handoff, entry["job"]), **entry}
-                out.write(json.dumps(line, sort_keys=True) + "\n")
-                out.flush()
-                os.fsync(out.fileno())
-                done.append(line)
+                entry["reason"] = REASON
+                entry["page"] = page_of(handoff, entry["job"])
+                write(out, {**entry, "state": "planned", "planned_at": now})
+            rows = sql("".join(SET_ASIDE.format(
+                name=entry["workunit"], in_progress=IN_PROGRESS, over=OVER, success=SUCCESS,
+                didnt_need=DIDNT_NEED, unsent=UNSENT) for entry in chunk))
+            closed = {row[0] for row in rows if len(row) == 2 and row[1] == "1"}
+            for entry in chunk:
+                state = "set_aside" if entry["workunit"] in closed else "left_open"
+                line = {**entry, "state": state, "set_aside_at": now}
+                write(out, line)
+                if state == "set_aside":
+                    done.append(line)
     return found, done
 
 
-def read_list(journal):
+def read_journal(journal):
     """Every line of the journal. A missing journal is an empty list."""
     try:
         with open(journal, encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
     except FileNotFoundError:
         return []
+
+
+def read_list(journal):
+    """The pages set aside: the journal's lines in that state."""
+    return [line for line in read_journal(journal) if line.get("state") == "set_aside"]
 
 
 def main(argv=None, sql=None, out=sys.stdout):
@@ -211,6 +298,7 @@ def main(argv=None, sql=None, out=sys.stdout):
     found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now)
     print(json.dumps({"reason": REASON, "applied": args.apply, "found": len(found),
                       "set_aside": len(done),
+                      "recovered": sum(1 for line in done if line.get("recovered")),
                       "workunits": [entry["workunit"] for entry in found]}), file=out)
     return 0
 
