@@ -1013,7 +1013,10 @@ mod tests {
     }
 
     async fn wait_for_sitemap(state: &Arc<AppState>) -> String {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // The first generation is CPU-bound and took 25 s on a loaded host, so
+        // the bound only catches a hang; a healthy run returns as soon as the
+        // sitemap is served.
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
             loop {
                 let (status, xml) = http(state, "/sitemap.xml").await;
                 if status == StatusCode::OK {
