@@ -121,7 +121,10 @@ A `page` goes only when all of these hold as well:
     live job with no record under --dispatch-jobs is looked for in every batch of --archive and
     of each --dispatch-archive (batches/NNNN/handoff/dispatch/jobs/<id>/record.json), and the
     record found there meets the same tests. The batches are listed once in a run, one
-    directory listing for each, when the first such job is met. Every copy found is read: a
+    directory listing for each, before the locks are taken (under a watchdog of its own), and
+    under the locks only the newest batch known and those made since are listed again, so the
+    locks are not held for a walk of every batch. A run that starts past the live jobs lists
+    none. A link that leads nowhere on the way to a batch's records ends the run. Every copy found is read: a
     copy that cannot be read, a job directory there with no record, and copies in two batches
     that are not the same record ("archived dispatch records disagree") each keep the `page`,
     and a batch whose records cannot be listed ends the run. The age of an archived record is
@@ -160,7 +163,8 @@ at a bound gives `last` in its summary; --resume-after with that value goes on p
 looked at. --cursor FILE does this without the operator: a run that stops writes `last` there,
 the next run with the same file starts past it, and a run that reaches the end removes the file,
 so the same command run again and again goes through every job and then starts over. A dry run
-writes the file too: give it a file of its own. A missing <archive>/batches (an archive that is not mounted), a batch directory that
+writes the file too: give it a file of its own. A --delete run reads the file again and
+writes it while it holds the locks, so two runs with one file do not repeat each other. A missing <archive>/batches (an archive that is not mounted), a batch directory that
 is a link, and a bridge receipt that is not the complete receipt of its batch's manifest and
 plan each end the run with nothing deleted. The run reads every batch's receipt, manifest and
 plan once before it takes the locks, and under them reads again only a batch whose files changed.
@@ -850,37 +854,45 @@ def archived_dispatch(job, paths):
 class ArchivedDispatch:
     """Where the archived dispatch record of each live job is: every
     batches/NNNN/handoff/dispatch/jobs/<id>/record.json under --archive and each
-    --dispatch-archive, as `archive_history.py dispatch` writes them. The batches are listed
-    once, the first time a live job has no live dispatch record: one listing per batch, not one
-    lookup per job and batch. Only the live jobs' ids are held."""
+    --dispatch-archive, as `archive_history.py dispatch` writes them. `listed` reads one
+    listing per batch, not one lookup per job and batch, and holds only the live jobs' ids. It
+    is called before the locks are taken and again under them, when it lists only the newest
+    batch it knew and those made since: the archive step adds records to no older batch."""
 
-    def __init__(self, a, alive):
-        self.a, self.alive, self.index, self.used = a, alive, None, 0
+    def __init__(self, a):
+        self.a, self.index, self.newest, self.used = a, None, {}, 0
 
     def __call__(self, job):
-        if self.index is None:
-            self.index = self.listed()
-        paths = self.index.get(job, [])
+        paths = sorted(self.index.get(job, ()))
         self.used += bool(paths)
         return paths
 
-    def listed(self):
+    def listed(self, alive):
         live = {name for name in os.listdir(os.path.join(self.a.root, "jobs")) if BUNDLE_ID.fullmatch(name)}
-        index = {}
+        again, self.index = self.index is not None, self.index or {}
         for root in dict.fromkeys([self.a.archive] + self.a.dispatch_archive):
-            for batch in batch_dirs(root):
-                self.alive()
+            batches = batch_dirs(root)
+            for batch in batches:
+                if again and os.path.basename(batch) < self.newest.get(root, ""):
+                    continue
+                alive()
                 jobs = os.path.join(batch, "handoff", "dispatch", "jobs")
                 try:
                     names = os.listdir(jobs)
                 except FileNotFoundError:
-                    continue  # a batch with no dispatch records here, as in the bridge's archive
+                    # A batch with no dispatch records here, as in the bridge's archive. A link
+                    # that leads nowhere is not that: the records behind it are not known.
+                    for part in (os.path.dirname(os.path.dirname(jobs)), os.path.dirname(jobs), jobs):
+                        if os.path.islink(part):
+                            sys.exit(f"error: {part} is a link that leads nowhere; nothing deleted")
+                    continue
                 except OSError as e:
                     # Not known to be empty: a record it holds could disagree with another batch's.
                     sys.exit(f"error: {jobs} cannot be listed ({e}); nothing deleted")
                 for name in live.intersection(names):
-                    index.setdefault(name, []).append(os.path.join(jobs, name, "record.json"))
-        return index
+                    self.index.setdefault(name, set()).add(os.path.join(jobs, name, "record.json"))
+            if batches:
+                self.newest[root] = os.path.basename(batches[-1])
 
 
 def same_dispatch(record, dispatch):
@@ -1083,21 +1095,40 @@ def prune_job_pages(a):
               "checked": 0, "examined": 0, "last": a.resume_after}
     confirmed = load_confirmed(a.confirmed, a.max_confirmed_age_hours * 3600, now)
     locks = list(a.lock_file or DEFAULT_STEP_LOCKS) + [os.path.join(a.root, ".lock")]
+    archived = ArchivedDispatch(a)
+    cursor_error = None
+
+    def starts_live():
+        return not a.resume_after or a.resume_after.startswith(LIVE)
+
     with contextlib.ExitStack() as stack:
         journal = None
         alive = time.time  # a dry run holds no lock: nothing watches it
+        if a.cursor:
+            # A first look, to know whether this run reads live jobs. Read again under the locks.
+            a.resume_after = read_cursor(a.cursor, CURSOR)
         if a.delete:
-            # Before the locks: read every batch's receipt, manifest and plan once.
+            # Before the locks: read every batch's receipt, manifest and plan once, and list the
+            # archived dispatch records, so that the locks are not held for a walk of every batch.
             unfinished_batch_jobs(a.archive)
+            if starts_live():
+                with watched(a.stall_secs, "prune-job-pages", " while it listed the archived batches") as listing:
+                    archived.listed(listing)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
             alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks"))
             check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
             alive()
+            if a.cursor:
+                # Under the locks: another run with this file has written where it stopped.
+                a.resume_after = read_cursor(a.cursor, CURSOR)
+        totals["last"] = a.resume_after
+        if starts_live():
+            # Before any page goes. Under the locks this lists only the newest batches again.
+            archived.listed(alive)
         # Read under the locks: the archive's bridge step writes its plan while it holds them.
         unfinished = unfinished_batch_jobs(a.archive)
         unlinked = {}  # (device, inode) -> names a dry run has counted as removed
-        archived = ArchivedDispatch(a, alive)
         after = cursor_key(*CURSOR.fullmatch(a.resume_after).groups()) if a.resume_after else None
         for place, job, directory, dispatch_paths in job_dirs(a):
             alive()
@@ -1160,6 +1191,14 @@ def prune_job_pages(a):
                 totals["bytes_freed"] += st.st_size
             else:
                 totals["still_linked"] += 1
+        if a.cursor:
+            # While the locks are held, so that a run that waited for them reads it. A stopped
+            # run leaves where the next one starts. A run that reached the end takes the file
+            # away, so the next one starts again at the first job.
+            try:
+                write_cursor(a.cursor, totals["last"] if totals["stopped"] else None)
+            except OSError as e:
+                cursor_error = e
     summary = {"time": stamp, "step": "prune-job-pages", "deleted": bool(a.delete),
                "pages": totals["pages"], "bytes": totals["bytes"], "bytes_freed": totals["bytes_freed"],
                "gib_freed": round(totals["bytes_freed"] / 2**30, 2), "still_linked": totals["still_linked"],
@@ -1170,14 +1209,9 @@ def prune_job_pages(a):
                # With `stopped`: what --resume-after takes to go on past the jobs this run looked at.
                "last": totals["last"]}
     print(json.dumps(summary, sort_keys=True))
-    if a.cursor:
-        # A stopped run leaves where the next one starts. A run that reached the end takes the
-        # file away, so the next one starts again at the first job.
-        try:
-            write_cursor(a.cursor, totals["last"] if totals["stopped"] else None)
-        except OSError as e:
-            sys.exit(f"error: --cursor {a.cursor} cannot be written ({e}): the next run needs "
-                     f"--resume-after with the summary's `last`")
+    if cursor_error:
+        sys.exit(f"error: --cursor {a.cursor} cannot be written ({cursor_error}): the next run needs "
+                 f"--resume-after with the summary's `last`")
     return 1 if totals["stopped"] in STOPPED_FAILURES else 0
 
 
@@ -1315,8 +1349,6 @@ def main(argv=None):
         check_kept_roots(a)
         if a.cursor and a.resume_after:
             sys.exit("error: --cursor and --resume-after both name where to start: give one")
-        if a.cursor:
-            a.resume_after = read_cursor(a.cursor, CURSOR)
         if a.resume_after and not CURSOR.fullmatch(a.resume_after):
             sys.exit("error: --resume-after takes the `last` value of a summary (live/<id> or NNNN/<id>)")
         if not a.min_age_days >= 5:

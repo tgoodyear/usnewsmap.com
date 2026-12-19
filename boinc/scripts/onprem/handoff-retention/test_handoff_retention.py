@@ -1326,14 +1326,44 @@ class PruneJobPages(unittest.TestCase):
         with mock.patch.object(hr.os, "listdir", listdir):
             summary = self.p.run("--delete")
         self.assertEqual((summary["pages"], summary["dispatch_from_archive"]), (6, 5))
+        # Every batch before the locks are taken, and under them only the newest one again.
         self.assertEqual(sorted(x for x in listed if x.endswith("handoff/dispatch/jobs")),
-                         [str(self.p.archive / "batches" / number / "handoff/dispatch/jobs") for number in ("0001", "0002")])
-        # No job needs the archive: no batch's records are listed at all.
+                         [str(self.p.archive / "batches" / number / "handoff/dispatch/jobs")
+                          for number in ("0001", "0002", "0002")])
+        # A run that starts past the live jobs lists no batch's records.
         listed.clear()
-        self.p.job(7)
         with mock.patch.object(hr.os, "listdir", listdir):
-            self.p.run("--delete")
+            self.p.run("--delete", "--resume-after", "0001/" + "0" * 64)
         self.assertEqual([x for x in listed if x.endswith("handoff/dispatch/jobs")], [])
+
+    def test_a_record_archived_while_the_run_waited_for_the_locks_is_read(self):
+        d = self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                self.p.archived_record(1, "0002", held="scope")
+                yield
+
+        with mock.patch.object(hr, "flocked", flocked):
+            summary = self.p.run("--delete")
+        self.assertEqual((summary["pages"], summary["kept"]), (0, {hr.RECORDS_DISAGREE: 1}))
+        self.assertTrue((d / "page").exists())
+
+    def test_a_link_that_leads_nowhere_in_a_batch_stops_the_run(self):
+        d = self.p.job(1, dispatch=None)
+        self.p.archived_record(1, "0001")
+        for depth, part in enumerate(("handoff", "handoff/dispatch", "handoff/dispatch/jobs")):
+            batch = self.p.archive / "batches" / f"000{depth + 2}"
+            (batch / part).parent.mkdir(parents=True)
+            (batch / part).symlink_to(batch / "nowhere")
+            with self.assertRaises(SystemExit) as stopped:
+                self.p.run("--delete")
+            self.assertIn("leads nowhere; nothing deleted", str(stopped.exception.code))
+            (batch / part).unlink()
+        self.assertTrue((d / "page").exists())
 
     def test_a_batch_whose_dispatch_records_cannot_be_listed_stops_the_run(self):
         d = self.p.job(1, dispatch=None)
@@ -1352,23 +1382,19 @@ class PruneJobPages(unittest.TestCase):
         self.assertTrue((d / "page").exists())
 
     def test_the_watchdog_hears_from_the_run_for_each_batch_listed(self):
-        self.p.job(1)
+        self.p.job(1, dispatch=None)
         for n in range(1, 5):
             self.p.batch(f"000{n}")
-        beats = []
+        beats = {}
 
         @contextlib.contextmanager
         def watched(secs, step, held=""):
-            yield lambda: beats.append(1)
+            yield lambda: beats.update({held: beats.get(held, 0) + 1})
 
         with mock.patch.object(hr, "watched", watched):
             self.p.run("--delete")
-            without = len(beats)
-            self.p.job(2, dispatch=None)
-            beats.clear()
-            self.p.run("--delete")
-        # One more job, and one beat for each of the four batches its record was looked for in.
-        self.assertEqual(len(beats) - without, 1 + 4)
+        # Four batches before the locks. Under them: the start, the newest batch, the one job.
+        self.assertEqual(beats, {" while it listed the archived batches": 4, " while it held the locks": 3})
 
     def test_a_cursor_file_carries_a_stopped_run_on_and_goes_when_the_end_is_reached(self):
         jobs = [self.p.job(n) for n in (1, 2, 3)]
@@ -1384,6 +1410,20 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual((summary["examined"], summary["stopped"]), (2, "bound reached"))
         with self.assertRaises(SystemExit):
             self.p.run("--cursor", str(cursor), "--resume-after", summary["last"])
+        # A run that waited for the locks starts where the run that held them stopped.
+        cursor.unlink()
+        real = hr.flocked
+
+        @contextlib.contextmanager
+        def flocked(*args, **kwargs):
+            with real(*args, **kwargs):
+                cursor.write_text(f"live/{jobs[1].name}\n")
+                yield
+                self.assertFalse(cursor.exists())  # written before the locks are let go
+
+        with mock.patch.object(hr, "flocked", flocked):
+            summary = self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual((summary["examined"], summary["stopped"]), (1, None))
         # A file that does not hold a job is not a place to start from.
         cursor.write_text("somewhere\n")
         summary = self.p.run("--max-examined", "5", "--cursor", str(cursor))
