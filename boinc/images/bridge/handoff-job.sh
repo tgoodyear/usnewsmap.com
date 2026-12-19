@@ -125,7 +125,9 @@
 #                         [COLLECT_PARALLEL=<1 to 8, default 1>] jobs collected at once (#1447)
 #                         copies the dispatch root, spool/<id>/ and gold/trust.json down, runs
 #                         usnm-boinc collect --trust into ocr-out (a terminal BOINC failure:
-#                         collect without a host or trust list, which marks the job failed) and
+#                         collect without a host or trust list, which marks the job failed and
+#                         ends this job with status 10: with JOB_IDS such a job is counted as
+#                         handled and the step fails only for other failures, #2518) and
 #                         writes back that job's entry; a job that came off the work queues
 #                         then has its queue message deleted (a failure there only warns: the
 #                         message comes back and the ledger makes the page's second read a no-op).
@@ -186,14 +188,38 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
   [ "$parallel" -eq 1 ] || [ "$(printf '%s\n' "${batch_ids[@]}" | sort -u | wc -l)" -eq "${#batch_ids[@]}" ] ||
     fail "JOB_IDS names each job once when COLLECT_PARALLEL is above 1"
-  failed=0 running=()
-  # reap: waits for any running collect to end (bash 3.2 has no wait -n) and counts its failure.
+  failed=0 terminal=0 running=()
+  # A job whose workunit failed for good is handled, not failed (#2518): its collect marked
+  # the journal failed, wrote it back and ended with status 10 (TERMINAL_RECORDED_EXIT). Any
+  # other status but 0 is a collect that could not do its work.
+  # collect_one: one job by the single-job path. Returns that path's status.
+  collect_one() {
+    local rc=0
+    JOB_ID=$1 JOB_IDS="" bash "${BASH_SOURCE[0]}" || rc=$?
+    case $rc in
+      0) ;;
+      10) log "collect recorded a terminal failure for $1" ;;
+      *) log "collect failed for $1" ;;
+    esac
+    return "$rc"
+  }
+  # count: adds one job's status to the totals.
+  count() {
+    case $1 in
+      0) ;;
+      10) terminal=$((terminal + 1)) ;;
+      *) failed=$((failed + 1)) ;;
+    esac
+  }
+  # reap: waits for any running collect to end (bash 3.2 has no wait -n) and counts its status.
   reap() {
-    local i
+    local i rc
     while :; do
       for i in "${!running[@]}"; do
         ! kill -0 "${running[i]}" 2> /dev/null || continue
-        wait "${running[i]}" || failed=$((failed + 1))
+        rc=0
+        wait "${running[i]}" || rc=$?
+        count "$rc"
         unset 'running[i]'
         running=(${running[@]+"${running[@]}"})
         return
@@ -205,13 +231,16 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
     [ "${#running[@]}" -lt "$parallel" ] || reap
     log "collect $id"
     if [ "$parallel" -eq 1 ]; then
-      JOB_ID=$id JOB_IDS="" bash "${BASH_SOURCE[0]}" || { log "collect failed for $id"; failed=$((failed + 1)); }
+      rc=0
+      collect_one "$id" || rc=$?
+      count "$rc"
     else
-      (JOB_ID=$id JOB_IDS="" bash "${BASH_SOURCE[0]}" || { log "collect failed for $id"; exit 1; }) &
+      collect_one "$id" &
       running+=("$!")
     fi
   done
   while [ "${#running[@]}" -gt 0 ]; do reap; done
+  [ "$terminal" -eq 0 ] || log "collect recorded $terminal of ${#batch_ids[@]} jobs as failed for good"
   [ "$failed" -eq 0 ] || fail "collect failed for $failed of ${#batch_ids[@]} jobs"
   exit 0
 fi
@@ -745,7 +774,9 @@ case "${HANDOFF_STEP:-}" in
     fi
     rc=0
     if [ -e "$work/spool/usnm_${JOB_ID}_error" ] || [ -e "$work/spool/usnm_${JOB_ID}_no_output_files" ]; then
-      # A terminal BOINC failure has no canonical host; collect marks the job failed.
+      # A terminal BOINC failure has no canonical host; collect marks the job failed and ends
+      # with status 10. The journal is written back below, and a write that fails ends this
+      # job with status 1 instead, so status 10 always means a journal that is in place.
       usnm-boinc collect --root "$root" --spool "$work/spool" --job "$JOB_ID" \
         --curated-url "$CURATED_URL" --out-url "$OUT_URL" || rc=$?
     else

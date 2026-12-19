@@ -804,6 +804,10 @@ async fn a_failed_result_is_saved_with_the_terminal_proof_and_a_bad_one_never_bl
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), "BOINC terminal failure");
+            // The typed error is what gives the command its own exit status (#2518).
+            assert!(error
+                .downcast_ref::<usnm_boinc::TerminalRecorded>()
+                .is_some());
             let record = usnm_boinc::load(&root, &id).unwrap();
             assert_eq!(record.stage, Stage::Failed);
             record

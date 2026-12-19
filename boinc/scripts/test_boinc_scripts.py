@@ -2388,6 +2388,88 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.assertEqual([c.split("--job ")[1].split()[0] for c in collects], [j1, j2, j3])
         self.assertTrue(all("--host-id 8" in c for c in collects))
 
+    def terminal_stub(self, terminal, broken=(), unwritten=()):
+        """A usnm-boinc whose spool for each of `terminal` holds the error marker and whose
+        collect of it ends as the real one does once the journal says failed (status 10).
+        `broken` jobs fail in collect, and the journal of an `unwritten` job can't go back."""
+        marks = "".join(f'    [ "$job" != {j} ] || : > "$spool/usnm_{j}_error"\n' for j in terminal)
+        ends = "".join(f'    [ "$job" != {j} ] || exit 10\n' for j in terminal)
+        ends += "".join(f'    [ "$job" != {j} ] || exit 1\n' for j in broken)
+        puts = "".join(f'  "handoff put "*"dispatch/jobs/{j}"*) exit 1 ;;\n' for j in unwritten)
+        self.stub('to="" job="" spool=""; for ((i = 1; i <= $#; i++)); do j=$((i + 1))\n'
+                  '  case ${!i} in --to) to=${!j} ;; --job) job=${!j} ;; --spool) spool=${!j} ;; esac; done\n'
+                  'case "$*" in\n'
+                  '  "handoff get-file"*) mkdir -p "$(dirname "$to")" && : > "$to" ;;\n'
+                  '  "handoff get-spool"*) mkdir -p "$spool"\n' + marks +
+                  '    for a in "$@"; do [ "$prev" = --trust-out ] && echo "{}" > "$a"; prev=$a; done; echo 8 ;;\n'
+                  '  "collect"*)\n' + ends + '    ;;\n' + puts +
+                  'esac')
+        with open(os.path.join(self.tmp, "bin", "sleep"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(self.tmp, "bin", "sleep"), 0o755)
+
+    def test_handoff_collect_batch_counts_a_page_that_failed_for_good_as_handled(self):
+        # #2518: a job whose workunit failed for good no longer fails the step. Its journal is
+        # marked failed and written back in the same run, and the step says how many there were.
+        j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
+        for parallel in ("1", "2"):
+            with self.subTest(parallel=parallel):
+                self.terminal_stub([j2])
+                # A second run finds the same journal and ends the same way.
+                for _ in range(2):
+                    if os.path.exists(self.log):
+                        os.unlink(self.log)
+                    r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stderr.count(f"collect recorded a terminal failure for {j2}"), 1)
+                    self.assertIn("collect recorded 1 of 3 jobs as failed for good", r.stderr)
+                    self.assertNotIn("collect failed for", r.stderr)
+                    calls = self.calls()
+                    # The failed job is collected with no host and no trust list, its journal goes
+                    # back once, and its queue message is left for the dead letter.
+                    failed = [c for c in calls if c.startswith("collect ") and f"--job {j2}" in c]
+                    self.assertEqual(len(failed), 1)
+                    self.assertNotIn("--trust", failed[0])
+                    self.assertEqual(len([c for c in calls if c.startswith("handoff put ")
+                                          and c.endswith(f"--prefix dispatch/jobs/{j2}")]), 1)
+                    self.assertEqual(len([c for c in calls if c.startswith("collect ")]), 3)
+
+    def test_handoff_collect_batch_still_fails_on_any_other_failure(self):
+        j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
+        for parallel in ("1", "2"):
+            # A page that failed for good beside a collect that could not do its work.
+            with self.subTest(parallel=parallel, case="terminal and broken"):
+                self.terminal_stub([j2], broken=[j3])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("collect recorded 1 of 3 jobs as failed for good", r.stderr)
+                self.assertIn(f"collect failed for {j3}", r.stderr)
+                self.assertNotIn(f"collect failed for {j2}", r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+            # A failed job whose journal can't be written back is not handled.
+            with self.subTest(parallel=parallel, case="journal not written"):
+                self.terminal_stub([j2], unwritten=[j2])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(f"could not write dispatch/jobs/{j2} back", r.stderr)
+                self.assertIn(f"collect failed for {j2}", r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+                self.assertNotIn("as failed for good", r.stderr)
+            # A collect that fails with no page failed for good, as before.
+            with self.subTest(parallel=parallel, case="broken alone"):
+                self.terminal_stub([], broken=[j3])
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+                self.assertNotIn("as failed for good", r.stderr)
+
+    def test_handoff_collect_of_one_job_that_failed_for_good_keeps_a_status_of_its_own(self):
+        j1 = "1" * 64
+        self.terminal_stub([j1])
+        r = self.handoff("collect", JOB_ID=j1)
+        self.assertEqual(r.returncode, 10, r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith("claim finish")])
+
     def test_handoff_collect_batch_rejects_mixed_or_malformed_ids(self):
         j1 = "1" * 64
         for extra in ({"JOB_IDS": j1, "JOB_ID": j1}, {"JOB_IDS": "not-a-job"},
