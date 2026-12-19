@@ -349,6 +349,24 @@ class SinglePageTimeouts(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.settle("--deadline-secs", "0")
 
+    def test_a_run_that_finds_the_journal_held_is_skipped_and_says_so(self):
+        self.db.workunit(f"usnm_{JOB}")
+        self.db.result(f"usnm_{JOB}", TIMEOUT)
+        Path(self.journal).parent.mkdir(parents=True, exist_ok=True)
+        with open(self.journal, "a", encoding="utf-8") as held:
+            MODULE.fcntl.flock(held, MODULE.fcntl.LOCK_EX)
+            summary = self.settle("--apply")
+        self.assertEqual(summary, {"reason": MODULE.REASON, "applied": False,
+                                   "skipped": "another run holds the journal"})
+        self.assertEqual((self.db.updates, Path(self.journal).read_bytes()), ([], b""))
+        self.assertEqual(self.settle("--apply")["set_aside"], 1)
+
+    def test_each_statement_carries_the_servers_own_limits(self):
+        self.assertEqual(MODULE.session_limits(42.7),
+                         "SET SESSION max_execution_time = 42700, innodb_lock_wait_timeout = 42;\n")
+        self.assertEqual(MODULE.session_limits(0.0001),
+                         "SET SESSION max_execution_time = 1, innodb_lock_wait_timeout = 1;\n")
+
     def test_two_timeouts_on_one_workunit_make_one_line(self):
         self.db.workunit(f"usnm_{JOB}")
         self.db.result(f"usnm_{JOB}", TIMEOUT, host=3)
@@ -458,6 +476,30 @@ INSERT INTO result VALUES (9,9,5,3,19,1,UNHEX('{quoted}')),
                          [["12", "5", "5"], ["22", "2", "0"]])
         self.assertEqual(self.sql("SELECT id, transition_time > 1 FROM workunit WHERE id IN (1, 2) ORDER BY id"),
                          [["1", "1"], ["2", "0"]])
+
+    def test_the_server_ends_a_read_or_a_lock_wait_past_the_limits(self):
+        limits = MODULE.session_limits(1)
+        self.assertEqual(self.sql(limits + "SELECT @@max_execution_time, @@innodb_lock_wait_timeout"),
+                         [["1000", "1"]])
+        with self.assertRaises(subprocess.CalledProcessError) as ended:
+            self.sql(MODULE.session_limits(0.001) + "SELECT COUNT(*) FROM information_schema.columns a,"
+                     " information_schema.columns b, information_schema.columns c")
+        self.assertIn("3024", ended.exception.stderr)
+        # Another session holds unit 1's row. The step's transaction gives up and changes nothing.
+        holder = subprocess.Popen(
+            ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1",
+             f"--port={os.environ['USNM_WORK_VOLUME_MYSQL_PORT']}", "--user=root",
+             f"--database={self.DATABASE}", "--execute",
+             "START TRANSACTION; SELECT id FROM workunit WHERE id = 1 FOR UPDATE; SELECT SLEEP(4)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            MODULE.time.sleep(1)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.sql(limits + MODULE.SET_ASIDE.format(
+                    name=name("1"), in_progress=4, over=5, success=1, didnt_need=5, unsent=2))
+        finally:
+            holder.wait()
+        self.assertEqual(self.sql("SELECT max_error_results FROM workunit WHERE id = 1"), [["3"]])
 
     def test_a_replacement_sent_after_the_search_keeps_the_unit_open(self):
         def sent_meanwhile(statement):

@@ -150,15 +150,32 @@ class Deadline:
         return self.left() <= 0
 
 
+class Busy(Exception):
+    """Another run holds the journal's lock."""
+
+
+def session_limits(seconds):
+    """The statement that bounds the session's work on the server to the time left.
+
+    Stopping the client does not stop a statement on the server at once. The server itself
+    ends a read that runs longer than `max_execution_time`, and a statement that waits longer
+    than `innodb_lock_wait_timeout` for a row lock. The client then exits on that error, the
+    connection closes and the server rolls the open transaction back.
+    """
+    return (f"SET SESSION max_execution_time = {max(1, int(seconds * 1000))}, "
+            f"innodb_lock_wait_timeout = {max(1, int(seconds))};\n")
+
+
 def mysql(defaults_file, database, deadline):
     """Runs one statement with the mysql client and returns its rows as lists of fields.
 
-    A statement gets what is left of the run's time. One that is still running then is
-    stopped, and its open transaction is rolled back by the server.
+    A statement gets what is left of the run's time, on the server (`session_limits`) and
+    as the client's own limit.
     """
     def run(statement):
         if deadline.over():
             raise TimeoutError("the run's time is used up")
+        statement = session_limits(deadline.left()) + statement
         out = subprocess.run(
             ["mysql", f"--defaults-extra-file={defaults_file}", "--ssl",
              "--ssl-verify-server-cert", "--ssl-ca=/usr/local/share/usnm/mysql-ca.pem",
@@ -292,11 +309,15 @@ def settle(sql, journal, handoff, limit, apply, now, deadline=None):
     if not apply:
         return find(sql, limit, deadline), []
     os.makedirs(os.path.dirname(journal) or ".", exist_ok=True)
-    # The journal's lock keeps two runs apart. Each unit is written to the journal as planned
+    # The journal's lock keeps two runs apart. It is taken without waiting: a run that finds
+    # it held leaves the work to the run that holds it (`Busy`). Each unit is written to the journal as planned
     # and synced before its update, and its outcome is written after, so a run that stops in
     # between leaves a line the next run finishes (`reconcile`).
     with open(journal, "a", encoding="utf-8") as out:
-        fcntl.flock(out, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Busy() from None
         done, earlier = reconcile(sql, journal, out, now)
         sweep(sql, earlier + [line["workunit"] for line in done])
         found = find(sql, limit, deadline)
@@ -377,8 +398,13 @@ def main(argv=None, sql=None, out=sys.stdout):
     if sql is None:
         sql = mysql(args.mysql_defaults_file, args.database, deadline)
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now,
-                         deadline)
+    try:
+        found, done = settle(sql, args.journal, args.handoff, args.limit, args.apply, now,
+                             deadline)
+    except Busy:
+        print(json.dumps({"reason": REASON, "applied": False,
+                          "skipped": "another run holds the journal"}), file=out)
+        return 0
     print(json.dumps({"reason": REASON, "applied": args.apply, "found": len(found),
                       "set_aside": len(done),
                       "recovered": sum(1 for line in done if line.get("recovered")),
