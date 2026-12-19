@@ -197,7 +197,8 @@ pub(super) fn job_inputs(jobs_root: &Path, job: &boinc::Job) -> anyhow::Result<(
         serde_json::from_slice::<boinc::Job>(&request)? == *job,
         "staged job changed"
     );
-    let scan = read(&input.join("page"), boinc::MAX_SCAN)?;
+    // The job's page, or once that is freed the kept copy of the same scan (#2508).
+    let scan = crate::kept::job_page(&input, job)?;
     ensure!(
         scan.len() as u64 == job.scan.bytes && boinc::sha256(&scan) == job.scan.sha256,
         "staged scan changed"
@@ -593,6 +594,7 @@ pub async fn spot_compare(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn trust() -> Trust {
         Trust {
@@ -908,6 +910,140 @@ pub(super) mod tests {
         std::fs::write(file("result.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         std::fs::write(file("text.txt"), text).unwrap();
         std::fs::write(file("layout.xml"), alto).unwrap();
+    }
+
+    /// A job whose scan is `scan`, its hand-off directory with the request staged, and an
+    /// empty kept-scans store.
+    fn staged(root: &Path, scan: &[u8]) -> (boinc::Job, PathBuf, PathBuf) {
+        let mut job = job("eng", "default");
+        job.scan.bytes = scan.len() as u64;
+        job.scan.sha256 = boinc::sha256(scan);
+        let jobs = root.join("jobs");
+        let input = crate::dir(&jobs, &job.id).unwrap();
+        std::fs::create_dir_all(&input).unwrap();
+        std::fs::write(
+            input.join("request.json"),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        let kept = root.join("kept");
+        std::fs::create_dir_all(kept.join("keep")).unwrap();
+        std::fs::create_dir_all(kept.join("buffer")).unwrap();
+        (job, jobs, kept)
+    }
+
+    /// Where the kept store holds the fixture job's page (`nbu_gage`, ed-1, seq-1).
+    fn kept_path(kept: &Path, set: &str) -> PathBuf {
+        let dir = kept.join(set).join("nbu_gage/sn83030214/1900-01-01/1");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("1.jp2")
+    }
+
+    /// With `page` there nothing changes (#2508): it is read, the kept store is not, and a
+    /// page that is not the job's scan is refused as before even when the kept copy is good.
+    #[test]
+    fn a_present_page_is_read_and_the_kept_store_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job, jobs, kept) = staged(tmp.path(), b"the scan");
+        let page = crate::dir(&jobs, &job.id).unwrap().join("page");
+        std::fs::write(&page, b"the scan").unwrap();
+        let dir = page.parent().unwrap();
+        // No kept store at all, and one that holds other bytes: neither is looked at.
+        assert_eq!(
+            crate::kept::job_page_from(dir, &job, &[]).unwrap(),
+            b"the scan"
+        );
+        std::fs::write(kept_path(&kept, "keep"), b"not that").unwrap();
+        let roots = [kept.clone()];
+        assert_eq!(
+            crate::kept::job_page_from(dir, &job, &roots).unwrap(),
+            b"the scan"
+        );
+        std::fs::write(&page, b"another!").unwrap();
+        std::fs::write(kept_path(&kept, "keep"), b"the scan").unwrap();
+        assert_eq!(
+            crate::kept::job_page_from(dir, &job, &roots).unwrap(),
+            b"another!"
+        );
+    }
+
+    /// A pruned page is read from the kept store, in `keep` or `buffer`, through the link the
+    /// cold mover leaves, and only when its sha256 is the request's (#2508).
+    #[test]
+    fn a_pruned_page_is_read_from_the_kept_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job, jobs, kept) = staged(tmp.path(), b"the scan");
+        let dir = crate::dir(&jobs, &job.id).unwrap();
+        let roots = [tmp.path().join("other"), kept.clone()];
+        std::fs::create_dir_all(roots[0].join("keep")).unwrap();
+        std::fs::write(kept_path(&kept, "keep"), b"the scan").unwrap();
+        assert_eq!(
+            crate::kept::job_page_from(&dir, &job, &roots).unwrap(),
+            b"the scan"
+        );
+        std::fs::remove_file(kept_path(&kept, "keep")).unwrap();
+        // Moved to cold storage: the buffer holds a link to it.
+        let cold = tmp.path().join("cold.jp2");
+        std::fs::write(&cold, b"the scan").unwrap();
+        std::os::unix::fs::symlink(&cold, kept_path(&kept, "buffer")).unwrap();
+        assert_eq!(
+            crate::kept::job_page_from(&dir, &job, &roots).unwrap(),
+            b"the scan"
+        );
+        // A wrong copy in `keep` does not hide the right one in `buffer`.
+        std::fs::write(kept_path(&kept, "keep"), b"not that").unwrap();
+        assert_eq!(
+            crate::kept::job_page_from(&dir, &job, &roots).unwrap(),
+            b"the scan"
+        );
+    }
+
+    /// A kept copy with another sha256, or another size, is refused: the error names the pruned
+    /// page and the copy, and nothing is fetched (#2508).
+    #[test]
+    fn a_kept_copy_that_differs_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job, jobs, kept) = staged(tmp.path(), b"the scan");
+        let dir = crate::dir(&jobs, &job.id).unwrap();
+        for wrong in [&b"THE SCAN"[..], b"longer than the scan"] {
+            std::fs::write(kept_path(&kept, "keep"), wrong).unwrap();
+            let refused =
+                crate::kept::job_page_from(&dir, &job, std::slice::from_ref(&kept)).unwrap_err();
+            let refused = format!("{refused:#}");
+            assert!(
+                refused.contains(&dir.join("page").display().to_string()),
+                "{refused}"
+            );
+            assert!(refused.contains("is not the job's scan"), "{refused}");
+            assert!(job_inputs(&jobs, &job).is_err());
+        }
+        // A page name that is not lccn/date/ed-N/seq-N names no kept path.
+        let mut odd = job.clone();
+        odd.message.page = "../1900-01-01/ed-1/seq-1".into();
+        let refused = crate::kept::job_page_from(&dir, &odd, &[kept]).unwrap_err();
+        assert!(format!("{refused:#}").contains("is not lccn/date/ed-N/seq-N"));
+    }
+
+    /// With no kept store configured, one that is not mounted, or one without the page, the
+    /// read is refused and the error names the pruned page (#2508).
+    #[test]
+    fn a_pruned_page_without_a_kept_copy_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (job, jobs, kept) = staged(tmp.path(), b"the scan");
+        let dir = crate::dir(&jobs, &job.id).unwrap();
+        let page = dir.join("page").display().to_string();
+        let refused = |roots: &[PathBuf]| {
+            let refused = format!(
+                "{:#}",
+                crate::kept::job_page_from(&dir, &job, roots).unwrap_err()
+            );
+            assert!(refused.contains(&page), "{refused}");
+            assert!(refused.contains("prune-job-pages"), "{refused}");
+            refused
+        };
+        assert!(refused(&[]).contains("USNM_KEPT_SCANS is not set"));
+        assert!(refused(&[tmp.path().join("unmounted")]).contains("is it mounted?"));
+        assert!(refused(&[kept]).contains("holds no copy of sn83030214/1900-01-01/ed-1/seq-1"));
     }
 
     /// The two-host quorum compares `result`s for equality, and `import`
