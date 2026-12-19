@@ -178,6 +178,13 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("{error:#}");
             std::process::exit(3);
         }
+        if error
+            .downcast_ref::<usnm_boinc::TerminalRecorded>()
+            .is_some()
+        {
+            eprintln!("Error: {error:?}");
+            std::process::exit(usnm_boinc::TERMINAL_RECORDED_EXIT);
+        }
     }
     result
 }

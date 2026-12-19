@@ -3655,6 +3655,33 @@ class QueueModeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "collect failed"):
             tick("left", "submitted", ([terminal], 1))
 
+    def test_a_collect_that_counts_a_failed_page_as_handled_needs_no_failure_to_settle_it(self):
+        # #2518: the collect step now ends well when all it found was a page that failed for
+        # good. The tick settles the page from its journal, as it does after a failed collect.
+        self.tick()
+        terminal = sorted(self.fake.jobs)[0]
+        self.fake.jobs[terminal]["spool"] = "/project/usnmocr/results/batch1"
+        fresh = copy.deepcopy((self.state, self.fake.rows, self.fake.jobs))
+
+        def collect_batch(pairs):
+            for job_id, _ in pairs:
+                self.fake.actions.append(("collect", job_id))
+                next(row for row in self.fake.rows if row["job"]["id"] == job_id)["stage"] = "failed"
+
+        self.fake.collect_batch = collect_batch
+        before = len(self.fake.actions)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            event = batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True)
+        self.assertIn("selected", event)
+        self.assertEqual([a for a in self.fake.actions[before:] if a[0] in ("collect", "dead-letter")],
+                         [("collect", terminal), ("dead-letter", [terminal])])
+        self.assertNotIn("boinc_batch_collect_terminal_only", stderr.getvalue())
+        # Without --dead-letter-failed the tick still stops and names the page.
+        self.state, self.fake.rows, self.fake.jobs = copy.deepcopy(fresh)
+        with self.assertRaisesRegex(ValueError, "terminal BOINC failure: .*--dead-letter-failed"):
+            batch.tick(self.config, self.state, self.fake, lambda: None, NOW)
+
     def test_a_collect_that_fails_only_on_terminal_failures_does_not_cost_the_tick(self):
         # On the server the collect step marks a failed-for-good page's journal failed and then
         # fails. With --dead-letter-failed that alone doesn't stop the tick: the page is

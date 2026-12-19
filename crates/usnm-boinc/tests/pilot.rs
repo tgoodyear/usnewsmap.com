@@ -785,6 +785,55 @@ async fn terminal_marker_corruption_is_preserved_and_read_errors_are_reported() 
     assert!(record.error.unwrap().contains("error mask unknown"));
 }
 
+/// The command gives a page that failed for good a status of its own, after the record is
+/// saved as failed, and keeps status 1 for every other error (#2518). The hand-off job's batch
+/// collect counts only that status as handled.
+#[tokio::test]
+async fn the_collect_command_exits_10_for_a_recorded_terminal_failure_and_1_otherwise() {
+    let fx = Fixture::new("eng").await;
+    let id = fx.export().await;
+    let spool = fx.tmp.path().join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    let workunit = usnm_boinc::load(&fx.options.root, &id)
+        .unwrap()
+        .job
+        .workunit();
+    std::fs::write(spool.join(format!("{workunit}_no_output_files")), "").unwrap();
+    let collect = |job: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_usnm-boinc"))
+            .arg("collect")
+            .arg("--root")
+            .arg(&fx.options.root)
+            .arg("--spool")
+            .arg(&spool)
+            .args(["--job", job])
+            .arg("--curated-url")
+            .arg(fx.tmp.path().join("curated"))
+            .arg("--out-url")
+            .arg(fx.tmp.path().join("out"))
+            .output()
+            .unwrap()
+    };
+    assert_eq!(usnm_boinc::TERMINAL_RECORDED_EXIT, 10);
+    // Twice: the second run finds the record already failed and ends the same way.
+    for _ in 0..2 {
+        let output = collect(&id);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(10), "{stderr}");
+        assert!(stderr.contains("BOINC terminal failure"), "{stderr}");
+        let record = usnm_boinc::load(&fx.options.root, &id).unwrap();
+        assert_eq!(record.stage, Stage::Failed);
+    }
+    // Any other error, here a job with no record, is still status 1.
+    let output = collect("no-such-job");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// The failed result the server read (#1869) goes into the record with the first terminal
 /// proof. With none, the record has neither field, as before; one that can't be read is left
 /// out and the page is marked failed all the same.
@@ -804,6 +853,10 @@ async fn a_failed_result_is_saved_with_the_terminal_proof_and_a_bad_one_never_bl
                 .await
                 .unwrap_err();
             assert_eq!(error.to_string(), "BOINC terminal failure");
+            // The typed error is what gives the command its own exit status (#2518).
+            assert!(error
+                .downcast_ref::<usnm_boinc::TerminalRecorded>()
+                .is_some());
             let record = usnm_boinc::load(&root, &id).unwrap();
             assert_eq!(record.stage, Stage::Failed);
             record

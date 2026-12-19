@@ -437,6 +437,24 @@ pub fn set_origin(
     Ok(())
 }
 
+/// `collect` found the job's workunit failed for good and its journal now says so. The page
+/// is handled, not published, so this is still an error. The command ends with
+/// `TERMINAL_RECORDED_EXIT`, which tells the hand-off job this apart from a collect that
+/// could not do its work (#2518). No other error of `collect` has this type.
+#[derive(Debug)]
+pub struct TerminalRecorded;
+
+impl std::fmt::Display for TerminalRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BOINC terminal failure")
+    }
+}
+
+impl std::error::Error for TerminalRecorded {}
+
+/// The exit status of `usnm-boinc collect` for `TerminalRecorded`.
+pub const TERMINAL_RECORDED_EXIT: i32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalFailure {
@@ -1744,7 +1762,7 @@ pub async fn collect(
                 eprintln!("{line}");
             }
         }
-        bail!("BOINC terminal failure");
+        return Err(TerminalRecorded.into());
     }
     // The host id the caller gave is already saved (`set_origin`); the spool's is the fallback.
     if load(root, id)?
