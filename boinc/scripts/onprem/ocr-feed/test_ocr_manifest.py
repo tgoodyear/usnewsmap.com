@@ -17,6 +17,24 @@ spec.loader.exec_module(m)
 UTC = dt.timezone.utc
 
 
+def read_parquet(data):
+    """Read parquet bytes through a buffer that PyArrow owns.
+
+    pq.read_table(pa.BufferReader(data)) over Python bytes lets a PyArrow worker thread hold a
+    reference to the bytes. When that thread drops it after the interpreter has begun to shut
+    down, it cannot take the GIL, its thread is exited inside C++ code and the process aborts
+    with "terminate called without an active exception" after the tests passed (exit status 134,
+    about one run in ten under CPU load). A copy in PyArrow's own memory has no Python object
+    to release.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    sink = pa.BufferOutputStream()
+    sink.write(data)
+    return pq.read_table(pa.BufferReader(sink.getvalue()))
+
+
 def q(doc, reason, hour, batch="b"):
     return {"doc_id": doc, "batch": batch, "batch_version": 1, "reason": reason, "language": "eng",
             "queued_at": dt.datetime(2026, 10, 24, hour, tzinfo=UTC)}
@@ -466,16 +484,13 @@ class HeldOnlyTest(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for manifest compatibility")
     def test_the_selection_tag_is_manifest_metadata(self):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         r = self.rows[0]
         row = m.row_of({"doc_id": r[0], "batch": r[1], "batch_version": 1, "language": "eng"},
                        {r[0]: {"lang": "eng", "decision": "detected", "damage_rate": 0.5}})
-        meta = pq.read_table(pa.BufferReader(m.manifest_bytes([row], selection=m.HELD_ONLY))).schema.metadata
+        meta = read_parquet(m.manifest_bytes([row], selection=m.HELD_ONLY)).schema.metadata
         self.assertEqual(meta[b"usnm.format"], b"usnm-prefetch-manifest/1")
         self.assertEqual(meta[b"usnm.selection"], b"held-only-v1")
-        self.assertNotIn(b"usnm.selection", pq.read_table(pa.BufferReader(m.manifest_bytes([row]))).schema.metadata)
+        self.assertNotIn(b"usnm.selection", read_parquet(m.manifest_bytes([row])).schema.metadata)
         with self.assertRaises(ValueError):
             m.manifest_bytes([row], selection="Bad Tag")
 
@@ -533,9 +548,6 @@ class QuarantineExclusionTest(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for manifest compatibility")
     def test_quarantines_are_excluded_and_only_an_ordinary_manifest_is_published(self):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             quarantine = m.load_scan_quarantine()
@@ -576,7 +588,7 @@ class QuarantineExclusionTest(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertEqual(requests[0].get_method(), "PUT")
             self.assertIn("/manifests/queue-quality-qwen-", requests[0].full_url)
-            table = pq.read_table(pa.BufferReader(requests[0].data))
+            table = read_parquet(requests[0].data)
             self.assertEqual(table.schema.metadata[b"usnm.format"], b"usnm-prefetch-manifest/1")
             self.assertEqual([row["doc_id"] for row in table.to_pylist()], [healthy["doc_id"]])
 

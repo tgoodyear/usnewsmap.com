@@ -11,9 +11,12 @@ step of its own.
 """
 import argparse
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -82,11 +85,51 @@ def shard_files(files, index, count):
     return sorted(shards[index])
 
 
+def kill_group(proc):
+    """Kill the module's process group; it may already be gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_module(rel, timeout):
+    """Run one test file; return (exit code, its output, whether it timed out).
+
+    The output goes to a file, not a pipe. With a pipe, run() returns only when every process that
+    holds the write end has exited, so one orphaned grandchild of a test kept a job silent until
+    the job's own timeout, and a timeout here could not have ended the wait either. The module
+    gets its own process group, which is killed on a timeout.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "output")
+        # Append mode, and a separate handle to read with: a child that outlives the module
+        # shares the writing handle, and could otherwise move the reader or write over output.
+        with open(path, "ab") as output:
+            proc = subprocess.Popen([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT,
+                                    stdout=output, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        try:
+            code, timed_out = proc.wait(timeout=timeout), False
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            code, timed_out = proc.wait(), True
+        except BaseException:
+            # Its own session keeps the terminal's Ctrl-C from the module, so end it here.
+            kill_group(proc)
+            proc.wait()
+            raise
+        with open(path, errors="replace") as captured:
+            return code, captured.read(), timed_out
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="print the files to run and those left out, then stop")
     parser.add_argument("--shard-index", type=int, default=0, help="zero-based shard index")
     parser.add_argument("--shard-count", type=int, default=1, help="number of isolated CI shards")
+    parser.add_argument("--module-timeout-seconds", type=int, default=1200,
+                        help="kill a test file that runs longer than this and count it as failed")
     parser.add_argument("--timings", type=Path, help="write per-module durations and outcomes as JSON")
     args = parser.parse_args(argv)
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
@@ -104,15 +147,19 @@ def main(argv=None):
     for rel, _ in run:
         print(f"=== {rel}", flush=True)
         started = time.monotonic()
-        proc = subprocess.run([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(proc.stdout, end="", flush=True)
-        summaries = re.findall(r"^Ran (\d+) tests? in", proc.stdout, re.M)
+        code, output, timed_out = run_module(rel, args.module_timeout_seconds)
+        print(output, end="", flush=True)
+        if timed_out:
+            print(f"\nTIMED OUT: {rel} was still running after {args.module_timeout_seconds} seconds "
+                  "and was killed; the output above is all it wrote", flush=True)
+        summaries = re.findall(r"^Ran (\d+) tests? in", output, re.M)
         count = int(summaries[-1]) if summaries else 0
         timings.append({"file": rel, "seconds": round(time.monotonic() - started, 3),
-                        "tests": count, "exitcode": proc.returncode})
+                        "tests": count, "exitcode": code})
         total += count
-        if proc.returncode:
+        if timed_out:
+            failed.append((rel, "timed out"))
+        elif code:
             failed.append((rel, "failed"))
         elif count == 0:
             # unittest exits 0 for a module with no tests; a file this runs must contribute some.
