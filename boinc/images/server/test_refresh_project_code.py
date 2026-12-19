@@ -52,6 +52,107 @@ class RefreshProjectCode(unittest.TestCase):
             code.apply(self.project, self.source, self.templates, self.backup)
         self.assertFalse(self.backup.exists())
 
+    RETIRED = ("usnm_assess_check", "usnm_assess_compare", "usnm_iris_check", "usnm_qwen_train_check",
+               "usnm_surya_check", "usnm_surya_compare")
+
+    def retired_links(self):
+        # As an older image left them: links into the image's own directory, where the new
+        # image has no such file.
+        for name in self.RETIRED:
+            (self.project / "bin" / name).symlink_to(self.templates / name)
+        (self.templates / "usnm_ocr_check").write_text("live")
+        (self.project / "bin/usnm_ocr_check").symlink_to(self.templates / "usnm_ocr_check")
+
+    def test_the_six_retired_links_are_the_named_list(self):
+        self.assertEqual(code.RETIRED_LINKS, frozenset(self.RETIRED))
+
+    def test_apply_removes_the_retired_links_and_rollback_restores_them(self):
+        self.retired_links()
+        result = code.apply(self.project, self.source, self.templates, self.backup)
+        self.assertEqual(result["removed_retired_links"], sorted("bin/" + name for name in self.RETIRED))
+        self.assertEqual(result["replaced"], 4)
+        for name in self.RETIRED:
+            self.assertFalse(os.path.lexists(self.project / "bin" / name), name)
+        self.assertTrue((self.project / "bin/usnm_ocr_check").is_symlink())
+        # The project is clean for the next refresh, which finds no such link.
+        again = code.apply(self.project, self.source, self.templates, self.root / "backup2")
+        self.assertEqual((again["removed_retired_links"], again["replaced"]), ([], 0))
+        for _ in range(2):
+            rolled = code.rollback(self.project, self.backup)
+            self.assertEqual((rolled["restored"], rolled["restored_links"]), (4, 6))
+            for name in self.RETIRED:
+                self.assertEqual(os.readlink(self.project / "bin" / name), str(self.templates / name))
+            self.assertEqual((self.project / "bin/create_work").read_text(), "old bin/create_work")
+
+    def test_a_retired_name_is_refused_unless_it_is_a_link_into_the_image_directory(self):
+        name = self.RETIRED[0]
+        elsewhere = self.root / "elsewhere"
+        elsewhere.write_text("x")
+        cases = {
+            "a regular file": lambda p: p.write_text("file"),
+            "a link out of the image directory": lambda p: p.symlink_to(elsewhere),
+            "a link that leaves the image directory by ..": lambda p: p.symlink_to(self.templates / ".." / "elsewhere"),
+        }
+        for label, make in cases.items():
+            with self.subTest(label):
+                path = self.project / "bin" / name
+                make(path)
+                with self.assertRaises(ValueError):
+                    code.apply(self.project, self.source, self.templates, self.backup)
+                self.assertFalse(self.backup.exists())
+                self.assertTrue(os.path.lexists(path))
+                path.unlink()
+
+    def test_an_unknown_link_and_a_retired_name_outside_bin_are_still_refused(self):
+        for rel in ("bin/usnm_other_check", "py/usnm_assess_check", "bin/other"):
+            with self.subTest(rel):
+                path = self.project / rel
+                path.symlink_to(self.templates / path.name)
+                with self.assertRaisesRegex(ValueError, "unrecognized runtime link"):
+                    code.apply(self.project, self.source, self.templates, self.backup)
+                self.assertFalse(self.backup.exists())
+                path.unlink()
+
+    def test_a_failure_after_a_link_was_removed_puts_it_back(self):
+        self.retired_links()
+        unlink, calls = Path.unlink, []
+
+        def fail_on_third(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 3:
+                raise OSError("busy")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_on_third), self.assertRaises(OSError):
+            code.apply(self.project, self.source, self.templates, self.backup)
+        for name in self.RETIRED:
+            self.assertEqual(os.readlink(self.project / "bin" / name), str(self.templates / name))
+        self.assertEqual((self.project / "bin/create_work").read_text(), "old bin/create_work")
+
+    def test_rollback_leaves_something_new_at_a_retired_name_and_reports_it(self):
+        self.retired_links()
+        code.apply(self.project, self.source, self.templates, self.backup)
+        (self.project / "bin" / self.RETIRED[0]).write_text("new")
+        with self.assertRaisesRegex(ValueError, "rollback conflict: bin/usnm_assess_check"):
+            code.rollback(self.project, self.backup)
+        self.assertEqual((self.project / "bin" / self.RETIRED[0]).read_text(), "new")
+        self.assertTrue((self.project / "bin" / self.RETIRED[1]).is_symlink())
+
+    def test_rollback_after_an_apply_that_wrote_no_manifest_changes_nothing(self):
+        (self.project / "bin/usnm_unknown").symlink_to(self.templates / "usnm_unknown")
+        with self.assertRaises(ValueError):
+            code.apply(self.project, self.source, self.templates, self.backup)
+        before = sorted((str(p), p.read_text()) for p in self.project.rglob("*") if p.is_file())
+        for backup in (self.backup, self.root / "partial"):
+            # No backup directory at all, then one whose copy step failed before the manifest.
+            if backup.name == "partial":
+                (backup / "files/bin").mkdir(parents=True)
+                (backup / "files/bin/create_work").write_text("old bin/create_work")
+            result = code.rollback(self.project, backup)
+            self.assertEqual((result["restored"], result["restored_links"]), (0, 0))
+            self.assertIn("nothing was changed, nothing to roll back", result["note"])
+        self.assertEqual(before, sorted((str(p), p.read_text()) for p in self.project.rglob("*") if p.is_file()))
+
     def test_runtime_symlink_escape_rejected(self):
         (self.project / "py/escape").symlink_to(self.source)
         with self.assertRaises(ValueError):

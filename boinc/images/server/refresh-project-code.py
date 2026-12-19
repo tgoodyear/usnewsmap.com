@@ -9,6 +9,18 @@ import shutil
 import stat
 
 TREES = ("bin", "cgi-bin", "py", "html/inc")
+# Links of apps the image no longer carries (#2523, #2533). A project made by an older image
+# still has them in bin, pointing into the image's own directory, where nothing answers now.
+# Apply removes exactly these and rollback puts them back. Add a name here in the change that
+# removes its file from the image, never a pattern.
+RETIRED_LINKS = frozenset((
+    "usnm_assess_check",
+    "usnm_assess_compare",
+    "usnm_iris_check",
+    "usnm_qwen_train_check",
+    "usnm_surya_check",
+    "usnm_surya_compare",
+))
 
 
 def digest(path):
@@ -34,9 +46,16 @@ def inventory(project, source, templates):
                 allowed = (tree == "bin" and
                            ((path.name in ("stop", "status") and path.resolve() == (project / "bin/start").resolve()) or
                             (path.name.startswith("usnm_") and path.resolve().is_relative_to(templates.resolve()) and path.is_file())))
-                if not allowed:
+                # Only a link directly in bin, with a retired name, that points into the image's
+                # own directory. A file of that name or a link elsewhere is still refused.
+                is_retired = (not allowed and tree == "bin" and path.parent == root and path.name in RETIRED_LINKS
+                           and path.resolve().is_relative_to(templates.resolve()))
+                if is_retired:
+                    row.update(kind="retired-link", target=target, uid=path.lstat().st_uid, gid=path.lstat().st_gid)
+                elif not allowed:
                     raise ValueError(f"unrecognized runtime link: {rel}")
-                row.update(kind="symlink", target=target)
+                else:
+                    row.update(kind="symlink", target=target)
             elif path.is_file():
                 row.update(kind="file", before=digest(path), mode=stat.S_IMODE(path.stat().st_mode),
                            uid=path.stat().st_uid, gid=path.stat().st_gid)
@@ -100,7 +119,20 @@ def changed(rows):
     return [row for row in rows if "after" in row and row["before"] != row["after"]]
 
 
+def retired(rows):
+    return [row for row in rows if row.get("kind") == "retired-link"]
+
+
+def is_link_to(path, target):
+    return path.is_symlink() and os.readlink(path) == target
+
+
 def rollback(project, backup, only=None):
+    if not (backup / "manifest.json").exists():
+        # Apply writes the manifest before its first change to the project, so an apply that
+        # failed earlier (a refused inventory, a failed backup copy) changed nothing.
+        return {"case": "project-code-rollback", "restored": 0, "restored_links": 0,
+                "note": "no manifest in the backup: nothing was changed, nothing to roll back"}
     manifest = json.loads((backup / "manifest.json").read_text())
     if str(project.resolve()) != manifest["project"]:
         raise ValueError("rollback project mismatch")
@@ -110,6 +142,7 @@ def rollback(project, backup, only=None):
             raise ValueError("invalid manifest path")
         target = project / rel
     rows = [row for row in changed(manifest["files"]) if only is None or row["path"] in only]
+    links = [row for row in retired(manifest["files"]) if only is None or row["path"] in only]
     failures = []
     restore = []
     for row in rows:
@@ -132,11 +165,27 @@ def rollback(project, backup, only=None):
             replace(backup / "files" / row["path"], target, row["mode"], row["uid"], row["gid"], row["after"], project)
         except (OSError, ValueError):
             failures.append(f"rollback replacement failed: {row['path']}")
+    for row in links:
+        # A removed retired link is made again as it was. Anything else now at that name is
+        # left alone and reported.
+        target = project / row["path"]
+        try:
+            if Path(row["path"]).parent != Path("bin") or target.name not in RETIRED_LINKS:
+                failures.append(f"not a retired link: {row['path']}")
+            elif is_link_to(target, row["target"]):
+                continue
+            elif os.path.lexists(target):
+                failures.append(f"rollback conflict: {row['path']}")
+            else:
+                os.symlink(row["target"], target)
+                os.lchown(target, row["uid"], row["gid"])
+        except OSError:
+            failures.append(f"rollback link restore failed: {row['path']}")
     if failures:
         raise ValueError("; ".join(failures))
     if any(digest(project / row["path"]) != row["before"] for row in rows):
         raise ValueError("rollback verification failed")
-    return {"case": "project-code-rollback", "restored": len(rows)}
+    return {"case": "project-code-rollback", "restored": len(rows), "restored_links": len(links)}
 
 
 def apply(project, source, templates, backup):
@@ -162,10 +211,18 @@ def apply(project, source, templates, backup):
             completed.append(row["path"])
         if any(digest(project / row["path"]) != row["after"] for row in changed(rows)):
             raise ValueError("migration verification failed")
+        for row in retired(rows):
+            target = project / row["path"]
+            if not is_link_to(target, row["target"]):
+                raise ValueError("runtime code changed after inventory")
+            # Listed before the removal, so a failure here still has the link put back.
+            completed.append(row["path"])
+            target.unlink()
     except Exception:
         rollback(project, backup, only=completed)
         raise
-    return {"case": "project-code-refresh", "inventoried": len(rows), "replaced": len(changed(rows))}
+    return {"case": "project-code-refresh", "inventoried": len(rows), "replaced": len(changed(rows)),
+            "removed_retired_links": [row["path"] for row in retired(rows)]}
 
 
 def main():
