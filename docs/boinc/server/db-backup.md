@@ -155,6 +155,7 @@ install -d -m 755 /usr/local/lib/usnm-db-backup-drill
 install -m 755 boinc/scripts/onprem/db-backup/{restore.sh,restore-drill.sh,install.sh} /usr/local/lib/usnm-db-backup-drill/
 install -m 644 boinc/scripts/onprem/db-backup/usnm-boinc-db-restore-drill.{service,timer} /etc/systemd/system/
 install -d -m 700 /etc/usnm-db-backup   # then the reader key as /etc/usnm-db-backup/r2-reader.env, mode 600
+printf 'REPLICA_CT=%s\n' <replica-ct> > /etc/usnm-db-backup/drill.env   # the replica container's id
 systemctl daemon-reload && systemctl enable --now usnm-boinc-db-restore-drill.timer
 ```
 
