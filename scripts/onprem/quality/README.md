@@ -54,7 +54,7 @@ unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_lo
 - **BOINC export, read-only.** `boinc/scripts/provenance-export.py` runs inside the `usnm-boinc-server`
   container on the BOINC server container, with the server's own database login (`config.xml`), in a `READ ONLY`
   transaction, and writes `export.tar.gz` (`wu.tsv`, `av.tsv`, the bundle request files; about
-  4 MB) to stdout. `provenance-export-fetch.sh` runs in the **batch container** (over its ssh
+  4 MB) to stdout. `provenance-export-fetch.sh` runs in the batch container (over its ssh
   access to the BOINC server's host) from `usnm-quality-provenance-fetch.{service,timer}` at
   05:00 UTC and keeps the file in the container's outbox,
   `/var/lib/usnm-quality-feed/outbox/provenance/`. The walk of the download tree takes about

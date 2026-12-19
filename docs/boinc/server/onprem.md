@@ -827,7 +827,7 @@ Work that ran as Azure jobs, and where it runs now:
 | Bridge steps (the controller's submit, spool-out, inventory) | `usnm-boinc-step`                                                                                                                                                                                                |
 | Gold bundle                                                  | `usnm-boinc-step --env prod --step gold-bundle --var GOLD_CAMPAIGN=<campaign> --wait-mins 360`, run as root on the host                                                                                          |
 | App version publish                                          | `boinc/scripts/boinc-app-release.sh --onprem-host <Proxmox host> --onprem-ct <id>`: builds the `appver` image in the container and runs `usnm-boinc-step --target publish` (#961)                                |
-| Quality wave                                                 | the on-prem feeder on the laptop host (#962, [boinc-quality.md](../apps/quality.md#on-prem-feeder-v1-wave10-on)): staged inputs reach the server through `usnm-boinc-step`; the server reads no scan data itself |
+| Quality wave                                                 | the on-prem feeder in the batch container (#962, [boinc-quality.md](../apps/quality.md#on-prem-feeder-v1-wave10-on)): staged inputs reach the server through `usnm-boinc-step`; the server reads no scan data itself |
 
 ## Cloudflare
 
