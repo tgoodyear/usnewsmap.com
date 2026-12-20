@@ -728,6 +728,10 @@ flowchart LR
    to ACR, and `images.appver` isn't written: the on-prem host has no publish job to keep on
    it. `--prepare-only` builds the image and stops, printing the publish command to run there.
 
+### The column cut (#2122)
+
+A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan's `column_cut`). The engine is `deny_unknown_fields`, so a worker built before the field refuses every such job instead of reading the page whole. Release a `usnm_ocr` version whose worker has the field, and onboard its hosts with gold for the new image, before any plan sets the key; the plan's `column_cut_app_version` names that version, and its tick submits nothing while an older page version is loaded. `usnm_ocr_native` doesn't take the cut: its CPU limit is per Tesseract process, so the strips of one page would each get a full limit, and the native worker refuses the job. Jobs without the cut are unchanged: the field is not written when off, and their ids stay the same.
+
 ### Held versions
 
 A new app version outranks the older ones of its platform and plan class. BOINC's feeder

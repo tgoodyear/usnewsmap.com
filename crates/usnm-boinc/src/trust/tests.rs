@@ -291,6 +291,7 @@ fn job(image: &str, language: &str, profile: &str) -> usnm_ocr_contract::boinc::
             psm: 3,
             dpi: 300,
             timeout_secs: 600,
+            column_cut: false,
         },
     }
 }

@@ -2440,9 +2440,13 @@ class QueueFake(Fake):
                            for row in self.rows):
                     row = record(page["page"], len(self.rows) + 1)
                     row["job"]["message"]["batch"] = name
+                    if self.cut:
+                        row["job"]["engine"]["column_cut"] = True
                     self.rows.append(row)
 
     assertions = []
+    # Whether the bridge exports with the column cut (#2122), as a HANDOFF_COLUMN_CUT one does.
+    cut = False
 
 
 class DeadlineFake(QueueFake):
@@ -7568,6 +7572,115 @@ class QueueTransportTests(unittest.TestCase):
                 self.assertEqual(step.call_count, 2)
                 for call in step.call_args_list:
                     self.assertEqual(call.kwargs.get("HANDOFF_TIMEOUT_SECS"), "3600" if deadline else None)
+
+    def test_export_passes_the_plans_column_cut(self):
+        # column_cut goes to every export execution as HANDOFF_COLUMN_CUT=1; a plan without it
+        # sends nothing, and its jobs read the page whole.
+        pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": batch_name, "pushed_to": "onprem",
+                  "scan_base": f"keep/{batch_name}/sn1/1890-05-03/1/{n}",
+                  "scan": f"/tank/ocr/scans/keep/{batch_name}/sn1/1890-05-03/1/{n}.jp2"}
+                 for n, batch_name in ((1, "dlc_aaa"), (2, "dlc_bbb"))]
+        for cut in (True, False):
+            with self.subTest(cut=cut):
+                cfg = queue_config()
+                cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+                cfg["scans_root"] = "/tank/ocr/scans"
+                if cut:
+                    cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+                t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+                with patch.object(t, "push_pages"), patch.object(t, "step") as step:
+                    t.export(pages, [])
+                self.assertEqual(step.call_count, 2)
+                for call in step.call_args_list:
+                    self.assertEqual(call.kwargs.get("HANDOFF_COLUMN_CUT"), "1" if cut else None)
+
+    def test_column_cut_is_allocation_and_true_only(self):
+        path = Path(tempfile.mkdtemp()) / "plan.json"
+        self.addCleanup(shutil.rmtree, path.parent)
+
+        def load(value):
+            path.write_text(json.dumps(value))
+            return batch.load_config(path)
+
+        plain = {**queue_config(), "claim_languages": ["eng"]}
+        del plain["pages"]
+        cut = {**plain, "column_cut": True, "column_cut_app_version": 110}
+        self.assertTrue(load(cut)["column_cut"])
+        self.assertNotIn("column_cut", load(plain))
+        # A plan that turns it on is a different allocation; one without it keeps its digest.
+        self.assertNotEqual(batch.digest(plain), batch.digest(cut))
+        self.assertEqual(batch.digest(plain), batch.digest(dict(plain)))
+        explicit = config()
+        explicit.update(column_cut=True, column_cut_app_version=110)
+        self.assertTrue(load(explicit)["column_cut"])
+        for bad in ({**cut, "column_cut": False}, {**cut, "column_cut": 1},
+                    {**cut, "column_cut": "true"},
+                    {k: v for k, v in cut.items() if k != "claim_languages"},
+                    {**cut, "claim_languages": None}, {**cut, "claim_languages": []},
+                    {k: v for k, v in cut.items() if k != "column_cut_app_version"},
+                    {**cut, "column_cut_app_version": 0}, {**cut, "column_cut_app_version": True},
+                    {**cut, "column_cut_app_version": "110"},
+                    {**plain, "column_cut_app_version": 110},
+                    {**cut, "app": batch.NATIVE_APP_NAME}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    load(bad)
+
+    def test_column_cut_refuses_an_older_loaded_worker(self):
+        # A single-page unit is sent with any loaded usnm_ocr version, so every page version the
+        # feeder loads must read engine.column_cut; line versions don't count.
+        def versions(minimum, *rows):
+            return {"ocr_app_versions": {"min_version": minimum, "versions": [
+                {"platform": "x86_64-pc-linux-gnu", "plan_class": plan, "version_num": n}
+                for n, plan in rows]}}
+
+        problem = batch.column_cut_version_problem
+        self.assertIn("ocr_app_versions", problem({}, 110))
+        # Without a min_version the feeder loads only the newest, so an older one isn't sent.
+        self.assertIsNone(problem(versions(0, (109, "docker"), (110, "docker")), 110))
+        self.assertIsNone(problem(versions(110, (109, "docker"), (110, "docker")), 110))
+        self.assertIsNone(problem(versions(90, (110, "docker"), (90, "docker_lines")), 110))
+        self.assertIn("109", problem(versions(109, (109, "docker"), (110, "docker")), 110))
+        self.assertIn("109", problem(versions(0, (109, ""), (110, "docker")), 110))
+
+    def test_a_column_cut_tick_submits_nothing_while_an_older_worker_is_loaded(self):
+        class Versioned(QueueFake):
+            versions = None
+
+            def inventory(self):
+                snapshot = super().inventory()
+                snapshot["ocr_app_versions"] = {"min_version": 0, "versions": [
+                    {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": self.versions}]}
+                return snapshot
+
+        cfg = queue_config()
+        cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        old = Versioned([message(1)])
+        old.versions = 109
+        with self.assertRaisesRegex(ValueError, "older than column_cut_app_version"):
+            batch.tick(cfg, {}, old, lambda: None, NOW)
+        self.assertNotIn("submit", [a[0] for a in old.actions])
+        new = Versioned([message(1)])
+        new.versions, new.cut = 110, True
+        batch.tick(cfg, {}, new, lambda: None, NOW)
+        self.assertEqual([a[0] for a in new.actions].count("submit"), 1)
+
+    def test_a_column_cut_plan_submits_no_job_exported_whole(self):
+        # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: the plan refuses to
+        # submit it, so it can't run or be bundled with the plan's cut jobs.
+        class Versioned(QueueFake):
+            def inventory(self):
+                snapshot = super().inventory()
+                snapshot["ocr_app_versions"] = {"min_version": 0, "versions": [
+                    {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": 110}]}
+                return snapshot
+
+        cfg = queue_config()
+        cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        old = Versioned([message(1), message(2)])
+        with self.assertRaisesRegex(ValueError, "without engine.column_cut"):
+            batch.tick(cfg, {}, old, lambda: None, NOW)
+        self.assertNotIn("submit", [a[0] for a in old.actions])
 
     def test_deadline_retry_reads_the_record_only_when_it_exists(self):
         cfg = queue_config()

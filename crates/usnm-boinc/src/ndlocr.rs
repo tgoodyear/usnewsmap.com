@@ -145,6 +145,7 @@ pub fn engine(image: String, timeout_secs: u32) -> boinc::Engine {
         psm: 3,
         dpi: 300,
         timeout_secs,
+        column_cut: false,
     }
 }
 

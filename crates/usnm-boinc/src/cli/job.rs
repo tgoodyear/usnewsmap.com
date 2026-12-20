@@ -80,6 +80,11 @@ pub struct ExportArgs {
     /// this refuses the job.
     #[arg(long, requires = "line_read")]
     line_words: bool,
+    /// Every job cuts its page into column strips at the gutters and reads each strip (#2467,
+    /// the job's `engine.column_cut`). Tesseract page jobs only; a worker built before this
+    /// refuses the job.
+    #[arg(long, conflicts_with = "line_read")]
+    column_cut: bool,
 }
 
 pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
@@ -103,6 +108,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         loc_alto,
         line_boxes,
         line_words,
+        column_cut,
     } = args;
     let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
         usnm_state::docs::open_endpoint(&endpoint)?
@@ -130,6 +136,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
             loc_alto,
             line_boxes,
             line_words,
+            column_cut,
         },
         &State::new(docs),
         store.as_ref(),

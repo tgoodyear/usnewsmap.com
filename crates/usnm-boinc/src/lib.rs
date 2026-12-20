@@ -705,13 +705,13 @@ fn claimed_rows<'a>(
     Ok((rows, claims))
 }
 /// The selected pages that `opts.deadline_retries` retry with another deadline (#1417), with
-/// the failed job and the recorded deadline. Each retry is checked against its failed journal
+/// the failed job, the recorded deadline and the failed job's column cut. Each retry is checked against its failed journal
 /// (this plan's, failed, queue-fed) and the page's claim, which its record names by message.
 fn deadline_retries(
     opts: &ExportOptions,
     selected: &BTreeSet<String>,
     claims: Option<&BTreeMap<String, claim::Claim>>,
-) -> anyhow::Result<BTreeMap<String, (String, u32)>> {
+) -> anyhow::Result<BTreeMap<String, (String, u32, bool)>> {
     let mut retried = BTreeMap::new();
     for id in &opts.deadline_retries {
         let failed = load(&opts.root, id)
@@ -742,7 +742,14 @@ fn deadline_retries(
         record.check(&failed, claim)?;
         ensure!(
             retried
-                .insert(page.clone(), (id.clone(), record.timeout_secs))
+                .insert(
+                    page.clone(),
+                    (
+                        id.clone(),
+                        record.timeout_secs,
+                        failed.job.engine.column_cut
+                    ),
+                )
                 .is_none(),
             "two deadline retries for {page}"
         );
@@ -790,6 +797,11 @@ pub struct ExportOptions {
     /// the English model on the words that are Latin, under profile `chr_phoenix+eng` and rule
     /// `line-merge-v2`. Without it the line job is the one of #1621, `chr_phoenix` alone.
     pub line_words: bool,
+    /// Every job reads its page in column strips cut at the gutters (#2467, the job's
+    /// `engine.column_cut`). Tesseract page jobs only: not with `line_read`, and a page whose
+    /// language routes to another engine fails the export. A page this plan journaled already
+    /// keeps the job it was exported with.
+    pub column_cut: bool,
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
 /// A page named twice, a line of another shape or an invalid batch name is refused.
@@ -875,13 +887,20 @@ pub async fn export(
         opts.line_boxes.is_none() || opts.line_read.is_some(),
         "the line finder's boxes are for a line read"
     );
+    ensure!(
+        !opts.column_cut || opts.line_read.is_none(),
+        "the column cut is for page jobs, not a line read"
+    );
     let _lock = Lock::take(&opts.root)?;
     // A page this plan journaled already keeps the deadline it was exported with, so a resumed
     // export builds the same job, whatever --timeout-secs is now (#1159). A page journaled
     // again with another deadline (#1417) keeps its latest message's: the greatest
     // (`queued_at`, deadline), where a `queued_at` that doesn't parse sorts first and the longer
-    // deadline breaks a tie, so the choice never depends on directory order.
-    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32)> =
+    // deadline breaks a tie, so the choice never depends on directory order. Its column cut
+    // (#2122) is kept with the deadline, so a resumed export with another --column-cut builds
+    // the same job rather than a second one for the page.
+    #[allow(clippy::type_complexity)]
+    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
@@ -889,19 +908,18 @@ pub async fn export(
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
-                    let latest = kept
-                        .entry(old.job.message.page.clone())
-                        .or_insert((at, old.job.engine.timeout_secs));
-                    if (at, old.job.engine.timeout_secs) > *latest {
-                        *latest = (at, old.job.engine.timeout_secs);
+                    let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
+                    let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
+                    if this > *latest {
+                        *latest = this;
                     }
                 }
             }
         }
     }
-    let kept_timeouts: BTreeMap<String, u32> = kept
+    let kept_engines: BTreeMap<String, (u32, bool)> = kept
         .into_iter()
-        .map(|(page, (_, timeout_secs))| (page, timeout_secs))
+        .map(|(page, (_, timeout_secs, cut))| (page, (timeout_secs, cut)))
         .collect();
     let selected: BTreeSet<String> = String::from_utf8(read(&opts.pages, 64 * 1024)?)?
         .lines()
@@ -984,9 +1002,23 @@ pub async fn export(
     for (page, row) in chosen {
         let retry = retried.get(&page);
         let timeout_secs = retry
-            .map(|(_, timeout_secs)| *timeout_secs)
-            .or_else(|| kept_timeouts.get(&page).copied())
+            .map(|(_, timeout_secs, _)| *timeout_secs)
+            .or_else(|| {
+                kept_engines
+                    .get(&page)
+                    .map(|(timeout_secs, _)| *timeout_secs)
+            })
             .unwrap_or(opts.timeout_secs);
+        // A deadline retry reads the page as the failed job did, and a page this plan
+        // journaled already keeps its cut: only a new page takes this export's flag.
+        let column_cut = retry.map_or_else(
+            || {
+                kept_engines
+                    .get(&page)
+                    .map_or(opts.column_cut, |(_, cut)| *cut)
+            },
+            |(_, _, cut)| *cut,
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
@@ -1166,12 +1198,13 @@ pub async fn export(
                 },
                 dpi: 300,
                 timeout_secs,
+                column_cut,
             },
             lines: line_read.as_ref().map(|(read, ..)| read.clone()),
         };
         job.id = job.identity()?;
         job.validate()?;
-        if let Some((failed, _)) = retry {
+        if let Some((failed, ..)) = retry {
             ensure!(
                 job.id != *failed,
                 "the deadline retry of job {failed} builds that job again"
@@ -1184,7 +1217,7 @@ pub async fn export(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
             );
-            if let Some((failed, timeout_secs)) = retry {
+            if let Some((failed, timeout_secs, _)) = retry {
                 ensure!(
                     old.job.message.queued_at == job.message.queued_at,
                     "the deadline retry of job {failed} with a {timeout_secs} s deadline builds job {}, which the plan journaled for an earlier message",

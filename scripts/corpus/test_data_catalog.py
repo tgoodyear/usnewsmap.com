@@ -2527,6 +2527,75 @@ class BoincJournalTests(unittest.TestCase):
         self.write(self.record(job))
         self.assertEqual(self.ingest()["inserted"], 1)
 
+    def test_column_cut_is_in_the_identity_only_when_on(self):
+        # #2122: a legacy job (no column_cut) and one written out with column_cut false share the
+        # bridge's id; a cut job has its own, and its projection says it was cut.
+        legacy = copy.deepcopy(self.job)
+        self.assertNotIn("column_cut", legacy["engine"])
+        self.assertEqual(c.boinc_job_identity(legacy), legacy["id"])
+        off = copy.deepcopy(legacy)
+        off["engine"]["column_cut"] = False
+        self.assertEqual(c.boinc_job_identity(off), legacy["id"])
+        cut = copy.deepcopy(legacy)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        self.assertNotEqual(cut["id"], legacy["id"])
+        for job, flag in ((legacy, None), (off, None), (cut, True)):
+            with self.subTest(flag=flag, written=job["engine"].get("column_cut")):
+                page_id, projection = c.adapt_boinc_record(self.record(job), job["id"])
+                self.assertEqual(projection["engine"].get("column_cut"), flag)
+                c.check_boinc_run(projection, page_id)
+        for bad in (1, "true", None):
+            job = copy.deepcopy(legacy)
+            job["engine"]["column_cut"] = bad
+            with self.subTest(bad=bad), self.assertRaises(c.CatalogError):
+                c.adapt_boinc_record(self.record(job), job["id"])
+        page_id, projection = c.adapt_boinc_record(self.record(cut), cut["id"])
+        projection["engine"]["column_cut"] = False
+        with self.assertRaisesRegex(c.CatalogError, "column_cut"):
+            c.check_boinc_run(projection, page_id)
+
+    def test_a_default_column_cut_matches_its_result_either_way(self):
+        # The bridge compares engines as structs: column_cut false written out equals it left
+        # out, on the record's job or on the result's engine, and true matches only true.
+        legacy = copy.deepcopy(self.job)
+        off = copy.deepcopy(legacy)
+        off["engine"]["column_cut"] = False
+        for job, result_engine in ((legacy, off["engine"]), (off, legacy["engine"])):
+            with self.subTest(job=job["engine"].get("column_cut"), result=result_engine.get("column_cut")):
+                result = dict(self.result(job), engine=copy.deepcopy(result_engine))
+                _, projection = c.adapt_boinc_record(self.record(job, stage="published"), job["id"], result)
+                self.assertIsNotNone(projection["result"])
+        cut = copy.deepcopy(legacy)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        with self.assertRaisesRegex(c.CatalogError, "does not match its job"):
+            c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"],
+                                 dict(self.result(cut), engine=copy.deepcopy(off["engine"])))
+        c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"], self.result(cut))
+        # Rust's Engine takes only a bool: 0, 1 and "true" on the result's engine are refused.
+        for job in (legacy, cut):
+            for bad in (0, 1, "true"):
+                engine = dict(copy.deepcopy(job["engine"]), column_cut=bad)
+                with self.subTest(job=job["engine"].get("column_cut"), bad=bad), \
+                        self.assertRaisesRegex(c.CatalogError, "invalid BOINC column_cut"):
+                    c.adapt_boinc_record(self.record(job, stage="published"), job["id"],
+                                         dict(self.result(job), engine=engine))
+
+    def test_a_hand_ingested_run_takes_the_cut_only_on_a_tesseract_page_job(self):
+        cut = copy.deepcopy(self.job)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        page_id, projection = c.adapt_boinc_record(self.record(cut), cut["id"])
+        c.check_boinc_run(copy.deepcopy(projection), page_id)
+        line = copy.deepcopy(projection)
+        line["line_job"] = True
+        ndlocr = copy.deepcopy(projection)
+        ndlocr["engine"]["kind"] = "ndlocr-lite"
+        for bad in (line, ndlocr):
+            with self.assertRaisesRegex(c.CatalogError, "Tesseract page jobs only"):
+                c.check_boinc_run(bad, page_id)
+
     def test_findings_the_bridge_would_reject_fail_the_batch(self):
         def case(mutate):
             shutil.rmtree(self.journal, ignore_errors=True)
@@ -2554,9 +2623,18 @@ class BoincJournalTests(unittest.TestCase):
             job["message"]["language"] = "jpn"
         def scan_off_loc(job, record):
             job["scan"]["url"] = "https://example.com/x.jp2"
+        def column_cut_on_a_line_job(job, record):
+            line_job_with_the_wrong_psm(job, record)
+            job["lines"]["psm"] = job["engine"]["psm"] = 13
+            job["lines"]["language"], job["message"]["language"] = "chr", "chr"
+            job["engine"]["column_cut"] = True
+        def column_cut_on_ndlocr(job, record):
+            job["message"]["language"] = "jpn"
+            job["engine"].update(kind="ndlocr-lite", column_cut=True)
         for mutate in (unsupported_version, retry_missing_its_journal, retry_with_partial_journal,
                        line_job_with_the_wrong_psm, line_job_with_no_lines, page_job_with_the_wrong_psm,
-                       japanese_page_on_tesseract, scan_off_loc):
+                       japanese_page_on_tesseract, scan_off_loc, column_cut_on_a_line_job,
+                       column_cut_on_ndlocr):
             with self.subTest(mutate.__name__), self.assertRaises(c.CatalogError):
                 case(mutate)
                 self.ingest("bad-" + mutate.__name__.replace("_", "-"))

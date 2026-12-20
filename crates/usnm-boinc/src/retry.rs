@@ -109,6 +109,10 @@ pub const ALTO_ENGINE_IMAGE: &str = "usnm_engine_image";
 pub const ALTO_BOINC_HOST: &str = "usnm_boinc_host";
 pub const ALTO_PLATFORM_FAMILY: &str = "usnm_platform_family";
 pub const ALTO_JOB_ID: &str = "usnm_job_id";
+/// The `fileIdentifierLocation` of a column-cut read's options (#2122): the read's
+/// `options_json`, whose `column_cut` gives the cut positions, `none`, `right to left` or
+/// `not decoded`, so a cut read and one read whole can be told apart.
+pub const ALTO_READ_OPTIONS: &str = "usnm_read_options";
 
 impl Provenance {
     /// The ALTO with the note as `fileIdentifier`s after the others in `sourceImageInformation`

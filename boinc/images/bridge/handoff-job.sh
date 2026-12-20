@@ -37,6 +37,9 @@
 #                         pages or none
 #                         [HANDOFF_LINE_WORDS=1] with HANDOFF_LINE_READ: read each word in its
 #                         script (#1666; usnm-boinc export --line-words)
+#                         [HANDOFF_COLUMN_CUT=1] page jobs that read each page in column strips
+#                         cut at its gutters (#2467; usnm-boinc export --column-cut), from a
+#                         plan's column_cut; not with HANDOFF_LINE_READ
 #                         [HANDOFF_TIMEOUT_SECS=<1 to 3600>] the jobs' page deadline (usnm-boinc
 #                         export --timeout-secs) in place of export's default: a plan's own
 #                         (the controller's page_deadline_secs), or with HANDOFF_LINE_READ a GHN
@@ -367,6 +370,11 @@ case "${HANDOFF_STEP:-}" in
       1) [ -n "${HANDOFF_LINE_READ:-}" ] || fail "HANDOFF_LINE_WORDS goes with HANDOFF_LINE_READ" ;;
       *) fail "HANDOFF_LINE_WORDS is 1 or unset" ;;
     esac
+    case "${HANDOFF_COLUMN_CUT:-}" in
+      "") ;;
+      1) [ -z "${HANDOFF_LINE_READ:-}" ] || fail "HANDOFF_COLUMN_CUT is for page jobs, not HANDOFF_LINE_READ" ;;
+      *) fail "HANDOFF_COLUMN_CUT is 1 or unset" ;;
+    esac
     if [ -n "${HANDOFF_TIMEOUT_SECS:-}" ]; then
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
@@ -489,6 +497,7 @@ case "${HANDOFF_STEP:-}" in
       claim_args=(--claims "$work/claims")
     fi
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
+    [ "${HANDOFF_COLUMN_CUT:-}" != 1 ] || claim_args+=(--column-cut)
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
       no_commas=${HANDOFF_DEADLINE_RETRIES//,/}

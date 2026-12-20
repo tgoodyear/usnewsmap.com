@@ -166,6 +166,7 @@ impl Fixture {
             loc_alto: None,
             line_boxes: None,
             line_words: false,
+            column_cut: false,
         };
         Self {
             tmp,
@@ -489,6 +490,33 @@ async fn round_trip_through_native_ocr_sync_and_duplicate_import() {
         ledger::IMPORTED
     );
 }
+#[tokio::test]
+async fn a_column_cut_plan_sets_the_cut_on_every_job() {
+    let whole = Fixture::new("eng").await;
+    let whole_id = whole.export().await;
+    assert!(
+        !usnm_boinc::load(&whole.options.root, &whole_id)
+            .unwrap()
+            .job
+            .engine
+            .column_cut
+    );
+    let mut fx = Fixture::new("eng").await;
+    fx.options.column_cut = true;
+    let id = fx.export().await;
+    assert_ne!(id, whole_id);
+    let r = usnm_boinc::load(&fx.options.root, &id).unwrap();
+    assert!(r.job.engine.column_cut);
+    let request: usnm_ocr_contract::boinc::Job = serde_json::from_slice(
+        &std::fs::read(fx.options.root.join("jobs").join(&id).join("request.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(request.engine.column_cut);
+    assert_eq!(fx.export().await, id);
+    let files = fx.result(&id);
+    fx.import(&id, &files).await.unwrap();
+}
+
 /// The text `import` published for the job, from its `ocr-out` part.
 async fn imported_text(fx: &Fixture) -> String {
     let parts = fx.stores.out.list("pages").await.unwrap();
@@ -2162,6 +2190,27 @@ async fn a_resumed_export_keeps_the_journaled_deadline() {
             .timeout_secs,
         600
     );
+}
+
+/// #2122: a page this plan journaled keeps its column cut, as its deadline, so a resumed
+/// export with the other --column-cut builds the same job, either way round.
+#[tokio::test]
+async fn a_resumed_export_keeps_the_journaled_column_cut() {
+    for cut in [true, false] {
+        let mut fx = Fixture::new("eng").await;
+        fx.options.column_cut = cut;
+        let first = fx.export().await;
+        fx.options.column_cut = !cut;
+        assert_eq!(fx.export().await, first);
+        assert_eq!(
+            usnm_boinc::load(&fx.options.root, &first)
+                .unwrap()
+                .job
+                .engine
+                .column_cut,
+            cut
+        );
+    }
 }
 
 /// #1116: an export on the BOINC host puts only the job's record and request in the
@@ -4102,12 +4151,23 @@ mod queue_feed {
         dead_lettered: bool,
         lease: Duration,
     ) -> (Fed, usnm_boinc::Record, OcrMessage) {
+        superseded_cut(dead_lettered, lease, false).await
+    }
+
+    /// [`superseded`], with the failed job read with the column cut or not.
+    async fn superseded_cut(
+        dead_lettered: bool,
+        lease: Duration,
+        column_cut: bool,
+    ) -> (Fed, usnm_boinc::Record, OcrMessage) {
         let mut f = fed(true).await;
         let claims = f.fx.tmp.path().join("claims");
         pull(&f, &claims, Duration::from_secs(3600)).await;
         publish_claim(&f, &claims).await;
         f.fx.options.claims = Some(claims);
+        f.fx.options.column_cut = column_cut;
         let id = f.fx.export().await;
+        f.fx.options.column_cut = false;
         let mut failed = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
         failed.stage = Stage::Failed;
         failed.error = Some("BOINC workunit failed for good: page deadline 600 s".into());
@@ -5007,6 +5067,29 @@ mod queue_feed {
             claim::Ended::Deleted
         );
         assert_eq!(q.approximate_count(BULK).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_retry_keeps_the_failed_jobs_column_cut() {
+        let (mut f, failed, newer) = superseded_cut(true, Duration::from_secs(3600), true).await;
+        assert!(failed.job.engine.column_cut);
+        usnm_boinc::save(&f.fx.options.root, &failed).unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let sha = usnm_ocr_contract::boinc::sha256(newer.encode().as_bytes());
+        let id = failed.job.id.clone();
+        claim::deadline_retry(f.handoff.as_ref(), &failed, &ledger, 3600, Some(&sha))
+            .await
+            .unwrap();
+        stage_deadline_retry(&f, &id, &sha).await;
+        f.fx.options.claims = Some(f.fx.tmp.path().join("claims2"));
+        f.fx.options.deadline_retries = vec![id.clone()];
+        // This export has no --column-cut: the retry still reads the page with the cut.
+        assert!(!f.fx.options.column_cut);
+        let retried = f.fx.export().await;
+        assert_ne!(retried, id);
+        let record = usnm_boinc::load(&f.fx.options.root, &retried).unwrap();
+        assert!(record.job.engine.column_cut);
+        assert_eq!(record.job.engine.timeout_secs, 3600);
     }
 
     #[tokio::test]
