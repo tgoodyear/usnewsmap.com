@@ -619,42 +619,109 @@ impl Tracked {
     }
 
     /// [`Tracked::refresh`] with the cache directory of [`load_cached`]. A refresh that fails
-    /// keeps the files it had merged, and the next one reads the rest.
+    /// keeps the files it had merged, and the next one reads the rest. It is [`list_files`],
+    /// [`Tracked::unseen`], [`read_file`] and [`Tracked::merge`] in turn.
     pub async fn refresh_cached(
         &mut self,
         curated: &dyn ObjectStore,
         cache: Option<&Path>,
     ) -> anyhow::Result<usize> {
         let mut new = 0;
-        for path in curated.list(&format!("{ROOT}/queued")).await? {
-            if !path.ends_with(".parquet") || self.seen.contains(&path) {
-                continue;
+        for listed in self.unseen(list_files(curated).await?) {
+            if self.merge(read_file(curated, listed, cache).await?) {
+                new += 1;
             }
-            let bytes = ledger_file(curated, &path, cache).await?;
-            let run = path
-                .rsplit('/')
-                .next()
-                .and_then(|name| name.strip_suffix(".parquet"))
-                .unwrap_or_default();
-            for q in decode_queued(bytes).with_context(|| format!("reading {path}"))? {
-                self.ledger.add_queued_from_run(q, run);
-            }
-            self.seen.insert(path);
-            new += 1;
-        }
-        for path in curated.list(&format!("{ROOT}/outcomes")).await? {
-            if !path.ends_with(".parquet") || self.seen.contains(&path) {
-                continue;
-            }
-            let bytes = ledger_file(curated, &path, cache).await?;
-            for o in decode_outcomes(bytes).with_context(|| format!("reading {path}"))? {
-                self.ledger.add_outcome(o);
-            }
-            self.seen.insert(path);
-            new += 1;
         }
         Ok(new)
     }
+
+    /// The files of a listing ([`list_files`]) not yet merged. A process that shares one
+    /// `Tracked` between tasks lists and reads ([`read_file`]) without holding it, and holds it
+    /// only to pick the new files and to [`merge`](Tracked::merge) them.
+    pub fn unseen(&self, listed: Vec<Listed>) -> Vec<Listed> {
+        listed
+            .into_iter()
+            .filter(|l| !self.seen.contains(&l.path))
+            .collect()
+    }
+
+    /// Merges a file read with [`read_file`], unless a file of that name was merged already
+    /// (two tasks may both read a file written while they ran). Returns whether it was merged.
+    pub fn merge(&mut self, file: LedgerFile) -> bool {
+        if self.seen.contains(&file.path) {
+            return false;
+        }
+        match file.rows {
+            Rows::Queued { run, rows } => {
+                for q in rows {
+                    self.ledger.add_queued_from_run(q, &run);
+                }
+            }
+            Rows::Outcomes(rows) => {
+                for o in rows {
+                    self.ledger.add_outcome(o);
+                }
+            }
+        }
+        self.seen.insert(file.path);
+        true
+    }
+}
+
+/// One ledger file from a listing: its path, and whether it holds queued rows or outcomes.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    path: String,
+    queued: bool,
+}
+
+/// One ledger file, read and decoded, for [`Tracked::merge`].
+#[derive(Debug)]
+pub struct LedgerFile {
+    path: String,
+    rows: Rows,
+}
+
+#[derive(Debug)]
+enum Rows {
+    Queued { run: String, rows: Vec<Queued> },
+    Outcomes(Vec<Outcome>),
+}
+
+/// Lists the ledger's files: the queued ones, then the outcomes.
+pub async fn list_files(curated: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>> {
+    let mut listed = Vec::new();
+    for (prefix, queued) in [("queued", true), ("outcomes", false)] {
+        for path in curated.list(&format!("{ROOT}/{prefix}")).await? {
+            if path.ends_with(".parquet") {
+                listed.push(Listed { path, queued });
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// Reads and decodes one listed file, using `cache` as [`load_cached`] does.
+pub async fn read_file(
+    curated: &dyn ObjectStore,
+    listed: Listed,
+    cache: Option<&Path>,
+) -> anyhow::Result<LedgerFile> {
+    let Listed { path, queued } = listed;
+    let bytes = ledger_file(curated, &path, cache).await?;
+    let rows = if queued {
+        let run = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.strip_suffix(".parquet"))
+            .unwrap_or_default()
+            .to_owned();
+        let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+        Rows::Queued { run, rows }
+    } else {
+        Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+    };
+    Ok(LedgerFile { path, rows })
 }
 
 /// One ledger file's bytes, from `cache` if it holds them. A partly written copy can't be read:

@@ -505,6 +505,43 @@ async fn a_refreshed_ledger_reads_only_new_files_and_answers_as_a_fresh_load() {
     assert_eq!(fresh.imported_pages, tracked.ledger.imported_pages);
 }
 
+/// Two tasks sharing one ledger list and read without holding it, so both may read a file
+/// written while they ran: it is merged by the first and skipped by the second.
+#[tokio::test]
+async fn a_file_read_by_two_refreshes_is_merged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let curated = open(dir.path(), "curated");
+    let curated = curated.as_ref();
+    let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let first = Queued {
+        queued_at: t0,
+        ..queued("page", BATCH, "ocr_bad")
+    };
+    ledger::write_queued(curated, std::slice::from_ref(&first), t0, "first")
+        .await
+        .unwrap();
+    let mut tracked = ledger::Tracked::default();
+    // Both list before either merges: each finds the file new and reads it.
+    let a = tracked.unseen(ledger::list_files(curated).await.unwrap());
+    let b = tracked.unseen(ledger::list_files(curated).await.unwrap());
+    assert_eq!((a.len(), b.len()), (1, 1));
+    let a = ledger::read_file(curated, a[0].clone(), None)
+        .await
+        .unwrap();
+    let b = ledger::read_file(curated, b[0].clone(), None)
+        .await
+        .unwrap();
+    assert!(tracked.merge(a));
+    assert!(!tracked.merge(b));
+    assert_eq!(tracked.ledger.outstanding("page"), Some(&first));
+    assert!(tracked
+        .unseen(ledger::list_files(curated).await.unwrap())
+        .is_empty());
+    let fresh = ledger::load_cached(curated, None).await.unwrap();
+    assert_eq!(fresh.queued, tracked.ledger.queued);
+    assert_eq!(fresh.attempts, tracked.ledger.attempts);
+}
+
 /// A store that records what was read from it.
 #[derive(Debug)]
 struct Counting {

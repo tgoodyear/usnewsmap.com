@@ -7,9 +7,9 @@
 //! root, with its own status.
 use crate::{CollectLedger, CollectTiming, TerminalRecorded, TERMINAL_RECORDED_EXIT};
 use anyhow::{ensure, Context};
-use futures::StreamExt;
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use usnm_store::ObjectStore;
 
 /// One job to collect: what `usnm-boinc collect` takes for a single job, and one line of a
@@ -50,8 +50,10 @@ pub fn status(result: &anyhow::Result<()>) -> i32 {
 
 /// A `--jobs` file: one JSON object per line ([`GroupJob`]), each with a `status` path. A
 /// relative path is taken from the file's own directory. A job is named once, with a status
-/// file of its own: named twice, its second collect would start from a journal read before
-/// the first, and one status would overwrite the other.
+/// file and a dispatch root of its own: named twice, its second collect would start from a
+/// journal read before the first, and one status would overwrite the other; two jobs in one
+/// root would refuse each other its lock. Paths are compared as [`resolved`], so two spellings
+/// of one file are one path.
 pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
     let base = path.parent().unwrap_or(Path::new(""));
     let text =
@@ -84,6 +86,7 @@ pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
     ensure!(!jobs.is_empty(), "{} names no job", path.display());
     let mut ids = std::collections::HashSet::new();
     let mut statuses = std::collections::HashSet::new();
+    let mut roots = std::collections::HashSet::new();
     for job in &jobs {
         ensure!(
             ids.insert(&job.job),
@@ -92,13 +95,47 @@ pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
             job.job
         );
         ensure!(
-            statuses.insert(&job.status),
+            statuses.insert(job.status.as_deref().map(resolved)),
             "{} gives job {} another job's status file",
+            path.display(),
+            job.job
+        );
+        ensure!(
+            roots.insert(resolved(&job.root)),
+            "{} gives job {} another job's dispatch root",
             path.display(),
             job.job
         );
     }
     Ok(jobs)
+}
+
+/// Where `path` leads, so that two spellings of one file compare equal: made absolute, then
+/// taken a component at a time, each canonicalized (links followed, `..` taken from where a
+/// link led) while the path so far exists, and by name (`.` dropped, `..` the parent) past the
+/// first part that doesn't exist yet.
+fn resolved(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    let mut exists = true;
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if !exists => {
+                out.pop();
+            }
+            other => {
+                out.push(other);
+                if exists {
+                    match out.canonicalize() {
+                        Ok(real) => out = real,
+                        Err(_) => exists = false,
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Collects one job and logs where the time went (`boinc_collect_timing`), so the ledger's and
@@ -175,19 +212,23 @@ async fn collect_timed(
 
 /// Removes the status files an earlier run of the same group left, before any job starts: a
 /// reader takes a status file as its job's end, so an old 0 or 10 would pass for this run's if
-/// the process died before the job did. A file that can't be removed stops the group.
+/// the process died before the job did. A file that can't be removed stops the group; the
+/// others are removed all the same, so none of them is left to pass for this run's.
 fn clear_statuses(jobs: &[GroupJob]) -> anyhow::Result<()> {
+    let mut first = None;
     for path in jobs.iter().filter_map(|job| job.status.as_deref()) {
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("removing the old status {}", path.display()))
+                first.get_or_insert_with(|| {
+                    anyhow::Error::new(error)
+                        .context(format!("removing the old status {}", path.display()))
+                });
             }
         }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 /// Writes a job's status to its file and returns the status the job ends with: the one given,
@@ -212,32 +253,47 @@ fn record_status(job: &str, path: &Path, status: i32) -> i32 {
 /// none, which its reader takes as a failure, and its status here is 1. Status files from an
 /// earlier run are removed first ([`clear_statuses`]); the error is one that stopped the group
 /// before any job started.
+///
+/// Each job runs as a task of its own, so on a runtime with several worker threads the jobs'
+/// synchronous work (checking the ALTO, encoding the part, writing the journal) runs at the
+/// same time, not in turn on one thread.
 pub async fn collect_group(
     jobs: &[GroupJob],
     parallel: usize,
-    curated: &dyn ObjectStore,
-    out: &dyn ObjectStore,
+    curated: Arc<dyn ObjectStore>,
+    out: Arc<dyn ObjectStore>,
 ) -> anyhow::Result<Vec<i32>> {
     clear_statuses(jobs)?;
-    let ledgers = CollectLedger::default();
-    let ledgers = &ledgers;
-    let mut done: Vec<(usize, i32)> = futures::stream::iter(jobs.iter().enumerate())
-        .map(|(n, job)| async move {
-            let result = collect_job(job, curated, out, ledgers).await;
-            let mut status = status(&result);
-            if let Err(error) = &result {
-                eprintln!("collect {}: Error: {error:?}", job.job);
-            }
-            if let Some(path) = &job.status {
-                status = record_status(&job.job, path, status);
-            }
-            (n, status)
-        })
-        .buffer_unordered(parallel.max(1))
-        .collect()
-        .await;
-    done.sort_unstable();
-    Ok(done.into_iter().map(|(_, status)| status).collect())
+    let ledgers = Arc::new(CollectLedger::default());
+    let mut statuses = vec![1; jobs.len()];
+    let mut waiting = jobs.iter().cloned().enumerate();
+    let mut running = tokio::task::JoinSet::new();
+    loop {
+        while running.len() < parallel.max(1) {
+            let Some((n, job)) = waiting.next() else {
+                break;
+            };
+            let (curated, out, ledgers) = (curated.clone(), out.clone(), ledgers.clone());
+            running.spawn(async move {
+                let result = collect_job(&job, curated.as_ref(), out.as_ref(), &ledgers).await;
+                let mut status = status(&result);
+                if let Err(error) = &result {
+                    eprintln!("collect {}: Error: {error:?}", job.job);
+                }
+                if let Some(path) = &job.status {
+                    status = record_status(&job.job, path, status);
+                }
+                (n, status)
+            });
+        }
+        match running.join_next().await {
+            Some(Ok((n, status))) => statuses[n] = status,
+            Some(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Some(Err(error)) => return Err(error).context("a collect task was cancelled"),
+            None => break,
+        }
+    }
+    Ok(statuses)
 }
 
 #[cfg(test)]
@@ -282,10 +338,15 @@ mod tests {
         std::fs::write(&a, "0").unwrap();
         clear_statuses(&[job("a", &a), job("b", &b)]).unwrap();
         assert!(!a.exists() && !b.exists());
-        // A directory in a status file's place can't be removed as a file.
+        // A directory in a status file's place can't be removed as a file. The group stops,
+        // and the later jobs' old statuses are removed all the same.
+        let c = tmp.path().join("c.status");
         std::fs::create_dir(&b).unwrap();
-        let error = clear_statuses(&[job("b", &b)]).unwrap_err();
+        std::fs::write(&c, "0").unwrap();
+        let error = clear_statuses(&[job("a", &a), job("b", &b), job("c", &c)]).unwrap_err();
         assert!(format!("{error:#}").contains("removing the old status"));
+        assert!(format!("{error:#}").contains("b.status"), "{error:#}");
+        assert!(b.is_dir() && !c.exists());
     }
 
     #[test]
@@ -311,5 +372,63 @@ mod tests {
             format!("{error:#}").contains("another job's status file"),
             "{error:#}"
         );
+        // Two spellings of one file or root are one, whether or not its directory exists yet.
+        let spelled = |job: &str, root: &str, status: &str| {
+            format!(
+                r#"{{"job":"{job}","root":"{root}","spool":"{job}/spool","status":"{status}"}}"#
+            )
+        };
+        for exists in [false, true] {
+            if exists {
+                std::fs::create_dir_all(tmp.path().join("0/dispatch")).unwrap();
+            }
+            std::fs::write(
+                &file,
+                [
+                    spelled("a", "0/dispatch", "0/../collect.status"),
+                    spelled("b", "1/dispatch", "./collect.status"),
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let error = read_jobs(&file).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("another job's status file"),
+                "{error:#}"
+            );
+            std::fs::write(
+                &file,
+                [
+                    spelled("a", "0/dispatch", "0/collect.status"),
+                    spelled("b", "1/../0/./dispatch/", "1/collect.status"),
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let error = read_jobs(&file).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("gives job b another job's dispatch root"),
+                "{error:#}"
+            );
+        }
+        // A link to a job's directory leads to that job's root.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path().join("0"), tmp.path().join("link")).unwrap();
+            std::fs::write(
+                &file,
+                [
+                    spelled("a", "0/dispatch", "0/collect.status"),
+                    spelled("b", "link/dispatch", "1/collect.status"),
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let error = read_jobs(&file).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("another job's dispatch root"),
+                "{error:#}"
+            );
+        }
     }
 }

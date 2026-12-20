@@ -864,8 +864,10 @@ async fn the_collect_command_exits_10_for_a_recorded_terminal_failure_and_1_othe
 
 /// A group of jobs in one process (`collect --jobs`): each job is collected as it is alone, in
 /// its own dispatch root and with its own status, and the ledger is listed once for all of them
-/// where a process per job listed it every time. A job that fails doesn't stop the rest.
-#[tokio::test]
+/// where a process per job listed it every time. A job that fails doesn't stop the rest. The
+/// jobs run on threads of their own: the first two publish together, each waiting in its first
+/// put, with the thread held, for the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
     use usnm_boinc::collect_group::{collect_group, GroupJob};
     let fx = Fixture::new("eng").await;
@@ -933,14 +935,19 @@ async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
     }
     let status_of =
         |n: usize| std::fs::read_to_string(group.join(n.to_string()).join("collect.status")).ok();
-    let curated = ObservedStore::new(fx.stores.curated.clone());
+    let curated = Arc::new(ObservedStore::new(fx.stores.curated.clone()));
+    let out = Arc::new(MeetingStore::new(fx.stores.out.clone(), 2));
     // A status left by an earlier run of the same group is not this run's: it is removed
     // before any job starts, so a process that died would leave none.
     std::fs::write(group.join("3").join("collect.status"), "0").unwrap();
-    let statuses = collect_group(&jobs, 2, &curated, fx.stores.out.as_ref())
+    let statuses = collect_group(&jobs, 2, curated.clone(), out.clone())
         .await
         .unwrap();
     assert_eq!(statuses, [0, 0, 10, 1]);
+    assert!(
+        out.met(),
+        "the two publishing jobs did not run at the same time"
+    );
     for (n, status) in ["0", "0", "10", "1"].into_iter().enumerate() {
         assert_eq!(status_of(n).as_deref(), Some(status), "job {n}");
     }
@@ -1374,6 +1381,78 @@ impl ObservedStore {
             .count()
     }
 }
+/// A store whose first `meet` writes each block their thread until all `meet` have arrived,
+/// for at most ten seconds, and record whether any gave up. Jobs polled in turn on one thread
+/// never meet: the first blocks the thread the others need.
+#[derive(Debug)]
+struct MeetingStore {
+    inner: Arc<dyn ObjectStore>,
+    meet: usize,
+    arrived: Mutex<usize>,
+    all_here: std::sync::Condvar,
+    /// One of the first `meet` gave up waiting for the others.
+    missed: AtomicBool,
+}
+impl MeetingStore {
+    fn new(inner: Arc<dyn ObjectStore>, meet: usize) -> Self {
+        Self {
+            inner,
+            meet,
+            arrived: Mutex::new(0),
+            all_here: std::sync::Condvar::new(),
+            missed: AtomicBool::new(false),
+        }
+    }
+    /// Whether the first `meet` writes all arrived together.
+    fn met(&self) -> bool {
+        *self.arrived.lock().unwrap() >= self.meet && !self.missed.load(Ordering::SeqCst)
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for MeetingStore {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        // A task woken by this one (the next job, once this one's ledger load let it go) waits
+        // in this thread's own slot, which no other thread takes: let it run first.
+        tokio::task::yield_now().await;
+        {
+            let mut arrived = self.arrived.lock().unwrap();
+            *arrived += 1;
+            if *arrived <= self.meet {
+                let (_arrived, wait) = self
+                    .all_here
+                    .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| {
+                        *n < self.meet
+                    })
+                    .unwrap();
+                if wait.timed_out() {
+                    self.missed.store(true, Ordering::SeqCst);
+                }
+                self.all_here.notify_all();
+            }
+        }
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for ObservedStore {
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {

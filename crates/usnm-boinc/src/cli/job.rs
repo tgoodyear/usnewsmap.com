@@ -617,13 +617,8 @@ pub async fn collect(args: CollectArgs) -> anyhow::Result<()> {
     let out = usnm_store::open(&out_url)?;
     if let Some(jobs) = jobs {
         let jobs = crate::collect_group::read_jobs(&jobs)?;
-        let statuses = crate::collect_group::collect_group(
-            &jobs,
-            usize::from(parallel),
-            curated.as_ref(),
-            out.as_ref(),
-        )
-        .await?;
+        let statuses =
+            crate::collect_group::collect_group(&jobs, usize::from(parallel), curated, out).await?;
         // A recorded terminal failure is a job handled (#2518), as it is for the hand-off job.
         let failed = statuses
             .iter()
