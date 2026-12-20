@@ -2440,9 +2440,13 @@ class QueueFake(Fake):
                            for row in self.rows):
                     row = record(page["page"], len(self.rows) + 1)
                     row["job"]["message"]["batch"] = name
+                    if self.cut:
+                        row["job"]["engine"]["column_cut"] = True
                     self.rows.append(row)
 
     assertions = []
+    # Whether the bridge exports with the column cut (#2122), as a HANDOFF_COLUMN_CUT one does.
+    cut = False
 
 
 class DeadlineFake(QueueFake):
@@ -7657,9 +7661,26 @@ class QueueTransportTests(unittest.TestCase):
             batch.tick(cfg, {}, old, lambda: None, NOW)
         self.assertNotIn("submit", [a[0] for a in old.actions])
         new = Versioned([message(1)])
-        new.versions = 110
+        new.versions, new.cut = 110, True
         batch.tick(cfg, {}, new, lambda: None, NOW)
         self.assertEqual([a[0] for a in new.actions].count("submit"), 1)
+
+    def test_a_column_cut_plan_submits_no_job_exported_whole(self):
+        # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: the plan refuses to
+        # submit it, so it can't run or be bundled with the plan's cut jobs.
+        class Versioned(QueueFake):
+            def inventory(self):
+                snapshot = super().inventory()
+                snapshot["ocr_app_versions"] = {"min_version": 0, "versions": [
+                    {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": 110}]}
+                return snapshot
+
+        cfg = queue_config()
+        cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        old = Versioned([message(1), message(2)])
+        with self.assertRaisesRegex(ValueError, "without engine.column_cut"):
+            batch.tick(cfg, {}, old, lambda: None, NOW)
+        self.assertNotIn("submit", [a[0] for a in old.actions])
 
     def test_deadline_retry_reads_the_record_only_when_it_exists(self):
         cfg = queue_config()

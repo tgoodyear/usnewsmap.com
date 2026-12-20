@@ -2555,6 +2555,39 @@ class BoincJournalTests(unittest.TestCase):
         with self.assertRaisesRegex(c.CatalogError, "column_cut"):
             c.check_boinc_run(projection, page_id)
 
+    def test_a_default_column_cut_matches_its_result_either_way(self):
+        # The bridge compares engines as structs: column_cut false written out equals it left
+        # out, on the record's job or on the result's engine, and true matches only true.
+        legacy = copy.deepcopy(self.job)
+        off = copy.deepcopy(legacy)
+        off["engine"]["column_cut"] = False
+        for job, result_engine in ((legacy, off["engine"]), (off, legacy["engine"])):
+            with self.subTest(job=job["engine"].get("column_cut"), result=result_engine.get("column_cut")):
+                result = dict(self.result(job), engine=copy.deepcopy(result_engine))
+                _, projection = c.adapt_boinc_record(self.record(job, stage="published"), job["id"], result)
+                self.assertIsNotNone(projection["result"])
+        cut = copy.deepcopy(legacy)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        with self.assertRaisesRegex(c.CatalogError, "does not match its job"):
+            c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"],
+                                 dict(self.result(cut), engine=copy.deepcopy(off["engine"])))
+        c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"], self.result(cut))
+
+    def test_a_hand_ingested_run_takes_the_cut_only_on_a_tesseract_page_job(self):
+        cut = copy.deepcopy(self.job)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        page_id, projection = c.adapt_boinc_record(self.record(cut), cut["id"])
+        c.check_boinc_run(copy.deepcopy(projection), page_id)
+        line = copy.deepcopy(projection)
+        line["line_job"] = True
+        ndlocr = copy.deepcopy(projection)
+        ndlocr["engine"]["kind"] = "ndlocr-lite"
+        for bad in (line, ndlocr):
+            with self.assertRaisesRegex(c.CatalogError, "Tesseract page jobs only"):
+                c.check_boinc_run(bad, page_id)
+
     def test_findings_the_bridge_would_reject_fail_the_batch(self):
         def case(mutate):
             shutil.rmtree(self.journal, ignore_errors=True)

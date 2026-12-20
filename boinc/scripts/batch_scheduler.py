@@ -6833,6 +6833,14 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # them (#2122), after collection, as for a pin the scheduler won't send.
             problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
             require(problem is None, problem or "")
+            # A bridge older than HANDOFF_COLUMN_CUT exports the page whole: such a job is not
+            # submitted under the plan, nor bundled with its cut jobs.
+            jobs = {record["job"]["id"]: record["job"] for record in owned.values()}
+            whole = sorted(job_id for job_id in to_submit
+                           if jobs[job_id]["engine"].get("column_cut") is not True)
+            require(not whole, f"column_cut plan has {len(whole)} reserved job(s) without engine.column_cut "
+                               f"(first {whole[0] if whole else ''}): the bridge exported them whole; "
+                               "update the bridge image and reconcile them before submitting")
         if native:
             # Each unit to one of the plan's hosts with room: its CPUs, at most pages_per_host,
             # less its units not yet settled. Recorded before submission, so a tick that stops
@@ -7010,6 +7018,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         uncollected, missing = retained_backlog(config, records, owned, selected, room_pending, conflicts)
         room = 0 if drain or not allocating else max(0, global_room(
             cohort_info, room_in_flight + uncollected + len(missing), room_other))
+        if config.get("column_cut") and column_cut_version_problem(snapshot, config["column_cut_app_version"]):
+            # A replay is a cut job too, and its unit isn't pinned: none while an older worker is
+            # loaded (#2122). Comparisons of replays already out go on.
+            room = 0
         try:
             container_step = container_spot_step(config, state, transport, now, submit_room=room,
                                                  active=native_spot_active(snapshot))

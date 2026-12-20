@@ -896,8 +896,11 @@ pub async fn export(
     // export builds the same job, whatever --timeout-secs is now (#1159). A page journaled
     // again with another deadline (#1417) keeps its latest message's: the greatest
     // (`queued_at`, deadline), where a `queued_at` that doesn't parse sorts first and the longer
-    // deadline breaks a tie, so the choice never depends on directory order.
-    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32)> =
+    // deadline breaks a tie, so the choice never depends on directory order. Its column cut
+    // (#2122) is kept with the deadline, so a resumed export with another --column-cut builds
+    // the same job rather than a second one for the page.
+    #[allow(clippy::type_complexity)]
+    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
@@ -905,19 +908,18 @@ pub async fn export(
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
-                    let latest = kept
-                        .entry(old.job.message.page.clone())
-                        .or_insert((at, old.job.engine.timeout_secs));
-                    if (at, old.job.engine.timeout_secs) > *latest {
-                        *latest = (at, old.job.engine.timeout_secs);
+                    let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
+                    let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
+                    if this > *latest {
+                        *latest = this;
                     }
                 }
             }
         }
     }
-    let kept_timeouts: BTreeMap<String, u32> = kept
+    let kept_engines: BTreeMap<String, (u32, bool)> = kept
         .into_iter()
-        .map(|(page, (_, timeout_secs))| (page, timeout_secs))
+        .map(|(page, (_, timeout_secs, cut))| (page, (timeout_secs, cut)))
         .collect();
     let selected: BTreeSet<String> = String::from_utf8(read(&opts.pages, 64 * 1024)?)?
         .lines()
@@ -1001,8 +1003,22 @@ pub async fn export(
         let retry = retried.get(&page);
         let timeout_secs = retry
             .map(|(_, timeout_secs, _)| *timeout_secs)
-            .or_else(|| kept_timeouts.get(&page).copied())
+            .or_else(|| {
+                kept_engines
+                    .get(&page)
+                    .map(|(timeout_secs, _)| *timeout_secs)
+            })
             .unwrap_or(opts.timeout_secs);
+        // A deadline retry reads the page as the failed job did, and a page this plan
+        // journaled already keeps its cut: only a new page takes this export's flag.
+        let column_cut = retry.map_or_else(
+            || {
+                kept_engines
+                    .get(&page)
+                    .map_or(opts.column_cut, |(_, cut)| *cut)
+            },
+            |(_, _, cut)| *cut,
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
@@ -1182,9 +1198,7 @@ pub async fn export(
                 },
                 dpi: 300,
                 timeout_secs,
-                // A deadline retry reads the page as the failed job did: only the deadline
-                // changes, whatever this export's flag.
-                column_cut: retry.map_or(opts.column_cut, |(_, _, cut)| *cut),
+                column_cut,
             },
             lines: line_read.as_ref().map(|(read, ..)| read.clone()),
         };

@@ -171,6 +171,12 @@ impl Job {
             self.engine.psm == 3 && self.engine.dpi == 300,
             "the assessment uses the production profile: PSM 3, DPI 300"
         );
+        // The assessment worker reads the page whole (#2122): a cut flag would label its
+        // evidence as a cut read.
+        ensure!(
+            !self.engine.column_cut,
+            "the assessment does not take the column cut"
+        );
         ensure!(
             (1..=3600).contains(&self.engine.timeout_secs),
             "invalid page deadline"
@@ -489,6 +495,12 @@ mod tests {
             "15d9ec732d62ea0f1c92a9951435ea3f3067bb09398aa0a6e34c780522544326"
         );
         j.validate().unwrap();
+        // The assessment reads pages whole, so a job asking for the column cut is refused.
+        let mut cut = j.clone();
+        cut.engine.column_cut = true;
+        cut.id = cut.identity().unwrap();
+        let err = cut.validate().unwrap_err().to_string();
+        assert!(err.contains("column cut"), "{err}");
         j.mode = Mode::Ocr;
         assert!(j.validate().is_err());
     }

@@ -2192,6 +2192,27 @@ async fn a_resumed_export_keeps_the_journaled_deadline() {
     );
 }
 
+/// #2122: a page this plan journaled keeps its column cut, as its deadline, so a resumed
+/// export with the other --column-cut builds the same job, either way round.
+#[tokio::test]
+async fn a_resumed_export_keeps_the_journaled_column_cut() {
+    for cut in [true, false] {
+        let mut fx = Fixture::new("eng").await;
+        fx.options.column_cut = cut;
+        let first = fx.export().await;
+        fx.options.column_cut = !cut;
+        assert_eq!(fx.export().await, first);
+        assert_eq!(
+            usnm_boinc::load(&fx.options.root, &first)
+                .unwrap()
+                .job
+                .engine
+                .column_cut,
+            cut
+        );
+    }
+}
+
 /// #1116: an export on the BOINC host puts only the job's record and request in the
 /// container; the bridge's pull takes the page from the scans the controller pushed there.
 #[cfg(unix)]

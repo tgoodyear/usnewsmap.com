@@ -980,6 +980,8 @@ def check_boinc_run(p, page_id):
         + (("column_cut",) if "column_cut" in p["engine"] else ()))
     require(p["engine"].get("column_cut", True) is True, "invalid BOINC column_cut")
     require(p["engine"]["kind"] in ("tesseract", "ndlocr-lite"), "invalid BOINC engine kind")
+    require(not p["engine"].get("column_cut") or (p["engine"]["kind"] == "tesseract" and not p["line_job"]),
+            "the column cut is for Tesseract page jobs only")
     sha(p["engine"]["image"], prefixed=True)
     require(p["engine"]["image"].startswith("sha256:"), "BOINC worker image must be a full digest")
     require(re.fullmatch(r"sha256:[0-9a-f]{12}", str(p["engine"]["models"])), "invalid BOINC profile digest")
@@ -1010,6 +1012,14 @@ def check_boinc_run(p, page_id):
         boinc_uint(p["result"]["elapsed_ms"], 0, 10**12)
         timestamp(p["result"]["completed_at"])
     return dict(p)
+
+
+def boinc_engine_value(engine):
+    """An engine as the bridge compares it: its serde defaults filled in, so a field written out
+    at its default (kind tesseract, column_cut false) equals one left out."""
+    if not isinstance(engine, dict):
+        return engine
+    return {"kind": "tesseract", "column_cut": False, **engine}
 
 
 def boinc_job_identity(job):
@@ -1181,7 +1191,8 @@ def adapt_boinc_record(record, job_dir_id, result=None):
         require(isinstance(result, dict) and set(result) == BOINC_RESULT_FIELDS, "unexpected BOINC result fields")
         # Same rules as ResultManifest::matches, short of re-hashing the output files.
         require(result["v"] == job["v"] and result["job_id"] == job["id"] and
-                result["scan_sha256"] == scan["sha256"] and result["engine"] == engine,
+                result["scan_sha256"] == scan["sha256"] and
+                boinc_engine_value(result["engine"]) == boinc_engine_value(engine),
                 "returned BOINC result does not match its job")
         projection["result"] = {key: result[key] for key in
                                 ("text_sha256", "alto_sha256", "elapsed_ms", "completed_at")}
