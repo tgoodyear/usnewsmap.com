@@ -1017,8 +1017,10 @@ def check_boinc_run(p, page_id):
 def boinc_engine_value(engine):
     """An engine as the bridge compares it: its serde defaults filled in, so a field written out
     at its default (kind tesseract, column_cut false) equals one left out."""
-    if not isinstance(engine, dict):
-        return engine
+    require(isinstance(engine, dict), "invalid BOINC engine")
+    # Rust's Engine takes only a JSON bool here: 0 and 1 equal False and True in Python, so a
+    # value that isn't a bool is refused before the comparison could accept it.
+    require(isinstance(engine.get("column_cut", False), bool), "invalid BOINC column_cut")
     return {"kind": "tesseract", "column_cut": False, **engine}
 
 

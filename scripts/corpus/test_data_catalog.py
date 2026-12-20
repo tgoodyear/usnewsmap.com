@@ -2573,6 +2573,14 @@ class BoincJournalTests(unittest.TestCase):
             c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"],
                                  dict(self.result(cut), engine=copy.deepcopy(off["engine"])))
         c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"], self.result(cut))
+        # Rust's Engine takes only a bool: 0, 1 and "true" on the result's engine are refused.
+        for job in (legacy, cut):
+            for bad in (0, 1, "true"):
+                engine = dict(copy.deepcopy(job["engine"]), column_cut=bad)
+                with self.subTest(job=job["engine"].get("column_cut"), bad=bad), \
+                        self.assertRaisesRegex(c.CatalogError, "invalid BOINC column_cut"):
+                    c.adapt_boinc_record(self.record(job, stage="published"), job["id"],
+                                         dict(self.result(job), engine=engine))
 
     def test_a_hand_ingested_run_takes_the_cut_only_on_a_tesseract_page_job(self):
         cut = copy.deepcopy(self.job)
