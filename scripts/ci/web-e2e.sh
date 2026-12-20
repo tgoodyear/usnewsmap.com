@@ -50,5 +50,6 @@ if [ "$step" = build ] || [ "$step" = all ]; then
   [ "$site" -eq 0 ] && [ "$installed" -eq 0 ] || exit 1
 fi
 if [ "$step" = test ] || [ "$step" = all ]; then
-  PW_BASE_URL=http://127.0.0.1:8080 npm run e2e
+  # start-api-fixtures.sh sets PW_BASE_URL in CI, where it picks the port.
+  PW_BASE_URL="${PW_BASE_URL:-http://127.0.0.1:8080}" npm run e2e
 fi
