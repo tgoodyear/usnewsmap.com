@@ -729,6 +729,8 @@ class BuildInputs(unittest.TestCase):
             ("scripts/ops/test_check_index_history.py", {"ops"}),
             ("scripts/azure/test_date_spans.py", {"ops"}),
             ("scripts/dev/quickwit-fixtures.sh", {"quickwit", "rust", "e2e"}),
+            # The fixtures script runs it to pick the node's port.
+            ("scripts/dev/free_port.py", {"quickwit", "quickwit_parity"}),
             ("scripts/data/build-page-language-words.py", {"image", "page_language"}),
             ("scripts/data/page-language-samples.py", {"page_language"}),
             ("boinc/scripts/boinc-app-release.sh", {"contrib"}),

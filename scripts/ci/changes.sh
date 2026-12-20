@@ -228,7 +228,7 @@ rust="^(crates/|Cargo\.(toml|lock)$|ocr/engines/engines\.toml$|ocr/routing/)|$ru
 # setup also runs core/ingest examples, but those do not call the API. Their
 # normal/build source closure excludes ingest's API dev-dependency; resolution
 # still includes dev-dependencies, which Cargo builds for examples.
-quickwit_common='^(rust-toolchain\.toml$|fixtures/|infra/quickwit/|scripts/dev/quickwit-fixtures\.sh$|scripts/ci/(install-quickwit\.sh|rust-test-times\.py)$)'
+quickwit_common='^(rust-toolchain\.toml$|fixtures/|infra/quickwit/|scripts/dev/(quickwit-fixtures\.sh|free_port\.py)$|scripts/ci/(install-quickwit\.sh|rust-test-times\.py)$)'
 # shellcheck disable=SC2034 # read by name through ${!part}
 quickwit_parity="$quickwit_common|^crates/usnm-search/tests/quickwit_parity\.rs$"
 # shellcheck disable=SC2034 # read by name through ${!part}

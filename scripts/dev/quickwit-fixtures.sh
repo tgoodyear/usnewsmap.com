@@ -42,6 +42,9 @@ if [ "$port" = auto ]; then
   port=$(python3 "$root/scripts/dev/free_port.py")
 fi
 url="http://127.0.0.1:${port}"
+# In every node's id, so that a node which answers can be told from another
+# run's node on the same port.
+run_id="$$-${RANDOM}"
 
 mkdir -p "$work/data" "$work/meta" "$work/indexes"
 
@@ -50,7 +53,7 @@ node_config() {
   cat <<YAML
 version: 0.8
 cluster_id: usnm-$1
-node_id: $1
+node_id: $1-${run_id}
 listen_address: 127.0.0.1
 rest:
   listen_port: ${port}
@@ -103,9 +106,16 @@ start_once() {
   echo "$node_pid" > "$work/quickwit.pid"
   # The REST server may answer before the node is ready in its cluster. An
   # ingest sent in that gap may never be answered (one CI run hung this way).
+  # Another run's node may have taken the port since the check above, and it
+  # would answer as ready while this run's node ends. So readiness counts only
+  # while this node runs and the node that answers names this run's id.
   for _ in $(seq 1 120); do
-    [ "$(curl -sf --max-time 5 "$url/health/readyz")" = true ] && return 0
     kill -0 "$node_pid" 2> /dev/null || break
+    if [ "$(curl -sf --max-time 5 "$url/health/readyz")" = true ] &&
+      curl -sf --max-time 5 "$url/api/v1/cluster" | grep -q "\"$1-${run_id}\"" &&
+      kill -0 "$node_pid" 2> /dev/null; then
+      return 0
+    fi
     sleep 1
   done
   if ! kill -0 "$node_pid" 2> /dev/null && grep -qi 'address already in use' "$work/$1.log"; then
