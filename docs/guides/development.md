@@ -28,6 +28,8 @@ USNM_BACKEND=quickwit USNM_QUICKWIT_URL=$url cargo run -p usnm-api
 kill "$(cat /tmp/qw/quickwit.pid)"
 ```
 
+The node listens on port 7280 unless `QUICKWIT_PORT` names another. `QUICKWIT_PORT=auto` picks a free port, as CI does, so two runs on one machine do not meet.
+
 Without `QUICKWIT_URL`, the parity tests skip; CI runs them in the `quickwit` job. Quickwit has no fuzzy term queries, so on this backend `/v1/meta` reports `"fuzzy": false` and fuzzy queries return 422 (05 §5.5.1).
 
 ## Ingest pipeline

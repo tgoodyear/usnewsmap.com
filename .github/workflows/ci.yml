@@ -624,6 +624,10 @@ jobs:
         # The assignment is its own command so that a failed script fails the
         # step: inside `echo "...$(...)"` its exit status is lost, and the
         # parity tests skip without a URL.
+        # A free port, not 7280: runners that share a network namespace
+        # would otherwise fail each other's run or answer its requests (#2375).
+        env:
+          QUICKWIT_PORT: auto
         run: |
           url=$(scripts/dev/quickwit-fixtures.sh --workdir "$RUNNER_TEMP/qw")
           [ -n "$url" ]
