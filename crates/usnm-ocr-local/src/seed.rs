@@ -1654,6 +1654,8 @@ pub(super) async fn seed(
             + 1
     };
 
+    // The scan gate, read early only if a marked re-read is retried.
+    let mut reread_gate: Option<ScanGate> = None;
     // Retries of the plan's own pages, oldest first.
     let mut mine: Vec<&Queued> = ledger
         .queued
@@ -1715,6 +1717,20 @@ pub(super) async fn seed(
             skip(&mut report, e.kind(), 1);
             continue;
         }
+        // A column-cut re-read (#2122) is retried as one, as `ocr-requeue`
+        // does, and only with its scan held: the gate's release would drop a
+        // parked re-read, since the page was read whole before.
+        if q.column_cut_reread.is_some() {
+            if stores.gate.is_none() && reread_gate.is_none() {
+                reread_gate =
+                    Some(ScanGate::load(state, stores.out, opts.fetched_list_version()).await);
+            }
+            let gate = stores.gate.or(reread_gate.as_ref()).context("scan gate")?;
+            if !gate.held(&q.batch, &q.doc_id) {
+                skip(&mut report, "reread_scan_not_held", 1);
+                continue;
+            }
+        }
         *report.requeued.entry(why.to_owned()).or_default() += 1;
         if opts.dry_run {
             report.requeue_pages.push(q.doc_id.clone());
@@ -1734,7 +1750,7 @@ pub(super) async fn seed(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
-                column_cut_reread: None,
+                column_cut_reread: q.column_cut_reread.clone(),
             },
             msg,
         ));
@@ -2087,6 +2103,7 @@ pub(super) async fn seed(
     // ledger rows but wait for their scans (`skipped.awaiting_scan`).
     let loaded = match stores.gate {
         Some(_) => None,
+        None if reread_gate.is_some() => reread_gate,
         None if out.is_empty() => Some(ScanGate::Unavailable(String::new())),
         None => Some(ScanGate::load(state, stores.out, opts.fetched_list_version()).await),
     };

@@ -577,6 +577,44 @@ async fn an_already_imported_reread_is_never_timed_out() {
     assert!(r.requeue_pages.is_empty());
 }
 
+/// #2122: a timed-out column-cut re-read is retried as one, keeping its
+/// reservation's mark as `ocr-requeue` does, and only with its scan held.
+#[tokio::test]
+async fn a_timed_out_re_read_keeps_its_mark_and_needs_its_scan() {
+    let fx = fixture().await;
+    let old = Utc::now() - chrono::Duration::days(15);
+    let list = "c".repeat(64);
+    let rows: Vec<Queued> = [doc(GER, 3, 1), doc(GER, 3, 2)]
+        .iter()
+        .map(|d| Queued {
+            column_cut_reread: Some(list.clone()),
+            ..mine(d, 1, old)
+        })
+        .collect();
+    ledger::write_queued(fx.curated.as_ref(), &rows, old, "r1")
+        .await
+        .unwrap();
+    // Only the first page's scan is held.
+    fetched_list(&fx, "20261002T000000Z", &[("aa_ger", doc(GER, 3, 1))]).await;
+    let r = fx.seed(&plan(2)).await.unwrap();
+    assert_eq!(r.requeued.get("timed_out"), Some(&1), "{r:?}");
+    assert_eq!(r.skipped.get("reread_scan_not_held"), Some(&1), "{r:?}");
+    let sent: Vec<String> = fx
+        .drain()
+        .await
+        .iter()
+        .map(|m| m.key().unwrap().doc_id())
+        .collect();
+    assert_eq!(sent, [doc(GER, 3, 1)]);
+    let l = ledger::load(fx.curated.as_ref()).await.unwrap();
+    let retried = &l.queued[&doc(GER, 3, 1)];
+    assert_eq!(retried.attempt, 2);
+    assert_eq!(retried.column_cut_reread.as_deref(), Some(list.as_str()));
+    let left = &l.queued[&doc(GER, 3, 2)];
+    assert_eq!(left.attempt, 1, "not parked: no reservation is written");
+    assert_eq!(left.column_cut_reread.as_deref(), Some(list.as_str()));
+}
+
 #[tokio::test]
 async fn the_scan_gate_holds_back_new_and_timed_out_pages_without_a_scan() {
     let fx = fixture().await;

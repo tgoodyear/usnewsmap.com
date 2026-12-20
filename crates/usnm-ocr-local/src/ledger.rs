@@ -391,6 +391,8 @@ pub struct Ledger {
     /// Pages already imported at least once, even if a later attempt has a
     /// newer outcome.
     pub imported_pages: HashSet<String>,
+    /// Each page's latest import time, for [`Ledger::imported_for`].
+    pub last_imported_at: HashMap<String, DateTime<Utc>>,
     /// Distinct page ids queued by hit requests on each UTC request day.
     pub user_requests_by_day: HashMap<chrono::NaiveDate, HashSet<(String, String)>>,
     /// Request queue attempts explicitly known not to have been sent.
@@ -490,6 +492,11 @@ impl Ledger {
         }
         if o.outcome == IMPORTED {
             self.imported_pages.insert(o.doc_id.clone());
+            let at = self
+                .last_imported_at
+                .entry(o.doc_id.clone())
+                .or_insert(o.at);
+            *at = (*at).max(o.at);
         }
         if o.outcome == WITHDRAWN {
             self.withdrawn_plans
@@ -561,6 +568,19 @@ impl Ledger {
     /// Whether the page's latest outcome is an import.
     pub fn imported(&self, doc_id: &str) -> bool {
         self.imported_pages.contains(doc_id)
+    }
+
+    /// Whether the page counts as imported for the attempt `q`. For an ordinary attempt that
+    /// is any import of the page, as [`Ledger::imported`]. A column-cut re-read (#2122) is
+    /// queued for a page imported before, so for a marked attempt only an import at or after
+    /// its own `queued_at` counts: the older reading does not settle it.
+    pub fn imported_for(&self, q: &Queued) -> bool {
+        if q.column_cut_reread.is_none() {
+            return self.imported(&q.doc_id);
+        }
+        self.last_imported_at
+            .get(&q.doc_id)
+            .is_some_and(|at| *at >= q.queued_at)
     }
 
     /// Pages with at least one attempt still charged to this UTC day.
@@ -749,5 +769,33 @@ mod tests {
             vec![row(None), row(Some("a".repeat(64)))]
         );
         assert!(encode_queued(&[row(Some("A".repeat(64)))]).is_err());
+    }
+
+    /// #2122: the page's older import does not settle a marked re-read; an import at or
+    /// after the marked attempt does. An ordinary attempt counts every import.
+    #[test]
+    fn a_marked_attempt_is_settled_only_by_an_import_since_it() {
+        let mut ledger = Ledger::default();
+        let plain = row(None);
+        let marked = row(Some("a".repeat(64)));
+        let import = |at: DateTime<Utc>| Outcome {
+            doc_id: plain.doc_id.clone(),
+            outcome: IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: "pages/x.parquet".into(),
+            at,
+            run: "r".into(),
+            message_sha256: None,
+        };
+        assert!(!ledger.imported_for(&plain) && !ledger.imported_for(&marked));
+        ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(30)));
+        assert!(ledger.imported_for(&plain));
+        assert!(!ledger.imported_for(&marked));
+        ledger.add_outcome(import(marked.queued_at + chrono::Duration::hours(1)));
+        assert!(ledger.imported_for(&marked));
+        // An outcome read out of order does not move the latest import back.
+        ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(60)));
+        assert!(ledger.imported_for(&marked));
     }
 }

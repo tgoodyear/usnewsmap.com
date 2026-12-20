@@ -5037,6 +5037,11 @@ mod queue_feed {
         std::fs::write(dir.join(format!("{sha}.json")), record).unwrap();
     }
 
+    /// How many job directories the journal root holds.
+    fn job_dirs(root: &std::path::Path) -> usize {
+        std::fs::read_dir(root.join("jobs")).map_or(0, |d| d.count())
+    }
+
     async fn try_export(f: &Fed) -> anyhow::Result<Vec<String>> {
         usnm_boinc::export(
             &f.fx.options,
@@ -5253,7 +5258,20 @@ mod queue_feed {
             e.to_string().contains("reserved as a column-cut re-read"),
             "{e}"
         );
+        // The refusal comes before the first write: no job directory is left without its record.
+        assert_eq!(job_dirs(&f.fx.options.root), 0);
         f.fx.options.column_cut = true;
+        // With --reread-pages the reservation must match the export's list: another list's
+        // sha256 is refused, again before any write.
+        let other = f.fx.tmp.path().join("other.txt");
+        std::fs::write(&other, format!("{}\n", f.message.page)).unwrap();
+        let other_sha = usnm_ocr_contract::boinc::sha256(&std::fs::read(&other).unwrap());
+        assert_ne!(other_sha, list);
+        f.fx.options.reread_pages = Some((other, other_sha));
+        let e = try_export(&f).await.unwrap_err();
+        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert_eq!(job_dirs(&f.fx.options.root), 0);
+        f.fx.options.reread_pages = None;
         let id = f.fx.export().await;
         let record = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
         assert_eq!(record.reread.as_deref(), Some(list.as_str()));
@@ -5270,6 +5288,26 @@ mod queue_feed {
         .await
         .unwrap();
         assert_eq!(status.last_run.imported, 1, "{:?}", status.last_run);
+    }
+
+    #[tokio::test]
+    async fn a_listed_page_whose_reservation_is_unmarked_is_refused() {
+        // #2122: the export's list names the page, but its reservation was queued without
+        // --column-cut-reread. Exporting it marked would not match the ledger, and unmarked
+        // it would lose the re-read's priority: it is refused before any write.
+        let mut f = fed_marked(true, None).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        f.fx.options.claims = Some(claims);
+        f.fx.options.column_cut = true;
+        let list = f.fx.tmp.path().join("reread.txt");
+        std::fs::write(&list, format!("{}\n", f.message.page)).unwrap();
+        let sha = usnm_ocr_contract::boinc::sha256(&std::fs::read(&list).unwrap());
+        f.fx.options.reread_pages = Some((list, sha));
+        let e = try_export(&f).await.unwrap_err();
+        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert_eq!(job_dirs(&f.fx.options.root), 0);
     }
 
     #[tokio::test]

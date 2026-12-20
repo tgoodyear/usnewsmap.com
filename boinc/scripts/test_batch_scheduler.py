@@ -4171,6 +4171,61 @@ class QueueModeTests(unittest.TestCase):
                 self.assertEqual(conflicts[page]["plans"], ["queue-feed-12"])
                 self.assertFalse(conflicts[page]["settled_elsewhere"])
 
+    def test_a_failed_whole_reading_is_judged_by_its_reviewed_retry(self):
+        # #2122: another plan's failed whole-page journal whose reviewed retry (#1328) is
+        # published is read past with it, in ownership and in the tick's export filter. While
+        # the retry is in flight the lineage is live and stays a conflict.
+        page = message(1)["page"]
+        cfg = {**queue_config(), "pages": [{"page": page, "batch": "test_batch"}],
+               "reread_pages": frozenset({page})}
+        parent = self.foreign(1, "failed")
+        parent["job"]["attempt"] = 0
+
+        def retry(stage):
+            child = self.foreign(1, stage)
+            child["job"]["id"] = f"{300:064x}"
+            child["job"].update({"v": 2, "retry_of": parent["job"]["id"], "attempt": 1})
+            child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0,
+                              "app_version_num": 1}
+            return child
+
+        own = record(page, 50)
+        own["job"]["engine"]["column_cut"] = True
+        done = [parent, retry("published")]
+        self.assertEqual(batch.reread_past_jobs(cfg, done),
+                         {(record["plan"], record["job"]["id"]) for record in done})
+        conflicts = {}
+        self.assertEqual(batch.owned_records(cfg, done + [own], conflicts=conflicts), {page: own})
+        self.assertEqual(conflicts, {})
+        for others in ([parent], [parent, retry("submitted")]):
+            with self.subTest(others=len(others)):
+                self.assertEqual(batch.reread_past_jobs(cfg, others), set())
+                conflicts = {}
+                self.assertEqual(batch.owned_records(cfg, others + [own], conflicts=conflicts), {})
+                self.assertEqual(conflicts[page]["plans"], ["queue-feed-10"])
+        # A retry that doesn't name the parent as its job's retry_of isn't followed.
+        stray = retry("published")
+        stray["job"]["retry_of"] = f"{999:064x}"
+        self.assertEqual(batch.reread_past_jobs(cfg, [parent, stray]),
+                         {(stray["plan"], stray["job"]["id"])})
+        # The tick exports the listed page with the cut once the retry is published, and
+        # hands the step neither journal of the lineage it reads past.
+        self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({page}))
+        self.fake.rows = [copy.deepcopy(row) for row in done]
+        handed = []
+        export = self.fake.export
+
+        def spy(group, job_ids=()):
+            handed.append(dict(job_ids))
+            return export(group, job_ids)
+        self.fake.export = spy
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.cut_tick()
+        exported = [p for a in self.fake.actions if a[0] == "export" for p in a[2]]
+        self.assertIn(page, exported)
+        self.assertFalse({job for step in handed for job in step}
+                         & {row["job"]["id"] for row in done})
+
     def test_without_a_re_read_list_a_cut_plan_passes_over_a_page_read_whole(self):
         # #2122: no list, no change: another plan's published whole reading settles the page.
         self.fake.rows = [self.foreign(1, "published")]

@@ -1283,7 +1283,8 @@ def ownership(scheduler, plans, records, states=None):
 def collisions(scheduler, plans, records, states=None):
     """The pages a plan has claimed (or, with a fixed list, allocated) that another plan's
     journal is for: the conflicts a queue-fed tick passes over. A journal the plan's re-read
-    list reads past (batch_scheduler.rereads_past, #2122) is none: the tick passes over it too."""
+    list reads past (batch_scheduler.reread_past_jobs, #2122, judged by its retry lineage's
+    current job) is none: the tick passes over it too."""
     journals = {}
     for record in records:
         journals.setdefault(record["job"]["message"]["page"], []).append(record)
@@ -1291,10 +1292,11 @@ def collisions(scheduler, plans, records, states=None):
     for plan in plans:
         state = (states or {}).get(plan.name, plan.state)
         pages = claimed_pages(state) if plan.config.get("source") == "queue" else plan.config.get("pages", [])
+        read_past = scheduler.reread_past_jobs(plan.config, records)
         for page in pages:
             others = sorted({record["plan"] for record in journals.get(page["page"], [])
                              if record["plan"] != plan.name
-                             and not scheduler.rereads_past(plan.config, record)})
+                             and (record["plan"], record["job"]["id"]) not in read_past})
             if others:
                 found.append({"page": page["page"], "allocated_to": plan.name, "journals_of": others})
     return sorted(found, key=lambda item: (item["page"], item["allocated_to"]))

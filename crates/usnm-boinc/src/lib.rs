@@ -1301,22 +1301,11 @@ pub async fn export(
             }
             old
         } else {
-            if let Some((_, (name, bytes), record)) = &line_read {
-                atomic(&job_dir.join(name), bytes)?;
-                atomic(
-                    &job_dir.join(lines::LINE_READ_FILE),
-                    &serde_json::to_vec_pretty(record)?,
-                )?;
-            }
-            atomic(&job_dir.join("page"), &scan)?;
-            atomic(
-                &job_dir.join("request.json"),
-                &serde_json::to_vec_pretty(&job)?,
-            )?;
             // A listed page read with the cut is a re-read; a page this plan journaled already
             // keeps its record, marked or not, and a page read whole is never marked. A
             // deadline retry reads the page as the failed job did, its mark included, whatever
-            // this export's list says.
+            // this export's list says. The mark is settled before the first file is written, so
+            // a refused export leaves no job directory behind.
             let reread = match (&ledger_row, retry) {
                 // A queue-fed page is a re-read when its reservation says so: `ocr-enqueue
                 // --column-cut-reread` wrote the list's sha256 on the ledger row.
@@ -1331,12 +1320,36 @@ pub async fn export(
                             *failed_reread == reserved.column_cut_reread,
                             "the deadline retry of job {failed} differs from its reservation in the column-cut re-read mark"
                         );
+                    } else if let Some((_, list)) = &reread {
+                        // With `--reread-pages`, the reservation and the export's list agree:
+                        // a listed page is reserved under this list, and no page is reserved
+                        // under another one.
+                        let expected = listed.clone().filter(|_| job.engine.column_cut);
+                        ensure!(
+                            reserved.column_cut_reread == expected,
+                            "page {} is reserved with column-cut re-read mark {:?}, but this export's re-read list {list} gives {:?}",
+                            row.doc_id,
+                            reserved.column_cut_reread,
+                            expected
+                        );
                     }
                     reserved.column_cut_reread.clone()
                 }
                 (None, Some((.., failed_reread))) => failed_reread.clone(),
-                (None, None) => listed.filter(|_| job.engine.column_cut),
+                (None, None) => listed.clone().filter(|_| job.engine.column_cut),
             };
+            if let Some((_, (name, bytes), record)) = &line_read {
+                atomic(&job_dir.join(name), bytes)?;
+                atomic(
+                    &job_dir.join(lines::LINE_READ_FILE),
+                    &serde_json::to_vec_pretty(record)?,
+                )?;
+            }
+            atomic(&job_dir.join("page"), &scan)?;
+            atomic(
+                &job_dir.join("request.json"),
+                &serde_json::to_vec_pretty(&job)?,
+            )?;
             let record = Record {
                 job,
                 plan: opts.plan.clone(),
@@ -1598,7 +1611,7 @@ pub async fn import(
     }
     if record.ledger.is_some()
         && ledger.outstanding(&key.doc_id()).is_none()
-        && ledger.imported(&key.doc_id())
+        && ledger.imported_for(&expected)
     {
         // A queue-fed job shares its reservation with the nodes: its claim lapsed, and a
         // node imported the page first. That answer stands; this one is not published.

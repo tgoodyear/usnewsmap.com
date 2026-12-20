@@ -288,7 +288,8 @@ where
             "retry title is unavailable or uses the Japanese OCR pipeline"
         );
         let ledger = ledger::load(curated).await?;
-        anyhow::ensure!(!ledger.imported(&next.doc_id), "page was already imported");
+        // A marked re-read's older reading is not its settlement (#2122).
+        anyhow::ensure!(!ledger.imported_for(previous), "page was already imported");
         if ledger.queued.get(&next.doc_id) == Some(next) {
             anyhow::ensure!(
                 ledger.outstanding(&next.doc_id) == Some(next),
@@ -370,7 +371,7 @@ pub async fn with_retry_reservation<T, F: std::future::Future<Output = anyhow::R
     let result = async {
         let ledger = ledger::load(curated).await?;
         anyhow::ensure!(
-            !ledger.imported(&expected.doc_id)
+            !ledger.imported_for(expected)
                 && ledger.outstanding(&expected.doc_id) == Some(expected),
             "retry submission no longer owns the exact outstanding reservation"
         );

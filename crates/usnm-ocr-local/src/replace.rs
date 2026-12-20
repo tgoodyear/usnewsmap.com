@@ -312,7 +312,7 @@ impl Listing {
 }
 
 /// The import run a merged part came from: its file name's stem.
-fn run_of(path: &str) -> &str {
+pub(crate) fn run_of(path: &str) -> &str {
     path.rsplit('/')
         .next()
         .and_then(|f| f.strip_suffix(".parquet"))
@@ -1473,6 +1473,7 @@ mod tests {
     }
 
     /// A database that answers from memory, or is out of reach.
+    #[derive(Clone)]
     struct FakeDb {
         provenance: Vec<Value>,
         holds: Vec<PageHold>,
@@ -1946,16 +1947,31 @@ mod tests {
                 .unwrap();
         }
         // `ocr-sync --report` tallies the reading the release serves: the re-read of page 1.
-        let report = crate::report::run(curated.as_ref()).await.unwrap();
-        let considered = |node: &str| report.by_node.get(node).map_or(0, |t| t.considered);
-        assert_eq!(
-            (
-                considered(NODE_A),
-                considered(NODE_B),
-                report.pages.considered
-            ),
-            (1, 1, 2)
-        );
+        let report = |db: Option<FakeDb>| {
+            let curated = curated.clone();
+            async move {
+                let holds = if db.is_some() {
+                    DbHolds::default()
+                } else {
+                    DbHolds::Skip
+                };
+                let r = crate::report::run(
+                    curated.as_ref(),
+                    db.as_ref().map(|d| d as &dyn QualityHolds),
+                    holds,
+                )
+                .await
+                .unwrap();
+                let considered = |node: &str| r.by_node.get(node).map_or(0, |t| t.considered);
+                (
+                    considered(NODE_A),
+                    considered(NODE_B),
+                    r.pages.considered,
+                    r.kept.get("revoked").copied(),
+                )
+            }
+        };
+        assert_eq!(report(None).await, (1, 1, 2, None));
         let served = |revoked: Vec<Revocation>| {
             let curated = curated.clone();
             async move {
@@ -1993,6 +2009,15 @@ mod tests {
         };
         let revoked = revocations(curated.as_ref(), Some(&held)).await.unwrap();
         assert_eq!(served(revoked).await, [old1.clone(), page2.clone()]);
+        // The report applies the same holds: page 1 is tallied on its old read, and a page
+        // whose every reading is held counts as revoked, as in the release.
+        assert_eq!(report(Some(held.clone())).await, (2, 0, 2, None));
+        let mut both = held.clone();
+        both.holds.push(PageHold {
+            node: Some(NODE_A.into()),
+            ..held.holds[0].clone()
+        });
+        assert_eq!(report(Some(both)).await, (1, 0, 1, Some(1)));
         // A revocation file naming the list.
         curated
             .put_new(
@@ -2010,6 +2035,7 @@ mod tests {
         let revoked = revocations(curated.as_ref(), None).await.unwrap();
         assert_eq!(revoked.len(), 1);
         assert_eq!(served(revoked).await, [old1, page2]);
+        assert_eq!(report(None).await, (2, 0, 2, None));
         // Another list's sha256 matches nothing; a bad one is refused.
         let mut other: Revocation = serde_json::from_value(json!({
             "reason": "r", "reference": "#2122", "column_cut_reread": "0".repeat(64),

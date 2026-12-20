@@ -137,6 +137,17 @@ impl Out<'_> {
         };
         Ok(names.iter().any(|name| name.starts_with(&prefix)))
     }
+
+    /// Whether `node` published an ALTO for the page (`alto/<doc id>.<node>.<stamp>.xml`).
+    async fn has_alto_of(&self, doc_id: &str, node: &str) -> anyhow::Result<bool> {
+        let prefix = format!("alto/{doc_id}.{node}.");
+        let names = if self.by_name_prefix {
+            self.store.list(&prefix).await?
+        } else {
+            self.store.list("alto").await?
+        };
+        Ok(names.iter().any(|name| name.starts_with(&prefix)))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -400,16 +411,24 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         !spooled.no_output_files,
         "the parent's marker is no-output-files; use usnm-boinc retry --expected-no-output-files"
     );
+    // A column-cut re-read (#2122) is queued for a page imported before: only an import of
+    // its own attempt, or an ALTO its own job published, is a result for it.
+    let parent_row = parent.queued()?;
     ensure!(
         !usnm_ocr_local::ledger::load(stores.curated)
             .await?
-            .imported(&doc_id),
+            .imported_for(&parent_row),
         "{doc_id} was imported: it has a result"
     );
-    ensure!(
-        !stores.out.has_alto(&doc_id).await?,
-        "{doc_id} has a published ALTO: it has a result"
-    );
+    let alto = if parent_row.column_cut_reread.is_some() {
+        stores
+            .out
+            .has_alto_of(&doc_id, &format!("boinc-{}", &parent.job.id[..12]))
+            .await?
+    } else {
+        stores.out.has_alto(&doc_id).await?
+    };
+    ensure!(!alto, "{doc_id} has a published ALTO: it has a result");
 
     // Terminal proof: the BOINC database's error mask and no canonical result. When the
     // assimilator's marker is in the hand-off it must say the same; otherwise the marker is the
@@ -648,7 +667,7 @@ async fn preflight(parent: &Record, stores: &Stores<'_>) -> anyhow::Result<DateT
     );
     let ledger = usnm_ocr_local::ledger::load(stores.curated).await?;
     ensure!(
-        !ledger.imported(&doc_id),
+        !ledger.imported_for(&previous),
         "{doc_id} was imported: it has a result"
     );
     ensure!(

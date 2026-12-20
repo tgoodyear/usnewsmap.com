@@ -2912,6 +2912,47 @@ def rereads_past(config, record):
                  or bool(record.get("archived_run"))))
 
 
+def reread_past_jobs(config, records):
+    """The (plan, job id) of each other plan's journal this plan reads past (#2122), judged by its
+    retry lineage's current job: a failed whole-page journal whose reviewed retry (#1328) is
+    published is read past with it, and one whose retry is still in flight stays a conflict.
+    A lineage is followed only while each failed journal has exactly one retry that names it
+    (`retry.previous_job`, `job.retry_of`) for the same page at the next attempt; anything
+    else is judged as it stands. Ownership (`owned_records`), the tick's export filter and
+    archive_history's collisions all use this set."""
+    listed = config.get("reread_pages", ())
+    foreign = [record for record in records if record["plan"] != config["plan"]
+               and record["job"]["message"]["page"] in listed]
+    children = {}
+    for record in foreign:
+        previous = (record.get("retry") or {}).get("previous_job")
+        if previous:
+            children.setdefault((record["plan"], previous), []).append(record)
+
+    def follows(parent, child):
+        job, before = child["job"], parent["job"]
+        return (job.get("retry_of") == before["id"]
+                and job["message"]["page"] == before["message"]["page"]
+                and type(job.get("attempt")) is int
+                and job["attempt"] == before.get("attempt", 0) + 1)
+
+    past = set()
+    for record in foreign:
+        if record["job"].get("engine", {}).get("column_cut") is True:
+            continue
+        current, seen = record, set()
+        while current["job"]["id"] not in seen:
+            seen.add(current["job"]["id"])
+            retries = children.get((current["plan"], current["job"]["id"]), [])
+            if not (current.get("stage") == "failed" and len(retries) == 1
+                    and follows(current, retries[0])):
+                break
+            current = retries[0]
+        if rereads_past(config, current):
+            past.add((record["plan"], record["job"]["id"]))
+    return past
+
+
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
@@ -2932,9 +2973,11 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     dict, gets page -> [{"plan", "job"}] of the journals superseded.
 
     A page on the plan's re-read list (`reread_pages`, #2122) ignores other plans' journals of
-    it read without the cut: neither a conflict nor settled elsewhere."""
+    it read without the cut and settled, each judged by its retry lineage's current job
+    (`reread_past_jobs`): neither a conflict nor settled elsewhere."""
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
+    read_past = reread_past_jobs(config, records)
     by_page = {}
     foreign_records = {}
     for record in records:
@@ -2943,7 +2986,7 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         job = record["job"]
         page = job["message"]["page"]
         if record["plan"] != config["plan"]:
-            if rereads_past(config, record):
+            if (record["plan"], job["id"]) in read_past:
                 # A page on the plan's re-read list (#2122) is read again with the cut: another
                 # plan's reading of it without the cut, live or archived, doesn't make it
                 # theirs. Another plan's cut journal of it still does, so two cut plans never
@@ -6838,8 +6881,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         # Never a page any other plan's journal is for, a page claimed this tick included (#1685),
         # unless that journal is an abandoned reservation this plan supersedes (#2146 part 2).
         # Nor a whole reading of a page on the re-read list (#2122), as owned_records.
+        read_past = reread_past_jobs(config, records)
         foreign = {record["job"]["message"]["page"] for record in records
-                   if record["plan"] != config["plan"] and not rereads_past(config, record)} - set(superseded)
+                   if record["plan"] != config["plan"]
+                   and (record["plan"], record["job"]["id"]) not in read_past} - set(superseded)
         export = [page for page in config["pages"] if page["page"] in selected and
                   not page.get("cut_short") and
                   page["page"] not in foreign and page["page"] not in conflicts and
@@ -6861,7 +6906,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # reads past it, and it would count against the step's WIDE_STEP_IDS.
                 journals = {record["job"]["id"]: record["job"]["message"]["page"] for record in records
                             if record["job"]["message"]["page"] in pages
-                            and not (record["plan"] != config["plan"] and rereads_past(config, record))}
+                            and not (record["plan"] != config["plan"]
+                                     and (record["plan"], record["job"]["id"]) in read_past)}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)

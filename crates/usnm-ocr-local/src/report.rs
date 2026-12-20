@@ -3,10 +3,12 @@
 //! The release scores both texts again; this is the pilot's estimate of the
 //! gain before a rebuild. Written to `ocr-local/report/<run>.json`.
 //!
-//! For each page, the row with the lowest stored damage rate (ties: the
-//! newest), weighed by rule v1 ([`super::rule`]).
+//! For each page, the row the release would choose ([`super::replace::prefer`])
+//! after the release's revocations and holds, weighed by rule v1
+//! ([`super::rule`]). A page whose every row is revoked counts under
+//! `kept.revoked`, as in the release.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -14,6 +16,7 @@ use serde::Serialize;
 use usnm_store::ObjectStore;
 
 use super::pages::{self, Scores, StoredRow};
+use super::quality_db::{DbHolds, QualityHolds};
 use super::{report_path, run_id, ROOT};
 
 pub use super::rule::MARGIN;
@@ -176,8 +179,16 @@ pub fn tally(rows: Vec<StoredRow>, run: &str, parts: usize) -> Report {
     report
 }
 
-/// Read every merged part's scores and write the report.
-pub async fn run(curated: &dyn ObjectStore) -> anyhow::Result<Report> {
+/// Read every merged part's scores and write the report. The revocations and
+/// holds are read as the release reads them
+/// ([`super::replace::release_revocations`]), so `db` and `holds` follow its
+/// `--no-db-holds` rule.
+pub async fn run(
+    curated: &dyn ObjectStore,
+    db: Option<&dyn QualityHolds>,
+    holds: DbHolds,
+) -> anyhow::Result<Report> {
+    let revoked = super::replace::release_revocations(curated, db, holds).await?;
     let run = run_id(Utc::now());
     let paths: Vec<String> = curated
         .list(&format!("{ROOT}/pages"))
@@ -186,13 +197,29 @@ pub async fn run(curated: &dyn ObjectStore) -> anyhow::Result<Report> {
         .filter(|p| p.ends_with(".parquet"))
         .collect();
     let mut rows = Vec::new();
+    let mut withdrawn: HashSet<String> = HashSet::new();
     for p in &paths {
         let Some(bytes) = curated.get(p).await? else {
             continue;
         };
-        rows.extend(pages::read_scores(Bytes::from(bytes))?);
+        let part = super::replace::run_of(p);
+        for row in pages::read_scores(Bytes::from(bytes))? {
+            if revoked.iter().any(|v| v.matches(&row, part)) {
+                withdrawn.insert(row.doc_id.clone());
+            } else {
+                rows.push(row);
+            }
+        }
     }
-    let report = tally(rows, &run, paths.len());
+    for row in &rows {
+        withdrawn.remove(&row.doc_id);
+    }
+    let mut report = tally(rows, &run, paths.len());
+    if !withdrawn.is_empty() {
+        report
+            .kept
+            .insert("revoked".to_owned(), withdrawn.len() as u64);
+    }
     let path = report_path(&run);
     curated
         .put_new(

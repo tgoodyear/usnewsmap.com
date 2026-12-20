@@ -309,6 +309,11 @@ pub(crate) struct OcrSyncArgs {
     /// and write `ocr-local/report/<run>.json`; picks nothing up.
     #[arg(long, conflicts_with = "from_quarantine")]
     report: bool,
+    /// With `--report`: apply no `quality.boinc_page_holds` rows. Without it
+    /// the report reads the holds as a release does (`USNM_QUALITY_DSN_FILE`),
+    /// and stops if they can't be read.
+    #[arg(long, requires = "report")]
+    no_db_holds: bool,
     /// First put the rejects with `--reason` back where they came
     /// from, so this run checks them again.
     #[arg(long, requires = "reason")]
@@ -375,13 +380,16 @@ pub(crate) struct OcrEnqueueArgs {
     #[arg(long)]
     batch: Option<String>,
     /// Queue pages the ledger already has outstanding: after a run that
-    /// wrote its ledger rows but failed to put some messages.
+    /// wrote its ledger rows but failed to put some messages. Without
+    /// `--column-cut-reread`, an outstanding re-read is skipped.
     #[arg(long)]
     include_outstanding: bool,
     /// Queue the pages as column-cut re-reads (#2122): the sha256 of the
     /// pinned re-read list (`HANDOFF_REREAD_LIST_SHA256`). Each ledger row
-    /// carries it, and only output marked with it settles the row. Refused
-    /// with `--include-outstanding`; a page whose scan isn't held is skipped.
+    /// carries it, and only output marked with it settles the row. A page
+    /// whose scan isn't held is skipped. With `--include-outstanding` it only
+    /// recovers this list's outstanding reservations under `--plan`: each
+    /// one's original message is sent again, with no new ledger row.
     #[arg(long)]
     column_cut_reread: Option<String>,
     /// The exchange account's `ocr-out`, for the scan gate: only pages on
@@ -755,6 +763,7 @@ pub(crate) async fn ocr_sync_command(
         max_dead_letters,
         user_daily_max,
         report,
+        no_db_holds,
         from_quarantine,
         reason,
         max_runtime_secs,
@@ -763,7 +772,15 @@ pub(crate) async fn ocr_sync_command(
     let seed = seed.options(false)?;
     let curated = usnm_store::open(&cli.stores.curated)?;
     if *report {
-        usnm_ocr_local::report::run(curated.as_ref()).await?;
+        let holds = usnm_ocr_local::quality_db::DbHolds::from_flags(*no_db_holds, None)?;
+        let db = holds.open()?;
+        usnm_ocr_local::report::run(
+            curated.as_ref(),
+            db.as_ref()
+                .map(|d| d as &dyn usnm_ocr_local::quality_db::QualityHolds),
+            holds,
+        )
+        .await?;
         return Ok(None);
     }
     let need = |v: &Option<String>, flag: &str| {
