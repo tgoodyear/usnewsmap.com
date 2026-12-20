@@ -341,8 +341,16 @@ pub(crate) async fn release(
                 continue;
             }
             // The controller's work on a settled page is done: a new
-            // message would be claimed as new work and stop it (#1754).
-            if settled.has(&r.doc_id) {
+            // message would be claimed as new work and stop it (#1754). A
+            // column-cut re-read (#2122) is settled only by its own message,
+            // not by an older whole-page read of the page.
+            let settled_here = if r.column_cut_reread.is_some() {
+                let sha = usnm_ocr_contract::boinc::sha256(r.message.encode().as_bytes());
+                settled.holds_message(&r.doc_id, &sha)
+            } else {
+                settled.has(&r.doc_id)
+            };
+            if settled_here {
                 report.settled += 1;
                 if let Some(q) = ledger.outstanding(&r.doc_id) {
                     not_sent_rows.push((q.clone(), r.message.clone()));
@@ -461,6 +469,7 @@ pub(crate) async fn release(
                 retry_message_at: Some(at),
                 retry_run: None,
                 column_cut_reread: r.column_cut_reread.clone(),
+                message_score: msg.score,
             },
             msg,
         ));

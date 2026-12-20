@@ -2017,7 +2017,8 @@ mod tests {
             node: Some(NODE_A.into()),
             ..held.holds[0].clone()
         });
-        assert_eq!(report(Some(both)).await, (1, 0, 1, Some(1)));
+        // The revoked page is considered, as the release counts it.
+        assert_eq!(report(Some(both)).await, (1, 0, 2, Some(1)));
         // A revocation file naming the list.
         curated
             .put_new(

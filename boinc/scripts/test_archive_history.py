@@ -606,6 +606,43 @@ class RereadCollisionTests(unittest.TestCase):
                 self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], records)],
                                  [["old-plan"]])
 
+    def test_a_failed_whole_reading_is_judged_by_its_deadline_retry(self):
+        # A dead-lettered whole-page journal whose deadline retry (#1417) is published is
+        # settled with it, by the old plan's deadline_retries binding; a retry not journaled
+        # yet or in flight stays a collision.
+        page = page_key(1)
+        parent = journal(1, page, "failed")
+        parent["plan"] = "old-plan"
+        parent["job"]["message"]["queued_at"] = "2026-12-01T00:00:00Z"
+        parent["job"]["engine"]["timeout_secs"] = 600
+
+        def retry(stage):
+            child = journal(2, page, stage)
+            child["plan"] = "old-plan"
+            child["job"]["message"]["queued_at"] = "2026-12-02T00:00:00Z"
+            child["job"]["engine"]["timeout_secs"] = 1200
+            return child
+
+        class P:
+            name = "cut-plan"
+            state = {"claims": {page: claim(1)}, "selected": {}}
+            config = {"plan": "cut-plan", "source": "queue", "reread_pages": frozenset({page})}
+
+        class Old:
+            name = "old-plan"
+            state = {"claims": {}, "selected": {}, "deadline_retries": {parent["job"]["id"]: {
+                "page": page, "message": "d" * 64, "queued_at": "2026-12-02T00:00:00Z", "timeout_secs": 1200}}}
+            config = {"plan": "old-plan", "source": "queue"}
+        self.assertEqual(archive.collisions(scheduler, [P, Old], [parent, retry("published")]), [])
+        for records in ([parent], [parent, retry("submitted")]):
+            with self.subTest(records=len(records)):
+                self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P, Old], records)],
+                                 [["old-plan"]])
+        # The binding read from the states given (a planned run's), not the plan's own.
+        self.assertEqual([c["journals_of"] for c in archive.collisions(
+            scheduler, [P, Old], [parent, retry("published")], {"old-plan": {"claims": {}}})],
+            [["old-plan"]])
+
     def test_an_archived_held_entry_says_whether_the_page_was_read_with_the_cut(self):
         state = {"claims": {page_key(1): claim(1), page_key(2): claim(2)}}
         chosen = [{"plan": "p", "page": page_key(1), "published_at": 1, "jobs": [job_id(1)],

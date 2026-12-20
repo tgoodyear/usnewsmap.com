@@ -215,7 +215,10 @@ pub async fn run(
         withdrawn.remove(&row.doc_id);
     }
     let mut report = tally(rows, &run, paths.len());
+    // A page whose every reading is revoked is considered and kept, as the
+    // release counts it.
     if !withdrawn.is_empty() {
+        report.pages.considered += withdrawn.len() as u64;
         report
             .kept
             .insert("revoked".to_owned(), withdrawn.len() as u64);

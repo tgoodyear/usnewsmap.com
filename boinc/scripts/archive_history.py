@@ -1263,17 +1263,26 @@ class Plan:
                 f"{self.state_path} changed allocation; stop and reconcile by hand")
 
 
+def plan_deadline_retries(plans, states=None):
+    """Plan -> its state's deadline_retries (#1417), from the states given or each plan's own:
+    how a re-read list follows another plan's deadline retries (reread_past_jobs, #2122)."""
+    return {plan.name: (states or {}).get(plan.name, plan.state).get("deadline_retries") or {}
+            for plan in plans}
+
+
 def ownership(scheduler, plans, records, states=None):
     """Each plan's own owned_records on the journals and states given, as a tick runs it before
     any export, with no page passed over: {plan: {"ok", "owned"} or {"ok": False, "error"}}."""
     out = {}
+    siblings = plan_deadline_retries(plans, states)
     for plan in plans:
         state = (states or {}).get(plan.name, plan.state)
         config = plan.config
         if config.get("source") == "queue":
             config = {**config, "pages": claimed_pages(state)}
         try:
-            owned = scheduler.owned_records(config, records, state.get("deadline_retries"))
+            owned = scheduler.owned_records(config, records, state.get("deadline_retries"),
+                                            sibling_deadline_retries=siblings)
             out[plan.name] = {"ok": True, "owned": len(owned)}
         except ValueError as error:
             out[plan.name] = {"ok": False, "error": str(error)}
@@ -1284,7 +1293,8 @@ def collisions(scheduler, plans, records, states=None):
     """The pages a plan has claimed (or, with a fixed list, allocated) that another plan's
     journal is for: the conflicts a queue-fed tick passes over. A journal the plan's re-read
     list reads past (batch_scheduler.reread_past_jobs, #2122, judged by its retry lineage's
-    current job) is none: the tick passes over it too."""
+    current job, deadline retries included) is none: the tick passes over it too."""
+    siblings = plan_deadline_retries(plans, states)
     journals = {}
     for record in records:
         journals.setdefault(record["job"]["message"]["page"], []).append(record)
@@ -1292,7 +1302,7 @@ def collisions(scheduler, plans, records, states=None):
     for plan in plans:
         state = (states or {}).get(plan.name, plan.state)
         pages = claimed_pages(state) if plan.config.get("source") == "queue" else plan.config.get("pages", [])
-        read_past = scheduler.reread_past_jobs(plan.config, records)
+        read_past = scheduler.reread_past_jobs(plan.config, records, siblings)
         for page in pages:
             others = sorted({record["plan"] for record in journals.get(page["page"], [])
                              if record["plan"] != plan.name

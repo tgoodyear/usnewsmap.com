@@ -918,6 +918,25 @@ impl Settled {
         matches!(self, Self::Known(pages) if pages.contains_key(doc_id))
     }
 
+    /// Whether the controller has settled the attempt `q` reserves. A
+    /// column-cut re-read's (#2122) is settled only by its own message: an
+    /// older whole-page message of the page on a held list settles the old
+    /// read, not the re-read.
+    pub(crate) fn holds(&self, q: &Queued) -> bool {
+        match q.marked_message_sha256() {
+            Some(sha) => self.holds_message(&q.doc_id, &sha),
+            None => self.has(&q.doc_id),
+        }
+    }
+
+    /// Whether the controller holds the message with this sha256 for the page.
+    pub(crate) fn holds_message(&self, doc_id: &str, sha: &str) -> bool {
+        matches!(
+            self,
+            Self::Known(pages) if pages.get(doc_id).is_some_and(|held| held.contains(sha))
+        )
+    }
+
     /// How this run stands with the controller's held-pages lists, for the log lines: `off`
     /// (no hand-off store was given, so no page is treated as settled), `read` or
     /// `unreadable`. Without it a run that read no lists and a run that found none held
@@ -1563,13 +1582,13 @@ pub(super) async fn seed(
         .filter(|q| {
             q.reason == Reason::Bulk.as_str()
                 && ledger.outstanding(&q.doc_id).is_some()
-                && settled.has(&q.doc_id)
+                && settled.holds(q)
         })
         .count() as u64;
     report.in_flight = ledger
         .queued
         .values()
-        .filter(|q| in_flight(q, &ledger, now) && !settled.has(&q.doc_id))
+        .filter(|q| in_flight(q, &ledger, now) && !settled.holds(q))
         .count() as u64;
     // A held page's message stays hidden on the queue and is counted in its depth; it is
     // not work waiting for a worker (#1613).
@@ -1579,7 +1598,7 @@ pub(super) async fn seed(
         .filter(|q| {
             q.reason == Reason::Bulk.as_str()
                 && ledger.outstanding(&q.doc_id).is_some()
-                && settled.has(&q.doc_id)
+                && settled.holds(q)
                 && now - q.queued_at < chrono::Duration::days(HELD_HIDDEN_DAYS)
         })
         .count() as u64;
@@ -1601,7 +1620,7 @@ pub(super) async fn seed(
                     .outcomes
                     .get(&q.doc_id)
                     .is_some_and(|o| o.at >= q.queued_at)
-                && !settled.has(&q.doc_id)
+                && !settled.holds(q)
         })
         .count() as u64;
     // `ocr-withdraw` writes only the ledger: a withdrawn page's message stays in the depth
@@ -1672,7 +1691,7 @@ pub(super) async fn seed(
         }
         // A settled page's work is done and owned by the controller: a new message for it
         // would be claimed as new work and stop the tick (#1754).
-        if settled.has(&q.doc_id) {
+        if settled.holds(q) {
             skip(&mut report, "settled_held", 1);
             continue;
         }
@@ -1751,6 +1770,7 @@ pub(super) async fn seed(
                 ),
                 retry_run: None,
                 column_cut_reread: q.column_cut_reread.clone(),
+                message_score: msg.score,
             },
             msg,
         ));
@@ -1882,6 +1902,7 @@ pub(super) async fn seed(
                     ),
                     retry_run: None,
                     column_cut_reread: None,
+                    message_score: None,
                 },
                 msg,
             ));
@@ -2078,6 +2099,7 @@ pub(super) async fn seed(
                         ),
                         retry_run: None,
                         column_cut_reread: None,
+                        message_score: None,
                     },
                     msg,
                 ));

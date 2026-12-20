@@ -11,7 +11,7 @@ use usnm_state::state::State;
 use usnm_store::queue::{Queue, BULK, DEADLETTER, PRIORITY};
 use usnm_store::ObjectStore;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Retry {
     pub previous_job: String,

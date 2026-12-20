@@ -2809,6 +2809,7 @@ mod queue_feed {
             retry_message_at: Some(queued_at),
             retry_run: None,
             column_cut_reread: reread,
+            message_score: None,
             queued_at: chrono::DateTime::parse_from_rfc3339(&message.queued_at)
                 .unwrap()
                 .with_timezone(&Utc),
@@ -4491,6 +4492,42 @@ mod queue_feed {
             .unwrap()
             .contains("another claim"));
         assert_eq!(handoff_claim(&f).await, newer);
+        // #2122: the newer message reserves a column-cut re-read. The page's import came before
+        // it, so retiring the old claim does not settle it: refused, and nothing is written.
+        let mut marked = ledger.clone();
+        marked.queued.get_mut(DOC).unwrap().column_cut_reread = Some("a".repeat(64));
+        assert!(!marked.imported_for(marked.queued.get(DOC).unwrap()));
+        let body = claim::retire_all(
+            f.handoff.as_ref(),
+            &marked,
+            &[(DOC, sha.as_str(), id)],
+            true,
+            "n5",
+            Some(q),
+            Some(curated),
+            &[(DOC, newer_sha.as_str(), newer.claimed_at.as_str(), id)],
+            &[],
+            None,
+        )
+        .await;
+        assert!(
+            body["rereads"][0]["why"]
+                .as_str()
+                .unwrap()
+                .contains("column-cut re-read"),
+            "{body}"
+        );
+        assert_eq!(handoff_claim(&f).await, newer);
+        assert_eq!(
+            ledger::load(curated)
+                .await
+                .unwrap()
+                .outcomes
+                .get(DOC)
+                .unwrap()
+                .outcome,
+            ledger::IMPORTED
+        );
         // Another re-read settled by the same run today already wrote its outcome: this one
         // goes in its own file, not a clash.
         let today = Utc::now();
@@ -5245,8 +5282,8 @@ mod queue_feed {
 
     #[tokio::test]
     async fn a_queue_fed_page_reserved_as_a_re_read_is_marked_from_its_reservation() {
-        // #2122: a claim's ledger row says the page is a re-read; the export marks it with no
-        // list of its own, and refuses it without --column-cut.
+        // #2122: a claim's ledger row says the page is a re-read; the export marks it from the
+        // row, and refuses it without --column-cut or without its list.
         let list = "d".repeat(64);
         let mut f = fed_marked(true, Some(list.clone())).await;
         let claims = f.fx.tmp.path().join("claims");
@@ -5261,6 +5298,17 @@ mod queue_feed {
         // The refusal comes before the first write: no job directory is left without its record.
         assert_eq!(job_dirs(&f.fx.options.root), 0);
         f.fx.options.column_cut = true;
+        // No re-read list at all: the plan has none, so the reservation is not its to read.
+        let e = try_export(&f).await.unwrap_err();
+        assert!(e.to_string().contains("has no re-read list"), "{e}");
+        assert_eq!(job_dirs(&f.fx.options.root), 0);
+        // Another list with none of the group's pages on it (an empty file): still refused.
+        let empty = f.fx.tmp.path().join("empty.txt");
+        std::fs::write(&empty, "").unwrap();
+        f.fx.options.reread_pages = Some((empty, "e".repeat(64)));
+        let e = try_export(&f).await.unwrap_err();
+        assert!(e.to_string().contains("re-read list"), "{e}");
+        assert_eq!(job_dirs(&f.fx.options.root), 0);
         // With --reread-pages the reservation must match the export's list: another list's
         // sha256 is refused, again before any write.
         let other = f.fx.tmp.path().join("other.txt");
@@ -5271,7 +5319,10 @@ mod queue_feed {
         let e = try_export(&f).await.unwrap_err();
         assert!(e.to_string().contains("re-read list"), "{e}");
         assert_eq!(job_dirs(&f.fx.options.root), 0);
-        f.fx.options.reread_pages = None;
+        // Its own list (the export takes the sha256 as given; the scheduler checks the file).
+        let own = f.fx.tmp.path().join("own.txt");
+        std::fs::write(&own, format!("{}\n", f.message.page)).unwrap();
+        f.fx.options.reread_pages = Some((own, list.clone()));
         let id = f.fx.export().await;
         let record = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
         assert_eq!(record.reread.as_deref(), Some(list.as_str()));

@@ -1066,6 +1066,7 @@ mod native_tests {
                 retry_message_at: None,
                 retry_run: None,
                 column_cut_reread: None,
+                message_score: None,
             },
             terminal: crate::TerminalFailure::from_marker(Some(b"0x2\n")),
             previous_error: "too many error results".into(),

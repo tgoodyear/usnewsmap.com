@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use arrow_array::builder::{
-    Int16Builder, Int32Builder, StringBuilder, TimestampMicrosecondBuilder,
+    Float64Builder, Int16Builder, Int32Builder, StringBuilder, TimestampMicrosecondBuilder,
 };
 use arrow_array::{
-    Array, ArrayRef, Int16Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, Float64Array, Int16Array, Int32Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -63,6 +64,46 @@ pub struct Queued {
     /// marked page) wrote it. Only a read whose published ALTO carries the
     /// same sha256 settles it, and only such a read is stored marked.
     pub column_cut_reread: Option<String>,
+    /// A column-cut re-read's message score, as its message carried it: with
+    /// the batch, language, reason and `retry_message_at`, the whole message,
+    /// so `ocr-enqueue --include-outstanding` sends the same one again. Kept
+    /// for a marked row only; None for any other.
+    pub message_score: Option<f64>,
+}
+
+impl Queued {
+    /// A column-cut re-read's message as its reservation sent it (#2122),
+    /// rebuilt from the row: the page, batch, language, reason, score and
+    /// `retry_message_at`. None for an unmarked row, or one without the time.
+    pub fn marked_message(&self) -> Option<usnm_ocr_contract::message::OcrMessage> {
+        use usnm_ocr_contract::message::{OcrMessage, Reason};
+        self.column_cut_reread.as_ref()?;
+        let reason = match self.reason.as_str() {
+            "bulk" => Reason::Bulk,
+            "user" => Reason::User,
+            _ => return None,
+        };
+        Some(OcrMessage {
+            v: 1,
+            page: usnm_core::ids::PageKey::from_doc_id(&self.doc_id)
+                .ok()?
+                .to_string(),
+            batch: self.batch.clone(),
+            language: self.language.clone(),
+            reason,
+            score: self.message_score,
+            queued_at: self
+                .retry_message_at?
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        })
+    }
+
+    /// The sha256 of [`Queued::marked_message`] as the queue holds it, which
+    /// the controller's held-pages lists name a settled message by.
+    pub fn marked_message_sha256(&self) -> Option<String> {
+        self.marked_message()
+            .map(|m| usnm_ocr_contract::boinc::sha256(m.encode().as_bytes()))
+    }
 }
 
 pub const IMPORTED: &str = "imported";
@@ -123,6 +164,7 @@ fn queued_schema(reread: bool) -> SchemaRef {
     ];
     if reread {
         fields.push(Field::new("column_cut_reread", DataType::Utf8, true));
+        fields.push(Field::new("message_score", DataType::Float64, true));
     }
     Arc::new(Schema::new(fields))
 }
@@ -169,6 +211,7 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
     let mut retry_at = TimestampMicrosecondBuilder::new().with_timezone("UTC");
     let mut retry_run = StringBuilder::new();
     let mut reread = StringBuilder::new();
+    let mut score = Float64Builder::new();
     for r in rows {
         doc_id.append_value(&r.doc_id);
         batch.append_value(&r.batch);
@@ -189,6 +232,7 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
             r.doc_id
         );
         reread.append_option(r.column_cut_reread.as_deref());
+        score.append_option(r.column_cut_reread.as_ref().and(r.message_score));
     }
     let marked = rows.iter().any(|r| r.column_cut_reread.is_some());
     let mut cols: Vec<ArrayRef> = vec![
@@ -206,6 +250,7 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
     ];
     if marked {
         cols.push(Arc::new(reread.finish()));
+        cols.push(Arc::new(score.finish()));
     }
     write(queued_schema(marked), cols)
 }
@@ -294,6 +339,15 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                     .context("column `column_cut_reread` has an unexpected type")
             })
             .transpose()?;
+        let score = b
+            .column_by_name("message_score")
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .context("column `message_score` has an unexpected type")
+            })
+            .transpose()?;
         let retry_at = b
             .column_by_name("retry_message_at")
             .map(|column| {
@@ -330,6 +384,9 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                 column_cut_reread: reread
                     .filter(|lists| !lists.is_null(i))
                     .map(|lists| lists.value(i).to_owned()),
+                message_score: score
+                    .filter(|scores| !scores.is_null(i))
+                    .map(|scores| scores.value(i)),
             });
         }
     }
@@ -747,6 +804,7 @@ mod tests {
             retry_message_at: None,
             retry_run: None,
             column_cut_reread: reread,
+            message_score: None,
         }
     }
 

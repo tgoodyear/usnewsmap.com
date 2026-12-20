@@ -489,7 +489,7 @@ impl TerminalFailure {
 }
 /// A native ledger row as a claim carries it (`ledger::Queued` with its
 /// times as RFC 3339 text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerRow {
     pub batch_version: u16,
@@ -506,6 +506,9 @@ pub struct LedgerRow {
     /// The re-read list's sha256 when the row reserves a column-cut re-read (#2122).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub column_cut_reread: Option<String>,
+    /// A marked row's message score (`Queued::message_score`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_score: Option<f64>,
 }
 impl LedgerRow {
     pub fn from_queued(q: &Queued) -> Self {
@@ -518,6 +521,7 @@ impl LedgerRow {
             request_day: q.request_day.map(|d| d.to_string()),
             retry_run: q.retry_run.clone(),
             column_cut_reread: q.column_cut_reread.clone(),
+            message_score: q.message_score,
             retry_message_at: q
                 .retry_message_at
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
@@ -538,6 +542,7 @@ impl LedgerRow {
             request_day: self.request_day.as_deref().map(str::parse).transpose()?,
             retry_run: self.retry_run.clone(),
             column_cut_reread: self.column_cut_reread.clone(),
+            message_score: self.message_score,
             queued_at: DateTime::parse_from_rfc3339(&self.queued_at)?.with_timezone(&Utc),
             retry_message_at: self
                 .retry_message_at
@@ -568,6 +573,7 @@ impl Record {
             // A manifest-fed re-read writes its mark into the reservation, so only output
             // marked with the same list settles it.
             column_cut_reread: self.reread.clone(),
+            message_score: self.reread.as_ref().and(self.job.message.score),
             queued_at: DateTime::parse_from_rfc3339(&self.job.message.queued_at)?
                 .with_timezone(&Utc),
         })
@@ -826,10 +832,14 @@ pub struct ExportOptions {
     /// The scheduler checks the whole list against the sha256 it pins; the export takes the
     /// pages it is given and records the sha256. A new job for one of these pages carries the
     /// sha256 in [`Record::reread`]; a journaled job keeps what it was exported with.
+    /// The scheduler passes it for every export of a plan with a list, the file empty when
+    /// none of the selected pages is listed. A queue-fed page's reservation must carry the
+    /// mark this gives it, and without it no reservation may be marked.
     pub reread_pages: Option<(PathBuf, String)>,
 }
 /// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
-/// twice, at least one, each one among `selected`, and a sha256 of 64 lowercase hex digits.
+/// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
+/// empty: the export still knows the plan's list, so it refuses a page reserved under another.
 pub fn read_reread_pages(
     path: &Path,
     sha256: &str,
@@ -861,7 +871,6 @@ pub fn read_reread_pages(
             "the re-read pages name {line} twice"
         );
     }
-    ensure!(!pages.is_empty(), "the re-read pages are empty");
     Ok(pages)
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
@@ -1331,6 +1340,14 @@ pub async fn export(
                             row.doc_id,
                             reserved.column_cut_reread,
                             expected
+                        );
+                    } else {
+                        // No re-read list: the plan has none, so a marked reservation is
+                        // another list's and not this plan's to read.
+                        ensure!(
+                            reserved.column_cut_reread.is_none(),
+                            "page {} is reserved as a column-cut re-read, but this export has no re-read list",
+                            row.doc_id
                         );
                     }
                     reserved.column_cut_reread.clone()

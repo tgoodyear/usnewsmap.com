@@ -480,6 +480,7 @@ fn mine(doc_id: &str, attempt: u32, at: DateTime<Utc>) -> Queued {
         retry_message_at: None,
         retry_run: None,
         column_cut_reread: None,
+        message_score: None,
     }
 }
 
@@ -584,21 +585,50 @@ async fn a_timed_out_re_read_keeps_its_mark_and_needs_its_scan() {
     let fx = fixture().await;
     let old = Utc::now() - chrono::Duration::days(15);
     let list = "c".repeat(64);
-    let rows: Vec<Queued> = [doc(GER, 3, 1), doc(GER, 3, 2)]
+    let rows: Vec<Queued> = [doc(GER, 3, 1), doc(GER, 3, 2), doc(GER, 4, 1)]
         .iter()
         .map(|d| Queued {
             column_cut_reread: Some(list.clone()),
+            retry_message_at: Some(old),
             ..mine(d, 1, old)
         })
         .collect();
     ledger::write_queued(fx.curated.as_ref(), &rows, old, "r1")
         .await
         .unwrap();
-    // Only the first page's scan is held.
-    fetched_list(&fx, "20261002T000000Z", &[("aa_ger", doc(GER, 3, 1))]).await;
-    let r = fx.seed(&plan(2)).await.unwrap();
+    // The controller holds the first page's older whole-page message, which
+    // settles that read, not the re-read; it holds the third page's re-read
+    // message itself, which settles the re-read.
+    let handoff = open(&fx.dir, "handoff");
+    let whole = usnm_ocr_contract::boinc::sha256(b"the whole-page message");
+    let marked = rows[2].marked_message_sha256().unwrap();
+    let body = serde_json::json!({
+        "schema_version": 1,
+        "pages": {doc(GER, 3, 1): [whole], doc(GER, 4, 1): [marked]},
+    });
+    handoff
+        .put_new(
+            &format!(
+                "{}queue-feed-13.0000.json",
+                crate::held_pages::HELD_PAGES_PREFIX
+            ),
+            serde_json::to_vec(&body).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    // Only the first and third pages' scans are held.
+    fetched_list(
+        &fx,
+        "20261002T000000Z",
+        &[("aa_ger", doc(GER, 3, 1)), ("aa_ger", doc(GER, 4, 1))],
+    )
+    .await;
+    let r = fx.seed_settled(&plan(3), handoff.as_ref()).await.unwrap();
     assert_eq!(r.requeued.get("timed_out"), Some(&1), "{r:?}");
     assert_eq!(r.skipped.get("reread_scan_not_held"), Some(&1), "{r:?}");
+    assert_eq!(r.skipped.get("settled_held"), Some(&1), "{r:?}");
+    assert_eq!(r.settled_held, 1, "{r:?}");
     let sent: Vec<String> = fx
         .drain()
         .await
@@ -613,6 +643,7 @@ async fn a_timed_out_re_read_keeps_its_mark_and_needs_its_scan() {
     let left = &l.queued[&doc(GER, 3, 2)];
     assert_eq!(left.attempt, 1, "not parked: no reservation is written");
     assert_eq!(left.column_cut_reread.as_deref(), Some(list.as_str()));
+    assert_eq!(l.queued[&doc(GER, 4, 1)].attempt, 1, "settled: left alone");
 }
 
 #[tokio::test]

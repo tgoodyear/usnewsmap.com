@@ -2323,9 +2323,10 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
     def test_handoff_export_passes_each_runs_re_read_pages(self):
-        # A plan's re-read pages (#2122) reach each export run that takes them, with the list's
-        # sha256; a run with none of them gets neither flag. They need the cut, a sha256 and
-        # pages HANDOFF_PAGES names.
+        # A plan's re-read pages (#2122) reach each export run that takes them; every run gets
+        # the list's sha256, a run with none of them an empty page file, so the export refuses
+        # a page reserved as a re-read off another list. They need the cut, a sha256 and pages
+        # HANDOFF_PAGES names.
         show = ('for ((i = 1; i <= $#; i++)); do [ "${!i}" = --reread-pages ] && j=$((i + 1)) && '
                 'sed "s/^/reread: /" "${!j}" >> "$STUB_LOG"; done')
         self.stub(self.COPY_STUB + "\n" + show)
@@ -2345,14 +2346,21 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 exports = [c for c in self.calls() if c.startswith("export ")]
                 self.assertEqual(len(exports), runs, exports)
-                marked = [e for e in exports if " --reread-pages " in e]
-                self.assertEqual(len(marked), 1, exports)
-                self.assertIn(f"--reread-list-sha256 {sha}", marked[0])
+                for export in exports:
+                    self.assertIn(" --reread-pages ", export)
+                    self.assertIn(f"--reread-list-sha256 {sha}", export)
                 self.assertEqual([c for c in self.calls() if c.startswith("reread: ")],
                                  [f"reread: {pages[2]}"])
-                if runs == 2:
-                    unmarked = [e for e in exports if " --reread-pages " not in e]
-                    self.assertNotIn("--reread-list-sha256", unmarked[0])
+        with self.subTest("a sha256 without pages"):
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            r = self.handoff("export", **common, HANDOFF_REREAD_LIST_SHA256=sha)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            exports = [c for c in self.calls() if c.startswith("export ")]
+            self.assertEqual(len(exports), 2, exports)
+            for export in exports:
+                self.assertIn(f"--reread-list-sha256 {sha}", export)
+            self.assertFalse([c for c in self.calls() if c.startswith("reread: ")])
         refused = (
             (dict(HANDOFF_COLUMN_CUT=""), "goes with HANDOFF_COLUMN_CUT=1"),
             (dict(HANDOFF_REREAD_LIST_SHA256="C" * 64), "64 lowercase hex digits"),
@@ -2368,14 +2376,24 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, r.stderr)
                 self.assertIn(error, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
-        with self.subTest("a sha256 without pages"):
+        one = dict(common, HANDOFF_BATCHES="", HANDOFF_BATCH="dlc_aaa", HANDOFF_PAGES=pages[0],
+                   HANDOFF_SCANS="keep/dlc_aaa/a.jp2")
+        with self.subTest("one batch, a sha256 without pages"):
             if os.path.exists(self.log):
                 os.unlink(self.log)
-            one = dict(common, HANDOFF_BATCHES="", HANDOFF_BATCH="dlc_aaa", HANDOFF_PAGES=pages[0],
-                       HANDOFF_SCANS="keep/dlc_aaa/a.jp2")
             r = self.handoff("export", **one, HANDOFF_REREAD_LIST_SHA256=sha)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            exports = [c for c in self.calls() if c.startswith("export ")]
+            self.assertEqual(len(exports), 1, exports)
+            self.assertIn(f"--reread-list-sha256 {sha}", exports[0])
+            self.assertFalse([c for c in self.calls() if c.startswith("reread: ")])
+        with self.subTest("one batch, pages without a sha256"):
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            r = self.handoff("export", **one, HANDOFF_REREAD_PAGES=pages[0])
             self.assertNotEqual(r.returncode, 0, r.stderr)
-            self.assertIn("goes with HANDOFF_REREAD_PAGES", r.stderr)
+            self.assertIn("goes with HANDOFF_REREAD_LIST_SHA256", r.stderr)
+            self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
     def test_handoff_export_together_runs_one_export_for_all_batches(self):
         # #2387: one export run takes every batch's queue-fed pages, each with its own batch.

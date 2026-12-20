@@ -1416,6 +1416,7 @@ mod tests {
                 retry_message_at: None,
                 retry_run: None,
                 column_cut_reread: None,
+                message_score: None,
             },
             terminal: crate::TerminalFailure::from_marker(None),
             previous_error: "e".into(),

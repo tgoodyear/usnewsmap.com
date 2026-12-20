@@ -925,6 +925,18 @@ async fn enqueue_with_policy(
                 continue;
             }
             Some(q) if recovering => {
+                // A deliberate retry (`retry_run`) is `ocr-requeue`'s, which
+                // sends its own message again; recovering it here would put a
+                // second message for the same reservation.
+                if q.retry_run.is_some() {
+                    skip_page(
+                        &mut report,
+                        "deliberate_retry",
+                        doc_id,
+                        policy.private_pages,
+                    );
+                    continue;
+                }
                 if q.column_cut_reread != opts.column_cut_reread || q.plan != opts.plan {
                     skip_page(
                         &mut report,
@@ -1029,7 +1041,8 @@ async fn enqueue_with_policy(
         if let Some(q) = reserved {
             // The reservation's own message goes out again, unchanged: the
             // page must still be found where it was reserved, and the
-            // message is rebuilt with the time the reservation names.
+            // message is rebuilt from the row, with the time and score the
+            // reservation recorded, not the score the page has now.
             let original = q.retry_message_at.filter(|_| {
                 q.batch == msg.batch
                     && q.batch_version == found.batch_version
@@ -1046,6 +1059,7 @@ async fn enqueue_with_policy(
                 continue;
             };
             let msg = OcrMessage {
+                score: q.message_score,
                 queued_at: at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
                 ..msg
             };
@@ -1085,6 +1099,7 @@ async fn enqueue_with_policy(
                 ),
                 retry_run: None,
                 column_cut_reread: opts.column_cut_reread.clone(),
+                message_score: msg.score,
             },
             msg,
         ));
@@ -1215,8 +1230,8 @@ async fn withdraw_locked(
     for q in mine {
         let why = if q.reason != Reason::Bulk.as_str() {
             Some("not_bulk")
-        } else if ledger.outstanding(&q.doc_id).is_some() {
-            settled.has(&q.doc_id).then_some("controller_settled")
+        } else if let Some(reserved) = ledger.outstanding(&q.doc_id) {
+            settled.holds(reserved).then_some("controller_settled")
         } else if ledger.imported(&q.doc_id) {
             Some("imported")
         } else if ledger.withdrawn_from(&q.doc_id).is_some() {
@@ -1445,6 +1460,7 @@ async fn requeue_locked(
                 ),
                 retry_run: None,
                 column_cut_reread,
+                message_score: None,
             },
             msg,
         ));

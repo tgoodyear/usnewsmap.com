@@ -366,6 +366,7 @@ fn queued(doc_id: &str, batch: &str, reason: &str) -> Queued {
         retry_message_at: None,
         retry_run: None,
         column_cut_reread: None,
+        message_score: None,
         queued_at: Utc::now() - chrono::Duration::hours(1),
     }
 }
@@ -3829,6 +3830,7 @@ async fn park(fx: &Fx, records: &[super::scan_gate::Awaiting]) {
             retry_message_at: None,
             retry_run: None,
             column_cut_reread: None,
+            message_score: None,
         })
         .collect();
     fx.ask(&rows).await;
@@ -4476,4 +4478,113 @@ async fn a_column_cut_re_read_is_reserved_with_its_list() {
     );
     let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
     assert!(l.outstanding(&doc).is_some());
+}
+
+/// #2122: recovery resends a marked reservation's whole message as the ledger
+/// recorded it, score included, also for the seeder's timeout retry (which
+/// sends no score), and never resends a deliberate retry's.
+#[tokio::test]
+async fn recovery_replays_a_marked_retry_and_skips_a_deliberate_one() {
+    let fx = fixture(true).await;
+    let doc = key(4).doc_id();
+    let list = "c".repeat(64);
+    let opts = EnqueueOptions {
+        pages: vec![doc.clone()],
+        reason: Reason::Bulk,
+        plan: "colcut-reread".into(),
+        batch: None,
+        include_outstanding: false,
+        column_cut_reread: Some(list.clone()),
+        dry_run: false,
+    };
+    let run = |opts: EnqueueOptions| {
+        let fx = &fx;
+        async move {
+            enqueue::enqueue(
+                &fx.state,
+                fx.stores.curated.as_ref(),
+                fx.stores.reference.as_ref(),
+                &fx.queue,
+                &opts,
+                &fx.gate().await,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let texts = || {
+        let queue = fx.queue.clone();
+        async move {
+            let mut out = Vec::new();
+            while let Some(m) = queue
+                .receive(BULK, Duration::from_secs(1800))
+                .await
+                .unwrap()
+            {
+                out.push(m.text.clone());
+                queue.delete(&m).await.unwrap();
+            }
+            out
+        }
+    };
+    assert_eq!(run(opts.clone()).await.queued, 1);
+    let sent = texts().await;
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    let reserved = l.outstanding(&doc).unwrap().clone();
+    // The score the message carried is kept on the row, and the row rebuilds
+    // the message that went out.
+    let (first, _) = usnm_ocr_contract::message::decode(&sent[0]).unwrap();
+    assert!(first.score.is_some(), "the fixture's page has a score");
+    assert_eq!(reserved.message_score, first.score);
+    assert_eq!(reserved.marked_message().unwrap().encode(), sent[0]);
+
+    // The seeder's timeout retry of the re-read: a new message with no score.
+    let at = reserved.queued_at + chrono::Duration::days(15);
+    let retry = Queued {
+        attempt: 2,
+        queued_at: at,
+        retry_message_at: Some(at),
+        message_score: None,
+        ..reserved.clone()
+    };
+    ledger::write_queued(
+        fx.stores.curated.as_ref(),
+        std::slice::from_ref(&retry),
+        at,
+        "seed",
+    )
+    .await
+    .unwrap();
+    let recover = EnqueueOptions {
+        include_outstanding: true,
+        ..opts.clone()
+    };
+    let r = run(recover.clone()).await;
+    assert_eq!(r.queued, 1, "{r:?}");
+    let resent = texts().await;
+    assert_eq!(resent, vec![retry.marked_message().unwrap().encode()]);
+    assert_eq!(
+        usnm_ocr_contract::message::decode(&resent[0])
+            .unwrap()
+            .0
+            .score,
+        None
+    );
+
+    // A deliberate retry's reservation is left to its own run.
+    let later = at + chrono::Duration::hours(1);
+    let deliberate = Queued {
+        attempt: 3,
+        queued_at: later,
+        retry_message_at: Some(later),
+        retry_run: Some("retry-1".into()),
+        ..retry
+    };
+    ledger::write_queued(fx.stores.curated.as_ref(), &[deliberate], later, "retry")
+        .await
+        .unwrap();
+    let r = run(recover).await;
+    assert_eq!(r.queued, 0, "{r:?}");
+    assert_eq!(r.skipped.get("deliberate_retry"), Some(&1), "{r:?}");
+    assert!(texts().await.is_empty());
 }
