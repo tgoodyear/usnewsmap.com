@@ -726,18 +726,74 @@ with open({str(lock_path)!r}, 'a') as lock:
         iid = source.parent / "base.iid"
         iid.write_text("1" * 64)
         ids = iter(str(i) * 64 for i in (2, 3, 4))
-        def build(argv, **kwargs):
+        def build(argv, timeout):
             self.assertEqual(argv[argv.index("--network") + 1], "host")
+            self.assertTrue(0 < timeout <= artifacts.BUILD_STAGE_SECS)
             Path(argv[argv.index("--iidfile") + 1]).write_text(next(ids))
         with patch.object(artifacts, "inspect", side_effect=lambda image, source: image), patch.object(
-                artifacts.subprocess, "run", side_effect=build) as run:
+                artifacts, "run_build", side_effect=build) as run:
             images = artifacts.build(source, "a" * 40)
         self.assertEqual(run.call_count, 3)
         self.assertEqual(images["base"], "sha256:" + "1" * 64)
-        with patch.object(artifacts, "inspect", side_effect=ValueError("source differs")), patch.object(artifacts.subprocess, "run") as run:
+        with patch.object(artifacts, "inspect", side_effect=ValueError("source differs")), patch.object(artifacts, "run_build") as run:
             with self.assertRaises(ValueError):
                 artifacts.build(source, "b" * 40)
         run.assert_not_called()
+
+    def test_the_four_image_builds_share_one_limit_shorter_than_the_pipelines_wait(self):
+        # #2493: each build had its own 4 hours and the pipeline waited 4 hours in all, so a
+        # long build held the step lock after the pipeline had stopped waiting.
+        self.assertLess(artifacts.BUILD_STAGE_SECS, artifacts.BUILD_WAIT_SECS)
+        source = self.directory / "build/source"
+        source.mkdir(parents=True)
+        clock, given = [1000.0], []
+        def build(argv, timeout):
+            given.append(timeout)
+            if len(given) == 3:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            clock[0] += 40
+            Path(argv[argv.index("--iidfile") + 1]).write_text(str(len(given)) * 64)
+        with patch.object(artifacts, "inspect", side_effect=lambda image, source: image), patch.object(
+                artifacts.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                artifacts, "run_build", side_effect=build):
+            with self.assertRaisesRegex(TimeoutError, "shared 100 s during the server build"):
+                artifacts.build(source, "a" * 40, stage_secs=100)
+            # Each build gets what is left of the stage, not a limit of its own.
+            self.assertEqual(given, [100, 60, 20])
+            # A rerun reuses the two finished images. With no time left it starts no build.
+            with patch.object(artifacts, "run_build") as run, self.assertRaisesRegex(
+                    TimeoutError, "before the server build started"):
+                artifacts.build(source, "a" * 40, stage_secs=0)
+            run.assert_not_called()
+
+    def test_a_build_past_its_time_ends_its_whole_process_group(self):
+        process = Mock(pid=4242)
+        process.wait.side_effect = [subprocess.TimeoutExpired("podman", 5), -9]
+        with patch.object(artifacts.subprocess, "Popen", return_value=process) as popen, patch.object(
+                artifacts.os, "killpg") as killpg:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                artifacts.run_build(["podman", "build"], 5)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        killpg.assert_called_once_with(4242, artifacts.signal.SIGKILL)
+        self.assertEqual(process.wait.call_count, 2)
+        process = Mock(pid=1)
+        process.wait.return_value = 3
+        with patch.object(artifacts.subprocess, "Popen", return_value=process):
+            with self.assertRaises(subprocess.CalledProcessError):
+                artifacts.run_build(["podman", "build"], 5)
+
+    def test_a_build_wait_that_ends_first_says_the_lock_may_still_be_held(self):
+        self.p.state.setdefault("workspaces", {})["artifacts"] = {"commit": "a" * 40}
+        seen = {}
+        def remote(work, action, value, **limits):
+            seen.update(limits)
+            raise subprocess.TimeoutExpired("ssh", limits["timeout"])
+        with patch.object(self.p, "git"), patch.object(self.p, "run"), patch.object(self.p, "ct"), patch.object(
+                self.p, "ssh"), patch.object(
+                pipeline.Path, "read_bytes", return_value=b""), patch.object(self.p, "remote", side_effect=remote):
+            with self.assertRaisesRegex(pipeline.PipelineError, "may still be.*holding the production step lock"):
+                self.p.build(self.directory)
+        self.assertEqual(seen, {"timeout": artifacts.BUILD_WAIT_SECS})
 
     def test_end_to_end_two_reviews_worker_receipt_sign_publish_acceptance_and_retry(self):
         self.lifecycle(interrupt=True)

@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from bootstrap_pipeline import Blocked, CommandFailed, Pipeline, PipelineError, atomic, fingerprint, load, release_mode_args
-from onprem_artifacts import BUSY, COHORT_PINS, validate
+from onprem_artifacts import BUILD_WAIT_SECS, BUSY, COHORT_PINS, validate
 
 
 def load_onprem(path, args):
@@ -104,11 +104,12 @@ class OnpremPipeline(Pipeline):
                         " -- env -u XDG_RUNTIME_DIR PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c " +
                         shlex.quote(command), **limits)
 
-    def remote(self, work, action, value):
+    def remote(self, work, action, value, **limits):
         program = self.remote_directory + "/source/boinc/scripts/onprem_artifacts.py"
         try:
             return json.loads(self.ct("python3 " + shlex.quote(program) + " --operation " +
-                                      shlex.quote(action) + " --payload " + shlex.quote(json.dumps(value))))
+                                      shlex.quote(action) + " --payload " + shlex.quote(json.dumps(value)),
+                                      **limits))
         except CommandFailed as exc:
             if exc.returncode != BUSY:
                 raise
@@ -232,7 +233,15 @@ class OnpremPipeline(Pipeline):
         self.ct("echo " + shlex.quote(checksum + "  " + upload) +
                 " | sha256sum -c - >/dev/null && mkdir -p -m 700 " + source +
                 " && tar -xf " + upload + " -C " + source + " && rm -- " + upload)
-        images = self.remote(work, "build", {"source": source, "commit": commit})
+        try:
+            # The builds share a limit shorter than this wait (#2493), so they end and free the
+            # step lock first. The wait can still end early when the connection is lost or stalls.
+            images = self.remote(work, "build", {"source": source, "commit": commit}, timeout=BUILD_WAIT_SECS)
+        except subprocess.TimeoutExpired as exc:
+            raise PipelineError(
+                f"the image build did not report within {BUILD_WAIT_SECS} s; its supervisor may still be "
+                "running in the container and holding the production step lock, so check that it has "
+                "ended before rerunning") from exc
         images["worker"] = None
         value = dict(schema=1, env=self.config["env"], host=self.config["onprem_host"],
                      ct=self.config["onprem_ct"], source_commit=commit,
