@@ -424,6 +424,118 @@ fn a_ledger_for_one_page_answers_outstanding_as_the_whole_ledger_does() {
     assert!(whole.for_page("asked").outstanding("asked").is_some());
     assert!(whole.for_page("imported").outstanding("imported").is_none());
     assert!(whole.for_page("asked").outstanding("imported").is_none());
+    // Whether the page was ever imported goes with it, whatever its latest outcome is.
+    for (doc_id, imported) in [("imported", true), ("asked-again", true), ("asked", false)] {
+        assert_eq!(
+            whole.for_page(doc_id).imported(doc_id),
+            imported,
+            "{doc_id}"
+        );
+        assert_eq!(whole.imported(doc_id), imported, "{doc_id}");
+    }
+}
+
+/// A ledger kept up to date by reading only its new files answers as a fresh load does: a page
+/// dead-lettered and queued again after the first read shows its new reservation, and no file
+/// is read twice.
+#[tokio::test]
+async fn a_refreshed_ledger_reads_only_new_files_and_answers_as_a_fresh_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let curated = Counting {
+        inner: open(dir.path(), "curated"),
+        gets: std::sync::Mutex::new(Vec::new()),
+    };
+    // The ledger keeps microseconds.
+    let t0 = DateTime::from_timestamp_micros(
+        (Utc::now() - chrono::Duration::hours(1)).timestamp_micros(),
+    )
+    .unwrap();
+    let at = |minutes: i64| t0 + chrono::Duration::minutes(minutes);
+    let row = |doc_id: &str, attempt: u32, queued_at: DateTime<Utc>| Queued {
+        attempt,
+        queued_at,
+        ..queued(doc_id, BATCH, "ocr_bad")
+    };
+    let first = [row("requeued", 1, t0), row("untouched", 1, t0)];
+    ledger::write_queued(&curated, &first, t0, "first")
+        .await
+        .unwrap();
+    let mut tracked = ledger::Tracked::default();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), Some(&first[0]));
+    // Nothing new: the files are listed and none is read.
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 0);
+    assert_eq!(curated.gets.lock().unwrap().len(), 1);
+    // The page fails and `ocr-requeue` queues it again: the same batch and reason, no retry
+    // run, a later time and the next attempt.
+    let dead = ledger::Outcome {
+        doc_id: "requeued".into(),
+        outcome: ledger::DEAD_LETTERED.into(),
+        cause: Some("permanent".into()),
+        kind: None,
+        source: "message-1".into(),
+        at: at(1),
+        run: "drain".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(&curated, std::slice::from_ref(&dead), at(1), "drain")
+        .await
+        .unwrap();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), None);
+    let again = row("requeued", 2, at(2));
+    ledger::write_queued(&curated, std::slice::from_ref(&again), at(2), "requeue")
+        .await
+        .unwrap();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), Some(&again));
+    assert_ne!(tracked.ledger.outstanding("requeued"), Some(&first[0]));
+    assert_eq!(tracked.ledger.outstanding("untouched"), Some(&first[1]));
+    // Each of the three files was read once, and a fresh load agrees on everything.
+    let gets = curated.gets.lock().unwrap().clone();
+    assert_eq!(gets.len(), 3, "{gets:?}");
+    assert_eq!(
+        gets.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+    let fresh = ledger::load_cached(&curated, None).await.unwrap();
+    assert_eq!(fresh.queued, tracked.ledger.queued);
+    assert_eq!(fresh.outcomes, tracked.ledger.outcomes);
+    assert_eq!(fresh.attempts, tracked.ledger.attempts);
+    assert_eq!(fresh.imported_pages, tracked.ledger.imported_pages);
+}
+
+/// A store that records what was read from it.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn ObjectStore>,
+    gets: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait]
+impl ObjectStore for Counting {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.gets.lock().unwrap().push(path.to_owned());
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
 }
 
 impl Fx {

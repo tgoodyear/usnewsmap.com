@@ -126,6 +126,8 @@
 #   HANDOFF_STEP=collect  JOB_ID [HOST_ID=<the canonical result's host id>], or JOB_IDS=<id>[,<id>...]
 #                         (up to 100, one execution for a tick's results, #932) and
 #                         [COLLECT_PARALLEL=<1 to 8, default 1>] jobs collected at once (#1447)
+#                         [COLLECT_GROUP_JOBS=<1 to 100, default 10>] jobs whose files are on
+#                         disk at once
 #                         copies the dispatch root, spool/<id>/ and gold/trust.json down, runs
 #                         usnm-boinc collect --trust into ocr-out (with JOB_IDS one collect
 #                         process for all the jobs, which loads the ledger once; a terminal BOINC failure:
@@ -181,7 +183,9 @@ if [ -z "${USNM_TOKEN_CACHE:-}" ]; then
 fi
 # collect for a tick's jobs in one execution (#932): JOB_IDS. A failed job doesn't stop the rest,
 # and the run fails at the end so the controller sees it. Each job has its own work directory
-# and dispatch root and writes back only its own entries. The work is done in three parts:
+# and dispatch root and writes back only its own entries. JOB_IDS names each job once: a job
+# named twice would be fetched twice, and the second copy of its journal, read before the first
+# was collected, would go back over the published one. The work is done in three parts:
 #   fetch   this script's single-job collect again for each job, up to its usnm-boinc collect:
 #           it copies the job's entry and spool down and says how the job is to be collected
 #   collect one usnm-boinc collect --jobs for every fetched job. A process per job took about
@@ -192,19 +196,27 @@ fi
 #           goes back, then the queue message goes, and the job ends with its collect's status
 # COLLECT_PARALLEL=<1 to 8, default 1> is how many jobs each part handles at once (#1447); they
 # share the ledger and token caches above.
+# The three parts are done for COLLECT_GROUP_JOBS=<1 to 100, default 10> jobs at a time, in the
+# order of JOB_IDS, and a group's files are deleted before the next group is fetched. A job's
+# files can reach about 100 MiB (its ALTO, up to 32 MiB, in its spool and again in the journal's
+# accepted or kept copy, and a line job's LoC ALTO, as large), so 100 jobs fetched together
+# could need far more than the 2 GiB of scratch the Azure job has. Ten are at most about 1 GiB,
+# which leaves room for the ledger cache; each group is one collect process and one ledger load.
 if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HOST_ID:-}" ] || fail "set JOB_ID (and HOST_ID), or JOB_IDS, not both"
   [[ $JOB_IDS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] || fail "JOB_IDS is 1 to 100 comma-separated job ids"
   parallel=${COLLECT_PARALLEL:-1}
   [[ $parallel =~ ^[1-8]$ ]] || fail "COLLECT_PARALLEL is 1 to 8 jobs collected at once"
+  group_jobs=${COLLECT_GROUP_JOBS:-10}
+  [[ $group_jobs =~ ^([1-9][0-9]?|100)$ ]] || fail "COLLECT_GROUP_JOBS is 1 to 100 jobs on disk at once"
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
-  [ "$parallel" -eq 1 ] || [ "$(printf '%s\n' "${batch_ids[@]}" | sort -u | wc -l)" -eq "${#batch_ids[@]}" ] ||
-    fail "JOB_IDS names each job once when COLLECT_PARALLEL is above 1"
+  [ "$(printf '%s\n' "${batch_ids[@]}" | sort -u | wc -l)" -eq "${#batch_ids[@]}" ] ||
+    fail "JOB_IDS names each job once"
   [ -z "${COLLECT_PHASE:-}" ] || fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS"
-  # Job N of JOB_IDS works in $group/N, so a job named twice still has two directories.
+  # Job N of JOB_IDS works in $group/N while its group is collected.
   group=$(mktemp -d)
   trap 'rm -rf "$group" ${token_cache:+"$token_cache"}' EXIT
-  failed=0 terminal=0 phase="" running=() running_job=() ended=() collected=()
+  failed=0 terminal=0 phase="" running=() running_job=() ended=() part=() collected=() next=0
   # A job whose workunit failed for good is handled, not failed (#2518): its collect marked
   # the journal failed, its finish wrote it back and ended with status 10
   # (TERMINAL_RECORDED_EXIT). Any other status but 0 is a collect that could not do its work.
@@ -252,39 +264,48 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
     done
     while [ "${#running[@]}" -gt 0 ]; do reap; done
   }
-  for n in "${!batch_ids[@]}"; do mkdir "$group/$n"; done
-  each_job fetch "${!batch_ids[@]}"
-  # A job whose fetch failed is not collected and nothing of it goes back, as when the
-  # single-job path fails before its collect. A fetched job with no job.json was requeued from
-  # its bundle (#1059): nothing to collect, and nothing changes.
-  : > "$group/jobs.jsonl"
-  for n in "${!batch_ids[@]}"; do
-    if [ "${ended[n]}" -ne 0 ]; then
-      log "collect failed for ${batch_ids[n]}"
-      failed=$((failed + 1))
-    elif [ -f "$group/$n/job.json" ]; then
-      cat "$group/$n/job.json" >> "$group/jobs.jsonl"
-      collected+=("$n")
-    fi
-  done
-  if [ "${#collected[@]}" -gt 0 ]; then
-    # The process ends with a failure when any job did. Each job's own status is in its
-    # directory, and a job the process left none for (it died first) counts as failed.
-    usnm-boinc collect --jobs "$group/jobs.jsonl" --parallel "$parallel" \
-      --curated-url "$CURATED_URL" --out-url "$OUT_URL" || :
-    each_job finish "${collected[@]}"
-    for n in "${collected[@]}"; do
-      case ${ended[n]} in
-        0) ;;
-        10)
-          log "collect recorded a terminal failure for ${batch_ids[n]}"
-          terminal=$((terminal + 1)) ;;
-        *)
-          log "collect failed for ${batch_ids[n]}"
-          failed=$((failed + 1)) ;;
-      esac
+  while [ "$next" -lt "${#batch_ids[@]}" ]; do
+    part=() collected=()
+    while [ "${#part[@]}" -lt "$group_jobs" ] && [ "$next" -lt "${#batch_ids[@]}" ]; do
+      mkdir "$group/$next"
+      part+=("$next")
+      next=$((next + 1))
     done
-  fi
+    each_job fetch "${part[@]}"
+    # A job whose fetch failed is not collected and nothing of it goes back, as when the
+    # single-job path fails before its collect. A fetched job with no job.json was requeued
+    # from its bundle (#1059): nothing to collect, and nothing changes.
+    : > "$group/jobs.jsonl"
+    for n in "${part[@]}"; do
+      if [ "${ended[n]}" -ne 0 ]; then
+        log "collect failed for ${batch_ids[n]}"
+        failed=$((failed + 1))
+      elif [ -f "$group/$n/job.json" ]; then
+        cat "$group/$n/job.json" >> "$group/jobs.jsonl"
+        collected+=("$n")
+      fi
+    done
+    if [ "${#collected[@]}" -gt 0 ]; then
+      # The process ends with a failure when any job did. Each job's own status is in its
+      # directory, and a job the process left none for (it died first) counts as failed.
+      usnm-boinc collect --jobs "$group/jobs.jsonl" --parallel "$parallel" \
+        --curated-url "$CURATED_URL" --out-url "$OUT_URL" || :
+      each_job finish "${collected[@]}"
+      for n in "${collected[@]}"; do
+        case ${ended[n]} in
+          0) ;;
+          10)
+            log "collect recorded a terminal failure for ${batch_ids[n]}"
+            terminal=$((terminal + 1)) ;;
+          *)
+            log "collect failed for ${batch_ids[n]}"
+            failed=$((failed + 1)) ;;
+        esac
+      done
+    fi
+    # This group's files go before the next group's come down.
+    for n in "${part[@]}"; do rm -rf "${group:?}/$n"; done
+  done
   [ "$terminal" -eq 0 ] || log "collect recorded $terminal of ${#batch_ids[@]} jobs as failed for good"
   [ "$failed" -eq 0 ] || fail "collect failed for $failed of ${#batch_ids[@]} jobs"
   exit 0

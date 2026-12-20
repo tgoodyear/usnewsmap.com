@@ -740,13 +740,25 @@ until five minutes before it expires. With that image, a batched `collect` takes
 `COLLECT_PARALLEL=<1 to 8>` (the controller's `--collect-parallel`) and collects that many jobs
 at once. The default is still one at a time.
 
-A batched `collect` (`JOB_IDS`) runs one `usnm-boinc collect --jobs` process for all its jobs,
-between each job's own copy down and write back. A process per job took about 8 s a job, and
-each loaded the whole ledger and opened its stores to look up one page; the one process loads
-the ledger once.
+A batched `collect` (`JOB_IDS`) runs one `usnm-boinc collect --jobs` process for a group of its
+jobs, between each job's own copy down and write back. A process per job took about 8 s a job,
+and each loaded the whole ledger and opened its stores to look up one page; the one process
+loads the ledger once. Before each job reads its page, the process lists the ledger again and
+reads only the files written since, so a page that was dead-lettered and queued again while
+the group ran is refused as it would be by a process of its own.
 Each job still has its own dispatch root and its own status, so one failed job does not stop the
 rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two
 puts and the whole job took.
+
+`COLLECT_GROUP_JOBS=<1 to 100>` is how many jobs are in a group, and so how many jobs' files
+are on disk at once: a group is copied down, collected and written back, and its files are
+deleted before the next group is copied down. The default is 10. One job's files can reach
+about 100 MiB (ALTO is up to 32 MiB, and a job can hold it three times: in its spool, in the
+journal's accepted or kept copy, and as a line job's LoC ALTO), so ten jobs need at most about
+1 GiB of the Azure job's 2 GiB of scratch, where 100 jobs copied down together could need more
+than it has. A larger group is one ledger load for more jobs; raise it only where the scratch
+disk is larger. `JOB_IDS` names each job once: a repeated id is refused before anything is
+copied down.
 
 A batched `export` of queue-fed pages takes `EXPORT_TOGETHER=1` (the controller's
 `--export-together`, #2387): one `usnm-boinc export --page-batches` run for all the batches of the

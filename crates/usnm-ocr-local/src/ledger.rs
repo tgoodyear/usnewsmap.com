@@ -488,12 +488,15 @@ impl Ledger {
         }
     }
 
-    /// A ledger of `doc_id`'s latest queued row and latest outcome only: all that
-    /// [`Ledger::outstanding`] reads for that page, so it answers the same there. The checks on
-    /// one page's part take this in place of a copy of the whole ledger, which a group of
-    /// imports shares.
+    /// A ledger of `doc_id`'s latest queued row and latest outcome, and whether the page was
+    /// ever imported: all that [`Ledger::outstanding`] and [`Ledger::imported`] read for that
+    /// page, so it answers the same there. The checks on one page's part take this in place of
+    /// a copy of the whole ledger, which a group of imports shares.
     pub fn for_page(&self, doc_id: &str) -> Ledger {
         let mut page = Ledger::default();
+        if self.imported_pages.contains(doc_id) {
+            page.imported_pages.insert(doc_id.to_owned());
+        }
         if let Some(q) = self.queued.get(doc_id) {
             page.queued.insert(doc_id.to_owned(), q.clone());
         }
@@ -584,31 +587,74 @@ pub async fn load_cached(
     curated: &dyn ObjectStore,
     cache: Option<&Path>,
 ) -> anyhow::Result<Ledger> {
-    let mut ledger = Ledger::default();
-    for path in curated.list(&format!("{ROOT}/queued")).await? {
-        if !path.ends_with(".parquet") {
-            continue;
-        }
-        let bytes = ledger_file(curated, &path, cache).await?;
-        let run = path
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_suffix(".parquet"))
-            .unwrap_or_default();
-        for q in decode_queued(bytes).with_context(|| format!("reading {path}"))? {
-            ledger.add_queued_from_run(q, run);
-        }
+    let mut tracked = Tracked::default();
+    tracked.refresh_cached(curated, cache).await?;
+    Ok(tracked.ledger)
+}
+
+/// A ledger that remembers which files it was read from, so it can be brought up to date
+/// without reading them again. A process that looks pages up over some time (a group of BOINC
+/// collects) keeps one and refreshes it before each lookup.
+///
+/// The ledger's files are create-only and never deleted or rewritten: a later row for a page
+/// (a dead letter, a requeue, an import) is always in a file with a new name. So a refresh
+/// lists the two prefixes again, which is cheap, and reads only the names it has not seen. A
+/// row is merged by its own time, whichever file it comes in, and merging a row twice changes
+/// nothing, so the refreshed ledger answers for every page as a fresh [`load`] at that moment
+/// would. (Two rows of one page with the same time have no order of their own: a load keeps
+/// the one read last. Writers give every row of a page a later time than the page's earlier
+/// rows, see [`Ledger::next_event_time`].)
+#[derive(Debug, Default)]
+pub struct Tracked {
+    pub ledger: Ledger,
+    seen: HashSet<String>,
+}
+
+impl Tracked {
+    /// Lists the ledger and merges the files not yet read. Returns how many there were. The
+    /// first call is the whole load. Uses `USNM_LEDGER_CACHE` as [`load`] does.
+    pub async fn refresh(&mut self, curated: &dyn ObjectStore) -> anyhow::Result<usize> {
+        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
+        self.refresh_cached(curated, cache.as_deref()).await
     }
-    for path in curated.list(&format!("{ROOT}/outcomes")).await? {
-        if !path.ends_with(".parquet") {
-            continue;
+
+    /// [`Tracked::refresh`] with the cache directory of [`load_cached`]. A refresh that fails
+    /// keeps the files it had merged, and the next one reads the rest.
+    pub async fn refresh_cached(
+        &mut self,
+        curated: &dyn ObjectStore,
+        cache: Option<&Path>,
+    ) -> anyhow::Result<usize> {
+        let mut new = 0;
+        for path in curated.list(&format!("{ROOT}/queued")).await? {
+            if !path.ends_with(".parquet") || self.seen.contains(&path) {
+                continue;
+            }
+            let bytes = ledger_file(curated, &path, cache).await?;
+            let run = path
+                .rsplit('/')
+                .next()
+                .and_then(|name| name.strip_suffix(".parquet"))
+                .unwrap_or_default();
+            for q in decode_queued(bytes).with_context(|| format!("reading {path}"))? {
+                self.ledger.add_queued_from_run(q, run);
+            }
+            self.seen.insert(path);
+            new += 1;
         }
-        let bytes = ledger_file(curated, &path, cache).await?;
-        for o in decode_outcomes(bytes).with_context(|| format!("reading {path}"))? {
-            ledger.add_outcome(o);
+        for path in curated.list(&format!("{ROOT}/outcomes")).await? {
+            if !path.ends_with(".parquet") || self.seen.contains(&path) {
+                continue;
+            }
+            let bytes = ledger_file(curated, &path, cache).await?;
+            for o in decode_outcomes(bytes).with_context(|| format!("reading {path}"))? {
+                self.ledger.add_outcome(o);
+            }
+            self.seen.insert(path);
+            new += 1;
         }
+        Ok(new)
     }
-    Ok(ledger)
 }
 
 /// One ledger file's bytes, from `cache` if it holds them. A partly written copy can't be read:

@@ -2510,13 +2510,84 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = self.handoff("collect", JOB_IDS=j3, QUEUE_URL=queue)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse([c for c in self.calls() if c.startswith(("collect ", "claim finish", "handoff put "))])
-        # A job named twice (one at a time only) has two work directories.
+
+    def test_handoff_collect_batch_refuses_a_job_named_twice_before_any_fetch(self):
+        # A job named twice was fetched twice when collected one at a time: the second copy of
+        # its journal, read before the first was collected, could go back over the published one.
+        j1, j2 = "1" * 64, "2" * 64
+        self.stub(self.ARGS_STUB + self.group_collect() +
+                  'case "$*" in\n'
+                  '  "handoff get-spool"*) echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) group_collect "$3" ;;\n'
+                  'esac')
+        for parallel in ("1", "2", "8"):
+            for ids in (f"{j1},{j1}", f"{j1},{j2},{j1}"):
+                with self.subTest(parallel=parallel, ids=ids):
+                    r = self.handoff("collect", JOB_IDS=ids, COLLECT_PARALLEL=parallel)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("JOB_IDS names each job once", r.stderr)
+                    self.assertEqual(self.calls(), [])
+
+    def test_handoff_collect_batch_keeps_only_one_group_of_jobs_on_disk(self):
+        # 100 jobs fetched before any is collected could hold over 3 GiB of ALTO in the Azure
+        # job's 2 GiB of scratch. COLLECT_GROUP_JOBS jobs are fetched, collected and finished,
+        # and their files deleted, before the next are fetched.
+        ids = [f"{n:x}" * 64 for n in range(1, 6)]
+        self.stub(self.ARGS_STUB + self.group_collect(f'[ "$job" != {ids[0]} ] && [ "$job" != {ids[4]} ] || rc=4') +
+                  'case "$*" in\n'
+                  '  "handoff get-spool"*) mkdir -p "$spool"; : > "$spool/layout.xml"\n'
+                  '    work=$(dirname "$spool"); ls -d "$(dirname "$work")"/*/spool | wc -l >> "$STUB_LOG.held"\n'
+                  '    echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) echo "jobs-file $3" >> "$STUB_LOG"; group_collect "$3" ;;\n'
+                  'esac')
+        r = self.handoff("collect", JOB_IDS=",".join(ids), COLLECT_GROUP_JOBS="2",
+                         QUEUE_URL="https://usnmst.queue.core.windows.net")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        calls = self.calls()
+        # Three collect processes, of two, two and one jobs, in the order of JOB_IDS.
+        groups, fetched_before = [], []
+        for i, c in enumerate(calls):
+            if c.startswith("collect "):
+                groups.append([])
+                fetched_before.append(len([x for x in calls[:i] if x.startswith("handoff get-spool ")]))
+            elif c.startswith("group-job "):
+                groups[-1].append(json.loads(c.split(" ", 1)[1])["job"])
+        self.assertEqual(groups, [ids[0:2], ids[2:4], ids[4:5]])
+        self.assertEqual(fetched_before, [2, 4, 5])
+        # A group is finished before the next is fetched, and its files are gone by then: no
+        # fetch ever saw more than its own group's spools.
+        order = [c.split()[0] + " " + c.split("--job ")[1].split()[0] for c in calls
+                 if c.startswith(("handoff get-spool ", "claim finish "))]
+        self.assertLess(order.index(f"claim {ids[1]}"), order.index(f"handoff {ids[2]}"), order)
+        self.assertLess(order.index(f"claim {ids[3]}"), order.index(f"handoff {ids[4]}"), order)
+        with open(self.log + ".held") as f:
+            self.assertEqual([int(n) for n in f.read().split()], [1, 2, 1, 2, 1])
+        # The run removed the last group's directory as well.
+        (last,) = {os.path.dirname(c.split(" ", 1)[1]) for c in calls if c.startswith("jobs-file ")}
+        self.assertFalse(os.path.exists(last))
+        # Failures in two groups are one count, which names the whole of JOB_IDS: the
+        # controller reads exactly one such line (batch_scheduler.collect_failed_jobs).
+        self.assertEqual(re.findall(r"collect failed for (\d+) of (\d+) jobs", r.stderr), [("2", "5")])
+        self.assertEqual(set(re.findall(r"collect failed for ([0-9a-f]{64})\b", r.stderr)), {ids[0], ids[4]})
+        self.assertEqual(sorted(c.split("--job ")[1].split()[0] for c in calls if c.startswith("claim finish ")),
+                         ids[1:4])
+        # The default is ten jobs: eleven are two collect processes.
         os.unlink(self.log)
-        r = self.handoff("collect", JOB_IDS=f"{j1},{j1}")
+        more = [f"{n:064x}" for n in range(1, 12)]
+        self.stub(self.ARGS_STUB + self.group_collect() +
+                  'case "$*" in\n'
+                  '  "handoff get-spool"*) echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) echo "jobs-file $3" >> "$STUB_LOG"; group_collect "$3" ;;\n'
+                  'esac')
+        r = self.handoff("collect", JOB_IDS=",".join(more))
         self.assertEqual(r.returncode, 0, r.stderr)
-        jobs = self.group_jobs()
-        self.assertEqual([j["job"] for j in jobs], [j1, j1])
-        self.assertNotEqual(jobs[0]["root"], jobs[1]["root"])
+        sizes, calls = [], self.calls()
+        for c in calls:
+            if c.startswith("collect "):
+                sizes.append(0)
+            elif c.startswith("group-job "):
+                sizes[-1] += 1
+        self.assertEqual(sizes, [10, 1])
 
     def terminal_stub(self, terminal, broken=(), unwritten=()):
         """A usnm-boinc whose spool for each of `terminal` holds the error marker and whose
@@ -2618,7 +2689,9 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         for extra in ({"JOB_IDS": j1, "JOB_ID": j1}, {"JOB_IDS": "not-a-job"},
                       {"JOB_IDS": ",".join([j1] * 101)}, {"JOB_IDS": j1, "COLLECT_PARALLEL": "0"},
                       {"JOB_IDS": j1, "COLLECT_PARALLEL": "9"}, {"JOB_IDS": j1, "COLLECT_PARALLEL": "2x"},
-                      {"JOB_IDS": f"{j1},{j1}", "COLLECT_PARALLEL": "2"},
+                      {"JOB_IDS": f"{j1},{j1}", "COLLECT_PARALLEL": "2"}, {"JOB_IDS": f"{j1},{j1}"},
+                      {"JOB_IDS": j1, "COLLECT_GROUP_JOBS": "0"}, {"JOB_IDS": j1, "COLLECT_GROUP_JOBS": "101"},
+                      {"JOB_IDS": j1, "COLLECT_GROUP_JOBS": "2x"},
                       # COLLECT_PHASE is the script's own, for one job of a group it is running.
                       {"JOB_IDS": j1, "COLLECT_PHASE": "fetch"}, {"JOB_ID": j1, "COLLECT_PHASE": "fetch"},
                       {"JOB_ID": j1, "COLLECT_PHASE": "finish", "COLLECT_WORK": "/nonexistent"},

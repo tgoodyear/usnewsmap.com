@@ -1361,39 +1361,42 @@ pub(crate) fn checked_result(
     })
 }
 
-/// The ledger one `collect` process's imports read: loaded by the first import that needs it
-/// and shared by the rest, so a group of jobs lists and decodes it once, not once per job. A
-/// load that fails is not kept: the next import tries again.
+/// The ledger one `collect` process's imports read: loaded in full by the first import that
+/// needs it and shared by the rest, so a group of jobs reads and decodes its files once, not
+/// once per job.
 ///
 /// Nothing a collect does writes the ledger (an import's outcome is `ocr-sync`'s to write, when
-/// it takes the part), so one job's import never changes what another's reads. Other producers
-/// do write it, so a shared copy can be as old as the group's run when a job reads it. Each
-/// process loading its own was stale the same way for as long as its puts took, and `ocr-sync`
-/// checks every part against the ledger again before it imports it.
+/// it takes the part), but other producers do: a page can be dead-lettered and queued again
+/// while a group runs, and the copy loaded for the group's first job would still show the old
+/// reservation as the page's latest. So every import brings the shared copy up to date before
+/// it reads its page ([`ledger::Tracked`]): it lists the ledger again and reads only the files
+/// that are new, which is what a full load at that moment would answer, without the load. An
+/// import is then as current as one in a process of its own, which was stale only for as long
+/// as its puts took, and `ocr-sync` checks every part against the ledger again before it
+/// imports it.
 #[derive(Default)]
 pub struct CollectLedger {
-    loaded: futures::lock::Mutex<Option<std::sync::Arc<ledger::Ledger>>>,
+    loaded: futures::lock::Mutex<ledger::Tracked>,
 }
 
 impl CollectLedger {
-    async fn get(
+    /// What the ledger says of one page now ([`ledger::Ledger::for_page`]).
+    async fn page(
         &self,
         curated: &dyn ObjectStore,
-    ) -> anyhow::Result<std::sync::Arc<ledger::Ledger>> {
+        doc_id: &str,
+    ) -> anyhow::Result<ledger::Ledger> {
         let mut loaded = self.loaded.lock().await;
-        if let Some(ledger) = loaded.as_ref() {
-            return Ok(ledger.clone());
-        }
-        let ledger = std::sync::Arc::new(ledger::load(curated).await?);
-        *loaded = Some(ledger.clone());
-        Ok(ledger)
+        loaded.refresh(curated).await?;
+        Ok(loaded.ledger.for_page(doc_id))
     }
 }
 
 /// Where one job's collect spent its time, for the `boinc_collect_timing` log line.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CollectTiming {
-    /// Getting the ledger: the load, or the wait for another job's load of the shared one.
+    /// Getting the ledger: the load or, for the shared one, listing it again and reading the
+    /// files that are new, and any wait for another job doing the same.
     pub ledger: std::time::Duration,
     /// The two publishing puts (ALTO, then the part), with their retries.
     pub put: std::time::Duration,
@@ -1541,7 +1544,7 @@ pub(crate) async fn import_with(
     let (alto_name, part_name) = record.paths()?;
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
     let started = std::time::Instant::now();
-    let ledger = ledgers.get(curated).await?;
+    let ledger = ledgers.page(curated, &key.doc_id()).await?;
     timing.ledger += started.elapsed();
     let expected = record.queued()?;
     if ledger
@@ -1577,8 +1580,8 @@ pub(crate) async fn import_with(
         titles: BTreeMap::from([(key.lccn.clone(), vec![record.job.message.language.clone()])])
             .into_iter()
             .collect(),
-        // The part's checks ask only whether this page is outstanding.
-        ledger: ledger.for_page(&key.doc_id()),
+        // This page's rows only: the part's checks ask only whether this page is outstanding.
+        ledger,
     };
     checks::check_part(&parsed, part.clone(), &ctx).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
     // Snapshot first accepted bytes before external publication. The result manifest

@@ -49,7 +49,9 @@ pub fn status(result: &anyhow::Result<()>) -> i32 {
 }
 
 /// A `--jobs` file: one JSON object per line ([`GroupJob`]), each with a `status` path. A
-/// relative path is taken from the file's own directory.
+/// relative path is taken from the file's own directory. A job is named once, with a status
+/// file of its own: named twice, its second collect would start from a journal read before
+/// the first, and one status would overwrite the other.
 pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
     let base = path.parent().unwrap_or(Path::new(""));
     let text =
@@ -80,6 +82,22 @@ pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
         jobs.push(job);
     }
     ensure!(!jobs.is_empty(), "{} names no job", path.display());
+    let mut ids = std::collections::HashSet::new();
+    let mut statuses = std::collections::HashSet::new();
+    for job in &jobs {
+        ensure!(
+            ids.insert(&job.job),
+            "{} names job {} more than once",
+            path.display(),
+            job.job
+        );
+        ensure!(
+            statuses.insert(&job.status),
+            "{} gives job {} another job's status file",
+            path.display(),
+            job.job
+        );
+    }
     Ok(jobs)
 }
 
@@ -155,33 +173,63 @@ async fn collect_timed(
     Ok(())
 }
 
+/// Removes the status files an earlier run of the same group left, before any job starts: a
+/// reader takes a status file as its job's end, so an old 0 or 10 would pass for this run's if
+/// the process died before the job did. A file that can't be removed stops the group.
+fn clear_statuses(jobs: &[GroupJob]) -> anyhow::Result<()> {
+    for path in jobs.iter().filter_map(|job| job.status.as_deref()) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("removing the old status {}", path.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes a job's status to its file and returns the status the job ends with: the one given,
+/// or 1 when the file could not be written. Its reader would find no file and take the job as
+/// failed, so the process must not count it as done.
+fn record_status(job: &str, path: &Path, status: i32) -> i32 {
+    match crate::atomic(path, status.to_string().as_bytes()) {
+        Ok(()) => status,
+        Err(error) => {
+            eprintln!(
+                "collect {job}: status {status} not written to {}: {error:#}",
+                path.display()
+            );
+            1
+        }
+    }
+}
+
 /// Collects a group's jobs, up to `parallel` at once, with one ledger for all of them. A job
 /// that fails doesn't stop the rest: each job's status is written to its `status` file as the
-/// job ends, and returned in the jobs' order. A job whose status file can't be written has none,
-/// which its reader takes as a failure.
+/// job ends, and returned in the jobs' order. A job whose status file can't be written has
+/// none, which its reader takes as a failure, and its status here is 1. Status files from an
+/// earlier run are removed first ([`clear_statuses`]); the error is one that stopped the group
+/// before any job started.
 pub async fn collect_group(
     jobs: &[GroupJob],
     parallel: usize,
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
-) -> Vec<i32> {
+) -> anyhow::Result<Vec<i32>> {
+    clear_statuses(jobs)?;
     let ledgers = CollectLedger::default();
     let ledgers = &ledgers;
     let mut done: Vec<(usize, i32)> = futures::stream::iter(jobs.iter().enumerate())
         .map(|(n, job)| async move {
             let result = collect_job(job, curated, out, ledgers).await;
-            let status = status(&result);
+            let mut status = status(&result);
             if let Err(error) = &result {
                 eprintln!("collect {}: Error: {error:?}", job.job);
             }
             if let Some(path) = &job.status {
-                if let Err(error) = crate::atomic(path, status.to_string().as_bytes()) {
-                    eprintln!(
-                        "collect {}: status {status} not written to {}: {error:#}",
-                        job.job,
-                        path.display()
-                    );
-                }
+                status = record_status(&job.job, path, status);
             }
             (n, status)
         })
@@ -189,5 +237,79 @@ pub async fn collect_group(
         .collect()
         .await;
     done.sort_unstable();
-    done.into_iter().map(|(_, status)| status).collect()
+    Ok(done.into_iter().map(|(_, status)| status).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str, status: &Path) -> GroupJob {
+        GroupJob {
+            job: id.into(),
+            root: "root".into(),
+            spool: "spool".into(),
+            trust: None,
+            host_id: None,
+            host_os_name: None,
+            host_p_vendor: None,
+            status: Some(status.into()),
+        }
+    }
+
+    /// A status that can't be written is the job's failure, not a job done with no file.
+    #[test]
+    fn a_status_that_cannot_be_written_is_a_failed_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let written = tmp.path().join("a/collect.status");
+        assert_eq!(record_status("a", &written, 0), 0);
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "0");
+        assert_eq!(record_status("a", &written, 10), 10);
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "10");
+        // Its directory is a file: nothing can be written there.
+        std::fs::write(tmp.path().join("b"), "").unwrap();
+        let unwritable = tmp.path().join("b/collect.status");
+        for status in [0, 10, 1] {
+            assert_eq!(record_status("b", &unwritable, status), 1);
+        }
+        assert!(!unwritable.exists());
+    }
+
+    #[test]
+    fn old_statuses_are_removed_and_one_that_cannot_be_stops_the_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a.status"), tmp.path().join("b.status"));
+        std::fs::write(&a, "0").unwrap();
+        clear_statuses(&[job("a", &a), job("b", &b)]).unwrap();
+        assert!(!a.exists() && !b.exists());
+        // A directory in a status file's place can't be removed as a file.
+        std::fs::create_dir(&b).unwrap();
+        let error = clear_statuses(&[job("b", &b)]).unwrap_err();
+        assert!(format!("{error:#}").contains("removing the old status"));
+    }
+
+    #[test]
+    fn a_jobs_file_names_each_job_and_each_status_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("jobs.jsonl");
+        let line = |job: &str, n: u8| {
+            format!(
+                r#"{{"job":"{job}","root":"{n}/dispatch","spool":"{n}/spool","status":"{n}/collect.status"}}"#
+            )
+        };
+        std::fs::write(&file, [line("a", 0), line("b", 1)].join("\n")).unwrap();
+        assert_eq!(read_jobs(&file).unwrap().len(), 2);
+        std::fs::write(&file, [line("a", 0), line("b", 1), line("a", 2)].join("\n")).unwrap();
+        let error = read_jobs(&file).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("names job a more than once"),
+            "{error:#}"
+        );
+        std::fs::write(&file, [line("a", 0), line("b", 0)].join("\n")).unwrap();
+        let error = read_jobs(&file).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("another job's status file"),
+            "{error:#}"
+        );
+    }
 }

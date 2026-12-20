@@ -570,7 +570,8 @@ pub struct CollectArgs {
     /// `spool`, optional `trust`, `host_id`, `host_os_name` and `host_p_vendor` (as the options
     /// of those names) and `status`, a file that job's status is written to (0, 10 for a
     /// recorded terminal failure, 1 for any other error). Relative paths are taken from the
-    /// file's directory. Each job has its own root. The jobs share one read of the ledger; a
+    /// file's directory. Each job has its own root and is named once. A status file left by an
+    /// earlier run is removed before any job starts. The jobs share one read of the ledger; a
     /// job that fails doesn't stop the rest, and the command then ends with status 1.
     #[arg(long, conflicts_with_all = ["root", "spool", "job", "trust", "host_id", "host_os_name", "host_p_vendor"])]
     jobs: Option<PathBuf>,
@@ -622,15 +623,18 @@ pub async fn collect(args: CollectArgs) -> anyhow::Result<()> {
             curated.as_ref(),
             out.as_ref(),
         )
-        .await;
+        .await?;
         // A recorded terminal failure is a job handled (#2518), as it is for the hand-off job.
         let failed = statuses
             .iter()
             .filter(|s| ![0, crate::TERMINAL_RECORDED_EXIT].contains(s))
             .count();
+        // Not the hand-off job's own words for its whole run ("collect failed for N of M
+        // jobs"): the controller looks for exactly one such line in that job's output
+        // (batch_scheduler.collect_failed_jobs), and this process is one part of it.
         anyhow::ensure!(
             failed == 0,
-            "collect failed for {failed} of {} jobs",
+            "{failed} of the group's {} jobs were not collected",
             jobs.len()
         );
         return Ok(());
