@@ -24,19 +24,19 @@ class PickTest(unittest.TestCase):
     def test_skips_a_port_whose_grpc_neighbour_is_taken(self):
         with held(socket.SOCK_STREAM) as busy:
             taken = busy.getsockname()[1]
-            good = free_port.kernel_port()
+            good = free_port.pick()
             offered = iter([taken - 1, good])
             self.assertEqual(free_port.pick(candidate=lambda: next(offered)), good)
 
     def test_skips_a_port_whose_gossip_socket_is_taken(self):
         with held(socket.SOCK_DGRAM) as busy:
             taken = busy.getsockname()[1]
-            good = free_port.kernel_port()
+            good = free_port.pick()
             offered = iter([taken, good])
             self.assertEqual(free_port.pick(candidate=lambda: next(offered)), good)
 
     def test_never_offers_the_last_port(self):
-        good = free_port.kernel_port()
+        good = free_port.pick()
         offered = iter([65535, good])
         self.assertEqual(free_port.pick(candidate=lambda: next(offered)), good)
 
