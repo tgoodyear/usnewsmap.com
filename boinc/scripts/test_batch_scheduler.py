@@ -941,8 +941,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(any(job_id in self.fake.jobs for job_id in ("0" * 63 + "1", "0" * 63 + "2")))
 
     def test_journal_inventory_batches_metadata_and_discards_stale_cache(self):
-        directory = Path(__file__).parent.resolve() / (".journal-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="journal-test-"))
         try:
             transport = batch.Transport(self.config, directory)
             rows = [record("page-" + str(number), number) for number in range(1, 129)]
@@ -1030,7 +1029,7 @@ class SchedulerTests(unittest.TestCase):
             shutil.rmtree(directory)
 
     def test_journal_download_race_never_persists_a_reusable_snapshot(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         transport = batch.Transport(self.config, directory)
         row = record("page-1", 1)
         name = f'dispatch/jobs/{row["job"]["id"]}/record.json'
@@ -1112,7 +1111,7 @@ class SchedulerTests(unittest.TestCase):
         return transport, urlopen, seen
 
     def test_rest_journals_list_each_digit_and_follow_markers(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         first = "dispatch/jobs/a" + "1" * 63 + "/record.json"
         second = "dispatch/jobs/a" + "2" * 63 + "/record.json"
 
@@ -1146,7 +1145,7 @@ class SchedulerTests(unittest.TestCase):
             self.assertIn(batch.JOURNAL_LIST_DELIMITER, grouped)
 
     def test_rest_journals_fetch_a_large_delta_without_a_batch_download(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         rows = [record("page-" + str(number), number) for number in range(1, 41)]
         names = [f'dispatch/jobs/{row["job"]["id"]}/record.json' for row in rows]
         cache = directory / "journal-cache"
@@ -1171,7 +1170,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertFalse(any(path.name.endswith(".partial") for path in cache.rglob("*")))
 
     def test_a_failed_rest_read_retries_then_names_no_token(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         transport, _, _ = self.rest_transport(directory, lambda target: b"")
         urlopen = mock.Mock(side_effect=OSError("boom"))
         with mock.patch.object(batch.urllib.request, "urlopen", urlopen), \
@@ -1182,7 +1181,7 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotIn("secret-token", str(failure.exception))
 
     def test_a_token_near_its_expiry_is_replaced(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         transport, _, _ = self.rest_transport(directory, lambda target: b"")
         self.assertEqual(transport.storage_token(), "secret-token")
         transport.storage_token()
@@ -1194,7 +1193,7 @@ class SchedulerTests(unittest.TestCase):
     def test_small_journal_delta_after_restart_preserves_only_verified_files(self):
         for corruption in ("none", "bytes", "directory-symlink"):
             with self.subTest(corruption=corruption):
-                directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+                directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
                 cache = directory / "journal-cache"
                 rows = [record("page-" + str(number), number) for number in range(1, 5)]
                 names = [f'dispatch/jobs/{row["job"]["id"]}/record.json' for row in rows]
@@ -1256,7 +1255,7 @@ class SchedulerTests(unittest.TestCase):
                     az.assert_called_once()
 
     def test_matching_journal_snapshot_with_changed_local_identity_fails_closed(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path(__file__).parent)))
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         row = record("page-1", 1)
         name = f'dispatch/jobs/{row["job"]["id"]}/record.json'
         snapshot = {name: '"version-1"'}
@@ -1289,8 +1288,7 @@ class SchedulerTests(unittest.TestCase):
 
     def test_validate_offline_and_config_immutability(self):
         # Project-local scratch, never a system temporary directory.
-        directory = Path(__file__).parent / (".batch-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="batch-test-"))
         try:
             path = directory / "config.json"
             path.write_text(json.dumps(self.config))
@@ -1324,8 +1322,7 @@ class SchedulerTests(unittest.TestCase):
             directory.rmdir()
 
     def test_case_sensitive_loc_batch_names_are_preserved_through_export(self):
-        directory = Path(__file__).parent.resolve() / (".case-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="case-test-"))
         try:
             path = directory / "config.json"
             for name in ("curiv_joshuaTree", "lu_Cypher"):
@@ -1349,8 +1346,7 @@ class SchedulerTests(unittest.TestCase):
     def test_pages_per_host_ceiling_is_100_unless_the_config_raises_it(self):
         # #2029: the ceiling stays 100 by default; pages_per_host_max raises it, to at most
         # 1,000 and at most max_pending, and is not part of the allocation digest.
-        directory = Path(__file__).parent.resolve() / (".pages-per-host-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="pages-per-host-test-"))
         path = directory / "config.json"
 
         def load(**changes):
@@ -1390,8 +1386,7 @@ class SchedulerTests(unittest.TestCase):
     def test_page_deadline_secs_is_1800_to_3600_and_not_allocation(self):
         # A plan may raise its pages' deadline from export's default to at most the cap; the
         # key is not part of the allocation digest, so setting it needs no migration.
-        directory = Path(__file__).parent.resolve() / (".page-deadline-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="page-deadline-test-"))
         path = directory / "config.json"
 
         def load(**changes):
@@ -1411,8 +1406,7 @@ class SchedulerTests(unittest.TestCase):
             directory.rmdir()
 
     def test_batch_validation_matches_native_base_batch_shape_and_bound(self):
-        directory = Path(__file__).parent.resolve() / (".batch-name-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="batch-name-test-"))
         try:
             path = directory / "config.json"
             for name in ("LU_Cypher", "lu_Cypher_ver01", "missingawardee", "lu_" + "a" * 126):
@@ -1867,8 +1861,7 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual([row["lease"] for row in json.loads(record.read_text())["requests"]], asked)
 
     def test_handoff_bounds_export_and_collect_to_exact_objects(self):
-        directory = Path(__file__).parent.resolve() / (".handoff-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="handoff-test-"))
         try:
             executable = directory / "usnm-boinc"
             executable.write_text("""#!/usr/bin/env python3
@@ -5181,8 +5174,7 @@ class QueueModeTests(unittest.TestCase):
             self.tick()
 
     def test_queue_config_validation(self):
-        directory = Path(__file__).parent.resolve() / (".queue-config-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="queue-config-"))
         try:
             path = directory / "config.json"
             good = queue_config()
@@ -5508,7 +5500,7 @@ class RetireSettledTests(unittest.TestCase):
         self.assertIn("lease_lost", self.state["claims"][self.page])
 
     def test_the_config_mode_is_checked(self):
-        with tempfile.TemporaryDirectory(dir=Path(__file__).parent.resolve()) as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             good = {k: v for k, v in self.config.items() if k != "pages"}
             for mode in ("off", "dry-run", "confirm"):
@@ -7291,8 +7283,7 @@ class QueueTransportTests(unittest.TestCase):
             self.transport.push_pages([base + "1", base + "2"])
 
     def test_push_pages_against_the_real_push_script(self):
-        directory = Path(__file__).parent.resolve() / (".push-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="push-test-"))
         try:
             scans, manifests = directory / "scans", directory / "manifests"
             vectors = {v["name"]: v for v in json.loads(
@@ -7425,8 +7416,7 @@ class QueueTransportTests(unittest.TestCase):
         self.assertNotIn("--onprem-stage", batch.Transport(cfg, Path("."), onprem_handoff=("claim",)).push_args())
 
     def test_scan_stage_is_an_absolute_directory_of_a_queue_plan_and_not_allocation(self):
-        directory = Path(__file__).parent.resolve() / (".scan-stage-test-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="scan-stage-test-"))
         path = directory / "config.json"
 
         def load(base, **changes):
@@ -8063,8 +8053,7 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
             with self.subTest(bad=bad[:24]), self.assertRaises(ValueError):
                 batch.parse_server_status(bad)
 
-        directory = Path(__file__).parent.resolve() / (".watermark-config-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="watermark-config-"))
         try:
             cfg = {
                 **self.config,
@@ -8531,8 +8520,7 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
         for job in self.fake.jobs.values():
             job["spool"] = "/project/usnmocr/results/batch1"
 
-        directory = Path(__file__).parent.resolve() / (".drain-status-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="drain-status-"))
         try:
             cfg_path = directory / "config.json"
             cfg_path.write_text(json.dumps(self.config))
@@ -8613,8 +8601,7 @@ class SuryaPlanTests(unittest.TestCase):
                           server_status=surya_status(unsent), **kwargs)
 
     def load(self, value):
-        directory = Path(__file__).parent.resolve() / (".surya-config-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="surya-config-"))
         try:
             path = directory / "config.json"
             path.write_text(json.dumps(value))
@@ -8630,8 +8617,7 @@ class SuryaPlanTests(unittest.TestCase):
             self.tick(0, max_global_pending=2000, other_app_budget=500)
         with self.assertRaisesRegex(ValueError, "--global-hard-cap is for OCR plans"):
             self.tick(0, max_global_pending=2000, global_hard_cap=5000)
-        directory = Path(__file__).parent.resolve() / (".surya-config-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="surya-config-"))
         try:
             path = directory / "config.json"
             path.write_text(json.dumps(self.config))
@@ -8846,8 +8832,7 @@ class SuryaPlanTests(unittest.TestCase):
             "--var", "SURYA_CAMPAIGN=surya-wave1", "--var", "SURYA_MAX=195"])
 
     def test_main_what_if_prints_the_steps_and_runs_nothing(self):
-        directory = Path(__file__).parent.resolve() / (".surya-main-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="surya-main-"))
         try:
             path = directory / "config.json"
             path.write_text(json.dumps(self.config))
@@ -8868,8 +8853,7 @@ class SuryaPlanTests(unittest.TestCase):
             directory.rmdir()
 
     def test_main_apply_ticks_under_the_host_lock_and_may_change_the_config_later(self):
-        directory = Path(__file__).parent.resolve() / (".surya-apply-" + uuid.uuid4().hex)
-        directory.mkdir()
+        directory = Path(tempfile.mkdtemp(prefix="surya-apply-"))
         try:
             path = directory / "config.json"
             status = directory / "status.xml"

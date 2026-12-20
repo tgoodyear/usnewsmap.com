@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import unittest
 
@@ -24,7 +25,7 @@ HERE = REPO / "docs/reports/2026-11-gpu-studies/scripts"
 RETAINED_8B_REVISION = "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
 LOCK = REPO / "ocr/engines/tesseract/models.lock"
 SURVEY_LOCK = REPO / "scripts/ocr-survey/models.lock"
-WORK = Path.cwd() / f".gpu-study-review-tests-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-review-tests-{os.getpid()}"
 
 
 def executable(path, text):

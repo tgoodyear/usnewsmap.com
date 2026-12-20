@@ -519,7 +519,7 @@ class SearcherRollbackTemplate(unittest.TestCase):
 
     def test_slot_budget_rounds_down_and_sidecars_keep_the_budget(self):
         from pathlib import Path
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             (base / "template.bicep").write_text("param slots int\noutput actual int = slots\n")
             for budget, replicas, shared, expected in [
@@ -530,9 +530,10 @@ class SearcherRollbackTemplate(unittest.TestCase):
             ]:
                 with self.subTest(budget=budget, replicas=replicas, shared=shared):
                     params = base / "case.bicepparam"
+                    capacity = Path(os.path.relpath(Path(ROOT) / "infra/api-capacity.bicep", base)).as_posix()
                     params.write_text(
                         "using './template.bicep'\n"
-                        "import { replicaComputeSlots } from '../infra/api-capacity.bicep'\n"
+                        f"import {{ replicaComputeSlots }} from '{capacity}'\n"
                         f"param slots = replicaComputeSlots({budget}, {replicas}, {str(shared).lower()})\n")
                     run = subprocess.run([os.environ.get("BICEP", "bicep"), "build-params", str(params), "--stdout"],
                                          capture_output=True, text=True)

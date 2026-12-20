@@ -37,6 +37,44 @@ class Shards(unittest.TestCase):
         self.assertEqual(len(set(heavy)), 3)
         self.assertEqual(runner.shard_files(list(reversed(files)), 0, 3), shards[0])
 
+    def test_untracked_files_left_by_the_run_fail_it_and_are_listed(self):
+        import contextlib
+        import io
+        for before, after, status, listed in [
+            ({"old.txt"}, {"old.txt"}, 0, False),
+            ({"old.txt"}, {"old.txt", ".qwen-x/"}, 1, True),
+            (None, {".qwen-x/"}, 0, False),
+            ({"old.txt"}, None, 0, False),
+        ]:
+            with self.subTest(before=before, after=after), \
+                    patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \
+                    patch.object(runner, "run_module", return_value=(0, "Ran 1 test in 0.1s\nOK\n", False)), \
+                    patch.object(runner, "untracked", side_effect=[before, after]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(runner.main([]), status)
+                self.assertEqual(".qwen-x/" in out.getvalue(), listed)
+
+    def test_untracked_reads_git_and_tolerates_a_checkout_that_is_not_a_repository(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+            with patch.dict(os.environ, env):
+                self.assertIsNone(runner.untracked(root))
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                (root / "tracked.txt").write_text("x")
+                subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+                (root / "new dir").mkdir()
+                (root / "new dir" / "f.txt").write_text("x")
+                (root / "plain.txt").write_text("x")
+                self.assertEqual(runner.untracked(root), {"new dir/f.txt", "plain.txt"})
+                # A file added inside a directory that was already untracked is a new path too.
+                before = runner.untracked(root)
+                (root / "new dir" / "g.txt").write_text("x")
+                self.assertEqual(runner.untracked(root) - before, {"new dir/g.txt"})
+
     def test_module_failure_and_zero_collection_still_fail(self):
         for code, output in [(1, "Ran 2 tests in 0.1s\nFAILED\n"), (0, "Ran 0 tests in 0.0s\nOK\n")]:
             with self.subTest(code=code, output=output), \

@@ -92,7 +92,7 @@ int main() {
 }
 '''
         # All scratch stays under the caller's chosen project/build working directory.
-        with tempfile.TemporaryDirectory(prefix=".stage-work-", dir=Path.cwd()) as folder:
+        with tempfile.TemporaryDirectory(prefix=".stage-work-") as folder:
             path = Path(folder)
             (path / "check.cpp").write_text(definitions + harness + function + checks)
             subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror",

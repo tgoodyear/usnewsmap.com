@@ -6,7 +6,9 @@ under scripts/, and discovery does not enter directories that are not packages (
 sits in a subdirectory, so it finds none). So this globs the files and runs each in its own
 `python3 -m unittest` process from the repository root, as CI always ran them, which keeps one
 file's imports and patches out of the next. Exits non-zero if any file fails or collects no
-tests. `--list` prints what would run and what is left out. A file left out here must run in a CI
+tests. After the modules finish it fails if the run left untracked files in the checkout that were
+not there when it started (a test must use a temporary directory outside the checkout); it skips
+that check when the checkout is not a git repository. `--list` prints what would run and what is left out. A file left out here must run in a CI
 step of its own.
 """
 import argparse
@@ -85,6 +87,19 @@ def shard_files(files, index, count):
     return sorted(shards[index])
 
 
+def untracked(root=ROOT):
+    """Return the untracked, not ignored paths in the checkout, or None if git cannot say."""
+    try:
+        result = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+                                cwd=root, capture_output=True, check=False, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    entries = result.stdout.decode(errors="replace").split("\0")
+    return {entry[3:] for entry in entries if entry.startswith("?? ")}
+
+
 def kill_group(proc):
     """Kill the module's process group; it may already be gone."""
     try:
@@ -144,6 +159,7 @@ def main(argv=None):
         print("error: no script test_*.py files found", file=sys.stderr)
         return 1
     total, failed, timings = 0, [], []
+    untracked_before = untracked()
     for rel, _ in run:
         print(f"=== {rel}", flush=True)
         started = time.monotonic()
@@ -167,6 +183,14 @@ def main(argv=None):
     print(f"\n{total} tests in {len(run)} files; {len(left_out)} files left out (see --list)")
     for rel, why in failed:
         print(f"FAILED: {rel} ({why})")
+    untracked_after = untracked()
+    if untracked_before is not None and untracked_after is not None:
+        leaked = sorted(untracked_after - untracked_before)
+        if leaked:
+            print("\nERROR: the run left untracked files in the checkout; a test must write to a "
+                  "temporary directory outside it (tempfile.TemporaryDirectory()):")
+            print("\n".join(f"  {path}" for path in leaked))
+            failed.append(("(checkout)", "left untracked files"))
     print("\nSlowest modules:")
     for item in sorted(timings, key=lambda item: item["seconds"], reverse=True)[:10]:
         print(f'{item["seconds"]:8.3f}s {item["file"]}')

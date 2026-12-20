@@ -12,6 +12,7 @@ __pycache__/
 # Private operator credentials/staging; interrupted runs require local cleanup.
 .boinc-acceptance-*
 .boinc-provision-*
+.boinc-start-*
 .boinc-work-*
 .origin-tls-work/
 .origin-tls-test-*/

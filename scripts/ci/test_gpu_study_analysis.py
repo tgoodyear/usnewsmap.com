@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
@@ -15,7 +16,7 @@ SCRIPTS = REPO / "docs/reports/2026-11-gpu-studies/scripts"
 # Every script run here ends by itself and nothing observable says when, so this limit only stops
 # a hang. One run takes a second or two on an idle machine and over 30 s on a busy shared runner.
 HANG_GUARD_SECONDS = 600
-WORK = Path.cwd() / f".gpu-study-analysis-tests-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-analysis-tests-{os.getpid()}"
 
 FAKE_SCORER = r"""#!/usr/bin/env python3
 import json

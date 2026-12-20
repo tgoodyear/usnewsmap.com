@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import tempfile
 from pathlib import Path
 import re
 import shutil
@@ -72,8 +73,7 @@ def event(event_id="e1", kind="artifact", when=T0, **kwargs):
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         # Explicit project-local scratch, never the OS temporary directory.
-        self.work = ROOT / (".catalog-test-" + uuid.uuid4().hex)
-        self.work.mkdir(mode=0o700)
+        self.work = Path(tempfile.mkdtemp(prefix="catalog-test-"))
         self.db = self.work / "catalog.sqlite"
         self.batch_counter = 0
 
@@ -2123,8 +2123,7 @@ class BoincJournalTests(unittest.TestCase):
     and the field lists of the bridge's Record and ResultManifest; no live journal was read."""
 
     def setUp(self):
-        self.work = ROOT / (".catalog-test-" + uuid.uuid4().hex)
-        self.work.mkdir(mode=0o700)
+        self.work = Path(tempfile.mkdtemp(prefix="catalog-test-"))
         self.db = self.work / "catalog.sqlite"
         self.journal = self.work / "journal"
         self.job = json.loads(BOINC_JOB.read_text())

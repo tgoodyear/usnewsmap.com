@@ -130,7 +130,7 @@ for i in "${!SEL[@]}"; do
 done
 g1=$(now)
 unset TOKEN
-echo "== cold restore: $N scans, $got bytes in $(secs "$g0" "$g1")s ($(awk -v b="$got" -v s="$(secs "$g0" "$g1")" 'BEGIN { printf "%.1f", s > 0 ? b / 1e6 / s : 0 }') MB/s)"
+echo "== cold restore: $N scans, $got bytes in $(secs "$g0" "$g1")s ($(awk -v b="$got" -v s="$(secs "$g0" "$g1")" 'BEGIN { printf "%.1f", (s > 0 ? b / 1e6 / s : 0) }') MB/s)"
 
 # Snapshot restore of the same scans; one archived after the snapshot is skipped.
 s0=$(now) insnap=0

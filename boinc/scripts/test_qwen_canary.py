@@ -30,7 +30,7 @@ POLICY_SPEC.loader.exec_module(POLICY)
 
 class PlanPolicyRefresh(unittest.TestCase):
     def setUp(self):
-        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-policy-", dir=ROOT)
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-policy-")
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
         self.source = ROOT / "boinc/project/plan_class_spec.xml"
@@ -937,7 +937,7 @@ foreach ([["batch"=>8,"rsc_disk_bound"=>19327352832], ["batch"=>8], ["rsc_disk_b
 
 class SchedulerRefresh(unittest.TestCase):
     def setUp(self):
-        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-scheduler-", dir=ROOT)
+        self.folder = tempfile.TemporaryDirectory(prefix=".qwen-scheduler-")
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
         self.source = self.root / "image-cgi"
@@ -1009,7 +1009,7 @@ class CanaryPreferences(unittest.TestCase):
     def test_operator_db_context_can_stay_off_the_shared_project(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         plans = ROOT / "boinc/project/plan_class_spec.xml"
-        with tempfile.TemporaryDirectory(prefix=".qwen-db-context-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-db-context-") as folder:
             shared = Path(folder, "shared")
             private = Path(folder, "private")
             shared.mkdir()
@@ -1055,7 +1055,7 @@ class CanaryPreferences(unittest.TestCase):
     def test_operator_cohort_has_one_exact_workunit_stop_and_durable_preview(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         plans = ROOT / "boinc/project/plan_class_spec.xml"
-        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-") as folder:
             result = subprocess.run(
                 ["php", "-d", "zend.assertions=1", "-d", "assert.exception=1", "-r", r"""
 require $argv[1];
@@ -1210,7 +1210,7 @@ assert($refused);
     def test_amd_ordinary_canary_is_explicit_and_keeps_the_staged_default(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         plans = ROOT / "boinc/project/plan_class_spec.xml"
-        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-") as folder:
             result = subprocess.run(
                 ["php", "-d", "zend.assertions=1", "-d", "assert.exception=1", "-r", r"""
 require $argv[1];
@@ -1311,7 +1311,7 @@ echo "ok";
     def test_tiebreaker_admits_only_the_unsent_replica_of_an_inconclusive_quorum(self):
         helper = ROOT / "boinc/scripts/native-qwen-cohort.php"
         plans = ROOT / "boinc/project/plan_class_spec.xml"
-        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-cohort-") as folder:
             result = subprocess.run(
                 ["php", "-d", "zend.assertions=1", "-d", "assert.exception=1", "-r", r"""
 require $argv[1];
@@ -1429,7 +1429,7 @@ foreach ($after->plan_class as $node) {
         workflow = (ROOT / ".github/workflows/boinc-quality-native.yml").read_text()
         append = next(line.strip() for line in workflow.splitlines()
                       if "[IO.File]::AppendAllText" in line)
-        with tempfile.TemporaryDirectory(prefix=".qwen-sha-test-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-sha-test-") as folder:
             root = Path(folder)
             literal = str(root).replace("'", "''")
             script = f"$out='{literal}'; $hash='{'a' * 64}'; $name='msvcp140.dll';\n{append}"
@@ -1445,7 +1445,7 @@ foreach ($after->plan_class as $node) {
         enumeration = "$crt = " + workflow.split("          $crt = ", 1)[1].split(
             "          foreach ($required", 1
         )[0]
-        with tempfile.TemporaryDirectory(prefix=".qwen-crt-test-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-crt-test-") as folder:
             root = Path(folder)
             crt = root / "x64/Microsoft.VC143.CRT"
             crt.mkdir(parents=True)
@@ -1475,7 +1475,7 @@ foreach ($after->plan_class as $node) {
 
     @unittest.skipUnless(shutil.which("php"), "PHP unavailable")
     def test_project_participation_ignores_legacy_flags_and_preserves_stock(self):
-        with tempfile.TemporaryDirectory(prefix=".qwen-canary-test-", dir=ROOT) as folder:
+        with tempfile.TemporaryDirectory(prefix=".qwen-canary-test-") as folder:
             folder = Path(folder)
             shutil.copyfile(
                 ROOT / "boinc/project/html/project/project_specific_prefs.inc",

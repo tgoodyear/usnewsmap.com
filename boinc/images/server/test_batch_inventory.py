@@ -2,8 +2,8 @@ import importlib.util
 import json
 import os
 import subprocess
+import tempfile
 import unittest
-import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,8 +15,7 @@ SPEC.loader.exec_module(inventory)
 
 class InventoryTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(__file__).parent / (".inventory-test-" + uuid.uuid4().hex)
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="inventory-test-"))
         self.results = self.root / "results"
         self.results.mkdir()
         self.job = "a" * 64

@@ -9,8 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import shlex
-import tempfile
 import sys
+import tempfile
 import time
 import threading
 import types
@@ -68,8 +68,7 @@ class ResultsTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("flock"), "real util-linux flock requires Linux")
     def test_real_bounded_admission_busy_then_free_timeout_and_collect_failure(self):
-        root = HERE / (".results-admission-" + uuid.uuid4().hex)
-        root.mkdir()
+        root = Path(tempfile.mkdtemp(prefix="results-admission-"))
         self.addCleanup(shutil.rmtree, root)
         lock_path, ran = root / "step.lock", root / "collected"
         actual_run = subprocess.run
@@ -213,7 +212,7 @@ class ResultsTest(unittest.TestCase):
         self.assertFalse(any(part == "pct" for call in (load, cleanup) for part in call))
 
     def test_ctid_flag_accepts_local_and_rejects_junk(self):
-        with tempfile.TemporaryDirectory(dir=HERE) as folder, \
+        with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(results, "run", return_value={}) as run:
             results.main(["--campaign", "test", "--engine-image", "sha256:" + "a" * 64, "--ctid", "local",
                           "--lock", str(Path(folder) / "lock")])
@@ -254,7 +253,7 @@ class ResultsTest(unittest.TestCase):
         args.locked_compute_secs = 20
         args.locked_timeout_secs = 150
         args.collector = "/project/ops/qwen-feed/new/usnm-boinc"
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         args.lock = Path(directory.name) / "host.lock"
         args.host_lock_wait_secs = 0
@@ -383,7 +382,7 @@ class ResultsTest(unittest.TestCase):
                     results.main(argv)
 
     def root_lock(self, name):
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         return Path(directory.name) / name
 
@@ -572,7 +571,7 @@ class NativeCampaignsTest(unittest.TestCase):
     ENGINE = "sha256:" + "a" * 64
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
 
@@ -652,8 +651,7 @@ class NativeCampaignsTest(unittest.TestCase):
 
 class PullTest(unittest.TestCase):
     def setUp(self):
-        self.root = HERE / (".results-test-" + uuid.uuid4().hex)
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="results-test-"))
         self.addCleanup(shutil.rmtree, self.root)
         self.bin = self.root / "bin"
         self.bin.mkdir()

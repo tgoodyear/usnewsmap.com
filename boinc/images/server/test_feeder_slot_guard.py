@@ -196,8 +196,8 @@ class ProcessIdentity(unittest.TestCase):
 
 class SnapshotFile(unittest.TestCase):
     def test_owner_permissions_and_symlinks_are_checked(self):
-        path = Path.cwd() / f".feeder-guard-owner-{os.getpid()}"
-        link = Path.cwd() / f".feeder-guard-owner-link-{os.getpid()}"
+        path = Path(tempfile.gettempdir()) / f".feeder-guard-owner-{os.getpid()}"
+        link = Path(tempfile.gettempdir()) / f".feeder-guard-owner-link-{os.getpid()}"
         with path.open("xb") as stream:
             self.addCleanup(path.unlink, missing_ok=True)
             stream.write(b"fixture")

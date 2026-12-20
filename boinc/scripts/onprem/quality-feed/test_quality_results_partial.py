@@ -39,7 +39,7 @@ class PartialTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"CTID": "101"})
         env.start()
         self.addCleanup(env.stop)
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.snapshot = "a" * 32

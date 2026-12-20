@@ -13,9 +13,9 @@ SPEC.loader.exec_module(code)
 
 class RefreshProjectCode(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.project, self.source, self.templates = [self.root / n for n in ("project", "image", "templates")]
         self.templates.mkdir()
         for rel in ("bin/create_work", "cgi-bin/cgi", "py/Boinc/db_base.py", "html/inc/boinc_db.inc"):

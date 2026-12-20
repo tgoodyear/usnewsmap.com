@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 STUDY = ROOT / "docs/reports/2026-11-gpu-studies/scripts"
-WORK = ROOT / f".gpu-study-endpoints-tests-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-endpoints-tests-{os.getpid()}"
 IMAGE = b"synthetic image bytes\n"
 
 
@@ -201,7 +202,7 @@ class GPUStudyEndpointTests(unittest.TestCase):
         source = re.sub(
             "|".join(map(re.escape, replacements)), lambda match: replacements[match.group()], source
         )
-        self.assertNotIn("/tmp/", source)
+        self.assertNotIn("/tmp/", source.replace(str(case), ""))
         script.write_text(source, encoding="utf-8")
         env = self.env.copy()
         env.update(

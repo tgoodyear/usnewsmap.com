@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import tempfile
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,8 +33,7 @@ def manifest(kind="container"):
 
 class OnpremTests(unittest.TestCase):
     def setUp(self):
-        self.directory = pipeline.ROOT / "target" / ("onprem-test-" + uuid.uuid4().hex)
-        self.directory.mkdir(parents=True)
+        self.directory = Path(tempfile.mkdtemp(prefix="onprem-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.directory)
         self.acceptance = self.directory / "client.json"
         self.acceptance.write_text(json.dumps({"client": {"mode": "existing"}}))

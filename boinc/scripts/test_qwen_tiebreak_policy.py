@@ -4,13 +4,13 @@ import copy
 import importlib.util
 import io
 import json
+import tempfile
 from pathlib import Path
 import shutil
 import sys
 import types
 import unittest
 from unittest import mock
-import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("tiebreak_policy", ROOT / "boinc/scripts/qwen-tiebreak-policy.py")
@@ -96,8 +96,7 @@ class Select(unittest.TestCase):
 
 class Policy(unittest.TestCase):
     def setUp(self):
-        self.dir = ROOT / (".local-tiebreak-tests-" + uuid.uuid4().hex)
-        self.dir.mkdir()
+        self.dir = Path(tempfile.mkdtemp(prefix="local-tiebreak-tests-"))
         self.addCleanup(shutil.rmtree, self.dir)
 
     def args(self, flags=(), path=None):
@@ -218,7 +217,7 @@ class FakeDB:
 
 class Settle(unittest.TestCase):
     def setUp(self):
-        self.dir = ROOT / (".local-tiebreak-tests-" + uuid.uuid4().hex)
+        self.dir = Path(tempfile.mkdtemp(prefix="local-tiebreak-tests-"))
         self.addCleanup(shutil.rmtree, self.dir)
         units = self.dir / "qwen/campaign/units"
         units.mkdir(parents=True)
