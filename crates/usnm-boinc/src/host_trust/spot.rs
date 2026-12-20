@@ -829,6 +829,7 @@ pub(super) mod tests {
                 psm: 3,
                 dpi: 300,
                 timeout_secs: 600,
+                column_cut: false,
             },
         };
         assert!(plan_job(&id, &deu_job, 1, &coexisting).is_err());
@@ -870,6 +871,7 @@ pub(super) mod tests {
                 psm: 3,
                 dpi: 300,
                 timeout_secs: 600,
+                column_cut: false,
             },
         };
         job.id = job.identity().unwrap();

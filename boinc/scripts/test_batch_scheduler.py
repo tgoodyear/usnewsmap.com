@@ -7569,6 +7569,53 @@ class QueueTransportTests(unittest.TestCase):
                 for call in step.call_args_list:
                     self.assertEqual(call.kwargs.get("HANDOFF_TIMEOUT_SECS"), "3600" if deadline else None)
 
+    def test_export_passes_the_plans_column_cut(self):
+        # column_cut goes to every export execution as HANDOFF_COLUMN_CUT=1; a plan without it
+        # sends nothing, and its jobs read the page whole.
+        pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": batch_name, "pushed_to": "onprem",
+                  "scan_base": f"keep/{batch_name}/sn1/1890-05-03/1/{n}",
+                  "scan": f"/tank/ocr/scans/keep/{batch_name}/sn1/1890-05-03/1/{n}.jp2"}
+                 for n, batch_name in ((1, "dlc_aaa"), (2, "dlc_bbb"))]
+        for cut in (True, False):
+            with self.subTest(cut=cut):
+                cfg = queue_config()
+                cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+                cfg["scans_root"] = "/tank/ocr/scans"
+                if cut:
+                    cfg.update(column_cut=True, claim_languages=["eng"])
+                t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+                with patch.object(t, "push_pages"), patch.object(t, "step") as step:
+                    t.export(pages, [])
+                self.assertEqual(step.call_count, 2)
+                for call in step.call_args_list:
+                    self.assertEqual(call.kwargs.get("HANDOFF_COLUMN_CUT"), "1" if cut else None)
+
+    def test_column_cut_is_allocation_and_true_only(self):
+        path = Path(tempfile.mkdtemp()) / "plan.json"
+        self.addCleanup(shutil.rmtree, path.parent)
+
+        def load(value):
+            path.write_text(json.dumps(value))
+            return batch.load_config(path)
+
+        plain = {**queue_config(), "claim_languages": ["eng"]}
+        del plain["pages"]
+        cut = {**plain, "column_cut": True}
+        self.assertTrue(load(cut)["column_cut"])
+        self.assertNotIn("column_cut", load(plain))
+        # A plan that turns it on is a different allocation; one without it keeps its digest.
+        self.assertNotEqual(batch.digest(plain), batch.digest(cut))
+        self.assertEqual(batch.digest(plain), batch.digest(dict(plain)))
+        explicit = config()
+        explicit["column_cut"] = True
+        self.assertTrue(load(explicit)["column_cut"])
+        for bad in ({**plain, "column_cut": False}, {**plain, "column_cut": 1},
+                    {**plain, "column_cut": "true"},
+                    {k: v for k, v in cut.items() if k != "claim_languages"}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    load(bad)
+
     def test_deadline_retry_reads_the_record_only_when_it_exists(self):
         cfg = queue_config()
         t = batch.Transport(cfg, Path("."))

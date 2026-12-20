@@ -790,6 +790,11 @@ pub struct ExportOptions {
     /// the English model on the words that are Latin, under profile `chr_phoenix+eng` and rule
     /// `line-merge-v2`. Without it the line job is the one of #1621, `chr_phoenix` alone.
     pub line_words: bool,
+    /// Every job reads its page in column strips cut at the gutters (#2467, the job's
+    /// `engine.column_cut`). Tesseract page jobs only: not with `line_read`, and a page whose
+    /// language routes to another engine fails the export. A page this plan journaled already
+    /// keeps the job it was exported with.
+    pub column_cut: bool,
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
 /// A page named twice, a line of another shape or an invalid batch name is refused.
@@ -874,6 +879,10 @@ pub async fn export(
     ensure!(
         opts.line_boxes.is_none() || opts.line_read.is_some(),
         "the line finder's boxes are for a line read"
+    );
+    ensure!(
+        !opts.column_cut || opts.line_read.is_none(),
+        "the column cut is for page jobs, not a line read"
     );
     let _lock = Lock::take(&opts.root)?;
     // A page this plan journaled already keeps the deadline it was exported with, so a resumed
@@ -1166,6 +1175,7 @@ pub async fn export(
                 },
                 dpi: 300,
                 timeout_secs,
+                column_cut: opts.column_cut,
             },
             lines: line_read.as_ref().map(|(read, ..)| read.clone()),
         };

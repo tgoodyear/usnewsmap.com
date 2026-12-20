@@ -2175,6 +2175,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                                ({"HANDOFF_PAGES": mixed}, "no " + boxes),
                                ({"HANDOFF_LINE_WORDS": "yes"}, "HANDOFF_LINE_WORDS is 1"),
                                ({"HANDOFF_TIMEOUT_SECS": "0"}, "1 to 3600 seconds"),
+                               ({"HANDOFF_COLUMN_CUT": "1"}, "not HANDOFF_LINE_READ"),
                                ({"HANDOFF_LINE_READ": "", "HANDOFF_LOCAL_SCANS": ""}, "goes with HANDOFF_LINE_READ")):
             with self.subTest(extra=extra):
                 if os.path.exists(self.log):
@@ -2289,6 +2290,36 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 r = self.handoff("export", **common, HANDOFF_TIMEOUT_SECS=bad)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn("1 to 3600 seconds", r.stderr)
+                self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+
+    def test_handoff_export_passes_a_plans_column_cut(self):
+        # A plan's column_cut (#2467) reaches every export run of queue-fed pages as
+        # --column-cut; without it, export reads pages whole as before.
+        self.stub(self.COPY_STUB)
+        pages = ["sn1/1890-05-03/ed-1/seq-1", "sn2/1890-05-03/ed-1/seq-1"]
+        common = dict(HANDOFF_MANIFEST="pages-v1/manifest.parquet", HANDOFF_PAGES=",".join(pages),
+                      HANDOFF_BATCHES="dlc_aaa,dlc_bbb",
+                      HANDOFF_SCANS="keep/dlc_aaa/sn1/1890-05-03/1/1.jp2,keep/dlc_bbb/sn2/1890-05-03/1/1.jp2",
+                      HANDOFF_PLAN="queue-feed", ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_CLAIMS="1")
+        for extra, runs in (({}, 2), ({"EXPORT_TOGETHER": "1"}, 1)):
+            for cut in ("1", None):
+                with self.subTest(extra=extra, cut=cut):
+                    if os.path.exists(self.log):
+                        os.unlink(self.log)
+                    flag = {"HANDOFF_COLUMN_CUT": cut} if cut else {}
+                    r = self.handoff("export", **common, **extra, **flag)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    exports = [c for c in self.calls() if c.startswith("export ")]
+                    self.assertEqual(len(exports), runs, exports)
+                    for export in exports:
+                        self.assertEqual(" --column-cut" in export, bool(cut), export)
+        for bad in ("0", "yes", "true"):
+            with self.subTest(bad=bad):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                r = self.handoff("export", **common, HANDOFF_COLUMN_CUT=bad)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("HANDOFF_COLUMN_CUT is 1 or unset", r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
     def test_handoff_export_together_runs_one_export_for_all_batches(self):

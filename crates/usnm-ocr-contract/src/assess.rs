@@ -345,6 +345,7 @@ mod tests {
             psm: 3,
             dpi: 300,
             timeout_secs: 1200,
+            column_cut: false,
         }
     }
     fn run(format: Format, outcome: Outcome, text: &str) -> Run {

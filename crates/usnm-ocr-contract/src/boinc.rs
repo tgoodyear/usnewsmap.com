@@ -110,6 +110,15 @@ pub struct Engine {
     pub psm: u8,
     pub dpi: u16,
     pub timeout_secs: u32,
+    /// Cut the page into column strips at its gutters and read each strip (#2467, the worker's
+    /// `--column-cut`). Tesseract page jobs only. Off is not written, so a job without it
+    /// serializes and hashes as before; a worker built before the field refuses a job with it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub column_cut: bool,
+}
+
+fn is_false(on: &bool) -> bool {
+    !*on
 }
 
 /// One line of a line job: an id unique in the job and its box `[x0, y0, x1, y1]` in pixels
@@ -342,6 +351,12 @@ impl Job {
         );
         let tag = self.engine_tag()?;
         ensure!(tag.pinned(), "unpinned engine");
+        ensure!(
+            !self.engine.column_cut
+                || (self.engine.kind == crate::routing::EngineKind::Tesseract
+                    && self.lines.is_none()),
+            "the column cut is for Tesseract page jobs only"
+        );
         match &self.lines {
             None => ensure!(
                 self.engine.psm == 3 && self.engine.dpi == 300,
@@ -546,8 +561,9 @@ pub mod bundle {
                     page.job.engine.image == first.engine.image
                         && page.job.engine.version == first.engine.version
                         && page.job.engine.timeout_secs == first.engine.timeout_secs
+                        && page.job.engine.column_cut == first.engine.column_cut
                         && page.job.message.reason == first.message.reason,
-                    "a bundle's pages share one image, engine version, deadline and queue"
+                    "a bundle's pages share one image, engine version, deadline, column cut and queue"
                 );
                 ensure!(
                     page.offset == offset,
@@ -947,6 +963,97 @@ mod routing_tests {
         job.message.language = "eng".into();
         job.id = job.identity().unwrap();
         assert!(job.validate().is_err());
+    }
+}
+
+#[cfg(all(test, feature = "pipeline"))]
+mod column_cut_tests {
+    use super::*;
+    use crate::routing::EngineKind;
+
+    const LEGACY: &str = include_str!("fixtures/boinc-tesseract.json");
+    const LEGACY_ID: &str = "05a1b237ca490126d365648bed704bd0e04c72979922ef98d86514e9b79de777";
+
+    fn cut() -> Job {
+        let mut job: Job = serde_json::from_str(LEGACY.trim_end()).unwrap();
+        job.engine.column_cut = true;
+        job.id = job.identity().unwrap();
+        job
+    }
+
+    #[test]
+    fn off_is_not_written_and_hashes_as_before() {
+        let job: Job = serde_json::from_str(LEGACY.trim_end()).unwrap();
+        assert!(!job.engine.column_cut);
+        let wire = serde_json::to_string(&job).unwrap();
+        assert_eq!(wire, LEGACY.trim_end());
+        assert!(!wire.contains("column_cut"));
+        assert_eq!(job.identity().unwrap(), LEGACY_ID);
+    }
+
+    #[test]
+    fn on_round_trips_and_is_a_new_job() {
+        let job = cut();
+        job.validate().unwrap();
+        assert_ne!(job.id, LEGACY_ID);
+        let wire = serde_json::to_string(&job).unwrap();
+        assert!(wire.contains("\"column_cut\":true"));
+        let back: Job = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, job);
+        assert_eq!(back.identity().unwrap(), job.id);
+        // Written out as false, it reads as off.
+        let mut value = serde_json::to_value(&job).unwrap();
+        value["engine"]["column_cut"] = false.into();
+        let off: Job = serde_json::from_value(value).unwrap();
+        assert!(!off.engine.column_cut);
+        assert_eq!(off.identity().unwrap(), LEGACY_ID);
+    }
+
+    #[test]
+    fn only_tesseract_page_jobs_take_it() {
+        let mut ndlocr = cut();
+        ndlocr.message.language = "jpn".into();
+        ndlocr.engine.kind = EngineKind::NdlocrLite;
+        ndlocr.engine.version = "1.0.0".into();
+        ndlocr.engine.profile = "default".into();
+        ndlocr.id = ndlocr.identity().unwrap();
+        let err = ndlocr.validate().unwrap_err().to_string();
+        assert!(err.contains("column cut"), "{err}");
+        ndlocr.engine.column_cut = false;
+        ndlocr.id = ndlocr.identity().unwrap();
+        ndlocr.validate().unwrap();
+
+        let mut lines = cut();
+        lines.v = LINES_VERSION;
+        lines.engine.profile = "chr_phoenix".into();
+        lines.engine.psm = LINE_PSM;
+        lines.lines = Some(LineRead {
+            language: "chr".into(),
+            psm: LINE_PSM,
+            lines: vec![LineBox {
+                id: "b0l0".into(),
+                rect: [10, 20, 900, 50],
+            }],
+        });
+        lines.id = lines.identity().unwrap();
+        let err = lines.validate().unwrap_err().to_string();
+        assert!(err.contains("column cut"), "{err}");
+    }
+
+    #[test]
+    fn a_bundle_does_not_mix_cut_and_whole_pages() {
+        let page = |n: u8, on: bool| {
+            let mut job: Job = serde_json::from_str(LEGACY.trim_end()).unwrap();
+            job.message.page = format!("sn12345678/1900-01-01/ed-1/seq-{}", n + 1);
+            job.engine.column_cut = on;
+            job.id = job.identity().unwrap();
+            job
+        };
+        assert!(bundle::Bundle::new(vec![page(1, true), page(2, false)]).is_err());
+        bundle::Bundle::new(vec![page(1, true), page(2, true)])
+            .unwrap()
+            .validate()
+            .unwrap();
     }
 }
 

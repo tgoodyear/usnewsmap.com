@@ -203,7 +203,7 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
-    "page_deadline_secs", "scan_stage",
+    "page_deadline_secs", "scan_stage", "column_cut",
 }
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
 # `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
@@ -624,6 +624,14 @@ def load_config(path):
                 "scan_stage requires a queue plan and an absolute directory")
     if "gold_onboarding" in config:
         _validate_gold_onboarding(config["gold_onboarding"])
+    if "column_cut" in config:
+        # Every page job reads its page in column strips cut at its gutters (#2467), passed to
+        # export as HANDOFF_COLUMN_CUT. Allocation: it changes what the plan reads. Only `true`
+        # (leave the key out for off), and a queue-fed plan names its languages, since a page
+        # routed to another engine than Tesseract fails the export.
+        require(config["column_cut"] is True, "column_cut is true or left out")
+        require(not queue or "claim_languages" in config,
+                "a queue-fed column_cut plan names its claim_languages")
     _validate_native_plan(config)
     _validate_native_spot(config)
     _validate_container_spot(config)
@@ -2290,6 +2298,8 @@ class Transport:
                 variables["HANDOFF_DEADLINE_RETRIES"] = ",".join(retried)
             if "page_deadline_secs" in self.config:
                 variables["HANDOFF_TIMEOUT_SECS"] = str(self.config["page_deadline_secs"])
+            if self.config.get("column_cut"):
+                variables["HANDOFF_COLUMN_CUT"] = "1"
             self.step("handoff", "export", **variables)
         return truncated_pages
 

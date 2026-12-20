@@ -95,18 +95,31 @@ pub(crate) fn check_complete(image: &[u8]) -> anyhow::Result<()> {
     }
 }
 
-/// The image's Tesseract, set up for `spec` (one thread, the page deadline).
+/// The image's Tesseract, set up for `spec` (one thread, the page deadline, and the column cut
+/// when the job asks for it, #2467).
 pub(crate) async fn tesseract(
     spec: &usnm_ocr_contract::boinc::Engine,
 ) -> anyhow::Result<Tesseract> {
-    Tesseract::detect(TesseractOptions {
-        runner: Runner::Host(engine_program()),
+    tesseract_at(spec, engine_program()).await
+}
+
+async fn tesseract_at(
+    spec: &usnm_ocr_contract::boinc::Engine,
+    program: std::path::PathBuf,
+) -> anyhow::Result<Tesseract> {
+    ensure!(
+        !spec.column_cut || spec.kind == engine::EngineKind::Tesseract,
+        "the column cut is for Tesseract jobs only"
+    );
+    Ok(Tesseract::detect(TesseractOptions {
+        runner: Runner::Host(program),
         psm: spec.psm,
         dpi: spec.dpi.into(),
         threads: 1,
         timeout: read_timeout(spec.timeout_secs),
     })
-    .await
+    .await?
+    .with_column_cut(spec.column_cut))
 }
 
 /// What runs the engine: `tesseract`, found on `PATH`, which is the container's engine and, on
@@ -229,4 +242,48 @@ pub fn check_models(spec: &usnm_ocr_contract::boinc::Engine) -> anyhow::Result<(
         "profile digest mismatch"
     );
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use usnm_ocr_contract::{boinc, routing::EngineKind};
+
+    fn spec(column_cut: bool) -> boinc::Engine {
+        boinc::Engine {
+            kind: EngineKind::Tesseract,
+            image: format!("sha256:{}", "a".repeat(64)),
+            version: "5.5.0".into(),
+            profile: "eng".into(),
+            models: "sha256:0123456789ab".into(),
+            psm: 3,
+            dpi: 300,
+            timeout_secs: 600,
+            column_cut,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_job_turns_the_column_cut_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tesseract");
+        usnm_test_support::write_executable(
+            &program,
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'tesseract 5.5.0' ;;\n\
+             --list-langs) printf 'List of available languages (1):\\neng\\n' ;;\nesac\n",
+        )
+        .unwrap();
+        for on in [false, true] {
+            let t = tesseract_at(&spec(on), program.clone()).await.unwrap();
+            assert_eq!(
+                t.execution_config().get("column_cut"),
+                on.then_some(&serde_json::Value::Bool(true)),
+                "{on}"
+            );
+        }
+        let mut other = spec(true);
+        other.kind = EngineKind::NdlocrLite;
+        let err = tesseract_at(&other, program).await.unwrap_err().to_string();
+        assert!(err.contains("column cut"), "{err}");
+    }
 }

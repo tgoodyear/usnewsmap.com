@@ -62,6 +62,7 @@ impl Fixture {
                 psm: 3,
                 dpi: 300,
                 timeout_secs: 60,
+                column_cut: false,
             },
         };
         job.id = job.identity().unwrap();

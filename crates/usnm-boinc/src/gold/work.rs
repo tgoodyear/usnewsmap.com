@@ -112,6 +112,7 @@ pub async fn run(work: &Path) -> anyhow::Result<()> {
             psm: job.engine.psm,
             dpi: job.engine.dpi,
             timeout_secs: job.engine.timeout_secs,
+            column_cut: false,
         })?;
     }
     let bytes = serde_json::to_vec_pretty(&report)?;

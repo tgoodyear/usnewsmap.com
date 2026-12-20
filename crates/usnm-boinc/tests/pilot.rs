@@ -166,6 +166,7 @@ impl Fixture {
             loc_alto: None,
             line_boxes: None,
             line_words: false,
+            column_cut: false,
         };
         Self {
             tmp,
@@ -489,6 +490,33 @@ async fn round_trip_through_native_ocr_sync_and_duplicate_import() {
         ledger::IMPORTED
     );
 }
+#[tokio::test]
+async fn a_column_cut_plan_sets_the_cut_on_every_job() {
+    let whole = Fixture::new("eng").await;
+    let whole_id = whole.export().await;
+    assert!(
+        !usnm_boinc::load(&whole.options.root, &whole_id)
+            .unwrap()
+            .job
+            .engine
+            .column_cut
+    );
+    let mut fx = Fixture::new("eng").await;
+    fx.options.column_cut = true;
+    let id = fx.export().await;
+    assert_ne!(id, whole_id);
+    let r = usnm_boinc::load(&fx.options.root, &id).unwrap();
+    assert!(r.job.engine.column_cut);
+    let request: usnm_ocr_contract::boinc::Job = serde_json::from_slice(
+        &std::fs::read(fx.options.root.join("jobs").join(&id).join("request.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(request.engine.column_cut);
+    assert_eq!(fx.export().await, id);
+    let files = fx.result(&id);
+    fx.import(&id, &files).await.unwrap();
+}
+
 /// The text `import` published for the job, from its `ocr-out` part.
 async fn imported_text(fx: &Fixture) -> String {
     let parts = fx.stores.out.list("pages").await.unwrap();
