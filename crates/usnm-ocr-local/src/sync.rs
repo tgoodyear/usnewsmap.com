@@ -1235,6 +1235,9 @@ async fn import(
                         reason: row.loc_text.clone(),
                         ours,
                         loc: Scores::default(),
+                        // A column-cut re-read (#2122) carries the pinned
+                        // list's sha256 in the ALTO the controller published.
+                        column_cut_reread: crate::pages::column_cut_reread(&alto_bytes),
                     },
                     dest,
                 ));

@@ -380,6 +380,12 @@ pub struct Record {
     /// and absent when the server sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_exit_status: Option<i32>,
+    /// For a column-cut job of a page on the plan's pinned re-read list (#2122): the list's
+    /// sha256. `import` publishes it in the ALTO as the `usnm_column_cut_reread` note, which
+    /// `ocr-sync` stores on the page's row, and the release serves the marked read over the
+    /// page's other reads. Set when the job is exported and never changed; a retry keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread: Option<String>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -802,6 +808,48 @@ pub struct ExportOptions {
     /// language routes to another engine fails the export. A page this plan journaled already
     /// keeps the job it was exported with.
     pub column_cut: bool,
+    /// With `column_cut`: the selected pages on the plan's pinned re-read list (#2122), as a
+    /// file of canonical page keys like `pages`, each one among them, and the list's sha256.
+    /// The scheduler checks the whole list against the sha256 it pins; the export takes the
+    /// pages it is given and records the sha256. A new job for one of these pages carries the
+    /// sha256 in [`Record::reread`]; a journaled job keeps what it was exported with.
+    pub reread_pages: Option<(PathBuf, String)>,
+}
+/// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
+/// twice, at least one, each one among `selected`, and a sha256 of 64 lowercase hex digits.
+pub fn read_reread_pages(
+    path: &Path,
+    sha256: &str,
+    selected: &BTreeSet<String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    ensure!(
+        boinc::is_sha256(sha256),
+        "the re-read list's sha256 must be 64 lowercase hex digits"
+    );
+    let mut pages = BTreeSet::new();
+    for line in String::from_utf8(read(path, 64 * 1024)?)?.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key: PageKey = line
+            .parse()
+            .with_context(|| format!("the re-read pages hold `{line}`, not a page key"))?;
+        ensure!(
+            key.to_string() == line,
+            "the re-read pages hold `{line}`, not a canonical page key"
+        );
+        ensure!(
+            selected.contains(line),
+            "the re-read pages name {line}, which --pages does not select"
+        );
+        ensure!(
+            pages.insert(line.to_owned()),
+            "the re-read pages name {line} twice"
+        );
+    }
+    ensure!(!pages.is_empty(), "the re-read pages are empty");
+    Ok(pages)
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
 /// A page named twice, a line of another shape or an invalid batch name is refused.
@@ -891,6 +939,10 @@ pub async fn export(
         !opts.column_cut || opts.line_read.is_none(),
         "the column cut is for page jobs, not a line read"
     );
+    ensure!(
+        opts.reread_pages.is_none() || opts.column_cut,
+        "a re-read list is for a column-cut plan"
+    );
     let _lock = Lock::take(&opts.root)?;
     // A page this plan journaled already keeps the deadline it was exported with, so a resumed
     // export builds the same job, whatever --timeout-secs is now (#1159). A page journaled
@@ -946,6 +998,13 @@ pub async fn export(
             }
         );
     }
+    let reread = opts
+        .reread_pages
+        .as_ref()
+        .map(|(path, sha256)| {
+            read_reread_pages(path, sha256, &selected).map(|pages| (pages, sha256.clone()))
+        })
+        .transpose()?;
     if let Some(batches) = &page_batches {
         ensure!(
             batches.len() == selected.len() && selected.iter().all(|s| batches.contains_key(s)),
@@ -1000,6 +1059,9 @@ pub async fn export(
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
     let mut records = Vec::new();
     for (page, row) in chosen {
+        let listed = reread
+            .as_ref()
+            .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
         let retry = retried.get(&page);
         let timeout_secs = retry
             .map(|(_, timeout_secs, _)| *timeout_secs)
@@ -1238,6 +1300,9 @@ pub async fn export(
                 &job_dir.join("request.json"),
                 &serde_json::to_vec_pretty(&job)?,
             )?;
+            // A listed page read with the cut is a re-read; a page this plan journaled already
+            // keeps its record, marked or not, and a page read whole is never marked.
+            let reread = listed.filter(|_| job.engine.column_cut);
             let record = Record {
                 job,
                 plan: opts.plan.clone(),
@@ -1253,6 +1318,7 @@ pub async fn export(
                 origin: None,
                 engine_failure: None,
                 result_exit_status: None,
+                reread,
             };
             save(&opts.root, &record)?;
             record
@@ -1543,6 +1609,14 @@ pub async fn import(
 /// controller-side retry (#1938), the page it re-reads, the build it replaces and why, so a
 /// rebuild counts re-reads. Checked as published.
 pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
+    // The column-cut re-read note (#2122) is the controller's alone: the release serves a
+    // marked read over the page's other reads, so a worker's ALTO that names it is refused.
+    ensure!(
+        !alto
+            .windows(usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.len())
+            .any(|w| w == usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.as_bytes()),
+        "the worker's ALTO carries the controller's column-cut re-read note"
+    );
     let alto = engine::set_alto_source(
         std::str::from_utf8(alto)?,
         &record.job.scan.url,
@@ -1565,6 +1639,13 @@ pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
     }
     if let Some(family) = origin.and_then(|o| o.platform_family.as_deref()) {
         notes.push((retry::ALTO_PLATFORM_FAMILY, family));
+    }
+    if let Some(list) = record.reread.as_deref() {
+        ensure!(
+            boinc::is_sha256(list) && record.job.engine.column_cut,
+            "job {job_id} is marked as a column-cut re-read but is not a column-cut job with a list sha256"
+        );
+        notes.push((usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE, list));
     }
     let alto = retry::splice_notes(&alto, &notes)?;
     checks::check_alto(alto.as_bytes()).map_err(|r| anyhow::anyhow!("{}", r.code()))?;

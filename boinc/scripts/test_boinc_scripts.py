@@ -2322,6 +2322,61 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertIn("HANDOFF_COLUMN_CUT is 1 or unset", r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
+    def test_handoff_export_passes_each_runs_re_read_pages(self):
+        # A plan's re-read pages (#2122) reach each export run that takes them, with the list's
+        # sha256; a run with none of them gets neither flag. They need the cut, a sha256 and
+        # pages HANDOFF_PAGES names.
+        show = ('for ((i = 1; i <= $#; i++)); do [ "${!i}" = --reread-pages ] && j=$((i + 1)) && '
+                'sed "s/^/reread: /" "${!j}" >> "$STUB_LOG"; done')
+        self.stub(self.COPY_STUB + "\n" + show)
+        pages = ["sn1/1890-05-03/ed-1/seq-1", "sn2/1890-05-03/ed-1/seq-1", "sn1/1890-05-03/ed-1/seq-2"]
+        sha = "c" * 64
+        common = dict(HANDOFF_MANIFEST="pages-v1/manifest.parquet", HANDOFF_PAGES=",".join(pages),
+                      HANDOFF_BATCHES="dlc_aaa,dlc_bbb,dlc_aaa",
+                      HANDOFF_SCANS="keep/dlc_aaa/a.jp2,keep/dlc_bbb/b.jp2,keep/dlc_aaa/c.jp2",
+                      HANDOFF_PLAN="queue-feed", ENGINE_IMAGE="sha256:" + "a" * 64, HANDOFF_CLAIMS="1",
+                      HANDOFF_COLUMN_CUT="1")
+        for extra, runs in (({}, 2), ({"EXPORT_TOGETHER": "1"}, 1)):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                r = self.handoff("export", **common, **extra, HANDOFF_REREAD_PAGES=pages[2],
+                                 HANDOFF_REREAD_LIST_SHA256=sha)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                exports = [c for c in self.calls() if c.startswith("export ")]
+                self.assertEqual(len(exports), runs, exports)
+                marked = [e for e in exports if " --reread-pages " in e]
+                self.assertEqual(len(marked), 1, exports)
+                self.assertIn(f"--reread-list-sha256 {sha}", marked[0])
+                self.assertEqual([c for c in self.calls() if c.startswith("reread: ")],
+                                 [f"reread: {pages[2]}"])
+                if runs == 2:
+                    unmarked = [e for e in exports if " --reread-pages " not in e]
+                    self.assertNotIn("--reread-list-sha256", unmarked[0])
+        refused = (
+            (dict(HANDOFF_COLUMN_CUT=""), "goes with HANDOFF_COLUMN_CUT=1"),
+            (dict(HANDOFF_REREAD_LIST_SHA256="C" * 64), "64 lowercase hex digits"),
+            (dict(HANDOFF_REREAD_LIST_SHA256=""), "64 lowercase hex digits"),
+            (dict(HANDOFF_REREAD_PAGES="sn9/1890-05-03/ed-1/seq-1"), "which HANDOFF_PAGES does not"),
+        )
+        for change, error in refused:
+            with self.subTest(change=change):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                env = {**common, "HANDOFF_REREAD_PAGES": pages[0], "HANDOFF_REREAD_LIST_SHA256": sha, **change}
+                r = self.handoff("export", **env)
+                self.assertNotEqual(r.returncode, 0, r.stderr)
+                self.assertIn(error, r.stderr)
+                self.assertFalse([c for c in self.calls() if c.startswith("export ")])
+        with self.subTest("a sha256 without pages"):
+            if os.path.exists(self.log):
+                os.unlink(self.log)
+            one = dict(common, HANDOFF_BATCHES="", HANDOFF_BATCH="dlc_aaa", HANDOFF_PAGES=pages[0],
+                       HANDOFF_SCANS="keep/dlc_aaa/a.jp2")
+            r = self.handoff("export", **one, HANDOFF_REREAD_LIST_SHA256=sha)
+            self.assertNotEqual(r.returncode, 0, r.stderr)
+            self.assertIn("goes with HANDOFF_REREAD_PAGES", r.stderr)
+
     def test_handoff_export_together_runs_one_export_for_all_batches(self):
         # #2387: one export run takes every batch's queue-fed pages, each with its own batch.
         show = ('for ((i = 1; i <= $#; i++)); do [ "${!i}" = --page-batches ] && j=$((i + 1)) && '

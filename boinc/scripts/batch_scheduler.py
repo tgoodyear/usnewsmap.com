@@ -204,7 +204,10 @@ OPTIONAL_FIELDS = {
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
     "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
+    "reread_list", "reread_list_sha256",
 }
+# A re-read list (#2122) is at most this many bytes: one page key a line.
+REREAD_LIST_MAX_BYTES = 4 << 20
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
 # `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
 # default, PAGE_DEADLINE_DEFAULT. A plan may only raise it, to at most the most any job may
@@ -644,6 +647,17 @@ def load_config(path):
                 "whose worker reads engine.column_cut")
     else:
         require("column_cut_app_version" not in config, "column_cut_app_version goes with column_cut")
+    if "reread_list" in config or "reread_list_sha256" in config:
+        # A pinned re-read list (#2122): pages to read again with the cut although another plan
+        # read them whole. `reread_list` is where the file is (not allocation);
+        # `reread_list_sha256` pins its bytes (allocation). A listed page's journals of other
+        # plans without the cut don't make it theirs (owned_records), and each export marks the
+        # listed pages it exports (HANDOFF_REREAD_PAGES), so the release serves their reads.
+        # Queue-fed only: the pages come back as messages queued again by hand, while a fixed
+        # page list reserves its pages in the ledger, which refuses a page with prior OCR work.
+        require(config.get("column_cut") is True, "a re-read list is for a column_cut plan")
+        require(queue, "a re-read list is for a queue-fed plan")
+        config["reread_pages"] = load_reread_list(config.get("reread_list"), config.get("reread_list_sha256"))
     _validate_native_plan(config)
     _validate_native_spot(config)
     _validate_container_spot(config)
@@ -699,14 +713,39 @@ def load_config(path):
     return config
 
 
+def load_reread_list(path, sha256):
+    """The page keys of a pinned re-read list (#2122): the file at the absolute `path`, at most
+    REREAD_LIST_MAX_BYTES, whose sha256 is `sha256`, holding one page key a line, none twice."""
+    require(isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", path) and ".." not in path,
+            "reread_list is the list file's absolute path")
+    require(isinstance(sha256, str) and ID.fullmatch(sha256),
+            "reread_list_sha256 is the list's sha256, 64 lowercase hex digits")
+    try:
+        with open(path, "rb") as f:
+            data = f.read(REREAD_LIST_MAX_BYTES + 1)
+    except OSError as error:
+        raise ValueError(f"can't read the re-read list: {error}") from None
+    require(len(data) <= REREAD_LIST_MAX_BYTES, f"the re-read list is at most {REREAD_LIST_MAX_BYTES} bytes")
+    require(hashlib.sha256(data).hexdigest() == sha256, "the re-read list does not hash to reread_list_sha256")
+    pages = set()
+    for line in data.decode("utf-8").splitlines():
+        require(PAGE_KEY.fullmatch(line) is not None, "the re-read list holds one page key a line")
+        require(line not in pages, "the re-read list names a page twice")
+        pages.add(line)
+    require(pages, "the re-read list is empty")
+    return frozenset(pages)
+
+
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
 # (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
 # pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
-# under the same names either way.
+# under the same names either way. reread_list is where the re-read list is: its sha256 pins
+# what it holds, and reread_pages is load_config's reading of it.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled")
+               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled",
+               "reread_list", "reread_pages")
 
 
 def digest(config):
@@ -2312,6 +2351,11 @@ class Transport:
                 variables["HANDOFF_TIMEOUT_SECS"] = str(self.config["page_deadline_secs"])
             if self.config.get("column_cut"):
                 variables["HANDOFF_COLUMN_CUT"] = "1"
+            rereads = [page["page"] for _, page in group if page["page"] in self.config.get("reread_pages", ())]
+            if rereads:
+                # The group's pages on the plan's re-read list (#2122): export marks their jobs.
+                variables["HANDOFF_REREAD_PAGES"] = ",".join(rereads)
+                variables["HANDOFF_REREAD_LIST_SHA256"] = self.config["reread_list_sha256"]
             self.step("handoff", "export", **variables)
         return truncated_pages
 
@@ -2849,6 +2893,14 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
+def rereads_past(config, record):
+    """Whether this plan reads past another plan's journal `record` (#2122): the page is on
+    this plan's re-read list and that journal read it without the cut."""
+    job = record["job"]
+    return (job["message"]["page"] in config.get("reread_pages", ())
+            and job.get("engine", {}).get("column_cut") is not True)
+
+
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
@@ -2866,7 +2918,10 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
     passes is an abandoned reservation this plan supersedes (`abandoned_reservation`), so a page
     whose every other journal passes it is no conflict and stays this plan's. `superseded`, a
-    dict, gets page -> [{"plan", "job"}] of the journals superseded."""
+    dict, gets page -> [{"plan", "job"}] of the journals superseded.
+
+    A page on the plan's re-read list (`reread_pages`, #2122) ignores other plans' journals of
+    it read without the cut: neither a conflict nor settled elsewhere."""
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
     by_page = {}
@@ -2877,6 +2932,12 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         job = record["job"]
         page = job["message"]["page"]
         if record["plan"] != config["plan"]:
+            if rereads_past(config, record):
+                # A page on the plan's re-read list (#2122) is read again with the cut: another
+                # plan's reading of it without the cut, live or archived, doesn't make it
+                # theirs. Another plan's cut journal of it still does, so two cut plans never
+                # read a page twice.
+                continue
             if page in wanted:
                 require(conflicts is not None,
                         f"page {page} is already allocated to another plan ({str(record['plan'])[:64]}); "
@@ -3061,6 +3122,7 @@ class QueueFeed:
         # exports the same job id, which BOINC already has, so their messages are kept
         # hidden here too rather than claimed as new work.
         self.sibling_archived = sibling_archived or {}
+        self.rereads = config.get("reread_pages") or frozenset()
         # Other plans' live claims by identity (sibling_claim_times, --check-state-dir): plan ->
         # page -> {(message sha256, claimed_at, adopted)}. A claim recorded without claimed_at can't tell
         # its own claim file from another plan's later claim of the same message, so renew_held
@@ -3173,7 +3235,9 @@ class QueueFeed:
         for item in fresh:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
-            if archived is None and page in self.sibling_archived:
+            # Another plan's archived held page is that plan's whole reading, unless the page is
+            # on this plan's re-read list (#2122): the re-read is new work, with another job id.
+            if archived is None and page in self.sibling_archived and page not in self.rereads:
                 # Any other plan's archive of the page with this message stands for it; one
                 # with another message is two attempts at once, as below.
                 others = self.sibling_archived[page]
@@ -6758,8 +6822,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
         # Never a page any other plan's journal is for, a page claimed this tick included (#1685),
         # unless that journal is an abandoned reservation this plan supersedes (#2146 part 2).
+        # Nor a whole reading of a page on the re-read list (#2122), as owned_records.
         foreign = {record["job"]["message"]["page"] for record in records
-                   if record["plan"] != config["plan"]} - set(superseded)
+                   if record["plan"] != config["plan"] and not rereads_past(config, record)} - set(superseded)
         export = [page for page in config["pages"] if page["page"] in selected and
                   not page.get("cut_short") and
                   page["page"] not in foreign and page["page"] not in conflicts and

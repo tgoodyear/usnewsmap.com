@@ -577,6 +577,8 @@ pub async fn prepare(
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            // A column-cut re-read's retry is the same re-read (#2122).
+            reread: previous.reread.clone(),
         };
         validate(&child)?;
         child
@@ -786,6 +788,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         };
         save(&root, &parent).unwrap();
         let parent_path = dir(&root, &parent.job.id).unwrap();
@@ -1501,6 +1504,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         }
     }
 }

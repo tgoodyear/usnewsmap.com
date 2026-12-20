@@ -455,7 +455,27 @@ The plan also sets `column_cut_app_version`, the first `usnm_ocr` version_num wh
 
 A deadline retry keeps the failed job's cut, and a page the plan journaled already keeps its journaled cut, as it keeps its deadline, so a resumed export with the other flag builds the same job. Each cut job's read options (`options_json`, whose `column_cut` is the cut positions, `none`, `right to left` or `not decoded`) go into its ALTO as the `usnm_read_options` file identifier, before the size limits and the hash, so a result says whether its page was cut or read whole and why.
 
-A job with the cut has another id than the same page read whole, but that does not get a page read a second time. A page another plan has published, or that has an archived run, is that plan's: a queue-fed column-cut plan passes the claim over as `settled_elsewhere`, and with `retire_settled` the claim's message is deleted and the ledger records `already_imported`, so the seeder never queues the page again. A fixed page list naming such a page is refused at the first tick (`already allocated to another plan`). There is no admission path for re-reading pages another plan has read: the cut can be used only on pages no plan has published yet. Re-reading pages that were read whole needs one, and with it a rule for which of the page's two imported results the corpus keeps; neither exists yet.
+A job with the cut has another id than the same page read whole, but that does not get a page read a second time. A page another plan has published, or that has an archived run, is that plan's: a queue-fed column-cut plan passes the claim over as `settled_elsewhere`, and with `retire_settled` the claim's message is deleted and the ledger records `already_imported`, so the seeder never queues the page again. A fixed page list naming such a page is refused at the first tick (`already allocated to another plan`). Without a re-read list, the cut is used only on pages no plan has read yet.
+
+#### Re-reading pages another plan read whole
+
+A queue-fed column-cut plan can name a re-read list: pages to read again with the cut although another plan read them whole. Two keys go with it:
+
+- `reread_list`: the list file's absolute path on the controller host. It holds one page key a line (`<lccn>/<yyyy-mm-dd>/ed-<n>/seq-<n>`), no page twice, at most 4 MiB. The path is not allocation, so the file can move.
+- `reread_list_sha256`: the file's sha256, 64 lowercase hex digits. It is allocation: another list is a new plan. Every tick reads the whole file and refuses the config if it doesn't hash to the pin, so the list can't change under a running plan.
+
+Either key without the other is refused, and so is the list on a plan without `"column_cut": true` or on a fixed page-list plan. A fixed list reserves its pages in the ledger, and the ledger refuses a page with prior OCR work, so a re-read comes back only as a queue message. A config without the keys behaves as before.
+
+What the list changes for a page on it:
+
+- **Ownership.** Another plan's journal of the page read without the cut, live or archived, is neither a conflict nor `settled_elsewhere`, and the page held in another plan's archive does not block the claim. The other plan's root journal is not touched: the cut job has its own id and goes in this plan's journal. Another plan's journal of the page read with the cut still makes the page that plan's, so two cut plans never read a page twice.
+- **Marking.** Each export passes the group's listed pages as `HANDOFF_REREAD_PAGES` with `HANDOFF_REREAD_LIST_SHA256`. The bridge checks that each is one of the export's pages, and `usnm-boinc export --reread-pages <file> --reread-list-sha256 <sha256>` writes the sha256 on each listed page's record as `reread`. The published ALTO carries it as the `usnm_column_cut_reread` file identifier, and `ocr-sync` stores it on the page's row as `column_cut_reread`. Export refuses `--reread-pages` without `--column-cut`, a page it was not asked to export, and a sha256 that isn't 64 lowercase hex digits. Pages off the list are exported unmarked.
+- **Release.** A marked row wins its page over every unmarked reading, whatever their damage rates. The old reading stays stored. See [our OCR in releases](../../operations/onprem-ocr.md#column-cut-re-reads-2122) for the rule and for rolling a re-read back.
+- **Idempotency.** A page the plan has already journaled is its own and keeps its job, as any page does, so a resumed export or a second tick does not read it again.
+
+To start a re-read, queue the listed pages again by hand with `ocr-enqueue` ([on-prem OCR](../../operations/onprem-ocr.md#ocr-pickup-ocr-sync-296)), which writes a new ledger row so `ocr-sync` takes the result. The plan claims them as for any queued page. With `retire_settled`, a listed page this plan already read with the cut is retired as for any settled page. The other plans' rule above still applies: while the pages are queued, a whole-page plan on the same queue can claim them and read them whole again, so stop those plans' timers first.
+
+Deploy order. A bridge record is `deny_unknown_fields`, so every `usnm-boinc` that reads the journal (the bridge image and the server's binary) must know `reread` before a config names a list, and so must the data catalog's journal ingest. An older bridge passes no `--reread-pages`, so its jobs would be cut but unmarked, and the release would choose between the readings by damage rate as before. Check one exported record of a listed page for `"reread"` before letting the plan run.
 
 Before a config sets the key:
 

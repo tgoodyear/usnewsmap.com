@@ -167,6 +167,7 @@ impl Fixture {
             line_boxes: None,
             line_words: false,
             column_cut: false,
+            reread_pages: None,
         };
         Self {
             tmp,
@@ -515,6 +516,111 @@ async fn a_column_cut_plan_sets_the_cut_on_every_job() {
     assert_eq!(fx.export().await, id);
     let files = fx.result(&id);
     fx.import(&id, &files).await.unwrap();
+}
+
+/// A column-cut plan's pinned re-read list (#2122): a listed page's job carries the list's
+/// sha256, its published ALTO the note, and `ocr-sync` stores the marker on the page's row.
+/// Re-read pages on a plan without the cut, a sha256 that isn't one, a page that isn't
+/// selected or a line that isn't a page key are refused; a page exported without them is
+/// not marked; a worker's ALTO that names the note is refused.
+#[tokio::test]
+async fn a_listed_page_of_a_column_cut_plan_is_marked_through_to_the_stored_row() {
+    let mut fx = Fixture::new("eng").await;
+    let selected = std::fs::read_to_string(&fx.options.pages).unwrap();
+    let page: PageKey = selected.trim().parse().unwrap();
+    let rereads = fx.tmp.path().join("reread.txt");
+    std::fs::write(&rereads, format!("{page}\n")).unwrap();
+    let sha = boinc::sha256(b"the pinned list");
+    // Refused: a plan without the cut, a sha256 that isn't one, a page --pages doesn't
+    // select, a line that isn't a page key.
+    fx.options.reread_pages = Some((rereads.clone(), sha.clone()));
+    assert!(export_with(&fx, &fx.options).await.is_err());
+    fx.options.column_cut = true;
+    fx.options.reread_pages = Some((rereads.clone(), "0".repeat(63)));
+    assert!(export_with(&fx, &fx.options).await.is_err());
+    let unselected = fx.tmp.path().join("unselected.txt");
+    std::fs::write(
+        &unselected,
+        format!("{page}\nsn00000000/1900-01-01/ed-1/seq-9\n"),
+    )
+    .unwrap();
+    fx.options.reread_pages = Some((unselected, sha.clone()));
+    assert!(export_with(&fx, &fx.options).await.is_err());
+    let bad = fx.tmp.path().join("bad.txt");
+    std::fs::write(&bad, "not a page\n").unwrap();
+    fx.options.reread_pages = Some((bad, sha.clone()));
+    assert!(export_with(&fx, &fx.options).await.is_err());
+    assert!(
+        !fx.options.root.join("jobs").exists()
+            || std::fs::read_dir(fx.options.root.join("jobs"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+    // A cut page exported without re-read pages: not marked.
+    let mut unlisted = Fixture::new("eng").await;
+    unlisted.options.column_cut = true;
+    let unmarked = usnm_boinc::load(&unlisted.options.root, &unlisted.export().await).unwrap();
+    assert!(unmarked.job.engine.column_cut);
+    assert_eq!(unmarked.reread, None);
+    // The listed page: marked, and a resumed export keeps the record.
+    fx.options.reread_pages = Some((rereads, sha.clone()));
+    let id = fx.export().await;
+    let record = usnm_boinc::load(&fx.options.root, &id).unwrap();
+    assert!(record.job.engine.column_cut);
+    assert_eq!(record.reread.as_deref(), Some(sha.as_str()));
+    assert_eq!(fx.export().await, id);
+    let alto = usnm_boinc::published_alto(&record, ALTO.as_bytes()).unwrap();
+    assert_eq!(
+        usnm_ocr_local::pages::column_cut_reread(alto.as_bytes()).as_deref(),
+        Some(sha.as_str())
+    );
+    // A worker's ALTO that names the note is refused, marked job or not.
+    let forged = ALTO.replace(
+        "<fileName>page</fileName>",
+        &format!(
+            "<fileName>page</fileName><fileIdentifier fileIdentifierLocation=\"{}\">{sha}</fileIdentifier>",
+            usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE
+        ),
+    );
+    for r in [&record, &unmarked] {
+        assert!(usnm_boinc::published_alto(r, forged.as_bytes()).is_err());
+    }
+    let files = fx.result(&id);
+    fx.import(&id, &files).await.unwrap();
+    let status = sync::run(
+        &fx.state,
+        "test-boinc",
+        &fx.stores,
+        &sync::Options::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.last_run.imported, 1);
+    let parts = fx
+        .stores
+        .curated
+        .list(&format!("ocr-local/pages/{}", page.lccn))
+        .await
+        .unwrap();
+    assert_eq!(parts.len(), 1);
+    let rows = usnm_ocr_local::pages::read_scores(bytes::Bytes::from(
+        fx.stores.curated.get(&parts[0]).await.unwrap().unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].doc_id, page.doc_id());
+    assert_eq!(rows[0].column_cut_reread.as_deref(), Some(sha.as_str()));
+}
+
+async fn export_with(fx: &Fixture, options: &ExportOptions) -> anyhow::Result<Vec<String>> {
+    usnm_boinc::export(
+        options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
 }
 
 /// The text `import` published for the job, from its `ocr-out` part.

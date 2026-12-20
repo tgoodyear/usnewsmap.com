@@ -407,8 +407,32 @@ scripts/azure/provision.sh --env prod
 - **Scope.** The weekly delta applies it to batches it indexes; published batches only at a [full rebuild](rebuild-and-index-storage.md#full-rebuild). Main-index releases log `our OCR in ocr-local` and, with published batches, `pages of ocr-local that would replace LoC's text in published batches`. Japanese-overlay-only releases read nothing. `ocr-sync --report` ([above](#ocr-pickup-ocr-sync-296)) estimates without a release.
 - **Records.** `reference/<version>/ocr_local.json` (rule and metric versions, parts, pages considered/replaced/kept by reason, language and engine, revocations), `ocr_local_pages.bin`, the manifest's `built_from.ocr_local` and the build record's `features.ocr_local`. Hits on those pages show "Our OCR" with an unhighlighted viewer link; the Japanese overlay wins where both apply.
 - **Inputs.** `ocr_local.json` keeps sorted `inputs` (each part's path, length and SHA-256 of decoded bytes), hashed by the manifest. They cover this run only; keep the immutable parts to reconstruct selection. Different bytes at the same path across batches stop the release. Finishing checks the per-batch input digest in the original JSON log; for an older interrupted run without it, finish with the original binary.
-- **Revocation.** A create-only `curated/ocr-local/revoked/<stamp>.json` with `reason`, `reference` and at least one of `node`, `engine`, `run`, `from`, `to` (every field given must match) drops matching rows from the next release of their batches; published text stays until a full rebuild. An unreadable file stops the release.
+- **Revocation.** A create-only `curated/ocr-local/revoked/<stamp>.json` with `reason`, `reference` and at least one of `node`, `engine`, `run`, `from`, `to`, or `column_cut_reread` ([below](#column-cut-re-reads-2122)) (every field given must match) drops matching rows from the next release of their batches; published text stays until a full rebuild. An unreadable file stops the release.
 - **Off.** Clearing the setting stops new replacements; deltas still carry `ocr_local_pages.bin` forward, and the next full rebuild without it restores LoC's text.
+
+### Column-cut re-reads (#2122)
+
+A page on a column-cut plan's pinned re-read list ([batch scheduler](../boinc/server/batch-scheduler.md#re-reading-pages-another-plan-read-whole)) is read again with the cut, and its stored row carries the list's sha256 as `column_cut_reread`. The whole-page reading stays stored beside it. At release, a marked row wins its page over every unmarked reading, whatever their damage rates. Between two marked rows of a page the usual rule decides: the lower damage rate, then the newer. A page with no marked row is chosen as before. Rule v1 then compares the chosen row with LoC's text as for any page, so a cut read that is not better than LoC's still keeps LoC's text. The release trusts the marker as stored and does not check the page against the list again. Only the controller writes it: the bridge refuses a worker's ALTO that already carries the `usnm_column_cut_reread` note, and adds the note only to a cut job whose record has the list's sha256. `ocr-sync` reads it from the published ALTO.
+
+Rolling a re-read back. Holds and revocations drop rows before the choice, so once a cut read is held or revoked the page's other readings compete again and its old reading is served.
+
+- **One page:** a hold on the cut read's node.
+
+  ```sh
+  usnm-ingest holds add --doc-id <doc id> --node <the cut row's node> \
+    --reason 'column-cut re-read worse than the old read (#2122)' --created-by <who>
+  ```
+
+  A hold names the node or the engine, not the cut, so it takes every reading of the page by that node (or engine). When the old reading came from the same node and engine, the hold takes both and the page falls back to LoC's text. Use the page form of the revocation file below instead. Remove the row to give the cut read back ([holds](../ocr/revoke-page-list.md#holding-a-single-pages-reading)).
+
+- **The whole list:** a create-only `curated/ocr-local/revoked/<stamp>.json` with `reason`, `reference` and `column_cut_reread` set to the list's sha256. It matches only rows marked under that list. With `doc_ids` (and `at` and `source`, as for any page list) it takes only those pages' cut reads, which is the one-page form when a hold would take too much.
+
+  ```json
+  {"reason": "roll the column-cut re-read list back", "reference": "#2122",
+   "column_cut_reread": "<the list's sha256>"}
+  ```
+
+When each reaches the index: both apply at the next release that indexes the page's batch, a weekly delta for a new batch or a full rebuild. Neither changes a published batch sooner. That is also when the cut read itself reaches a published batch, so a re-read rolled back before the next full rebuild was never served there. The hold needs no upload: the release reads it from the database. A held or revoked re-read keeps its stored row. Deleting the hold row serves it again from the following release. A revocation file is create-only and stays.
 
 ### Re-read pages into search (#1415)
 

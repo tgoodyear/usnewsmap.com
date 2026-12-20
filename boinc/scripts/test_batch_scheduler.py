@@ -4076,6 +4076,90 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(event["ownership_conflicts"], 0)
         self.assertTrue([a for a in self.fake.actions if a[0] == "export" and page in a[2]])
 
+    def cut_tick(self, **kwargs):
+        """A tick of a column-cut plan (#2122) whose loaded worker reads engine.column_cut."""
+        self.config.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        self.fake.cut = True
+        inventory = self.fake.inventory
+
+        def versioned():
+            snapshot = inventory()
+            snapshot["ocr_app_versions"] = {"min_version": 0, "versions": [
+                {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": 110}]}
+            return snapshot
+        with patch.object(self.fake, "inventory", side_effect=versioned):
+            return batch.tick(self.config, self.state, self.fake,
+                              lambda: self.saved.append(copy.deepcopy(self.state)), NOW, **kwargs)
+
+    def test_a_listed_page_another_plan_read_whole_is_read_again_with_the_cut(self):
+        # #2122: page 1 is on the plan's re-read list and another plan published it read whole:
+        # this plan exports it. Page 2, not listed, is that plan's as before. Page 3, listed
+        # but another plan's cut journal, stays that plan's, so two cut plans never read it twice.
+        pages = [message(n)["page"] for n in (1, 2, 3)]
+        self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({pages[0], pages[2]}))
+        whole = [self.foreign(1, "published"), self.foreign(2, "published")]
+        cut = self.foreign(3, "published", plan="queue-feed-cut")
+        cut["job"]["engine"]["column_cut"] = True
+        self.fake.rows = [copy.deepcopy(row) for row in whole + [cut]]
+        self.fake.hosts, self.config["max_pending"], self.config["batch_size"] = 4, 8, 4
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.cut_tick()
+        exported = [p for a in self.fake.actions if a[0] == "export" for p in a[2]]
+        self.assertIn(pages[0], exported)
+        self.assertNotIn(pages[1], exported)
+        self.assertNotIn(pages[2], exported)
+        self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (0, 2))
+        own = [row for row in self.fake.rows if row["plan"] == "batch-test"
+               and row["job"]["message"]["page"] == pages[0]]
+        self.assertEqual(len(own), 1)
+        self.assertTrue(own[0]["job"]["engine"]["column_cut"])
+        # The other plan's journal is untouched, and the next tick doesn't export it again.
+        self.assertIn(whole[0], self.fake.rows)
+        self.fake.actions.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.cut_tick()
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and pages[0] in a[2]])
+        self.assertEqual(len([row for row in self.fake.rows if row["plan"] == "batch-test"
+                              and row["job"]["message"]["page"] == pages[0]]), 1)
+
+    def test_owned_records_reads_past_every_whole_reading_of_a_listed_page(self):
+        # #2122: published, held, live or archived, another plan's journal of a listed page
+        # without the cut is neither a conflict nor settled elsewhere; one with the cut is.
+        page = message(1)["page"]
+        cfg = {**queue_config(), "pages": [{"page": page, "batch": "test_batch"}],
+               "reread_pages": frozenset({page})}
+        held = self.foreign(1, "reserved", plan="queue-feed-11")
+        held["held"] = "scope deu/frak2021 is held from publication (#835)"
+        archived = self.foreign(1, "reserved", plan="native-feed-9")
+        archived["archived_run"] = True
+        whole = [self.foreign(1, "published"), self.foreign(1, "submitted", plan="queue-feed-12"), held, archived]
+        own = record(page, 50)
+        own["job"]["engine"]["column_cut"] = True
+        for others in ([], whole[:1], whole):
+            with self.subTest(others=len(others)):
+                conflicts = {}
+                owned = batch.owned_records(cfg, others + [own], conflicts=conflicts)
+                self.assertEqual((owned, conflicts), ({page: own}, {}))
+                self.assertEqual(batch.owned_records(cfg, others, conflicts={}), {})
+                if others:
+                    # Without the list, the same journals refuse a fixed list's page.
+                    with self.assertRaisesRegex(ValueError, "already allocated to another plan"):
+                        batch.owned_records({**cfg, "reread_pages": frozenset()}, others + [own])
+        cut = self.foreign(1, "published", plan="queue-feed-cut")
+        cut["job"]["engine"]["column_cut"] = True
+        conflicts = {}
+        self.assertEqual(batch.owned_records(cfg, whole + [cut], conflicts=conflicts), {})
+        self.assertEqual(conflicts[page]["plans"], ["queue-feed-cut"])
+        self.assertTrue(conflicts[page]["settled_elsewhere"])
+
+    def test_without_a_re_read_list_a_cut_plan_passes_over_a_page_read_whole(self):
+        # #2122: no list, no change: another plan's published whole reading settles the page.
+        self.fake.rows = [self.foreign(1, "published")]
+        with contextlib.redirect_stderr(io.StringIO()):
+            event = self.cut_tick()
+        self.assertEqual(event["settled_elsewhere"], 1)
+        self.assertFalse([a for a in self.fake.actions if a[0] == "export" and message(1)["page"] in a[2]])
+
     def test_a_page_another_plan_holds_or_published_is_passed_over_without_an_alert(self):
         # 10 Nov: queue-feed-11 kept page 1's result under a held scope; its queue message came
         # back after its lease and the live plan claimed it. That page's work is done there.
@@ -4786,6 +4870,21 @@ class QueueModeTests(unittest.TestCase):
         self.fake.waiting = [other]
         with self.assertRaisesRegex(ValueError, "different message"):
             self.sibling_tick(sibling)
+
+    def test_a_listed_page_another_plan_archived_as_held_is_claimed_for_the_re_read(self):
+        # #2122: another plan's archived held page is its whole reading; queued again for a
+        # re-read with the cut, its new message is this plan's work when the page is listed.
+        page, row = self.held_then_archived()
+        sibling = {p: [e] for p, e in self.state.pop("archived_held").items()}
+        again = message(1)
+        again["message_sha256"] = "f" * 64
+        self.fake.waiting = [again]
+        self.fake.actions.clear()
+        self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({page}))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.cut_tick(sibling_archived=sibling)
+        self.assertEqual(self.state["claims"][page]["message"], "f" * 64)
+        self.assertTrue(any(a[0] == "export" and page in a[-1] for a in self.fake.actions), self.fake.actions)
 
     def test_a_reserved_job_another_plan_archived_as_held_is_settled_not_submitted(self):
         # Claimed and exported before the plan knew of the other's archive: the same job id is
@@ -7625,6 +7724,75 @@ class QueueTransportTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     load(bad)
+
+    def test_a_re_read_list_is_pinned_and_for_a_queue_fed_column_cut_plan(self):
+        # #2122: the list's file is checked against its sha256 at load; the sha256 is
+        # allocation, where the file is kept is not.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        path = tmp / "plan.json"
+
+        def load(value):
+            path.write_text(json.dumps(value))
+            return batch.load_config(path)
+
+        def listed(name, body):
+            (tmp / name).write_bytes(body)
+            return {"reread_list": str(tmp / name), "reread_list_sha256": hashlib.sha256(body).hexdigest()}
+
+        body = b"sn1/1890-05-03/ed-1/seq-1\nsn2/1890-05-03/ed-1/seq-2\n"
+        cut = {**queue_config(), "claim_languages": ["eng"], "column_cut": True, "column_cut_app_version": 110}
+        del cut["pages"]
+        plan = {**cut, **listed("list.txt", body)}
+        loaded = load(plan)
+        self.assertEqual(loaded["reread_pages"], {"sn1/1890-05-03/ed-1/seq-1", "sn2/1890-05-03/ed-1/seq-2"})
+        moved = {**plan, **listed("moved.txt", body)}
+        self.assertEqual(batch.digest(load(moved)), batch.digest(loaded))
+        self.assertNotEqual(batch.digest(load(cut)), batch.digest(loaded))
+        other = load({**cut, **listed("other.txt", b"sn1/1890-05-03/ed-1/seq-1\n")})
+        self.assertNotEqual(batch.digest(other), batch.digest(loaded))
+        # No list: nothing changes.
+        self.assertNotIn("reread_pages", load(cut))
+        fixed = config()
+        fixed.update(column_cut=True, column_cut_app_version=110, **listed("fixed.txt", body))
+        plain = {k: v for k, v in plan.items() if k not in ("column_cut", "column_cut_app_version")}
+        for bad, error in (
+                (plain, "for a column_cut plan"),
+                (fixed, "for a queue-fed plan"),
+                ({**plan, "reread_list_sha256": "0" * 64}, "does not hash"),
+                ({**plan, "reread_list_sha256": "A" * 64}, "64 lowercase hex"),
+                ({k: v for k, v in plan.items() if k != "reread_list_sha256"}, "64 lowercase hex"),
+                ({k: v for k, v in plan.items() if k != "reread_list"}, "absolute path"),
+                ({**plan, "reread_list": "list.txt"}, "absolute path"),
+                ({**plan, "reread_list": str(tmp / "missing.txt")}, "can't read"),
+                ({**plan, "reread_pages": ["sn1/1890-05-03/ed-1/seq-1"]}, "invalid config fields"),
+                ({**cut, **listed("doc.txt", b"sn1_1890-05-03_ed-1_seq-1\n")}, "one page key a line"),
+                ({**cut, **listed("blank.txt", b"sn1/1890-05-03/ed-1/seq-1\n\n")}, "one page key a line"),
+                ({**cut, **listed("twice.txt", body + b"sn1/1890-05-03/ed-1/seq-1\n")}, "a page twice"),
+                ({**cut, **listed("empty.txt", b"")}, "is empty")):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(ValueError, error):
+                    load(bad)
+
+    def test_export_passes_each_groups_re_read_pages(self):
+        # #2122: each export execution names the pages of its own group on the re-read list,
+        # with the list's sha256; a group with none of them gets neither.
+        pages = [{"page": f"sn1/1890-05-03/ed-1/seq-{n}", "batch": batch_name, "pushed_to": "onprem",
+                  "scan_base": f"keep/{batch_name}/sn1/1890-05-03/1/{n}",
+                  "scan": f"/tank/ocr/scans/keep/{batch_name}/sn1/1890-05-03/1/{n}.jp2"}
+                 for n, batch_name in ((1, "dlc_aaa"), (2, "dlc_bbb"), (3, "dlc_bbb"))]
+        cfg = queue_config()
+        cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
+        cfg["scans_root"] = "/tank/ocr/scans"
+        cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110,
+                   reread_list_sha256="c" * 64, reread_pages=frozenset({pages[2]["page"], "sn9/1890-05-03/ed-1/seq-1"}))
+        t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
+        with patch.object(t, "push_pages"), patch.object(t, "step") as step:
+            t.export(pages, [])
+        got = {call.kwargs["HANDOFF_BATCH"]: (call.kwargs.get("HANDOFF_REREAD_PAGES"),
+                                              call.kwargs.get("HANDOFF_REREAD_LIST_SHA256"))
+               for call in step.call_args_list}
+        self.assertEqual(got, {"dlc_aaa": (None, None), "dlc_bbb": (pages[2]["page"], "c" * 64)})
 
     def test_column_cut_refuses_an_older_loaded_worker(self):
         # A single-page unit is sent with any loaded usnm_ocr version, so every page version the

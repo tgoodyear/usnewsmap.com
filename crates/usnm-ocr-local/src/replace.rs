@@ -320,9 +320,22 @@ fn run_of(path: &str) -> &str {
 }
 
 /// Whether row `a` (the `r`th row of the `i`th part in path order) is
-/// chosen over `b`: the lower stored damage rate, then the newer, then the
-/// later part, then the later row.
+/// chosen over `b`, two readings of one page: a column-cut re-read (a row
+/// with `column_cut_reread`, #2122) over any reading without it, whatever
+/// their rates; then the lower stored damage rate, then the newer, then the
+/// later part, then the later row. Only the BOINC controller marks a row,
+/// and only for a page on the pinned re-read list of a column-cut plan, so
+/// every other page is chosen as before. Revocations and holds remove rows
+/// before this runs: a held or revoked re-read lets the page's other
+/// readings compete again.
 fn prefer(a: (&StoredRow, usize, usize), b: (&StoredRow, usize, usize)) -> bool {
+    let (ca, cb) = (
+        a.0.column_cut_reread.is_some(),
+        b.0.column_cut_reread.is_some(),
+    );
+    if ca != cb {
+        return ca;
+    }
     let rate = |r: &StoredRow| r.ours.damage_rate.unwrap_or(f64::INFINITY);
     let (ra, rb) = (rate(a.0), rate(b.0));
     if ra != rb {
@@ -414,6 +427,12 @@ pub struct Revocation {
     /// produced it (a page list's provenance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// A column-cut re-read list's sha256 (#2122): only the rows the BOINC
+    /// controller marked as re-reads under that list. On its own it rolls
+    /// the whole list back, and each page is served from its other
+    /// readings again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_cut_reread: Option<String>,
     #[serde(skip)]
     pub path: String,
     /// `doc_ids` and `doc_hashes` as hashes, built by `check`.
@@ -433,6 +452,10 @@ impl Revocation {
                 .as_ref()
                 .is_none_or(|e| *e == row.ocr_engine || *e == engine_key(&row.ocr_engine))
             && self.run.as_ref().is_none_or(|r| r == run)
+            && self
+                .column_cut_reread
+                .as_ref()
+                .is_none_or(|l| row.column_cut_reread.as_ref() == Some(l))
             && self.from.is_none_or(|f| at >= f)
             && self.to.is_none_or(|t| at < t)
             && (!self.has_pages() || self.listed.contains(&doc_hash(&row.doc_id)))
@@ -477,8 +500,16 @@ impl Revocation {
             && self.to.is_none()
             && !self.has_pages()
             && self.hosts.is_none()
+            && self.column_cut_reread.is_none()
         {
-            bail!("names no node, engine, run, time, host or page");
+            bail!("names no node, engine, run, time, host, page or re-read list");
+        }
+        if self
+            .column_cut_reread
+            .as_ref()
+            .is_some_and(|l| !pages::is_sha256(l))
+        {
+            bail!("has a `column_cut_reread` that isn't 64 lowercase hex digits");
         }
         if self.hosts.as_ref().is_some_and(|h| h.is_empty()) {
             bail!("has an empty host list, which would match every row instead of none");
@@ -689,6 +720,7 @@ pub fn holds_as_revocations(holds: Vec<PageHold>) -> anyhow::Result<Vec<Revocati
                 doc_hashes: None,
                 at: Some(at),
                 source: Some(format!("{HOLDS_TABLE}, created by {by}")),
+                column_cut_reread: None,
                 path: HOLDS_TABLE.to_owned(),
                 listed: HashSet::new(),
                 host_readings: Readings::new(),
@@ -1148,6 +1180,7 @@ mod tests {
                 ..Scores::default()
             },
             loc: Scores::default(),
+            column_cut_reread: None,
         }
     }
 
@@ -1302,6 +1335,7 @@ mod tests {
             reason: "bulk".into(),
             ours: Scores::of(text, &["eng"]),
             loc: Scores::of("", &["eng"]),
+            column_cut_reread: None,
         };
         let bytes = Bytes::from(pages::encode(&[imported]).unwrap());
         let now = pages::read_scores(bytes.clone()).unwrap();
@@ -1360,6 +1394,7 @@ mod tests {
             reason: "bulk".into(),
             ours,
             loc,
+            column_cut_reread: None,
         }
     }
 
@@ -1814,6 +1849,153 @@ mod tests {
         .unwrap();
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].page_count(), 2);
+    }
+
+    const LIST: &str = "5f1e9c0d2b7a4e3f8c6d1a0b9e8f7c6d5b4a3e2f1d0c9b8a7f6e5d4c3b2a1f0e";
+
+    /// A marked column-cut re-read wins its page over every unmarked reading, whatever the
+    /// rates; among marked reads, and for every other page, the old rule decides.
+    #[test]
+    fn a_column_cut_re_read_wins_its_page_then_the_old_rule_breaks_ties() {
+        let cut = |rate: Option<f64>, at: i64| StoredRow {
+            column_cut_reread: Some(LIST.into()),
+            ..row(rate, at)
+        };
+        // Over a lower rate, a newer read and a later part, both ways round.
+        assert!(prefer(
+            (&cut(Some(0.4), 1), 0, 0),
+            (&row(Some(0.1), 9), 1, 1)
+        ));
+        assert!(!prefer(
+            (&row(Some(0.1), 9), 1, 1),
+            (&cut(Some(0.4), 1), 0, 0)
+        ));
+        // And over a scored read when its own scores are another metric's.
+        assert!(prefer((&cut(None, 1), 0, 0), (&row(Some(0.1), 9), 1, 0)));
+        // Two re-reads: the lower rate, then the newer.
+        assert!(prefer(
+            (&cut(Some(0.2), 1), 0, 0),
+            (&cut(Some(0.3), 9), 1, 0)
+        ));
+        assert!(prefer(
+            (&cut(Some(0.2), 9), 0, 0),
+            (&cut(Some(0.2), 1), 1, 0)
+        ));
+        // Unmarked reads keep the old rule.
+        assert!(prefer(
+            (&row(Some(0.1), 1), 0, 0),
+            (&row(Some(0.2), 9), 1, 0)
+        ));
+    }
+
+    /// The old read stays stored next to the re-read. The re-read is served; a hold on its
+    /// node or a revocation file naming the list takes it out, and the old read is served
+    /// again. A page the list doesn't hold is chosen as before.
+    #[tokio::test]
+    async fn a_held_or_revoked_re_read_gives_the_page_back_to_its_old_read() {
+        let text = "durch den engen Hausgang schritt, weiter und Drahtzaun";
+        let engine = "tesseract/5.5.0 profile=frak2021 image=sha256:9c8eac0485d5 \
+            models=sha256:153518ad562f route=boinc@r1";
+        let scored = |rate: f64| Scores {
+            damage_rate: Some(rate),
+            ..Scores::of(text, &["deu"])
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let curated = usnm_store::open(dir.path().to_str().unwrap()).unwrap();
+        // The old reads: pages 1 and 2, by NODE_A, at a low rate.
+        let mut old = [
+            imported_scored(1, engine, text, scored(0.05)),
+            imported_scored(2, engine, text, scored(0.05)),
+        ];
+        for r in &mut old {
+            r.node = NODE_A.into();
+        }
+        // Later: page 1 re-read with the cut (NODE_B, a higher rate), and page 2 read again
+        // by another unmarked job at a higher rate.
+        let mut reread = imported_scored(1, engine, text, scored(0.30));
+        reread.node = NODE_B.into();
+        reread.column_cut_reread = Some(LIST.into());
+        let mut again = imported_scored(2, engine, text, scored(0.30));
+        again.node = "boinc-cccccccccccc".into();
+        for (run, rows) in [
+            ("20261011T000000Z-aa", old.to_vec()),
+            ("20261212T000000Z-bb", vec![reread, again]),
+        ] {
+            curated
+                .put_new(
+                    &format!("{ROOT}/pages/sn1/{run}.parquet"),
+                    pages::encode(&rows).unwrap(),
+                    "x",
+                )
+                .await
+                .unwrap();
+        }
+        let served = |revoked: Vec<Revocation>| {
+            let curated = curated.clone();
+            async move {
+                let loaded = Listing::list(curated.as_ref())
+                    .await
+                    .unwrap()
+                    .load(curated.as_ref(), ["sn1"].into_iter(), &revoked)
+                    .await
+                    .unwrap();
+                ["seq-1", "seq-2"].map(|s| {
+                    let row = &loaded.pages[&format!("sn1_1900-01-01_ed-1_{s}")].row;
+                    (row.node.clone(), row.column_cut_reread.clone())
+                })
+            }
+        };
+        let page2 = (NODE_A.to_string(), None);
+        assert_eq!(
+            served(vec![]).await,
+            [(NODE_B.to_string(), Some(LIST.to_string())), page2.clone()]
+        );
+        let old1 = (NODE_A.to_string(), None);
+        // A hold on the re-read's node, as `usnm-ingest holds add --node` writes it.
+        let held = FakeDb {
+            provenance: vec![],
+            holds: vec![PageHold {
+                doc_id: "sn1_1900-01-01_ed-1_seq-1".into(),
+                node: Some(NODE_B.into()),
+                engine: None,
+                reason: "cut read worse than the old read".into(),
+                created_at: "2026-12-20T00:00:00Z".parse().unwrap(),
+                created_by: "tester".into(),
+                allow_zero_match: false,
+            }],
+            down: false,
+        };
+        let revoked = revocations(curated.as_ref(), Some(&held)).await.unwrap();
+        assert_eq!(served(revoked).await, [old1.clone(), page2.clone()]);
+        // A revocation file naming the list.
+        curated
+            .put_new(
+                &format!("{ROOT}/revoked/20261220T000000Z-reread.json"),
+                serde_json::to_vec(&json!({
+                    "reason": "roll the column-cut re-read list back",
+                    "reference": "#2122",
+                    "column_cut_reread": LIST,
+                }))
+                .unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        let revoked = revocations(curated.as_ref(), None).await.unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(served(revoked).await, [old1, page2]);
+        // Another list's sha256 matches nothing; a bad one is refused.
+        let mut other: Revocation = serde_json::from_value(json!({
+            "reason": "r", "reference": "#2122", "column_cut_reread": "0".repeat(64),
+        }))
+        .unwrap();
+        other.check().unwrap();
+        assert_eq!(served(vec![other]).await[0].0, NODE_B);
+        let mut bad: Revocation = serde_json::from_value(json!({
+            "reason": "r", "reference": "#2122", "column_cut_reread": "ABC",
+        }))
+        .unwrap();
+        assert!(bad.check().is_err());
     }
 
     /// The stored tag of the 9c8e rows: no ` contract=0`, unlike the tag a job reports.
