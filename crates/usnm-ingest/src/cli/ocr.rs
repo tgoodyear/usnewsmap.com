@@ -71,7 +71,7 @@ struct SeedArgs {
     bulk_refill_below: u64,
     /// Where new pages come from: `damage` (units ranked from the damage
     /// tables) or `fetched` (the prefetch manifest's keep set in the
-    /// fetcher's order, only pages whose scans are on pve-big, from the
+    /// fetcher's order, only pages whose scans are on the storage host, from the
     /// newest list a node published to `ocr-out/fetched/`; 12 Step 11).
     #[arg(long, env = "USNM_OCR_SEED_SOURCE", default_value = "damage")]
     seed_source: usnm_ocr_local::seed::Source,

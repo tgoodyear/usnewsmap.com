@@ -1,5 +1,5 @@
 // Alerts on the on-prem OCR pickup (#1139): `usnm-ingest ocr-sync`, hourly at
-// minute 17 on pve-laptop CT 215 (usnm-batch, usnm-ocr-sync.timer), in place of
+// minute 17 in the batch container (usnm-ocr-sync.timer), in place of
 // the Azure job usnm-ocrs-caj-<env> whose alerts (ingest-alerts.bicep) read its
 // console logs. The run's JSON lines stay in the container's journal; what reaches
 // Azure is the metrics it exports to the environment's Application Insights
@@ -83,7 +83,7 @@ var rules = [
   {
     name: alertNames.failed
     displayName: 'OCR pickup failed'
-    description: 'A run of the on-prem OCR pickup (usnm-ingest ocr-sync, usnm-ocr-sync.service in pve-laptop CT 215) ended in error in the last 30 minutes; Detail says when the last one ended. Nothing it checked is lost: the next hourly run picks up where this one stopped. Next: in CT 215, journalctl -u usnm-ocr-sync --since -2h for the "command failed" line (the whole error chain), and reference/status/ocr-local.json for the last run that got through.'
+    description: 'A run of the on-prem OCR pickup (usnm-ingest ocr-sync, usnm-ocr-sync.service in the batch container) ended in error in the last 30 minutes; Detail says when the last one ended. Nothing it checked is lost: the next hourly run picks up where this one stopped. Next: in the batch container, journalctl -u usnm-ocr-sync --since -2h for the "command failed" line (the whole error chain), and reference/status/ocr-local.json for the last run that got through.'
     severity: 2
     frequency: 'PT15M'
     // The query reports the last 30 minutes (two checks), so a row that arrives a few minutes late is still seen.
@@ -94,7 +94,7 @@ var rules = [
   {
     name: alertNames.stale
     displayName: 'OCR pickup not running'
-    description: 'No run of the on-prem OCR pickup (usnm-ingest ocr-sync, hourly at minute 17 in pve-laptop CT 215) has got through for more than 2 hours; Detail says when the last one did. Node output waits in ocr-out meanwhile. Next: in CT 215, systemctl status usnm-ocr-sync.timer usnm-ocr-sync.service and journalctl -u usnm-ocr-sync --since -3h; on pve-laptop, home-infra scripts/lab/batch-ct-ingest.sh --check. If the runs succeed but this stays on, their telemetry isn\'t reaching Application Insights (APPLICATIONINSIGHTS_CONNECTION_STRING in /etc/usnm/ingest.env, the Arc agent).'
+    description: 'No run of the on-prem OCR pickup (usnm-ingest ocr-sync, hourly at minute 17 in the batch container) has got through for more than 2 hours; Detail says when the last one did. Node output waits in ocr-out meanwhile. Next: in the batch container, systemctl status usnm-ocr-sync.timer usnm-ocr-sync.service and journalctl -u usnm-ocr-sync --since -3h; on its host, home-infra scripts/lab/batch-ct-ingest.sh --check. If the runs succeed but this stays on, their telemetry isn\'t reaching Application Insights (APPLICATIONINSIGHTS_CONNECTION_STRING in /etc/usnm/ingest.env, the Arc agent).'
     severity: 2
     frequency: 'PT15M'
     // Two days, the longest a log alert reads, so the last good run stays in view (and
@@ -106,7 +106,7 @@ var rules = [
   {
     name: alertNames.backlog
     displayName: 'OCR output waiting over 72 hours'
-    description: 'The on-prem OCR pickup\'s last run left node output in ocr-out that is more than 72 hours old; Detail says since when; the query results link has how many parts and how old. ocr-out deletes blobs 30 days after their last change. Next: reference/status/ocr-local.json (parts_left, oldest_age_s) and, in CT 215, journalctl -u usnm-ocr-sync; raise --max-parts, or start extra runs with usnm-ingest-run ocr-sync.'
+    description: 'The on-prem OCR pickup\'s last run left node output in ocr-out that is more than 72 hours old; Detail says since when; the query results link has how many parts and how old. ocr-out deletes blobs 30 days after their last change. Next: reference/status/ocr-local.json (parts_left, oldest_age_s) and, in the batch container, journalctl -u usnm-ocr-sync; raise --max-parts, or start extra runs with usnm-ingest-run ocr-sync.'
     severity: 3
     frequency: 'PT1H'
     window: 'PT3H'

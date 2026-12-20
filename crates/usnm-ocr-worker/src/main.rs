@@ -304,7 +304,7 @@ enum Command {
         /// Gap between image requests to LoC's IIIF server.
         #[arg(long, env = "USNM_OCR_TILE_GAP_MS", default_value_t = 1000)]
         tile_gap_ms: u64,
-        /// The scan server on pve-big (`http://<host>:8380`): a page's scan
+        /// The scan server on the storage host (`http://<host>:8380`): a page's scan
         /// is read from there when it checks out against its sidecar, else
         /// fetched from LoC. Unset: no cache.
         #[arg(long, env = "USNM_OCR_SCAN_CACHE_URL")]
@@ -801,7 +801,7 @@ enum Command {
     },
     /// Serve the prefetched scans to the OCR nodes over HTTP (#368): GET
     /// scans and sidecars and PUT manifests (never DELETE), from the
-    /// --allow hosts only. Runs in the scan-fetch container on pve-big.
+    /// --allow hosts only. Runs in the scan-fetch container on the storage host.
     ServeScans {
         /// `/tank/ocr/scans`, holding `keep/` and `buffer/`.
         #[arg(long, env = "USNM_SCANSERVE_SCANS", default_value = "/tank/ocr/scans")]

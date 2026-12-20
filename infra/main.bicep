@@ -176,13 +176,13 @@ param boincHandoffRunner string = ''
 @description('Let boincHandoffRunner run the BOINC batch controller on-prem (#866, docs/boinc/server/batch-scheduler.md): Reader on the subscription and a custom role that updates and starts the hand-off and bridge jobs (modules/boinc-controller.bicep). Needs the hand-off job and boincHandoffRunner. Off removes the grants.')
 param boincControllerOnPrem bool = false
 
-@description('Let boincHandoffRunner, the batch controller (CT 211), delete blobs in boinc-handoff for the daily held-page archive (#835, docs/boinc/server/batch-scheduler.md): a custom role with blobs/delete only, assigned on that container only (modules/ocr-exchange.bicep). Needs ocrNodes, boincControllerOnPrem and boincHandoffRunner. Off removes the grant and the role.')
+@description('Let boincHandoffRunner, the batch controller (in the scan-fetch container), delete blobs in boinc-handoff for the daily held-page archive (#835, docs/boinc/server/batch-scheduler.md): a custom role with blobs/delete only, assigned on that container only (modules/ocr-exchange.bicep). Needs ocrNodes, boincControllerOnPrem and boincHandoffRunner. Off removes the grant and the role.')
 param boincHeldArchive bool = false
 
 @description('The BOINC server runs on-prem (#942): its Azure stack keeps no Log Analytics workspace, so the scan fetcher gets no reader grant there (modules/boinc-handoff-logs.bicep). Set with "server": "onprem" in boinc/infra/boinc/env/<env>.json.')
 param boincServerOnPrem bool = false
 
-@description('Let boincHandoffRunner, the scan fetcher (pve-big CT 211), publish its fetched-scans list (#1056): the node writer role on ocr-out (list, read, create; no delete), for `usnm-ocr-worker publish-fetched`. Needs ocrNodes and boincHandoffRunner. Off removes the grant.')
+@description('Let boincHandoffRunner, the scan-fetch container, publish its fetched-scans list (#1056): the node writer role on ocr-out (list, read, create; no delete), for `usnm-ocr-worker publish-fetched`. Needs ocrNodes and boincHandoffRunner. Off removes the grant.')
 param scanFetchPublishFetched bool = false
 
 @description('Let boincOnPremHost run `usnm-boinc claim` and `collect` on-prem (#967 phase 3): it gets the hand-off job\'s grants, Cosmos `ops`, the ledger writer on curated, reader on reference and the node writer role on ocr-out (modules/boinc-handoff-runner.bicep), and Message Processor and Sender on ocr-priority and ocr-bulk (modules/ocr-exchange.bicep). Needs ocrNodes and, for the Cosmos steps, cosmosOnPremAccess. Off removes the grants.')
@@ -332,16 +332,16 @@ param jaOcrAlerts bool = false
 @description('Explicitly arm Japanese run freshness only while a run is expected. False for intentional idle.')
 param jaOcrExpectActive bool = false
 
-@description('Let ocrDamageRunner, an on-prem host\'s own Arc machine identity (pve-laptop CT 215, usnm-batch), write the OCR damage tables (#296, `usnm-ingest ocr-damage`): create new blobs under curated/audit/damage/ only, with no read, overwrite or delete (modules/damage-writer.bicep). The role stays while ocrDamageRunner is set (modules/damage-writer-role.bicep). It reads curated and reference through the on-prem hosts\' group, so pair it with jaOcrOnPrem. Off removes the grant and keeps the role.')
+@description('Let ocrDamageRunner, the batch container\'s own Arc machine identity, write the OCR damage tables (#296, `usnm-ingest ocr-damage`): create new blobs under curated/audit/damage/ only, with no read, overwrite or delete (modules/damage-writer.bicep). The role stays while ocrDamageRunner is set (modules/damage-writer-role.bicep). It reads curated and reference through the on-prem hosts\' group, so pair it with jaOcrOnPrem. Off removes the grant and keeps the role.')
 param ocrDamageOnPrem bool = false
 
 @description('Object id of the OCR damage tables\' writer, an on-prem host\'s own Arc machine identity (usnm-batch-arcs-<env>, with ocrDamageOnPrem), not the on-prem hosts\' group. Settings only, never in the repository.')
 param ocrDamageRunner string = ''
 
-@description('Run the OCR pickup on-prem (#917): `usnm-ingest ocr-sync` hourly, and ocr-seed, ocr-enqueue and ocr-requeue by hand, on batchHost (pve-laptop CT 215, usnm-batch) as its own Arc machine identity. It gets the lake role on curated (writes under ocr-local/ only), reference (status/ocr-local.json only) and ocr-requests, the exchange role on ocr-out and ocr-quarantine, the queue roles ocr-sync uses, Cosmos `ops`, Monitoring Metrics Publisher and AcrPull (modules/ocr-sync-runner.bicep). Needs ocrNodes. Pair it with USNM_OCR_SYNC_CRON `manual`, so the Azure job stops seeding. Off removes the grants and keeps the roles.')
+@description('Run the OCR pickup on-prem (#917): `usnm-ingest ocr-sync` hourly, and ocr-seed, ocr-enqueue and ocr-requeue by hand, on batchHost (the batch container) as its own Arc machine identity. It gets the lake role on curated (writes under ocr-local/ only), reference (status/ocr-local.json only) and ocr-requests, the exchange role on ocr-out and ocr-quarantine, the queue roles ocr-sync uses, Cosmos `ops`, Monitoring Metrics Publisher and AcrPull (modules/ocr-sync-runner.bicep). Needs ocrNodes. Pair it with USNM_OCR_SYNC_CRON `manual`, so the Azure job stops seeding. Off removes the grants and keeps the roles.')
 param ocrSyncOnPrem bool = false
 
-@description('Object id of the batch container\'s own Arc machine identity (usnm-batch-arcs-<env>, pve-laptop CT 215), for ocrSyncOnPrem. Settings only, never in the repository.')
+@description('Object id of the batch container\'s own Arc machine identity (usnm-batch-arcs-<env>), for ocrSyncOnPrem. Settings only, never in the repository.')
 param batchHost string = ''
 
 @description('Let batchHost run `usnm-ingest import-staged-run --version V --current` (#917), in place of an execution of the ingest job: Cosmos Data Contributor on `index_runs` beside ocrSyncOnPrem\'s `ops` (the writer lock and ops/current). Needs ocrSyncOnPrem. Off removes the grant.')
@@ -1455,7 +1455,7 @@ module ingestAlerts 'modules/ingest-alerts.bicep' = if (!empty(emails) && ingest
   }
 }
 
-// The on-prem OCR pickup (ocr-sync in pve-laptop CT 215, #1139): failed runs, no
+// The on-prem OCR pickup (ocr-sync in the batch container, #1139): failed runs, no
 // run for more than 2 hours, and the ocr-out backlog, from the metrics it exports.
 module ocrSyncAlertRules 'modules/ocr-sync-alerts.bicep' = if (!empty(emails) && ocrSyncAlerts && ocrSyncOnPrem) {
   scope: rg

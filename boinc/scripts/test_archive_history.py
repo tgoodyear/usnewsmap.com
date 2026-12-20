@@ -821,7 +821,7 @@ class DiskContainer:
     @lease_blob_state.setter
     def lease_blob_state(self, state):
         if state == "leased":
-            self.holder = self.lock.acquire(self.root, "a-tick", "ct211", 1, 3600, plan=self.plan)
+            self.holder = self.lock.acquire(self.root, "a-tick", "host-a", 1, 3600, plan=self.plan)
         else:
             self.lock.release(self.root, "a-tick", self.holder["generation"], self.plan)
 
@@ -918,7 +918,7 @@ class OpenContainerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.config_path = self.root / "boinc-priority-controller.native-feed-7.json"
         self.switch = self.root / "side-by-side"
-        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@usnm-boinc.tjg.fyi", "--"]}
+        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@boinc-server.example", "--"]}
 
     def tearDown(self):
         self.tmp.cleanup()

@@ -11,7 +11,7 @@ bounds from `plan_class_spec.xml` and, with `--show-shmem`, parses the feeder's
 shared-memory cache. It prints one JSON snapshot and writes nothing. `report`
 reads that snapshot and prints Markdown tables; it needs no database.
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - collect \
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - collect \
         --since 2026-10-28T00:00:00Z --show-shmem /project/usnmocr/bin/show_shmem' \
         < boinc/scripts/qwen-dispatch-fairness.py > snapshot.json
     $ boinc/scripts/qwen-dispatch-fairness.py report --snapshot snapshot.json

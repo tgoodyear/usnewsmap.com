@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy a scan prefetch manifest (#368) from the exchange account's ocr-out
-# container to pve-big, on an OCR node, as root. The node's Arc identity can
+# container to the storage host, on an OCR node, as root. The node's Arc identity can
 # already read ocr-out (ADR-0015 decision 5), so this needs no new role,
 # and the file goes from Azure to the node to the scan server in the
 # scan-fetch container, never through anyone's laptop.

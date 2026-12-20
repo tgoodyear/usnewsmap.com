@@ -1857,7 +1857,7 @@ class ArchiveSteps(unittest.TestCase):
 
     def test_a_change_is_fenced_by_the_controllers_lock(self):
         module = self.lock()
-        record = module.acquire(self.root, "archive-x", "ct211", 1, 300)
+        record = module.acquire(self.root, "archive-x", "host-a", 1, 300)
         items = [{"name": self.name, "etag": self.etag(self.name)}]
         done = self.delete(items, "LOCK_HOLDER=someone-else", f"LOCK_GENERATION={record['generation']}")
         self.assertIn("controller lock is not this controller's", done.stderr.decode())
@@ -1870,7 +1870,7 @@ class ArchiveSteps(unittest.TestCase):
 
     def test_a_plans_fence_is_its_own_record(self):
         module = self.lock()
-        record = module.acquire(self.root, "archive-y", "ct211", 1, 300, plan="native-feed-7")
+        record = module.acquire(self.root, "archive-y", "host-a", 1, 300, plan="native-feed-7")
         items = [{"name": self.name, "etag": self.etag(self.name)}]
         done = self.delete(items, "LOCK_HOLDER=archive-y", f"LOCK_GENERATION={record['generation']}", "PLAN_SCOPE=native-feed-7")
         self.assertIn("controller lock is not this controller's", done.stderr.decode())  # no LOCK_PLAN: the global record

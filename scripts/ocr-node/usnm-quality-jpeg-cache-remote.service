@@ -1,6 +1,6 @@
 # The quality wave's page JPEG cache (#850) on another LAN host: the same script as
 # usnm-quality-jpeg-cache.service, reading each master and its sidecar from the scan
-# server (--scan-server) instead of /tank, so a host with idle CPU adds to CT 211's.
+# server (--scan-server) instead of /tank, so a host with idle CPU adds to the scan-fetch container's.
 # The host's Arc machine identity needs the hand-off writer role (the private setting
 # USNM_QUALITY_JPEG_WRITERS) and the host must be on the scan server's --allow. Its
 # settings are in /etc/usnm/quality-jpeg-cache.env (ACCOUNT, LIST, WORKERS,

@@ -1,6 +1,6 @@
 //! A partitioned base's pages through Kafka (#283): the on-prem writer reads
 //! them with a Kafka source of several indexing pipelines instead of the v1
-//! ingest API's one. Measured on pve-big (20,000 of the build's pages, 2.2
+//! ingest API's one. Measured on the storage host (20,000 of the build's pages, 2.2
 //! GB): v1 accepted about 130 pages/s on one node, a Kafka source with 1, 2
 //! and 4 pipelines indexed 341, 509 and 754.
 //!

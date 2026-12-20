@@ -1,6 +1,6 @@
 //! Scans read from the prefetch cache over HTTP before asking LoC (#368,
 //! ADR-0015 decision 9). The scan server in the scan-fetch container on
-//! pve-big (`serve-scans`) serves `/scans/<set>/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`
+//! the storage host (`serve-scans`) serves `/scans/<set>/<batch>/<lccn>/<date>/<ed>/<seq>.<jp2|jpg>`
 //! and its sidecar; the node mounts nothing.
 //!
 //! The worker asks for the keep set's copy, then the buffer set's, with

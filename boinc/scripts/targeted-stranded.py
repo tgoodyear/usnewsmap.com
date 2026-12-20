@@ -49,7 +49,7 @@ the window out, run `settle --apply` while the scheduler is stopped for maintena
 
 Run `plan` and `settle` inside the BOINC server container, as root:
 
-    ssh root@<boinc host> 'pct exec 230 -- podman exec -i usnm-boinc-server python3 - plan' \\
+    ssh root@<boinc host> 'pct exec <onprem-ct> -- podman exec -i usnm-boinc-server python3 - plan' \\
         < boinc/scripts/targeted-stranded.py
 
 `settle --apply` needs `--app`, `--max-units`, `--confirm-count` (the units of that app this

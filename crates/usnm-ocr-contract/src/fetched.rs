@@ -1,4 +1,4 @@
-//! The list of pages whose scans are on pve-big (#368, 12 Step 11).
+//! The list of pages whose scans are on the storage host (#368, 12 Step 11).
 //!
 //! The seeder runs in Azure and can't reach the scan server on the LAN, so
 //! a node relays the server's index: `usnm-ocr-worker publish-fetched`

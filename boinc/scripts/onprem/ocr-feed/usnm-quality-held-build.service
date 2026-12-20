@@ -1,4 +1,4 @@
-# The held-only quality pass's next manifest (#2139), in the batch container CT215:
+# The held-only quality pass's next manifest (#2139), in the batch container:
 # ocr_manifest.py build-quality --held-only takes the quality pass's ranking (worst first,
 # round-robin over title and decade, whole issues) but only pages whose scans are already on the
 # scan server, so the fetcher makes no LoC request. It queues them as queue-quality-held-<stamp>,

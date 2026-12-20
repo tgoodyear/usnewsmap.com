@@ -693,7 +693,7 @@ case "$seen" in
 esac
 echo "scratch: $(findmnt -no SOURCE,OPTIONS "$SCRATCH")"
 
-# The NFS share of pve-big's tank/ocr that an earlier version mounted here:
+# The NFS share of the storage host's tank/ocr that an earlier version mounted here:
 # the scans now come over HTTP, so the mount and its fstab line go.
 if grep -q "[[:space:]]${OCR_DATA_DIR}[[:space:]]" /etc/fstab; then
   step "Removing the old OCR data mount at $OCR_DATA_DIR"
