@@ -1419,6 +1419,10 @@ jobs:
         run: scripts/ci/web-e2e.sh --step build
       - name: Start the API on the synthetic fixtures
         run: scripts/ci/start-api-fixtures.sh
+        # A free port, not 8080: runners that share a network namespace would
+        # otherwise fail each other's run or serve each other's tests (#2375).
+        env:
+          USNM_E2E_PORT: auto
       - name: Run the end-to-end suite
         run: scripts/ci/web-e2e.sh --step test
         env:
@@ -1432,6 +1436,7 @@ jobs:
             web/playwright-report
             web/test-results
             api.log
+            api.port-taken-*.log
             cargo-build.log
             playwright-install.log
 
