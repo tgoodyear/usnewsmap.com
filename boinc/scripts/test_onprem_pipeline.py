@@ -781,6 +781,29 @@ with open({str(lock_path)!r}, 'a') as lock:
             with self.assertRaises(subprocess.CalledProcessError):
                 artifacts.run_build(["podman", "build"], 5)
 
+    def test_a_timed_out_builds_background_child_no_longer_holds_the_inherited_lock(self):
+        # Real processes, no mocks: the build's shell leaves a background child that inherited
+        # the lock, and ending only the shell would leave the lock held.
+        path = self.directory / "step.lock"
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = self.directory / "started"
+            script = "sleep 60 & touch " + str(started) + "; wait"
+            with patch.object(artifacts, "LOCK_FD", lock.fileno()):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    artifacts.run_build(["bash", "-c", script], 2)
+            self.assertTrue(started.exists())
+        # This process has closed its own handle. Any survivor of the group would still hold it.
+        with path.open("a") as other:
+            for _ in range(50):
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            else:
+                self.fail("a process of the timed-out build still holds the lock")
+
     def build_step(self, failure, helper):
         self.p.state.setdefault("workspaces", {})["artifacts"] = {"commit": "a" * 40}
         seen = {}
@@ -815,7 +838,8 @@ with open({str(lock_path)!r}, 'a') as lock:
     def test_a_build_failure_says_whether_the_lock_may_still_be_held(self):
         current = Path(artifacts.__file__).read_text()
         message, _ = self.build_step(pipeline.CommandFailed("ssh", artifacts.BUILD_TIMED_OUT), current)
-        self.assertRegex(message, "shared limit of 13800 s and were ended; the step lock is free")
+        self.assertRegex(message, "shared limit of 13800 s and were ended with their process group; "
+                                  "a process that left the group could still hold the production step lock")
         self.assertIn("--approve-retry server", message)
         message, _ = self.build_step(pipeline.CommandFailed("ssh", 255), current)
         self.assertRegex(message, "connection failed or was lost.*may still be.*holding the production step lock")

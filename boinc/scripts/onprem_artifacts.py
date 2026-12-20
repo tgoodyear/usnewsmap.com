@@ -22,8 +22,9 @@ BUSY = 75
 BUILD_STAGE_SECS = 13800
 # What the pipeline waits past the stage's limit for the operation to report.
 BUILD_WAIT_MARGIN_SECS = 600
-# The build operation's exit status when the stage passed its limit: the builds were ended, the
-# lock is free and the images already built are kept.
+# The build operation's exit status when the stage passed its limit: the running build's process
+# group was ended and the images already built are kept. A process that left the group is not
+# ended, so this status alone does not show that the lock is free.
 BUILD_TIMED_OUT = 76
 COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "updated-controller-unseen", "left-unread",
                "left-pin-mismatch", "left-config-differs", "left-write-failed")
@@ -325,7 +326,8 @@ def wait_for_jobs():
 
 def run_build(argv, timeout):
     """Runs one image build in its own process group and ends the whole group when the time runs
-    out, so nothing the build started keeps the inherited step lock open after it."""
+    out, so nothing in the group keeps the inherited step lock open after it. A process that
+    moved to a session of its own is outside the group and is not ended."""
     process = subprocess.Popen(argv, stdout=sys.stderr, start_new_session=True,
                                pass_fds=() if LOCK_FD is None else (LOCK_FD,))
     try:

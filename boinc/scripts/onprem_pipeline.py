@@ -261,9 +261,10 @@ class OnpremPipeline(Pipeline):
         except CommandFailed as exc:
             if exc.returncode == BUILD_TIMED_OUT:
                 raise PipelineError(
-                    f"the image builds passed their shared limit of {limit} s and were ended; the step lock "
-                    "is free and the images already built are kept, so --approve-retry server resumes "
-                    "from them") from exc
+                    f"the image builds passed their shared limit of {limit} s and were ended with their "
+                    "process group; a process that left the group could still hold the production step "
+                    "lock, so check that none is left before --approve-retry server, which resumes from "
+                    "the images already built") from exc
             if exc.returncode == SSH_FAILED:
                 raise PipelineError("the connection failed or was lost during the image build" + still_held) from exc
             raise
