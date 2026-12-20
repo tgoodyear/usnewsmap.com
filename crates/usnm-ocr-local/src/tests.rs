@@ -365,6 +365,7 @@ fn queued(doc_id: &str, batch: &str, reason: &str) -> Queued {
         request_day: None,
         retry_message_at: None,
         retry_run: None,
+        column_cut_reread: None,
         queued_at: Utc::now() - chrono::Duration::hours(1),
     }
 }
@@ -1786,6 +1787,7 @@ async fn real_loc_batches_seed_enqueue_and_sync_with_original_case() {
                 plan: "mixed-case".into(),
                 batch: Some(batch.into()),
                 include_outstanding: false,
+                column_cut_reread: None,
                 dry_run: false,
             },
             &fx.gate().await,
@@ -1949,6 +1951,7 @@ async fn bulk_enqueue_leaves_a_permanent_failure_alone() {
         plan: "other-plan".into(),
         batch: None,
         include_outstanding: false,
+        column_cut_reread: None,
         dry_run: false,
     };
     let bulk = enqueue::enqueue(
@@ -1996,6 +1999,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         plan: "pilot-test".into(),
         batch: None,
         include_outstanding: false,
+        column_cut_reread: None,
         dry_run: false,
     };
     let r = enqueue::enqueue(
@@ -2047,6 +2051,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         &fx.queue,
         &EnqueueOptions {
             include_outstanding: true,
+            column_cut_reread: None,
             ..opts.clone()
         },
         &fx.gate().await,
@@ -3339,6 +3344,7 @@ async fn ask_for(fx: &Fx, seqs: &[u16], dry_run: bool) -> enqueue::QueueReport {
             plan: "scan-gate".into(),
             batch: None,
             include_outstanding: false,
+            column_cut_reread: None,
             dry_run,
         },
         &fx.gate().await,
@@ -3700,6 +3706,7 @@ async fn park(fx: &Fx, records: &[super::scan_gate::Awaiting]) {
             queued_at: r.queued_at,
             retry_message_at: None,
             retry_run: None,
+            column_cut_reread: None,
         })
         .collect();
     fx.ask(&rows).await;
@@ -4109,4 +4116,81 @@ async fn a_lease_lost_while_awaiting_records_upload_writes_no_ledger_rows() {
     let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
     assert_eq!(l.outstanding_count(), 0);
     assert!(take_all(&fx, PRIORITY).await.is_empty());
+}
+
+/// #2122: `--column-cut-reread` writes the list's sha256 on each ledger row,
+/// sends only pages whose scans are held, and refuses `--include-outstanding`
+/// and a value that isn't a sha256. A node's unmarked answer doesn't settle
+/// the reservation.
+#[tokio::test]
+async fn a_column_cut_re_read_is_reserved_with_its_list() {
+    let fx = fixture(true).await;
+    let doc = key(4).doc_id();
+    let list = "c".repeat(64);
+    let opts = EnqueueOptions {
+        pages: vec![doc.clone()],
+        reason: Reason::Bulk,
+        plan: "colcut-reread".into(),
+        batch: None,
+        include_outstanding: false,
+        column_cut_reread: Some(list.clone()),
+        dry_run: false,
+    };
+    let run = |opts: EnqueueOptions, gate: super::scan_gate::ScanGate| {
+        let fx = &fx;
+        async move {
+            enqueue::enqueue(
+                &fx.state,
+                fx.stores.curated.as_ref(),
+                fx.stores.reference.as_ref(),
+                &fx.queue,
+                &opts,
+                &gate,
+            )
+            .await
+        }
+    };
+    for bad in [
+        EnqueueOptions {
+            include_outstanding: true,
+            ..opts.clone()
+        },
+        EnqueueOptions {
+            column_cut_reread: Some("C".repeat(64)),
+            ..opts.clone()
+        },
+    ] {
+        assert!(run(bad, fx.gate().await).await.is_err());
+    }
+    // The scan isn't held: skipped, with no ledger row and nothing parked.
+    let unheld = run(
+        opts.clone(),
+        super::scan_gate::ScanGate::Unavailable(String::new()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unheld.queued, 0, "{unheld:?}");
+    assert_eq!(unheld.skipped.get("reread_scan_not_held"), Some(&1));
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(!l.queued.contains_key(&doc));
+    let r = run(opts.clone(), fx.gate().await).await.unwrap();
+    assert_eq!(r.queued, 1, "{r:?}");
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(
+        l.outstanding(&doc).unwrap().column_cut_reread.as_deref(),
+        Some(list.as_str())
+    );
+    // A node's ordinary read of the page is refused, and the row stays outstanding.
+    fx.node_writes(&row(4, &GERMAN.repeat(4)), ALTO, &stamp(2))
+        .await;
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 0, "{:?}", status.last_run);
+    assert_eq!(
+        status.last_run.rejected.get("column_cut_reread"),
+        Some(&1),
+        "{:?}",
+        status.last_run
+    );
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(l.outstanding(&doc).is_some());
 }

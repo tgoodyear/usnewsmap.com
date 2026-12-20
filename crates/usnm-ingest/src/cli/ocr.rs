@@ -378,6 +378,12 @@ pub(crate) struct OcrEnqueueArgs {
     /// wrote its ledger rows but failed to put some messages.
     #[arg(long)]
     include_outstanding: bool,
+    /// Queue the pages as column-cut re-reads (#2122): the sha256 of the
+    /// pinned re-read list (`HANDOFF_REREAD_LIST_SHA256`). Each ledger row
+    /// carries it, and only output marked with it settles the row. Refused
+    /// with `--include-outstanding`; a page whose scan isn't held is skipped.
+    #[arg(long)]
+    column_cut_reread: Option<String>,
     /// The exchange account's `ocr-out`, for the scan gate: only pages on
     /// the newest fetched list there (`fetched/<manifest>/`) are sent; the
     /// rest get their ledger rows and wait under `ocr-local/awaiting/` for
@@ -840,6 +846,7 @@ pub(crate) async fn ocr_enqueue_command(
         plan,
         batch,
         include_outstanding,
+        column_cut_reread,
         out_url,
         manifest,
         fetched_list,
@@ -851,6 +858,7 @@ pub(crate) async fn ocr_enqueue_command(
         plan: plan.clone(),
         batch: batch.clone(),
         include_outstanding: *include_outstanding,
+        column_cut_reread: column_cut_reread.clone(),
         dry_run: *dry_run,
     };
     let gate = scan_gate(&state, out_url, manifest, fetched_list).await?;

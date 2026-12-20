@@ -13,7 +13,10 @@
 //! under a column-cut plan's pinned re-read list, the list's sha256, and
 //! null for every other read (#2122). The release serves such a read of the
 //! page over every read without it ([`crate::replace`]). Readers take v1, v2
-//! and v3 parts; `encode` writes v3.
+//! and v3 parts. `encode` writes v2 unless a row is marked, and v3 only then,
+//! so the parts of every other read stay readable by a reader that predates
+//! v3: only a marked re-read's part needs one that knows it, and that reader
+//! goes out before the first re-read is enqueued.
 
 use std::sync::Arc;
 
@@ -111,6 +114,11 @@ pub struct Imported {
 
 /// The columns after the overlay's.
 pub fn extra_fields() -> Vec<Field> {
+    extra_fields_v(3)
+}
+
+/// The columns after the overlay's, as schema `version` (2 or 3) has them.
+fn extra_fields_v(version: u8) -> Vec<Field> {
     let s = |n: &str, null: bool| Field::new(n, DataType::Utf8, null);
     let f = |n: &str| Field::new(n, DataType::Float64, true);
     let i = |n: &str| Field::new(n, DataType::Int32, true);
@@ -131,20 +139,27 @@ pub fn extra_fields() -> Vec<Field> {
         f("loc_function_share"),
         i("loc_head"),
         s("ocr_reason", false),
-        s("column_cut_reread", true),
     ]
+    .into_iter()
+    .chain((version >= 3).then(|| s("column_cut_reread", true)))
+    .collect()
 }
 
 pub fn schema() -> SchemaRef {
+    schema_v(3)
+}
+
+/// Schema `version` (2 or 3): what `encode` writes.
+fn schema_v(version: u8) -> SchemaRef {
     let mut fields: Vec<Field> = usnm_overlay::schema()
         .fields()
         .iter()
         .map(|f| f.as_ref().clone())
         .collect();
-    fields.extend(extra_fields());
+    fields.extend(extra_fields_v(version));
     Arc::new(Schema::new_with_metadata(
         fields,
-        [(SCHEMA_VERSION_KEY.to_owned(), "3".to_owned())]
+        [(SCHEMA_VERSION_KEY.to_owned(), version.to_string())]
             .into_iter()
             .collect::<std::collections::HashMap<_, _>>(),
     ))
@@ -266,14 +281,21 @@ pub fn encode(rows: &[Imported]) -> anyhow::Result<Vec<u8>> {
     cols.push(Arc::new(StringArray::from_iter_values(
         rows.iter().map(|r| r.reason.as_str()),
     )));
-    cols.push(Arc::new(reread.finish()));
+    // v3 only for a part with a marked re-read (#2122): every other part is
+    // written as before, for readers that predate the column.
+    let marked = rows.iter().any(|r| r.column_cut_reread.is_some());
+    let version = if marked { 3 } else { 2 };
+    if marked {
+        cols.push(Arc::new(reread.finish()));
+    }
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(
             ZstdLevel::try_new(6).expect("valid level"),
         ))
         .build();
-    let mut w = ArrowWriter::try_new(Vec::new(), schema(), Some(props))?;
-    w.write(&RecordBatch::try_new(schema(), cols)?)?;
+    let schema = schema_v(version);
+    let mut w = ArrowWriter::try_new(Vec::new(), schema.clone(), Some(props))?;
+    w.write(&RecordBatch::try_new(schema, cols)?)?;
     Ok(w.into_inner()?)
 }
 
@@ -497,8 +519,8 @@ mod tests {
         }
     }
 
-    /// A part as an older writer made it: `encode`'s v3 columns without
-    /// `column_cut_reread`, then the reasons given.
+    /// A part as an older writer made it: `encode`'s v2 columns, then the
+    /// reasons given.
     fn part(version: Option<&str>, reason: Option<&str>, legacy: &str, alias: &str) -> Bytes {
         let reader =
             ParquetRecordBatchReaderBuilder::try_new(Bytes::from(encode(&[imported()]).unwrap()))
@@ -513,9 +535,6 @@ mod tests {
             .map(|field| field.as_ref().clone())
             .collect();
         let mut cols = batch.columns().to_vec();
-        assert_eq!(fields.last().unwrap().name(), "column_cut_reread");
-        fields.pop();
-        cols.pop();
         cols[batch.schema().index_of("loc_text").unwrap()] =
             Arc::new(StringArray::from(vec![legacy]));
         cols[batch.schema().index_of("reason").unwrap()] = Arc::new(StringArray::from(vec![alias]));
@@ -596,13 +615,39 @@ mod tests {
         }
     }
 
+    /// The schema version of an encoded part.
+    fn written_version(bytes: Bytes) -> String {
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        builder.schema().metadata()[SCHEMA_VERSION_KEY].clone()
+    }
+
+    #[test]
+    fn only_a_part_with_a_marked_re_read_is_written_as_version_three() {
+        // Unmarked rows: v2, without the column, as before #2122.
+        let plain = Bytes::from(encode(&[imported(), imported()]).unwrap());
+        assert_eq!(written_version(plain.clone()), "2");
+        let builder = ParquetRecordBatchReaderBuilder::try_new(plain.clone()).unwrap();
+        assert!(builder.schema().index_of("column_cut_reread").is_err());
+        assert!(read_scores(plain)
+            .unwrap()
+            .iter()
+            .all(|r| r.column_cut_reread.is_none()));
+        // One marked row makes the part v3.
+        let mut cut = imported();
+        cut.column_cut_reread = Some(SHA.into());
+        let marked = Bytes::from(encode(&[imported(), cut]).unwrap());
+        assert_eq!(written_version(marked), "3");
+    }
+
     #[test]
     fn a_marker_that_is_not_a_sha256_is_neither_written_nor_read() {
         let mut cut = imported();
         cut.column_cut_reread = Some("ABC".into());
         assert!(encode(&[cut]).is_err());
         // A v2 label on a part with the v3 column is refused too.
-        let bytes = Bytes::from(encode(&[imported()]).unwrap());
+        let mut marked = imported();
+        marked.column_cut_reread = Some(SHA.into());
+        let bytes = Bytes::from(encode(&[marked]).unwrap());
         let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
             .unwrap()
             .build()

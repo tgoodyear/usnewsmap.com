@@ -327,8 +327,8 @@ fn run_of(path: &str) -> &str {
 /// and only for a page on the pinned re-read list of a column-cut plan, so
 /// every other page is chosen as before. Revocations and holds remove rows
 /// before this runs: a held or revoked re-read lets the page's other
-/// readings compete again.
-fn prefer(a: (&StoredRow, usize, usize), b: (&StoredRow, usize, usize)) -> bool {
+/// readings compete again. `ocr-sync --report` tallies with it too.
+pub(crate) fn prefer(a: (&StoredRow, usize, usize), b: (&StoredRow, usize, usize)) -> bool {
     let (ca, cb) = (
         a.0.column_cut_reread.is_some(),
         b.0.column_cut_reread.is_some(),
@@ -661,7 +661,7 @@ pub fn revocations_digest(revoked: &[Revocation]) -> String {
             let mut readings: Vec<(u64, &String)> =
                 r.host_readings.iter().map(|(p, n)| (*p, n)).collect();
             readings.sort();
-            json!([
+            let mut part = json!([
                 r.path,
                 r.reason,
                 r.reference,
@@ -673,7 +673,12 @@ pub fn revocations_digest(revoked: &[Revocation]) -> String {
                 r.hosts,
                 pages,
                 readings
-            ])
+            ]);
+            // Only when set (#2122), so a revocation without it keeps the digest it had.
+            if let (Some(list), Value::Array(items)) = (&r.column_cut_reread, &mut part) {
+                items.push(json!({ "column_cut_reread": list }));
+            }
+            part
         })
         .collect();
     parts.sort_by_key(Value::to_string);
@@ -1834,6 +1839,16 @@ mod tests {
         let mut reversed = revoked.clone();
         reversed.reverse();
         assert_eq!(revocations_digest(&revoked), revocations_digest(&reversed));
+        // A re-read selector (#2122) is part of the digest: revoking another list's re-reads
+        // is another revocation, and one without it keeps the digest it had before.
+        let unmarked = revocations_digest(&revoked);
+        let mut marked = revoked.clone();
+        marked[0].column_cut_reread = Some("a".repeat(64));
+        let mut other = revoked.clone();
+        other[0].column_cut_reread = Some("b".repeat(64));
+        assert_ne!(revocations_digest(&marked), unmarked);
+        assert_ne!(revocations_digest(&marked), revocations_digest(&other));
+        assert_eq!(revocations_digest(&revoked), unmarked);
         // A database that can't be read stops the release.
         assert!(revocations(curated.as_ref(), Some(&db(vec![], true)))
             .await
@@ -1930,6 +1945,17 @@ mod tests {
                 .await
                 .unwrap();
         }
+        // `ocr-sync --report` tallies the reading the release serves: the re-read of page 1.
+        let report = crate::report::run(curated.as_ref()).await.unwrap();
+        let considered = |node: &str| report.by_node.get(node).map_or(0, |t| t.considered);
+        assert_eq!(
+            (
+                considered(NODE_A),
+                considered(NODE_B),
+                report.pages.considered
+            ),
+            (1, 1, 2)
+        );
         let served = |revoked: Vec<Revocation>| {
             let curated = curated.clone();
             async move {

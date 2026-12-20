@@ -479,6 +479,7 @@ fn mine(doc_id: &str, attempt: u32, at: DateTime<Utc>) -> Queued {
         queued_at: at,
         retry_message_at: None,
         retry_run: None,
+        column_cut_reread: None,
     }
 }
 

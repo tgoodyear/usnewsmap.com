@@ -1415,6 +1415,7 @@ mod tests {
                 queued_at: "2026-10-17T00:00:00Z".into(),
                 retry_message_at: None,
                 retry_run: None,
+                column_cut_reread: None,
             },
             terminal: crate::TerminalFailure::from_marker(None),
             previous_error: "e".into(),

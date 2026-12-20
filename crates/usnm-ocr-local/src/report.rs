@@ -109,16 +109,18 @@ pub struct Damage {
 /// Choose each page's row and apply the rule.
 pub fn tally(rows: Vec<StoredRow>, run: &str, parts: usize) -> Report {
     let n = rows.len();
-    let mut best: HashMap<String, StoredRow> = HashMap::new();
-    for r in rows {
-        let rate = |s: &StoredRow| s.ours.damage_rate.unwrap_or(f64::INFINITY);
-        match best.get(&r.doc_id) {
-            Some(b) if rate(b) < rate(&r) || (rate(b) == rate(&r) && b.ocred_at >= r.ocred_at) => {}
+    // Each page's reading as the release chooses it (`replace::prefer`): a
+    // column-cut re-read first (#2122), then the lower rate, then the newer.
+    let mut chosen: HashMap<String, (StoredRow, usize)> = HashMap::new();
+    for (i, r) in rows.into_iter().enumerate() {
+        match chosen.get(&r.doc_id) {
+            Some((b, j)) if !crate::replace::prefer((&r, 0, i), (b, 0, *j)) => {}
             _ => {
-                best.insert(r.doc_id.clone(), r);
+                chosen.insert(r.doc_id.clone(), (r, i));
             }
         }
     }
+    let best: HashMap<String, StoredRow> = chosen.into_iter().map(|(k, (r, _))| (k, r)).collect();
     let mut report = Report {
         run: run.to_owned(),
         at: Utc::now(),

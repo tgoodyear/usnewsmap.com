@@ -1734,6 +1734,7 @@ pub(super) async fn seed(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
+                column_cut_reread: None,
             },
             msg,
         ));
@@ -1864,6 +1865,7 @@ pub(super) async fn seed(
                         DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                     ),
                     retry_run: None,
+                    column_cut_reread: None,
                 },
                 msg,
             ));
@@ -2059,6 +2061,7 @@ pub(super) async fn seed(
                             DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                         ),
                         retry_run: None,
+                        column_cut_reread: None,
                     },
                     msg,
                 ));

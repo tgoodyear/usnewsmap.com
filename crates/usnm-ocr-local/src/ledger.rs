@@ -58,6 +58,11 @@ pub struct Queued {
     /// Legacy rows omit it; queue time can differ from ledger time.
     pub retry_message_at: Option<DateTime<Utc>>,
     pub retry_run: Option<String>,
+    /// A column-cut re-read's reservation (#2122): the pinned re-read list's
+    /// sha256, as `ocr-enqueue --column-cut-reread` (or the BOINC export of a
+    /// marked page) wrote it. Only a read whose published ALTO carries the
+    /// same sha256 settles it, and only such a read is stored marked.
+    pub column_cut_reread: Option<String>,
 }
 
 pub const IMPORTED: &str = "imported";
@@ -91,9 +96,11 @@ pub struct Outcome {
     pub message_sha256: Option<String>,
 }
 
-fn queued_schema() -> SchemaRef {
+/// The queued rows' schema. `column_cut_reread` is written only in a file
+/// with a re-read reservation, so every other file is as it was before #2122.
+fn queued_schema(reread: bool) -> SchemaRef {
     let s = |n: &str| Field::new(n, DataType::Utf8, false);
-    Arc::new(Schema::new(vec![
+    let mut fields = vec![
         s("doc_id"),
         s("batch"),
         Field::new("batch_version", DataType::Int16, false),
@@ -113,7 +120,11 @@ fn queued_schema() -> SchemaRef {
             true,
         ),
         Field::new("retry_run", DataType::Utf8, true),
-    ]))
+    ];
+    if reread {
+        fields.push(Field::new("column_cut_reread", DataType::Utf8, true));
+    }
+    Arc::new(Schema::new(fields))
 }
 
 fn outcome_schema() -> SchemaRef {
@@ -157,6 +168,7 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
     let mut at = TimestampMicrosecondBuilder::new().with_timezone("UTC");
     let mut retry_at = TimestampMicrosecondBuilder::new().with_timezone("UTC");
     let mut retry_run = StringBuilder::new();
+    let mut reread = StringBuilder::new();
     for r in rows {
         doc_id.append_value(&r.doc_id);
         batch.append_value(&r.batch);
@@ -169,23 +181,33 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
         at.append_value(r.queued_at.timestamp_micros());
         retry_at.append_option(r.retry_message_at.map(|at| at.timestamp_micros()));
         retry_run.append_option(r.retry_run.as_deref());
+        anyhow::ensure!(
+            r.column_cut_reread
+                .as_deref()
+                .is_none_or(crate::pages::is_sha256),
+            "invalid column-cut re-read list sha256 for {}",
+            r.doc_id
+        );
+        reread.append_option(r.column_cut_reread.as_deref());
     }
-    write(
-        queued_schema(),
-        vec![
-            Arc::new(doc_id.finish()),
-            Arc::new(batch.finish()),
-            Arc::new(version.finish()),
-            Arc::new(reason.finish()),
-            Arc::new(language.finish()),
-            Arc::new(plan.finish()),
-            Arc::new(attempt.finish()),
-            Arc::new(request_day.finish()),
-            Arc::new(at.finish()),
-            Arc::new(retry_at.finish()),
-            Arc::new(retry_run.finish()),
-        ],
-    )
+    let marked = rows.iter().any(|r| r.column_cut_reread.is_some());
+    let mut cols: Vec<ArrayRef> = vec![
+        Arc::new(doc_id.finish()),
+        Arc::new(batch.finish()),
+        Arc::new(version.finish()),
+        Arc::new(reason.finish()),
+        Arc::new(language.finish()),
+        Arc::new(plan.finish()),
+        Arc::new(attempt.finish()),
+        Arc::new(request_day.finish()),
+        Arc::new(at.finish()),
+        Arc::new(retry_at.finish()),
+        Arc::new(retry_run.finish()),
+    ];
+    if marked {
+        cols.push(Arc::new(reread.finish()));
+    }
+    write(queued_schema(marked), cols)
 }
 
 pub fn encode_outcomes(rows: &[Outcome]) -> anyhow::Result<Vec<u8>> {
@@ -263,6 +285,15 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                     .context("column `retry_run` has an unexpected type")
             })
             .transpose()?;
+        let reread = b
+            .column_by_name("column_cut_reread")
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .context("column `column_cut_reread` has an unexpected type")
+            })
+            .transpose()?;
         let retry_at = b
             .column_by_name("retry_message_at")
             .map(|column| {
@@ -296,6 +327,9 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                 retry_run: retry_run
                     .filter(|runs| !runs.is_null(i))
                     .map(|runs| runs.value(i).to_owned()),
+                column_cut_reread: reread
+                    .filter(|lists| !lists.is_null(i))
+                    .map(|lists| lists.value(i).to_owned()),
             });
         }
     }
@@ -673,4 +707,47 @@ pub async fn write_outcomes(
         bail!("{path} already exists");
     }
     Ok(Some(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(reread: Option<String>) -> Queued {
+        Queued {
+            doc_id: "sn83045462_1890-05-03_ed-1_seq-7".into(),
+            batch: "b".into(),
+            batch_version: 1,
+            reason: "bulk".into(),
+            language: "eng".into(),
+            plan: "p".into(),
+            attempt: 1,
+            request_day: None,
+            queued_at: chrono::DateTime::from_timestamp_micros(1_800_000_000_000_000).unwrap(),
+            retry_message_at: None,
+            retry_run: None,
+            column_cut_reread: reread,
+        }
+    }
+
+    /// #2122: a file writes the re-read column only when a row is marked, so
+    /// an older reader takes every other file; both read back as written.
+    #[test]
+    fn the_re_read_column_is_written_only_for_a_marked_row() {
+        let plain = encode_queued(&[row(None)]).unwrap();
+        let marked = encode_queued(&[row(None), row(Some("a".repeat(64)))]).unwrap();
+        let has_column = |bytes: &[u8]| {
+            bytes
+                .windows(b"column_cut_reread".len())
+                .any(|w| w == b"column_cut_reread")
+        };
+        assert!(!has_column(&plain));
+        assert!(has_column(&marked));
+        assert_eq!(decode_queued(plain.into()).unwrap(), vec![row(None)]);
+        assert_eq!(
+            decode_queued(marked.into()).unwrap(),
+            vec![row(None), row(Some("a".repeat(64)))]
+        );
+        assert!(encode_queued(&[row(Some("A".repeat(64)))]).is_err());
+    }
 }

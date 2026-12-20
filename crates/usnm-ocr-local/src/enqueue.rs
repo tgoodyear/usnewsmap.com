@@ -83,6 +83,7 @@ mod cache_tests {
                 plan: "hit-results".into(),
                 batch: None,
                 include_outstanding: false,
+                column_cut_reread: None,
                 dry_run: false,
             },
             None,
@@ -236,6 +237,7 @@ mod cache_tests {
             plan: "hit-results".into(),
             batch: None,
             include_outstanding: false,
+            column_cut_reread: None,
             dry_run: false,
         };
         let policy = QueuePolicy {
@@ -670,6 +672,12 @@ pub struct EnqueueOptions {
     /// Queue pages the ledger has outstanding too: to recover from a run
     /// that wrote its ledger rows but failed to put some messages.
     pub include_outstanding: bool,
+    /// Queue the pages as column-cut re-reads (#2122): the pinned re-read
+    /// list's sha256, written on each page's ledger row. Only a read whose
+    /// published ALTO carries it settles such a row. Refused with
+    /// `include_outstanding`, and a page whose scan isn't held is skipped
+    /// (`reread_scan_not_held`) rather than left waiting for it.
+    pub column_cut_reread: Option<String>,
     pub dry_run: bool,
 }
 
@@ -763,6 +771,7 @@ pub(super) async fn enqueue_hit_requests(
         plan: "hit-results".into(),
         batch: None,
         include_outstanding: false,
+        column_cut_reread: None,
         dry_run: false,
     };
     enqueue_with_policy(
@@ -804,6 +813,16 @@ async fn enqueue_with_policy(
     }
     if !usnm_store::is_safe_segment(&opts.plan) {
         bail!("--plan must be letters, digits, `.`, `_` or `-`");
+    }
+    if let Some(sha) = &opts.column_cut_reread {
+        if !crate::pages::is_sha256(sha) {
+            bail!("--column-cut-reread takes the re-read list's lowercase sha256");
+        }
+        // A re-read settles a reservation only with its own marked output, so
+        // an outstanding whole-page attempt must be settled and drained first.
+        if opts.include_outstanding {
+            bail!("--column-cut-reread can't be used with --include-outstanding");
+        }
     }
     let mut report = QueueReport::default();
     let prepare = async {
@@ -931,6 +950,18 @@ async fn enqueue_with_policy(
             skip_page(&mut report, "not_published", doc_id, policy.private_pages);
             continue;
         };
+        // A re-read (#2122) goes out only with its scan held: the scan gate's
+        // release drops a page the controller lists as settled, and a page
+        // read whole is, so a parked re-read would never be sent.
+        if opts.column_cut_reread.is_some() && !gate.held(&found.batch, doc_id) {
+            skip_page(
+                &mut report,
+                "reread_scan_not_held",
+                doc_id,
+                policy.private_pages,
+            );
+            continue;
+        }
         if policy
             .min_damage
             .is_some_and(|min| !found.damage_rate.is_some_and(|damage| damage >= min))
@@ -978,6 +1009,7 @@ async fn enqueue_with_policy(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
+                column_cut_reread: opts.column_cut_reread.clone(),
             },
             msg,
         ));
@@ -1313,6 +1345,11 @@ async fn requeue_locked(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
+                // A dead-lettered re-read (#2122) is queued again as one.
+                column_cut_reread: ledger
+                    .queued
+                    .get(&doc_id)
+                    .and_then(|q| q.column_cut_reread.clone()),
             },
             msg,
         ));

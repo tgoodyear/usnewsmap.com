@@ -140,6 +140,11 @@ pub struct Awaiting {
     /// requests) aren't bound by the window.
     #[serde(default)]
     pub seeded: bool,
+    /// The row's re-read list sha256 (#2122). `ocr-enqueue` never parks a
+    /// re-read (it refuses a page whose scan isn't held), so this is kept
+    /// only so that no release could send one as an ordinary read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_cut_reread: Option<String>,
 }
 
 impl Awaiting {
@@ -156,6 +161,7 @@ impl Awaiting {
             queued_at: q.queued_at,
             message: message.clone(),
             seeded,
+            column_cut_reread: q.column_cut_reread.clone(),
         }
     }
 
@@ -454,6 +460,7 @@ pub(crate) async fn release(
                 queued_at: ledger.next_event_time(&r.doc_id, now)?,
                 retry_message_at: Some(at),
                 retry_run: None,
+                column_cut_reread: r.column_cut_reread.clone(),
             },
             msg,
         ));

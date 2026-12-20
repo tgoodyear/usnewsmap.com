@@ -2780,6 +2780,11 @@ mod queue_feed {
 
     /// A German page the seeder has queued: a ledger row and a message on `ocr-bulk`.
     async fn fed(list_it: bool) -> Fed {
+        fed_marked(list_it, None).await
+    }
+
+    /// [`fed`], its ledger row reserving a column-cut re-read of list `reread` (#2122) or not.
+    async fn fed_marked(list_it: bool, reread: Option<String>) -> Fed {
         let fx = Fixture::new("ger").await;
         let queued_at =
             chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -2803,6 +2808,7 @@ mod queue_feed {
             request_day: None,
             retry_message_at: Some(queued_at),
             retry_run: None,
+            column_cut_reread: reread,
             queued_at: chrono::DateTime::parse_from_rfc3339(&message.queued_at)
                 .unwrap()
                 .with_timezone(&Utc),
@@ -4257,14 +4263,16 @@ mod queue_feed {
         dead_lettered: bool,
         lease: Duration,
     ) -> (Fed, usnm_boinc::Record, OcrMessage) {
-        superseded_cut(dead_lettered, lease, false).await
+        superseded_cut(dead_lettered, lease, false, None).await
     }
 
-    /// [`superseded`], with the failed job read with the column cut or not.
+    /// [`superseded`], with the failed job read with the column cut or not, and the next
+    /// attempt queued as a column-cut re-read of list `reread` (#2122) or not.
     async fn superseded_cut(
         dead_lettered: bool,
         lease: Duration,
         column_cut: bool,
+        reread: Option<String>,
     ) -> (Fed, usnm_boinc::Record, OcrMessage) {
         let mut f = fed(true).await;
         let claims = f.fx.tmp.path().join("claims");
@@ -4303,6 +4311,7 @@ mod queue_feed {
             )
             .await;
         }
+        f.queued.column_cut_reread = reread;
         let newer = requeue(
             &mut f,
             first + chrono::Duration::seconds(2),
@@ -5177,8 +5186,13 @@ mod queue_feed {
 
     #[tokio::test]
     async fn a_deadline_retry_keeps_the_failed_jobs_column_cut() {
-        let (mut f, failed, newer) = superseded_cut(true, Duration::from_secs(3600), true).await;
+        // The failed job was a re-read (#2122), and its requeue kept the mark on the ledger
+        // row (`ocr-requeue` copies it): its retry is one too, with no list given.
+        let list = "a".repeat(64);
+        let (mut f, mut failed, newer) =
+            superseded_cut(true, Duration::from_secs(3600), true, Some(list.clone())).await;
         assert!(failed.job.engine.column_cut);
+        failed.reread = Some(list.clone());
         usnm_boinc::save(&f.fx.options.root, &failed).unwrap();
         let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
         let sha = usnm_ocr_contract::boinc::sha256(newer.encode().as_bytes());
@@ -5196,6 +5210,95 @@ mod queue_feed {
         let record = usnm_boinc::load(&f.fx.options.root, &retried).unwrap();
         assert!(record.job.engine.column_cut);
         assert_eq!(record.job.engine.timeout_secs, 3600);
+        assert_eq!(record.reread.as_deref(), Some(list.as_str()));
+        assert_eq!(record.queued().unwrap().column_cut_reread, Some(list));
+    }
+
+    #[tokio::test]
+    async fn a_deadline_retry_whose_mark_differs_from_its_reservation_is_refused() {
+        // #2122: the reservation is authoritative. A failed re-read whose requeue lost the
+        // mark (or a failed whole read whose requeue gained one) exports nothing.
+        for (failed_mark, reserved) in [(Some("a".repeat(64)), None), (None, Some("a".repeat(64)))]
+        {
+            let (mut f, mut failed, newer) =
+                superseded_cut(true, Duration::from_secs(3600), true, reserved).await;
+            failed.reread = failed_mark;
+            usnm_boinc::save(&f.fx.options.root, &failed).unwrap();
+            let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+            let sha = usnm_ocr_contract::boinc::sha256(newer.encode().as_bytes());
+            let id = failed.job.id.clone();
+            claim::deadline_retry(f.handoff.as_ref(), &failed, &ledger, 3600, Some(&sha))
+                .await
+                .unwrap();
+            stage_deadline_retry(&f, &id, &sha).await;
+            f.fx.options.claims = Some(f.fx.tmp.path().join("claims2"));
+            f.fx.options.deadline_retries = vec![id.clone()];
+            let e = try_export(&f).await.unwrap_err();
+            assert!(e.to_string().contains("column-cut re-read mark"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_queue_fed_page_reserved_as_a_re_read_is_marked_from_its_reservation() {
+        // #2122: a claim's ledger row says the page is a re-read; the export marks it with no
+        // list of its own, and refuses it without --column-cut.
+        let list = "d".repeat(64);
+        let mut f = fed_marked(true, Some(list.clone())).await;
+        let claims = f.fx.tmp.path().join("claims");
+        pull(&f, &claims, Duration::from_secs(3600)).await;
+        publish_claim(&f, &claims).await;
+        f.fx.options.claims = Some(claims);
+        let e = try_export(&f).await.unwrap_err();
+        assert!(
+            e.to_string().contains("reserved as a column-cut re-read"),
+            "{e}"
+        );
+        f.fx.options.column_cut = true;
+        let id = f.fx.export().await;
+        let record = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
+        assert_eq!(record.reread.as_deref(), Some(list.as_str()));
+        assert_eq!(record.queued().unwrap(), f.queued);
+        // Imported with its mark, the part passes ocr-sync's check against the reservation.
+        let files = f.fx.result(&id);
+        f.fx.import(&id, &files).await.unwrap();
+        let status = sync::run(
+            &f.fx.state,
+            "test-boinc",
+            &f.fx.stores,
+            &sync::Options::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.last_run.imported, 1, "{:?}", status.last_run);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_retry_takes_no_mark_from_the_list() {
+        let (mut f, failed, newer) =
+            superseded_cut(true, Duration::from_secs(3600), true, None).await;
+        assert_eq!(failed.reread, None);
+        usnm_boinc::save(&f.fx.options.root, &failed).unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let sha = usnm_ocr_contract::boinc::sha256(newer.encode().as_bytes());
+        let id = failed.job.id.clone();
+        claim::deadline_retry(f.handoff.as_ref(), &failed, &ledger, 3600, Some(&sha))
+            .await
+            .unwrap();
+        stage_deadline_retry(&f, &id, &sha).await;
+        f.fx.options.claims = Some(f.fx.tmp.path().join("claims2"));
+        f.fx.options.deadline_retries = vec![id.clone()];
+        // The page is on this export's re-read list, but the failed job wasn't a re-read: its
+        // retry reads the page as that job did, unmarked.
+        let list = f.fx.tmp.path().join("reread.txt");
+        std::fs::write(&list, format!("{}\n", failed.job.message.page)).unwrap();
+        let list_sha = usnm_ocr_contract::boinc::sha256(&std::fs::read(&list).unwrap());
+        f.fx.options.column_cut = true;
+        f.fx.options.reread_pages = Some((list, list_sha));
+        let retried = f.fx.export().await;
+        assert_ne!(retried, id);
+        let record = usnm_boinc::load(&f.fx.options.root, &retried).unwrap();
+        assert!(record.job.engine.column_cut);
+        assert_eq!(record.reread, None);
     }
 
     #[tokio::test]

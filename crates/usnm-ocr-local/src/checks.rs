@@ -117,6 +117,10 @@ pub enum Reject {
     RunsUnreadable,
     RunsMismatch,
     RunsEngine,
+    /// The ALTO's column-cut re-read note (#2122) differs from the page's
+    /// reservation: a note on a page not queued as a re-read, none on one
+    /// that is, another list's sha256, or a part not from a BOINC import.
+    ColumnCutReread,
     /// A dead letter that fails its schema.
     DeadLetter(&'static str),
 }
@@ -152,6 +156,7 @@ impl Reject {
             Reject::RunsUnreadable => "runs_unreadable",
             Reject::RunsMismatch => "runs_mismatch",
             Reject::RunsEngine => "runs_engine",
+            Reject::ColumnCutReread => "column_cut_reread",
             Reject::DeadLetter(why) => {
                 // DeadLetterError's texts, as codes.
                 let code: String = why
@@ -382,6 +387,42 @@ pub fn check_part(name: &PartName, bytes: Vec<u8>, ctx: &Context) -> Result<Node
     Ok(row)
 }
 
+/// Check 6, the column-cut re-read mark (#2122): the release serves a marked
+/// read over the page's other reads, so the mark is taken only where the
+/// controller asked for it. The ALTO's note must name exactly the list
+/// sha256 the page's outstanding ledger row was reserved with (`ocr-enqueue
+/// --column-cut-reread`, or the BOINC controller's own reservation), and a
+/// marked part must come from a BOINC import (node `boinc-<12 hex>`). A page
+/// reserved without a mark takes no note, and a re-read reservation is
+/// settled only by its marked read.
+pub fn check_reread(
+    name: &PartName,
+    doc_id: &str,
+    alto: &[u8],
+    ctx: &Context,
+) -> Result<(), Reject> {
+    let note = crate::pages::COLUMN_CUT_REREAD_NOTE.as_bytes();
+    let named = alto.windows(note.len()).any(|w| w == note);
+    let reserved = ctx
+        .ledger
+        .outstanding(doc_id)
+        .and_then(|q| q.column_cut_reread.as_deref());
+    match reserved {
+        None if named => Err(Reject::ColumnCutReread),
+        None => Ok(()),
+        Some(list) => {
+            let boinc = name.node.strip_prefix("boinc-").is_some_and(|id| {
+                id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if boinc && crate::pages::column_cut_reread(alto).as_deref() == Some(list) {
+                Ok(())
+            } else {
+                Err(Reject::ColumnCutReread)
+            }
+        }
+    }
+}
+
 /// Check 6: the ALTO, with `usnm-alto`'s bounded reader.
 pub fn check_alto(bytes: &[u8]) -> Result<usnm_alto::AltoPage, Reject> {
     let limits = usnm_alto::Limits {
@@ -400,6 +441,75 @@ pub fn check_dead_letter(text: &str) -> Result<DeadLetter, Reject> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2122: the re-read mark is taken only where the page's reservation
+    /// names that list, and only from a BOINC import.
+    #[test]
+    fn the_re_read_mark_must_match_the_reservation() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let doc = "sn83045462_1890-05-03_ed-1_seq-7";
+        let alto = |list: Option<&str>| {
+            let note = list
+                .map(|v| {
+                    format!(
+                        "<fileIdentifier fileIdentifierLocation=\"{}\">{v}</fileIdentifier>",
+                        crate::pages::COLUMN_CUT_REREAD_NOTE
+                    )
+                })
+                .unwrap_or_default();
+            format!("<alto><Description>{note}</Description></alto>").into_bytes()
+        };
+        let ctx = |reserved: Option<&str>| {
+            let mut ledger = Ledger::default();
+            ledger.queued.insert(
+                doc.into(),
+                crate::ledger::Queued {
+                    doc_id: doc.into(),
+                    batch: "b".into(),
+                    batch_version: 1,
+                    reason: "bulk".into(),
+                    language: "eng".into(),
+                    plan: "p".into(),
+                    attempt: 1,
+                    request_day: None,
+                    queued_at: chrono::Utc::now(),
+                    retry_message_at: None,
+                    retry_run: None,
+                    column_cut_reread: reserved.map(str::to_owned),
+                },
+            );
+            Context {
+                published: HashMap::new(),
+                titles: HashMap::new(),
+                ledger,
+            }
+        };
+        let boinc = parse_part_name(
+            "pages/sn83045462_1890-05-03_ed-1.boinc-0123456789ab.20261220T000000000000Z.parquet",
+        )
+        .expect("part name");
+        let node = PartName {
+            node: "node1".into(),
+            ..boinc.clone()
+        };
+        let ok = |name: &PartName, list: Option<&str>, reserved: Option<&str>| {
+            check_reread(name, doc, &alto(list), &ctx(reserved)).is_ok()
+        };
+        assert!(ok(&boinc, None, None));
+        assert!(ok(&node, None, None));
+        assert!(ok(&boinc, Some(&a), Some(&a)));
+        // A forged note on an ordinary reservation, from any producer.
+        assert!(!ok(&node, Some(&a), None));
+        assert!(!ok(&boinc, Some(&a), None));
+        // Another list, or none, against a re-read reservation: an old whole-page
+        // read doesn't settle it.
+        assert!(!ok(&boinc, Some(&b), Some(&a)));
+        assert!(!ok(&boinc, None, Some(&a)));
+        // A node's part never carries the mark, even the right one.
+        assert!(!ok(&node, Some(&a), Some(&a)));
+        assert_eq!(Reject::ColumnCutReread.code(), "column_cut_reread");
+    }
 
     #[test]
     fn xiaomi_language_list_is_empty_and_gates_every_title() {

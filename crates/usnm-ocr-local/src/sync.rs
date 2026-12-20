@@ -1554,6 +1554,9 @@ async fn check_one(
     if let Err(r) = checks::check_alto(&alto_bytes) {
         return reject(r, Some(bytes), Some((alto.clone(), Some(alto_bytes))));
     }
+    if let Err(r) = checks::check_reread(&name, &row.key.doc_id(), &alto_bytes, ctx) {
+        return reject(r, Some(bytes), Some((alto.clone(), Some(alto_bytes))));
+    }
     // 7: the runs record (13 §13.8.3). A part without one is from a worker
     // that predates them, and is imported as before.
     let runs = match runs_info {

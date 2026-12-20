@@ -553,6 +553,44 @@ class DispatchTests(DispatchFixture):
 HELD = "scope deu/frak2021 is held from publication: not calibrated (#835)"
 
 
+class RereadCollisionTests(unittest.TestCase):
+    """#2122: a journal another plan's re-read list reads past is no collision, and an
+    archived held page records whether it was read with the cut."""
+
+    def test_a_settled_whole_reading_of_a_listed_page_is_no_collision(self):
+        page = page_key(1)
+        whole = journal(1, page, "published")
+        whole["plan"] = "old-plan"
+        live = journal(2, page, "submitted")
+        live["plan"] = "old-plan"
+        cut = journal(3, page, "published")
+        cut["plan"] = "cut-plan-2"
+        cut["job"]["engine"]["column_cut"] = True
+
+        class P:
+            name = "cut-plan"
+            state = {"claims": {page: claim(1)}, "selected": {}}
+            config = {"plan": "cut-plan", "source": "queue", "reread_pages": frozenset({page})}
+        self.assertEqual(archive.collisions(scheduler, [P], [whole]), [])
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole, live])],
+                         [["old-plan"]])
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole, cut])],
+                         [["cut-plan-2"]])
+        P.config = {"plan": "cut-plan", "source": "queue"}
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole])],
+                         [["old-plan"]])
+
+    def test_an_archived_held_entry_says_whether_the_page_was_read_with_the_cut(self):
+        state = {"claims": {page_key(1): claim(1), page_key(2): claim(2)}}
+        chosen = [{"plan": "p", "page": page_key(1), "published_at": 1, "jobs": [job_id(1)],
+                   "held": True, "column_cut": True},
+                  {"plan": "p", "page": page_key(2), "published_at": 1, "jobs": [job_id(2)],
+                   "held": True}]
+        entries = archive.state_entries({"plan": "p"}, state, chosen, 5)
+        self.assertEqual({page: entry["column_cut"] for page, entry in entries["archived_held"].items()},
+                         {page_key(1): True, page_key(2): False})
+
+
 class HeldTests(DispatchFixture):
     """--include-held (#835): pages kept from publication by a held trust scope, archived with
     their kept result, and restore-held putting them back exactly."""
@@ -637,6 +675,8 @@ class HeldTests(DispatchFixture):
         for n in (8, 9):
             entry = state["archived_held"][page_key(n)]
             self.assertEqual((entry["job"], entry["message"]), (job_id(n), claim(n)["message"]))
+            # #2122: read whole, so a re-read plan may pass over this archive.
+            self.assertIs(entry["column_cut"], False)
         self.assertEqual(receipt["after"]["state_archived_held"], 2)
         # The controller accepts what is left, and the tick's own check agrees.
         left = [json.loads(blob["data"]) for name, blob in self.container.blobs.items() if name.endswith("/record.json")]

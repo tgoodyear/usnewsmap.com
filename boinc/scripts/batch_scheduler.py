@@ -242,6 +242,8 @@ GOLD_STEPS = ("gold-onboard", "gold-promote")
 GOLD_SKIPPED_AT_CAP = "skipped: global safety cap"
 QUEUES = ("ocr-bulk", "ocr-priority")
 PAGE_KEY = re.compile(r"[A-Za-z0-9_-]+/\d{4}-\d{2}-\d{2}/ed-\d+/seq-\d+")
+# The ed and seq of a page key as it is written: no leading zero (#2122).
+CANONICAL_ED_SEQ = re.compile(r"/ed-(?:0|[1-9]\d*)/seq-(?:0|[1-9]\d*)$")
 
 
 def _nonneg_int(value, maximum=MAX_GLOBAL_PENDING, message="invalid integer counter"):
@@ -730,6 +732,10 @@ def load_reread_list(path, sha256):
     pages = set()
     for line in data.decode("utf-8").splitlines():
         require(PAGE_KEY.fullmatch(line) is not None, "the re-read list holds one page key a line")
+        # Canonical keys only, as the export reads them: a zero-padded ed-01 or seq-007 names
+        # no page the plan journals, so the plan would read past nothing.
+        require(CANONICAL_ED_SEQ.search(line) is not None,
+                "the re-read list holds canonical page keys (no zero-padded ed or seq)")
         require(line not in pages, "the re-read list names a page twice")
         pages.add(line)
     require(pages, "the re-read list is empty")
@@ -2895,10 +2901,15 @@ def deadline_retried(page, roots, deadline_retries):
 
 def rereads_past(config, record):
     """Whether this plan reads past another plan's journal `record` (#2122): the page is on
-    this plan's re-read list and that journal read it without the cut."""
+    this plan's re-read list, and that journal read it without the cut and is settled for good:
+    published, kept by a held scope or in an archived run. A whole-page journal still in flight
+    stays a conflict, so the old plan is drained before its pages are re-read; nothing else
+    (archive_history's collisions, the other plan's own tick) has to know about the re-read."""
     job = record["job"]
     return (job["message"]["page"] in config.get("reread_pages", ())
-            and job.get("engine", {}).get("column_cut") is not True)
+            and job.get("engine", {}).get("column_cut") is not True
+            and (record.get("stage") == "published" or kept_by_policy(record)
+                 or bool(record.get("archived_run"))))
 
 
 def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
@@ -3236,8 +3247,12 @@ class QueueFeed:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
             # Another plan's archived held page is that plan's whole reading, unless the page is
-            # on this plan's re-read list (#2122): the re-read is new work, with another job id.
-            if archived is None and page in self.sibling_archived and page not in self.rereads:
+            # on this plan's re-read list (#2122) and every such archive read it whole: the
+            # re-read is new work, with another job id. An archive that read the page with the
+            # cut, or predates the `column_cut` entry, keeps the page.
+            if archived is None and page in self.sibling_archived and not (
+                    page in self.rereads
+                    and all(entry.get("column_cut") is False for entry in self.sibling_archived[page])):
                 # Any other plan's archive of the page with this message stands for it; one
                 # with another message is two attempts at once, as below.
                 others = self.sibling_archived[page]
@@ -6841,9 +6856,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             export = export[:min(refill, journal_room())]
             for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
                 pages = {page["page"] for page in group}
-                # Each journal's page, so each execution reads only its own pages' journals.
+                # Each journal's page, so each execution reads only its own pages' journals. Not
+                # another plan's whole reading of a page on the re-read list (#2122): the plan
+                # reads past it, and it would count against the step's WIDE_STEP_IDS.
                 journals = {record["job"]["id"]: record["job"]["message"]["page"] for record in records
-                            if record["job"]["message"]["page"] in pages}
+                            if record["job"]["message"]["page"] in pages
+                            and not (record["plan"] != config["plan"] and rereads_past(config, record))}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)

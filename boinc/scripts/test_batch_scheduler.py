@@ -4102,10 +4102,20 @@ class QueueModeTests(unittest.TestCase):
         cut["job"]["engine"]["column_cut"] = True
         self.fake.rows = [copy.deepcopy(row) for row in whole + [cut]]
         self.fake.hosts, self.config["max_pending"], self.config["batch_size"] = 4, 8, 4
+        handed = []
+        export = self.fake.export
+
+        def spy(group, job_ids=()):
+            handed.append(dict(job_ids))
+            return export(group, job_ids)
+        self.fake.export = spy
         with contextlib.redirect_stderr(io.StringIO()):
             event = self.cut_tick()
         exported = [p for a in self.fake.actions if a[0] == "export" for p in a[2]]
         self.assertIn(pages[0], exported)
+        # The step isn't handed the other plan's whole reading it reads past.
+        self.assertTrue(handed)
+        self.assertNotIn(whole[0]["job"]["id"], {job for step in handed for job in step})
         self.assertNotIn(pages[1], exported)
         self.assertNotIn(pages[2], exported)
         self.assertEqual((event["ownership_conflicts"], event["settled_elsewhere"]), (0, 2))
@@ -4123,8 +4133,9 @@ class QueueModeTests(unittest.TestCase):
                               and row["job"]["message"]["page"] == pages[0]]), 1)
 
     def test_owned_records_reads_past_every_whole_reading_of_a_listed_page(self):
-        # #2122: published, held, live or archived, another plan's journal of a listed page
-        # without the cut is neither a conflict nor settled elsewhere; one with the cut is.
+        # #2122: published, held or archived, another plan's journal of a listed page without
+        # the cut is neither a conflict nor settled elsewhere; one with the cut is, and so is a
+        # whole-page journal still in flight: the old plan is drained before the re-read.
         page = message(1)["page"]
         cfg = {**queue_config(), "pages": [{"page": page, "batch": "test_batch"}],
                "reread_pages": frozenset({page})}
@@ -4132,7 +4143,7 @@ class QueueModeTests(unittest.TestCase):
         held["held"] = "scope deu/frak2021 is held from publication (#835)"
         archived = self.foreign(1, "reserved", plan="native-feed-9")
         archived["archived_run"] = True
-        whole = [self.foreign(1, "published"), self.foreign(1, "submitted", plan="queue-feed-12"), held, archived]
+        whole = [self.foreign(1, "published"), held, archived]
         own = record(page, 50)
         own["job"]["engine"]["column_cut"] = True
         for others in ([], whole[:1], whole):
@@ -4151,6 +4162,14 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(batch.owned_records(cfg, whole + [cut], conflicts=conflicts), {})
         self.assertEqual(conflicts[page]["plans"], ["queue-feed-cut"])
         self.assertTrue(conflicts[page]["settled_elsewhere"])
+        for stage in ("reserved", "submitted", "failed"):
+            with self.subTest(stage=stage):
+                live = self.foreign(1, stage, plan="queue-feed-12")
+                self.assertFalse(batch.rereads_past(cfg, live))
+                conflicts = {}
+                self.assertEqual(batch.owned_records(cfg, whole + [live, own], conflicts=conflicts), {})
+                self.assertEqual(conflicts[page]["plans"], ["queue-feed-12"])
+                self.assertFalse(conflicts[page]["settled_elsewhere"])
 
     def test_without_a_re_read_list_a_cut_plan_passes_over_a_page_read_whole(self):
         # #2122: no list, no change: another plan's published whole reading settles the page.
@@ -4808,7 +4827,8 @@ class QueueModeTests(unittest.TestCase):
         claim = self.state["claims"].pop(page)
         del self.state["selected"][page]
         self.state["archived_held"] = {page: {"job": row["job"]["id"], "message": claim["message"],
-                                              "held_at": NOW, "archived_at": NOW}}
+                                              "held_at": NOW, "archived_at": NOW,
+                                              "column_cut": row["job"]["engine"].get("column_cut") is True}}
         return page, row
 
     def test_a_held_page_archived_away_is_not_claimed_again_as_new_work(self):
@@ -4874,17 +4894,33 @@ class QueueModeTests(unittest.TestCase):
     def test_a_listed_page_another_plan_archived_as_held_is_claimed_for_the_re_read(self):
         # #2122: another plan's archived held page is its whole reading; queued again for a
         # re-read with the cut, its new message is this plan's work when the page is listed.
-        page, row = self.held_then_archived()
-        sibling = {p: [e] for p, e in self.state.pop("archived_held").items()}
-        again = message(1)
-        again["message_sha256"] = "f" * 64
-        self.fake.waiting = [again]
-        self.fake.actions.clear()
-        self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({page}))
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.cut_tick(sibling_archived=sibling)
-        self.assertEqual(self.state["claims"][page]["message"], "f" * 64)
-        self.assertTrue(any(a[0] == "export" and page in a[-1] for a in self.fake.actions), self.fake.actions)
+        # Only an archive that says it read the page whole is passed over: one read with the
+        # cut, or an older entry with no `column_cut`, keeps the page, as without the list.
+        for entry_cut in (False, True, None):
+            with self.subTest(column_cut=entry_cut):
+                self.setUp()
+                page, row = self.held_then_archived()
+                sibling = {p: [e] for p, e in self.state.pop("archived_held").items()}
+                self.assertIs(sibling[page][0]["column_cut"], False)
+                if entry_cut is None:
+                    sibling[page][0].pop("column_cut")
+                else:
+                    sibling[page][0]["column_cut"] = entry_cut
+                again = message(1)
+                again["message_sha256"] = "f" * 64
+                self.fake.waiting = [again]
+                self.fake.actions.clear()
+                self.config.update(reread_list_sha256="c" * 64, reread_pages=frozenset({page}))
+                if entry_cut is not False:
+                    with self.assertRaisesRegex(ValueError, "different message"):
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            self.cut_tick(sibling_archived=sibling)
+                    continue
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.cut_tick(sibling_archived=sibling)
+                self.assertEqual(self.state["claims"][page]["message"], "f" * 64)
+                self.assertTrue(any(a[0] == "export" and page in a[-1] for a in self.fake.actions),
+                                self.fake.actions)
 
     def test_a_reserved_job_another_plan_archived_as_held_is_settled_not_submitted(self):
         # Claimed and exported before the plan knew of the other's archive: the same job id is
@@ -7769,6 +7805,8 @@ class QueueTransportTests(unittest.TestCase):
                 ({**cut, **listed("doc.txt", b"sn1_1890-05-03_ed-1_seq-1\n")}, "one page key a line"),
                 ({**cut, **listed("blank.txt", b"sn1/1890-05-03/ed-1/seq-1\n\n")}, "one page key a line"),
                 ({**cut, **listed("twice.txt", body + b"sn1/1890-05-03/ed-1/seq-1\n")}, "a page twice"),
+                ({**cut, **listed("ed.txt", b"sn1/1890-05-03/ed-01/seq-1\n")}, "no zero-padded ed or seq"),
+                ({**cut, **listed("seq.txt", b"sn1/1890-05-03/ed-1/seq-007\n")}, "no zero-padded ed or seq"),
                 ({**cut, **listed("empty.txt", b"")}, "is empty")):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(ValueError, error):

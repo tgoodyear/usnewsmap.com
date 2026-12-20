@@ -495,6 +495,7 @@ mod tests {
                 queued_at: chrono::Utc::now(),
                 retry_message_at: None,
                 retry_run: None,
+                column_cut_reread: None,
             })
             .collect()
     }
