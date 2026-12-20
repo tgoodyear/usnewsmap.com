@@ -118,14 +118,16 @@ BOINC_JOB_FIELDS = {"v", "id", "attempt", "retry_of", "message", "batch_version"
                     "lines"}
 BOINC_MESSAGE_FIELDS = {"v", "page", "batch", "language", "reason", "score", "queued_at"}
 BOINC_SCAN_FIELDS = {"url", "iiif_base", "sha256", "bytes", "md5"}
-BOINC_ENGINE_FIELDS = {"kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs"}
+BOINC_ENGINE_FIELDS = {"kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs",
+                       "column_cut"}
 BOINC_RESULT_FIELDS = {"v", "job_id", "scan_sha256", "engine", "text_sha256", "alto_sha256",
                        "elapsed_ms", "completed_at"}
 BOINC_RUN_FIELDS = ("job_id", "workunit", "status", "plan", "attempt", "retry_of", "bundle",
                     "line_job", "batch", "reason", "language", "queued_at", "batch_version",
                     "engine", "scan_sha256", "scan_bytes", "held", "failure", "has_error", "result")
 BOINC_SCAN_ORDER = ("url", "iiif_base", "sha256", "bytes", "md5")
-BOINC_ENGINE_ORDER = ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs")
+BOINC_ENGINE_ORDER = ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs",
+                      "column_cut")
 BOINC_LINE_PSM, BOINC_MAX_LINES, BOINC_MAX_LINE_ID, BOINC_MAX_COORD = 13, 2000, 32, 100000
 BOINC_LINE_LANGUAGES = ("chr",)
 BOINC_MAX_SCAN = 128 * 1024 * 1024
@@ -973,7 +975,10 @@ def check_boinc_run(p, page_id):
             "invalid BOINC journal flag")
     timestamp(p["queued_at"])
     boinc_uint(p["batch_version"], 1, 32767)
-    obj(p["engine"], ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs"))
+    # column_cut (#2122) is in the projection only when the job cut the page.
+    obj(p["engine"], ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs")
+        + (("column_cut",) if "column_cut" in p["engine"] else ()))
+    require(p["engine"].get("column_cut", True) is True, "invalid BOINC column_cut")
     require(p["engine"]["kind"] in ("tesseract", "ndlocr-lite"), "invalid BOINC engine kind")
     sha(p["engine"]["image"], prefixed=True)
     require(p["engine"]["image"].startswith("sha256:"), "BOINC worker image must be a full digest")
@@ -1015,6 +1020,8 @@ def boinc_job_identity(job):
     ordered_engine = {key: engine[key] for key in BOINC_ENGINE_ORDER if key in engine}
     if ordered_engine.get("kind") == "tesseract":
         del ordered_engine["kind"]  # Skipped when serializing the default kind.
+    if ordered_engine.get("column_cut") is False:
+        del ordered_engine["column_cut"]  # Skipped when off (#2122), so a legacy job keeps its id.
     legacy = [job["v"], message["page"], message["batch"], message["language"], message["reason"],
               message.get("score"), job["batch_version"], {key: scan[key] for key in BOINC_SCAN_ORDER},
               ordered_engine]
@@ -1087,6 +1094,9 @@ def check_boinc_job(job, record):
     require(scan["md5"] is None or (isinstance(scan["md5"], str) and re.fullmatch(r"[0-9a-fA-F]{32}", scan["md5"])),
             "invalid scan md5")
     route = lines["language"] if lines is not None else message["language"]
+    require(type(engine.get("column_cut", False)) is bool, "invalid BOINC column_cut")
+    require(not engine.get("column_cut") or (engine.get("kind", "tesseract") == "tesseract" and lines is None),
+            "the column cut is for Tesseract page jobs only")
     require(engine.get("kind", "tesseract") == ("ndlocr-lite" if route == "jpn" else "tesseract"),
             "engine does not match language route")
     if lines is None:
@@ -1141,7 +1151,8 @@ def adapt_boinc_record(record, job_dir_id, result=None):
         "queued_at": message["queued_at"], "batch_version": job["batch_version"],
         "engine": {"kind": kind, "image": engine["image"], "version": engine["version"],
                    "profile": engine["profile"], "models": engine["models"], "psm": engine["psm"],
-                   "dpi": engine["dpi"], "timeout_secs": engine["timeout_secs"]},
+                   "dpi": engine["dpi"], "timeout_secs": engine["timeout_secs"],
+                   **({"column_cut": True} if engine.get("column_cut") else {})},
         "scan_sha256": scan["sha256"], "scan_bytes": scan["bytes"],
         "held": record.get("held") is not None,
         "failure": None if terminal is None else {

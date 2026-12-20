@@ -4130,12 +4130,23 @@ mod queue_feed {
         dead_lettered: bool,
         lease: Duration,
     ) -> (Fed, usnm_boinc::Record, OcrMessage) {
+        superseded_cut(dead_lettered, lease, false).await
+    }
+
+    /// [`superseded`], with the failed job read with the column cut or not.
+    async fn superseded_cut(
+        dead_lettered: bool,
+        lease: Duration,
+        column_cut: bool,
+    ) -> (Fed, usnm_boinc::Record, OcrMessage) {
         let mut f = fed(true).await;
         let claims = f.fx.tmp.path().join("claims");
         pull(&f, &claims, Duration::from_secs(3600)).await;
         publish_claim(&f, &claims).await;
         f.fx.options.claims = Some(claims);
+        f.fx.options.column_cut = column_cut;
         let id = f.fx.export().await;
+        f.fx.options.column_cut = false;
         let mut failed = usnm_boinc::load(&f.fx.options.root, &id).unwrap();
         failed.stage = Stage::Failed;
         failed.error = Some("BOINC workunit failed for good: page deadline 600 s".into());
@@ -5035,6 +5046,29 @@ mod queue_feed {
             claim::Ended::Deleted
         );
         assert_eq!(q.approximate_count(BULK).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_deadline_retry_keeps_the_failed_jobs_column_cut() {
+        let (mut f, failed, newer) = superseded_cut(true, Duration::from_secs(3600), true).await;
+        assert!(failed.job.engine.column_cut);
+        usnm_boinc::save(&f.fx.options.root, &failed).unwrap();
+        let ledger = ledger::load(f.fx.stores.curated.as_ref()).await.unwrap();
+        let sha = usnm_ocr_contract::boinc::sha256(newer.encode().as_bytes());
+        let id = failed.job.id.clone();
+        claim::deadline_retry(f.handoff.as_ref(), &failed, &ledger, 3600, Some(&sha))
+            .await
+            .unwrap();
+        stage_deadline_retry(&f, &id, &sha).await;
+        f.fx.options.claims = Some(f.fx.tmp.path().join("claims2"));
+        f.fx.options.deadline_retries = vec![id.clone()];
+        // This export has no --column-cut: the retry still reads the page with the cut.
+        assert!(!f.fx.options.column_cut);
+        let retried = f.fx.export().await;
+        assert_ne!(retried, id);
+        let record = usnm_boinc::load(&f.fx.options.root, &retried).unwrap();
+        assert!(record.job.engine.column_cut);
+        assert_eq!(record.job.engine.timeout_secs, 3600);
     }
 
     #[tokio::test]

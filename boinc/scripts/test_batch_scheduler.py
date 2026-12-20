@@ -7582,7 +7582,7 @@ class QueueTransportTests(unittest.TestCase):
                 cfg["step_command"] = ["ssh", "root@boinc.example", "--"]
                 cfg["scans_root"] = "/tank/ocr/scans"
                 if cut:
-                    cfg.update(column_cut=True, claim_languages=["eng"])
+                    cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
                 t = batch.Transport(cfg, Path("."), onprem_handoff=("export",))
                 with patch.object(t, "push_pages"), patch.object(t, "step") as step:
                     t.export(pages, [])
@@ -7600,21 +7600,66 @@ class QueueTransportTests(unittest.TestCase):
 
         plain = {**queue_config(), "claim_languages": ["eng"]}
         del plain["pages"]
-        cut = {**plain, "column_cut": True}
+        cut = {**plain, "column_cut": True, "column_cut_app_version": 110}
         self.assertTrue(load(cut)["column_cut"])
         self.assertNotIn("column_cut", load(plain))
         # A plan that turns it on is a different allocation; one without it keeps its digest.
         self.assertNotEqual(batch.digest(plain), batch.digest(cut))
         self.assertEqual(batch.digest(plain), batch.digest(dict(plain)))
         explicit = config()
-        explicit["column_cut"] = True
+        explicit.update(column_cut=True, column_cut_app_version=110)
         self.assertTrue(load(explicit)["column_cut"])
-        for bad in ({**plain, "column_cut": False}, {**plain, "column_cut": 1},
-                    {**plain, "column_cut": "true"},
-                    {k: v for k, v in cut.items() if k != "claim_languages"}):
+        for bad in ({**cut, "column_cut": False}, {**cut, "column_cut": 1},
+                    {**cut, "column_cut": "true"},
+                    {k: v for k, v in cut.items() if k != "claim_languages"},
+                    {**cut, "claim_languages": None}, {**cut, "claim_languages": []},
+                    {k: v for k, v in cut.items() if k != "column_cut_app_version"},
+                    {**cut, "column_cut_app_version": 0}, {**cut, "column_cut_app_version": True},
+                    {**cut, "column_cut_app_version": "110"},
+                    {**plain, "column_cut_app_version": 110},
+                    {**cut, "app": batch.NATIVE_APP_NAME}):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     load(bad)
+
+    def test_column_cut_refuses_an_older_loaded_worker(self):
+        # A single-page unit is sent with any loaded usnm_ocr version, so every page version the
+        # feeder loads must read engine.column_cut; line versions don't count.
+        def versions(minimum, *rows):
+            return {"ocr_app_versions": {"min_version": minimum, "versions": [
+                {"platform": "x86_64-pc-linux-gnu", "plan_class": plan, "version_num": n}
+                for n, plan in rows]}}
+
+        problem = batch.column_cut_version_problem
+        self.assertIn("ocr_app_versions", problem({}, 110))
+        # Without a min_version the feeder loads only the newest, so an older one isn't sent.
+        self.assertIsNone(problem(versions(0, (109, "docker"), (110, "docker")), 110))
+        self.assertIsNone(problem(versions(110, (109, "docker"), (110, "docker")), 110))
+        self.assertIsNone(problem(versions(90, (110, "docker"), (90, "docker_lines")), 110))
+        self.assertIn("109", problem(versions(109, (109, "docker"), (110, "docker")), 110))
+        self.assertIn("109", problem(versions(0, (109, ""), (110, "docker")), 110))
+
+    def test_a_column_cut_tick_submits_nothing_while_an_older_worker_is_loaded(self):
+        class Versioned(QueueFake):
+            versions = None
+
+            def inventory(self):
+                snapshot = super().inventory()
+                snapshot["ocr_app_versions"] = {"min_version": 0, "versions": [
+                    {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": self.versions}]}
+                return snapshot
+
+        cfg = queue_config()
+        cfg.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        old = Versioned([message(1)])
+        old.versions = 109
+        with self.assertRaisesRegex(ValueError, "older than column_cut_app_version"):
+            batch.tick(cfg, {}, old, lambda: None, NOW)
+        self.assertNotIn("submit", [a[0] for a in old.actions])
+        new = Versioned([message(1)])
+        new.versions = 110
+        batch.tick(cfg, {}, new, lambda: None, NOW)
+        self.assertEqual([a[0] for a in new.actions].count("submit"), 1)
 
     def test_deadline_retry_reads_the_record_only_when_it_exists(self):
         cfg = queue_config()

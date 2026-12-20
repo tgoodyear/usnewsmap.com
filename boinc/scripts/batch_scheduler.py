@@ -203,7 +203,7 @@ OPTIONAL_FIELDS = {
     "low_watermark", "high_watermark", "max_global_pending", "server_status_url", "step_command",
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
-    "page_deadline_secs", "scan_stage", "column_cut",
+    "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
 }
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
 # `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
@@ -630,8 +630,20 @@ def load_config(path):
         # (leave the key out for off), and a queue-fed plan names its languages, since a page
         # routed to another engine than Tesseract fails the export.
         require(config["column_cut"] is True, "column_cut is true or left out")
-        require(not queue or "claim_languages" in config,
+        require(not queue or bool(config.get("claim_languages")),
                 "a queue-fed column_cut plan names its claim_languages")
+        # The native worker refuses the cut: its CPU limit is per engine process, one per strip.
+        require(config.get("app") != NATIVE_APP_NAME,
+                f"column_cut is not for {NATIVE_APP_NAME} plans")
+        # A worker older than the field refuses the job, and a single-page unit is not pinned:
+        # the plan names the first usnm_ocr version whose worker reads it, and submits nothing
+        # while the scheduler could send an older one (column_cut_version_problem).
+        version = config.get("column_cut_app_version")
+        require(type(version) is int and 1 <= version <= 999999999,
+                "a column_cut plan needs column_cut_app_version, the first usnm_ocr version_num "
+                "whose worker reads engine.column_cut")
+    else:
+        require("column_cut_app_version" not in config, "column_cut_app_version goes with column_cut")
     _validate_native_plan(config)
     _validate_native_spot(config)
     _validate_container_spot(config)
@@ -2757,6 +2769,26 @@ def pinned_version_problem(snapshot, pin):
     if not any(pin in loaded for _, loaded in served.values()):
         return (f"bundle_app_version {pin} is not a usnm_ocr version the scheduler loads: it isn't "
                 "published, or it is held (deprecated). Release it or rotate the plan")
+    return None
+
+
+def column_cut_version_problem(snapshot, minimum):
+    """Why a column-cut plan (#2122) may not submit, or None: every usnm_ocr version the feeder
+    loads for page work must be `minimum` or newer, since a worker older than engine.column_cut
+    refuses the job and a single-page unit is sent with any loaded version. Line versions
+    (docker_lines) serve only line jobs' batch and don't count. An inventory without
+    ocr_app_versions can't show it, so it is a problem too."""
+    if "ocr_app_versions" not in snapshot:
+        return ("the inventory has no ocr_app_versions (a server image from before #1687), so it "
+                "can't show that no usnm_ocr version older than column_cut_app_version is sent")
+    older = sorted(f"{version} on {platform}" + (f" ({plan})" if plan else "")
+                   for (platform, plan), (_, loaded) in served_versions(snapshot["ocr_app_versions"]).items()
+                   if plan != "docker_lines"
+                   for version in loaded if version < minimum)
+    if older:
+        return (f"usnm_ocr {', '.join(older)} is loaded and older than column_cut_app_version "
+                f"{minimum}: its worker would refuse column-cut jobs. Raise min_version "
+                "(app-version-hold.php --action min-version) or hold the older versions first")
     return None
 
 
@@ -6796,6 +6828,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     require(job_id not in existing_jobs,
                             f"SQL/journal mismatch for job {job_id}; reconcile existing work before any automatic submission")
                 to_submit.append(job_id)
+        if config.get("column_cut") and to_submit:
+            # Single pages and leftovers aren't pinned: refuse while an older worker could get
+            # them (#2122), after collection, as for a pin the scheduler won't send.
+            problem = column_cut_version_problem(snapshot, config["column_cut_app_version"])
+            require(problem is None, problem or "")
         if native:
             # Each unit to one of the plan's hosts with room: its CPUs, at most pages_per_host,
             # less its units not yet settled. Recorded before submission, so a tick that stops

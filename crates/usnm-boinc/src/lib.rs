@@ -705,13 +705,13 @@ fn claimed_rows<'a>(
     Ok((rows, claims))
 }
 /// The selected pages that `opts.deadline_retries` retry with another deadline (#1417), with
-/// the failed job and the recorded deadline. Each retry is checked against its failed journal
+/// the failed job, the recorded deadline and the failed job's column cut. Each retry is checked against its failed journal
 /// (this plan's, failed, queue-fed) and the page's claim, which its record names by message.
 fn deadline_retries(
     opts: &ExportOptions,
     selected: &BTreeSet<String>,
     claims: Option<&BTreeMap<String, claim::Claim>>,
-) -> anyhow::Result<BTreeMap<String, (String, u32)>> {
+) -> anyhow::Result<BTreeMap<String, (String, u32, bool)>> {
     let mut retried = BTreeMap::new();
     for id in &opts.deadline_retries {
         let failed = load(&opts.root, id)
@@ -742,7 +742,14 @@ fn deadline_retries(
         record.check(&failed, claim)?;
         ensure!(
             retried
-                .insert(page.clone(), (id.clone(), record.timeout_secs))
+                .insert(
+                    page.clone(),
+                    (
+                        id.clone(),
+                        record.timeout_secs,
+                        failed.job.engine.column_cut
+                    ),
+                )
                 .is_none(),
             "two deadline retries for {page}"
         );
@@ -993,7 +1000,7 @@ pub async fn export(
     for (page, row) in chosen {
         let retry = retried.get(&page);
         let timeout_secs = retry
-            .map(|(_, timeout_secs)| *timeout_secs)
+            .map(|(_, timeout_secs, _)| *timeout_secs)
             .or_else(|| kept_timeouts.get(&page).copied())
             .unwrap_or(opts.timeout_secs);
         let (scan, side) = cached(&opts.scans, &row)?;
@@ -1175,13 +1182,15 @@ pub async fn export(
                 },
                 dpi: 300,
                 timeout_secs,
-                column_cut: opts.column_cut,
+                // A deadline retry reads the page as the failed job did: only the deadline
+                // changes, whatever this export's flag.
+                column_cut: retry.map_or(opts.column_cut, |(_, _, cut)| *cut),
             },
             lines: line_read.as_ref().map(|(read, ..)| read.clone()),
         };
         job.id = job.identity()?;
         job.validate()?;
-        if let Some((failed, _)) = retry {
+        if let Some((failed, ..)) = retry {
             ensure!(
                 job.id != *failed,
                 "the deadline retry of job {failed} builds that job again"
@@ -1194,7 +1203,7 @@ pub async fn export(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
             );
-            if let Some((failed, timeout_secs)) = retry {
+            if let Some((failed, timeout_secs, _)) = retry {
                 ensure!(
                     old.job.message.queued_at == job.message.queued_at,
                     "the deadline retry of job {failed} with a {timeout_secs} s deadline builds job {}, which the plan journaled for an earlier message",

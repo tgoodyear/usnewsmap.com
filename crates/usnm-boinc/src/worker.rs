@@ -111,6 +111,13 @@ async fn tesseract_at(
         !spec.column_cut || spec.kind == engine::EngineKind::Tesseract,
         "the column cut is for Tesseract jobs only"
     );
+    // The native worker's CPU limit is per engine process, and the cut runs one per strip, so
+    // a cut page could use the page deadline once per strip. Until one budget covers the whole
+    // page, the native worker refuses the cut.
+    ensure!(
+        !spec.column_cut || std::env::var_os(CPU_DEADLINE_ENV).is_none(),
+        "the native worker does not take the column cut"
+    );
     Ok(Tesseract::detect(TesseractOptions {
         runner: Runner::Host(program),
         psm: spec.psm,
@@ -182,9 +189,19 @@ pub(crate) async fn ocr_page(
 ) -> anyhow::Result<(ResultManifest, String, Vec<u8>)> {
     let started = Instant::now();
     let scratch = tempfile::tempdir()?;
-    let output = engine
+    let mut output = engine
         .ocr(image, &job.message.language, scratch.path())
         .await?;
+    // A cut read's ALTO carries its options (#2122): where the page was cut, or why it was read
+    // whole. A whole-page job's ALTO is as before.
+    if job.engine.column_cut {
+        let alto = std::str::from_utf8(&output.alto).context("the engine's ALTO isn't UTF-8")?;
+        output.alto = crate::retry::splice_notes(
+            alto,
+            &[(crate::retry::ALTO_READ_OPTIONS, &output.read.options_json)],
+        )?
+        .into_bytes();
+    }
     ensure!(
         output.text.len() <= boinc::MAX_TEXT && output.alto.len() <= boinc::MAX_ALTO,
         "result over limit"
@@ -285,5 +302,60 @@ mod tests {
         other.kind = EngineKind::NdlocrLite;
         let err = tesseract_at(&other, program).await.unwrap_err().to_string();
         assert!(err.contains("column cut"), "{err}");
+    }
+
+    /// Reads every page with one ALTO and one set of read options.
+    #[derive(Debug)]
+    struct Fixed;
+    #[async_trait::async_trait]
+    impl Engine for Fixed {
+        fn source(&self) -> &str {
+            "fixed"
+        }
+        fn can_read(&self, _: &str) -> bool {
+            true
+        }
+        async fn ocr(
+            &self,
+            _: &Path,
+            _: &str,
+            _: &Path,
+        ) -> Result<engine::EngineOutput, engine::EngineError> {
+            let mut read = engine::ReadInfo::local("fixed");
+            read.options_json = r#"{"column_cut":"none","dpi":300,"psm":3}"#.into();
+            Ok(engine::EngineOutput {
+                alto: FIXED_ALTO.as_bytes().to_vec(),
+                text: "word".into(),
+                page: None,
+                layout_from: "ALTO",
+                engine: "tesseract/5.5.0".into(),
+                read,
+            })
+        }
+    }
+    const FIXED_ALTO: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<alto xmlns=\"http://www.loc.gov/standards/alto/ns-v3#\"><Description><MeasurementUnit>pixel</MeasurementUnit><sourceImageInformation><fileName>page</fileName></sourceImageInformation></Description><Layout><Page ID=\"P1\" WIDTH=\"100\" HEIGHT=\"100\" PHYSICAL_IMG_NR=\"1\"><PrintSpace HPOS=\"0\" VPOS=\"0\" WIDTH=\"100\" HEIGHT=\"100\"></PrintSpace></Page></Layout></alto>";
+
+    #[tokio::test]
+    async fn a_cut_reads_options_go_into_its_alto_and_a_whole_page_alto_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("page");
+        std::fs::write(&image, [1u8]).unwrap();
+        let whole = crate::bundle::work::tests::job(1);
+        let (result, _, a) = ocr_page(&Fixed, &whole, &image).await.unwrap();
+        assert_eq!(a, FIXED_ALTO.as_bytes());
+        assert_eq!(result.alto_sha256, boinc::sha256(FIXED_ALTO.as_bytes()));
+        let mut cut = whole.clone();
+        cut.engine.column_cut = true;
+        let (result, _, a) = ocr_page(&Fixed, &cut, &image).await.unwrap();
+        let a = String::from_utf8(a).unwrap();
+        assert!(
+            a.contains(&format!(
+                "<fileName>page</fileName><fileIdentifier fileIdentifierLocation=\"{}\">{{\"column_cut\":\"none\",\"dpi\":300,\"psm\":3}}</fileIdentifier></sourceImageInformation>",
+                crate::retry::ALTO_READ_OPTIONS
+            )),
+            "{a}"
+        );
+        // The hash is of the ALTO as published, note and all.
+        assert_eq!(result.alto_sha256, boinc::sha256(a.as_bytes()));
     }
 }
