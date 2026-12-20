@@ -36,13 +36,15 @@ for attempt in 1 2 3; do
   fi
   # Exercise publication to a shared response store, as in production.
   USNM_BIND="127.0.0.1:${port}" USNM_RATE_PER_MIN=0 USNM_SITE_DIR=web/dist USNM_RESPONSE_CACHE_URL="$cache" \
-    USNM_SEARCH_TIMEOUT_SECS=1 USNM_FIXTURE_SLOW_TERM=slowsearch USNM_FIXTURE_SLOW_MS=4000 \
+    RUST_LOG=info USNM_SEARCH_TIMEOUT_SECS=1 USNM_FIXTURE_SLOW_TERM=slowsearch USNM_FIXTURE_SLOW_MS=4000 \
     "${CARGO_TARGET_DIR:-target}/release/usnm-api" > api.log 2>&1 &
   pid=$!
   for _ in $(seq 1 30); do
     if curl -sf -o /dev/null "$url/readyz"; then
-      # Ready, and it is this run's process that answers.
-      if kill -0 "$pid" 2> /dev/null; then
+      # Ready, and it is this run's process that answers: it is running and
+      # has logged "listening", which it does only once it has bound the port.
+      # Another run's API could have taken the port while this one loaded.
+      if grep -q '"listening"' api.log && kill -0 "$pid" 2> /dev/null; then
         [ -z "${GITHUB_ENV:-}" ] || echo "PW_BASE_URL=$url" >> "$GITHUB_ENV"
         echo "$url"
         exit 0
