@@ -488,6 +488,21 @@ impl Ledger {
         }
     }
 
+    /// A ledger of `doc_id`'s latest queued row and latest outcome only: all that
+    /// [`Ledger::outstanding`] reads for that page, so it answers the same there. The checks on
+    /// one page's part take this in place of a copy of the whole ledger, which a group of
+    /// imports shares.
+    pub fn for_page(&self, doc_id: &str) -> Ledger {
+        let mut page = Ledger::default();
+        if let Some(q) = self.queued.get(doc_id) {
+            page.queued.insert(doc_id.to_owned(), q.clone());
+        }
+        if let Some(o) = self.outcomes.get(doc_id) {
+            page.outcomes.insert(doc_id.to_owned(), o.clone());
+        }
+        page
+    }
+
     /// The plan the page was withdrawn from, while that is its latest state.
     pub fn withdrawn_from(&self, doc_id: &str) -> Option<&str> {
         let q = self.queued.get(doc_id)?;
@@ -555,7 +570,8 @@ impl Ledger {
 }
 
 /// Read the whole ledger. With `USNM_LEDGER_CACHE` set to a directory, its files are kept there
-/// ([`load_cached`]): the BOINC hand-off job sets it, because it loads the ledger once per job.
+/// ([`load_cached`]): the BOINC hand-off job sets it, because it loads the ledger once per job
+/// or per group of collected jobs.
 pub async fn load(curated: &dyn ObjectStore) -> anyhow::Result<Ledger> {
     let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
     load_cached(curated, cache.as_deref()).await

@@ -369,6 +369,63 @@ fn queued(doc_id: &str, batch: &str, reason: &str) -> Queued {
     }
 }
 
+#[test]
+fn a_ledger_for_one_page_answers_outstanding_as_the_whole_ledger_does() {
+    let outcome =
+        |doc_id: &str, outcome: &str, cause: Option<&str>, at: DateTime<Utc>| ledger::Outcome {
+            doc_id: doc_id.into(),
+            outcome: outcome.into(),
+            cause: cause.map(str::to_owned),
+            kind: None,
+            source: "m".into(),
+            at,
+            run: "r".into(),
+            message_sha256: None,
+        };
+    let mut whole = ledger::Ledger::default();
+    let now = Utc::now();
+    for doc_id in ["asked", "imported", "asked-again", "unroutable"] {
+        whole.add_queued(queued(doc_id, BATCH, "ocr_bad"));
+    }
+    whole.add_outcome(outcome("imported", ledger::IMPORTED, None, now));
+    // An outcome older than the page's latest row leaves the row outstanding.
+    whole.add_outcome(outcome(
+        "asked-again",
+        ledger::IMPORTED,
+        None,
+        now - chrono::Duration::hours(2),
+    ));
+    whole.add_outcome(outcome(
+        "unroutable",
+        ledger::DEAD_LETTERED,
+        Some(ledger::UNROUTABLE),
+        now,
+    ));
+    whole.add_outcome(outcome("never-asked", ledger::IMPORTED, None, now));
+    for doc_id in [
+        "asked",
+        "imported",
+        "asked-again",
+        "unroutable",
+        "never-asked",
+        "unknown",
+    ] {
+        let page = whole.for_page(doc_id);
+        assert_eq!(
+            page.outstanding(doc_id),
+            whole.outstanding(doc_id),
+            "{doc_id}"
+        );
+        assert!(
+            page.queued.len() <= 1 && page.outcomes.len() <= 1,
+            "{doc_id}"
+        );
+    }
+    assert!(whole.for_page("asked").outstanding("asked").is_some());
+    assert!(whole.for_page("imported").outstanding("imported").is_none());
+    assert!(whole.for_page("asked").outstanding("imported").is_none());
+}
+
 impl Fx {
     /// The scan gate as `ocr-sync` reads it: the newest fetched list in `out`.
     async fn gate(&self) -> super::scan_gate::ScanGate {

@@ -127,7 +127,8 @@
 #                         (up to 100, one execution for a tick's results, #932) and
 #                         [COLLECT_PARALLEL=<1 to 8, default 1>] jobs collected at once (#1447)
 #                         copies the dispatch root, spool/<id>/ and gold/trust.json down, runs
-#                         usnm-boinc collect --trust into ocr-out (a terminal BOINC failure:
+#                         usnm-boinc collect --trust into ocr-out (with JOB_IDS one collect
+#                         process for all the jobs, which loads the ledger once; a terminal BOINC failure:
 #                         collect without a host or trust list, which marks the job failed and
 #                         ends this job with status 10: with JOB_IDS such a job is counted as
 #                         handled and the step fails only for other failures, #2518) and
@@ -178,11 +179,19 @@ if [ -z "${USNM_TOKEN_CACHE:-}" ]; then
   export USNM_TOKEN_CACHE=$token_cache
   trap 'rm -rf "$token_cache"' EXIT
 fi
-# collect for a tick's jobs in one execution (#932): JOB_IDS. Each job runs this script's
-# single-job collect again, with its own work directory; a failed one doesn't stop the rest,
-# and the run fails at the end so the controller sees it. COLLECT_PARALLEL=<1 to 8, default 1>
-# runs that many at once (#1447): each has its own work directory and dispatch root and writes
-# back only its own job's entries, and they share the ledger and token caches above.
+# collect for a tick's jobs in one execution (#932): JOB_IDS. A failed job doesn't stop the rest,
+# and the run fails at the end so the controller sees it. Each job has its own work directory
+# and dispatch root and writes back only its own entries. The work is done in three parts:
+#   fetch   this script's single-job collect again for each job, up to its usnm-boinc collect:
+#           it copies the job's entry and spool down and says how the job is to be collected
+#   collect one usnm-boinc collect --jobs for every fetched job. A process per job took about
+#           8 s a job, and each loaded the whole ledger and opened its stores to look up one
+#           page. One process does that once and leaves each job's status in the job's work
+#           directory; its boinc_collect_timing lines say where each job's time went
+#   finish  the single-job path again for each job, from where its collect ended: the entry
+#           goes back, then the queue message goes, and the job ends with its collect's status
+# COLLECT_PARALLEL=<1 to 8, default 1> is how many jobs each part handles at once (#1447); they
+# share the ledger and token caches above.
 if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] && [ -z "${HOST_ID:-}" ] || fail "set JOB_ID (and HOST_ID), or JOB_IDS, not both"
   [[ $JOB_IDS =~ ^[0-9a-f]{64}(,[0-9a-f]{64}){0,99}$ ]] || fail "JOB_IDS is 1 to 100 comma-separated job ids"
@@ -191,30 +200,23 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
   IFS=, read -r -a batch_ids <<< "$JOB_IDS"
   [ "$parallel" -eq 1 ] || [ "$(printf '%s\n' "${batch_ids[@]}" | sort -u | wc -l)" -eq "${#batch_ids[@]}" ] ||
     fail "JOB_IDS names each job once when COLLECT_PARALLEL is above 1"
-  failed=0 terminal=0 running=()
+  [ -z "${COLLECT_PHASE:-}" ] || fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS"
+  # Job N of JOB_IDS works in $group/N, so a job named twice still has two directories.
+  group=$(mktemp -d)
+  trap 'rm -rf "$group" ${token_cache:+"$token_cache"}' EXIT
+  failed=0 terminal=0 phase="" running=() running_job=() ended=() collected=()
   # A job whose workunit failed for good is handled, not failed (#2518): its collect marked
-  # the journal failed, wrote it back and ended with status 10 (TERMINAL_RECORDED_EXIT). Any
-  # other status but 0 is a collect that could not do its work.
-  # collect_one: one job by the single-job path. Returns that path's status.
-  collect_one() {
+  # the journal failed, its finish wrote it back and ended with status 10
+  # (TERMINAL_RECORDED_EXIT). Any other status but 0 is a collect that could not do its work.
+  # phase_one N: job N's part $phase by the single-job path. Returns that path's status.
+  phase_one() {
     local rc=0
-    JOB_ID=$1 JOB_IDS="" bash "${BASH_SOURCE[0]}" || rc=$?
-    case $rc in
-      0) ;;
-      10) log "collect recorded a terminal failure for $1" ;;
-      *) log "collect failed for $1" ;;
-    esac
+    [ "$phase" != fetch ] || log "collect ${batch_ids[$1]}"
+    JOB_ID=${batch_ids[$1]} JOB_IDS="" COLLECT_PHASE=$phase COLLECT_WORK="$group/$1" \
+      bash "${BASH_SOURCE[0]}" || rc=$?
     return "$rc"
   }
-  # count: adds one job's status to the totals.
-  count() {
-    case $1 in
-      0) ;;
-      10) terminal=$((terminal + 1)) ;;
-      *) failed=$((failed + 1)) ;;
-    esac
-  }
-  # reap: waits for any running collect to end (bash 3.2 has no wait -n) and counts its status.
+  # reap: waits for any running job to end (bash 3.2 has no wait -n) and keeps its status.
   reap() {
     local i rc
     while :; do
@@ -222,27 +224,67 @@ if [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${JOB_IDS:-}" ]; then
         ! kill -0 "${running[i]}" 2> /dev/null || continue
         rc=0
         wait "${running[i]}" || rc=$?
-        count "$rc"
-        unset 'running[i]'
+        ended[${running_job[i]}]=$rc
+        unset 'running[i]' 'running_job[i]'
         running=(${running[@]+"${running[@]}"})
+        running_job=(${running_job[@]+"${running_job[@]}"})
         return
       done
       sleep 0.1
     done
   }
-  for id in "${batch_ids[@]}"; do
-    [ "${#running[@]}" -lt "$parallel" ] || reap
-    log "collect $id"
-    if [ "$parallel" -eq 1 ]; then
-      rc=0
-      collect_one "$id" || rc=$?
-      count "$rc"
-    else
-      collect_one "$id" &
-      running+=("$!")
+  # each_job PHASE N...: runs that part for each of those jobs, $parallel at once, starting the
+  # next as soon as any ends. Leaves job N's status in ended[N].
+  each_job() {
+    local n rc
+    phase=$1
+    shift
+    for n in "$@"; do
+      [ "${#running[@]}" -lt "$parallel" ] || reap
+      if [ "$parallel" -eq 1 ]; then
+        rc=0
+        phase_one "$n" || rc=$?
+        ended[n]=$rc
+      else
+        phase_one "$n" &
+        running+=("$!") running_job+=("$n")
+      fi
+    done
+    while [ "${#running[@]}" -gt 0 ]; do reap; done
+  }
+  for n in "${!batch_ids[@]}"; do mkdir "$group/$n"; done
+  each_job fetch "${!batch_ids[@]}"
+  # A job whose fetch failed is not collected and nothing of it goes back, as when the
+  # single-job path fails before its collect. A fetched job with no job.json was requeued from
+  # its bundle (#1059): nothing to collect, and nothing changes.
+  : > "$group/jobs.jsonl"
+  for n in "${!batch_ids[@]}"; do
+    if [ "${ended[n]}" -ne 0 ]; then
+      log "collect failed for ${batch_ids[n]}"
+      failed=$((failed + 1))
+    elif [ -f "$group/$n/job.json" ]; then
+      cat "$group/$n/job.json" >> "$group/jobs.jsonl"
+      collected+=("$n")
     fi
   done
-  while [ "${#running[@]}" -gt 0 ]; do reap; done
+  if [ "${#collected[@]}" -gt 0 ]; then
+    # The process ends with a failure when any job did. Each job's own status is in its
+    # directory, and a job the process left none for (it died first) counts as failed.
+    usnm-boinc collect --jobs "$group/jobs.jsonl" --parallel "$parallel" \
+      --curated-url "$CURATED_URL" --out-url "$OUT_URL" || :
+    each_job finish "${collected[@]}"
+    for n in "${collected[@]}"; do
+      case ${ended[n]} in
+        0) ;;
+        10)
+          log "collect recorded a terminal failure for ${batch_ids[n]}"
+          terminal=$((terminal + 1)) ;;
+        *)
+          log "collect failed for ${batch_ids[n]}"
+          failed=$((failed + 1)) ;;
+      esac
+    done
+  fi
   [ "$terminal" -eq 0 ] || log "collect recorded $terminal of ${#batch_ids[@]} jobs as failed for good"
   [ "$failed" -eq 0 ] || fail "collect failed for $failed of ${#batch_ids[@]} jobs"
   exit 0
@@ -320,8 +362,18 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
   [ "$failed" -eq 0 ] || fail "export failed for $failed of ${#order[@]} batches"
   exit 0
 fi
-work=$(mktemp -d)
-trap 'rm -rf "$work" ${token_cache:+"$token_cache"}' EXIT
+# One job of a group's collect (JOB_IDS above) works in the directory the group made for it,
+# which holds what its fetch copied down for its collect and its finish. The group removes it.
+case "${COLLECT_PHASE:-}" in
+  "")
+    work=$(mktemp -d)
+    trap 'rm -rf "$work" ${token_cache:+"$token_cache"}' EXIT ;;
+  fetch | finish)
+    [ "${HANDOFF_STEP:-}" = collect ] && [ -n "${COLLECT_WORK:-}" ] && [ -d "$COLLECT_WORK" ] ||
+      fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS"
+    work=$COLLECT_WORK ;;
+  *) fail "COLLECT_PHASE is this script's own, for one job of JOB_IDS" ;;
+esac
 root="$work/dispatch"
 # put_back DIR...: writes each journal directory (relative to the root) back, retrying.
 put_back() {
@@ -771,43 +823,77 @@ case "${HANDOFF_STEP:-}" in
     usnm-boinc line-report --root "$root" ;;
   collect)
     [[ ${JOB_ID:-} =~ ^[0-9a-f]{64}$ ]] || fail "JOB_ID is a job id (64 hex)"
-    usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "dispatch/jobs/$JOB_ID/record.json" \
-      --to "$root/jobs/$JOB_ID/record.json"
-    usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$JOB_ID/accepted" \
-      --to "$root/jobs/$JOB_ID/accepted"
-    # A line job's sidecars (#1621): exactly its LoC ALTO and line-read record, which its
-    # import merges the result into. Nothing for a page job.
-    usnm-boinc handoff get-line-read --from-url "$HANDOFF_URL" --root "$root" --job "$JOB_ID"
-    host=$(usnm-boinc handoff get-spool --from-url "$HANDOFF_URL" --job "$JOB_ID" \
-      --spool "$work/spool" --trust-out "$work/trust.json")
-    if [ "$host" = requeued ]; then
-      # The page failed in its OCR bundle (#1059) and went back to reserved on the server; the
-      # next tick submits it alone. Its entry and its queue message stay as they are.
-      log "job $JOB_ID was requeued from its bundle; nothing to collect yet"
-      exit 0
-    fi
+    # One job of JOB_IDS runs this in two parts around the group's one collect process
+    # (COLLECT_PHASE, above): fetch ends where a job alone runs its collect, and leaves the
+    # process its line of the --jobs file instead; finish starts with the status that process
+    # left for the job.
+    phase=${COLLECT_PHASE:-}
     rc=0
-    if [ -e "$work/spool/usnm_${JOB_ID}_error" ] || [ -e "$work/spool/usnm_${JOB_ID}_no_output_files" ]; then
-      # A terminal BOINC failure has no canonical host; collect marks the job failed and ends
-      # with status 10. The journal is written back below, and a write that fails ends this
-      # job with status 1 instead, so status 10 always means a journal that is in place.
-      usnm-boinc collect --root "$root" --spool "$work/spool" --job "$JOB_ID" \
-        --curated-url "$CURATED_URL" --out-url "$OUT_URL" || rc=$?
-    else
-      if [ -n "${HOST_ID:-}" ]; then
-        [[ $HOST_ID =~ ^[0-9]+$ ]] || fail "HOST_ID is a number"
-        [ "$host" = unknown ] || [ "$host" = "$HOST_ID" ] || fail "HOST_ID $HOST_ID is not the server's $host"
-        host=$HOST_ID
+    if [ "$phase" != finish ]; then
+      usnm-boinc handoff get-file --from-url "$HANDOFF_URL" --path "dispatch/jobs/$JOB_ID/record.json" \
+        --to "$root/jobs/$JOB_ID/record.json"
+      usnm-boinc handoff get --from-url "$HANDOFF_URL" --prefix "dispatch/jobs/$JOB_ID/accepted" \
+        --to "$root/jobs/$JOB_ID/accepted"
+      # A line job's sidecars (#1621): exactly its LoC ALTO and line-read record, which its
+      # import merges the result into. Nothing for a page job.
+      usnm-boinc handoff get-line-read --from-url "$HANDOFF_URL" --root "$root" --job "$JOB_ID"
+      host=$(usnm-boinc handoff get-spool --from-url "$HANDOFF_URL" --job "$JOB_ID" \
+        --spool "$work/spool" --trust-out "$work/trust.json")
+      if [ "$host" = requeued ]; then
+        # The page failed in its OCR bundle (#1059) and went back to reserved on the server; the
+        # next tick submits it alone. Its entry and its queue message stay as they are.
+        log "job $JOB_ID was requeued from its bundle; nothing to collect yet"
+        exit 0
       fi
-      [ -f "$work/trust.json" ] || fail "no gold/trust.json in the hand-off container (run spool-out after gold-trust)"
-      # With no host id, collect still keeps a held scope's result (#835), which needs none, and
-      # refuses any other.
-      host_args=()
-      [ "$host" = unknown ] || host_args=(--host-id "$host")
-      usnm-boinc collect --root "$root" --spool "$work/spool" --job "$JOB_ID" \
-        --curated-url "$CURATED_URL" --out-url "$OUT_URL" --trust "$work/trust.json" ${host_args[@]+"${host_args[@]}"} || rc=$?
-      [ "$rc" -eq 0 ] || [ "$host" != unknown ] ||
-        log "the server recorded no host id; read it from the ops pages and pass HOST_ID"
+      # The paths in a job's line are relative to the --jobs file, which is beside $work.
+      here=${work##*/}
+      if [ -e "$work/spool/usnm_${JOB_ID}_error" ] || [ -e "$work/spool/usnm_${JOB_ID}_no_output_files" ]; then
+        # A terminal BOINC failure has no canonical host; collect marks the job failed and ends
+        # with status 10. The journal is written back below, and a write that fails ends this
+        # job with status 1 instead, so status 10 always means a journal that is in place.
+        if [ -z "$phase" ]; then
+          usnm-boinc collect --root "$root" --spool "$work/spool" --job "$JOB_ID" \
+            --curated-url "$CURATED_URL" --out-url "$OUT_URL" || rc=$?
+        else
+          printf '{"job":"%s","root":"%s/dispatch","spool":"%s/spool","status":"%s/collect.status"}\n' \
+            "$JOB_ID" "$here" "$here" "$here" > "$work/job.json"
+        fi
+      else
+        if [ -n "${HOST_ID:-}" ]; then
+          [[ $HOST_ID =~ ^[0-9]+$ ]] || fail "HOST_ID is a number"
+          [ "$host" = unknown ] || [ "$host" = "$HOST_ID" ] || fail "HOST_ID $HOST_ID is not the server's $host"
+          host=$HOST_ID
+        fi
+        [ -f "$work/trust.json" ] || fail "no gold/trust.json in the hand-off container (run spool-out after gold-trust)"
+        # With no host id, collect still keeps a held scope's result (#835), which needs none, and
+        # refuses any other.
+        if [ -z "$phase" ]; then
+          host_args=()
+          [ "$host" = unknown ] || host_args=(--host-id "$host")
+          usnm-boinc collect --root "$root" --spool "$work/spool" --job "$JOB_ID" \
+            --curated-url "$CURATED_URL" --out-url "$OUT_URL" --trust "$work/trust.json" ${host_args[@]+"${host_args[@]}"} || rc=$?
+          [ "$rc" -eq 0 ] || [ "$host" != unknown ] ||
+            log "the server recorded no host id; read it from the ops pages and pass HOST_ID"
+        else
+          host_field=""
+          if [ "$host" = unknown ]; then
+            : > "$work/no-host"
+          else
+            [[ $host =~ ^[0-9]+$ ]] || fail "the server's host id for $JOB_ID is not a number: $host"
+            host_field=",\"host_id\":$host"
+          fi
+          printf '{"job":"%s","root":"%s/dispatch","spool":"%s/spool","status":"%s/collect.status","trust":"%s/trust.json"%s}\n' \
+            "$JOB_ID" "$here" "$here" "$here" "$here" "$host_field" > "$work/job.json"
+        fi
+      fi
+      [ "$phase" != fetch ] || exit 0
+    else
+      # No status, or one that is no number: the group's process ended before this job did.
+      rc=1
+      [ ! -f "$work/collect.status" ] || rc=$(cat "$work/collect.status")
+      [[ $rc =~ ^[0-9]{1,3}$ ]] || rc=1
+      [ "$rc" -eq 0 ] || [ ! -e "$work/no-host" ] ||
+        log "the server recorded no host id for $JOB_ID; read it from the ops pages and collect it alone with HOST_ID"
     fi
     # The kept result goes up before the journal: a journal marked held (#835) is settled and
     # not collected again, so it must not land without what it kept.

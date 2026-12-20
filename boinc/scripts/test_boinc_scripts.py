@@ -2408,34 +2408,133 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertFalse([c for c in self.calls() if c.startswith("export ")])
 
+    # A usnm-boinc stub's own reading of its arguments, for the collect stubs below.
+    ARGS_STUB = ('to="" job="" spool="" trust=""; for ((i = 1; i <= $#; i++)); do j=$((i + 1))\n'
+                 '  case ${!i} in --to) to=${!j} ;; --job) job=${!j} ;; --spool) spool=${!j} ;;\n'
+                 '    --trust-out) trust=${!j} ;; esac; done\n')
+
+    @staticmethod
+    def group_collect(per_job=""):
+        """Bash for a usnm-boinc stub: what `collect --jobs FILE` does with the file. It logs each
+        job's line (`group-job <line>`), runs `per_job` (which reads $job and may set $rc; `none`
+        is a process that died before the job ended) and leaves the status where the line says."""
+        return ('group_collect() {\n'
+                '  local dir line job status rc\n'
+                '  dir=$(dirname "$1")\n'
+                '  while IFS= read -r line; do\n'
+                r'    job=${line#*\"job\":\"}; job=${job%%\"*}' '\n'
+                r'    status=${line#*\"status\":\"}; status=${status%%\"*}' '\n'
+                '    printf "group-job %s\\n" "$line" >> "$STUB_LOG"\n'
+                '    rc=0\n'
+                f'    {per_job}\n'
+                '    [ "$rc" = none ] || printf %s "$rc" > "$dir/$status"\n'
+                '  done < "$1"\n'
+                '}\n')
+
+    def group_jobs(self):
+        """The lines of the --jobs files the stub's group collects read, in order."""
+        return [json.loads(c.split(" ", 1)[1]) for c in self.calls() if c.startswith("group-job ")]
+
     def test_handoff_collect_batch_goes_on_past_a_failed_job(self):
-        # #932: JOB_IDS collects a tick's results in one execution; each runs the single-job path.
+        # #932: JOB_IDS collects a tick's results in one execution. Each job is fetched and
+        # finished by the single-job path, and one collect process takes them all.
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
-        self.stub('case "$*" in\n'
-                  '  "handoff get-spool"*) for a in "$@"; do [ "$prev" = --trust-out ] && echo "{}" > "$a"; prev=$a; done; echo 8 ;;\n'
-                  f'  "collect"*"--job {j2}"*) exit 4 ;;\n'
+        self.stub(self.ARGS_STUB + self.group_collect(f'[ "$job" != {j2} ] || rc=4') +
+                  'case "$*" in\n'
+                  '  "handoff get-spool"*) echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) group_collect "$3" ;;\n'
                   'esac')
-        r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}")
+        r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", QUEUE_URL="https://usnmst.queue.core.windows.net")
         self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn(f"collect failed for {j2}", r.stderr)
         self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
-        collects = [c for c in self.calls() if c.startswith("collect ")]
-        self.assertEqual([c.split("--job ")[1].split()[0] for c in collects], [j1, j2, j3])
-        self.assertTrue(all("--host-id 8" in c for c in collects))
+        calls = self.calls()
+        (collect,) = [i for i, c in enumerate(calls) if c.startswith("collect ")]
+        self.assertIn(" --parallel 1 ", calls[collect])
+        self.assertIn("--curated-url https://usnmst.blob.core.windows.net/curated", calls[collect])
+        self.assertIn("--out-url https://usnmst.blob.core.windows.net/ocr-out", calls[collect])
+        self.assertNotIn("--job ", calls[collect])
+        jobs = self.group_jobs()
+        self.assertEqual([j["job"] for j in jobs], [j1, j2, j3])
+        self.assertTrue(all(j["host_id"] == 8 and j["trust"].endswith("/trust.json") for j in jobs), jobs)
+        # Each job has a dispatch root, spool and status of its own.
+        for field in ("root", "spool", "status"):
+            self.assertEqual(len({j[field] for j in jobs}), 3, jobs)
+        # Every job is fetched before the one collect, and only a collected job's queue message
+        # is deleted, after it.
+        fetched = [i for i, c in enumerate(calls) if c.startswith("handoff get-spool ")]
+        finished = [i for i, c in enumerate(calls) if c.startswith("claim finish ")]
+        self.assertEqual(len(fetched), 3)
+        self.assertLess(max(fetched), collect)
+        self.assertLess(collect, min(finished))
+        self.assertEqual([calls[i].split("--job ")[1].split()[0] for i in finished], [j1, j3])
+
+    def test_handoff_collect_batch_leaves_out_what_it_cannot_or_need_not_collect(self):
+        j1, j2, j3, j4 = "1" * 64, "2" * 64, "3" * 64, "4" * 64
+        queue = "https://usnmst.queue.core.windows.net"
+        body = (self.ARGS_STUB + self.group_collect(f'[ "$job" != {j4} ] || rc=none') +
+                'case "$*" in\n'
+                f'  "handoff get-file"*"{j2}"*) exit 3 ;;\n'
+                '  "handoff get-file"*) mkdir -p "$(dirname "$to")" && : > "$to" ;;\n'
+                f'  "handoff get-spool"*"--job {j3}"*) echo requeued ;;\n'
+                '  "handoff get-spool"*) echo "{}" > "$trust"; echo unknown ;;\n'
+                '  "collect --jobs "*) group_collect "$3" ;;\n'
+                'esac')
+        for parallel in ("1", "2"):
+            with self.subTest(parallel=parallel):
+                if os.path.exists(self.log):
+                    os.unlink(self.log)
+                self.stub(body)
+                r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3},{j4}", COLLECT_PARALLEL=parallel,
+                                 QUEUE_URL=queue)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                # A job that could not be fetched, and one the collect process left no status for.
+                self.assertIn(f"collect failed for {j2}", r.stderr)
+                self.assertIn(f"collect failed for {j4}", r.stderr)
+                self.assertIn("collect failed for 2 of 4 jobs", r.stderr)
+                # #1059: a requeued job is not collected, written back or finished.
+                self.assertIn(f"job {j3} was requeued from its bundle", r.stderr)
+                calls = self.calls()
+                jobs = self.group_jobs()
+                self.assertEqual(sorted(j["job"] for j in jobs), [j1, j4])
+                # The server recorded no host: the line has none, as the single job has no --host-id.
+                self.assertFalse([j for j in jobs if "host_id" in j], jobs)
+                self.assertIn(f"no host id for {j4}", r.stderr)
+                self.assertNotIn(f"no host id for {j1}", r.stderr)
+                puts = sorted(c.split("--prefix ")[1].split()[0] for c in calls if c.startswith("handoff put "))
+                self.assertEqual(puts, [f"dispatch/jobs/{j1}", f"dispatch/jobs/{j4}"])
+                finished = [c.split("--job ")[1].split()[0] for c in calls if c.startswith("claim finish ")]
+                self.assertEqual(finished, [j1])
+        # Nothing but requeued jobs: no collect process at all.
+        os.unlink(self.log)
+        r = self.handoff("collect", JOB_IDS=j3, QUEUE_URL=queue)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse([c for c in self.calls() if c.startswith(("collect ", "claim finish", "handoff put "))])
+        # A job named twice (one at a time only) has two work directories.
+        os.unlink(self.log)
+        r = self.handoff("collect", JOB_IDS=f"{j1},{j1}")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        jobs = self.group_jobs()
+        self.assertEqual([j["job"] for j in jobs], [j1, j1])
+        self.assertNotEqual(jobs[0]["root"], jobs[1]["root"])
 
     def terminal_stub(self, terminal, broken=(), unwritten=()):
         """A usnm-boinc whose spool for each of `terminal` holds the error marker and whose
-        collect of it ends as the real one does once the journal says failed (status 10).
-        `broken` jobs fail in collect, and the journal of an `unwritten` job can't go back."""
+        collect of it ends as the real one does once the journal says failed (status 10), for
+        one job (`--job`) or in a group (`--jobs`). `broken` jobs fail in collect, and the
+        journal of an `unwritten` job can't go back."""
         marks = "".join(f'    [ "$job" != {j} ] || : > "$spool/usnm_{j}_error"\n' for j in terminal)
         ends = "".join(f'    [ "$job" != {j} ] || exit 10\n' for j in terminal)
         ends += "".join(f'    [ "$job" != {j} ] || exit 1\n' for j in broken)
+        group = "; ".join([f'[ "$job" != {j} ] || rc=10' for j in terminal] +
+                          [f'[ "$job" != {j} ] || rc=1' for j in broken])
         puts = "".join(f'  "handoff put "*"dispatch/jobs/{j}"*) exit 1 ;;\n' for j in unwritten)
-        self.stub('to="" job="" spool=""; for ((i = 1; i <= $#; i++)); do j=$((i + 1))\n'
-                  '  case ${!i} in --to) to=${!j} ;; --job) job=${!j} ;; --spool) spool=${!j} ;; esac; done\n'
+        self.stub(self.ARGS_STUB + self.group_collect(group) +
                   'case "$*" in\n'
                   '  "handoff get-file"*) mkdir -p "$(dirname "$to")" && : > "$to" ;;\n'
                   '  "handoff get-spool"*) mkdir -p "$spool"\n' + marks +
-                  '    for a in "$@"; do [ "$prev" = --trust-out ] && echo "{}" > "$a"; prev=$a; done; echo 8 ;;\n'
+                  '    echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) group_collect "$3" ;;\n'
                   '  "collect"*)\n' + ends + '    ;;\n' + puts +
                   'esac')
         with open(os.path.join(self.tmp, "bin", "sleep"), "w") as f:
@@ -2453,7 +2552,8 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                 for _ in range(2):
                     if os.path.exists(self.log):
                         os.unlink(self.log)
-                    r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel)
+                    r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL=parallel,
+                                     QUEUE_URL="https://usnmst.queue.core.windows.net")
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertEqual(r.stderr.count(f"collect recorded a terminal failure for {j2}"), 1)
                     self.assertIn("collect recorded 1 of 3 jobs as failed for good", r.stderr)
@@ -2461,12 +2561,16 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
                     calls = self.calls()
                     # The failed job is collected with no host and no trust list, its journal goes
                     # back once, and its queue message is left for the dead letter.
-                    failed = [c for c in calls if c.startswith("collect ") and f"--job {j2}" in c]
-                    self.assertEqual(len(failed), 1)
-                    self.assertNotIn("--trust", failed[0])
+                    jobs = self.group_jobs()
+                    self.assertEqual(len(jobs), 3)
+                    (failed,) = [j for j in jobs if j["job"] == j2]
+                    self.assertNotIn("trust", failed)
+                    self.assertNotIn("host_id", failed)
                     self.assertEqual(len([c for c in calls if c.startswith("handoff put ")
                                           and c.endswith(f"--prefix dispatch/jobs/{j2}")]), 1)
-                    self.assertEqual(len([c for c in calls if c.startswith("collect ")]), 3)
+                    self.assertEqual(len([c for c in calls if c.startswith("collect ")]), 1)
+                    self.assertEqual(sorted(c.split("--job ")[1].split()[0] for c in calls
+                                            if c.startswith("claim finish ")), [j1, j3])
 
     def test_handoff_collect_batch_still_fails_on_any_other_failure(self):
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
@@ -2502,40 +2606,60 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         self.terminal_stub([j1])
         r = self.handoff("collect", JOB_ID=j1)
         self.assertEqual(r.returncode, 10, r.stderr)
-        self.assertFalse([c for c in self.calls() if c.startswith("claim finish")])
+        calls = self.calls()
+        # One job alone is still one collect of that job, not a group of one.
+        (collect,) = [c for c in calls if c.startswith("collect ")]
+        self.assertIn(f"--job {j1}", collect)
+        self.assertNotIn("--jobs", collect)
+        self.assertFalse([c for c in calls if c.startswith("claim finish")])
 
     def test_handoff_collect_batch_rejects_mixed_or_malformed_ids(self):
         j1 = "1" * 64
         for extra in ({"JOB_IDS": j1, "JOB_ID": j1}, {"JOB_IDS": "not-a-job"},
                       {"JOB_IDS": ",".join([j1] * 101)}, {"JOB_IDS": j1, "COLLECT_PARALLEL": "0"},
                       {"JOB_IDS": j1, "COLLECT_PARALLEL": "9"}, {"JOB_IDS": j1, "COLLECT_PARALLEL": "2x"},
-                      {"JOB_IDS": f"{j1},{j1}", "COLLECT_PARALLEL": "2"}):
+                      {"JOB_IDS": f"{j1},{j1}", "COLLECT_PARALLEL": "2"},
+                      # COLLECT_PHASE is the script's own, for one job of a group it is running.
+                      {"JOB_IDS": j1, "COLLECT_PHASE": "fetch"}, {"JOB_ID": j1, "COLLECT_PHASE": "fetch"},
+                      {"JOB_ID": j1, "COLLECT_PHASE": "finish", "COLLECT_WORK": "/nonexistent"},
+                      {"JOB_ID": j1, "COLLECT_PHASE": "collect", "COLLECT_WORK": self.tmp}):
             with self.subTest(extra=extra):
                 r = self.handoff("collect", **extra)
                 self.assertEqual(r.returncode, 1, r.stderr)
-                self.assertFalse([c for c in self.calls() if c.startswith("collect ")])
+                self.assertEqual(self.calls(), [])
 
     def test_handoff_collect_batch_runs_jobs_at_once_sharing_one_token_cache(self):
-        # #1447: COLLECT_PARALLEL collects that many jobs at once, starting the next as soon as
-        # any ends, and every usnm-boinc process of the execution shares one token cache, which
-        # goes when it ends.
+        # #1447: COLLECT_PARALLEL fetches and finishes that many jobs at once, starting the next
+        # as soon as any ends, and gives the one collect process the same bound. Every
+        # usnm-boinc process of the execution shares one token cache, which goes when it ends.
         j1, j2, j3 = "1" * 64, "2" * 64, "3" * 64
-        self.stub('printf "%s\\n" "${USNM_TOKEN_CACHE:-}" >> "$STUB_LOG.cache"\n'
+        self.stub(self.ARGS_STUB + self.group_collect(f'[ "$job" != {j2} ] || rc=4') +
+                  'printf "%s\\n" "${USNM_TOKEN_CACHE:-}" >> "$STUB_LOG.cache"\n'
+                  'slow() { echo "start $1 $job" >> "$STUB_LOG.order"; touch "$STUB_LOG.run.$$"\n'
+                  '  if [ "$job" = ' + j1 + ' ]; then sleep 1.5; else sleep 0.3; fi\n'
+                  '  ls "$STUB_LOG".run.* | wc -l >> "$STUB_LOG.peak"; rm "$STUB_LOG.run.$$"\n'
+                  '  echo "end $1 $job" >> "$STUB_LOG.order"; }\n'
                   'case "$*" in\n'
-                  '  "handoff get-spool"*) for a in "$@"; do [ "$prev" = --trust-out ] && echo "{}" > "$a"; prev=$a; done; echo 8 ;;\n'
-                  '  "collect"*) all="$*"; job=${all#*--job }; job=${job%% *}; echo "start $job" >> "$STUB_LOG.order"\n'
-                  '    touch "$STUB_LOG.run.$$"; if [ "$job" = ' + j1 + ' ]; then sleep 1.5; else sleep 0.3; fi\n'
-                  '    ls "$STUB_LOG".run.* | wc -l >> "$STUB_LOG.peak"; rm "$STUB_LOG.run.$$"\n'
-                  '    echo "end $job" >> "$STUB_LOG.order"; [ "$job" != ' + j2 + ' ] || exit 4 ;;\n'
+                  '  "handoff get-spool"*) slow fetch; echo "{}" > "$trust"; echo 8 ;;\n'
+                  '  "collect --jobs "*) group_collect "$3" ;;\n'
+                  '  "claim finish"*) slow finish ;;\n'
                   'esac')
-        r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL="2")
+        r = self.handoff("collect", JOB_IDS=f"{j1},{j2},{j3}", COLLECT_PARALLEL="2",
+                         QUEUE_URL="https://usnmst.queue.core.windows.net")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("collect failed for 1 of 3 jobs", r.stderr)
+        (collect,) = [c for c in self.calls() if c.startswith("collect ")]
+        self.assertIn(" --parallel 2 ", collect)
         with open(self.log + ".order") as f:
             order = f.read().splitlines()
-        self.assertEqual(sorted(order), sorted(f"{e} {j}" for e in ("start", "end") for j in (j1, j2, j3)))
+        self.assertEqual(sorted(order), sorted(
+            [f"{e} fetch {j}" for e in ("start", "end") for j in (j1, j2, j3)] +
+            [f"{e} finish {j}" for e in ("start", "end") for j in (j1, j3)]))
         # The slow first job doesn't hold up the third: it starts once the second ends.
-        self.assertLess(order.index(f"start {j3}"), order.index(f"end {j1}"), order)
+        self.assertLess(order.index(f"start fetch {j3}"), order.index(f"end fetch {j1}"), order)
+        # No job is finished before every job is fetched.
+        self.assertLess(max(order.index(f"end fetch {j}") for j in (j1, j2, j3)),
+                        min(order.index(f"start finish {j}") for j in (j1, j3)), order)
         with open(self.log + ".peak") as f:
             self.assertEqual(max(int(n) for n in f.read().split()), 2)
         with open(self.log + ".cache") as f:

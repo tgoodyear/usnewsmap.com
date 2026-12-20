@@ -559,12 +559,24 @@ pub fn reconcile(args: ReconcileArgs) -> anyhow::Result<()> {
 
 #[derive(Args)]
 pub struct CollectArgs {
-    #[arg(long)]
-    root: PathBuf,
-    #[arg(long)]
-    spool: PathBuf,
-    #[arg(long)]
-    job: String,
+    #[arg(long, required_unless_present = "jobs")]
+    root: Option<PathBuf>,
+    #[arg(long, required_unless_present = "jobs")]
+    spool: Option<PathBuf>,
+    #[arg(long, required_unless_present = "jobs")]
+    job: Option<String>,
+    /// A group of jobs for one process, in place of --root, --spool, --job, --trust and the
+    /// --host options: a file with one JSON object per line, each a job's `job`, `root`,
+    /// `spool`, optional `trust`, `host_id`, `host_os_name` and `host_p_vendor` (as the options
+    /// of those names) and `status`, a file that job's status is written to (0, 10 for a
+    /// recorded terminal failure, 1 for any other error). Relative paths are taken from the
+    /// file's directory. Each job has its own root. The jobs share one read of the ledger; a
+    /// job that fails doesn't stop the rest, and the command then ends with status 1.
+    #[arg(long, conflicts_with_all = ["root", "spool", "job", "trust", "host_id", "host_os_name", "host_p_vendor"])]
+    jobs: Option<PathBuf>,
+    /// With --jobs: how many jobs are collected at once, 1 to 8.
+    #[arg(long, requires = "jobs", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+    parallel: u8,
     #[arg(long)]
     curated_url: String,
     #[arg(long)]
@@ -591,6 +603,8 @@ pub async fn collect(args: CollectArgs) -> anyhow::Result<()> {
         root,
         spool,
         job,
+        jobs,
+        parallel,
         curated_url,
         out_url,
         trust,
@@ -600,38 +614,46 @@ pub async fn collect(args: CollectArgs) -> anyhow::Result<()> {
     } = args;
     let curated = usnm_store::open(&curated_url)?;
     let out = usnm_store::open(&out_url)?;
-    let family = match (host_os_name, host_p_vendor) {
-        (Some(os), Some(vendor)) => {
-            let family = crate::host_trust::family(&os, &vendor);
-            if family.is_none() {
-                eprintln!(
-                    "host platform family not known from os_name {os:?}, p_vendor {vendor:?}"
-                );
-            }
-            family
-        }
-        _ => None,
-    };
-    crate::set_origin(&root, &job, host_id, family)?;
-    if let Some(trust) = trust {
-        let t = crate::trust::Trust::load(&trust)?;
-        if let crate::trust::Collected::Held(reason) = crate::trust::collect(
-            &root,
-            &spool,
-            &job,
-            &t,
-            host_id,
+    if let Some(jobs) = jobs {
+        let jobs = crate::collect_group::read_jobs(&jobs)?;
+        let statuses = crate::collect_group::collect_group(
+            &jobs,
+            usize::from(parallel),
             curated.as_ref(),
             out.as_ref(),
         )
-        .await?
-        {
-            eprintln!("kept, not published: {reason}");
-        }
-    } else {
-        crate::collect(&root, &spool, &job, curated.as_ref(), out.as_ref()).await?;
+        .await;
+        // A recorded terminal failure is a job handled (#2518), as it is for the hand-off job.
+        let failed = statuses
+            .iter()
+            .filter(|s| ![0, crate::TERMINAL_RECORDED_EXIT].contains(s))
+            .count();
+        anyhow::ensure!(
+            failed == 0,
+            "collect failed for {failed} of {} jobs",
+            jobs.len()
+        );
+        return Ok(());
     }
-    Ok(())
+    let (Some(root), Some(spool), Some(job)) = (root, spool, job) else {
+        anyhow::bail!("give --root, --spool and --job, or --jobs");
+    };
+    crate::collect_group::collect_job(
+        &crate::collect_group::GroupJob {
+            job,
+            root,
+            spool,
+            trust,
+            host_id,
+            host_os_name,
+            host_p_vendor,
+            status: None,
+        },
+        curated.as_ref(),
+        out.as_ref(),
+        &crate::CollectLedger::default(),
+    )
+    .await
 }
 
 #[derive(Args)]

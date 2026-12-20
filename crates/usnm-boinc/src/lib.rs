@@ -35,6 +35,7 @@ pub mod bundle;
 pub mod claim;
 pub mod cli;
 pub mod cloud;
+pub mod collect_group;
 pub mod controller_retry;
 pub mod failed_result;
 pub mod gold;
@@ -1360,6 +1361,44 @@ pub(crate) fn checked_result(
     })
 }
 
+/// The ledger one `collect` process's imports read: loaded by the first import that needs it
+/// and shared by the rest, so a group of jobs lists and decodes it once, not once per job. A
+/// load that fails is not kept: the next import tries again.
+///
+/// Nothing a collect does writes the ledger (an import's outcome is `ocr-sync`'s to write, when
+/// it takes the part), so one job's import never changes what another's reads. Other producers
+/// do write it, so a shared copy can be as old as the group's run when a job reads it. Each
+/// process loading its own was stale the same way for as long as its puts took, and `ocr-sync`
+/// checks every part against the ledger again before it imports it.
+#[derive(Default)]
+pub struct CollectLedger {
+    loaded: futures::lock::Mutex<Option<std::sync::Arc<ledger::Ledger>>>,
+}
+
+impl CollectLedger {
+    async fn get(
+        &self,
+        curated: &dyn ObjectStore,
+    ) -> anyhow::Result<std::sync::Arc<ledger::Ledger>> {
+        let mut loaded = self.loaded.lock().await;
+        if let Some(ledger) = loaded.as_ref() {
+            return Ok(ledger.clone());
+        }
+        let ledger = std::sync::Arc::new(ledger::load(curated).await?);
+        *loaded = Some(ledger.clone());
+        Ok(ledger)
+    }
+}
+
+/// Where one job's collect spent its time, for the `boinc_collect_timing` log line.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CollectTiming {
+    /// Getting the ledger: the load, or the wait for another job's load of the shared one.
+    pub ledger: std::time::Duration,
+    /// The two publishing puts (ALTO, then the part), with their retries.
+    pub put: std::time::Duration,
+}
+
 /// Publish a validated result using fixed names. No source scans are deleted.
 pub async fn import(
     root: &Path,
@@ -1369,6 +1408,28 @@ pub async fn import(
     alto_path: &Path,
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
+) -> anyhow::Result<()> {
+    import_with(
+        root,
+        id,
+        [manifest, text_path, alto_path],
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`import`] with the ledger its process shares and the job's timing.
+pub(crate) async fn import_with(
+    root: &Path,
+    id: &str,
+    [manifest, text_path, alto_path]: [&Path; 3],
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
 ) -> anyhow::Result<()> {
     let _lock = Lock::take(root)?;
     let mut record = load(root, id)?;
@@ -1479,7 +1540,9 @@ pub async fn import(
     let part = usnm_overlay::write_part(&[row])?;
     let (alto_name, part_name) = record.paths()?;
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
-    let ledger = ledger::load(curated).await?;
+    let started = std::time::Instant::now();
+    let ledger = ledgers.get(curated).await?;
+    timing.ledger += started.elapsed();
     let expected = record.queued()?;
     if ledger
         .outcomes
@@ -1514,7 +1577,8 @@ pub async fn import(
         titles: BTreeMap::from([(key.lccn.clone(), vec![record.job.message.language.clone()])])
             .into_iter()
             .collect(),
-        ledger,
+        // The part's checks ask only whether this page is outstanding.
+        ledger: ledger.for_page(&key.doc_id()),
     };
     checks::check_part(&parsed, part.clone(), &ctx).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
     // Snapshot first accepted bytes before external publication. The result manifest
@@ -1530,8 +1594,14 @@ pub async fn import(
         origin.sealed = true;
         save(root, &record)?;
     }
-    put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
-    put_same(out, &part_name, part, "application/vnd.apache.parquet").await?;
+    let started = std::time::Instant::now();
+    let put = async {
+        put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
+        put_same(out, &part_name, part, "application/vnd.apache.parquet").await
+    }
+    .await;
+    timing.put += started.elapsed();
+    put?;
     record.stage = Stage::Published;
     record.error = None;
     record.terminal = None;
@@ -1750,6 +1820,28 @@ pub async fn collect(
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
 ) -> anyhow::Result<()> {
+    collect_with(
+        root,
+        spool,
+        id,
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`collect`] with the ledger its process shares and the job's timing.
+pub(crate) async fn collect_with(
+    root: &Path,
+    spool: &Path,
+    id: &str,
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
+) -> anyhow::Result<()> {
     let job = load(root, id)?.job;
     let workunit = job.workunit();
     let error_marker = spool.join(format!("{workunit}_error"));
@@ -1808,14 +1900,18 @@ pub async fn collect(
             set_origin(root, id, text.trim().parse().ok(), None)?;
         }
     }
-    import(
+    import_with(
         root,
         id,
-        &spool.join(format!("{workunit}__file_result.json")),
-        &spool.join(format!("{workunit}__file_text.txt")),
-        &spool.join(format!("{workunit}__file_layout.xml")),
+        [
+            &spool.join(format!("{workunit}__file_result.json")),
+            &spool.join(format!("{workunit}__file_text.txt")),
+            &spool.join(format!("{workunit}__file_layout.xml")),
+        ],
         curated,
         out,
+        ledgers,
+        timing,
     )
     .await
 }

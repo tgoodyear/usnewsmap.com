@@ -740,6 +740,14 @@ until five minutes before it expires. With that image, a batched `collect` takes
 `COLLECT_PARALLEL=<1 to 8>` (the controller's `--collect-parallel`) and collects that many jobs
 at once. The default is still one at a time.
 
+A batched `collect` (`JOB_IDS`) runs one `usnm-boinc collect --jobs` process for all its jobs,
+between each job's own copy down and write back. A process per job took about 8 s a job, and
+each loaded the whole ledger and opened its stores to look up one page; the one process loads
+the ledger once.
+Each job still has its own dispatch root and its own status, so one failed job does not stop the
+rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two
+puts and the whole job took.
+
 A batched `export` of queue-fed pages takes `EXPORT_TOGETHER=1` (the controller's
 `--export-together`, #2387): one `usnm-boinc export --page-batches` run for all the batches of the
 execution, then each batch on its own only if that run fails. The step runner passes the variable

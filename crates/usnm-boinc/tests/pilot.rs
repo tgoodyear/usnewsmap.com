@@ -862,6 +862,157 @@ async fn the_collect_command_exits_10_for_a_recorded_terminal_failure_and_1_othe
     );
 }
 
+/// A group of jobs in one process (`collect --jobs`): each job is collected as it is alone, in
+/// its own dispatch root and with its own status, and the ledger is listed once for all of them
+/// where a process per job listed it every time. A job that fails doesn't stop the rest.
+#[tokio::test]
+async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
+    use usnm_boinc::collect_group::{collect_group, GroupJob};
+    let fx = Fixture::new("eng").await;
+    fx.cohort(3, 0);
+    let ids = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 3);
+    // As the hand-off job lays a group out: a directory for each job, holding its dispatch
+    // root (only that job's journal), its spool and its status.
+    let group = fx.tmp.path().join("group");
+    let mut jobs = Vec::new();
+    let mut lines = Vec::new();
+    for (n, id) in ids
+        .iter()
+        .map(String::as_str)
+        .chain(["no-such-job"])
+        .enumerate()
+    {
+        let dir = group.join(n.to_string());
+        let (root, spool) = (dir.join("dispatch"), dir.join("spool"));
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        std::fs::create_dir_all(&spool).unwrap();
+        if n < 3 {
+            let journal = root.join("jobs").join(id);
+            std::fs::create_dir_all(&journal).unwrap();
+            std::fs::copy(
+                fx.options.root.join("jobs").join(id).join("record.json"),
+                journal.join("record.json"),
+            )
+            .unwrap();
+            let workunit = usnm_boinc::load(&root, id).unwrap().job.workunit();
+            if n < 2 {
+                let files = fx.result_in(&root, id);
+                for (source, logical) in [
+                    (&files.0, "result.json"),
+                    (&files.1, "text.txt"),
+                    (&files.2, "layout.xml"),
+                ] {
+                    std::fs::copy(source, spool.join(format!("{workunit}__file_{logical}")))
+                        .unwrap();
+                }
+            } else {
+                std::fs::write(spool.join(format!("{workunit}_no_output_files")), "").unwrap();
+            }
+        }
+        lines.push(format!(
+            r#"{{"job":"{id}","root":"{n}/dispatch","spool":"{n}/spool","status":"{n}/collect.status"}}"#
+        ));
+        jobs.push(GroupJob {
+            job: id.into(),
+            root,
+            spool,
+            trust: None,
+            host_id: None,
+            host_os_name: None,
+            host_p_vendor: None,
+            status: Some(dir.join("collect.status")),
+        });
+    }
+    let status_of =
+        |n: usize| std::fs::read_to_string(group.join(n.to_string()).join("collect.status")).ok();
+    let curated = ObservedStore::new(fx.stores.curated.clone());
+    let statuses = collect_group(&jobs, 2, &curated, fx.stores.out.as_ref()).await;
+    assert_eq!(statuses, [0, 0, 10, 1]);
+    for (n, status) in ["0", "0", "10", "1"].into_iter().enumerate() {
+        assert_eq!(status_of(n).as_deref(), Some(status), "job {n}");
+    }
+    // The two published jobs and the failed one each looked their page up; one load served them.
+    assert_eq!(curated.count("list:ocr-local/queued"), 1);
+    assert_eq!(curated.count("list:ocr-local/outcomes"), 1);
+    assert_eq!(fx.stores.out.list("pages").await.unwrap().len(), 2);
+    for (n, stage) in [Stage::Published, Stage::Published, Stage::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            usnm_boinc::load(&jobs[n].root, &ids[n]).unwrap().stage,
+            stage
+        );
+    }
+    // The command: the file's relative paths are taken from its own directory, each job's
+    // status goes to its file, and the process fails only for a job that ends with neither 0
+    // nor 10. A second collect of the same jobs ends each the same way.
+    let run = |jobs: &[String], extra: &[&str]| {
+        for n in 0..4 {
+            let _ = std::fs::remove_file(group.join(n.to_string()).join("collect.status"));
+        }
+        let file = group.join("jobs.jsonl");
+        std::fs::write(&file, jobs.join("\n") + "\n").unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_usnm-boinc"))
+            .arg("collect")
+            .arg("--jobs")
+            .arg(&file)
+            .args(["--parallel", "2"])
+            .arg("--curated-url")
+            .arg(fx.tmp.path().join("curated"))
+            .arg("--out-url")
+            .arg(fx.tmp.path().join("out"))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let output = run(&lines[..3], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        [status_of(0), status_of(1), status_of(2), status_of(3)],
+        [Some("0".into()), Some("0".into()), Some("10".into()), None]
+    );
+    // One timing line a job, with the seconds of the ledger, the puts and the whole collect.
+    for (id, status) in ids.iter().zip(["0", "0", "10"]) {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(&format!("boinc_collect_timing job={id} status={status} ")))
+            .unwrap_or_else(|| panic!("no timing line for {id}: {stderr}"));
+        for field in ["ledger_secs=", "put_secs=", "total_secs="] {
+            assert!(line.contains(field), "{line}");
+        }
+    }
+    let output = run(&lines, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("collect failed for 1 of 4 jobs"),
+        "{stderr}"
+    );
+    assert_eq!(
+        [status_of(0), status_of(1), status_of(2), status_of(3)],
+        [
+            Some("0".into()),
+            Some("0".into()),
+            Some("10".into()),
+            Some("1".into())
+        ]
+    );
+    // A group is named by its file alone.
+    let output = run(&lines[..1], &["--job", &ids[0]]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(status_of(0), None);
+}
+
 /// The failed result the server read (#1869) goes into the record with the first terminal
 /// proof. With none, the record has neither field, as before; one that can't be read is left
 /// out and the page is marked failed all the same.
