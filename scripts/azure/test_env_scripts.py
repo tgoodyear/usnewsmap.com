@@ -530,9 +530,10 @@ class SearcherRollbackTemplate(unittest.TestCase):
             ]:
                 with self.subTest(budget=budget, replicas=replicas, shared=shared):
                     params = base / "case.bicepparam"
+                    capacity = Path(os.path.relpath(Path(ROOT) / "infra/api-capacity.bicep", base)).as_posix()
                     params.write_text(
                         "using './template.bicep'\n"
-                        "import { replicaComputeSlots } from '../infra/api-capacity.bicep'\n"
+                        f"import {{ replicaComputeSlots }} from '{capacity}'\n"
                         f"param slots = replicaComputeSlots({budget}, {replicas}, {str(shared).lower()})\n")
                     run = subprocess.run([os.environ.get("BICEP", "bicep"), "build-params", str(params), "--stdout"],
                                          capture_output=True, text=True)

@@ -1337,8 +1337,8 @@ class AppReleaseSigningKeyFile(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout.strip()), (1, "empty"))
         # A disk-backed directory: the system temporary directory is often tmpfs, which would skip
         # this case. target/ is in the checkout and git ignores it.
-        (ROOT / "target").mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="signing-key-test-", dir=ROOT / "target") as disk:
+        (Path(ROOT) / "target").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="signing-key-test-", dir=Path(ROOT) / "target") as disk:
             fs = subprocess.run(["stat", "-f", "-c", "%T", disk], capture_output=True, text=True).stdout.strip()
             if fs in ("tmpfs", "ramfs"):
                 self.skipTest("the checkout is on tmpfs")

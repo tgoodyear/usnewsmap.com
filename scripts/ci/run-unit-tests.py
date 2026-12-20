@@ -90,7 +90,7 @@ def shard_files(files, index, count):
 def untracked(root=ROOT):
     """Return the untracked, not ignored paths in the checkout, or None if git cannot say."""
     try:
-        result = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=normal"],
+        result = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all"],
                                 cwd=root, capture_output=True, check=False, timeout=120)
     except (OSError, subprocess.SubprocessError):
         return None

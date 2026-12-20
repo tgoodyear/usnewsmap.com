@@ -172,7 +172,7 @@ class GPUStudyTransportTests(unittest.TestCase):
         ):
             self.assertIn(old, source)
             source = source.replace(old, new)
-        self.assertNotIn("/tmp/", source)
+        self.assertNotIn("/tmp/", source.replace(str(case), ""))
         script = case / "local-gpu.sh"
         script.write_text(source, encoding="utf-8")
         env = self.env.copy()

@@ -202,7 +202,7 @@ class GPUStudyEndpointTests(unittest.TestCase):
         source = re.sub(
             "|".join(map(re.escape, replacements)), lambda match: replacements[match.group()], source
         )
-        self.assertNotIn("/tmp/", source)
+        self.assertNotIn("/tmp/", source.replace(str(case), ""))
         script.write_text(source, encoding="utf-8")
         env = self.env.copy()
         env.update(

@@ -69,7 +69,11 @@ class Shards(unittest.TestCase):
                 (root / "new dir").mkdir()
                 (root / "new dir" / "f.txt").write_text("x")
                 (root / "plain.txt").write_text("x")
-                self.assertEqual(runner.untracked(root), {"new dir/", "plain.txt"})
+                self.assertEqual(runner.untracked(root), {"new dir/f.txt", "plain.txt"})
+                # A file added inside a directory that was already untracked is a new path too.
+                before = runner.untracked(root)
+                (root / "new dir" / "g.txt").write_text("x")
+                self.assertEqual(runner.untracked(root) - before, {"new dir/g.txt"})
 
     def test_module_failure_and_zero_collection_still_fail(self):
         for code, output in [(1, "Ran 2 tests in 0.1s\nFAILED\n"), (0, "Ran 0 tests in 0.0s\nOK\n")]:
