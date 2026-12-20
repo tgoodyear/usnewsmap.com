@@ -1,9 +1,9 @@
 #!/bin/sh
-# Host-side companion of qe_loc_extract.sh (runs as root on pve-big, systemd service): writes
-# CTL/harm while pve-big is harmed and removes it when it clears. Harmed means io full
+# Host-side companion of qe_loc_extract.sh (runs as root on the storage host, systemd service): writes
+# CTL/harm while the storage host is harmed and removes it when it clears. Harmed means io full
 # avg60 above 75 for 5 minutes (20 samples 15 s apart), a new "blocked for more than" kernel message,
 # or more than 30 tasks in D state. Usage: qe_loc_harm_watch.sh --ctl DIR
-# CTL is a directory only root can write (the extractors in CT 211 read it, never write): the
+# CTL is a directory only root can write (the extractors in the scan-fetch container read it, never write): the
 # watcher is root on the host and must not follow links planted by the container's user.
 set -u
 state=

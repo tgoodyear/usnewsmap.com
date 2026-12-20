@@ -1,6 +1,6 @@
 # Loads the text agreement of LoC against American Stories (#962, #1062) into usnm_quality,
-# as quality_text_writer, in the batch container CT215: every finished batch file under the
-# read-only /srv/text-agreement (pve-big's tank/usnm-release, where CT216's usnm-agree-full
+# as quality_text_writer, in the batch container: every finished batch file under the
+# read-only /srv/text-agreement (the storage host's tank/usnm-release, where the agreement container's usnm-agree-full
 # writes it), skipping the ones already loaded. It only reads that tree.
 [Unit]
 Description=usnewsmap text agreement into usnm_quality (#962)

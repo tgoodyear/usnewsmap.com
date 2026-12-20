@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The hand-off retention step on the BOINC host (CT 230 on pve): frees the held `pages` copy
+# The hand-off retention step in the BOINC server container: frees the held `pages` copy
 # of each OCR bundle that nothing reads any more, with handoff_retention.py prune-bundles.
 # Journalled, bounded, and a dry run with --what-if.
 #

@@ -5,7 +5,9 @@
 #
 #   restore-drill.sh --r2-env FILE [--ctid 9237] [--storage local-lvm] [--bridge vmbr0]
 #     [--template local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst]
-#     [--compare-ct 237] [--tolerance-rows 500] [--tolerance-pct 2] [--keep-ct]
+#     [--compare-ct ID] [--tolerance-rows 500] [--tolerance-pct 2] [--keep-ct]
+#
+# --compare-ct is the replica container's id (else REPLICA_CT). One of them is required.
 #
 # It makes a scratch unprivileged CT (--ctid, which must not exist), installs podman and the
 # pinned rclone in it, runs restore.sh there with the bucket's reader key (--r2-env, a file on
@@ -25,7 +27,7 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0" >&2; exit 2; }
-R2_ENV="" CTID=9237 STORAGE=local-lvm BRIDGE=vmbr0 COMPARE=237 TROWS=500 TPCT=2 KEEP=false
+R2_ENV="" CTID=9237 STORAGE=local-lvm BRIDGE=vmbr0 COMPARE=${REPLICA_CT:-} TROWS=500 TPCT=2 KEEP=false
 TEMPLATE=local:vztmpl/debian-12-standard_12.12-1_amd64.tar.zst
 while [ $# -gt 0 ]; do
   case $1 in
@@ -43,6 +45,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -r "$R2_ENV" ] || usage
+[ -n "$COMPARE" ] || die "the replica container's id is not set: pass --compare-ct or set REPLICA_CT"
 [[ $CTID =~ ^[0-9]+$ ]] && [[ $COMPARE =~ ^[0-9]+$ ]] && [[ $TROWS =~ ^[0-9]+$ ]] && [[ $TPCT =~ ^[0-9]+$ ]] || die "numbers only"
 [ "$(id -u)" = 0 ] && command -v pct > /dev/null || die "run as root on the Proxmox host"
 # One drill at a time (the timer and a run by hand), then a CT id nothing else holds.

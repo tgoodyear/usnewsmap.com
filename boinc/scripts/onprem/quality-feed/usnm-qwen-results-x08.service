@@ -11,8 +11,10 @@ ConditionPathExists=/etc/usnm/quality-results-x08.env
 
 [Service]
 Type=oneshot
+# SERVER_HOST, SERVER_CT (the BOINC server container) and CTID (the batch container) are set here.
 EnvironmentFile=/etc/usnm/quality-ship.env
-Environment=CTID=215
+# Optional: an installation that keeps CTID here, as the other results units allow.
+EnvironmentFile=-/etc/usnm/quality-results.env
 # X08_QWEN_ARGS: one --native-campaign NAME[=COLLECTOR] per Xiaomi-OCR-0 root, e.g.
 # "--native-campaign x08-fre-wf1415 --native-campaign x08-eng-pilot". The collector must be from
 # #1849 on (it reads results/108); never the server image's usnm-boinc, which every rebuild replaces.

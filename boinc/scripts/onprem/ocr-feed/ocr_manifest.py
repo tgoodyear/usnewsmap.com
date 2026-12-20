@@ -2,15 +2,17 @@
 """Prefetch manifests for OCR's queued pages (#1055, #962), for the scan fetcher's queue.
 
 User OCR requests (the `ocr-priority` queue) wait for scans nobody stages. This finds the
-pages queued for OCR that have no outcome yet and no scan on pve-big's scan server, users'
+pages queued for OCR that have no outcome yet and no scan on the storage host's scan server, users'
 first, and PUTs them through the scan server as /manifests/queue-ocr-<stamp>/manifest.parquet,
 which the fetcher (usnm-loc-fetch, OCR's manifests before the quality pass's) fetches inside
-the host's global LoC budget. It runs in the batch container CT215 (usnm-ocr-manifest.timer).
+the host's global LoC budget. It runs in the batch container (usnm-ocr-manifest.timer).
 
   ocr_manifest.py build --state DIR [--days 14] [--max-pages 1000] [--reasons user,bulk]
       [--curated-url /srv/usnm-lake/curated]
-      [--curated-copy /srv/curated] [--scan-server http://usnm-scanfetch.tjg.fyi:8380]
+      [--curated-copy /srv/curated] [--scan-server http://<scanfetch-host>:<port>]
       [--what-if]
+
+--scan-server (else the SCAN_SERVER environment variable) is required, for build-quality too.
 
 What OCR queued, and what it finished, are the lake's own records: curated
 `ocr-local/queued/<day>/*.parquet` (doc_id, batch, reason, language, queued_at) and
@@ -984,7 +986,8 @@ def main(argv=None):
     b.add_argument("--reasons", default="user,bulk")
     b.add_argument("--curated-url", default="/srv/usnm-lake/curated")
     b.add_argument("--curated-copy", default="/srv/curated")
-    b.add_argument("--scan-server", default="http://usnm-scanfetch.tjg.fyi:8380")
+    b.add_argument("--scan-server", default=os.environ.get("SCAN_SERVER") or None,
+                   help="the scan server's base URL (else SCAN_SERVER)")
     b.add_argument("--what-if", action="store_true")
     b.add_argument("--check-workers", type=int, default=CHECK_WORKERS,
                    help="sidecar checks against the scan server at a time")
@@ -996,7 +999,8 @@ def main(argv=None):
     q.add_argument("--batches", help="take pages only from these batches: one a line, or the bucket probe's TSV")
     q.add_argument("--max-pages", type=int, default=2000)
     q.add_argument("--slack", type=int, default=20, help="extra issues read per stratum to refill it")
-    q.add_argument("--scan-server", default="http://usnm-scanfetch.tjg.fyi:8380")
+    q.add_argument("--scan-server", default=os.environ.get("SCAN_SERVER") or None,
+                   help="the scan server's base URL (else SCAN_SERVER)")
     q.add_argument("--what-if", action="store_true")
     q.add_argument("--non-english", action="store_true",
                    help="all non-English pages, descending page damage; keep their true language/scan retention")
@@ -1006,6 +1010,8 @@ def main(argv=None):
     q.add_argument("--quarantine-root", default=DEFAULT_QUARANTINE_ROOT,
                    help="campaign root whose quarantined documents are excluded from non-English acquisition")
     a = ap.parse_args(argv)
+    if not a.scan_server:
+        ap.error("the scan server's URL is not set: pass --scan-server or set SCAN_SERVER")
     if a.cmd == "build-quality":
         if a.non_english and a.batches:
             sys.exit("--non-english covers the corpus; do not combine it with --batches")

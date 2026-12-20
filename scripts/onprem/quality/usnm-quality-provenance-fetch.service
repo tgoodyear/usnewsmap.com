@@ -1,5 +1,5 @@
 [Unit]
-Description=usnewsmap BOINC page provenance: fetch the read-only BOINC export from CT 230 (#1956)
+Description=usnewsmap BOINC page provenance: fetch the read-only BOINC export from the BOINC server container (#1956)
 Wants=network-online.target
 After=network-online.target
 RequiresMountsFor=/var/lib/usnm-quality-feed/outbox
@@ -7,7 +7,8 @@ RequiresMountsFor=/var/lib/usnm-quality-feed/outbox
 [Service]
 Type=oneshot
 # In the batch container. ssh to the BOINC server's host uses the container's existing key
-# (~/.ssh/config).
+# (~/.ssh/config). SERVER_HOST and SERVER_CT come from the quality shipper's settings file.
+EnvironmentFile=/etc/usnm/quality-ship.env
 ExecStart=/opt/usnm-quality-feed/provenance-export-fetch.sh
 Nice=10
 TimeoutStartSec=30min

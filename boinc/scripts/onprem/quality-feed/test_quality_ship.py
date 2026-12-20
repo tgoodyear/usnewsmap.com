@@ -18,7 +18,8 @@ class ShipperTest(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.env = {**os.environ, "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
-                    "SHIP_TEST_ROOT": str(self.root)}
+                    "SHIP_TEST_ROOT": str(self.root),
+                    "SERVER_HOST": "env.example.invalid", "SERVER_CT": "103"}
         self.stub("curl", """#!/bin/sh
 cat <<EOF
 <server_status><database_file_states>
@@ -112,6 +113,39 @@ elif "python3" in args and "-" in args:
                     capture_output=True, text=True, timeout=5)
                 self.assertEqual(probe.returncode, 0, probe.stderr)
                 self.assertEqual(probe.stdout, "locked argv survives")
+
+    def ssh_targets(self):
+        """The ssh destination and the pct exec container id of every recorded remote call."""
+        calls = [json.loads(line) for line in (self.root / "calls.jsonl").read_text().splitlines()]
+        return {(next(a for a in c if a.startswith("root@")), c[c.index("exec") + 1]
+                 if "exec" in c else None) for c in calls}
+
+    def test_the_server_host_and_container_come_from_the_environment(self):
+        self.run_ship([])
+        targets = self.ssh_targets()
+        self.assertEqual({host for host, _ in targets}, {"root@env.example.invalid"})
+        self.assertIn("103", {ct for _, ct in targets})
+
+    def test_server_flags_win_over_the_environment(self):
+        self.run_ship(["--server-host", "flag.example.invalid", "--server-ct", "104"])
+        targets = self.ssh_targets()
+        self.assertEqual({host for host, _ in targets}, {"root@flag.example.invalid"})
+        self.assertIn("104", {ct for _, ct in targets})
+        self.assertNotIn("103", {ct for _, ct in targets})
+
+    def test_without_a_server_host_or_container_it_says_so_and_does_nothing(self):
+        for name, flag, other in (("SERVER_HOST", "--server-host", ["--server-ct", "104"]),
+                                  ("SERVER_CT", "--server-ct", ["--server-host", "flag.example.invalid"])):
+            with self.subTest(missing=name):
+                self.env.pop("SERVER_HOST", None)
+                self.env.pop("SERVER_CT", None)
+                result = self.run_ship(other)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("error:", result.stderr)
+                self.assertIn(name, result.stderr)
+                self.assertIn(flag, result.stderr)
+                self.assertFalse((self.root / "calls.jsonl").exists())
+                self.assertTrue((self.root / "outbox/test/c00001/READY").exists())
 
     def test_legacy_shipper_cannot_bypass_a_frozen_subset_parent(self):
         journal = self.root / "outbox/.qwen-transactions/test/c00001"

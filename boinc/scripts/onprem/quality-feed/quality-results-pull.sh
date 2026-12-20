@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Copies a quality campaign's collected results from the BOINC server CT230 into the batch
-# container on pve-laptop, for scripts/onprem/quality/load.py (#962). Runs on pve-laptop as
+# Copies a quality campaign's collected results from the BOINC server container into the batch
+# container, for scripts/onprem/quality/load.py (#962). Runs on the batch container's host as
 # root over the host trust; host to host, nothing passes through a workstation.
 #
-#   quality-results-pull.sh --campaign NAME [--server-host pve.tjg.fyi] [--server-ct 230]
+#   quality-results-pull.sh --campaign NAME [--server-host HOST] [--server-ct ID]
 #     [--ctid N|local] [--snapshot-only] [--snapshot-id <32 lowercase hex>]
+#   --server-host is the ssh host that holds the BOINC server container (else SERVER_HOST),
+#   --server-ct that container's id (else SERVER_CT) and --ctid the batch container's id, or
+#   `local` (else CTID). All three are required.
 #
 # Takes <share>/quality/<campaign>/out/pages.parquet (quality collect's output) and
 # <campaign>/collected/*.parquet (the wave runner's parts), whichever exist, into

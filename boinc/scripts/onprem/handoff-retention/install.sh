@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Installs the hand-off retention step (handoff_retention.py) on the BOINC host's CT from a
+# Installs the hand-off retention step (handoff_retention.py) in the BOINC server container from a
 # checkout, and the scan confirmation list's producer on the storage host. Run from the
 # operator's machine; it copies only this directory's code. Safe to run again. Without
 # --enable it installs the code and units and leaves the timers off.
 #
-#   install.sh [--host pve.tjg.fyi] [--ctid 230] [--storage-host pve-big.tjg.fyi] [--enable]
+#   install.sh --host <onprem-host> --ctid <onprem-ct> --storage-host <storage-host> [--enable]
+#
+# --host is the host that holds the BOINC server container, --ctid that container's id and
+# --storage-host the host that holds the scan archive. All three are required.
 #
 # The storage host runs usnm-scan-confirm.timer (scan_confirm.py as the scans' owner, ocrdata),
 # which writes the sha256 of every scan with a confirmed copy to
@@ -19,7 +22,7 @@
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-HOST=pve.tjg.fyi CTID=230 STORAGE=pve-big.tjg.fyi ENABLE=false
+HOST="" CTID="" STORAGE="" ENABLE=false
 while [ $# -gt 0 ]; do
   case $1 in
     --host) HOST=${2:-}; shift 2 ;;
@@ -29,6 +32,9 @@ while [ $# -gt 0 ]; do
     *) die "unknown argument: $1" ;;
   esac
 done
+[ -n "$HOST" ] || die "--host is required (the host that holds the BOINC server container)"
+[ -n "$CTID" ] || die "--ctid is required (the BOINC server container's id)"
+[ -n "$STORAGE" ] || die "--storage-host is required (the host that holds the scan archive)"
 [[ $HOST =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--host: a host name"
 [[ $CTID =~ ^[0-9]+$ ]] || die "--ctid: a number"
 [[ $STORAGE =~ ^[a-z0-9][a-z0-9.-]*$ ]] || die "--storage-host: a host name"

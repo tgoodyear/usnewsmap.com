@@ -6,6 +6,7 @@ ConditionPathExists=/etc/usnm/qwen-feed.env
 
 [Service]
 Type=oneshot
+# SERVER_HOST, SERVER_CT, ARCHIVE_HOST and SCAN_SERVER are set here; the code has no fallback.
 EnvironmentFile=/etc/usnm/qwen-feed.env
 Environment=QWEN_MAX_READY=1000
 # QWEN_FEED_ARGS: --yiddish-budget N (word-split on purpose).

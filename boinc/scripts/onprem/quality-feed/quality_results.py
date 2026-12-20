@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect canonical QUALITY results, pull a fresh snapshot and upsert it over certificate auth.
 
-Runs on the preparation host, never on a workstation. Collection holds CT230's bridge
+Runs on the preparation host, never on a workstation. Collection holds the BOINC server container's bridge
 lock; a separate host lock serializes the whole collect/pull/load pass. Failed or timed
 out phases never advance to loading an old snapshot. The existing summary refresh timer
 continues to publish ranking updates.
@@ -409,8 +409,10 @@ def main(argv=None):
                              "and so the longest it holds it (KILL follows 30 s later)")
     parser.add_argument("--collector", default="usnm-boinc",
                         help="native collector executable inside the server (dedicated persistent path in services)")
-    parser.add_argument("--server-host", default="pve.tjg.fyi")
-    parser.add_argument("--server-ct", type=int, default=230)
+    parser.add_argument("--server-host", default=os.environ.get("SERVER_HOST") or None,
+                        help="ssh host of the BOINC server container (else SERVER_HOST)")
+    parser.add_argument("--server-ct", type=int, default=os.environ.get("SERVER_CT") or None,
+                        help="the BOINC server container's id (else SERVER_CT)")
     parser.add_argument("--ctid", type=ctid_arg, default=default_ctid(),
                         help="batch container id, or 'local' when running inside it")
     parser.add_argument("--lock", type=Path, default=Path("/run/usnm-quality-results.lock"),
@@ -428,6 +430,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.ctid is None:
         parser.error("set CTID or pass --ctid")
+    if not args.server_host:
+        parser.error("the BOINC server's host is not set: pass --server-host or set SERVER_HOST")
+    if args.server_ct is None:
+        parser.error("the BOINC server container's id is not set: pass --server-ct or set SERVER_CT")
     if bool(args.campaign) == bool(args.native_campaign):
         parser.error("give --campaign or --native-campaign")
     if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.campaign or args.native_campaign[0][0])

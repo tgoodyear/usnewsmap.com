@@ -1,9 +1,9 @@
 #!/bin/sh
 # qe-loc-v1 extraction (usnewsmap.com#1989): bulk OCR archives read once each, two at a time,
-# as the unprivileged user qeloc on CT 211, nice 19 / ionice best-effort class 7. Resumable per
+# as the unprivileged user qeloc in the scan-fetch container, nice 19 / ionice best-effort class 7. Resumable per
 # archive (a done/ marker). A running extractor is stopped (SIGSTOP, by PID) while
 # CTL/harm exists, and continued when it is gone: qe_loc_harm_watch.sh on the host writes it
-# when pve-big is harmed (io full avg60 above 75 for 5 minutes, a "blocked for more than"
+# when the storage host is harmed (io full avg60 above 75 for 5 minutes, a "blocked for more than"
 # kernel message, or more than 30 D-state tasks). From 18 Nov 9:00 AM ET (14:00 UTC) the run
 # is paused until STATE/rebuild-done exists. STATE/stop ends it.
 # Usage: qe_loc_extract.sh --state DIR --ctl DIR --qe-dir DIR --bin PATH [--workers 2]

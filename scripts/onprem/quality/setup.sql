@@ -1,4 +1,4 @@
--- The OCR-quality results database (#962): usnm_quality in the queue container CT231
+-- The OCR-quality results database (#962): usnm_quality in the queue container
 -- (home-infra scripts/lab/queue-ct.sh --quality-db), beside usnm_queue and separate from it.
 -- One row per page in quality.pages, every signal about a page in its own table keyed by
 -- doc_id, and the view quality.page_summary joining them, one row a page. Run as postgres in that
