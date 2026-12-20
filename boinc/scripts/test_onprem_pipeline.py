@@ -743,7 +743,6 @@ with open({str(lock_path)!r}, 'a') as lock:
     def test_the_four_image_builds_share_one_limit_shorter_than_the_pipelines_wait(self):
         # #2493: each build had its own 4 hours and the pipeline waited 4 hours in all, so a
         # long build held the step lock after the pipeline had stopped waiting.
-        self.assertLess(artifacts.BUILD_STAGE_SECS, artifacts.BUILD_WAIT_SECS)
         source = self.directory / "build/source"
         source.mkdir(parents=True)
         clock, given = [1000.0], []
@@ -782,18 +781,61 @@ with open({str(lock_path)!r}, 'a') as lock:
             with self.assertRaises(subprocess.CalledProcessError):
                 artifacts.run_build(["podman", "build"], 5)
 
-    def test_a_build_wait_that_ends_first_says_the_lock_may_still_be_held(self):
+    def build_step(self, failure, helper):
         self.p.state.setdefault("workspaces", {})["artifacts"] = {"commit": "a" * 40}
         seen = {}
         def remote(work, action, value, **limits):
             seen.update(limits)
-            raise subprocess.TimeoutExpired("ssh", limits["timeout"])
-        with patch.object(self.p, "git"), patch.object(self.p, "run"), patch.object(self.p, "ct"), patch.object(
-                self.p, "ssh"), patch.object(
-                pipeline.Path, "read_bytes", return_value=b""), patch.object(self.p, "remote", side_effect=remote):
-            with self.assertRaisesRegex(pipeline.PipelineError, "may still be.*holding the production step lock"):
+            raise failure
+        def git(*args, **kwargs):
+            return helper if args[0] == "show" else ""
+        with patch.object(self.p, "git", side_effect=git) as shown, patch.object(self.p, "run"), patch.object(
+                self.p, "ct"), patch.object(self.p, "ssh"), patch.object(
+                onprem.Path, "read_bytes", return_value=b""), patch.object(self.p, "remote", side_effect=remote):
+            with self.assertRaises(pipeline.PipelineError) as raised:
                 self.p.build(self.directory)
-        self.assertEqual(seen, {"timeout": artifacts.BUILD_WAIT_SECS})
+        self.assertIn(("show", "a" * 40 + ":boinc/scripts/onprem_artifacts.py"), [c.args for c in shown.call_args_list])
+        return str(raised.exception), seen
+
+    def test_the_build_wait_outlasts_the_pinned_helpers_own_limit(self):
+        # The build runs the helper archived at the pinned commit. One from before #2493 gives
+        # each of four builds 4 hours, so the wait for it covers all four.
+        current = Path(artifacts.__file__).read_text()
+        self.assertEqual(onprem.build_limit_secs(current), artifacts.BUILD_STAGE_SECS)
+        self.assertEqual(onprem.build_limit_secs("BUILD_STAGE_SECS = 7200\n"), 7200)
+        for old in ("", "timeout=14400", "# BUILD_STAGE_SECS = 60", "BUILD_STAGE_SECS = 0"):
+            self.assertEqual(onprem.build_limit_secs(old), 4 * 14400)
+        message, seen = self.build_step(subprocess.TimeoutExpired("ssh", 1), current)
+        self.assertEqual(seen, {"timeout": artifacts.BUILD_STAGE_SECS + artifacts.BUILD_WAIT_MARGIN_SECS})
+        self.assertRegex(message, "did not report within 14400 s; .*may still be.*holding the production step lock")
+        self.assertIn("--approve-retry server", message)
+        _, seen = self.build_step(subprocess.TimeoutExpired("ssh", 1), "old helper")
+        self.assertEqual(seen, {"timeout": 4 * 14400 + artifacts.BUILD_WAIT_MARGIN_SECS})
+
+    def test_a_build_failure_says_whether_the_lock_may_still_be_held(self):
+        current = Path(artifacts.__file__).read_text()
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", artifacts.BUILD_TIMED_OUT), current)
+        self.assertRegex(message, "shared limit of 13800 s and were ended; the step lock is free")
+        self.assertIn("--approve-retry server", message)
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", 255), current)
+        self.assertRegex(message, "connection failed or was lost.*may still be.*holding the production step lock")
+        # Any other failure is the build's own and stays as it was. A busy lock stays a wait.
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", 1), current)
+        self.assertEqual(message, "ssh failed (exit 1); output suppressed")
+        self.assertNotEqual(artifacts.BUILD_TIMED_OUT, artifacts.BUSY)
+
+    def test_a_build_stage_past_its_limit_exits_with_its_own_status(self):
+        lock = self.directory / "step.lock"
+        lock.touch()
+        payload = json.dumps({"source": str(self.directory), "commit": "a" * 40})
+        with lock.open("a") as held, patch.object(
+                sys, "argv", ["onprem_artifacts.py", "--operation", "build", "--payload", payload,
+                              "--lock-fd", str(os.dup(held.fileno()))]), patch.object(
+                artifacts.os, "stat", return_value=os.fstat(held.fileno())), patch.object(
+                artifacts, "build", side_effect=TimeoutError("the image builds passed their shared 13800 s")), patch.object(
+                artifacts.sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(artifacts.main(), artifacts.BUILD_TIMED_OUT)
+        self.assertIn("shared 13800 s", err.getvalue())
 
     def test_end_to_end_two_reviews_worker_receipt_sign_publish_acceptance_and_retry(self):
         self.lifecycle(interrupt=True)

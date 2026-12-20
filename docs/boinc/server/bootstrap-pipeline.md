@@ -165,12 +165,16 @@ Once `publish` is recorded as done, no later run publishes again.
 
 **The server build holds the step lock.** The `server` phase builds four images under
 the production step lock, and the four builds share one limit of 3 hours 50 minutes
-(`BUILD_STAGE_SECS` in `onprem_artifacts.py`, #2493). The pipeline waits 4 hours for
-the build (`BUILD_WAIT_SECS`), so the build ends and frees the lock before the pipeline
-stops waiting. A build past the limit is ended with everything it started, the images
-already built are kept, and a rerun resumes from them. If the pipeline's wait ends
-first all the same, as after a lost connection, it says that the build may still be
-running and holding the lock. Steps that need the
+(`BUILD_STAGE_SECS` in `onprem_artifacts.py`, #2493). The pipeline waits 10 minutes
+longer than that for the build, so the build ends and frees the lock before the
+pipeline stops waiting. A build past the limit is ended with its whole process group,
+and the pipeline reports that the shared limit was passed. The phase is then recorded
+as failed. The images already built are kept, and a rerun with `--approve-retry server`
+resumes from them. The build runs the helper of the pinned commit, so a phase pinned
+before the shared limit still has 4 hours for each image, and the pipeline waits just
+over 16 hours for it. If the pipeline's wait ends first all the same, or the connection
+fails or is lost, the error says that the build may still be running and holding the
+lock. Check that it has ended before the retry. Steps that need the
 lock wait or report busy until the build ends. Holding the lock is unchanged. The lock is what
 keeps a second build or an install from starting while the first build's supervisor is
 still running after a lost connection, and the receipts a partial build reuses assume

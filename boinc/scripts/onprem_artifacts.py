@@ -20,7 +20,11 @@ BUSY = 75
 # BUILD_WAIT_SECS for the operation, so the stage ends, and frees the step lock it holds, before
 # the pipeline stops waiting. A full rebuild that needs longer fails and needs both raised.
 BUILD_STAGE_SECS = 13800
-BUILD_WAIT_SECS = BUILD_STAGE_SECS + 600
+# What the pipeline waits past the stage's limit for the operation to report.
+BUILD_WAIT_MARGIN_SECS = 600
+# The build operation's exit status when the stage passed its limit: the builds were ended, the
+# lock is free and the images already built are kept.
+BUILD_TIMED_OUT = 76
 COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "updated-controller-unseen", "left-unread",
                "left-pin-mismatch", "left-config-differs", "left-write-failed")
 
@@ -400,7 +404,11 @@ def main():
         LOCK_FD = lock.fileno()
         try:
             if args.operation == "build":
-                result = build(Path(value["source"]), value["commit"])
+                try:
+                    result = build(Path(value["source"]), value["commit"])
+                except TimeoutError as exc:
+                    print(exc, file=sys.stderr)
+                    return BUILD_TIMED_OUT
             elif args.operation == "install":
                 result = {"installed": value["images"]["bridge"], "cohort_pin": install(value)}
             elif args.operation == "verify":
