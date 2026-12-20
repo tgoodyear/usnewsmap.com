@@ -40,7 +40,7 @@ for attempt in 1 2 3; do
     "${CARGO_TARGET_DIR:-target}/release/usnm-api" > api.log 2>&1 &
   pid=$!
   for _ in $(seq 1 30); do
-    if curl -sf -o /dev/null "$url/readyz"; then
+    if curl -sf --max-time 5 -o /dev/null "$url/readyz"; then
       # Ready, and it is this run's process that answers: it is running and
       # has logged "listening", which it does only once it has bound the port.
       # Another run's API could have taken the port while this one loaded.
