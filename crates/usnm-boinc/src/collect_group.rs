@@ -111,28 +111,24 @@ pub fn read_jobs(path: &Path) -> anyhow::Result<Vec<GroupJob>> {
 }
 
 /// Where `path` leads, so that two spellings of one file compare equal: made absolute, then
-/// taken a component at a time, each canonicalized (links followed, `..` taken from where a
-/// link led) while the path so far exists, and by name (`.` dropped, `..` the parent) past the
-/// first part that doesn't exist yet.
+/// taken a component at a time, by name (`.` dropped, `..` the parent), and canonicalized
+/// (links followed) whenever the path so far exists. A part that doesn't exist yet doesn't stop
+/// the rest from being resolved: in `missing/../link/x` the `..` takes `missing` away, and
+/// `link` is followed.
 fn resolved(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
-    let mut exists = true;
     for component in absolute.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir if !exists => {
+            // `out` is canonical wherever it exists, so its parent by name is its real parent.
+            Component::ParentDir => {
                 out.pop();
             }
-            other => {
-                out.push(other);
-                if exists {
-                    match out.canonicalize() {
-                        Ok(real) => out = real,
-                        Err(_) => exists = false,
-                    }
-                }
-            }
+            other => out.push(other),
+        }
+        if let Ok(real) = out.canonicalize() {
+            out = real;
         }
     }
     out
@@ -427,6 +423,21 @@ mod tests {
             let error = read_jobs(&file).unwrap_err();
             assert!(
                 format!("{error:#}").contains("another job's dispatch root"),
+                "{error:#}"
+            );
+            // A part that doesn't exist, taken away by `..`, doesn't hide the link after it.
+            std::fs::write(
+                &file,
+                [
+                    spelled("a", "0/dispatch", "0/collect.status"),
+                    spelled("b", "1/dispatch", "missing/../link/collect.status"),
+                ]
+                .join("\n"),
+            )
+            .unwrap();
+            let error = read_jobs(&file).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("another job's status file"),
                 "{error:#}"
             );
         }
