@@ -38,8 +38,9 @@ END = (".", "!", "?", ":")
 TITLES = frozenset("Mr Mrs Dr Messrs Rev Hon Gen Col Capt Maj Lieut Sergt Sir Mme Prof Gov Sen Esq St Jr Sr".split())
 # A line-end hyphen joins two lines only between letters, as production's rejoin_hyphenation does
 # (crates/usnm-core/src/text.rs), so a wrapped "1862-\n1863" stays two years.
-HYPHEN = re.compile(r"(?<=[^\W\d_])[-¬‐‑⸗][ \t]*\n\s*(?=[^\W\d_])")
+HYPHEN = re.compile(r"(?<=[^\W\d_])[-¬‐‑⸗][ \t]*\r?\n\s*(?=[^\W\d_])")
 WORD = re.compile(r"[^\W_]+")
+CLOSE = "\"')]}\u201d\u2019"
 EDGE = re.compile(r"^[^\w]+|[^\w]+$")
 # Letters with no decomposition, transliterated as production's fold() does (Lucene's ASCII folding).
 FOLD = str.maketrans({"æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "ß": "ss", "đ": "d", "ð": "d", "þ": "th", "ı": "i"})
@@ -64,6 +65,7 @@ def _raw(text):
 
 
 def _ends(w):
+    w = w.rstrip(CLOSE)
     if not w.endswith(END):
         return False
     core = EDGE.sub("", w)
@@ -92,7 +94,7 @@ def name_pairs(text):
     for i in range(1, len(raw) - 1):
         a, b = raw[i], raw[i + 1]
         # No punctuation between the two: none after the first word, none before the second.
-        if _ends(raw[i - 1]) or EDGE.sub("", a) != a.lstrip("\"'(“‘") or EDGE.sub("", b) != b.rstrip(".,;:!?\"')”’"):
+        if _ends(raw[i - 1]) or not a[-1].isalnum() or not b[0].isalnum():
             continue
         ca, cb = EDGE.sub("", a), EDGE.sub("", b)
         if _is_name(ca) and _is_name(cb):
@@ -136,9 +138,15 @@ class Reading:
         return any(within_one(term, t) for n in (len(term) - 1, len(term), len(term) + 1) for t in self.by_len.get(n, ()))
 
 
-def page_counts(truth_text, reading):
-    r = Reading(reading)
-    names, pairs, yrs = name_terms(truth_text), name_pairs(truth_text), years(truth_text)
+def page_counts(truth_texts, reading):
+    """Counts for one page. truth_texts is the page's article texts (or one text): terms are taken per article, so a
+    full name never spans two articles and each article's first word is skipped, then pooled for the page."""
+    if isinstance(truth_texts, str):
+        truth_texts = [truth_texts]
+    r = Reading(reading if isinstance(reading, str) else "\n".join(reading))
+    names = [t for x in truth_texts for t in name_terms(x)]
+    pairs = [t for x in truth_texts for t in name_pairs(x)]
+    yrs = [t for x in truth_texts for t in years(x)]
     return {
         "name": [len(names), sum(r.has(t) for t in names)],
         "name_fuzzy": [len(names), sum(r.has(t, fuzzy=True) for t in names)],
@@ -171,11 +179,12 @@ def interval(rows, key, seed, draws):
 
 
 def load(path):
+    """{page: [text, ...]}, one text per row in file order (a truth page's articles stay apart)."""
     out = {}
     for line in open(path, encoding="utf-8"):
         if line.strip():
             r = json.loads(line)
-            out[r["page"]] = out.get(r["page"], "") + ("\n" if r["page"] in out else "") + r["text"]
+            out.setdefault(r["page"], []).append(r["text"])
     return out
 
 
@@ -209,7 +218,7 @@ def main(argv=None):
         ap.error("--draws must be at least 1")
     truth = load(a.truth)
     if a.label_sample:
-        items = [(p, i, t) for p in sorted(truth) for i, t in enumerate(name_terms(truth[p]))]
+        items = [(p, f"{j}.{i}", t) for p in sorted(truth) for j, x in enumerate(truth[p]) for i, t in enumerate(name_terms(x))]
         items.sort(key=lambda x: hashlib.sha256(f"{a.seed}:{x[0]}:{x[1]}".encode()).hexdigest())
         with open(a.out, "w", encoding="utf-8") as f:
             f.write("page\tindex\tterm\tis_name\n")

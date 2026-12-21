@@ -43,6 +43,20 @@ class Rules(unittest.TestCase):
         self.assertIsNone(nr.interval([{"k": [0, 0]}], "k", "s", 20))
         self.assertEqual(nr.interval(rows, "k", "s", 1)[0], nr.interval(rows, "k", "s", 1)[1])
 
+    def test_crlf_hyphen_joins(self):
+        self.assertEqual(nr.page_counts("met Philadelphia", "Phila-\r\ndelphia")["name"], [1, 1])
+
+    def test_closing_quote_keeps_sentence_end(self):
+        self.assertEqual(nr.name_terms('and "Brown." Yesterday left'), ["brown"])
+        self.assertEqual(nr.name_terms('and "Mr." Smith left'), ["smith"])
+
+    def test_pairs_ignore_punctuation_outside_the_pair(self):
+        self.assertEqual(nr.name_pairs("and [John Brown] left"), [("john", "brown")])
+
+    def test_articles_stay_apart(self):
+        c = nr.page_counts(["and John", "and Brown left"], "John and Brown")
+        self.assertEqual((c["name"], c["full_name"]), ([2, 2], [0, 0]))
+
     def test_years_in_range(self):
         self.assertEqual(nr.years("born 1699, wed 1850 and died 1930 or 1929"), ["1850", "1929"])
 
