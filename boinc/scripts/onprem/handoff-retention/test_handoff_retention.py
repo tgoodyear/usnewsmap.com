@@ -1086,7 +1086,7 @@ class PruneJobPages(unittest.TestCase):
              "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
              "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
              "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
-             "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "1.5",
+             "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "11",
              "--allow-root-device", "--delete"]
         self.assertEqual(self.p.run()["pages"], 1)
         started = time.monotonic()
@@ -1097,6 +1097,34 @@ class PruneJobPages(unittest.TestCase):
         self.assertTrue((d / "page").exists())
         with open(self.p.step_lock, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_long_run_saves_its_cursor_as_it_goes(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        seen = []
+        real = hr.write_cursor
+
+        def write_cursor(path, bundle):
+            seen.append(bundle)
+            real(path, bundle)
+
+        with mock.patch.object(hr, "CHECKPOINT_SECS", 0.0), mock.patch.object(hr, "write_cursor", write_cursor):
+            self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual(seen, [f"live/{jobs[0].name}", f"live/{jobs[1].name}", None])
+
+    def test_the_watchdog_limit_holds_while_the_run_says_it_is_alive(self):
+        started = time.monotonic()
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        dog = subprocess.Popen(hr.WATCHDOG + [str(sleeper.pid), "5", "test", "", "0.5"],
+                               stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        while dog.poll() is None and time.monotonic() - started < 10:
+            with contextlib.suppress(BrokenPipeError):
+                dog.stdin.write(b"." * 100)
+                dog.stdin.flush()
+            time.sleep(0.01)
+        self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
+        self.assertIn(b"reached its time limit", dog.stderr.read())
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_a_resumed_run_does_not_list_the_places_before_its_cursor(self):
         self.p.job(1)
@@ -1467,7 +1495,9 @@ class PruneJobPages(unittest.TestCase):
 
         with mock.patch.object(hr, "flocked", flocked), mock.patch.object(hr, "watched", watched):
             summary = self.p.run("--delete", "--cursor", str(cursor))
-        self.assertEqual(order, [" while it listed the archived batches", "locked", " while it held the locks"])
+        # The hold limit's watchdog starts with the first lock, the stall watchdog after them all.
+        self.assertEqual(order, [" while it listed the archived batches", " while it held the locks", "locked",
+                                 " while it held the locks"])
         self.assertEqual(summary["pages"], 1)
 
     def test_a_link_that_leads_nowhere_in_a_batch_stops_the_run(self):
@@ -1547,6 +1577,7 @@ class PruneJobPages(unittest.TestCase):
         summary = self.p.run("--max-examined", "5", "--cursor", str(cursor))
         self.assertEqual((summary["examined"], summary["stopped"]), (3, None))
 
+    @mock.patch.object(hr, "HOLD_SLACK_SECS", 0.0)
     def test_a_run_stops_before_a_job_that_could_hold_the_locks_too_long(self):
         jobs = [self.p.job(n) for n in (1, 2, 3)]
         cursor = Path(self.tmp.name) / "pages.cursor"

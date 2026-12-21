@@ -570,6 +570,12 @@ LIVE = "live"
 CURSOR = re.compile(r"(live|[0-9]{4})/([0-9a-f]{64})")
 
 
+# What a run reserves under --max-hold-secs besides one kept-store read: ending a reader that
+# did not answer, the summary and the cursor.
+HOLD_SLACK_SECS = 10.0
+CHECKPOINT_SECS = 15.0
+
+
 def cursor_key(place, job):
     """Orders a (place, job) as job_dirs yields them: the live jobs, then each batch."""
     return ("" if place == LIVE else place, job)
@@ -577,11 +583,13 @@ MAX_RECORD_BYTES = 4 << 20
 
 
 @contextlib.contextmanager
-def flocked(paths, existing, wait_secs):
+def flocked(paths, existing, wait_secs, hold_limit=0.0, step=""):
     """A non-blocking exclusive flock on every path, tried again until wait_secs have passed.
     A try that finds one held lets go of those it took. The path in `existing` is never
     created: its absence means it is not the lock its holder uses. Yields the time.monotonic()
-    at which this try took its first lock: the locks are held from then."""
+    at which this try took its first lock: the locks are held from then. With hold_limit, a
+    watchdog started at that first lock ends the run when the locks have been held that long,
+    whatever it is doing (opening the later locks too); a try that lets go stops it."""
     deadline = time.monotonic() + wait_secs
     while True:
         with contextlib.ExitStack() as stack:
@@ -595,9 +603,12 @@ def flocked(paths, existing, wait_secs):
                 except BlockingIOError:
                     busy = path
                     break
+                stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
                 if taken is None:
                     taken = time.monotonic()
-                stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+                    if hold_limit:
+                        # Entered after the unlock callback: it stops before the lock goes.
+                        stack.enter_context(watched(hold_limit, step, " while it held the locks", hold_limit))
             if busy is None:
                 yield taken
                 return
@@ -1118,6 +1129,10 @@ limit = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
 end = time.monotonic() + limit if limit else None
 why = "did nothing for %g s" % secs
 while True:
+    if end is not None and time.monotonic() >= end:
+        # Every time round: heartbeats that keep coming must not put the limit off.
+        why = "reached its time limit"
+        break
     wait = secs if end is None else min(secs, max(0.0, end - time.monotonic()))
     if not select.select([0], [], [], wait)[0]:
         if end is not None and time.monotonic() >= end:
@@ -1177,16 +1192,15 @@ def prune_job_pages(a):
             if a.cursor or starts_live():
                 with watched(a.stall_secs, "prune-job-pages", " while it listed the archived batches") as listing:
                     archived.listed(listing)
-            taken = stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
+            # Past --max-hold-secs from the first lock, flocked's watchdog ends the run, whatever
+            # read it is in: the checks below stop it before then when they can.
+            taken = stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60,
+                                                a.max_hold_secs, "prune-job-pages"))
             if taken is None:
                 taken = time.monotonic()
             # From the first lock: opening the later ones took time under it.
             held_since = hold_clock() - (time.monotonic() - taken)
-            # Past --max-hold-secs the watchdog ends the run, whatever read it is in: the checks
-            # below stop it before then when they can.
-            limit = max(0.001, a.max_hold_secs - (time.monotonic() - taken)) if a.max_hold_secs else 0.0
-            alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks",
-                                                limit))
+            alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks"))
             check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
             alive()
@@ -1206,10 +1220,19 @@ def prune_job_pages(a):
             # True when one slow kept-store read could take the time the locks are held past
             # --max-hold-secs. A dry run holds no lock.
             return held_since is not None and bool(a.max_hold_secs) \
-                and hold_clock() - held_since + a.kept_read_secs > a.max_hold_secs
+                and hold_clock() - held_since + a.kept_read_secs + HOLD_SLACK_SECS > a.max_hold_secs
 
+        written, checkpoint = a.resume_after, time.monotonic()
         for place, job, directory, dispatch_paths in job_dirs(a, after):
             alive()
+            if a.delete and a.cursor and totals["last"] != written \
+                    and time.monotonic() - checkpoint >= CHECKPOINT_SECS:
+                # Every job before this one is done: a run the watchdog ends keeps that.
+                try:
+                    write_cursor(a.cursor, totals["last"])
+                    written, checkpoint = totals["last"], time.monotonic()
+                except OSError as e:
+                    cursor_error = e
             # Before the cursor's jobs are skipped too: listing them takes time under the locks.
             # A resumed run starts with this job.
             if over_hold():
@@ -1443,9 +1466,9 @@ def main(argv=None):
         check_archives(a)
         check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
                           ("--max-hold-secs", a.max_hold_secs)])
-        if a.delete and a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs:
+        if a.delete and a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs + HOLD_SLACK_SECS:
             sys.exit(f"error: --max-hold-secs ({a.max_hold_secs:g}) must be 0 or more than "
-                     f"--kept-read-secs ({a.kept_read_secs:g})")
+                     f"--kept-read-secs ({a.kept_read_secs:g}) + {HOLD_SLACK_SECS:g}")
         check_kept_roots(a)
         if a.cursor and a.resume_after:
             sys.exit("error: --cursor and --resume-after both name where to start: give one")
