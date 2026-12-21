@@ -16,11 +16,12 @@ done
 docker run --rm --entrypoint bash "$image" -c '
 set -e
 cd /usr/local/boinc
-for f in sched/feeder sched/transitioner sched/file_deleter sched/db_purge sched/sample_trivial_validator \
+for f in sched/feeder sched/transitioner sched/file_deleter sched/db_purge sched/sample_trivial_validator sched/script_validator \
          sched/batch_collect_assimilator sched/cgi sched/file_upload_handler tools/create_work \
          tools/dir_hier_path tools/sign_executable lib/crypt_prog; do
   [ -x "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
+[ -x /usr/local/lib/usnm-boinc/usnm_ocr_check ] || { echo "missing usnm_ocr_check" >&2; exit 1; }
 for f in tools/make_project tools/xadd tools/update_versions tools/upgrade; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done

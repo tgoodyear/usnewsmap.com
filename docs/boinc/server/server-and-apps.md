@@ -63,8 +63,12 @@ hosting work in [#439](https://github.com/tgoodyear/usnewsmap.com/pull/439)
 supplies server deployment and bootstrap configuration; it is not a prerequisite
 for self-hosting.
 
-`sample_trivial_validator` accepts results for this trusted-friends pilot; it is
-not an accuracy or security check. `batch_collect_assimilator` moves canonical
+Before merging the fragment, copy `boinc/images/server/usnm_ocr_check` into the
+project's `bin/` and make it executable (`install -m 755
+boinc/images/server/usnm_ocr_check <project>/bin/`). `script_validator` runs it
+for each `usnm_ocr` result. It only checks that every output file arrived, so a
+client that reports success with a missing upload gets an invalid result and the
+page goes to another host (#2518). It is not an accuracy or security check. `batch_collect_assimilator` moves canonical
 outputs to `results/0/<workunit>__file_<logical_name>` and records terminal
 errors there. Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is

@@ -2,7 +2,8 @@
      Retain feeder, transitioner, file_deleter, db_purge and other stock daemons. -->
 <!-- Insert inside the project's existing daemons section. Native validation
      occurs centrally before publication; this pilot assumes trusted friends. -->
-<daemon><cmd>sample_trivial_validator --app usnm_ocr</cmd><output>sample_trivial_validator_usnm_ocr.log</output><pid_file>sample_trivial_validator_usnm_ocr.pid</pid_file></daemon>
+<!-- usnm_ocr_check only checks that every output file arrived (#2518). -->
+<daemon><cmd>script_validator --app usnm_ocr --init_script usnm_ocr_check</cmd><output>script_validator_usnm_ocr.log</output><pid_file>script_validator_usnm_ocr.pid</pid_file></daemon>
 <daemon><cmd>batch_collect_assimilator --app usnm_ocr</cmd><output>batch_collect_assimilator_usnm_ocr.log</output><pid_file>batch_collect_assimilator_usnm_ocr.pid</pid_file></daemon>
 <!-- The gold check (#462). One result per unit: script_validator runs `usnm-boinc gold check`
      on each result against <project>/gold/<manifest sha256>.json, which `gold submit` writes.

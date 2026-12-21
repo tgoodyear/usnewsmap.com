@@ -22,7 +22,7 @@ PROCESSES = []
 DAEMONS = (
     ("feeder", ["--allapps", "-d", "3"]),
     ("transitioner", ["-d", "3"]),
-    ("sample_trivial_validator", ["--app", "usnm_ocr", "-d", "3"]),
+    ("script_validator", ["--app", "usnm_ocr", "--init_script", "usnm_ocr_check", "-d", "3"]),
     ("batch_collect_assimilator", ["--app", "usnm_ocr", "-d", "3"]),
 )
 
@@ -169,7 +169,7 @@ def start_services():
             logs = "\n".join(p.name + ": " + p.read_text(errors="replace")[-1200:]
                              for p in ROOT.glob("*.log"))
             raise RuntimeError(f"actual service exited {process.returncode}: {logs}")
-    emit("actual-daemons-running", names=["feeder", "transitioner", "sample_trivial_validator",
+    emit("actual-daemons-running", names=["feeder", "transitioner", "script_validator",
                                          "batch_collect_assimilator"])
 
 
@@ -411,7 +411,7 @@ def connections():
         assert role not in observed, "duplicate daemon role"
         observed.add(role)
         emit("actual-daemon-session", consumer=role, connection=int(connection), cipher=cipher)
-    assert observed == {"feeder", "transitioner", "sample_trivial_validator", "batch_collect_assimilator"}
+    assert observed == {"feeder", "transitioner", "script_validator", "batch_collect_assimilator"}
     count = int(fixture.sql(
         "SELECT COUNT(*) FROM mysql.general_log WHERE command_type='Connect' "
         "AND argument LIKE '%using SSL/TLS%'"))
@@ -424,7 +424,7 @@ def daemon_role(queries):
     for name, marker in (
         ("feeder", "fromplatformwheredeprecated=0"),
         ("transitioner", "wu.transition_time<"),
-        ("sample_trivial_validator", "wu.need_validate>0"),
+        ("script_validator", "wu.need_validate>0"),
         ("batch_collect_assimilator", "assimilate_state=1"),
     ):
         if marker in compact:

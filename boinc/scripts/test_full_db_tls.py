@@ -39,7 +39,7 @@ class FullTlsEvidenceTests(unittest.TestCase):
         for query, role in (
             ("select * from platform where deprecated=0", "feeder"),
             ("SELECT wu.id FROM workunit wu WHERE wu.transition_time < 123", "transitioner"),
-            ("SELECT wu.id WHERE wu.need_validate > 0", "sample_trivial_validator"),
+            ("SELECT wu.id WHERE wu.need_validate > 0", "script_validator"),
             ("select * from workunit where appid=1 and assimilate_state=1", "batch_collect_assimilator"),
         ):
             self.assertEqual(full.daemon_role(query), role)
