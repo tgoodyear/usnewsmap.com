@@ -63,6 +63,16 @@ present` (mark submitted) or `--found absent` (permit submission again).
   `ocr-enqueue --include-outstanding` retry for that page. `ocr-requeue` targets
   native dead letters, not BOINC spool error markers. Never delete ledger
   history to make the page appear fresh.
+- A single-page unit that BOINC assimilated without its outputs (#2518) is never collected: its spool holds
+  `layout.xml` but no `result.json` or `text.txt`, so the inventory reports no spool and the journal stays `submitted`.
+  Once the server database shows the workunit assimilated, so BOINC cannot return it again, run
+  `usnm-boinc handoff settle-missing-output --root DIR --spool RESULTS_DIR --job ID` on the server. It refuses a
+  bundled page, a job that is not `submitted`, a spool with an `_error` marker, a directory with none of the unit's
+  files and one with both outputs. Otherwise it writes only the `usnm_ID_no_output_files` marker beside the unit's
+  files and prints its path (`already` on a second run). The next tick collects the job as a terminal failure, as for
+  any single-page unit that failed for good, and a plan run with `--dead-letter-failed` dead-letters its claim. The
+  page then ends in a `permanent` dead letter, which only `ocr-requeue --cause permanent` sends again (a bulk
+  `ocr-enqueue` skips it). Nothing is deleted.
 - Keep `keep/` scans. Do not delete `buffer/` scans from a volunteer claim or task
   completion. The exporter snapshots inputs centrally and never deletes originals.
 - No in-page checkpointing: restart can repeat a page. BOINC resource estimates
