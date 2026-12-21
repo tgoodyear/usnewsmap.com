@@ -74,14 +74,18 @@ pub struct Queued {
 impl Queued {
     /// A column-cut re-read's message as its reservation sent it (#2122),
     /// rebuilt from the row: the page, batch, language, reason, score and
-    /// `retry_message_at`. None for an unmarked row, or one without the time.
+    /// message time ([`Queued::message_with_score`]). None for an unmarked row.
     pub fn marked_message(&self) -> Option<usnm_ocr_contract::message::OcrMessage> {
         self.column_cut_reread.as_ref()?;
         self.message_with_score(self.message_score)
     }
 
     /// The row's message with this score: the page, batch, language, reason
-    /// and `retry_message_at`. None without the time or for another reason.
+    /// and `retry_message_at`, or `queued_at` for a row without it (a
+    /// manifest-fed reservation, whose `queued_at` is its message's time). A
+    /// caller matches the result by its exact sha256, so a row whose
+    /// `queued_at` isn't its message's time just matches nothing. None for
+    /// another reason or a bad doc id.
     pub fn message_with_score(
         &self,
         score: Option<f64>,
@@ -102,7 +106,8 @@ impl Queued {
             reason,
             score,
             queued_at: self
-                .retry_message_at?
+                .retry_message_at
+                .unwrap_or(self.queued_at)
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         })
     }

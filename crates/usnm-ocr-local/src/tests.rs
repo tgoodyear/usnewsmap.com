@@ -4619,12 +4619,44 @@ async fn recovery_replays_a_marked_retry_and_skips_a_deliberate_one() {
 /// lists, leaves it `outstanding`.
 #[tokio::test]
 async fn a_held_whole_page_attempt_gives_way_to_its_re_read() {
+    held_attempt_case(false).await;
+}
+
+/// The same for a manifest-fed attempt, whose row has no
+/// `retry_message_at`: its `queued_at` is its message's time.
+#[tokio::test]
+async fn a_held_manifest_fed_attempt_gives_way_to_its_re_read() {
+    held_attempt_case(true).await;
+}
+
+async fn held_attempt_case(manifest: bool) {
     let fx = fixture(true).await;
     let doc = key(4).doc_id();
     let list = "c".repeat(64);
-    let old = Queued {
-        retry_message_at: Some(Utc::now() - chrono::Duration::hours(1)),
-        ..queued(&doc, BATCH, "bulk")
+    let at = "2026-12-20T01:02:03.456789Z";
+    let at_time = DateTime::parse_from_rfc3339(at)
+        .unwrap()
+        .with_timezone(&Utc);
+    let old = if manifest {
+        Queued {
+            queued_at: at_time,
+            ..queued(&doc, BATCH, "bulk")
+        }
+    } else {
+        Queued {
+            retry_message_at: Some(at_time),
+            ..queued(&doc, BATCH, "bulk")
+        }
+    };
+    // The old attempt's message as the queue held it, built apart from the row.
+    let own_message = OcrMessage {
+        v: 1,
+        page: key(4).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::Bulk,
+        score: None,
+        queued_at: at.into(),
     };
     fx.ask(std::slice::from_ref(&old)).await;
     let opts = EnqueueOptions {
@@ -4685,8 +4717,10 @@ async fn a_held_whole_page_attempt_gives_way_to_its_re_read() {
         (0, Some(&1)),
         "{r:?}"
     );
-    let own = old.message_with_score(None).unwrap();
-    let own = held(usnm_ocr_contract::boinc::sha256(own.encode().as_bytes())).await;
+    let own = held(usnm_ocr_contract::boinc::sha256(
+        own_message.encode().as_bytes(),
+    ))
+    .await;
     // Plain enqueue (no mark) still never replaces the outstanding row.
     let r = run(
         EnqueueOptions {
@@ -4713,4 +4747,41 @@ async fn a_held_whole_page_attempt_gives_way_to_its_re_read() {
     let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
     let reserved = l.outstanding(&doc).unwrap();
     assert_eq!(reserved.column_cut_reread.as_deref(), Some(list.as_str()));
+}
+
+/// #2122: a marked manifest-fed reservation (no `retry_message_at`) is
+/// settled only by its own message on a held list, never by another message
+/// of the page.
+#[test]
+fn a_marked_manifest_reservation_is_settled_only_by_its_own_message() {
+    let doc = key(4).doc_id();
+    let at = "2026-12-20T01:02:03.456789Z";
+    let row = Queued {
+        column_cut_reread: Some("c".repeat(64)),
+        message_score: Some(0.25),
+        queued_at: DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&Utc),
+        ..queued(&doc, BATCH, "bulk")
+    };
+    let own = OcrMessage {
+        v: 1,
+        page: key(4).to_string(),
+        batch: BATCH.into(),
+        language: "deu".into(),
+        reason: Reason::Bulk,
+        score: Some(0.25),
+        queued_at: at.into(),
+    };
+    let older = OcrMessage {
+        score: None,
+        queued_at: "2026-11-01T00:00:00.000000Z".into(),
+        ..own.clone()
+    };
+    let lists = |m: &OcrMessage| {
+        let sha = usnm_ocr_contract::boinc::sha256(m.encode().as_bytes());
+        crate::seed::Settled::Known([(doc.clone(), [sha].into())].into())
+    };
+    assert!(!lists(&older).holds(&row));
+    assert!(lists(&own).holds(&row));
 }

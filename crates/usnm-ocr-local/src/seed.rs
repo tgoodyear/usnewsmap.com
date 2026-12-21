@@ -921,12 +921,14 @@ impl Settled {
     /// Whether the controller has settled the attempt `q` reserves. A
     /// column-cut re-read's (#2122) is settled only by its own message: an
     /// older whole-page message of the page on a held list settles the old
-    /// read, not the re-read.
+    /// read, not the re-read. A marked row whose message can't be rebuilt
+    /// is never settled here.
     pub(crate) fn holds(&self, q: &Queued) -> bool {
-        match q.marked_message_sha256() {
-            Some(sha) => self.holds_message(&q.doc_id, &sha),
-            None => self.has(&q.doc_id),
+        if q.column_cut_reread.is_none() {
+            return self.has(&q.doc_id);
         }
+        q.marked_message_sha256()
+            .is_some_and(|sha| self.holds_message(&q.doc_id, &sha))
     }
 
     /// Whether the controller holds the message with this sha256 for the page.
