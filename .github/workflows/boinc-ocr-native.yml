@@ -22,6 +22,7 @@ env:
 
 jobs:
   build:
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,6 +155,7 @@ jobs:
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             boinc_platform: x86_64-apple-darwin
+    timeout-minutes: 120
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -350,6 +352,7 @@ jobs:
   # worker and the engine use the static C runtime, so both import only Windows's own DLLs. It
   # builds and smoke-tests; nothing here compares it with the other builds.
   windows:
+    timeout-minutes: 90
     runs-on: windows-2022
     env:
       RUSTFLAGS: -D warnings -C target-feature=+crt-static

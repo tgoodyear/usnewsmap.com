@@ -22,6 +22,7 @@ jobs:
     name: copy base images to GHCR
     # Only main, so what is published went through review and branch protection.
     if: github.ref == 'refs/heads/main'
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     permissions:
       contents: read
