@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context};
 use arrow_array::builder::{
-    Int16Builder, Int32Builder, StringBuilder, TimestampMicrosecondBuilder,
+    Float64Builder, Int16Builder, Int32Builder, StringBuilder, TimestampMicrosecondBuilder,
 };
 use arrow_array::{
-    Array, ArrayRef, Int16Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, Float64Array, Int16Array, Int32Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -58,6 +59,65 @@ pub struct Queued {
     /// Legacy rows omit it; queue time can differ from ledger time.
     pub retry_message_at: Option<DateTime<Utc>>,
     pub retry_run: Option<String>,
+    /// A column-cut re-read's reservation (#2122): the pinned re-read list's
+    /// sha256, as `ocr-enqueue --column-cut-reread` (or the BOINC export of a
+    /// marked page) wrote it. Only a read whose published ALTO carries the
+    /// same sha256 settles it, and only such a read is stored marked.
+    pub column_cut_reread: Option<String>,
+    /// A column-cut re-read's message score, as its message carried it: with
+    /// the batch, language, reason and `retry_message_at`, the whole message,
+    /// so `ocr-enqueue --include-outstanding` sends the same one again. Kept
+    /// for a marked row only; None for any other.
+    pub message_score: Option<f64>,
+}
+
+impl Queued {
+    /// A column-cut re-read's message as its reservation sent it (#2122),
+    /// rebuilt from the row: the page, batch, language, reason, score and
+    /// message time ([`Queued::message_with_score`]). None for an unmarked row.
+    pub fn marked_message(&self) -> Option<usnm_ocr_contract::message::OcrMessage> {
+        self.column_cut_reread.as_ref()?;
+        self.message_with_score(self.message_score)
+    }
+
+    /// The row's message with this score: the page, batch, language, reason
+    /// and `retry_message_at`, or `queued_at` for a row without it (a
+    /// manifest-fed reservation, whose `queued_at` is its message's time). A
+    /// caller matches the result by its exact sha256, so a row whose
+    /// `queued_at` isn't its message's time just matches nothing. None for
+    /// another reason or a bad doc id.
+    pub fn message_with_score(
+        &self,
+        score: Option<f64>,
+    ) -> Option<usnm_ocr_contract::message::OcrMessage> {
+        use usnm_ocr_contract::message::{OcrMessage, Reason};
+        let reason = match self.reason.as_str() {
+            "bulk" => Reason::Bulk,
+            "user" => Reason::User,
+            _ => return None,
+        };
+        Some(OcrMessage {
+            v: 1,
+            page: usnm_core::ids::PageKey::from_doc_id(&self.doc_id)
+                .ok()?
+                .to_string(),
+            batch: self.batch.clone(),
+            language: self.language.clone(),
+            reason,
+            score,
+            queued_at: self
+                .retry_message_at
+                .unwrap_or(self.queued_at)
+                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        })
+    }
+
+    /// The sha256 of [`Queued::marked_message`] as the queue holds it, which
+    /// the controller's held-pages lists name a settled message by.
+    pub fn marked_message_sha256(&self) -> Option<String> {
+        self.marked_message()
+            .map(|m| usnm_ocr_contract::boinc::sha256(m.encode().as_bytes()))
+    }
 }
 
 pub const IMPORTED: &str = "imported";
@@ -91,9 +151,11 @@ pub struct Outcome {
     pub message_sha256: Option<String>,
 }
 
-fn queued_schema() -> SchemaRef {
+/// The queued rows' schema. `column_cut_reread` is written only in a file
+/// with a re-read reservation, so every other file is as it was before #2122.
+fn queued_schema(reread: bool) -> SchemaRef {
     let s = |n: &str| Field::new(n, DataType::Utf8, false);
-    Arc::new(Schema::new(vec![
+    let mut fields = vec![
         s("doc_id"),
         s("batch"),
         Field::new("batch_version", DataType::Int16, false),
@@ -113,7 +175,12 @@ fn queued_schema() -> SchemaRef {
             true,
         ),
         Field::new("retry_run", DataType::Utf8, true),
-    ]))
+    ];
+    if reread {
+        fields.push(Field::new("column_cut_reread", DataType::Utf8, true));
+        fields.push(Field::new("message_score", DataType::Float64, true));
+    }
+    Arc::new(Schema::new(fields))
 }
 
 fn outcome_schema() -> SchemaRef {
@@ -157,6 +224,8 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
     let mut at = TimestampMicrosecondBuilder::new().with_timezone("UTC");
     let mut retry_at = TimestampMicrosecondBuilder::new().with_timezone("UTC");
     let mut retry_run = StringBuilder::new();
+    let mut reread = StringBuilder::new();
+    let mut score = Float64Builder::new();
     for r in rows {
         doc_id.append_value(&r.doc_id);
         batch.append_value(&r.batch);
@@ -169,23 +238,35 @@ pub fn encode_queued(rows: &[Queued]) -> anyhow::Result<Vec<u8>> {
         at.append_value(r.queued_at.timestamp_micros());
         retry_at.append_option(r.retry_message_at.map(|at| at.timestamp_micros()));
         retry_run.append_option(r.retry_run.as_deref());
+        anyhow::ensure!(
+            r.column_cut_reread
+                .as_deref()
+                .is_none_or(crate::pages::is_sha256),
+            "invalid column-cut re-read list sha256 for {}",
+            r.doc_id
+        );
+        reread.append_option(r.column_cut_reread.as_deref());
+        score.append_option(r.column_cut_reread.as_ref().and(r.message_score));
     }
-    write(
-        queued_schema(),
-        vec![
-            Arc::new(doc_id.finish()),
-            Arc::new(batch.finish()),
-            Arc::new(version.finish()),
-            Arc::new(reason.finish()),
-            Arc::new(language.finish()),
-            Arc::new(plan.finish()),
-            Arc::new(attempt.finish()),
-            Arc::new(request_day.finish()),
-            Arc::new(at.finish()),
-            Arc::new(retry_at.finish()),
-            Arc::new(retry_run.finish()),
-        ],
-    )
+    let marked = rows.iter().any(|r| r.column_cut_reread.is_some());
+    let mut cols: Vec<ArrayRef> = vec![
+        Arc::new(doc_id.finish()),
+        Arc::new(batch.finish()),
+        Arc::new(version.finish()),
+        Arc::new(reason.finish()),
+        Arc::new(language.finish()),
+        Arc::new(plan.finish()),
+        Arc::new(attempt.finish()),
+        Arc::new(request_day.finish()),
+        Arc::new(at.finish()),
+        Arc::new(retry_at.finish()),
+        Arc::new(retry_run.finish()),
+    ];
+    if marked {
+        cols.push(Arc::new(reread.finish()));
+        cols.push(Arc::new(score.finish()));
+    }
+    write(queued_schema(marked), cols)
 }
 
 pub fn encode_outcomes(rows: &[Outcome]) -> anyhow::Result<Vec<u8>> {
@@ -263,6 +344,24 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                     .context("column `retry_run` has an unexpected type")
             })
             .transpose()?;
+        let reread = b
+            .column_by_name("column_cut_reread")
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .context("column `column_cut_reread` has an unexpected type")
+            })
+            .transpose()?;
+        let score = b
+            .column_by_name("message_score")
+            .map(|column| {
+                column
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .context("column `message_score` has an unexpected type")
+            })
+            .transpose()?;
         let retry_at = b
             .column_by_name("retry_message_at")
             .map(|column| {
@@ -296,6 +395,12 @@ pub fn decode_queued(bytes: Bytes) -> anyhow::Result<Vec<Queued>> {
                 retry_run: retry_run
                     .filter(|runs| !runs.is_null(i))
                     .map(|runs| runs.value(i).to_owned()),
+                column_cut_reread: reread
+                    .filter(|lists| !lists.is_null(i))
+                    .map(|lists| lists.value(i).to_owned()),
+                message_score: score
+                    .filter(|scores| !scores.is_null(i))
+                    .map(|scores| scores.value(i)),
             });
         }
     }
@@ -357,6 +462,8 @@ pub struct Ledger {
     /// Pages already imported at least once, even if a later attempt has a
     /// newer outcome.
     pub imported_pages: HashSet<String>,
+    /// Each page's latest import time, for [`Ledger::imported_for`].
+    pub last_imported_at: HashMap<String, DateTime<Utc>>,
     /// Distinct page ids queued by hit requests on each UTC request day.
     pub user_requests_by_day: HashMap<chrono::NaiveDate, HashSet<(String, String)>>,
     /// Request queue attempts explicitly known not to have been sent.
@@ -456,6 +563,11 @@ impl Ledger {
         }
         if o.outcome == IMPORTED {
             self.imported_pages.insert(o.doc_id.clone());
+            let at = self
+                .last_imported_at
+                .entry(o.doc_id.clone())
+                .or_insert(o.at);
+            *at = (*at).max(o.at);
         }
         if o.outcome == WITHDRAWN {
             self.withdrawn_plans
@@ -545,6 +657,19 @@ impl Ledger {
     /// Whether the page's latest outcome is an import.
     pub fn imported(&self, doc_id: &str) -> bool {
         self.imported_pages.contains(doc_id)
+    }
+
+    /// Whether the page counts as imported for the attempt `q`. For an ordinary attempt that
+    /// is any import of the page, as [`Ledger::imported`]. A column-cut re-read (#2122) is
+    /// queued for a page imported before, so for a marked attempt only an import at or after
+    /// its own `queued_at` counts: the older reading does not settle it.
+    pub fn imported_for(&self, q: &Queued) -> bool {
+        if q.column_cut_reread.is_none() {
+            return self.imported(&q.doc_id);
+        }
+        self.last_imported_at
+            .get(&q.doc_id)
+            .is_some_and(|at| *at >= q.queued_at)
     }
 
     /// Pages with at least one attempt still charged to this UTC day.
@@ -806,4 +931,76 @@ pub async fn write_outcomes(
         bail!("{path} already exists");
     }
     Ok(Some(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(reread: Option<String>) -> Queued {
+        Queued {
+            doc_id: "sn83045462_1890-05-03_ed-1_seq-7".into(),
+            batch: "b".into(),
+            batch_version: 1,
+            reason: "bulk".into(),
+            language: "eng".into(),
+            plan: "p".into(),
+            attempt: 1,
+            request_day: None,
+            queued_at: chrono::DateTime::from_timestamp_micros(1_800_000_000_000_000).unwrap(),
+            retry_message_at: None,
+            retry_run: None,
+            column_cut_reread: reread,
+            message_score: None,
+        }
+    }
+
+    /// #2122: a file writes the re-read column only when a row is marked, so
+    /// an older reader takes every other file; both read back as written.
+    #[test]
+    fn the_re_read_column_is_written_only_for_a_marked_row() {
+        let plain = encode_queued(&[row(None)]).unwrap();
+        let marked = encode_queued(&[row(None), row(Some("a".repeat(64)))]).unwrap();
+        let has_column = |bytes: &[u8]| {
+            bytes
+                .windows(b"column_cut_reread".len())
+                .any(|w| w == b"column_cut_reread")
+        };
+        assert!(!has_column(&plain));
+        assert!(has_column(&marked));
+        assert_eq!(decode_queued(plain.into()).unwrap(), vec![row(None)]);
+        assert_eq!(
+            decode_queued(marked.into()).unwrap(),
+            vec![row(None), row(Some("a".repeat(64)))]
+        );
+        assert!(encode_queued(&[row(Some("A".repeat(64)))]).is_err());
+    }
+
+    /// #2122: the page's older import does not settle a marked re-read; an import at or
+    /// after the marked attempt does. An ordinary attempt counts every import.
+    #[test]
+    fn a_marked_attempt_is_settled_only_by_an_import_since_it() {
+        let mut ledger = Ledger::default();
+        let plain = row(None);
+        let marked = row(Some("a".repeat(64)));
+        let import = |at: DateTime<Utc>| Outcome {
+            doc_id: plain.doc_id.clone(),
+            outcome: IMPORTED.into(),
+            cause: None,
+            kind: None,
+            source: "pages/x.parquet".into(),
+            at,
+            run: "r".into(),
+            message_sha256: None,
+        };
+        assert!(!ledger.imported_for(&plain) && !ledger.imported_for(&marked));
+        ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(30)));
+        assert!(ledger.imported_for(&plain));
+        assert!(!ledger.imported_for(&marked));
+        ledger.add_outcome(import(marked.queued_at + chrono::Duration::hours(1)));
+        assert!(ledger.imported_for(&marked));
+        // An outcome read out of order does not move the latest import back.
+        ledger.add_outcome(import(marked.queued_at - chrono::Duration::days(60)));
+        assert!(ledger.imported_for(&marked));
+    }
 }

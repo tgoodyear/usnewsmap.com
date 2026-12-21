@@ -791,6 +791,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         };
         crate::save(&jobs, &record).unwrap();
         let trust = serde_json::json!({

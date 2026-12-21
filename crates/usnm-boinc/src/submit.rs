@@ -827,6 +827,7 @@ mod native_tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         }
     }
 
@@ -1064,6 +1065,8 @@ mod native_tests {
                 queued_at: "2026-10-24T12:00:00Z".into(),
                 retry_message_at: None,
                 retry_run: None,
+                column_cut_reread: None,
+                message_score: None,
             },
             terminal: crate::TerminalFailure::from_marker(Some(b"0x2\n")),
             previous_error: "too many error results".into(),

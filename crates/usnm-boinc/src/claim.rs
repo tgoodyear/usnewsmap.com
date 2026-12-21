@@ -1676,12 +1676,19 @@ async fn settle_imported(
         .with_timezone(&Utc);
     // The message must be the page's latest reservation (the caller holds the ocr-sync lock,
     // so no newer one can appear before the outcome is written).
+    let reserved = ledger
+        .queued
+        .get(doc_id)
+        .filter(|q| q.queued_at == queued_at)
+        .with_context(|| {
+            format!("the ledger's latest reservation for {doc_id} is not this message's")
+        })?;
+    // A column-cut re-read (#2122) is queued for a page read before: an older import, or
+    // another plan's retired claim, does not settle it. Only an import since this message was
+    // queued does.
     ensure!(
-        ledger
-            .queued
-            .get(doc_id)
-            .is_some_and(|q| q.queued_at == queued_at),
-        "the ledger's latest reservation for {doc_id} is not this message's"
+        reserved.column_cut_reread.is_none() || ledger.imported_for(reserved),
+        "{doc_id}'s latest reservation is a column-cut re-read that no import since it settles"
     );
     let latest_outcome = ledger.outcomes.get(doc_id).map(|o| o.at);
     let floor = latest_outcome.map_or(queued_at, |at| at.max(queued_at));

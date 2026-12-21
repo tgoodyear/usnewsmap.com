@@ -9,8 +9,9 @@ use usnm_state::docs::MemoryDocs;
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const ALTO: &str = r#"<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><Description><sourceImageInformation><fileName>page</fileName></sourceImageInformation></Description><Layout><Page WIDTH="1000" HEIGHT="1000"><PrintSpace><TextBlock><TextLine><String CONTENT="HELLO"/></TextLine></TextBlock></PrintSpace></Page></Layout></alto>"#;
 
-/// A local store whose `list` matches names by string prefix, as Blob Storage's does (a local
-/// store treats the prefix as a directory).
+/// A local store that lists as Blob Storage does: `list` adds `/` to its prefix and lists that
+/// directory, and `list_stem` matches a name prefix. A check that found ALTO names with `list`
+/// would miss them here.
 #[derive(Debug)]
 struct ByPrefix(Arc<dyn ObjectStore>);
 
@@ -36,10 +37,13 @@ impl ObjectStore for ByPrefix {
         self.0.put(path, body, content_type).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
-        let dir = prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let mut all = self.0.list(dir).await?;
-        all.retain(|name| name.starts_with(prefix));
+        let dir = format!("{}/", prefix.trim_end_matches('/'));
+        let mut all = self.0.list(prefix.trim_end_matches('/')).await?;
+        all.retain(|name| name.starts_with(&dir));
         Ok(all)
+    }
+    async fn list_stem(&self, stem: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.0.list_stem(stem).await
     }
 }
 
@@ -120,6 +124,7 @@ impl Fx {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         };
         let mut previous = parent.queued().unwrap();
         if queue_fed {
@@ -297,11 +302,7 @@ impl Fx {
         self.run_with(request, true).await
     }
 
-    async fn run_with(
-        &self,
-        request: &Request<'_>,
-        by_name_prefix: bool,
-    ) -> anyhow::Result<Outcome> {
+    async fn run_with(&self, request: &Request<'_>, blob_like: bool) -> anyhow::Result<Outcome> {
         run(
             request,
             &Stores {
@@ -309,12 +310,11 @@ impl Fx {
                 curated: self.curated.as_ref(),
                 reference: self.reference.as_ref(),
                 out: Out {
-                    store: if by_name_prefix {
+                    store: if blob_like {
                         &self.out_named
                     } else {
                         self.out.as_ref()
                     },
-                    by_name_prefix,
                 },
                 state: &self.state,
             },
@@ -547,7 +547,7 @@ async fn a_page_with_a_canonical_result_anywhere_is_refused() {
     let archive = fx.archive();
     fx.refused(&fx.request(Some(&archive)), "published ALTO")
         .await;
-    // A local output store lists a directory, not a name prefix: the check lists the directory.
+    // The same check on a local output store.
     let error = fx
         .run_with(&fx.request(Some(&archive)), false)
         .await
@@ -920,6 +920,7 @@ fn set_origin_saves_the_host_before_the_put_and_keeps_what_it_is_not_given() {
         origin: None,
         engine_failure: None,
         result_exit_status: None,
+        reread: None,
     };
     std::fs::create_dir_all(crate::dir(temp.path(), &job.id).unwrap()).unwrap();
     crate::save(temp.path(), &record).unwrap();

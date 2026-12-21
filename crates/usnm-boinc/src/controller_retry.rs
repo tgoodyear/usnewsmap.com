@@ -119,22 +119,24 @@ pub struct Stores<'a> {
     pub state: &'a State,
 }
 
-/// The published outputs store, and how its `list` takes a prefix: Blob Storage matches names
-/// that start with it, and a local store treats it as a directory.
+/// The published outputs store. ALTO names are found with `list_stem`, a name prefix on every
+/// store (`list` takes a directory, so Blob Storage would add `/` to the stem and miss them).
 pub struct Out<'a> {
     pub store: &'a dyn ObjectStore,
-    pub by_name_prefix: bool,
 }
 
 impl Out<'_> {
     /// Whether an ALTO is published for the page (`alto/<doc id>.boinc-<job>.<stamp>.xml`).
     async fn has_alto(&self, doc_id: &str) -> anyhow::Result<bool> {
         let prefix = format!("alto/{doc_id}.");
-        let names = if self.by_name_prefix {
-            self.store.list(&prefix).await?
-        } else {
-            self.store.list("alto").await?
-        };
+        let names = self.store.list_stem(&prefix).await?;
+        Ok(names.iter().any(|name| name.starts_with(&prefix)))
+    }
+
+    /// Whether `node` published an ALTO for the page (`alto/<doc id>.<node>.<stamp>.xml`).
+    async fn has_alto_of(&self, doc_id: &str, node: &str) -> anyhow::Result<bool> {
+        let prefix = format!("alto/{doc_id}.{node}.");
+        let names = self.store.list_stem(&prefix).await?;
         Ok(names.iter().any(|name| name.starts_with(&prefix)))
     }
 }
@@ -400,16 +402,24 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         !spooled.no_output_files,
         "the parent's marker is no-output-files; use usnm-boinc retry --expected-no-output-files"
     );
+    // A column-cut re-read (#2122) is queued for a page imported before: only an import of
+    // its own attempt, or an ALTO its own job published, is a result for it.
+    let parent_row = parent.queued()?;
     ensure!(
         !usnm_ocr_local::ledger::load(stores.curated)
             .await?
-            .imported(&doc_id),
+            .imported_for(&parent_row),
         "{doc_id} was imported: it has a result"
     );
-    ensure!(
-        !stores.out.has_alto(&doc_id).await?,
-        "{doc_id} has a published ALTO: it has a result"
-    );
+    let alto = if parent_row.column_cut_reread.is_some() {
+        stores
+            .out
+            .has_alto_of(&doc_id, &format!("boinc-{}", &parent.job.id[..12]))
+            .await?
+    } else {
+        stores.out.has_alto(&doc_id).await?
+    };
+    ensure!(!alto, "{doc_id} has a published ALTO: it has a result");
 
     // Terminal proof: the BOINC database's error mask and no canonical result. When the
     // assimilator's marker is in the hand-off it must say the same; otherwise the marker is the
@@ -648,7 +658,7 @@ async fn preflight(parent: &Record, stores: &Stores<'_>) -> anyhow::Result<DateT
     );
     let ledger = usnm_ocr_local::ledger::load(stores.curated).await?;
     ensure!(
-        !ledger.imported(&doc_id),
+        !ledger.imported_for(&previous),
         "{doc_id} was imported: it has a result"
     );
     ensure!(
@@ -885,8 +895,6 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
     let curated = usnm_store::open(&args.curated_url)?;
     let reference = usnm_store::open(&args.reference_url)?;
     let out = usnm_store::open(&args.out_url)?;
-    let by_name_prefix =
-        args.out_url.starts_with("https://") || args.out_url.starts_with("http://");
     let mut hosts = args.target_hosts;
     hosts.sort_unstable();
     hosts.dedup();
@@ -909,7 +917,6 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
             reference: reference.as_ref(),
             out: Out {
                 store: out.as_ref(),
-                by_name_prefix,
             },
             state: &state,
         },

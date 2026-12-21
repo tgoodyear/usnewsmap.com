@@ -107,7 +107,8 @@ MAX_BOINC_FAILURE_GROUPS = 1000
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status"}
+                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status",
+                       "reread"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.
@@ -1187,6 +1188,12 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     require(result_exit_status is None or (type(result_exit_status) is int and
                                            -2147483648 <= result_exit_status <= 2147483647),
             "invalid BOINC result exit status")
+    # A cut re-read's marker (#2122): the sha256 of the pinned page list that admitted the page.
+    # Checked as the bridge writes it and not kept: the stored row carries it to the release.
+    reread = record.get("reread")
+    require(reread is None or (isinstance(reread, str) and re.fullmatch(r"[0-9a-f]{64}", reread) is not None
+                               and engine.get("column_cut") is True),
+            "invalid BOINC re-read marker")
     if projection["bundle"] is not None:
         projection["workunit"] = "usnm_ocrb_" + str(projection["bundle"])
     if result is not None:

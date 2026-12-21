@@ -813,6 +813,7 @@ pub(crate) fn local_row(
         reason: "bulk".into(),
         ours: Scores::of(ours, &langs),
         loc: Scores::of(loc, &langs),
+        column_cut_reread: None,
     }
 }
 
