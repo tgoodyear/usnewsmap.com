@@ -1,4 +1,5 @@
 """Tests for the hand-off retention step, with no BOINC state."""
+import argparse
 import contextlib
 import hashlib
 import importlib.util
@@ -1077,6 +1078,48 @@ class PruneJobPages(unittest.TestCase):
                 run = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=full, timeout=60)
             self.assertEqual(run.returncode, -signal.SIGKILL)
 
+    def test_a_run_that_holds_the_locks_past_the_limit_is_killed(self):
+        d = self.p.job(1)
+        fifo = Path(self.tmp.name) / "journal.fifo"
+        os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
+        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+             "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
+             "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+             "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
+             "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "1.5",
+             "--allow-root-device", "--delete"]
+        self.assertEqual(self.p.run()["pages"], 1)
+        started = time.monotonic()
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        self.assertIn("reached its time limit while it held the locks", run.stderr)
+        self.assertTrue((d / "page").exists())
+        with open(self.p.step_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_resumed_run_does_not_list_the_places_before_its_cursor(self):
+        self.p.job(1)
+        for number in ("0001", "0002"):
+            (self.p.batch(number) / "bridge" / "jobs").mkdir(parents=True)
+        listed = []
+        real = os.listdir
+
+        def listdir(path):
+            listed.append(str(path))
+            return real(path)
+
+        a = argparse.Namespace(root=str(self.p.root), archive=str(self.p.archive),
+                               dispatch_jobs=str(self.p.dispatch), dispatch_archive=[])
+        with mock.patch.object(hr.os, "listdir", listdir):
+            list(hr.job_dirs(a, ("0002", "")))
+        self.assertNotIn(os.path.join(str(self.p.root), "jobs"), listed)
+        self.assertEqual([x for x in listed if os.sep + "0001" + os.sep in x], [])
+        with mock.patch.object(hr.os, "listdir", listdir):
+            list(hr.job_dirs(a))
+        self.assertIn(os.path.join(str(self.p.root), "jobs"), listed)
+        self.assertNotEqual([x for x in listed if os.sep + "0001" + os.sep in x], [])
+
     def test_an_archive_on_the_root_filesystem_stops_the_run(self):
         d = self.p.job(1)
         other = Path(self.tmp.name) / "other"
@@ -1412,13 +1455,13 @@ class PruneJobPages(unittest.TestCase):
 
         @contextlib.contextmanager
         def flocked(*args, **kwargs):
-            with real(*args, **kwargs):
+            with real(*args, **kwargs) as taken:
                 order.append("locked")
                 cursor.unlink()  # another run reached the end
-                yield
+                yield taken
 
         @contextlib.contextmanager
-        def watched(secs, step, held=""):
+        def watched(secs, step, held="", limit=0.0):
             order.append(held)
             yield lambda: None
 
@@ -1463,7 +1506,7 @@ class PruneJobPages(unittest.TestCase):
         beats = {}
 
         @contextlib.contextmanager
-        def watched(secs, step, held=""):
+        def watched(secs, step, held="", limit=0.0):
             yield lambda: beats.update({held: beats.get(held, 0) + 1})
 
         with mock.patch.object(hr, "watched", watched):
