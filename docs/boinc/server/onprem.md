@@ -868,14 +868,17 @@ no image change or server restart. `origin-tls.yml` issues the certificate (`ori
 boinc-lan`, with its own ACME state) into the deploy-only secret `usnm-prod-boinc-lan-tls`. The
 host's Arc identity can read only that secret, never the DNS token or the ACME account.
 `usnm-boinc-lan-tls.timer` pulls it daily, checks name, expiry, key, chain and that it's not older
-than the installed one, and restarts Caddy when it changes. Caddy's access log,
+than the installed one, and restarts Caddy when it changes. The vault name has no default: the
+unit reads `USNM_TLS_VAULT` from `/etc/usnm-boinc/lan-tls.env`, which the setup script writes
+from `--vault` and which must match the repository variable of the same name
+(`docs/operations/origin-tls.md`). Caddy's access log,
 `/var/log/caddy/boinc-lan.log`, shows the LAN clients; Apache sees `::1` for both paths.
 
 ```sh
 python3 scripts/azure/origin_tls_bootstrap.py --boinc-lan   # operator, once: the secrets and grants
 gh workflow run origin-tls.yml -f validate-dns=true         # then check the run
 tar -C boinc/scripts/onprem/lan-tls -cf - . | ssh root@<Proxmox host> 'cat > /root/lan-tls.tar'
-ssh root@<Proxmox host> 'pct push <onprem-ct> /root/lan-tls.tar /root/lan-tls.tar && pct exec <onprem-ct> -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh"'
+ssh root@<Proxmox host> 'pct push <onprem-ct> /root/lan-tls.tar /root/lan-tls.tar && pct exec <onprem-ct> -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh --vault <TLS vault name>"'
 ```
 
 Then add the gateway's local A and AAAA records (using the BOINC server container's current LAN addresses).
