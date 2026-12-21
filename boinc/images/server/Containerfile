@@ -30,6 +30,7 @@ RUN echo "security refresh $SECURITY_REFRESH" \
 COPY boinc/images/server/lib.sh boinc/images/server/secrets.sh boinc/images/server/entrypoint.sh \
      boinc/images/server/work-volume.py boinc/images/server/apache-project.conf.template \
      boinc/images/server/supervisord.conf boinc/images/server/boinc-daemons.sh /usr/local/lib/usnm-boinc/
+COPY boinc/images/server/usnm_ocr_check /usr/local/lib/usnm-boinc/
 COPY boinc/images/server/bridge-job.sh /usr/local/bin/bridge-job
 COPY boinc/images/server/gold-mirror-config.py /usr/local/lib/usnm-boinc/
 COPY boinc/images/server/batch-inventory.py /usr/local/lib/usnm-boinc/

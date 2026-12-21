@@ -170,14 +170,14 @@ class DaemonConfig(unittest.TestCase):
             daemons = sorted((cmd[0], cmd[cmd.index("--app") + 1]) for cmd in commands if "--app" in cmd)
             links = sorted(path.name for path in (work / "share/usnmocr/bin").iterdir())
         live = ("usnm_gold", "usnm_gold_native", "usnm_ndlocr", "usnm_quality", "usnm_qwen")
-        self.assertEqual(daemons, sorted([("sample_trivial_validator", "usnm_ocr"),
+        self.assertEqual(daemons, sorted([("script_validator", "usnm_ocr"),
                                           ("batch_collect_assimilator", "usnm_ocr"),
-                                          ("sample_trivial_validator", "usnm_ocr_native"),
+                                          ("script_validator", "usnm_ocr_native"),
                                           ("batch_collect_assimilator", "usnm_ocr_native"),
                                           *(("script_validator", app) for app in live),
                                           *(("batch_collect_assimilator", app) for app in live)]))
         self.assertEqual(links, ["usnm_gold_check", "usnm_ndlocr_check", "usnm_ndlocr_compare",
-                                 "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
+                                 "usnm_ocr_check", "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
                                  "usnm_qwen_compare"])
 
     def test_db_purge_runs_continuously_with_thirty_day_retention(self):

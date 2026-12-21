@@ -149,11 +149,12 @@ lock_code_trees() {
 # replica's hostname is stable for the life of its process (it is re-rendered at each start).
 render_config() {
   local daemons
-  # usnm_ocr and its native app usnm_ocr_native (#1780) use BOINC's stock trivial validator; the
-  # hand-off collect checks each result against its job and the trust list.
-  daemons='<daemon><cmd>sample_trivial_validator --app usnm_ocr</cmd><output>sample_trivial_validator_usnm_ocr.log</output><pid_file>sample_trivial_validator_usnm_ocr.pid</pid_file></daemon>
+  # usnm_ocr and its native app usnm_ocr_native (#1780) use script_validator with usnm_ocr_check,
+  # which only checks that every output file arrived (#2518). The hand-off collect checks each
+  # result against its job and the trust list.
+  daemons='<daemon><cmd>script_validator --app usnm_ocr --init_script usnm_ocr_check</cmd><output>script_validator_usnm_ocr.log</output><pid_file>script_validator_usnm_ocr.pid</pid_file></daemon>
         <daemon><cmd>batch_collect_assimilator --app usnm_ocr</cmd><output>batch_collect_assimilator_usnm_ocr.log</output><pid_file>batch_collect_assimilator_usnm_ocr.pid</pid_file></daemon>
-        <daemon><cmd>sample_trivial_validator --app usnm_ocr_native</cmd><output>sample_trivial_validator_usnm_ocr_native.log</output><pid_file>sample_trivial_validator_usnm_ocr_native.pid</pid_file></daemon>
+        <daemon><cmd>script_validator --app usnm_ocr_native --init_script usnm_ocr_check</cmd><output>script_validator_usnm_ocr_native.log</output><pid_file>script_validator_usnm_ocr_native.pid</pid_file></daemon>
         <daemon><cmd>batch_collect_assimilator --app usnm_ocr_native</cmd><output>batch_collect_assimilator_usnm_ocr_native.log</output><pid_file>batch_collect_assimilator_usnm_ocr_native.pid</pid_file></daemon>'
   # The gold check (#462, and its native app usnm_gold_native, #1418), NDL OCR, QUALITY and Qwen validate with usnm-boinc, which only the bridge image carries.
   # A server run from that image adds their daemons and links the validator scripts into bin/.
@@ -161,6 +162,9 @@ render_config() {
   # "Retiring an app" in docs/boinc/server/server-and-apps.md. Links an older image made stay in bin/.
   # Script names only: script_validator then adds "files" (and "files2") itself. Spelled out,
   # the macros never expand at BOINC 22bbebe0, whose split() keeps the delimiter on each token.
+  if [ -d "$PROJ/bin" ]; then
+    ln -sfn "$TEMPLATES/usnm_ocr_check" "$PROJ/bin/usnm_ocr_check"
+  fi
   if command -v usnm-boinc >/dev/null 2>&1; then
     daemons="$daemons
         <daemon><cmd>script_validator --app usnm_gold --init_script usnm_gold_check</cmd><output>script_validator_usnm_gold.log</output><pid_file>script_validator_usnm_gold.pid</pid_file></daemon>
