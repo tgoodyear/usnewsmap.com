@@ -96,6 +96,12 @@ class Root:
         return [json.loads(x) for x in self.journal.read_text().splitlines()]
 
 
+# For a test whose stand-in reader never answers under a short --kept-read-secs: the first look at
+# the kept store is a real child under the same limit, and on a busy machine it can take longer
+# to start than the limit. That look has its own tests.
+FIRST_LOOK_PASSES = mock.patch.object(hr, "check_kept_roots", lambda a: None)
+
+
 class PruneBundles(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -490,7 +496,7 @@ class PruneBundles(unittest.TestCase):
         _, d1 = self.r.bundle(1)
         _, d2 = self.r.bundle(2)
         slow = [sys.executable, "-c", "import time; time.sleep(60)"]
-        with mock.patch.object(hr, "KEPT_READER", slow):
+        with mock.patch.object(hr, "KEPT_READER", slow), FIRST_LOOK_PASSES:
             summary = self.r.run("--delete", "--kept-read-secs", "0.2")
         self.assertEqual((self.r.code, summary["stopped"], summary["bundles"]), (1, "kept store did not answer", 0))
         self.assertTrue((d1 / "pages").exists() and (d2 / "pages").exists())
@@ -1013,7 +1019,7 @@ class PruneJobPages(unittest.TestCase):
     def test_a_kept_store_that_does_not_answer_ends_the_run(self):
         first, second = self.p.job(1), self.p.job(2)
         slow = [sys.executable, "-c", "import time; time.sleep(60)"]
-        with mock.patch.object(hr, "KEPT_READER", slow):
+        with mock.patch.object(hr, "KEPT_READER", slow), FIRST_LOOK_PASSES:
             summary = self.p.run("--delete", "--kept-read-secs", "0.2")
         self.assertEqual(self.p.code, 1)
         self.assertEqual((summary["pages"], summary["stopped"], summary["last"]),
@@ -1023,7 +1029,7 @@ class PruneJobPages(unittest.TestCase):
     def test_a_stop_at_the_first_job_of_a_resumed_run_keeps_its_cursor(self):
         first, second = self.p.job(1), self.p.job(2)
         slow = [sys.executable, "-c", "import time; time.sleep(60)"]
-        with mock.patch.object(hr, "KEPT_READER", slow):
+        with mock.patch.object(hr, "KEPT_READER", slow), FIRST_LOOK_PASSES:
             summary = self.p.run("--delete", "--kept-read-secs", "0.2", "--resume-after", f"live/{first.name}")
         self.assertEqual((summary["stopped"], summary["last"]), ("kept store did not answer", f"live/{first.name}"))
         self.assertTrue((second / "page").exists())
@@ -1033,7 +1039,7 @@ class PruneJobPages(unittest.TestCase):
         self.assertEqual(self.p.run()["pages"], 1)
         real = hr.KEPT_READER
         slow = [sys.executable, "-c", "import sys, time; time.sleep(60 if '--page' in sys.argv else 0)"]
-        with mock.patch.object(hr, "KEPT_READER", slow):
+        with mock.patch.object(hr, "KEPT_READER", slow), FIRST_LOOK_PASSES:
             summary = self.p.run("--delete", "--kept-read-secs", "0.2")
         self.assertEqual((self.p.code, summary["stopped"]), (1, "kept store did not answer"))
         self.assertTrue((d / "page").exists())
