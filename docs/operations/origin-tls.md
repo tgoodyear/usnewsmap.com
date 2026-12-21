@@ -16,7 +16,32 @@ Run from the repository root as the authorized operator, signed in with `az
 login`. Requires `python3`, `certbot`, `openssl` and `dig`. Certbot's manual hooks
 use only Python's standard library; no Cloudflare plugin or token file is needed.
 
+Neither script has a built-in Key Vault name. Each takes the production vault from
+`--vault` or the environment variable `USNM_TLS_VAULT`, and the bootstrap also takes the
+operator's vault (the one holding the IP-restricted Cloudflare token) from `--operator-vault`
+or `USNM_OPERATOR_VAULT`. A run with a missing name exits at once with an error naming the
+flag and the variable. A flag is copied into the environment, so certbot's `auth` and
+`cleanup` hook processes see it too. A name must follow Azure's vault-name syntax (3 to 24
+letters, digits and hyphens, starting with a letter, no two hyphens in a row); anything else,
+and an explicitly empty flag, is rejected. The workflow reads `USNM_TLS_VAULT` from the
+repository variable of the same name.
+
+The BOINC server container's host reads the BOINC LAN certificate with
+`boinc/scripts/onprem/lan-tls/lan-tls-sync.sh`, which has its own vault setting (`--vault`,
+defaulting to the original production vault) and its unit does not pass one. The repository
+variable and the host's setting must name the same vault. Changing the variable alone leaves
+the host reading the old vault, and renewal still succeeds while the served certificate
+expires, so change the host's setting in the same rollout.
+
+If the vault already exists, the bootstrap changes its network rules and policy exemption only
+when it carries the tags this bootstrap sets (`purpose=production-origin-dns01`,
+`managed-by=origin_tls_bootstrap.py`). Otherwise it stops with an error. Pass
+`--adopt-existing-vault` only for a vault that is the dedicated TLS vault but lacks the tags; the
+bootstrap then adds them and keeps its other tags.
+Rotating the DNS token (`--rotate-dns-token`) always needs the operator vault.
+
 ```sh
+export USNM_TLS_VAULT=<production vault> USNM_OPERATOR_VAULT=<operator vault>
 python3 scripts/azure/origin_tls_bootstrap.py
 python3 scripts/azure/origin_tls.py renew --staging --no-bind
 python3 scripts/azure/origin_tls.py renew --no-bind

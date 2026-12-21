@@ -6,6 +6,7 @@ import base64
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -15,8 +16,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VAULT = "usnmtlskvprodffapzy"
-OPERATOR_VAULT = "home-kv-bmfr6iwvyzs52"
+# The two Key Vault names are not built in: each comes from a flag, then an environment
+# variable. Certbot re-runs this script as its auth and cleanup hooks, so a flag is copied
+# into the environment, which the hooks inherit.
+VAULT_ENV = "USNM_TLS_VAULT"
+OPERATOR_VAULT_ENV = "USNM_OPERATOR_VAULT"
 TOKEN_SECRET = "usnm-prod-acme-cloudflare-token"
 STATE_SECRET = "usnm-prod-acme-state"
 ZONE = "5c88f07cb8d4b5d2857cf5bd9dc7ab19"
@@ -49,6 +53,47 @@ API_VERSION = "2025-01-01"
 AZURE_UPLOAD = False
 
 
+# Azure's Key Vault name rule: 3-24 characters, letters, digits and hyphens, starting with a
+# letter, ending with a letter or digit, no two hyphens in a row. Names go into URLs that carry
+# a bearer token, so anything else is refused.
+VAULT_NAME = re.compile(r"(?=.{3,24}$)[A-Za-z](?!.*--)[A-Za-z0-9-]*[A-Za-z0-9]$")
+
+
+def setting(env, flag, what):
+    value = os.environ.get(env, "").strip()
+    if not value:
+        raise RuntimeError(f"{what} is not set: pass {flag} or set {env}")
+    if not VAULT_NAME.fullmatch(value):
+        raise RuntimeError(f"{what} ({env}) is not a Key Vault name: 3-24 letters, digits and "
+                           "hyphens, starting with a letter, with no two hyphens in a row")
+    return value
+
+
+def vault():
+    """The production vault holding the ACME state and the zone-DNS token."""
+    return setting(VAULT_ENV, "--vault", "the production Key Vault name")
+
+
+def operator_vault():
+    """The operator's vault holding the IP-restricted Cloudflare token (bootstrap only)."""
+    return setting(OPERATOR_VAULT_ENV, "--operator-vault", "the operator Key Vault name")
+
+
+def add_vault_flags(parser, operator=False):
+    parser.add_argument("--vault", help=f"production Key Vault name (else {VAULT_ENV})")
+    if operator:
+        parser.add_argument("--operator-vault",
+                            help=f"operator Key Vault name (else {OPERATOR_VAULT_ENV})")
+
+
+def apply_vault_flags(args):
+    """Put given flags in the environment, where certbot's hook processes also read them."""
+    if args.vault is not None:
+        os.environ[VAULT_ENV] = args.vault
+    if getattr(args, "operator_vault", None) is not None:
+        os.environ[OPERATOR_VAULT_ENV] = args.operator_vault
+
+
 def command(*args, **kwargs):
     return subprocess.check_output(args, stderr=subprocess.PIPE, **kwargs)
 
@@ -76,8 +121,9 @@ def azure_token(resource):
     ).decode().strip()
 
 
-def secret(name, value=None, missing_ok=False, expires=None, tags=None, vault=None):
-    url = f"https://{vault or VAULT}.vault.azure.net/secrets/{name}?api-version=7.4"
+def secret(name, value=None, missing_ok=False, expires=None, tags=None, vault_name=None):
+    vault_name = vault_name or vault()
+    url = f"https://{vault_name}.vault.azure.net/secrets/{name}?api-version=7.4"
     token = azure_token("https://vault.azure.net")
     if value is not None:
         body = {"value": value}
@@ -304,7 +350,10 @@ def main():
     parser.add_argument("--no-bind", action="store_true")
     parser.add_argument("--staging", action="store_true")
     parser.add_argument("--target", choices=sorted(TARGETS), default="origin")
+    add_vault_flags(parser)
     args = parser.parse_args()
+    apply_vault_flags(args)
+    vault()  # fail before doing anything, naming the missing setting
     if args.action == "renew":
         renew(args.email, args.no_bind, args.staging, args.target)
     else:
