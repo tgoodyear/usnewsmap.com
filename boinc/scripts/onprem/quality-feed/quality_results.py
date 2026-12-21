@@ -210,30 +210,41 @@ def published_path(args):
     return args.state_dir / f"{args.campaign}.published.json"
 
 
-def inputs_digest(collect_args):
-    """Names the collector and every input directory a publication was made from."""
-    return hashlib.sha256(json.dumps(collect_args).encode()).hexdigest()
+def inputs_digest(args, collect_args):
+    """Names what a publication was made from and loaded with: the collector and every input
+    directory, the server it ran on, and the container and engine image the load used."""
+    made_from = [collect_args, args.server_host, str(args.server_ct), str(args.ctid), args.engine_image]
+    return hashlib.sha256(json.dumps(made_from).encode()).hexdigest()
 
 
-def unchanged_since_publication(args, collect_args):
-    """Whether this root's last loaded publication is recent enough, and was made from the same
-    collector and inputs, to stand for a root whose warming computed nothing."""
-    limit = getattr(args, "skip_unchanged_secs", 0)
-    if not limit:
-        return False
+def take_publication_record(args, collect_args):
+    """Removes this root's record of its last loaded publication and returns it if it can still
+    stand for a root whose warming computes nothing: recent enough, and made from and loaded
+    with the same things. It is taken before any warming, so a run that caches rows and then
+    fails, is deferred or runs without --skip-unchanged-secs leaves no record behind."""
+    if getattr(args, "state_dir", None) is None:
+        return None
+    path = published_path(args)
     try:
-        record = json.loads(published_path(args).read_bytes())
+        record = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        record = None
+    path.unlink(missing_ok=True)
+    limit = getattr(args, "skip_unchanged_secs", 0)
+    try:
         age = time.time() - float(record["at"])
-        return record["inputs"] == inputs_digest(collect_args) and 0 <= age < limit
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+        if limit and record["inputs"] == inputs_digest(args, collect_args) and 0 <= age < limit:
+            return record
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
 
 
-def record_publication(args, collect_args):
+def record_publication(args, record):
     path = published_path(args)
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = path.with_name(path.name + "." + uuid.uuid4().hex)
-    staged.write_text(json.dumps({"at": time.time(), "inputs": inputs_digest(collect_args)}) + "\n")
+    staged.write_text(json.dumps(record) + "\n")
     os.replace(staged, path)
 
 
@@ -272,16 +283,14 @@ def run(args):
         collect_args.extend(["--cache", root + "/collected-parts"])
     if not warm:
         return publish(args, root, collect_args, warm, locked_timeout)
-    skipping = bool(getattr(args, "skip_unchanged_secs", 0))
+    skipping = bool(getattr(args, "skip_unchanged_secs", 0)) and not getattr(args, "hold", False)
+    last = take_publication_record(args, collect_args)
     computed = warm_parts(args, collect_args)
-    if computed == 0 and unchanged_since_publication(args, collect_args):
+    if skipping and computed == 0 and last is not None:
+        record_publication(args, last)  # as it was: the age counts from the load, not from here
         print(json.dumps({"phase": "publication_skipped", "reason": "nothing computed since the last one"}),
               file=sys.stderr, flush=True)
         return {"campaign": args.campaign, "unchanged": True, "qwen_campaign": args.qwen_campaign}
-    if skipping and computed != 0:
-        # New rows are cached but not yet in the tables: a publication that then fails or is
-        # deferred must not leave a record saying the tables are current.
-        published_path(args).unlink(missing_ok=True)
     # Warming took no host lock, so the partial loader keeps running while it does. Publishing
     # needs it, and the loader's runs are minutes long with gaps of a couple between them, so wait
     # for a gap rather than lose the warm to a busy tick; still busy after the wait defers the root.
@@ -298,7 +307,7 @@ def run(args):
                 time.sleep(1)
         result = publish(args, root, collect_args, warm, locked_timeout)
         if skipping:
-            record_publication(args, collect_args)
+            record_publication(args, {"at": time.time(), "inputs": inputs_digest(args, collect_args)})
         return result
 
 
@@ -463,7 +472,8 @@ def main(argv=None):
                         help="with --warm-without-lock: a root whose warming computed nothing is not "
                              "published again for this long after its last loaded publication (kept "
                              "under --state-dir), so an idle root takes no step lock. 0 (the default) "
-                             "publishes every run; at most 604800")
+                             "publishes every run; at most 604800. Not with --hold. After warming a "
+                             "root by hand, remove its <root>.published.json")
     parser.add_argument("--collector", default="usnm-boinc",
                         help="native collector executable inside the server (dedicated persistent path in services)")
     parser.add_argument("--server-host", default=os.environ.get("SERVER_HOST") or None,
@@ -508,6 +518,8 @@ def main(argv=None):
         parser.error("invalid warm or locked time bound")
     if not 0 <= args.skip_unchanged_secs <= 7 * 86400 or (args.skip_unchanged_secs and not args.warm_without_lock):
         parser.error("--skip-unchanged-secs: 0 to 604800, and only with --warm-without-lock")
+    if args.skip_unchanged_secs and args.hold:
+        parser.error("--skip-unchanged-secs is for loaded roots: a held root (--hold) loads nothing")
     if args.qwen_campaign and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.qwen_campaign):
         parser.error("invalid native Qwen campaign")
     if args.qwen_crop_states and not re.fullmatch(r"/[A-Za-z0-9._/-]+", args.qwen_crop_states):

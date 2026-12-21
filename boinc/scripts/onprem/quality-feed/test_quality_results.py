@@ -371,6 +371,9 @@ class ResultsTest(unittest.TestCase):
         self.skip_run(args, warm_dirty=0)
         for name, change in (("new rows", lambda: None),
                              ("collector", lambda: setattr(args, "collector", "/project/ops/other/usnm-boinc")),
+                             ("engine image", lambda: setattr(args, "engine_image", "sha256:" + "b" * 64)),
+                             ("server", lambda: setattr(args, "server_ct", 104)),
+                             ("batch container", lambda: setattr(args, "ctid", 105)),
                              ("old", lambda: results.published_path(args).write_text(json.dumps(
                                  {"at": time.time() - 3601, "inputs": json.loads(
                                      results.published_path(args).read_text())["inputs"]})))):
@@ -390,6 +393,40 @@ class ResultsTest(unittest.TestCase):
         self.assertNotIn("unchanged", got)
         self.assertTrue(any("flock" in c[-1] for c in calls))
 
+    def test_a_warm_that_caches_rows_and_then_fails_leaves_no_record(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        self.assertTrue(results.published_path(args).exists())
+        with mock.patch.object(results.subprocess, "run",
+                               return_value=subprocess.CompletedProcess(["ssh"], 1, stderr="boom\n")), \
+                self.assertRaises(subprocess.CalledProcessError):
+            results.run(args)
+        self.assertFalse(results.published_path(args).exists())
+        got, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", got)
+
+    def test_a_run_without_the_flag_removes_an_earlier_record(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        args.skip_unchanged_secs = 0
+        self.skip_run(args, warm_dirty=3, publish_code=75)
+        self.assertFalse(results.published_path(args).exists())
+
+    def test_a_skipped_root_keeps_the_time_of_its_load(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        before = results.published_path(args).read_text()
+        self.assertTrue(self.skip_run(args, warm_dirty=0)[0]["unchanged"])
+        self.assertEqual(results.published_path(args).read_text(), before)
+
+    def test_a_held_root_is_never_recorded_or_skipped(self):
+        args = self.skip_args()
+        args.hold = True
+        for _ in range(2):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+            self.assertNotIn("unchanged", got)
+        self.assertFalse(results.published_path(args).exists())
+
     def test_without_the_flag_every_run_publishes_and_nothing_is_recorded(self):
         args = self.warm_args()
         args.state_dir = args.lock.parent / "state"
@@ -397,11 +434,13 @@ class ResultsTest(unittest.TestCase):
             got, calls, _ = self.skip_run(args, warm_dirty=0)
             self.assertNotIn("unchanged", got)
             self.assertTrue(any("flock" in c[-1] for c in calls))
-        self.assertFalse(args.state_dir.exists())
+        self.assertFalse(results.published_path(args).exists())
 
     def test_skipping_needs_warming_and_a_bounded_age(self):
         base = ["--native-campaign", "v1-test", "--engine-image", "sha256:" + "a" * 64, "--ctid", "local"]
         for extra in (["--skip-unchanged-secs", "600"],
+                      ["--skip-unchanged-secs", "600", "--hold", "--warm-without-lock", "--incremental",
+                       "--step-lock-wait-secs", "60"],
                       ["--skip-unchanged-secs", "604801", "--warm-without-lock", "--incremental",
                        "--step-lock-wait-secs", "60"]):
             with self.subTest(extra=extra), mock.patch.object(results.sys, "stderr", new_callable=io.StringIO), \
