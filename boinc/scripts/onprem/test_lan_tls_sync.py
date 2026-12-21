@@ -12,6 +12,7 @@ import unittest
 
 
 SCRIPT = Path(__file__).parent / "lan-tls/lan-tls-sync.sh"
+SETUP = Path(__file__).parent / "lan-tls/lan-tls-setup.sh"
 BAD_NAMES = ("ab", "a" * 25, "1vault", "vault-", "va--ult", "va_ult", "va.ult", "va ult",
              "v/../x", "vault?x=1")
 
@@ -82,6 +83,39 @@ class VaultSettingTests(unittest.TestCase):
         url = self.secret_url("--vault", "tls-vault-flag", vault="tls-vault-env")
         self.assertIn("https://tls-vault-flag.vault.azure.net/secrets/", url)
         self.assertNotIn("tls-vault-env", url)
+
+
+class SetupEnvFileTests(unittest.TestCase):
+    """lan-tls-setup.sh reuses an existing EnvironmentFile value the way systemd reads it."""
+
+    def read(self, line):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lan-tls.env"
+            path.write_text(line + "\n")
+            out = subprocess.run(
+                ["bash", "-c", 'source "$1"; read_env_vault "$2"', "bash", str(SETUP), str(path)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
+        return out.stdout
+
+    def accepted(self, value):
+        return subprocess.run(
+            ["bash", "-c", 'v=$1; [[ $v =~ ^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$ && $v != *--* ]]',
+             "bash", value]).returncode == 0
+
+    def test_forms_systemd_accepts_give_the_bare_name(self):
+        for line in ("USNM_TLS_VAULT=tls-vault-test", 'USNM_TLS_VAULT="tls-vault-test"',
+                     "USNM_TLS_VAULT='tls-vault-test'", "  USNM_TLS_VAULT = tls-vault-test  ",
+                     '  USNM_TLS_VAULT="tls-vault-test"  '):
+            with self.subTest(line=line):
+                value = self.read(line)
+                self.assertEqual(value, "tls-vault-test")
+                self.assertTrue(self.accepted(value))
+
+    def test_mismatched_quotes_are_refused(self):
+        for line in ("USNM_TLS_VAULT=\"tls-vault-test'", "USNM_TLS_VAULT='tls-vault-test",
+                     'USNM_TLS_VAULT="tls-vault-test'):
+            with self.subTest(line=line):
+                self.assertFalse(self.accepted(self.read(line)))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the host script requires GNU date")

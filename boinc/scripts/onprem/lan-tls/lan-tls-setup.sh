@@ -9,6 +9,17 @@
 # /etc/usnm-boinc/lan-tls.env, which the sync unit reads. Pass --vault, or set USNM_TLS_VAULT,
 # or leave an existing file in place; with none of these, setup stops before changing anything.
 set -euo pipefail
+# The vault name from an existing EnvironmentFile, in the forms systemd accepts for a simple
+# value: surrounding whitespace, and one pair of matching single or double quotes. A
+# mismatched quote is left in place, so the name check refuses it.
+read_env_vault() {
+  local line value
+  line=$(sed -n 's/^[[:space:]]*USNM_TLS_VAULT[[:space:]]*=//p' "$1" | tail -n 1)
+  value=$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+  printf '%s' "$value"
+}
+[[ ${BASH_SOURCE[0]} = "$0" ]] || return 0
 here=$(cd "$(dirname "$0")" && pwd)
 env_file=/etc/usnm-boinc/lan-tls.env
 vault=${USNM_TLS_VAULT:-} vault_flag=''
@@ -20,7 +31,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$vault" ] && [ -z "$vault_flag" ] && [ -f "$env_file" ]; then
-  vault=$(sed -n 's/^USNM_TLS_VAULT=//p' "$env_file" | tail -n 1)
+  vault=$(read_env_vault "$env_file")
 fi
 [ -n "$vault" ] || { echo "lan-tls-setup: the TLS Key Vault name is not set: pass --vault or set USNM_TLS_VAULT" >&2; exit 1; }
 if ! [[ $vault =~ ^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$ && $vault != *--* ]]; then
