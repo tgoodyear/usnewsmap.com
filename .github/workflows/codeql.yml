@@ -30,6 +30,7 @@ jobs:
     name: codeql languages
     # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
     # request stays on GitHub's.
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       languages: ${{ steps.l.outputs.languages }}
@@ -49,6 +50,7 @@ jobs:
     if: needs.languages.outputs.languages != '[]'
     # GitHub-hosted: CodeQL sizes its memory to the machine, and on a 16 GB CI CT it would compete
     # with that CT's Rust build.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     permissions:
       actions: read

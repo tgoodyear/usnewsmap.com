@@ -36,6 +36,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             boinc_platform: windows_x86_64
             ext: ".exe"
+    timeout-minutes: 20
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
