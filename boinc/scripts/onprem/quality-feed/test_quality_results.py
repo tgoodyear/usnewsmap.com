@@ -412,6 +412,45 @@ class ResultsTest(unittest.TestCase):
         self.skip_run(args, warm_dirty=3, publish_code=75)
         self.assertFalse(results.published_path(args).exists())
 
+    def test_a_run_that_does_not_warm_removes_the_record_before_it_collects(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        args.warm_without_lock = False
+        args.skip_unchanged_secs = 0
+        with mock.patch.object(results, "publish", side_effect=RuntimeError("load failed")), \
+                self.assertRaises(RuntimeError):
+            results.run(args)
+        self.assertEqual(list(args.state_dir.iterdir()), [])
+
+    def test_a_record_that_expires_during_the_warm_does_not_skip(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        loaded = json.loads(results.published_path(args).read_text())["at"]
+        clock = iter([loaded + 3599, loaded + 3601])  # before the warm, then after it
+        with mock.patch.object(results.time, "time", side_effect=lambda: next(clock, loaded + 3602)):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", got)
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+
+    def test_a_record_another_run_took_meanwhile_is_not_put_back(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        held = results.take_publication_record(args, ["same"])  # not this run's inputs: nothing stands
+        self.assertIsNone(held)
+        self.skip_run(args, warm_dirty=0)
+        ours = results.take_publication_record(args, self.collect_args_of(args))
+        self.assertIsNotNone(ours)
+        self.assertIsNone(results.take_publication_record(args, self.collect_args_of(args)))  # the other run
+        self.assertFalse(results.put_back_publication_record(args, self.collect_args_of(args), ours))
+        self.assertEqual(list(args.state_dir.iterdir()), [])
+
+    @staticmethod
+    def collect_args_of(args):
+        root = f"/project/quality/{args.campaign}"
+        return [args.collector, "quality", "collect", "--campaign", args.campaign, "--root", root,
+                "--spool", "/project/usnmocr/results/0", "--qwen-root", root + "/no-qwen",
+                "--qwen-spool", root + "/no-qwen", "--cache", root + "/collected-parts"]
+
     def test_a_skipped_root_keeps_the_time_of_its_load(self):
         args = self.skip_args()
         self.skip_run(args, warm_dirty=0)

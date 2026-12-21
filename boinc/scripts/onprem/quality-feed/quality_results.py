@@ -217,27 +217,52 @@ def inputs_digest(args, collect_args):
     return hashlib.sha256(json.dumps(made_from).encode()).hexdigest()
 
 
-def take_publication_record(args, collect_args):
-    """Removes this root's record of its last loaded publication and returns it if it can still
-    stand for a root whose warming computes nothing: recent enough, and made from and loaded
-    with the same things. It is taken before any warming, so a run that caches rows and then
-    fails, is deferred or runs without --skip-unchanged-secs leaves no record behind."""
-    if getattr(args, "state_dir", None) is None:
-        return None
-    path = published_path(args)
-    try:
-        record = json.loads(path.read_bytes())
-    except (OSError, ValueError):
-        record = None
-    path.unlink(missing_ok=True)
+def publication_stands(args, collect_args, record):
+    """Whether a record of a loaded publication can stand for a root whose warming computed
+    nothing: recent enough, and made from and loaded with the same things."""
     limit = getattr(args, "skip_unchanged_secs", 0)
     try:
         age = time.time() - float(record["at"])
-        if limit and record["inputs"] == inputs_digest(args, collect_args) and 0 <= age < limit:
-            return record
+        return bool(limit) and record["inputs"] == inputs_digest(args, collect_args) and 0 <= age < limit
     except (KeyError, TypeError, ValueError):
+        return False
+
+
+def take_publication_record(args, collect_args):
+    """Sets aside this root's record of its last loaded publication, before anything is cached,
+    and returns where it is held, or None when there is none that can stand. A run that caches
+    rows and then fails, is deferred or runs without --skip-unchanged-secs so leaves no record.
+    A record another run set aside goes too: that run then finds nothing to put back, so rows
+    this run caches without loading are not passed over."""
+    if getattr(args, "state_dir", None) is None:
+        return None
+    path = published_path(args)
+    for other in path.parent.glob(path.name + ".held.*"):
+        other.unlink(missing_ok=True)
+    held = path.with_name(f"{path.name}.held.{uuid.uuid4().hex}")
+    try:
+        os.replace(path, held)
+        if publication_stands(args, collect_args, json.loads(held.read_bytes())):
+            return held
+    except (OSError, ValueError):
         pass
+    held.unlink(missing_ok=True)
     return None
+
+
+def put_back_publication_record(args, collect_args, held):
+    """After a warm that computed nothing: the record goes back as it was (its age counts from
+    the load) if it still stands now and no other run took it. Whether it did."""
+    try:
+        if held is None or not publication_stands(args, collect_args, json.loads(held.read_bytes())):
+            return False
+        os.replace(held, published_path(args))
+        return True
+    except (OSError, ValueError):
+        return False
+    finally:
+        if held is not None:
+            held.unlink(missing_ok=True)
 
 
 def record_publication(args, record):
@@ -281,13 +306,22 @@ def run(args):
         collect_args.extend(["--qwen-pages", pages])
     if args.incremental:
         collect_args.extend(["--cache", root + "/collected-parts"])
+    held = take_publication_record(args, collect_args)
+    skipping = warm and bool(getattr(args, "skip_unchanged_secs", 0)) and not getattr(args, "hold", False)
     if not warm:
+        if held is not None:
+            held.unlink(missing_ok=True)
         return publish(args, root, collect_args, warm, locked_timeout)
-    skipping = bool(getattr(args, "skip_unchanged_secs", 0)) and not getattr(args, "hold", False)
-    last = take_publication_record(args, collect_args)
-    computed = warm_parts(args, collect_args)
-    if skipping and computed == 0 and last is not None:
-        record_publication(args, last)  # as it was: the age counts from the load, not from here
+    try:
+        computed = warm_parts(args, collect_args)
+    except BaseException:
+        if held is not None:
+            held.unlink(missing_ok=True)
+        raise
+    if not (skipping and computed == 0) and held is not None:
+        held.unlink(missing_ok=True)
+        held = None
+    if put_back_publication_record(args, collect_args, held):
         print(json.dumps({"phase": "publication_skipped", "reason": "nothing computed since the last one"}),
               file=sys.stderr, flush=True)
         return {"campaign": args.campaign, "unchanged": True, "qwen_campaign": args.qwen_campaign}
