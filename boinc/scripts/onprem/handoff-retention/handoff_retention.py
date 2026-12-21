@@ -88,7 +88,7 @@ root on the BOINC host, with the kept store mounted there read-only: the files a
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
       [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
-      [--kept-read-secs S] [--stall-secs S] [--allow-root-device]
+      [--kept-read-secs S] [--stall-secs S] [--max-hold-secs S] [--allow-root-device]
       [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
@@ -164,7 +164,10 @@ cannot go between that step's plan and its moves, and no bridge step reads a job
 deleted. Each unlink is journalled before and after, as for prune-bundles. --max-jobs (default
 2000) and --max-bytes (default 200 GB) bound what a run frees, and --max-checks (default 4000)
 bounds the pages it reads, kept or freed, and --max-examined (default 50000) the jobs it looks
-at, whatever came of them, and so the time the locks are held. A run that stops
+at, whatever came of them, and so the time the locks are held. --max-hold-secs (default 240,
+under the 300 s other bridge steps wait for the locks; 0 for no limit) bounds that time itself:
+a --delete run does not start a job that could take it past the limit with one slow read of the
+kept store (--kept-read-secs), and stops there as at any other bound. A run that stops
 at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
 looked at. --cursor FILE does this without the operator: a run that stops writes `last` there,
 the next run with the same file starts past it, and a run that reaches the end removes the file,
@@ -556,6 +559,8 @@ KEPT_SETS = ("keep", "buffer")
 # The locks `archive_history.py bridge --apply` holds besides <root>/.lock (DEFAULT_BRIDGE_LOCKS).
 DEFAULT_STEP_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lock")
 LOCK_RETRY_SECS = 5
+# Times how long prune-job-pages has held the locks (--max-hold-secs); tests replace it.
+hold_clock = time.monotonic
 NO_PRIMARY = "kept: no confirmed primary"
 # A run that stops for one of these exits 1.
 STOPPED_FAILURES = ("kept store did not answer", "unlink failed")
@@ -1141,6 +1146,7 @@ def prune_job_pages(a):
     with contextlib.ExitStack() as stack:
         journal = None
         alive = time.time  # a dry run holds no lock: nothing watches it
+        held_since = None  # when the locks were taken: a dry run holds none
         if a.cursor:
             # A first look, to know whether this run reads live jobs. Read again under the locks.
             a.resume_after = read_cursor(a.cursor, CURSOR)
@@ -1153,6 +1159,7 @@ def prune_job_pages(a):
                 with watched(a.stall_secs, "prune-job-pages", " while it listed the archived batches") as listing:
                     archived.listed(listing)
             stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
+            held_since = hold_clock()
             alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks"))
             check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
@@ -1176,6 +1183,12 @@ def prune_job_pages(a):
             # are read while the locks are held.
             if totals["examined"] >= a.max_examined:
                 totals["stopped"] = "bound reached"
+                break
+            # The locks other bridge steps wait for: no job that a slow kept-store read could take
+            # past --max-hold-secs. A resumed run starts with this job.
+            if held_since is not None and a.max_hold_secs \
+                    and hold_clock() - held_since + a.kept_read_secs > a.max_hold_secs:
+                totals["stopped"] = "hold limit reached"
                 break
             totals["examined"] += 1
             before, totals["last"] = totals["last"], f"{place}/{job}"
@@ -1356,6 +1369,9 @@ def main(argv=None):
                     help="accept an --archive or --dispatch-archive on the root filesystem")
     pj.add_argument("--stall-secs", type=float, default=300.0,
                     help="with --delete, kill the run when it does not move on to the next job for this long")
+    pj.add_argument("--max-hold-secs", type=float, default=240.0,
+                    help="with --delete, start no job that a slow kept-store read could take past this "
+                         "many seconds of holding the locks (0: no limit)")
     pj.add_argument("--max-examined", type=int, default=50000,
                     help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
@@ -1383,7 +1399,10 @@ def main(argv=None):
         # Not mounted, a dispatch archive's records would read as absent, and a live record of a
         # later dispatch could stand in for a held or unpublished one archived there.
         check_archives(a)
-        check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins)])
+        check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
+                          ("--max-hold-secs", a.max_hold_secs)])
+        if a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs:
+            sys.exit("error: --max-hold-secs is 0 or more than --kept-read-secs")
         check_kept_roots(a)
         if a.cursor and a.resume_after:
             sys.exit("error: --cursor and --resume-after both name where to start: give one")

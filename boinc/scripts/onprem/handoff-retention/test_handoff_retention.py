@@ -1504,6 +1504,25 @@ class PruneJobPages(unittest.TestCase):
         summary = self.p.run("--max-examined", "5", "--cursor", str(cursor))
         self.assertEqual((summary["examined"], summary["stopped"]), (3, None))
 
+    def test_a_run_stops_before_a_job_that_could_hold_the_locks_too_long(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        ticks = iter(range(0, 1000, 10))  # each look at the clock is 10 s later
+        with mock.patch.object(hr, "hold_clock", lambda: next(ticks)):
+            # Held at 0; job 1 starts at 10 (10 + 60 <= 100), job 2 would start at 20 + 60 = 80,
+            # job 3 at 30 + 60 = 90; a 75 s limit lets one job through.
+            summary = self.p.run("--delete", "--kept-read-secs", "60", "--max-hold-secs", "75",
+                                 "--cursor", str(cursor))
+        self.assertEqual((summary["pages"], summary["examined"], summary["stopped"]),
+                         (1, 1, "hold limit reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[0].name}\n")
+        self.assertTrue((jobs[1] / "page").exists())
+        # 0 is no limit, and a dry run holds no lock, so the limit does not apply to it.
+        summary = self.p.run("--delete", "--max-hold-secs", "0", "--cursor", str(cursor))
+        self.assertEqual((summary["pages"], summary["stopped"]), (2, None))
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete", "--kept-read-secs", "60", "--max-hold-secs", "60")
+
     def test_max_examined_counts_every_job_and_resume_after_goes_past_them(self):
         young = [self.p.job(n, age=1) for n in (1, 2)]
         good = self.p.job(3)
