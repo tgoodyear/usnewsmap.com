@@ -166,8 +166,9 @@ deleted. Each unlink is journalled before and after, as for prune-bundles. --max
 bounds the pages it reads, kept or freed, and --max-examined (default 50000) the jobs it looks
 at, whatever came of them, and so the time the locks are held. --max-hold-secs (default 240,
 under the 300 s other bridge steps wait for the locks; 0 for no limit) bounds that time itself:
-a --delete run does not start a job that could take it past the limit with one slow read of the
-kept store (--kept-read-secs), and stops there as at any other bound. A run that stops
+a --delete run checks before each job, and again before it reads a job's kept copies, that one
+slow read of the kept store (--kept-read-secs) cannot take it past the limit, and otherwise
+stops there as at any other bound (exit 1 if no job was done). A run that stops
 at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
 looked at. --cursor FILE does this without the operator: a run that stops writes `last` there,
 the next run with the same file starts past it, and a run that reaches the end removes the file,
@@ -1175,20 +1176,26 @@ def prune_job_pages(a):
         unfinished = unfinished_batch_jobs(a.archive)
         unlinked = {}  # (device, inode) -> names a dry run has counted as removed
         after = cursor_key(*CURSOR.fullmatch(a.resume_after).groups()) if a.resume_after else None
+
+        def over_hold():
+            # True when one slow kept-store read could take the time the locks are held past
+            # --max-hold-secs. A dry run holds no lock.
+            return held_since is not None and bool(a.max_hold_secs) \
+                and hold_clock() - held_since + a.kept_read_secs > a.max_hold_secs
+
         for place, job, directory, dispatch_paths in job_dirs(a):
             alive()
+            # Before the cursor's jobs are skipped too: listing them takes time under the locks.
+            # A resumed run starts with this job.
+            if over_hold():
+                totals["stopped"] = "hold limit reached"
+                break
             if after is not None and cursor_key(place, job) <= after:
                 continue
             # --max-examined counts every job looked at, whatever came of it: each one's records
             # are read while the locks are held.
             if totals["examined"] >= a.max_examined:
                 totals["stopped"] = "bound reached"
-                break
-            # The locks other bridge steps wait for: no job that a slow kept-store read could take
-            # past --max-hold-secs. A resumed run starts with this job.
-            if held_since is not None and a.max_hold_secs \
-                    and hold_clock() - held_since + a.kept_read_secs > a.max_hold_secs:
-                totals["stopped"] = "hold limit reached"
                 break
             totals["examined"] += 1
             before, totals["last"] = totals["last"], f"{place}/{job}"
@@ -1203,6 +1210,11 @@ def prune_job_pages(a):
                         or totals["checked"] >= a.max_checks:
                     # This job's page was not read: a resumed run starts with it.
                     totals["stopped"], totals["last"] = "bound reached", before
+                    break
+                # Again: examine() read this job's records under the locks.
+                if over_hold():
+                    # This job's page was not read: a resumed run starts with it.
+                    totals["stopped"], totals["last"] = "hold limit reached", before
                     break
                 totals["checked"] += 1
                 # Last, and at delete time: the only test that reads the scans.
@@ -1263,6 +1275,11 @@ def prune_job_pages(a):
     if cursor_error:
         sys.exit(f"error: --cursor {a.cursor} cannot be written ({cursor_error}): the next run needs "
                  f"--resume-after with the summary's `last`")
+    if totals["stopped"] == "hold limit reached" and totals["last"] == a.resume_after:
+        # Nothing moved: the same run again would stop at the same place.
+        print(f"error: --max-hold-secs {a.max_hold_secs:g} ran out before any job was done",
+              file=sys.stderr)
+        return 1
     return 1 if totals["stopped"] in STOPPED_FAILURES else 0
 
 
@@ -1401,8 +1418,9 @@ def main(argv=None):
         check_archives(a)
         check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
                           ("--max-hold-secs", a.max_hold_secs)])
-        if a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs:
-            sys.exit("error: --max-hold-secs is 0 or more than --kept-read-secs")
+        if a.delete and a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs:
+            sys.exit(f"error: --max-hold-secs ({a.max_hold_secs:g}) must be 0 or more than "
+                     f"--kept-read-secs ({a.kept_read_secs:g})")
         check_kept_roots(a)
         if a.cursor and a.resume_after:
             sys.exit("error: --cursor and --resume-after both name where to start: give one")
