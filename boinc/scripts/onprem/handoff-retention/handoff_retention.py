@@ -88,7 +88,7 @@ root on the BOINC host, with the kept store mounted there read-only: the files a
       [--dispatch-archive DIR ...] [--min-age-days D] [--max-confirmed-age-hours H]
       [--lock-file FILE ...] [--lock-wait-mins M] [--commit SHA] [--delete]
       [--max-jobs N] [--max-bytes N] [--max-checks N] [--max-examined N]
-      [--kept-read-secs S] [--stall-secs S] [--allow-root-device]
+      [--kept-read-secs S] [--stall-secs S] [--max-hold-secs S] [--allow-root-device]
       [--resume-after PLACE/ID]
 
 Frees `page`, the bridge's copy of a job's scan (about 5 MB), in <root>/jobs/<id>/ and in the
@@ -164,7 +164,12 @@ cannot go between that step's plan and its moves, and no bridge step reads a job
 deleted. Each unlink is journalled before and after, as for prune-bundles. --max-jobs (default
 2000) and --max-bytes (default 200 GB) bound what a run frees, and --max-checks (default 4000)
 bounds the pages it reads, kept or freed, and --max-examined (default 50000) the jobs it looks
-at, whatever came of them, and so the time the locks are held. A run that stops
+at, whatever came of them, and so the time the locks are held. --max-hold-secs (default 240,
+under the 300 s other bridge steps wait for the locks; 0 for no limit) bounds that time itself:
+a --delete run checks before each job, and again before it reads a job's kept copies, that one
+slow read of the kept store (--kept-read-secs) cannot take it past the limit, and otherwise
+stops there as at any other bound (exit 1 if no job was done); past the limit, counted from the
+first lock, the watchdog ends the run. A run that stops
 at a bound gives `last` in its summary; --resume-after with that value goes on past the jobs it
 looked at. --cursor FILE does this without the operator: a run that stops writes `last` there,
 the next run with the same file starts past it, and a run that reaches the end removes the file,
@@ -556,11 +561,19 @@ KEPT_SETS = ("keep", "buffer")
 # The locks `archive_history.py bridge --apply` holds besides <root>/.lock (DEFAULT_BRIDGE_LOCKS).
 DEFAULT_STEP_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lock")
 LOCK_RETRY_SECS = 5
+# Times how long prune-job-pages has held the locks (--max-hold-secs); tests replace it.
+hold_clock = time.monotonic
 NO_PRIMARY = "kept: no confirmed primary"
 # A run that stops for one of these exits 1.
 STOPPED_FAILURES = ("kept store did not answer", "unlink failed")
 LIVE = "live"
 CURSOR = re.compile(r"(live|[0-9]{4})/([0-9a-f]{64})")
+
+
+# What a run reserves under --max-hold-secs besides one kept-store read: ending a reader that
+# did not answer, the summary and the cursor.
+HOLD_SLACK_SECS = 10.0
+CHECKPOINT_SECS = 15.0
 
 
 def cursor_key(place, job):
@@ -570,14 +583,17 @@ MAX_RECORD_BYTES = 4 << 20
 
 
 @contextlib.contextmanager
-def flocked(paths, existing, wait_secs):
+def flocked(paths, existing, wait_secs, hold_limit=0.0, step=""):
     """A non-blocking exclusive flock on every path, tried again until wait_secs have passed.
     A try that finds one held lets go of those it took. The path in `existing` is never
-    created: its absence means it is not the lock its holder uses."""
+    created: its absence means it is not the lock its holder uses. Yields the time.monotonic()
+    at which this try took its first lock: the locks are held from then. With hold_limit, a
+    watchdog started at that first lock ends the run when the locks have been held that long,
+    whatever it is doing (opening the later locks too); a try that lets go stops it."""
     deadline = time.monotonic() + wait_secs
     while True:
         with contextlib.ExitStack() as stack:
-            busy = None
+            busy, taken = None, None
             for path in paths:
                 if path == existing and not os.path.isfile(path):
                     sys.exit(f"error: {path} is missing: its holder would have created it; nothing deleted")
@@ -588,8 +604,14 @@ def flocked(paths, existing, wait_secs):
                     busy = path
                     break
                 stack.callback(fcntl.flock, handle, fcntl.LOCK_UN)
+                if taken is None:
+                    taken = time.monotonic()
+                    if hold_limit:
+                        # Entered after the unlock callback: it stops before the lock goes.
+                        stack.enter_context(watched(hold_limit, step, " while it held the locks",
+                                                    taken + hold_limit))
             if busy is None:
-                yield
+                yield taken
                 return
         if time.monotonic() >= deadline:
             sys.exit(f"error: {busy} is locked: a controller tick or bridge step is running; nothing deleted")
@@ -740,15 +762,20 @@ def unfinished_batch_jobs(archive):
     return jobs
 
 
-def job_dirs(a):
+def job_dirs(a, after=None):
     """(place, job id, its directory, where its dispatch record may be) for the live jobs
     (place `live`), then the archived ones of each batch whose bridge step is complete (place:
-    the batch's number), in an order that --resume-after can name a point in."""
+    the batch's number), in an order that --resume-after can name a point in. With `after` (a
+    cursor_key), the places wholly before it are not listed: a resumed run does not walk them
+    again while it holds the locks."""
     live = os.path.join(a.root, "jobs")
-    for name in sorted(os.listdir(live)):
-        if BUNDLE_ID.fullmatch(name):
-            yield LIVE, name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
+    if after is None or after[0] == "":
+        for name in sorted(os.listdir(live)):
+            if BUNDLE_ID.fullmatch(name):
+                yield LIVE, name, os.path.join(live, name), [os.path.join(a.dispatch_jobs, name, "record.json")]
     for batch in batch_dirs(a.archive):
+        if after is not None and os.path.basename(batch) < after[0]:
+            continue
         if not bridge_finished(batch):
             continue
         jobs = os.path.join(batch, "bridge", "jobs")
@@ -1094,17 +1121,30 @@ def kept_digest(a):
 
 
 # Ends the run (SIGKILL, which also ends a read that a dead network mount holds) when it has
-# not said it is alive for the given time, and ends itself when the run ends. A killed run's
-# locks are released with it.
+# not said it is alive for the given time, or when it has run for the limit (0: none), and
+# ends itself when the run ends. A killed run's locks are released with it.
 WATCHDOG = [sys.executable, "-I", "-c", """
-import os, select, signal, sys
+import os, select, signal, sys, time
 pid, secs, step, held = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
-while select.select([0], [], [], secs)[0]:
+# The limit's end on time.monotonic(), which is the same clock in every process on the host:
+# the run's own start, not this process's.
+end = float(sys.argv[5]) if len(sys.argv) > 5 and float(sys.argv[5]) else None
+why = "did nothing for %g s" % secs
+while True:
+    if end is not None and time.monotonic() >= end:
+        # Every time round: heartbeats that keep coming must not put the limit off.
+        why = "reached its time limit"
+        break
+    wait = secs if end is None else min(secs, max(0.0, end - time.monotonic()))
+    if not select.select([0], [], [], wait)[0]:
+        if end is not None and time.monotonic() >= end:
+            why = "reached its time limit"
+        break
     if not os.read(0, 4096):
         sys.exit(0)
 os.kill(pid, signal.SIGKILL)  # first: a message that cannot be written must not stop this
 try:
-    sys.stderr.write("error: %s did nothing for %g s%s: ended\\n" % (step, secs, held))
+    sys.stderr.write("error: %s %s%s: ended\\n" % (step, why, held))
     sys.stderr.flush()
 except Exception:
     pass
@@ -1113,11 +1153,12 @@ os._exit(1)
 
 
 @contextlib.contextmanager
-def watched(secs, step, held=""):
+def watched(secs, step, held="", until=0.0):
     """Yields the call that tells the watchdog the run is alive. The run reads the hand-off
     root and, for prune-job-pages, the archive while it holds the bridge's locks, and a read
     on a mount that stops answering has no time limit of its own."""
-    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs), step, held], stdin=subprocess.PIPE, close_fds=True)
+    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs), step, held, repr(until)],
+                           stdin=subprocess.PIPE, close_fds=True)
     try:
         yield lambda: os.write(dog.stdin.fileno(), b".")
     finally:
@@ -1141,6 +1182,7 @@ def prune_job_pages(a):
     with contextlib.ExitStack() as stack:
         journal = None
         alive = time.time  # a dry run holds no lock: nothing watches it
+        held_since = None  # when the locks were taken: a dry run holds none
         if a.cursor:
             # A first look, to know whether this run reads live jobs. Read again under the locks.
             a.resume_after = read_cursor(a.cursor, CURSOR)
@@ -1152,7 +1194,14 @@ def prune_job_pages(a):
             if a.cursor or starts_live():
                 with watched(a.stall_secs, "prune-job-pages", " while it listed the archived batches") as listing:
                     archived.listed(listing)
-            stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60))
+            # Past --max-hold-secs from the first lock, flocked's watchdog ends the run, whatever
+            # read it is in: the checks below stop it before then when they can.
+            taken = stack.enter_context(flocked(locks, locks[-1], a.lock_wait_mins * 60,
+                                                a.max_hold_secs, "prune-job-pages"))
+            if taken is None:
+                taken = time.monotonic()
+            # From the first lock: opening the later ones took time under it.
+            held_since = hold_clock() - (time.monotonic() - taken)
             alive = stack.enter_context(watched(a.stall_secs, "prune-job-pages", " while it held the locks"))
             check_archives(a)
             journal = stack.enter_context(open(a.journal, "a"))
@@ -1168,8 +1217,29 @@ def prune_job_pages(a):
         unfinished = unfinished_batch_jobs(a.archive)
         unlinked = {}  # (device, inode) -> names a dry run has counted as removed
         after = cursor_key(*CURSOR.fullmatch(a.resume_after).groups()) if a.resume_after else None
-        for place, job, directory, dispatch_paths in job_dirs(a):
+
+        def over_hold():
+            # True when one slow kept-store read could take the time the locks are held past
+            # --max-hold-secs. A dry run holds no lock.
+            return held_since is not None and bool(a.max_hold_secs) \
+                and hold_clock() - held_since + a.kept_read_secs + HOLD_SLACK_SECS > a.max_hold_secs
+
+        written, checkpoint = a.resume_after, time.monotonic()
+        for place, job, directory, dispatch_paths in job_dirs(a, after):
             alive()
+            if a.delete and a.cursor and totals["last"] != written \
+                    and time.monotonic() - checkpoint >= CHECKPOINT_SECS:
+                # Every job before this one is done: a run the watchdog ends keeps that.
+                # Best effort: the write after the loop decides whether the run reports an error.
+                with contextlib.suppress(OSError):
+                    write_cursor(a.cursor, totals["last"])
+                    written = totals["last"]
+                checkpoint = time.monotonic()
+            # Before the cursor's jobs are skipped too: listing them takes time under the locks.
+            # A resumed run starts with this job.
+            if over_hold():
+                totals["stopped"] = "hold limit reached"
+                break
             if after is not None and cursor_key(place, job) <= after:
                 continue
             # --max-examined counts every job looked at, whatever came of it: each one's records
@@ -1190,6 +1260,11 @@ def prune_job_pages(a):
                         or totals["checked"] >= a.max_checks:
                     # This job's page was not read: a resumed run starts with it.
                     totals["stopped"], totals["last"] = "bound reached", before
+                    break
+                # Again: examine() read this job's records under the locks.
+                if over_hold():
+                    # This job's page was not read: a resumed run starts with it.
+                    totals["stopped"], totals["last"] = "hold limit reached", before
                     break
                 totals["checked"] += 1
                 # Last, and at delete time: the only test that reads the scans.
@@ -1250,6 +1325,11 @@ def prune_job_pages(a):
     if cursor_error:
         sys.exit(f"error: --cursor {a.cursor} cannot be written ({cursor_error}): the next run needs "
                  f"--resume-after with the summary's `last`")
+    if totals["stopped"] == "hold limit reached" and totals["last"] == a.resume_after:
+        # Nothing moved: the same run again would stop at the same place.
+        print(f"error: --max-hold-secs {a.max_hold_secs:g} ran out before any job was done",
+              file=sys.stderr)
+        return 1
     return 1 if totals["stopped"] in STOPPED_FAILURES else 0
 
 
@@ -1356,6 +1436,9 @@ def main(argv=None):
                     help="accept an --archive or --dispatch-archive on the root filesystem")
     pj.add_argument("--stall-secs", type=float, default=300.0,
                     help="with --delete, kill the run when it does not move on to the next job for this long")
+    pj.add_argument("--max-hold-secs", type=float, default=240.0,
+                    help="with --delete, start no job that a slow kept-store read could take past this "
+                         "many seconds of holding the locks (0: no limit)")
     pj.add_argument("--max-examined", type=int, default=50000,
                     help="stop after looking at this many jobs, whatever came of them")
     pj.add_argument("--resume-after", help="go on after this job: the `last` value of a stopped run's summary")
@@ -1383,7 +1466,11 @@ def main(argv=None):
         # Not mounted, a dispatch archive's records would read as absent, and a live record of a
         # later dispatch could stand in for a held or unpublished one archived there.
         check_archives(a)
-        check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins)])
+        check_numbers(a, [("--min-age-days", a.min_age_days), ("--lock-wait-mins", a.lock_wait_mins),
+                          ("--max-hold-secs", a.max_hold_secs)])
+        if a.delete and a.max_hold_secs and not a.max_hold_secs > a.kept_read_secs + HOLD_SLACK_SECS:
+            sys.exit(f"error: --max-hold-secs ({a.max_hold_secs:g}) must be 0 or more than "
+                     f"--kept-read-secs ({a.kept_read_secs:g}) + {HOLD_SLACK_SECS:g}")
         check_kept_roots(a)
         if a.cursor and a.resume_after:
             sys.exit("error: --cursor and --resume-after both name where to start: give one")

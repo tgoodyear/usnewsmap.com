@@ -1,4 +1,5 @@
 """Tests for the hand-off retention step, with no BOINC state."""
+import argparse
 import contextlib
 import hashlib
 import importlib.util
@@ -1077,6 +1078,94 @@ class PruneJobPages(unittest.TestCase):
                 run = subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=full, timeout=60)
             self.assertEqual(run.returncode, -signal.SIGKILL)
 
+    def test_a_run_that_holds_the_locks_past_the_limit_is_killed(self):
+        d = self.p.job(1)
+        fifo = Path(self.tmp.name) / "journal.fifo"
+        os.mkfifo(fifo)  # opening it to append waits for a reader that never comes
+        argv = [sys.executable, "-I", hr.__file__, "prune-job-pages", "--root", str(self.p.root),
+             "--dispatch-jobs", str(self.p.dispatch), "--archive", str(self.p.archive),
+             "--kept-root", str(self.p.kept), "--confirmed", str(self.p.confirmed_path),
+             "--journal", str(fifo), "--lock-file", str(self.p.step_lock), "--lock-wait-mins", "0",
+             "--kept-read-secs", "0.5", "--stall-secs", "50", "--max-hold-secs", "11",
+             "--allow-root-device", "--delete"]
+        self.assertEqual(self.p.run()["pages"], 1)
+        started = time.monotonic()
+        run = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(run.returncode, -signal.SIGKILL)
+        self.assertIn("reached its time limit while it held the locks", run.stderr)
+        self.assertTrue((d / "page").exists())
+        with open(self.p.step_lock, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_a_long_run_saves_its_cursor_as_it_goes(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        seen = []
+        real = hr.write_cursor
+
+        def write_cursor(path, bundle):
+            seen.append(bundle)
+            real(path, bundle)
+
+        with mock.patch.object(hr, "CHECKPOINT_SECS", 0.0), mock.patch.object(hr, "write_cursor", write_cursor):
+            self.p.run("--delete", "--cursor", str(cursor))
+        self.assertEqual(seen, [f"live/{jobs[0].name}", f"live/{jobs[1].name}", None])
+
+    def test_a_checkpoint_that_cannot_be_written_is_not_an_error(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        calls = []
+        real = hr.write_cursor
+
+        def write_cursor(path, bundle):
+            calls.append(bundle)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            real(path, bundle)
+
+        with mock.patch.object(hr, "CHECKPOINT_SECS", 0.0), mock.patch.object(hr, "write_cursor", write_cursor):
+            summary = self.p.run("--delete", "--cursor", str(cursor), "--max-jobs", "2")
+        self.assertEqual((self.p.code, summary["pages"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[1].name}\n")
+
+    def test_the_watchdog_limit_holds_while_the_run_says_it_is_alive(self):
+        started = time.monotonic()
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        # The limit's end, on the clock both processes share.
+        dog = subprocess.Popen(hr.WATCHDOG + [str(sleeper.pid), "5", "test", "", repr(time.monotonic() + 0.5)],
+                               stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        while dog.poll() is None and time.monotonic() - started < 10:
+            with contextlib.suppress(BrokenPipeError):
+                dog.stdin.write(b"." * 100)
+                dog.stdin.flush()
+            time.sleep(0.01)
+        self.assertEqual(sleeper.wait(timeout=10), -signal.SIGKILL)
+        self.assertIn(b"reached its time limit", dog.stderr.read())
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_resumed_run_does_not_list_the_places_before_its_cursor(self):
+        self.p.job(1)
+        for number in ("0001", "0002"):
+            (self.p.batch(number) / "bridge" / "jobs").mkdir(parents=True)
+        listed = []
+        real = os.listdir
+
+        def listdir(path):
+            listed.append(str(path))
+            return real(path)
+
+        a = argparse.Namespace(root=str(self.p.root), archive=str(self.p.archive),
+                               dispatch_jobs=str(self.p.dispatch), dispatch_archive=[])
+        with mock.patch.object(hr.os, "listdir", listdir):
+            list(hr.job_dirs(a, ("0002", "")))
+        self.assertNotIn(os.path.join(str(self.p.root), "jobs"), listed)
+        self.assertEqual([x for x in listed if os.sep + "0001" + os.sep in x], [])
+        with mock.patch.object(hr.os, "listdir", listdir):
+            list(hr.job_dirs(a))
+        self.assertIn(os.path.join(str(self.p.root), "jobs"), listed)
+        self.assertNotEqual([x for x in listed if os.sep + "0001" + os.sep in x], [])
+
     def test_an_archive_on_the_root_filesystem_stops_the_run(self):
         d = self.p.job(1)
         other = Path(self.tmp.name) / "other"
@@ -1412,19 +1501,21 @@ class PruneJobPages(unittest.TestCase):
 
         @contextlib.contextmanager
         def flocked(*args, **kwargs):
-            with real(*args, **kwargs):
+            with real(*args, **kwargs) as taken:
                 order.append("locked")
                 cursor.unlink()  # another run reached the end
-                yield
+                yield taken
 
         @contextlib.contextmanager
-        def watched(secs, step, held=""):
+        def watched(secs, step, held="", limit=0.0):
             order.append(held)
             yield lambda: None
 
         with mock.patch.object(hr, "flocked", flocked), mock.patch.object(hr, "watched", watched):
             summary = self.p.run("--delete", "--cursor", str(cursor))
-        self.assertEqual(order, [" while it listed the archived batches", "locked", " while it held the locks"])
+        # The hold limit's watchdog starts with the first lock, the stall watchdog after them all.
+        self.assertEqual(order, [" while it listed the archived batches", " while it held the locks", "locked",
+                                 " while it held the locks"])
         self.assertEqual(summary["pages"], 1)
 
     def test_a_link_that_leads_nowhere_in_a_batch_stops_the_run(self):
@@ -1463,7 +1554,7 @@ class PruneJobPages(unittest.TestCase):
         beats = {}
 
         @contextlib.contextmanager
-        def watched(secs, step, held=""):
+        def watched(secs, step, held="", limit=0.0):
             yield lambda: beats.update({held: beats.get(held, 0) + 1})
 
         with mock.patch.object(hr, "watched", watched):
@@ -1503,6 +1594,42 @@ class PruneJobPages(unittest.TestCase):
         cursor.write_text("somewhere\n")
         summary = self.p.run("--max-examined", "5", "--cursor", str(cursor))
         self.assertEqual((summary["examined"], summary["stopped"]), (3, None))
+
+    @mock.patch.object(hr, "HOLD_SLACK_SECS", 0.0)
+    def test_a_run_stops_before_a_job_that_could_hold_the_locks_too_long(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+
+        def run(limit):
+            ticks = iter(range(0, 1000, 10))  # held at 0; each later look at the clock is 10 s on
+            with mock.patch.object(hr, "hold_clock", lambda: next(ticks)):
+                return self.p.run("--delete", "--kept-read-secs", "60", "--max-hold-secs", str(limit),
+                                  "--cursor", str(cursor))
+
+        # Job 1 starts at 10 (10 + 60 <= 75) but its records took until 20 (20 + 60 > 75): its
+        # page is not read, nothing moved, and the run fails.
+        summary = run(75)
+        self.assertEqual((self.p.code, summary["checked"], summary["stopped"], summary["last"]),
+                         (1, 0, "hold limit reached", None))
+        self.assertTrue((jobs[0] / "page").exists())
+        # With 85, job 1 goes (70, 80) and job 2 does not start (30 + 60 > 85).
+        summary = run(85)
+        self.assertEqual((self.p.code, summary["pages"], summary["examined"], summary["stopped"]),
+                         (0, 1, 1, "hold limit reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[0].name}\n")
+        self.assertTrue((jobs[1] / "page").exists())
+        # Skipping the cursor's jobs counts too: job 1 is passed at 10, job 2 checked at 20.
+        summary = run(75)
+        self.assertEqual((self.p.code, summary["examined"], summary["stopped"]), (1, 0, "hold limit reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[0].name}\n")
+        # 0 is no limit.
+        summary = self.p.run("--delete", "--max-hold-secs", "0", "--cursor", str(cursor))
+        self.assertEqual((self.p.code, summary["pages"], summary["stopped"]), (0, 2, None))
+        with self.assertRaises(SystemExit):
+            self.p.run("--delete", "--kept-read-secs", "60", "--max-hold-secs", "60")
+        # A dry run holds no lock: the limit is not checked against --kept-read-secs.
+        self.p.run("--kept-read-secs", "250", "--stall-secs", "300")
+        self.assertEqual(self.p.code, 0)
 
     def test_max_examined_counts_every_job_and_resume_after_goes_past_them(self):
         young = [self.p.job(n, age=1) for n in (1, 2)]
