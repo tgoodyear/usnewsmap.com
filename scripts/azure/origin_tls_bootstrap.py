@@ -42,25 +42,33 @@ def az(*args):
     )
 
 
-def provision_vault():
+VAULT_MARK = {"purpose": "production-origin-dns01", "managed-by": "origin_tls_bootstrap.py"}
+
+
+def provision_vault(adopt=False):
     operator = json.loads(az("ad", "signed-in-user", "show", "--query", "id"))
     role_id = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"  # Key Vault Secrets Officer
     management_token = tls.azure_token("https://management.azure.com/")
     vault_url = f"https://management.azure.com{vault_scope()}?api-version=2023-07-01"
     try:
-        tls.request("GET", vault_url, management_token)
+        found = tls.request("GET", vault_url, management_token)
         exists = True
     except RuntimeError as error:
         if not str(error).endswith("HTTP 404"):
             raise
         exists = False
+    if exists and not adopt and any((found.get("tags") or {}).get(k) != v for k, v in VAULT_MARK.items()):
+        raise RuntimeError(
+            f"Key Vault {tls.vault()} exists but was not created by this bootstrap (its tags "
+            "lack the marker); refusing to change its network rules or exempt it from policy. "
+            "Pass --adopt-existing-vault only if it is the dedicated TLS vault")
     template = {
         "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
         "contentVersion": "1.0.0.0",
         "resources": [{
             "type": "Microsoft.KeyVault/vaults", "apiVersion": "2023-07-01",
             "name": tls.vault(), "location": "eastus2",
-            "tags": {"purpose": "production-origin-dns01", "managed-by": "origin_tls_bootstrap.py"},
+            "tags": VAULT_MARK,
             "properties": {
                 "tenantId": "a203c0c8-bd4b-4679-b826-4de746bee5da",
                 "sku": {"family": "A", "name": "standard"},
@@ -106,7 +114,7 @@ def provision_vault():
             "/providers/Microsoft.Authorization/policyAssignments/usnm-audit-data-public-network"
         ),
     }})
-    tls.request("PATCH", vault_url, management_token, {"properties": {
+    tls.request("PATCH", vault_url, management_token, {"tags": VAULT_MARK, "properties": {
         "publicNetworkAccess": "Enabled", "enableRbacAuthorization": True,
         "networkAcls": {"bypass": "None", "defaultAction": "Allow",
                         "ipRules": [], "virtualNetworkRules": []},
@@ -246,11 +254,15 @@ def main(argv=None):
         "--boinc-lan", action="store_true",
         help="Only create the BOINC LAN certificate secrets and their secret-scoped grants",
     )
+    parser.add_argument(
+        "--adopt-existing-vault", action="store_true",
+        help="Treat an existing vault without this bootstrap's tags as the dedicated TLS vault, and tag it",
+    )
     tls.add_vault_flags(parser, operator=True)
     args = parser.parse_args(argv)
     tls.apply_vault_flags(args)
     tls.vault()
-    if not args.boinc_lan:
+    if args.rotate_dns_token or not args.boinc_lan:
         tls.operator_vault()
     if args.rotate_dns_token:
         rotate_dns_token(force=True)
@@ -258,7 +270,7 @@ def main(argv=None):
     if args.boinc_lan:
         bootstrap_boinc_lan()
         return
-    provision_vault()
+    provision_vault(adopt=args.adopt_existing_vault)
     bootstrap_credentials()
     bootstrap_boinc_lan()
 

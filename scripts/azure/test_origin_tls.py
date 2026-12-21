@@ -17,8 +17,8 @@ else:
     import origin_tls as tls
     import origin_tls_bootstrap as bootstrap
 
-_SETTINGS = patch.dict(os.environ, {"USNM_TLS_VAULT": "tls-vault.example.invalid",
-                                    "USNM_OPERATOR_VAULT": "operator-vault.example.invalid"})
+_SETTINGS = patch.dict(os.environ, {"USNM_TLS_VAULT": "tls-vault-test",
+                                    "USNM_OPERATOR_VAULT": "operator-vault-test"})
 
 
 def setUpModule():
@@ -45,13 +45,65 @@ class VaultSettingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "--operator-vault.*USNM_OPERATOR_VAULT"):
                 tls.operator_vault()
 
+    def test_names_outside_the_vault_name_syntax_are_rejected(self):
+        for bad in ("attacker.example/", "a.b", "ab", "x" * 25, "1abc", "abc-", "a--bc",
+                    "abc/def", "abc?x=1", "abc@evil"):
+            with self.subTest(bad=bad), patch.dict(os.environ, {"USNM_TLS_VAULT": bad,
+                                                                "USNM_OPERATOR_VAULT": bad}):
+                with self.assertRaisesRegex(RuntimeError, "not a Key Vault name"):
+                    tls.vault()
+                with self.assertRaisesRegex(RuntimeError, "not a Key Vault name"):
+                    tls.operator_vault()
+        with patch.dict(os.environ, {"USNM_TLS_VAULT": "usnmtlskvprodffapzy"}):
+            self.assertEqual(tls.vault(), "usnmtlskvprodffapzy")
+
+    def test_empty_flag_does_not_fall_back_to_the_environment(self):
+        parser = argparse.ArgumentParser()
+        tls.add_vault_flags(parser, operator=True)
+        with patch.dict(os.environ):
+            tls.apply_vault_flags(parser.parse_args(["--vault", "", "--operator-vault", ""]))
+            with self.assertRaisesRegex(RuntimeError, "USNM_TLS_VAULT"):
+                tls.vault()
+            with self.assertRaisesRegex(RuntimeError, "USNM_OPERATOR_VAULT"):
+                tls.operator_vault()
+
+    def test_rotation_requires_operator_vault_even_with_boinc_lan(self):
+        with patch.dict(os.environ), patch.object(bootstrap, "rotate_dns_token") as rotate:
+            os.environ.pop("USNM_OPERATOR_VAULT")
+            with self.assertRaisesRegex(RuntimeError, "USNM_OPERATOR_VAULT"):
+                bootstrap.main(["--boinc-lan", "--rotate-dns-token"])
+            rotate.assert_not_called()
+
+    def test_existing_vault_without_the_marker_is_refused_unless_adopted(self):
+        with patch.object(bootstrap, "az", return_value=b'"operator"') as azure, \
+                patch.object(tls, "azure_token", return_value="management-token"), \
+                patch.object(tls, "request", return_value={"tags": {"team": "other"}}) as request:
+            with self.assertRaisesRegex(RuntimeError, "--adopt-existing-vault"):
+                bootstrap.provision_vault()
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET"])
+        officer = {"roleDefinitionId": "/x/b86a8fe4-44ce-4948-aee5-eccb2c155cd7"}
+        with patch.object(bootstrap, "az", side_effect=[b'"operator"', json.dumps([officer]).encode()]), \
+                patch.object(tls, "azure_token", return_value="management-token"), \
+                patch.object(tls, "request", return_value={}) as request:
+            bootstrap.provision_vault(adopt=True)
+        patch_call = request.call_args_list[-1]
+        self.assertEqual(patch_call.args[0], "PATCH")
+        self.assertEqual(patch_call.args[3]["tags"], bootstrap.VAULT_MARK)
+
+    def test_main_passes_adopt_flag(self):
+        with patch.object(bootstrap, "provision_vault") as provision, \
+                patch.object(bootstrap, "bootstrap_credentials"), \
+                patch.object(bootstrap, "bootstrap_boinc_lan"):
+            bootstrap.main(["--adopt-existing-vault"])
+        provision.assert_called_once_with(adopt=True)
+
     def test_flag_is_copied_to_the_environment_for_certbot_hooks(self):
         parser = argparse.ArgumentParser()
         tls.add_vault_flags(parser, operator=True)
         with patch.dict(os.environ):
-            tls.apply_vault_flags(parser.parse_args(["--vault", "a", "--operator-vault", "b"]))
-            self.assertEqual((os.environ["USNM_TLS_VAULT"], os.environ["USNM_OPERATOR_VAULT"]), ("a", "b"))
-            self.assertEqual((tls.vault(), tls.operator_vault()), ("a", "b"))
+            tls.apply_vault_flags(parser.parse_args(["--vault", "abc", "--operator-vault", "def"]))
+            self.assertEqual((os.environ["USNM_TLS_VAULT"], os.environ["USNM_OPERATOR_VAULT"]), ("abc", "def"))
+            self.assertEqual((tls.vault(), tls.operator_vault()), ("abc", "def"))
 
     def test_main_fails_before_acting_without_a_vault(self):
         with patch.dict(os.environ), patch.object(sys, "argv", ["origin_tls.py", "renew"]), \
@@ -377,7 +429,7 @@ class OriginTlsTests(unittest.TestCase):
                 b'"operator"', json.dumps([officer]).encode(),
         ]) as azure, \
                 patch.object(tls, "azure_token", return_value="management-token"), \
-                patch.object(tls, "request", return_value={}) as request:
+                patch.object(tls, "request", return_value={"tags": bootstrap.VAULT_MARK}) as request:
             bootstrap.provision_vault()
         self.assertFalse(any(call.args[:3] == ("deployment", "group", "create")
                              for call in azure.call_args_list))

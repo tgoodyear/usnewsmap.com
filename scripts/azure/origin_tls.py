@@ -6,6 +6,7 @@ import base64
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,10 +53,19 @@ API_VERSION = "2025-01-01"
 AZURE_UPLOAD = False
 
 
+# Azure's Key Vault name rule: 3-24 characters, letters, digits and hyphens, starting with a
+# letter, ending with a letter or digit, no two hyphens in a row. Names go into URLs that carry
+# a bearer token, so anything else is refused.
+VAULT_NAME = re.compile(r"(?=.{3,24}$)[A-Za-z](?!.*--)[A-Za-z0-9-]*[A-Za-z0-9]$")
+
+
 def setting(env, flag, what):
     value = os.environ.get(env, "").strip()
     if not value:
         raise RuntimeError(f"{what} is not set: pass {flag} or set {env}")
+    if not VAULT_NAME.fullmatch(value):
+        raise RuntimeError(f"{what} ({env}) is not a Key Vault name: 3-24 letters, digits and "
+                           "hyphens, starting with a letter, with no two hyphens in a row")
     return value
 
 
@@ -78,9 +88,9 @@ def add_vault_flags(parser, operator=False):
 
 def apply_vault_flags(args):
     """Put given flags in the environment, where certbot's hook processes also read them."""
-    if args.vault:
+    if args.vault is not None:
         os.environ[VAULT_ENV] = args.vault
-    if getattr(args, "operator_vault", None):
+    if getattr(args, "operator_vault", None) is not None:
         os.environ[OPERATOR_VAULT_ENV] = args.operator_vault
 
 
