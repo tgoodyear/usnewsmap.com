@@ -299,14 +299,17 @@ async function api(request, env, url) {
     // to a page that says it draws each word with its own language's configuration (?mix=1). A tab opened before that would
     // show an included blind word with the page's own letter guide, so it keeps getting only its own language until reloaded.
     const langs = await queueOf(env, l, mixes(url));
+    // Included languages named in `serve_last` come only after every other open word this visitor could get (README.md, "One
+    // entry per language"), so a set that builds truth never takes answers from a test sharing its volunteers.
+    const last = langs.length > 1 ? await serveLastOf(env, l, langs) : [];
     const row = await env.DB.prepare(
       `SELECT id, lang, body, n FROM tasks t WHERE lang IN (SELECT value FROM json_each(?)) AND settled = 0 AND held = 0
          AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.task_id = t.id AND a.contributor = ?)
          ${paper ? `AND ${PAPER_OF} = ?` : ""}
          ${skip.length ? `AND id NOT IN (${holes})` : ""}
-       ORDER BY n DESC, random() LIMIT 1`,
+       ORDER BY lang IN (SELECT value FROM json_each(?)), n DESC, random() LIMIT 1`,
     )
-      .bind(JSON.stringify(langs), c, ...(paper ? [paper] : []), ...skip)
+      .bind(JSON.stringify(langs), c, ...(paper ? [paper] : []), ...skip, JSON.stringify(last))
       .first();
     const mine = await env.DB.prepare("SELECT COUNT(*) AS k FROM answers WHERE contributor = ?").bind(c).first();
     // `lang` says which language's configuration draws the word: one of an including language's own sets may differ.
@@ -472,6 +475,17 @@ export const includesOf = (config) => {
   let cfg;
   try { cfg = typeof config === "string" ? JSON.parse(config) : config; } catch { return []; }
   return Array.isArray(cfg && cfg.includes) ? [...new Set(cfg.includes.filter((c) => typeof c === "string" && LANG.test(c)))].slice(0, 10) : [];
+};
+// `serve_last` names included languages whose words a page serves only once a visitor has no other open word in its queue: a
+// set that builds truth from the same volunteers as an open test waits behind it. A name not in `includes` is ignored.
+export const serveLastOf = async (env, l, langs) => {
+  const row = await env.DB.prepare("SELECT config FROM languages WHERE code = ?").bind(l).first();
+  return row ? lastOf(row.config).filter((c) => c !== l && langs.includes(c)) : [];
+};
+export const lastOf = (config) => {
+  let cfg;
+  try { cfg = typeof config === "string" ? JSON.parse(config) : config; } catch { return []; }
+  return Array.isArray(cfg && cfg.serve_last) ? [...new Set(cfg.serve_last.filter((c) => typeof c === "string" && LANG.test(c)))].slice(0, 10) : [];
 };
 // The languages a page's queue draws from: the language itself, then those it includes when the page can draw them (`mix`).
 export const mixes = (url) => url.searchParams.get("mix") === "1";

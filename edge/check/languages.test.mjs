@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 
 const dir = new URL("./languages/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "title", "unit"]);
+const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "serve_last", "title", "unit"]);
 // The period typefaces public/style.css bundles for letter keys, and public/app.js accepts in a key (KEY_FONTS there).
 const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English", "Noto Sans Cherokee"];
 const strings = (obj) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === "string" && v);
@@ -69,6 +69,11 @@ for (const file of files) {
       assert.ok(Array.isArray(cfg[key]) && cfg[key].length > 0, `${key} is a list of language codes`);
       for (const c of cfg[key]) assert.match(c, /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/, `${c} is a language code`);
       assert.ok(!cfg[key].includes(code), `${key} doesn't name the language itself`);
+    }
+    // Words served only once nothing else is open (README.md, "One entry per language"): a subset of `includes`.
+    if ("serve_last" in cfg) {
+      assert.ok(Array.isArray(cfg.serve_last) && cfg.serve_last.length > 0, "serve_last is a list of language codes");
+      for (const c of cfg.serve_last) assert.ok((cfg.includes || []).includes(c), `serve_last names ${c}, which includes names`);
     }
     if ("drop_examples" in cfg) assert.equal(typeof cfg.drop_examples, "string");
     // Build options for tools/letter_key.py: the letters of the language's letter key, and the bundled period typeface

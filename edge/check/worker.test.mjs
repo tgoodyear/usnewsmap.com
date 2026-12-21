@@ -1502,6 +1502,34 @@ test("a language that includes others serves their words too, says each word's l
   assert.deepEqual(list.map((r) => [r.code, r.tasks, r.settled, r.part_of]), [["de", 2, 1, undefined], ["de-read", 1, 0, "de"], ["sr", 1, 0, undefined]]);
 });
 
+test("serve_last words come only after every other open word of the page's queue", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { lastOf } = await import("./worker.mjs");
+  assert.deepEqual(lastOf('{"serve_last": ["it-truth", "x y", 3, "it-truth"]}'), ["it-truth"]);
+  assert.deepEqual(lastOf("not json"), []);
+  assert.deepEqual(lastOf({}), []);
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("./schema.sql", import.meta.url), "utf8"));
+  const lang = (code, cfg) => db.prepare("INSERT INTO languages (code, config) VALUES (?, ?)").run(code, JSON.stringify({ name: code, ...cfg }));
+  lang("it", { includes: ["it-truth", "it-other"], serve_last: ["it-truth", "not-included"] });
+  lang("it-truth", {});
+  lang("it-other", {});
+  const task = (id, l, n = 0) => db.prepare("INSERT INTO tasks (id, lang, set_name, body, n) VALUES (?, ?, 's', ?, ?)").run(id, l, JSON.stringify({ page: "sn1/1900-01-01/ed-1/seq-1", label: "P, 1 May 1900, page 1", private: { a_is: "x" } }), n);
+  task("it-truth/s/1", "it-truth", 2); // nearer to settling than any other word, and still last
+  task("it/s/1", "it");
+  task("it-other/s/1", "it-other");
+  const token = await signSession(env.SESSION_KEY, "c1");
+  const get = (path) => worker.fetch(new Request("https://check.usnewsmap.com" + path, { headers: { authorization: "Bearer " + token } }), { ...env, DB: d1(db) }, {});
+  const seen = [];
+  for (const skip of ["", "it/s/1", "it/s/1,it-other/s/1"]) seen.push((await (await get(`/api/next?mix=1&lang=it${skip ? "&skip=" + skip : ""}`)).json()).task?.id);
+  assert.equal(seen[0] === "it/s/1" || seen[0] === "it-other/s/1", true, "an ordinary word first");
+  assert.equal(seen[1], "it-other/s/1");
+  assert.equal(seen[2], "it-truth/s/1", "served once nothing else is open for this visitor");
+  db.prepare("UPDATE tasks SET held = 1 WHERE id IN ('it/s/1', 'it-other/s/1')").run();
+  assert.equal((await (await get("/api/next?mix=1&lang=it")).json()).task.id, "it-truth/s/1", "held words don't keep it back");
+  assert.equal((await (await get("/api/next?lang=it-truth")).json()).task.id, "it-truth/s/1", "its own page serves it as usual");
+});
+
 test("includes are read safely, and a language is folded into one other only", async () => {
   const { includesOf, languageList } = await import("./worker.mjs");
   assert.deepEqual(includesOf('{"includes": ["ab-cd", "x y", 3, "ab-cd"]}'), ["ab-cd"]);
