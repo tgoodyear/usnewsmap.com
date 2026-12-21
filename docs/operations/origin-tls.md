@@ -36,7 +36,8 @@ expires, so change the host's setting in the same rollout.
 If the vault already exists, the bootstrap changes its network rules and policy exemption only
 when it carries the tags this bootstrap sets (`purpose=production-origin-dns01`,
 `managed-by=origin_tls_bootstrap.py`). Otherwise it stops with an error. Pass
-`--adopt-existing-vault` only for a vault that is the dedicated TLS vault, and it is tagged.
+`--adopt-existing-vault` only for a vault that is the dedicated TLS vault but lacks the tags; the
+bootstrap then adds them and keeps its other tags.
 Rotating the DNS token (`--rotate-dns-token`) always needs the operator vault.
 
 ```sh

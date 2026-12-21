@@ -50,6 +50,7 @@ def provision_vault(adopt=False):
     role_id = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"  # Key Vault Secrets Officer
     management_token = tls.azure_token("https://management.azure.com/")
     vault_url = f"https://management.azure.com{vault_scope()}?api-version=2023-07-01"
+    found = {}
     try:
         found = tls.request("GET", vault_url, management_token)
         exists = True
@@ -114,7 +115,9 @@ def provision_vault(adopt=False):
             "/providers/Microsoft.Authorization/policyAssignments/usnm-audit-data-public-network"
         ),
     }})
-    tls.request("PATCH", vault_url, management_token, {"tags": VAULT_MARK, "properties": {
+    # A PATCH replaces the whole tag set: keep the vault's other tags.
+    tags = {**((found or {}).get("tags") or {}), **VAULT_MARK}
+    tls.request("PATCH", vault_url, management_token, {"tags": tags, "properties": {
         "publicNetworkAccess": "Enabled", "enableRbacAuthorization": True,
         "networkAcls": {"bypass": "None", "defaultAction": "Allow",
                         "ipRules": [], "virtualNetworkRules": []},

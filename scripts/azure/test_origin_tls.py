@@ -90,6 +90,17 @@ class VaultSettingTests(unittest.TestCase):
         self.assertEqual(patch_call.args[0], "PATCH")
         self.assertEqual(patch_call.args[3]["tags"], bootstrap.VAULT_MARK)
 
+    def test_extra_existing_tags_survive_the_tag_patch(self):
+        officer = {"roleDefinitionId": "/x/b86a8fe4-44ce-4948-aee5-eccb2c155cd7"}
+        for adopt, existing in ((False, {**bootstrap.VAULT_MARK, "team": "ops"}), (True, {"team": "ops"})):
+            with self.subTest(adopt=adopt), \
+                    patch.object(bootstrap, "az", side_effect=[b'"operator"', json.dumps([officer]).encode()]), \
+                    patch.object(tls, "azure_token", return_value="management-token"), \
+                    patch.object(tls, "request", return_value={"tags": existing}) as request:
+                bootstrap.provision_vault(adopt=adopt)
+            self.assertEqual(request.call_args_list[-1].args[3]["tags"],
+                             {**bootstrap.VAULT_MARK, "team": "ops"})
+
     def test_main_passes_adopt_flag(self):
         with patch.object(bootstrap, "provision_vault") as provision, \
                 patch.object(bootstrap, "bootstrap_credentials"), \
