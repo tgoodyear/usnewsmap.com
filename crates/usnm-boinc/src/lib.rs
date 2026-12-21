@@ -2174,7 +2174,8 @@ mod collect_ledger_tests {
     use usnm_store::{local::LocalStore, StoreError};
 
     /// A store whose listing of the queued rows waits, once armed, until two listings are
-    /// under way together.
+    /// under way together. The gate opens once: later listings (a lookup lists again after
+    /// its reads) don't wait.
     #[derive(Debug)]
     struct Gated {
         inner: LocalStore,
@@ -2196,6 +2197,7 @@ mod collect_ledger_tests {
             let gate = self.gate.lock().unwrap().clone();
             if let (Some(gate), true) = (gate, prefix.ends_with("/queued")) {
                 gate.wait().await;
+                *self.gate.lock().unwrap() = None;
             }
             self.inner.list(prefix).await
         }
