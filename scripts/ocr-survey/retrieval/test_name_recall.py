@@ -24,6 +24,25 @@ class Rules(unittest.TestCase):
         self.assertEqual(nr.name_pairs("and John Brown, Mary Smith left"), [("john", "brown"), ("mary", "smith")])
         self.assertEqual(nr.name_pairs("and Brown. Mary left"), [])
 
+    def test_hyphen_joins_letters_only(self):
+        self.assertEqual(nr.tokens("born 1862-\n1863 in Bos-\nton"), ["born", "1862", "1863", "in", "boston"])
+
+    def test_fold_matches_search_analyzer(self):
+        self.assertEqual(nr.tokens("García Æsop Straße"), ["garcia", "aesop", "strasse"])
+        self.assertEqual(nr.name_terms("met García"), ["garcia"])
+        self.assertEqual(nr.page_counts("met García", "met Garcia")["name"], [1, 1])
+
+    def test_pairs_reject_punctuation_before_second_word(self):
+        self.assertEqual(nr.name_pairs("and John (Brown) left"), [])
+        self.assertEqual(nr.name_pairs('and John "Brown" left'), [])
+
+    def test_interval_skips_empty_draws_and_small_draw_counts_stay_ordered(self):
+        rows = [{"k": [0, 0]}, {"k": [2, 1]}, {"k": [2, 2]}]
+        lo, hi = nr.interval(rows, "k", "s", 20)
+        self.assertLessEqual(lo, hi)
+        self.assertIsNone(nr.interval([{"k": [0, 0]}], "k", "s", 20))
+        self.assertEqual(nr.interval(rows, "k", "s", 1)[0], nr.interval(rows, "k", "s", 1)[1])
+
     def test_years_in_range(self):
         self.assertEqual(nr.years("born 1699, wed 1850 and died 1930 or 1929"), ["1850", "1929"])
 

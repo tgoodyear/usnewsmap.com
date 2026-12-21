@@ -7,12 +7,13 @@ hold the human text of only part of the page (an article); a reading row holds t
   name_recall.py --truth T.jsonl --label-sample 200 --seed 2601 --out sample.tsv
 
 Terms come from the truth only (name_terms, name_pairs, years). A term is found when it occurs anywhere in the reading's
-text for that page, after both go through tokens(): line-end hyphens joined, lower case, split on anything not a letter
-or digit, as the search index splits text. A full name (two adjacent name terms) is found only as two adjacent tokens,
-as a phrase search finds it. Fuzzy: a term is found when a token within one edit occurs.
+text for that page, after both go through tokens(), which match the search analyzer: line-end hyphens joined between
+letters, split on anything not a letter or digit, lower case and ASCII-folded. A full name (two adjacent name terms) is
+found only as two adjacent tokens, as a phrase search finds it. Fuzzy: a term is found when a token within one edit occurs.
 
 Recall is pooled over a page set's terms (found / terms). Intervals: pages resampled with replacement, the 26th and 975th
-of 1,000 sorted draws. Only pages present in both the truth and the reading are scored, and the rest are counted.
+of 1,000 sorted draws (see interval()). Only pages present in both the truth and the reading are scored, and the rest
+are counted.
 """
 import argparse
 import hashlib
@@ -20,6 +21,7 @@ import json
 import random
 import re
 import sys
+import unicodedata
 
 # Capitalised words that are not names: function words, honorifics, months and days (#2586, frozen with the plan).
 STOP = frozenset("""
@@ -34,17 +36,27 @@ Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Monday Tuesday Wednesday Thursd
 END = (".", "!", "?", ":")
 # A period after a title or an initial ("Mr. Smith", "J. Brown") does not end a sentence.
 TITLES = frozenset("Mr Mrs Dr Messrs Rev Hon Gen Col Capt Maj Lieut Sergt Sir Mme Prof Gov Sen Esq St Jr Sr".split())
-HYPHEN = re.compile(r"[-¬‐‑]\s*\n\s*")
+# A line-end hyphen joins two lines only between letters, as production's rejoin_hyphenation does
+# (crates/usnm-core/src/text.rs), so a wrapped "1862-\n1863" stays two years.
+HYPHEN = re.compile(r"(?<=[^\W\d_])[-¬‐‑⸗][ \t]*\n\s*(?=[^\W\d_])")
 WORD = re.compile(r"[^\W_]+")
 EDGE = re.compile(r"^[^\w]+|[^\w]+$")
+# Letters with no decomposition, transliterated as production's fold() does (Lucene's ASCII folding).
+FOLD = str.maketrans({"æ": "ae", "œ": "oe", "ø": "o", "ł": "l", "ß": "ss", "đ": "d", "ð": "d", "þ": "th", "ı": "i"})
 
 
 def joined(text):
     return HYPHEN.sub("", text)
 
 
+def fold(token):
+    """Lower case and ASCII-fold one token, as the search analyzer does: García -> garcia, Æsop -> aesop."""
+    d = unicodedata.normalize("NFKD", token.lower().translate(FOLD))
+    return "".join(c for c in d if not unicodedata.combining(c))
+
+
 def tokens(text):
-    return WORD.findall(joined(text).lower())
+    return [fold(t) for t in WORD.findall(joined(text))]
 
 
 def _raw(text):
@@ -70,7 +82,7 @@ def name_terms(text):
             continue
         core = EDGE.sub("", w)
         if _is_name(core):
-            out.append(core.lower())
+            out.append(fold(core))
     return out
 
 
@@ -79,11 +91,12 @@ def name_pairs(text):
     raw, out = _raw(text), []
     for i in range(1, len(raw) - 1):
         a, b = raw[i], raw[i + 1]
-        if _ends(raw[i - 1]) or EDGE.sub("", a) != a.lstrip("\"'(“‘"):
+        # No punctuation between the two: none after the first word, none before the second.
+        if _ends(raw[i - 1]) or EDGE.sub("", a) != a.lstrip("\"'(“‘") or EDGE.sub("", b) != b.rstrip(".,;:!?\"')”’"):
             continue
         ca, cb = EDGE.sub("", a), EDGE.sub("", b)
         if _is_name(ca) and _is_name(cb):
-            out.append((ca.lower(), cb.lower()))
+            out.append((fold(ca), fold(cb)))
     return out
 
 
@@ -140,15 +153,21 @@ def pooled(rows, key):
 
 
 def interval(rows, key, seed, draws):
+    """Percentile interval over the draws that hold at least one term (a draw with none has no recall, and is left out).
+
+    With n such draws the bounds are the sorted values at ranks floor(0.025 n) + 1 and floor(0.975 n): the 26th and
+    975th of 1,000. None when no draw holds a term."""
     rng, vals = random.Random(seed), []
     for _ in range(draws):
         v = pooled([rows[rng.randrange(len(rows))] for _ in rows], key)
         if v is not None:
             vals.append(v)
-    vals.sort()
-    if len(vals) < draws:
+    if not vals:
         return None
-    return [vals[int(draws * 0.026) - 1], vals[int(draws * 0.975) - 1]]
+    vals.sort()
+    n = len(vals)
+    lo = int(n * 0.025)
+    return [vals[lo], vals[max(int(n * 0.975) - 1, lo)]]
 
 
 def load(path):
@@ -186,6 +205,8 @@ def main(argv=None):
     ap.add_argument("--draws", type=int, default=1000)
     ap.add_argument("--label-sample", type=int, help="write N capitalised words, seeded, to hand-label as name or not")
     a = ap.parse_args(argv)
+    if a.draws < 1:
+        ap.error("--draws must be at least 1")
     truth = load(a.truth)
     if a.label_sample:
         items = [(p, i, t) for p in sorted(truth) for i, t in enumerate(name_terms(truth[p]))]
