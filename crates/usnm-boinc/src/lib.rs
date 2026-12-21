@@ -35,6 +35,7 @@ pub mod bundle;
 pub mod claim;
 pub mod cli;
 pub mod cloud;
+pub mod collect_group;
 pub mod controller_retry;
 pub mod failed_result;
 pub mod gold;
@@ -1490,6 +1491,100 @@ pub(crate) fn checked_result(
     })
 }
 
+/// The ledger one `collect` process's imports read: loaded in full by the first import that
+/// needs it and shared by the rest, so a group of jobs reads and decodes its files once, not
+/// once per job.
+///
+/// Nothing a collect does writes the ledger (an import's outcome is `ocr-sync`'s to write, when
+/// it takes the part), but other producers do: a page can be dead-lettered and queued again
+/// while a group runs, and the copy loaded for the group's first job would still show the old
+/// reservation as the page's latest. So every import brings the shared copy up to date before
+/// it reads its page ([`ledger::Tracked`]): it lists the ledger again and reads only the files
+/// that are new, which is what a full load at that moment would answer, without the load. An
+/// import is then as current as one in a process of its own, which was stale only for as long
+/// as its puts took, and `ocr-sync` checks every part against the ledger again before it
+/// imports it.
+///
+/// The shared copy is locked only to pick the files it has not merged, to merge one file and to
+/// take the page: the listing and the reads run outside the lock, so one slow listing doesn't
+/// hold up the other jobs' lookups, and each file is merged as soon as it is read. Each import
+/// merges every file its own listing found before it takes its page. Two imports at once may
+/// both read a file written while they ran; it is merged once. The first load is made by one
+/// import while the others wait for it, so a group starting several imports at once reads the
+/// whole ledger once, not once per import. Every lookup lists the ledger again after its reads
+/// until a listing finds nothing new, so files written while it read are merged too.
+#[derive(Default)]
+pub struct CollectLedger {
+    loaded: std::sync::Mutex<ledger::Tracked>,
+    /// Whether the first load is done; held while it is made.
+    first: futures::lock::Mutex<bool>,
+}
+
+impl CollectLedger {
+    /// What the ledger says of one page now ([`ledger::Ledger::for_page`]).
+    async fn page(
+        &self,
+        curated: &dyn ObjectStore,
+        doc_id: &str,
+    ) -> anyhow::Result<ledger::Ledger> {
+        let mut first = self.first.lock().await;
+        if !*first {
+            let page = self.refresh_page(curated, doc_id).await?;
+            *first = true;
+            return Ok(page);
+        }
+        drop(first);
+        self.refresh_page(curated, doc_id).await
+    }
+
+    async fn refresh_page(
+        &self,
+        curated: &dyn ObjectStore,
+        doc_id: &str,
+    ) -> anyhow::Result<ledger::Ledger> {
+        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
+        // A listing names the queued files, then the outcomes, before any is read, so a file
+        // written while the new ones are read (a dead letter and its requeue, say) is not in
+        // it. The ledger is listed again until a listing finds nothing new: the page is then
+        // answered from a listing made after every read. A ledger still changing after
+        // `LISTINGS` listings is answered as the last one left it; `ocr-sync` checks each part
+        // against the ledger again before it imports it.
+        const LISTINGS: usize = 5;
+        for _ in 0..LISTINGS {
+            let listed = ledger::list_files(curated).await?;
+            let new = self.tracked().unseen(listed);
+            if new.is_empty() {
+                break;
+            }
+            // Each file is merged as soon as it is read, under a short lock, so the decoded
+            // rows of the whole history are never held at once.
+            for listed in new {
+                let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+                self.tracked().merge(file);
+            }
+        }
+        Ok(self.tracked().ledger.for_page(doc_id))
+    }
+
+    /// The shared copy. A file is marked merged only once its rows are in, and a row merged
+    /// twice changes nothing, so a copy whose lock a panic poisoned is still sound.
+    fn tracked(&self) -> std::sync::MutexGuard<'_, ledger::Tracked> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Where one job's collect spent its time, for the `boinc_collect_timing` log line.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CollectTiming {
+    /// Getting the ledger: the load or, for the shared one, listing it again and reading the
+    /// files that are new, and any wait for another job doing the same.
+    pub ledger: std::time::Duration,
+    /// The two publishing puts (ALTO, then the part), with their retries.
+    pub put: std::time::Duration,
+}
+
 /// Publish a validated result using fixed names. No source scans are deleted.
 pub async fn import(
     root: &Path,
@@ -1499,6 +1594,28 @@ pub async fn import(
     alto_path: &Path,
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
+) -> anyhow::Result<()> {
+    import_with(
+        root,
+        id,
+        [manifest, text_path, alto_path],
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`import`] with the ledger its process shares and the job's timing.
+pub(crate) async fn import_with(
+    root: &Path,
+    id: &str,
+    [manifest, text_path, alto_path]: [&Path; 3],
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
 ) -> anyhow::Result<()> {
     let _lock = Lock::take(root)?;
     let mut record = load(root, id)?;
@@ -1609,7 +1726,9 @@ pub async fn import(
     let part = usnm_overlay::write_part(&[row])?;
     let (alto_name, part_name) = record.paths()?;
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
-    let ledger = ledger::load(curated).await?;
+    let started = std::time::Instant::now();
+    let ledger = ledgers.page(curated, &key.doc_id()).await?;
+    timing.ledger += started.elapsed();
     let expected = record.queued()?;
     ensure!(
         record.reread == expected.column_cut_reread,
@@ -1649,6 +1768,7 @@ pub async fn import(
         titles: BTreeMap::from([(key.lccn.clone(), vec![record.job.message.language.clone()])])
             .into_iter()
             .collect(),
+        // This page's rows only: the part's checks ask only whether this page is outstanding.
         ledger,
     };
     checks::check_part(&parsed, part.clone(), &ctx).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
@@ -1665,8 +1785,14 @@ pub async fn import(
         origin.sealed = true;
         save(root, &record)?;
     }
-    put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
-    put_same(out, &part_name, part, "application/vnd.apache.parquet").await?;
+    let started = std::time::Instant::now();
+    let put = async {
+        put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
+        put_same(out, &part_name, part, "application/vnd.apache.parquet").await
+    }
+    .await;
+    timing.put += started.elapsed();
+    put?;
     record.stage = Stage::Published;
     record.error = None;
     record.terminal = None;
@@ -1900,6 +2026,28 @@ pub async fn collect(
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
 ) -> anyhow::Result<()> {
+    collect_with(
+        root,
+        spool,
+        id,
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`collect`] with the ledger its process shares and the job's timing.
+pub(crate) async fn collect_with(
+    root: &Path,
+    spool: &Path,
+    id: &str,
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
+) -> anyhow::Result<()> {
     let job = load(root, id)?.job;
     let workunit = job.workunit();
     let error_marker = spool.join(format!("{workunit}_error"));
@@ -1958,14 +2106,18 @@ pub async fn collect(
             set_origin(root, id, text.trim().parse().ok(), None)?;
         }
     }
-    import(
+    import_with(
         root,
         id,
-        &spool.join(format!("{workunit}__file_result.json")),
-        &spool.join(format!("{workunit}__file_text.txt")),
-        &spool.join(format!("{workunit}__file_layout.xml")),
+        [
+            &spool.join(format!("{workunit}__file_result.json")),
+            &spool.join(format!("{workunit}__file_text.txt")),
+            &spool.join(format!("{workunit}__file_layout.xml")),
+        ],
         curated,
         out,
+        ledgers,
+        timing,
     )
     .await
 }
@@ -2162,6 +2314,95 @@ mod put_same_tests {
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2, "{status}");
         }
+    }
+}
+
+#[cfg(test)]
+mod collect_ledger_tests {
+    use super::*;
+    use std::sync::Arc;
+    use usnm_store::{local::LocalStore, StoreError};
+
+    /// A store whose listing of the queued rows waits, once armed, until two listings are
+    /// under way together. The gate opens once: later listings (a lookup lists again after
+    /// its reads) don't wait.
+    #[derive(Debug)]
+    struct Gated {
+        inner: LocalStore,
+        gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Gated {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<bool, StoreError> {
+            self.inner.put_new(path, body, ct).await
+        }
+        async fn put(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<(), StoreError> {
+            self.inner.put(path, body, ct).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            let gate = self.gate.lock().unwrap().clone();
+            if let (Some(gate), true) = (gate, prefix.ends_with("/queued")) {
+                gate.wait().await;
+                *self.gate.lock().unwrap() = None;
+            }
+            self.inner.list(prefix).await
+        }
+    }
+
+    fn queued(doc_id: &str, at: DateTime<Utc>) -> ledger::Queued {
+        ledger::Queued {
+            doc_id: doc_id.into(),
+            batch: "batch".into(),
+            batch_version: 1,
+            reason: "ocr_bad".into(),
+            language: "eng".into(),
+            plan: "test".into(),
+            attempt: 1,
+            request_day: None,
+            retry_message_at: None,
+            retry_run: None,
+            queued_at: at,
+            column_cut_reread: None,
+            message_score: None,
+        }
+    }
+
+    /// Two lookups list the ledger at the same time: neither holds the shared copy while it
+    /// lists, and each sees every file written before its own listing.
+    #[tokio::test]
+    async fn lookups_list_the_ledger_without_holding_the_shared_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated {
+            inner: LocalStore::new(dir.path()),
+            gate: std::sync::Mutex::new(None),
+        };
+        let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+        let a = queued("a", t0);
+        ledger::write_queued(&store, std::slice::from_ref(&a), t0, "first")
+            .await
+            .unwrap();
+        let ledgers = CollectLedger::default();
+        let page = ledgers.page(&store, "a").await.unwrap();
+        assert_eq!(page.outstanding("a"), Some(&a));
+        // Written after the first load.
+        let b = queued("b", t0 + chrono::Duration::seconds(1));
+        ledger::write_queued(&store, std::slice::from_ref(&b), t0, "second")
+            .await
+            .unwrap();
+        *store.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        // With the copy held across a listing, the second lookup would wait for the first,
+        // which waits at the gate for the second.
+        let (pa, pb) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a"), ledgers.page(&store, "b"))
+        })
+        .await
+        .expect("the two lookups listed together");
+        assert_eq!(pa.unwrap().outstanding("a"), Some(&a));
+        assert_eq!(pb.unwrap().outstanding("b"), Some(&b));
     }
 }
 

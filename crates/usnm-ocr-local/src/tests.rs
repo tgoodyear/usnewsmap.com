@@ -371,6 +371,212 @@ fn queued(doc_id: &str, batch: &str, reason: &str) -> Queued {
     }
 }
 
+#[test]
+fn a_ledger_for_one_page_answers_outstanding_as_the_whole_ledger_does() {
+    let outcome =
+        |doc_id: &str, outcome: &str, cause: Option<&str>, at: DateTime<Utc>| ledger::Outcome {
+            doc_id: doc_id.into(),
+            outcome: outcome.into(),
+            cause: cause.map(str::to_owned),
+            kind: None,
+            source: "m".into(),
+            at,
+            run: "r".into(),
+            message_sha256: None,
+        };
+    let mut whole = ledger::Ledger::default();
+    let now = Utc::now();
+    for doc_id in ["asked", "imported", "asked-again", "unroutable"] {
+        whole.add_queued(queued(doc_id, BATCH, "ocr_bad"));
+    }
+    whole.add_outcome(outcome("imported", ledger::IMPORTED, None, now));
+    // An outcome older than the page's latest row leaves the row outstanding.
+    whole.add_outcome(outcome(
+        "asked-again",
+        ledger::IMPORTED,
+        None,
+        now - chrono::Duration::hours(2),
+    ));
+    whole.add_outcome(outcome(
+        "unroutable",
+        ledger::DEAD_LETTERED,
+        Some(ledger::UNROUTABLE),
+        now,
+    ));
+    whole.add_outcome(outcome("never-asked", ledger::IMPORTED, None, now));
+    for doc_id in [
+        "asked",
+        "imported",
+        "asked-again",
+        "unroutable",
+        "never-asked",
+        "unknown",
+    ] {
+        let page = whole.for_page(doc_id);
+        assert_eq!(
+            page.outstanding(doc_id),
+            whole.outstanding(doc_id),
+            "{doc_id}"
+        );
+        assert!(
+            page.queued.len() <= 1 && page.outcomes.len() <= 1,
+            "{doc_id}"
+        );
+    }
+    assert!(whole.for_page("asked").outstanding("asked").is_some());
+    assert!(whole.for_page("imported").outstanding("imported").is_none());
+    assert!(whole.for_page("asked").outstanding("imported").is_none());
+    // Whether the page was ever imported goes with it, whatever its latest outcome is.
+    for (doc_id, imported) in [("imported", true), ("asked-again", true), ("asked", false)] {
+        assert_eq!(
+            whole.for_page(doc_id).imported(doc_id),
+            imported,
+            "{doc_id}"
+        );
+        assert_eq!(whole.imported(doc_id), imported, "{doc_id}");
+    }
+}
+
+/// A ledger kept up to date by reading only its new files answers as a fresh load does: a page
+/// dead-lettered and queued again after the first read shows its new reservation, and no file
+/// is read twice.
+#[tokio::test]
+async fn a_refreshed_ledger_reads_only_new_files_and_answers_as_a_fresh_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let curated = Counting {
+        inner: open(dir.path(), "curated"),
+        gets: std::sync::Mutex::new(Vec::new()),
+    };
+    // The ledger keeps microseconds.
+    let t0 = DateTime::from_timestamp_micros(
+        (Utc::now() - chrono::Duration::hours(1)).timestamp_micros(),
+    )
+    .unwrap();
+    let at = |minutes: i64| t0 + chrono::Duration::minutes(minutes);
+    let row = |doc_id: &str, attempt: u32, queued_at: DateTime<Utc>| Queued {
+        attempt,
+        queued_at,
+        ..queued(doc_id, BATCH, "ocr_bad")
+    };
+    let first = [row("requeued", 1, t0), row("untouched", 1, t0)];
+    ledger::write_queued(&curated, &first, t0, "first")
+        .await
+        .unwrap();
+    let mut tracked = ledger::Tracked::default();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), Some(&first[0]));
+    // Nothing new: the files are listed and none is read.
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 0);
+    assert_eq!(curated.gets.lock().unwrap().len(), 1);
+    // The page fails and `ocr-requeue` queues it again: the same batch and reason, no retry
+    // run, a later time and the next attempt.
+    let dead = ledger::Outcome {
+        doc_id: "requeued".into(),
+        outcome: ledger::DEAD_LETTERED.into(),
+        cause: Some("permanent".into()),
+        kind: None,
+        source: "message-1".into(),
+        at: at(1),
+        run: "drain".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(&curated, std::slice::from_ref(&dead), at(1), "drain")
+        .await
+        .unwrap();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), None);
+    let again = row("requeued", 2, at(2));
+    ledger::write_queued(&curated, std::slice::from_ref(&again), at(2), "requeue")
+        .await
+        .unwrap();
+    assert_eq!(tracked.refresh_cached(&curated, None).await.unwrap(), 1);
+    assert_eq!(tracked.ledger.outstanding("requeued"), Some(&again));
+    assert_ne!(tracked.ledger.outstanding("requeued"), Some(&first[0]));
+    assert_eq!(tracked.ledger.outstanding("untouched"), Some(&first[1]));
+    // Each of the three files was read once, and a fresh load agrees on everything.
+    let gets = curated.gets.lock().unwrap().clone();
+    assert_eq!(gets.len(), 3, "{gets:?}");
+    assert_eq!(
+        gets.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+    let fresh = ledger::load_cached(&curated, None).await.unwrap();
+    assert_eq!(fresh.queued, tracked.ledger.queued);
+    assert_eq!(fresh.outcomes, tracked.ledger.outcomes);
+    assert_eq!(fresh.attempts, tracked.ledger.attempts);
+    assert_eq!(fresh.imported_pages, tracked.ledger.imported_pages);
+}
+
+/// Two tasks sharing one ledger list and read without holding it, so both may read a file
+/// written while they ran: it is merged by the first and skipped by the second.
+#[tokio::test]
+async fn a_file_read_by_two_refreshes_is_merged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let curated = open(dir.path(), "curated");
+    let curated = curated.as_ref();
+    let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let first = Queued {
+        queued_at: t0,
+        ..queued("page", BATCH, "ocr_bad")
+    };
+    ledger::write_queued(curated, std::slice::from_ref(&first), t0, "first")
+        .await
+        .unwrap();
+    let mut tracked = ledger::Tracked::default();
+    // Both list before either merges: each finds the file new and reads it.
+    let a = tracked.unseen(ledger::list_files(curated).await.unwrap());
+    let b = tracked.unseen(ledger::list_files(curated).await.unwrap());
+    assert_eq!((a.len(), b.len()), (1, 1));
+    let a = ledger::read_file(curated, a[0].clone(), None)
+        .await
+        .unwrap();
+    let b = ledger::read_file(curated, b[0].clone(), None)
+        .await
+        .unwrap();
+    assert!(tracked.merge(a));
+    assert!(!tracked.merge(b));
+    assert_eq!(tracked.ledger.outstanding("page"), Some(&first));
+    assert!(tracked
+        .unseen(ledger::list_files(curated).await.unwrap())
+        .is_empty());
+    let fresh = ledger::load_cached(curated, None).await.unwrap();
+    assert_eq!(fresh.queued, tracked.ledger.queued);
+    assert_eq!(fresh.attempts, tracked.ledger.attempts);
+}
+
+/// A store that records what was read from it.
+#[derive(Debug)]
+struct Counting {
+    inner: Arc<dyn ObjectStore>,
+    gets: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait]
+impl ObjectStore for Counting {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.gets.lock().unwrap().push(path.to_owned());
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
 impl Fx {
     /// The scan gate as `ocr-sync` reads it: the newest fetched list in `out`.
     async fn gate(&self) -> super::scan_gate::ScanGate {
@@ -3427,6 +3633,89 @@ async fn a_cached_load_fetches_only_new_files_and_matches_a_full_load() {
     assert!(third.outcomes.contains_key("c"));
     let full = ledger::load_cached(&curated, None).await.unwrap();
     assert_eq!(third.outcomes, full.outcomes);
+}
+
+/// Holds every `get` until `n` have started, so that many tasks miss the cache together.
+#[derive(Debug)]
+struct GatedStore {
+    inner: Arc<dyn ObjectStore>,
+    gate: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl ObjectStore for GatedStore {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.gate.wait().await;
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tasks_that_miss_the_cache_together_all_read_the_file() {
+    const TASKS: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), "curated");
+    let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    let outcome = ledger::Outcome {
+        doc_id: "a".into(),
+        outcome: ledger::IMPORTED.into(),
+        cause: None,
+        kind: None,
+        source: "a.parquet".into(),
+        at,
+        run: "one".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(store.as_ref(), &[outcome], at, "one")
+        .await
+        .unwrap();
+    let curated = Arc::new(GatedStore {
+        inner: store,
+        gate: tokio::sync::Barrier::new(TASKS),
+    });
+    let cache = Arc::new(dir.path().join("cache"));
+    std::fs::create_dir(cache.as_ref()).unwrap();
+    let listed = ledger::list_files(curated.as_ref()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..TASKS {
+        let (curated, cache, listed) = (curated.clone(), cache.clone(), listed[0].clone());
+        tasks.spawn(async move {
+            ledger::read_file(curated.as_ref(), listed, Some(cache.as_ref())).await
+        });
+    }
+    while let Some(read) = tasks.join_next().await {
+        read.unwrap().expect("every task reads the file");
+    }
+    let left: Vec<_> = std::fs::read_dir(cache.as_ref())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        left.len(),
+        1,
+        "one cached copy and no partial files: {left:?}"
+    );
 }
 
 // The scan gate: nothing goes on the OCR queues unless its scan is held.

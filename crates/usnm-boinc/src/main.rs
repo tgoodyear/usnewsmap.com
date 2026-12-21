@@ -58,7 +58,8 @@ enum Commands {
     LineStageGhn(job::LineStageGhnArgs),
     /// Reconcile an uncertain submission after checking the server for its workunit name.
     Reconcile(job::ReconcileArgs),
-    /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet.
+    /// Read stock batch_collect_assimilator's spool and publish native ALTO/Parquet: one job
+    /// (--root, --spool, --job), or a group of jobs in one process (--jobs).
     Collect(job::CollectArgs),
     /// Quarantine explicitly pinned contract-invalid canonical outputs; never requeue.
     RejectOutput(job::RejectOutputArgs),

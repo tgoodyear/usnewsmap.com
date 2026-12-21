@@ -329,6 +329,31 @@ pub async fn collect(
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
 ) -> anyhow::Result<Collected> {
+    collect_with(
+        root,
+        spool,
+        id,
+        (trust, host_id),
+        curated,
+        out,
+        &crate::CollectLedger::default(),
+        &mut crate::CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`collect`] with the ledger its process shares and the job's timing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_with(
+    root: &Path,
+    spool: &Path,
+    id: &str,
+    (trust, host_id): (&Trust, Option<u64>),
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &crate::CollectLedger,
+    timing: &mut crate::CollectTiming,
+) -> anyhow::Result<Collected> {
     let record = load(root, id)?;
     let wu = record.job.workunit();
     // A terminal failure has no canonical result (so no host id): let collect mark it failed.
@@ -412,7 +437,7 @@ pub async fn collect(
         }
     }
     crate::set_origin(root, id, host_id, None)?;
-    crate::collect(root, spool, id, curated, out).await?;
+    crate::collect_with(root, spool, id, curated, out, ledgers, timing).await?;
     Ok(Collected::Published)
 }
 

@@ -968,6 +968,313 @@ async fn the_collect_command_exits_10_for_a_recorded_terminal_failure_and_1_othe
     );
 }
 
+/// A group of jobs in one process (`collect --jobs`): each job is collected as it is alone, in
+/// its own dispatch root and with its own status, and the ledger is listed once for all of them
+/// where a process per job listed it every time. A job that fails doesn't stop the rest. The
+/// jobs run on threads of their own: the first two publish together, each waiting in its first
+/// put, with the thread held, for the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
+    use usnm_boinc::collect_group::{collect_group, GroupJob};
+    let fx = Fixture::new("eng").await;
+    fx.cohort(3, 0);
+    let ids = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids.len(), 3);
+    // As the hand-off job lays a group out: a directory for each job, holding its dispatch
+    // root (only that job's journal), its spool and its status.
+    let group = fx.tmp.path().join("group");
+    let mut jobs = Vec::new();
+    let mut lines = Vec::new();
+    for (n, id) in ids
+        .iter()
+        .map(String::as_str)
+        .chain(["no-such-job"])
+        .enumerate()
+    {
+        let dir = group.join(n.to_string());
+        let (root, spool) = (dir.join("dispatch"), dir.join("spool"));
+        std::fs::create_dir_all(root.join("jobs")).unwrap();
+        std::fs::create_dir_all(&spool).unwrap();
+        if n < 3 {
+            let journal = root.join("jobs").join(id);
+            std::fs::create_dir_all(&journal).unwrap();
+            std::fs::copy(
+                fx.options.root.join("jobs").join(id).join("record.json"),
+                journal.join("record.json"),
+            )
+            .unwrap();
+            let workunit = usnm_boinc::load(&root, id).unwrap().job.workunit();
+            if n < 2 {
+                let files = fx.result_in(&root, id);
+                for (source, logical) in [
+                    (&files.0, "result.json"),
+                    (&files.1, "text.txt"),
+                    (&files.2, "layout.xml"),
+                ] {
+                    std::fs::copy(source, spool.join(format!("{workunit}__file_{logical}")))
+                        .unwrap();
+                }
+            } else {
+                std::fs::write(spool.join(format!("{workunit}_no_output_files")), "").unwrap();
+            }
+        }
+        lines.push(format!(
+            r#"{{"job":"{id}","root":"{n}/dispatch","spool":"{n}/spool","status":"{n}/collect.status"}}"#
+        ));
+        jobs.push(GroupJob {
+            job: id.into(),
+            root,
+            spool,
+            trust: None,
+            host_id: None,
+            host_os_name: None,
+            host_p_vendor: None,
+            status: Some(dir.join("collect.status")),
+        });
+    }
+    let status_of =
+        |n: usize| std::fs::read_to_string(group.join(n.to_string()).join("collect.status")).ok();
+    let curated = Arc::new(ObservedStore::new(fx.stores.curated.clone()));
+    let out = Arc::new(MeetingStore::new(fx.stores.out.clone(), 2));
+    // A status left by an earlier run of the same group is not this run's: it is removed
+    // before any job starts, so a process that died would leave none.
+    std::fs::write(group.join("3").join("collect.status"), "0").unwrap();
+    let statuses = collect_group(&jobs, 2, curated.clone(), out.clone())
+        .await
+        .unwrap();
+    assert_eq!(statuses, [0, 0, 10, 1]);
+    assert!(
+        out.met(),
+        "the two publishing jobs did not run at the same time"
+    );
+    for (n, status) in ["0", "0", "10", "1"].into_iter().enumerate() {
+        assert_eq!(status_of(n).as_deref(), Some(status), "job {n}");
+    }
+    // The two published jobs each looked their page up. Each listed the ledger, to see what
+    // was written since the group's load, the first twice (its load, then a listing to see that
+    // nothing was written while it read), and no ledger file was read twice.
+    assert_eq!(curated.count("list:ocr-local/queued"), 3);
+    assert_eq!(curated.count("list:ocr-local/outcomes"), 3);
+    let read = curated.gets("ocr-local/queued/");
+    assert!(!read.is_empty());
+    assert_eq!(
+        read.iter().collect::<std::collections::HashSet<_>>().len(),
+        read.len(),
+        "{read:?}"
+    );
+    assert_eq!(fx.stores.out.list("pages").await.unwrap().len(), 2);
+    for (n, stage) in [Stage::Published, Stage::Published, Stage::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            usnm_boinc::load(&jobs[n].root, &ids[n]).unwrap().stage,
+            stage
+        );
+    }
+    // The command: the file's relative paths are taken from its own directory, each job's
+    // status goes to its file, and the process fails only for a job that ends with neither 0
+    // nor 10. A second collect of the same jobs ends each the same way.
+    let run = |jobs: &[String], extra: &[&str]| {
+        for n in 0..4 {
+            let _ = std::fs::remove_file(group.join(n.to_string()).join("collect.status"));
+        }
+        let file = group.join("jobs.jsonl");
+        std::fs::write(&file, jobs.join("\n") + "\n").unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_usnm-boinc"))
+            .arg("collect")
+            .arg("--jobs")
+            .arg(&file)
+            .args(["--parallel", "2"])
+            .arg("--curated-url")
+            .arg(fx.tmp.path().join("curated"))
+            .arg("--out-url")
+            .arg(fx.tmp.path().join("out"))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let output = run(&lines[..3], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert_eq!(
+        [status_of(0), status_of(1), status_of(2), status_of(3)],
+        [Some("0".into()), Some("0".into()), Some("10".into()), None]
+    );
+    // One timing line a job, with the seconds of the ledger, the puts and the whole collect.
+    for (id, status) in ids.iter().zip(["0", "0", "10"]) {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(&format!("boinc_collect_timing job={id} status={status} ")))
+            .unwrap_or_else(|| panic!("no timing line for {id}: {stderr}"));
+        for field in ["ledger_secs=", "put_secs=", "total_secs="] {
+            assert!(line.contains(field), "{line}");
+        }
+    }
+    let output = run(&lines, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    // The hand-off job's own count for its whole run is "collect failed for N of M jobs", and
+    // the controller looks for exactly one such line in that job's output: this process, one
+    // part of it, words its count differently and names no job as "collect failed for <job>".
+    assert!(
+        stderr.contains("1 of the group's 4 jobs were not collected"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("collect failed for"), "{stderr}");
+    assert_eq!(
+        [status_of(0), status_of(1), status_of(2), status_of(3)],
+        [
+            Some("0".into()),
+            Some("0".into()),
+            Some("10".into()),
+            Some("1".into())
+        ]
+    );
+    // A group is named by its file alone.
+    let output = run(&lines[..1], &["--job", &ids[0]]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(status_of(0), None);
+    // A job named twice is refused before any job starts: no status is written.
+    let output = run(&[lines[0].clone(), lines[1].clone(), lines[0].clone()], &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("more than once"), "{stderr}");
+    assert_eq!([status_of(0), status_of(1)], [None, None]);
+    // A status from an earlier run that the process can't remove stops it before any job.
+    std::fs::create_dir(group.join("0").join("collect.status")).unwrap();
+    let file = group.join("jobs.jsonl");
+    std::fs::write(&file, lines[..2].join("\n") + "\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_usnm-boinc"))
+        .arg("collect")
+        .arg("--jobs")
+        .arg(&file)
+        .arg("--curated-url")
+        .arg(fx.tmp.path().join("curated"))
+        .arg("--out-url")
+        .arg(fx.tmp.path().join("out"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("removing the old status"), "{stderr}");
+    assert_eq!(status_of(1), None);
+}
+
+/// A page dead-lettered and queued again while a group runs: the group's ledger was loaded
+/// before, and the job's reservation is still the latest row in that copy. Each job brings the
+/// shared ledger up to date before it reads its page, so the old job is refused as it would be
+/// in a process of its own, and the files read for the first job are not read again.
+#[tokio::test]
+async fn a_page_requeued_after_the_groups_ledger_load_is_not_published_by_the_old_job() {
+    use usnm_boinc::collect_group::{collect_job, GroupJob};
+    let fx = Fixture::new("eng").await;
+    fx.cohort(3, 0);
+    let ids = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap();
+    let root = &fx.options.root;
+    let jobs: Vec<GroupJob> = ids
+        .iter()
+        .map(|id| {
+            let spool = fx.tmp.path().join("spool").join(id);
+            std::fs::create_dir_all(&spool).unwrap();
+            let workunit = usnm_boinc::load(root, id).unwrap().job.workunit();
+            let files = fx.result(id);
+            for (source, logical) in [
+                (&files.0, "result.json"),
+                (&files.1, "text.txt"),
+                (&files.2, "layout.xml"),
+            ] {
+                std::fs::copy(source, spool.join(format!("{workunit}__file_{logical}"))).unwrap();
+            }
+            GroupJob {
+                job: id.clone(),
+                root: root.clone(),
+                spool,
+                trust: None,
+                host_id: None,
+                host_os_name: None,
+                host_p_vendor: None,
+                status: None,
+            }
+        })
+        .collect();
+    let curated = ObservedStore::new(fx.stores.curated.clone());
+    let out = fx.stores.out.as_ref();
+    let ledgers = usnm_boinc::CollectLedger::default();
+    // The first job loads the group's ledger.
+    collect_job(&jobs[0], &curated, out, &ledgers)
+        .await
+        .unwrap();
+    assert_eq!(out.list("pages").await.unwrap().len(), 1);
+    let loaded = curated.gets("ocr-local/");
+    assert!(!loaded.is_empty());
+    // The second job's page fails on a node and `ocr-requeue` queues it again: the same batch
+    // and reason, no retry run, a later time and the next attempt.
+    let old = usnm_boinc::load(root, &ids[1]).unwrap().queued().unwrap();
+    let now = Utc::now();
+    let dead = ledger::Outcome {
+        doc_id: old.doc_id.clone(),
+        outcome: ledger::DEAD_LETTERED.into(),
+        cause: Some("permanent".into()),
+        kind: None,
+        source: "message-1".into(),
+        at: old.queued_at + chrono::Duration::seconds(1),
+        run: "drain".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(fx.stores.curated.as_ref(), &[dead], now, "drain")
+        .await
+        .unwrap();
+    let again = ledger::Queued {
+        attempt: old.attempt + 1,
+        queued_at: old.queued_at + chrono::Duration::seconds(2),
+        retry_message_at: Some(old.queued_at + chrono::Duration::seconds(2)),
+        ..old.clone()
+    };
+    ledger::write_queued(fx.stores.curated.as_ref(), &[again], now, "requeue")
+        .await
+        .unwrap();
+    let error = collect_job(&jobs[1], &curated, out, &ledgers)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("native reservation is no longer outstanding"),
+        "{error:#}"
+    );
+    assert_eq!(out.list("pages").await.unwrap().len(), 1);
+    assert_ne!(
+        usnm_boinc::load(root, &ids[1]).unwrap().stage,
+        Stage::Published
+    );
+    // A page nothing happened to is still published, from the same shared ledger.
+    collect_job(&jobs[2], &curated, out, &ledgers)
+        .await
+        .unwrap();
+    assert_eq!(out.list("pages").await.unwrap().len(), 2);
+    // The two later jobs read the two new files and nothing they had: no file twice.
+    let read = curated.gets("ocr-local/");
+    assert_eq!(read.len(), loaded.len() + 2, "{read:?}");
+    assert_eq!(
+        read.iter().collect::<std::collections::HashSet<_>>().len(),
+        read.len(),
+        "{read:?}"
+    );
+}
+
 /// The failed result the server read (#1869) goes into the record with the first terminal
 /// proof. With none, the record has neither field, as before; one that can't be read is left
 /// out and the page is marked failed all the same.
@@ -1161,6 +1468,17 @@ impl ObservedStore {
             refuse_sent: AtomicBool::new(false),
         }
     }
+    /// The paths under `prefix` that were read, one for each read.
+    fn gets(&self, prefix: &str) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.strip_prefix("get:"))
+            .filter(|path| path.starts_with(prefix))
+            .map(str::to_owned)
+            .collect()
+    }
     fn count(&self, call: &str) -> usize {
         self.calls
             .lock()
@@ -1170,6 +1488,78 @@ impl ObservedStore {
             .count()
     }
 }
+/// A store whose first `meet` writes each block their thread until all `meet` have arrived,
+/// for at most ten seconds, and record whether any gave up. Jobs polled in turn on one thread
+/// never meet: the first blocks the thread the others need.
+#[derive(Debug)]
+struct MeetingStore {
+    inner: Arc<dyn ObjectStore>,
+    meet: usize,
+    arrived: Mutex<usize>,
+    all_here: std::sync::Condvar,
+    /// One of the first `meet` gave up waiting for the others.
+    missed: AtomicBool,
+}
+impl MeetingStore {
+    fn new(inner: Arc<dyn ObjectStore>, meet: usize) -> Self {
+        Self {
+            inner,
+            meet,
+            arrived: Mutex::new(0),
+            all_here: std::sync::Condvar::new(),
+            missed: AtomicBool::new(false),
+        }
+    }
+    /// Whether the first `meet` writes all arrived together.
+    fn met(&self) -> bool {
+        *self.arrived.lock().unwrap() >= self.meet && !self.missed.load(Ordering::SeqCst)
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for MeetingStore {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        // A task woken by this one (the next job, once this one's ledger load let it go) waits
+        // in this thread's own slot, which no other thread takes: let it run first.
+        tokio::task::yield_now().await;
+        {
+            let mut arrived = self.arrived.lock().unwrap();
+            *arrived += 1;
+            if *arrived <= self.meet {
+                let (_arrived, wait) = self
+                    .all_here
+                    .wait_timeout_while(arrived, std::time::Duration::from_secs(10), |n| {
+                        *n < self.meet
+                    })
+                    .unwrap();
+                if wait.timed_out() {
+                    self.missed.store(true, Ordering::SeqCst);
+                }
+                self.all_here.notify_all();
+            }
+        }
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for ObservedStore {
     async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {

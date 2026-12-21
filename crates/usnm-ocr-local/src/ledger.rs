@@ -600,6 +600,24 @@ impl Ledger {
         }
     }
 
+    /// A ledger of `doc_id`'s latest queued row and latest outcome, and whether the page was
+    /// ever imported: all that [`Ledger::outstanding`] and [`Ledger::imported`] read for that
+    /// page, so it answers the same there. The checks on one page's part take this in place of
+    /// a copy of the whole ledger, which a group of imports shares.
+    pub fn for_page(&self, doc_id: &str) -> Ledger {
+        let mut page = Ledger::default();
+        if self.imported_pages.contains(doc_id) {
+            page.imported_pages.insert(doc_id.to_owned());
+        }
+        if let Some(q) = self.queued.get(doc_id) {
+            page.queued.insert(doc_id.to_owned(), q.clone());
+        }
+        if let Some(o) = self.outcomes.get(doc_id) {
+            page.outcomes.insert(doc_id.to_owned(), o.clone());
+        }
+        page
+    }
+
     /// The plan the page was withdrawn from, while that is its latest state.
     pub fn withdrawn_from(&self, doc_id: &str) -> Option<&str> {
         let q = self.queued.get(doc_id)?;
@@ -680,7 +698,8 @@ impl Ledger {
 }
 
 /// Read the whole ledger. With `USNM_LEDGER_CACHE` set to a directory, its files are kept there
-/// ([`load_cached`]): the BOINC hand-off job sets it, because it loads the ledger once per job.
+/// ([`load_cached`]): the BOINC hand-off job sets it, because it loads the ledger once per job
+/// or per group of collected jobs.
 pub async fn load(curated: &dyn ObjectStore) -> anyhow::Result<Ledger> {
     let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
     load_cached(curated, cache.as_deref()).await
@@ -693,31 +712,141 @@ pub async fn load_cached(
     curated: &dyn ObjectStore,
     cache: Option<&Path>,
 ) -> anyhow::Result<Ledger> {
-    let mut ledger = Ledger::default();
-    for path in curated.list(&format!("{ROOT}/queued")).await? {
-        if !path.ends_with(".parquet") {
-            continue;
+    let mut tracked = Tracked::default();
+    tracked.refresh_cached(curated, cache).await?;
+    Ok(tracked.ledger)
+}
+
+/// A ledger that remembers which files it was read from, so it can be brought up to date
+/// without reading them again. A process that looks pages up over some time (a group of BOINC
+/// collects) keeps one and refreshes it before each lookup.
+///
+/// The ledger's files are create-only and never deleted or rewritten: a later row for a page
+/// (a dead letter, a requeue, an import) is always in a file with a new name. So a refresh
+/// lists the two prefixes again, which is cheap, and reads only the names it has not seen. A
+/// row is merged by its own time, whichever file it comes in, and merging a row twice changes
+/// nothing, so the refreshed ledger answers for every page as a fresh [`load`] at that moment
+/// would. (Two rows of one page with the same time have no order of their own: a load keeps
+/// the one read last. Writers give every row of a page a later time than the page's earlier
+/// rows, see [`Ledger::next_event_time`].)
+#[derive(Debug, Default)]
+pub struct Tracked {
+    pub ledger: Ledger,
+    seen: HashSet<String>,
+}
+
+impl Tracked {
+    /// Lists the ledger and merges the files not yet read. Returns how many there were. The
+    /// first call is the whole load. Uses `USNM_LEDGER_CACHE` as [`load`] does.
+    pub async fn refresh(&mut self, curated: &dyn ObjectStore) -> anyhow::Result<usize> {
+        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
+        self.refresh_cached(curated, cache.as_deref()).await
+    }
+
+    /// [`Tracked::refresh`] with the cache directory of [`load_cached`]. A refresh that fails
+    /// keeps the files it had merged, and the next one reads the rest. It is [`list_files`],
+    /// [`Tracked::unseen`], [`read_file`] and [`Tracked::merge`] in turn.
+    pub async fn refresh_cached(
+        &mut self,
+        curated: &dyn ObjectStore,
+        cache: Option<&Path>,
+    ) -> anyhow::Result<usize> {
+        let mut new = 0;
+        for listed in self.unseen(list_files(curated).await?) {
+            if self.merge(read_file(curated, listed, cache).await?) {
+                new += 1;
+            }
         }
-        let bytes = ledger_file(curated, &path, cache).await?;
+        Ok(new)
+    }
+
+    /// The files of a listing ([`list_files`]) not yet merged. A process that shares one
+    /// `Tracked` between tasks lists and reads ([`read_file`]) without holding it, and holds it
+    /// only to pick the new files and to [`merge`](Tracked::merge) them.
+    pub fn unseen(&self, listed: Vec<Listed>) -> Vec<Listed> {
+        listed
+            .into_iter()
+            .filter(|l| !self.seen.contains(&l.path))
+            .collect()
+    }
+
+    /// Merges a file read with [`read_file`], unless a file of that name was merged already
+    /// (two tasks may both read a file written while they ran). Returns whether it was merged.
+    pub fn merge(&mut self, file: LedgerFile) -> bool {
+        if self.seen.contains(&file.path) {
+            return false;
+        }
+        match file.rows {
+            Rows::Queued { run, rows } => {
+                for q in rows {
+                    self.ledger.add_queued_from_run(q, &run);
+                }
+            }
+            Rows::Outcomes(rows) => {
+                for o in rows {
+                    self.ledger.add_outcome(o);
+                }
+            }
+        }
+        self.seen.insert(file.path);
+        true
+    }
+}
+
+/// One ledger file from a listing: its path, and whether it holds queued rows or outcomes.
+#[derive(Debug, Clone)]
+pub struct Listed {
+    path: String,
+    queued: bool,
+}
+
+/// One ledger file, read and decoded, for [`Tracked::merge`].
+#[derive(Debug)]
+pub struct LedgerFile {
+    path: String,
+    rows: Rows,
+}
+
+#[derive(Debug)]
+enum Rows {
+    Queued { run: String, rows: Vec<Queued> },
+    Outcomes(Vec<Outcome>),
+}
+
+/// Lists the ledger's files: the queued ones, then the outcomes.
+pub async fn list_files(curated: &dyn ObjectStore) -> anyhow::Result<Vec<Listed>> {
+    let mut listed = Vec::new();
+    for (prefix, queued) in [("queued", true), ("outcomes", false)] {
+        for path in curated.list(&format!("{ROOT}/{prefix}")).await? {
+            if path.ends_with(".parquet") {
+                listed.push(Listed { path, queued });
+            }
+        }
+    }
+    Ok(listed)
+}
+
+/// Reads and decodes one listed file, using `cache` as [`load_cached`] does.
+pub async fn read_file(
+    curated: &dyn ObjectStore,
+    listed: Listed,
+    cache: Option<&Path>,
+) -> anyhow::Result<LedgerFile> {
+    let Listed { path, queued } = listed;
+    let bytes = ledger_file(curated, &path, cache).await?;
+    let rows = if queued {
         let run = path
             .rsplit('/')
             .next()
             .and_then(|name| name.strip_suffix(".parquet"))
-            .unwrap_or_default();
-        for q in decode_queued(bytes).with_context(|| format!("reading {path}"))? {
-            ledger.add_queued_from_run(q, run);
-        }
-    }
-    for path in curated.list(&format!("{ROOT}/outcomes")).await? {
-        if !path.ends_with(".parquet") {
-            continue;
-        }
-        let bytes = ledger_file(curated, &path, cache).await?;
-        for o in decode_outcomes(bytes).with_context(|| format!("reading {path}"))? {
-            ledger.add_outcome(o);
-        }
-    }
-    Ok(ledger)
+            .unwrap_or_default()
+            .to_owned();
+        let rows = decode_queued(bytes).with_context(|| format!("reading {path}"))?;
+        Rows::Queued { run, rows }
+    } else {
+        Rows::Outcomes(decode_outcomes(bytes).with_context(|| format!("reading {path}"))?)
+    };
+    Ok(LedgerFile { path, rows })
 }
 
 /// One ledger file's bytes, from `cache` if it holds them. A partly written copy can't be read:
@@ -744,7 +873,11 @@ async fn ledger_file(
         .await?
         .with_context(|| format!("{path} vanished"))?;
     if let Some(local) = local {
-        let partial = local.with_extension(format!("{}.partial", std::process::id()));
+        // One name per write: tasks of one process may cache the same file at once, and a
+        // shared name would be renamed away under the other.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = local.with_extension(format!("{}.{n}.partial", std::process::id()));
         std::fs::write(&partial, &bytes)
             .and_then(|()| std::fs::rename(&partial, &local))
             .with_context(|| format!("caching {path}"))?;
