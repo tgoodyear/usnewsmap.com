@@ -721,14 +721,14 @@ mod tests {
         assert_eq!(s.hits("1890050301.xml"), 1);
         assert_eq!(s.hits(""), 5);
         assert_eq!(s.hits("ed-1/"), 0, "no item JSON");
-        // Paced: one request at a time, the gap apart (less a little for
-        // when the stand-in records each).
+        // Paced, not sent together: the five requests leave 50 ms apart, so
+        // 200 ms from first to last. The stand-in records when each arrives,
+        // and on a busy machine one can arrive late and close the gap to the
+        // next, so only the whole span is tested, at half of what pacing
+        // gives. The pacer's own tests hold the gap itself.
         let t = s.times("");
-        let gaps: Vec<_> = t.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(
-            gaps.iter().all(|g| *g >= Duration::from_millis(40)),
-            "{gaps:?}"
-        );
+        let span = t[t.len() - 1] - t[0];
+        assert!(span >= Duration::from_millis(100), "{t:?}");
     }
 
     #[tokio::test]
