@@ -75,7 +75,8 @@ present` (mark submitted) or `--found absent` (permit submission again).
   and prints its path (`already` on a second run). The next tick collects the
   job as a terminal failure, as for any single-page unit that failed for good,
   and a plan run with `--dead-letter-failed` dead-letters its claim. The page
-  then takes the native route above. Nothing is deleted.
+  then ends in a `permanent` dead letter, which only `ocr-requeue --cause
+  permanent` sends again (a bulk `ocr-enqueue` skips it). Nothing is deleted.
 - Keep `keep/` scans. Do not delete `buffer/` scans from a volunteer claim or task
   completion. The exporter snapshots inputs centrally and never deletes originals.
 - No in-page checkpointing: restart can repeat a page. BOINC resource estimates
