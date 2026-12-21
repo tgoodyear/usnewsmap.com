@@ -327,6 +327,87 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(len(calls), 5)  # one warm round, publish, pull, load, cleanup
         self.assertIn("warm_budget_spent", log.getvalue())
 
+    def skip_run(self, args, warm_dirty, publish_code=0):
+        """One run of a root with --skip-unchanged-secs: the remote commands it sent."""
+        locked = (results.LOCK_ACQUIRED + " 2026-11-12T08:00:00Z\n"
+                  + results.LOCK_RELEASED + " 2026-11-12T08:00:02Z\n")
+        calls = []
+
+        def fake(command, **kwargs):
+            calls.append(command)
+            if command[0] != "ssh":
+                return subprocess.CompletedProcess(command, 0)
+            if "--warm-only" in command[-1]:
+                return subprocess.CompletedProcess(command, 0, stderr=self.progress(False, dirty=warm_dirty))
+            return subprocess.CompletedProcess(command, publish_code, stderr=locked if not publish_code else "")
+
+        with mock.patch.object(results.subprocess, "run", side_effect=fake), \
+                mock.patch.object(results.sys, "stderr", new_callable=io.StringIO) as log:
+            try:
+                got = results.run(args)
+            except subprocess.CalledProcessError as error:
+                got = error
+        return got, calls, log.getvalue()
+
+    def skip_args(self):
+        args = self.warm_args()
+        args.skip_unchanged_secs = 3600
+        args.state_dir = args.lock.parent / "state"
+        return args
+
+    def test_an_idle_root_is_published_once_and_then_takes_no_lock(self):
+        args = self.skip_args()
+        first, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", first)  # no record of a publication yet: it publishes
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+        second, calls, log = self.skip_run(args, warm_dirty=0)
+        self.assertEqual(second, {"campaign": "v1-test", "unchanged": True, "qwen_campaign": None})
+        self.assertEqual(len(calls), 1)  # the warm round only
+        self.assertNotIn("flock", calls[0][-1])
+        self.assertIn("publication_skipped", log)
+
+    def test_new_rows_another_collector_or_an_old_publication_are_published(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        for name, change in (("new rows", lambda: None),
+                             ("collector", lambda: setattr(args, "collector", "/project/ops/other/usnm-boinc")),
+                             ("old", lambda: results.published_path(args).write_text(json.dumps(
+                                 {"at": time.time() - 3601, "inputs": json.loads(
+                                     results.published_path(args).read_text())["inputs"]})))):
+            with self.subTest(name):
+                change()
+                got, calls, _ = self.skip_run(args, warm_dirty=2 if name == "new rows" else 0)
+                self.assertNotIn("unchanged", got)
+                self.assertTrue(any("flock" in c[-1] for c in calls))
+                self.assertTrue(self.skip_run(args, warm_dirty=0)[0]["unchanged"])
+
+    def test_rows_warmed_before_a_deferred_publication_are_published_by_the_next_run(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        deferred, _, _ = self.skip_run(args, warm_dirty=4, publish_code=75)
+        self.assertEqual(deferred.returncode, 75)
+        got, calls, _ = self.skip_run(args, warm_dirty=0)  # nothing new to warm, tables still behind
+        self.assertNotIn("unchanged", got)
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+
+    def test_without_the_flag_every_run_publishes_and_nothing_is_recorded(self):
+        args = self.warm_args()
+        args.state_dir = args.lock.parent / "state"
+        for _ in range(2):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+            self.assertNotIn("unchanged", got)
+            self.assertTrue(any("flock" in c[-1] for c in calls))
+        self.assertFalse(args.state_dir.exists())
+
+    def test_skipping_needs_warming_and_a_bounded_age(self):
+        base = ["--native-campaign", "v1-test", "--engine-image", "sha256:" + "a" * 64, "--ctid", "local"]
+        for extra in (["--skip-unchanged-secs", "600"],
+                      ["--skip-unchanged-secs", "604801", "--warm-without-lock", "--incremental",
+                       "--step-lock-wait-secs", "60"]):
+            with self.subTest(extra=extra), mock.patch.object(results.sys, "stderr", new_callable=io.StringIO), \
+                    self.assertRaises(SystemExit):
+                results.main(base + extra)
+
     def test_warming_runs_while_the_host_lock_is_held_and_publication_defers_instead_of_waiting(self):
         args = self.warm_args()
         calls = []

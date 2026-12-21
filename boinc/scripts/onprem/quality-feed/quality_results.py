@@ -11,10 +11,15 @@ without it, by `quality collect --warm-only` (parts are keyed on the hashes of t
 nothing needs keeping still), and the locked collection then finds them cached: it re-keys the
 units, checks nothing changed and writes the tables, under a compute budget and a hard timeout
 that bound how long the lock is held (#1817).
+
+With --skip-unchanged-secs N as well, a root whose warming computed nothing and whose last
+publication was loaded less than N seconds ago, by the same collector with the same inputs
+named, is not published again: its tables would hold the same rows, so the lock is not taken.
 """
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -159,15 +164,18 @@ def warm_parts(args, collect_args):
     Each round is `quality collect --warm-only`, niced, which computes dirty units for up to
     --warm-round-secs and prints a progress line saying whether any were left. The step lock is
     for the publication that follows. A failed round fails the root, so the lock is never taken
-    for a collection already known to fail."""
+    for a collection already known to fail.
+
+    Returns how many units the rounds computed, or None when the budget ended them with units
+    still to compute."""
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", f"root@{args.server_host}"]
     deadline = time.monotonic() + args.warm_budget_secs
-    rounds = 0
+    rounds = computed = 0
     while True:
         remaining = deadline - time.monotonic()
         if rounds and remaining < 60:
             print(json.dumps({"phase": "warm_budget_spent", "rounds": rounds}), file=sys.stderr, flush=True)
-            return
+            return None
         compute = max(30, int(min(args.warm_round_secs, remaining - 30)))
         # A unit started before the compute budget finishes, so the kill waits well past it.
         kill_after = compute + 300
@@ -193,8 +201,40 @@ def warm_parts(args, collect_args):
         progress = progress_of(result.stderr)
         if progress is None:
             raise RuntimeError("warm round reported no progress; refusing to publish")
+        computed += int(progress.get("dirty") or 0)
         if not progress.get("deferred"):
-            return
+            return computed
+
+
+def published_path(args):
+    return args.state_dir / f"{args.campaign}.published.json"
+
+
+def inputs_digest(collect_args):
+    """Names the collector and every input directory a publication was made from."""
+    return hashlib.sha256(json.dumps(collect_args).encode()).hexdigest()
+
+
+def unchanged_since_publication(args, collect_args):
+    """Whether this root's last loaded publication is recent enough, and was made from the same
+    collector and inputs, to stand for a root whose warming computed nothing."""
+    limit = getattr(args, "skip_unchanged_secs", 0)
+    if not limit:
+        return False
+    try:
+        record = json.loads(published_path(args).read_bytes())
+        age = time.time() - float(record["at"])
+        return record["inputs"] == inputs_digest(collect_args) and 0 <= age < limit
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def record_publication(args, collect_args):
+    path = published_path(args)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staged = path.with_name(path.name + "." + uuid.uuid4().hex)
+    staged.write_text(json.dumps({"at": time.time(), "inputs": inputs_digest(collect_args)}) + "\n")
+    os.replace(staged, path)
 
 
 def run(args):
@@ -232,7 +272,16 @@ def run(args):
         collect_args.extend(["--cache", root + "/collected-parts"])
     if not warm:
         return publish(args, root, collect_args, warm, locked_timeout)
-    warm_parts(args, collect_args)
+    skipping = bool(getattr(args, "skip_unchanged_secs", 0))
+    computed = warm_parts(args, collect_args)
+    if computed == 0 and unchanged_since_publication(args, collect_args):
+        print(json.dumps({"phase": "publication_skipped", "reason": "nothing computed since the last one"}),
+              file=sys.stderr, flush=True)
+        return {"campaign": args.campaign, "unchanged": True, "qwen_campaign": args.qwen_campaign}
+    if skipping and computed != 0:
+        # New rows are cached but not yet in the tables: a publication that then fails or is
+        # deferred must not leave a record saying the tables are current.
+        published_path(args).unlink(missing_ok=True)
     # Warming took no host lock, so the partial loader keeps running while it does. Publishing
     # needs it, and the loader's runs are minutes long with gaps of a couple between them, so wait
     # for a gap rather than lose the warm to a busy tick; still busy after the wait defers the root.
@@ -247,7 +296,10 @@ def run(args):
                     print(json.dumps({"phase": "host_lock_busy", "exit": 75}), file=sys.stderr, flush=True)
                     raise subprocess.CalledProcessError(75, ["host-lock"]) from None
                 time.sleep(1)
-        return publish(args, root, collect_args, warm, locked_timeout)
+        result = publish(args, root, collect_args, warm, locked_timeout)
+        if skipping:
+            record_publication(args, collect_args)
+        return result
 
 
 def publish(args, root, collect_args, warm, locked_timeout):
@@ -407,6 +459,11 @@ def main(argv=None):
     parser.add_argument("--locked-timeout-secs", type=int, default=150,
                         help="with --warm-without-lock: TERM for the collection under the lock, "
                              "and so the longest it holds it (KILL follows 30 s later)")
+    parser.add_argument("--skip-unchanged-secs", type=int, default=0,
+                        help="with --warm-without-lock: a root whose warming computed nothing is not "
+                             "published again for this long after its last loaded publication (kept "
+                             "under --state-dir), so an idle root takes no step lock. 0 (the default) "
+                             "publishes every run; at most 604800")
     parser.add_argument("--collector", default="usnm-boinc",
                         help="native collector executable inside the server (dedicated persistent path in services)")
     parser.add_argument("--server-host", default=os.environ.get("SERVER_HOST") or None,
@@ -420,7 +477,8 @@ def main(argv=None):
     parser.add_argument("--host-lock-wait-secs", type=int, default=300,
                         help="with --warm-without-lock: how long a publication waits for the host lock")
     parser.add_argument("--state-dir", type=Path, default=Path("/var/lib/usnm-quality-feed/native-results"),
-                        help="where each --native-campaign root's run of out-of-time results is counted")
+                        help="where each --native-campaign root's run of out-of-time results is counted, "
+                             "and each root's last publication for --skip-unchanged-secs")
     parser.add_argument("--out-of-time-runs", type=int, default=OUT_OF_TIME_RUNS,
                         help="a root whose warm, locked collection or load is ended by its time limit is "
                              "deferred; this many runs in a row fail the run")
@@ -448,6 +506,8 @@ def main(argv=None):
             or not 10 <= args.locked_compute_secs <= 600 or not 30 <= args.locked_timeout_secs <= 600
             or not 1 <= args.out_of_time_runs <= 100):
         parser.error("invalid warm or locked time bound")
+    if not 0 <= args.skip_unchanged_secs <= 7 * 86400 or (args.skip_unchanged_secs and not args.warm_without_lock):
+        parser.error("--skip-unchanged-secs: 0 to 604800, and only with --warm-without-lock")
     if args.qwen_campaign and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,40}", args.qwen_campaign):
         parser.error("invalid native Qwen campaign")
     if args.qwen_crop_states and not re.fullmatch(r"/[A-Za-z0-9._/-]+", args.qwen_crop_states):
