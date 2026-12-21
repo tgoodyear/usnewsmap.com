@@ -241,9 +241,9 @@ GOLD_HELD_INTERVAL_SECONDS = 60 * 60
 GOLD_STEPS = ("gold-onboard", "gold-promote")
 GOLD_SKIPPED_AT_CAP = "skipped: global safety cap"
 QUEUES = ("ocr-bulk", "ocr-priority")
-PAGE_KEY = re.compile(r"[A-Za-z0-9_-]+/\d{4}-\d{2}-\d{2}/ed-\d+/seq-\d+")
+PAGE_KEY = re.compile(r"[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/ed-[0-9]+/seq-[0-9]+")
 # The ed and seq of a page key as it is written: no leading zero (#2122).
-CANONICAL_ED_SEQ = re.compile(r"/ed-(?:0|[1-9]\d*)/seq-(?:0|[1-9]\d*)$")
+CANONICAL_ED_SEQ = re.compile(r"/ed-(?:0|[1-9][0-9]*)/seq-(?:0|[1-9][0-9]*)$")
 
 
 def _nonneg_int(value, maximum=MAX_GLOBAL_PENDING, message="invalid integer counter"):

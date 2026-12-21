@@ -387,6 +387,8 @@ Reason codes: `name`, `part_too_large`, `part_unreadable`, `rows`, `issue_mismat
 pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-sync -- --report
 ```
 
+Like a release, the report drops the rows the database's holds drop, so it needs the quality database (`USNM_QUALITY_DSN_FILE`) and stops without it. To estimate without the holds, add `--no-db-holds`.
+
 **Alerts** (with alert emails). `USNM_OCR_SYNC_ALERTS` (on in prod with `USNM_OCR_SYNC_ONPREM`; #1139) deploys three log alerts on the environment's workspace from the run's Application Insights metrics (`infra/modules/ocr-sync-alerts.bicep`), so the batch container needs no agent. Each costs $0.50 a month, and each email's `Detail` gives the relevant time or day:
 
 - `usnm-ocrs-failed-alert-<env>` (severity 2, every 15 min): `ingest.command_failures` for `ocr-sync` in 30 minutes; the error is in the journal. Needs `usnm-ingest` from #1139 or later (`batch-ct-ingest.sh --install`); the other two work with any release.

@@ -7949,6 +7949,8 @@ class QueueTransportTests(unittest.TestCase):
                 ({**cut, **listed("ed0.txt", b"sn1/1890-05-03/ed-0/seq-1\n")}, "page keys the export reads"),
                 ({**cut, **listed("seq0.txt", b"sn1/1890-05-03/ed-1/seq-0\n")}, "page keys the export reads"),
                 ({**cut, **listed("big.txt", b"sn1/1890-05-03/ed-1/seq-65536\n")}, "page keys the export reads"),
+                ({**cut, **listed("arabic.txt", "sn1/1890-05-03/ed-1/seq-1\u0662\n".encode())}, "one page key a line"),
+                ({**cut, **listed("year.txt", "sn1/189\u0660-05-03/ed-1/seq-1\n".encode())}, "one page key a line"),
                 ({**cut, **listed("empty.txt", b"")}, "is empty")):
             with self.subTest(error=error):
                 with self.assertRaisesRegex(ValueError, error):

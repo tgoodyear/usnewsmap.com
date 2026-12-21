@@ -1908,6 +1908,7 @@ async fn real_loc_batches_seed_enqueue_and_sync_with_original_case() {
                 dry_run: false,
             },
             &fx.gate().await,
+            None,
         )
         .await
         .unwrap();
@@ -2078,6 +2079,7 @@ async fn bulk_enqueue_leaves_a_permanent_failure_alone() {
         &fx.queue,
         &opts,
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap();
@@ -2096,6 +2098,7 @@ async fn bulk_enqueue_leaves_a_permanent_failure_alone() {
             ..opts.clone()
         },
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap();
@@ -2126,6 +2129,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         &fx.queue,
         &opts,
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap();
@@ -2156,6 +2160,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
         &fx.queue,
         &opts,
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap();
@@ -2172,6 +2177,7 @@ async fn enqueue_finds_the_page_and_writes_the_ledger_first() {
             ..opts.clone()
         },
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap();
@@ -3471,6 +3477,7 @@ async fn ask_for(fx: &Fx, seqs: &[u16], dry_run: bool) -> enqueue::QueueReport {
             dry_run,
         },
         &fx.gate().await,
+        None,
     )
     .await
     .unwrap()
@@ -4321,7 +4328,22 @@ async fn a_dead_lettered_re_read_is_requeued_marked_only_with_its_scan_held() {
     let again = l.outstanding(&doc).unwrap();
     assert_eq!(again.plan, "requeue");
     assert_eq!(again.column_cut_reread.as_deref(), Some(list.as_str()));
-    assert_eq!(take_all(&fx, BULK).await, vec![key(5)]);
+    // The row records the score the requeued message carries, so the
+    // message rebuilt from it is the one sent.
+    assert_eq!(again.message_score, Some(0.6));
+    let sent = fx
+        .queue
+        .receive(BULK, Duration::from_secs(1800))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.marked_message().unwrap().encode(), sent.text);
+    assert!(fx
+        .queue
+        .receive(BULK, Duration::from_secs(1800))
+        .await
+        .unwrap()
+        .is_none());
 }
 
 /// #2122: `--column-cut-reread` writes the list's sha256 on each ledger row,
@@ -4352,6 +4374,7 @@ async fn a_column_cut_re_read_is_reserved_with_its_list() {
                 &fx.queue,
                 &opts,
                 &gate,
+                None,
             )
             .await
         }
@@ -4507,6 +4530,7 @@ async fn recovery_replays_a_marked_retry_and_skips_a_deliberate_one() {
                 &fx.queue,
                 &opts,
                 &fx.gate().await,
+                None,
             )
             .await
             .unwrap()
@@ -4587,4 +4611,106 @@ async fn recovery_replays_a_marked_retry_and_skips_a_deliberate_one() {
     assert_eq!(r.queued, 0, "{r:?}");
     assert_eq!(r.skipped.get("deliberate_retry"), Some(&1), "{r:?}");
     assert!(texts().await.is_empty());
+}
+
+/// #2122: an old whole-page attempt still outstanding gives way to a
+/// column-cut re-read only when the controller's held-pages lists hold that
+/// attempt's own message; another message of the page on a list, or no
+/// lists, leaves it `outstanding`.
+#[tokio::test]
+async fn a_held_whole_page_attempt_gives_way_to_its_re_read() {
+    let fx = fixture(true).await;
+    let doc = key(4).doc_id();
+    let list = "c".repeat(64);
+    let old = Queued {
+        retry_message_at: Some(Utc::now() - chrono::Duration::hours(1)),
+        ..queued(&doc, BATCH, "bulk")
+    };
+    fx.ask(std::slice::from_ref(&old)).await;
+    let opts = EnqueueOptions {
+        pages: vec![doc.clone()],
+        reason: Reason::Bulk,
+        plan: "colcut-reread".into(),
+        batch: None,
+        include_outstanding: false,
+        column_cut_reread: Some(list.clone()),
+        dry_run: true,
+    };
+    let held = |sha: String| {
+        let fx = &fx;
+        let doc = doc.clone();
+        async move {
+            let handoff = open(fx._dir.path(), "handoff");
+            let body = serde_json::json!({"schema_version": 1, "pages": {doc: [sha]}});
+            handoff
+                .put(
+                    &format!(
+                        "{}queue-feed-13.0000.json",
+                        crate::held_pages::HELD_PAGES_PREFIX
+                    ),
+                    serde_json::to_vec(&body).unwrap(),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+            handoff
+        }
+    };
+    let run = |opts: EnqueueOptions, handoff: Option<Arc<dyn ObjectStore>>| {
+        let fx = &fx;
+        async move {
+            enqueue::enqueue(
+                &fx.state,
+                fx.stores.curated.as_ref(),
+                fx.stores.reference.as_ref(),
+                &fx.queue,
+                &opts,
+                &fx.gate().await,
+                handoff.as_deref(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let r = run(opts.clone(), None).await;
+    assert_eq!(
+        (r.queued, r.skipped.get("outstanding")),
+        (0, Some(&1)),
+        "{r:?}"
+    );
+    let other = held(usnm_ocr_contract::boinc::sha256(b"another message")).await;
+    let r = run(opts.clone(), Some(other)).await;
+    assert_eq!(
+        (r.queued, r.skipped.get("outstanding")),
+        (0, Some(&1)),
+        "{r:?}"
+    );
+    let own = old.message_with_score(None).unwrap();
+    let own = held(usnm_ocr_contract::boinc::sha256(own.encode().as_bytes())).await;
+    // Plain enqueue (no mark) still never replaces the outstanding row.
+    let r = run(
+        EnqueueOptions {
+            column_cut_reread: None,
+            ..opts.clone()
+        },
+        Some(Arc::clone(&own)),
+    )
+    .await;
+    assert_eq!(
+        (r.queued, r.skipped.get("outstanding")),
+        (0, Some(&1)),
+        "{r:?}"
+    );
+    let r = run(
+        EnqueueOptions {
+            dry_run: false,
+            ..opts.clone()
+        },
+        Some(own),
+    )
+    .await;
+    assert_eq!((r.queued, r.replaced_held), (1, 1), "{r:?}");
+    let l = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    let reserved = l.outstanding(&doc).unwrap();
+    assert_eq!(reserved.column_cut_reread.as_deref(), Some(list.as_str()));
 }

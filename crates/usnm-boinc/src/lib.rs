@@ -2164,3 +2164,38 @@ mod put_same_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ledger_row_score_tests {
+    /// A marked row's score must come back bit for bit from a claim or a
+    /// journal (#2122): adoption compares it exactly. 0.23529411764705882 is
+    /// the value that once read one ulp off without `float_roundtrip`.
+    #[test]
+    fn a_message_score_round_trips_exactly() {
+        for score in [0.23529411764705882_f64, 0.1, 1.0 / 3.0, 0.9999999999999999] {
+            let row = super::LedgerRow {
+                batch_version: 1,
+                reason: "bulk".into(),
+                language: "eng".into(),
+                plan: "colcut-reread".into(),
+                attempt: 1,
+                request_day: None,
+                queued_at: "2026-12-20T00:00:00.000000Z".into(),
+                retry_message_at: Some("2026-12-20T00:00:00.000000Z".into()),
+                retry_run: None,
+                column_cut_reread: Some("c".repeat(64)),
+                message_score: Some(score),
+            };
+            let text = serde_json::to_string(&row).unwrap();
+            let back: super::LedgerRow = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back.message_score.map(f64::to_bits),
+                Some(score.to_bits()),
+                "{text}"
+            );
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let back: super::LedgerRow = serde_json::from_value(value).unwrap();
+            assert_eq!(back.message_score.map(f64::to_bits), Some(score.to_bits()));
+        }
+    }
+}

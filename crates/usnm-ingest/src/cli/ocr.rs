@@ -392,6 +392,13 @@ pub(crate) struct OcrEnqueueArgs {
     /// one's original message is sent again, with no new ledger row.
     #[arg(long)]
     column_cut_reread: Option<String>,
+    /// The BOINC controller's hand-off state, read only with
+    /// `--column-cut-reread` for its held-pages lists: a page whose old
+    /// whole-page attempt is still outstanding is re-read only when the
+    /// lists hold that attempt's own message. Unset: such a page is skipped
+    /// as `outstanding`.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: Option<String>,
     /// The exchange account's `ocr-out`, for the scan gate: only pages on
     /// the newest fetched list there (`fetched/<manifest>/`) are sent; the
     /// rest get their ledger rows and wait under `ocr-local/awaiting/` for
@@ -864,6 +871,7 @@ pub(crate) async fn ocr_enqueue_command(
         batch,
         include_outstanding,
         column_cut_reread,
+        handoff_url,
         out_url,
         manifest,
         fetched_list,
@@ -879,6 +887,7 @@ pub(crate) async fn ocr_enqueue_command(
         dry_run: *dry_run,
     };
     let gate = scan_gate(&state, out_url, manifest, fetched_list).await?;
+    let handoff = handoff_url.as_deref().map(usnm_store::open).transpose()?;
     usnm_ocr_local::enqueue::enqueue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
@@ -886,6 +895,7 @@ pub(crate) async fn ocr_enqueue_command(
         &usnm_store::queue::open(queue_url)?,
         &opts,
         &gate,
+        handoff.as_deref(),
     )
     .await
     .map(|_| None)

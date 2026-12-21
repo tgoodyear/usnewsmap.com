@@ -76,8 +76,17 @@ impl Queued {
     /// rebuilt from the row: the page, batch, language, reason, score and
     /// `retry_message_at`. None for an unmarked row, or one without the time.
     pub fn marked_message(&self) -> Option<usnm_ocr_contract::message::OcrMessage> {
-        use usnm_ocr_contract::message::{OcrMessage, Reason};
         self.column_cut_reread.as_ref()?;
+        self.message_with_score(self.message_score)
+    }
+
+    /// The row's message with this score: the page, batch, language, reason
+    /// and `retry_message_at`. None without the time or for another reason.
+    pub fn message_with_score(
+        &self,
+        score: Option<f64>,
+    ) -> Option<usnm_ocr_contract::message::OcrMessage> {
+        use usnm_ocr_contract::message::{OcrMessage, Reason};
         let reason = match self.reason.as_str() {
             "bulk" => Reason::Bulk,
             "user" => Reason::User,
@@ -91,7 +100,7 @@ impl Queued {
             batch: self.batch.clone(),
             language: self.language.clone(),
             reason,
-            score: self.message_score,
+            score,
             queued_at: self
                 .retry_message_at?
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),

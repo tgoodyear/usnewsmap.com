@@ -92,6 +92,7 @@ mod cache_tests {
                 ..QueuePolicy::default()
             },
             &ScanGate::Unavailable(String::new()),
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -255,7 +256,15 @@ mod cache_tests {
             ]
         }));
         let paused = enqueue_with_policy(
-            &state, &store, &store, &queue, &options, None, policy, &gate,
+            &state,
+            &store,
+            &store,
+            &queue,
+            &options,
+            None,
+            policy,
+            &gate,
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -285,6 +294,7 @@ mod cache_tests {
                 ..policy
             },
             &gate,
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -346,6 +356,29 @@ pub struct QueueReport {
     pub skipped: BTreeMap<String, usize>,
     pub ledger: Option<String>,
     pub paused: bool,
+    /// Column-cut re-reads reserved over an old whole-page attempt whose own
+    /// message the controller's held-pages lists hold ([`held_attempt_settled`]).
+    pub replaced_held: usize,
+}
+
+/// Whether the controller's held-pages lists hold the old whole-page attempt
+/// `old`'s own message (#2122): the message rebuilt from its row with the
+/// page's score now, with no score, or with that score one float ulp up or
+/// down (the export's rounding, see the held-pages list docs). An attempt
+/// still pending, in flight or failed is never on a list, and an older
+/// message of the page on a list settles only that read, so such a row stays
+/// `outstanding`.
+fn held_attempt_settled(old: &Queued, score: Option<f64>, settled: &crate::seed::Settled) -> bool {
+    let mut scores = vec![None];
+    if let Some(s) = score {
+        scores.extend([Some(s), Some(s.next_up()), Some(s.next_down())]);
+    }
+    scores.into_iter().any(|s| {
+        old.message_with_score(s).is_some_and(|m| {
+            let sha = usnm_ocr_contract::boinc::sha256(m.encode().as_bytes());
+            settled.holds_message(&old.doc_id, &sha)
+        })
+    })
 }
 
 pub(super) struct SendContext<'a> {
@@ -720,13 +753,31 @@ pub async fn enqueue(
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
     gate: &ScanGate,
+    handoff: Option<&dyn ObjectStore>,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
+    // The controller's held-pages lists, read only for a column-cut re-read:
+    // an old whole-page attempt they hold is settled ([`held_attempt_settled`]).
+    let settled = match opts.column_cut_reread {
+        Some(_) => crate::seed::Settled::load(handoff).await,
+        None => crate::seed::Settled::Off,
+    };
+    let result = enqueue_locked(
+        state,
+        curated,
+        reference,
+        queue,
+        opts,
+        lease.as_ref(),
+        gate,
+        &settled,
+    )
+    .await;
     release(state, &owner, lease, result).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_locked(
     state: &State,
     curated: &dyn ObjectStore,
@@ -735,6 +786,7 @@ async fn enqueue_locked(
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
     gate: &ScanGate,
+    settled: &crate::seed::Settled,
 ) -> anyhow::Result<QueueReport> {
     enqueue_with_policy(
         state,
@@ -745,6 +797,7 @@ async fn enqueue_locked(
         lease,
         QueuePolicy::default(),
         gate,
+        settled,
     )
     .await
 }
@@ -795,6 +848,7 @@ pub(super) async fn enqueue_hit_requests(
             deadline: requests.deadline,
         },
         gate,
+        &crate::seed::Settled::Off,
     )
     .await
 }
@@ -809,6 +863,7 @@ async fn enqueue_with_policy(
     lease: Option<&Lease>,
     policy: QueuePolicy,
     gate: &ScanGate,
+    settled: &crate::seed::Settled,
 ) -> anyhow::Result<QueueReport> {
     if opts.pages.len() > MAX_PAGES {
         bail!(
@@ -905,6 +960,7 @@ async fn enqueue_with_policy(
             skip_page(&mut report, "charged_request_day", doc_id, true);
             continue;
         }
+        let mut held_old: Option<Queued> = None;
         // With `--column-cut-reread`, `--include-outstanding` only recovers
         // that list's own outstanding reservations, under the same plan.
         // Without it, an outstanding re-read is never replaced, since a new
@@ -920,6 +976,18 @@ async fn enqueue_with_policy(
                 continue;
             }
             None => None,
+            // An old whole-page attempt the controller holds (published, or
+            // kept under a held scope) may give way to the re-read, but only
+            // once its own message is confirmed held, below.
+            Some(q)
+                if opts.column_cut_reread.is_some()
+                    && !opts.include_outstanding
+                    && q.column_cut_reread.is_none()
+                    && settled.has(doc_id) =>
+            {
+                held_old = Some(q.clone());
+                None
+            }
             Some(_) if !opts.include_outstanding => {
                 skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
                 continue;
@@ -1038,6 +1106,13 @@ async fn enqueue_with_policy(
                 .next_message_time(doc_id, message_queued_at)?
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         };
+        if let Some(old) = &held_old {
+            if !held_attempt_settled(old, msg.score, settled) {
+                skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
+                continue;
+            }
+            report.replaced_held += 1;
+        }
         if let Some(q) = reserved {
             // The reservation's own message goes out again, unchanged: the
             // page must still be found where it was reserved, and the
@@ -1460,7 +1535,7 @@ async fn requeue_locked(
                 ),
                 retry_run: None,
                 column_cut_reread,
-                message_score: None,
+                message_score: msg.score,
             },
             msg,
         ));
