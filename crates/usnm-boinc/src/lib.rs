@@ -1381,8 +1381,8 @@ pub(crate) fn checked_result(
 /// merges every file its own listing found before it takes its page. Two imports at once may
 /// both read a file written while they ran; it is merged once. The first load is made by one
 /// import while the others wait for it, so a group starting several imports at once reads the
-/// whole ledger once, not once per import; it then refreshes once more, for files written while
-/// it read.
+/// whole ledger once, not once per import. Every lookup lists the ledger again after its reads
+/// until a listing finds nothing new, so files written while it read are merged too.
 #[derive(Default)]
 pub struct CollectLedger {
     loaded: std::sync::Mutex<ledger::Tracked>,
@@ -1399,10 +1399,6 @@ impl CollectLedger {
     ) -> anyhow::Result<ledger::Ledger> {
         let mut first = self.first.lock().await;
         if !*first {
-            // The first load lists everything before it reads, and the reads take a while: a
-            // file written meanwhile (a dead letter, say) is picked up by a second, short
-            // refresh before any page is answered.
-            self.refresh_page(curated, doc_id).await?;
             let page = self.refresh_page(curated, doc_id).await?;
             *first = true;
             return Ok(page);
@@ -1417,13 +1413,25 @@ impl CollectLedger {
         doc_id: &str,
     ) -> anyhow::Result<ledger::Ledger> {
         let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
-        let listed = ledger::list_files(curated).await?;
-        let new = self.tracked().unseen(listed);
-        // Each file is merged as soon as it is read, under a short lock, so the decoded rows of
-        // the whole history are never held at once.
-        for listed in new {
-            let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
-            self.tracked().merge(file);
+        // A listing names the queued files, then the outcomes, before any is read, so a file
+        // written while the new ones are read (a dead letter and its requeue, say) is not in
+        // it. The ledger is listed again until a listing finds nothing new: the page is then
+        // answered from a listing made after every read. A ledger still changing after
+        // `LISTINGS` listings is answered as the last one left it; `ocr-sync` checks each part
+        // against the ledger again before it imports it.
+        const LISTINGS: usize = 5;
+        for _ in 0..LISTINGS {
+            let listed = ledger::list_files(curated).await?;
+            let new = self.tracked().unseen(listed);
+            if new.is_empty() {
+                break;
+            }
+            // Each file is merged as soon as it is read, under a short lock, so the decoded
+            // rows of the whole history are never held at once.
+            for listed in new {
+                let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+                self.tracked().merge(file);
+            }
         }
         Ok(self.tracked().ledger.for_page(doc_id))
     }

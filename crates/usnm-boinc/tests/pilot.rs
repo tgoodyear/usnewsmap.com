@@ -952,8 +952,8 @@ async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
         assert_eq!(status_of(n).as_deref(), Some(status), "job {n}");
     }
     // The two published jobs each looked their page up. Each listed the ledger, to see what
-    // was written since the group's load, the first twice (its load, then a refresh for files
-    // written while it read), and no ledger file was read twice.
+    // was written since the group's load, the first twice (its load, then a listing to see that
+    // nothing was written while it read), and no ledger file was read twice.
     assert_eq!(curated.count("list:ocr-local/queued"), 3);
     assert_eq!(curated.count("list:ocr-local/outcomes"), 3);
     let read = curated.gets("ocr-local/queued/");
