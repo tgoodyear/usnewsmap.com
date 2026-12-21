@@ -380,6 +380,12 @@ pub struct Record {
     /// and absent when the server sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_exit_status: Option<i32>,
+    /// For a column-cut job of a page on the plan's pinned re-read list (#2122): the list's
+    /// sha256. `import` publishes it in the ALTO as the `usnm_column_cut_reread` note, which
+    /// `ocr-sync` stores on the page's row, and the release serves the marked read over the
+    /// page's other reads. Set when the job is exported and never changed; a retry keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread: Option<String>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -483,7 +489,7 @@ impl TerminalFailure {
 }
 /// A native ledger row as a claim carries it (`ledger::Queued` with its
 /// times as RFC 3339 text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerRow {
     pub batch_version: u16,
@@ -497,6 +503,12 @@ pub struct LedgerRow {
     pub retry_message_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_run: Option<String>,
+    /// The re-read list's sha256 when the row reserves a column-cut re-read (#2122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_cut_reread: Option<String>,
+    /// A marked row's message score (`Queued::message_score`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_score: Option<f64>,
 }
 impl LedgerRow {
     pub fn from_queued(q: &Queued) -> Self {
@@ -508,6 +520,8 @@ impl LedgerRow {
             attempt: q.attempt,
             request_day: q.request_day.map(|d| d.to_string()),
             retry_run: q.retry_run.clone(),
+            column_cut_reread: q.column_cut_reread.clone(),
+            message_score: q.message_score,
             retry_message_at: q
                 .retry_message_at
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
@@ -527,6 +541,8 @@ impl LedgerRow {
             attempt: self.attempt,
             request_day: self.request_day.as_deref().map(str::parse).transpose()?,
             retry_run: self.retry_run.clone(),
+            column_cut_reread: self.column_cut_reread.clone(),
+            message_score: self.message_score,
             queued_at: DateTime::parse_from_rfc3339(&self.queued_at)?.with_timezone(&Utc),
             retry_message_at: self
                 .retry_message_at
@@ -554,6 +570,10 @@ impl Record {
             request_day: None,
             retry_message_at: None,
             retry_run: None,
+            // A manifest-fed re-read writes its mark into the reservation, so only output
+            // marked with the same list settles it.
+            column_cut_reread: self.reread.clone(),
+            message_score: self.reread.as_ref().and(self.job.message.score),
             queued_at: DateTime::parse_from_rfc3339(&self.job.message.queued_at)?
                 .with_timezone(&Utc),
         })
@@ -704,14 +724,18 @@ fn claimed_rows<'a>(
         .collect::<anyhow::Result<_>>()?;
     Ok((rows, claims))
 }
+/// A deadline retry's failed job id, recorded deadline, column cut and re-read mark.
+type DeadlineRetry = (String, u32, bool, Option<String>);
+
 /// The selected pages that `opts.deadline_retries` retry with another deadline (#1417), with
-/// the failed job, the recorded deadline and the failed job's column cut. Each retry is checked against its failed journal
-/// (this plan's, failed, queue-fed) and the page's claim, which its record names by message.
+/// the failed job, the recorded deadline, the failed job's column cut and its re-read mark.
+/// Each retry is checked against its failed journal (this plan's, failed, queue-fed) and the
+/// page's claim, which its record names by message.
 fn deadline_retries(
     opts: &ExportOptions,
     selected: &BTreeSet<String>,
     claims: Option<&BTreeMap<String, claim::Claim>>,
-) -> anyhow::Result<BTreeMap<String, (String, u32, bool)>> {
+) -> anyhow::Result<BTreeMap<String, DeadlineRetry>> {
     let mut retried = BTreeMap::new();
     for id in &opts.deadline_retries {
         let failed = load(&opts.root, id)
@@ -747,7 +771,8 @@ fn deadline_retries(
                     (
                         id.clone(),
                         record.timeout_secs,
-                        failed.job.engine.column_cut
+                        failed.job.engine.column_cut,
+                        failed.reread.clone(),
                     ),
                 )
                 .is_none(),
@@ -802,6 +827,51 @@ pub struct ExportOptions {
     /// language routes to another engine fails the export. A page this plan journaled already
     /// keeps the job it was exported with.
     pub column_cut: bool,
+    /// With `column_cut`: the selected pages on the plan's pinned re-read list (#2122), as a
+    /// file of canonical page keys like `pages`, each one among them, and the list's sha256.
+    /// The scheduler checks the whole list against the sha256 it pins; the export takes the
+    /// pages it is given and records the sha256. A new job for one of these pages carries the
+    /// sha256 in [`Record::reread`]; a journaled job keeps what it was exported with.
+    /// The scheduler passes it for every export of a plan with a list, the file empty when
+    /// none of the selected pages is listed. A queue-fed page's reservation must carry the
+    /// mark this gives it, and without it no reservation may be marked.
+    pub reread_pages: Option<(PathBuf, String)>,
+}
+/// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
+/// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
+/// empty: the export still knows the plan's list, so it refuses a page reserved under another.
+pub fn read_reread_pages(
+    path: &Path,
+    sha256: &str,
+    selected: &BTreeSet<String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    ensure!(
+        boinc::is_sha256(sha256),
+        "the re-read list's sha256 must be 64 lowercase hex digits"
+    );
+    let mut pages = BTreeSet::new();
+    for line in String::from_utf8(read(path, 64 * 1024)?)?.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key: PageKey = line
+            .parse()
+            .with_context(|| format!("the re-read pages hold `{line}`, not a page key"))?;
+        ensure!(
+            key.to_string() == line,
+            "the re-read pages hold `{line}`, not a canonical page key"
+        );
+        ensure!(
+            selected.contains(line),
+            "the re-read pages name {line}, which --pages does not select"
+        );
+        ensure!(
+            pages.insert(line.to_owned()),
+            "the re-read pages name {line} twice"
+        );
+    }
+    Ok(pages)
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
 /// A page named twice, a line of another shape or an invalid batch name is refused.
@@ -891,6 +961,10 @@ pub async fn export(
         !opts.column_cut || opts.line_read.is_none(),
         "the column cut is for page jobs, not a line read"
     );
+    ensure!(
+        opts.reread_pages.is_none() || opts.column_cut,
+        "a re-read list is for a column-cut plan"
+    );
     let _lock = Lock::take(&opts.root)?;
     // A page this plan journaled already keeps the deadline it was exported with, so a resumed
     // export builds the same job, whatever --timeout-secs is now (#1159). A page journaled
@@ -946,6 +1020,13 @@ pub async fn export(
             }
         );
     }
+    let reread = opts
+        .reread_pages
+        .as_ref()
+        .map(|(path, sha256)| {
+            read_reread_pages(path, sha256, &selected).map(|pages| (pages, sha256.clone()))
+        })
+        .transpose()?;
     if let Some(batches) = &page_batches {
         ensure!(
             batches.len() == selected.len() && selected.iter().all(|s| batches.contains_key(s)),
@@ -1000,9 +1081,12 @@ pub async fn export(
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
     let mut records = Vec::new();
     for (page, row) in chosen {
+        let listed = reread
+            .as_ref()
+            .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
         let retry = retried.get(&page);
         let timeout_secs = retry
-            .map(|(_, timeout_secs, _)| *timeout_secs)
+            .map(|(_, timeout_secs, ..)| *timeout_secs)
             .or_else(|| {
                 kept_engines
                     .get(&page)
@@ -1017,7 +1101,7 @@ pub async fn export(
                     .get(&page)
                     .map_or(opts.column_cut, |(_, cut)| *cut)
             },
-            |(_, _, cut)| *cut,
+            |(_, _, cut, _)| *cut,
         );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
@@ -1217,7 +1301,7 @@ pub async fn export(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
             );
-            if let Some((failed, timeout_secs, _)) = retry {
+            if let Some((failed, timeout_secs, ..)) = retry {
                 ensure!(
                     old.job.message.queued_at == job.message.queued_at,
                     "the deadline retry of job {failed} with a {timeout_secs} s deadline builds job {}, which the plan journaled for an earlier message",
@@ -1226,6 +1310,51 @@ pub async fn export(
             }
             old
         } else {
+            // A listed page read with the cut is a re-read; a page this plan journaled already
+            // keeps its record, marked or not, and a page read whole is never marked. A
+            // deadline retry reads the page as the failed job did, its mark included, whatever
+            // this export's list says. The mark is settled before the first file is written, so
+            // a refused export leaves no job directory behind.
+            let reread = match (&ledger_row, retry) {
+                // A queue-fed page is a re-read when its reservation says so: `ocr-enqueue
+                // --column-cut-reread` wrote the list's sha256 on the ledger row.
+                (Some(reserved), _) => {
+                    ensure!(
+                        reserved.column_cut_reread.is_none() || job.engine.column_cut,
+                        "page {} is reserved as a column-cut re-read; export it with --column-cut",
+                        row.doc_id
+                    );
+                    if let Some((failed, _, _, failed_reread)) = retry {
+                        ensure!(
+                            *failed_reread == reserved.column_cut_reread,
+                            "the deadline retry of job {failed} differs from its reservation in the column-cut re-read mark"
+                        );
+                    } else if let Some((_, list)) = &reread {
+                        // With `--reread-pages`, the reservation and the export's list agree:
+                        // a listed page is reserved under this list, and no page is reserved
+                        // under another one.
+                        let expected = listed.clone().filter(|_| job.engine.column_cut);
+                        ensure!(
+                            reserved.column_cut_reread == expected,
+                            "page {} is reserved with column-cut re-read mark {:?}, but this export's re-read list {list} gives {:?}",
+                            row.doc_id,
+                            reserved.column_cut_reread,
+                            expected
+                        );
+                    } else {
+                        // No re-read list: the plan has none, so a marked reservation is
+                        // another list's and not this plan's to read.
+                        ensure!(
+                            reserved.column_cut_reread.is_none(),
+                            "page {} is reserved as a column-cut re-read, but this export has no re-read list",
+                            row.doc_id
+                        );
+                    }
+                    reserved.column_cut_reread.clone()
+                }
+                (None, Some((.., failed_reread))) => failed_reread.clone(),
+                (None, None) => listed.clone().filter(|_| job.engine.column_cut),
+            };
             if let Some((_, (name, bytes), record)) = &line_read {
                 atomic(&job_dir.join(name), bytes)?;
                 atomic(
@@ -1253,6 +1382,7 @@ pub async fn export(
                 origin: None,
                 engine_failure: None,
                 result_exit_status: None,
+                reread,
             };
             save(&opts.root, &record)?;
             record
@@ -1481,6 +1611,11 @@ pub async fn import(
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
     let ledger = ledger::load(curated).await?;
     let expected = record.queued()?;
+    ensure!(
+        record.reread == expected.column_cut_reread,
+        "job {} differs from its reservation in the column-cut re-read mark",
+        record.job.id
+    );
     if ledger
         .outcomes
         .get(&key.doc_id())
@@ -1493,7 +1628,7 @@ pub async fn import(
     }
     if record.ledger.is_some()
         && ledger.outstanding(&key.doc_id()).is_none()
-        && ledger.imported(&key.doc_id())
+        && ledger.imported_for(&expected)
     {
         // A queue-fed job shares its reservation with the nodes: its claim lapsed, and a
         // node imported the page first. That answer stands; this one is not published.
@@ -1543,6 +1678,14 @@ pub async fn import(
 /// controller-side retry (#1938), the page it re-reads, the build it replaces and why, so a
 /// rebuild counts re-reads. Checked as published.
 pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
+    // The column-cut re-read note (#2122) is the controller's alone: the release serves a
+    // marked read over the page's other reads, so a worker's ALTO that names it is refused.
+    ensure!(
+        !alto
+            .windows(usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.len())
+            .any(|w| w == usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.as_bytes()),
+        "the worker's ALTO carries the controller's column-cut re-read note"
+    );
     let alto = engine::set_alto_source(
         std::str::from_utf8(alto)?,
         &record.job.scan.url,
@@ -1565,6 +1708,13 @@ pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
     }
     if let Some(family) = origin.and_then(|o| o.platform_family.as_deref()) {
         notes.push((retry::ALTO_PLATFORM_FAMILY, family));
+    }
+    if let Some(list) = record.reread.as_deref() {
+        ensure!(
+            boinc::is_sha256(list) && record.job.engine.column_cut,
+            "job {job_id} is marked as a column-cut re-read but is not a column-cut job with a list sha256"
+        );
+        notes.push((usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE, list));
     }
     let alto = retry::splice_notes(&alto, &notes)?;
     checks::check_alto(alto.as_bytes()).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
@@ -2011,6 +2161,41 @@ mod put_same_tests {
                 .await
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2, "{status}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ledger_row_score_tests {
+    /// A marked row's score must come back bit for bit from a claim or a
+    /// journal (#2122): adoption compares it exactly. 0.23529411764705882 is
+    /// the value that once read one ulp off without `float_roundtrip`.
+    #[test]
+    fn a_message_score_round_trips_exactly() {
+        for score in [0.23529411764705882_f64, 0.1, 1.0 / 3.0, 0.9999999999999999] {
+            let row = super::LedgerRow {
+                batch_version: 1,
+                reason: "bulk".into(),
+                language: "eng".into(),
+                plan: "colcut-reread".into(),
+                attempt: 1,
+                request_day: None,
+                queued_at: "2026-12-20T00:00:00.000000Z".into(),
+                retry_message_at: Some("2026-12-20T00:00:00.000000Z".into()),
+                retry_run: None,
+                column_cut_reread: Some("c".repeat(64)),
+                message_score: Some(score),
+            };
+            let text = serde_json::to_string(&row).unwrap();
+            let back: super::LedgerRow = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back.message_score.map(f64::to_bits),
+                Some(score.to_bits()),
+                "{text}"
+            );
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let back: super::LedgerRow = serde_json::from_value(value).unwrap();
+            assert_eq!(back.message_score.map(f64::to_bits), Some(score.to_bits()));
         }
     }
 }

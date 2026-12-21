@@ -129,6 +129,12 @@ unset, the database can't be reached, or the table has no rows.
   host is listed, since it may be that host's.
 - `ocr_local.json` records `hosts` and `host_pages` for the revocation.
 
+A list of column-cut re-reads (#2122) is rolled back by its sha256 instead:
+`"column_cut_reread": "<sha256>"` matches only the rows the BOINC controller
+marked under that list, and with `doc_ids` only those pages' re-reads. The
+page's whole-page reading is served again. See
+[column-cut re-reads](../operations/onprem-ocr.md#column-cut-re-reads-2122).
+
 ## Holding a single page's reading
 
 For the odd page, add a row to `quality.boinc_page_holds` (`scripts/onprem/quality/holds.sql`)

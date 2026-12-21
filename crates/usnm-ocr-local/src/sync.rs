@@ -1235,6 +1235,9 @@ async fn import(
                         reason: row.loc_text.clone(),
                         ours,
                         loc: Scores::default(),
+                        // A column-cut re-read (#2122) carries the pinned
+                        // list's sha256 in the ALTO the controller published.
+                        column_cut_reread: crate::pages::column_cut_reread(&alto_bytes),
                     },
                     dest,
                 ));
@@ -1549,6 +1552,9 @@ async fn check_one(
     };
     // 6: the ALTO itself.
     if let Err(r) = checks::check_alto(&alto_bytes) {
+        return reject(r, Some(bytes), Some((alto.clone(), Some(alto_bytes))));
+    }
+    if let Err(r) = checks::check_reread(&name, &row.key.doc_id(), &alto_bytes, ctx) {
         return reject(r, Some(bytes), Some((alto.clone(), Some(alto_bytes))));
     }
     // 7: the runs record (13 §13.8.3). A part without one is from a worker

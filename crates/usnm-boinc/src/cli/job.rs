@@ -85,6 +85,16 @@ pub struct ExportArgs {
     /// refuses the job.
     #[arg(long, conflicts_with = "line_read")]
     column_cut: bool,
+    /// With --column-cut: the selected pages on the plan's pinned re-read list (#2122), one
+    /// canonical page key a line like --pages, each one among them, or an empty file when none
+    /// is. Each is a column-cut re-read: its record carries the list's sha256, its published
+    /// ALTO the note, and the release serves it over the page's other reads. A queue-fed page's
+    /// reservation must carry the mark this gives it; without this flag none may be marked.
+    #[arg(long, requires_all = ["column_cut", "reread_list_sha256"])]
+    reread_pages: Option<PathBuf>,
+    /// The re-read list's sha256, as the plan pins it (the scheduler checks the list).
+    #[arg(long, requires = "reread_pages")]
+    reread_list_sha256: Option<String>,
 }
 
 pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
@@ -109,6 +119,8 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
         line_boxes,
         line_words,
         column_cut,
+        reread_pages,
+        reread_list_sha256,
     } = args;
     let docs: Arc<dyn DocStore> = if let Some(endpoint) = cosmos {
         usnm_state::docs::open_endpoint(&endpoint)?
@@ -137,6 +149,7 @@ pub async fn export(args: ExportArgs) -> anyhow::Result<()> {
             line_boxes,
             line_words,
             column_cut,
+            reread_pages: reread_pages.zip(reread_list_sha256),
         },
         &State::new(docs),
         store.as_ref(),

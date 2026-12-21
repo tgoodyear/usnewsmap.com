@@ -40,6 +40,12 @@
 #                         [HANDOFF_COLUMN_CUT=1] page jobs that read each page in column strips
 #                         cut at its gutters (#2467; usnm-boinc export --column-cut), from a
 #                         plan's column_cut; not with HANDOFF_LINE_READ
+#                         [HANDOFF_REREAD_LIST_SHA256=<sha256> [HANDOFF_REREAD_PAGES=<page key>[,...]]]
+#                         with HANDOFF_COLUMN_CUT=1: the plan's pinned re-read list's sha256
+#                         (#2122), which the scheduler checked, on every export of a plan with
+#                         a list, and the pages of HANDOFF_PAGES on it, if any; their jobs are
+#                         marked as column-cut re-reads, and a page reserved under another
+#                         list is refused (usnm-boinc export --reread-pages --reread-list-sha256)
 #                         [HANDOFF_TIMEOUT_SECS=<1 to 3600>] the jobs' page deadline (usnm-boinc
 #                         export --timeout-secs) in place of export's default: a plan's own
 #                         (the controller's page_deadline_secs), or with HANDOFF_LINE_READ a GHN
@@ -278,6 +284,18 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
     [[ $b =~ ^[a-z]{2,10}_[A-Za-z0-9_]+$ ]] || fail "HANDOFF_BATCHES names base batches"
     [[ " ${order[*]-} " == *" $b "* ]] || order+=("$b")
   done
+  if [ -n "${HANDOFF_REREAD_PAGES:-}${HANDOFF_REREAD_LIST_SHA256:-}" ]; then
+    # Checked here as well as in each batch's run, so that no batch is exported without them.
+    [ "${HANDOFF_COLUMN_CUT:-}" = 1 ] || fail "HANDOFF_REREAD_LIST_SHA256 goes with HANDOFF_COLUMN_CUT=1"
+    [[ ${HANDOFF_REREAD_LIST_SHA256:-} =~ ^[0-9a-f]{64}$ ]] ||
+      fail "HANDOFF_REREAD_LIST_SHA256 is the re-read list's sha256, 64 lowercase hex digits"
+    if [ -n "${HANDOFF_REREAD_PAGES:-}" ]; then
+      IFS=, read -r -a all_rereads <<< "$HANDOFF_REREAD_PAGES"
+      for r in "${all_rereads[@]}"; do
+        [[ " ${all_pages[*]} " == *" $r "* ]] || fail "HANDOFF_REREAD_PAGES names $r, which HANDOFF_PAGES does not"
+      done
+    fi
+  fi
   # HANDOFF_JOB_PAGES names each of HANDOFF_JOBS' pages: each batch's run then reads only the
   # journals of its own pages. Without it, every run reads them all.
   IFS=, read -r -a all_jobs <<< "${HANDOFF_JOBS:-}"
@@ -311,9 +329,20 @@ if [ "${HANDOFF_STEP:-}" = export ] && [ -n "${HANDOFF_BATCHES:-}" ]; then
     else
       jobs=(${all_jobs[@]+"${all_jobs[@]}"})
     fi
+    # Each batch's run takes the re-read pages among its own pages (#2122), and the list's
+    # sha256 whether or not any is: without it the export would take no list at all.
+    rereads=()
+    if [ -n "${HANDOFF_REREAD_PAGES:-}" ]; then
+      IFS=, read -r -a all_rereads <<< "$HANDOFF_REREAD_PAGES"
+      for r in "${all_rereads[@]}"; do
+        [[ " ${pages[*]} " == *" $r "* ]] && rereads+=("$r")
+      done
+    fi
     log "export $b (${#pages[@]} pages)"
     EXPORT_TOGETHER="" HANDOFF_PAGE_BATCHES="" HANDOFF_BATCHES="" HANDOFF_BATCH=$b HANDOFF_PAGES=$(IFS=,; echo "${pages[*]}") \
       HANDOFF_SCANS=$(IFS=,; echo "${scans[*]}") HANDOFF_JOBS=$(IFS=,; echo "${jobs[*]-}") \
+      HANDOFF_REREAD_PAGES=$(IFS=,; echo "${rereads[*]-}") \
+      HANDOFF_REREAD_LIST_SHA256=${HANDOFF_REREAD_LIST_SHA256:-} \
       HANDOFF_JOB_PAGES="" bash "${BASH_SOURCE[0]}" ||
       { log "export failed for $b"; failed=$((failed + 1)); }
   done
@@ -375,6 +404,16 @@ case "${HANDOFF_STEP:-}" in
       1) [ -z "${HANDOFF_LINE_READ:-}" ] || fail "HANDOFF_COLUMN_CUT is for page jobs, not HANDOFF_LINE_READ" ;;
       *) fail "HANDOFF_COLUMN_CUT is 1 or unset" ;;
     esac
+    if [ -n "${HANDOFF_REREAD_LIST_SHA256:-}" ]; then
+      # The plan's pinned re-read list (#2122), and the pages of HANDOFF_PAGES on it, if any.
+      [ "${HANDOFF_COLUMN_CUT:-}" = 1 ] || fail "HANDOFF_REREAD_LIST_SHA256 goes with HANDOFF_COLUMN_CUT=1"
+      [[ $HANDOFF_REREAD_LIST_SHA256 =~ ^[0-9a-f]{64}$ ]] ||
+        fail "HANDOFF_REREAD_LIST_SHA256 is the re-read list's sha256, 64 lowercase hex digits"
+      [ -z "${HANDOFF_REREAD_PAGES:-}" ] || [[ $HANDOFF_REREAD_PAGES =~ ^[A-Za-z0-9/_,-]+$ ]] ||
+        fail "HANDOFF_REREAD_PAGES is a comma-separated list of page keys"
+    else
+      [ -z "${HANDOFF_REREAD_PAGES:-}" ] || fail "HANDOFF_REREAD_PAGES goes with HANDOFF_REREAD_LIST_SHA256"
+    fi
     if [ -n "${HANDOFF_TIMEOUT_SECS:-}" ]; then
       [[ $HANDOFF_TIMEOUT_SECS =~ ^[1-9][0-9]{0,3}$ ]] && [ "$HANDOFF_TIMEOUT_SECS" -le 3600 ] ||
         fail "HANDOFF_TIMEOUT_SECS is the jobs' page deadline, 1 to 3600 seconds"
@@ -498,6 +537,16 @@ case "${HANDOFF_STEP:-}" in
     fi
     [ -z "${HANDOFF_TIMEOUT_SECS:-}" ] || claim_args+=(--timeout-secs "$HANDOFF_TIMEOUT_SECS")
     [ "${HANDOFF_COLUMN_CUT:-}" != 1 ] || claim_args+=(--column-cut)
+    if [ -n "${HANDOFF_REREAD_LIST_SHA256:-}" ]; then
+      # Empty when none of the pages is listed: the export still takes the list, so it refuses
+      # a page reserved under another one.
+      : > "$work/reread.txt"
+      [ -z "${HANDOFF_REREAD_PAGES:-}" ] || tr ',' '\n' <<< "$HANDOFF_REREAD_PAGES" > "$work/reread.txt"
+      while IFS= read -r r; do
+        grep -qxF -- "$r" "$work/pages.txt" || fail "HANDOFF_REREAD_PAGES names $r, which HANDOFF_PAGES does not"
+      done < "$work/reread.txt"
+      claim_args+=(--reread-pages "$work/reread.txt" --reread-list-sha256 "$HANDOFF_REREAD_LIST_SHA256")
+    fi
     if [ -n "${HANDOFF_DEADLINE_RETRIES:-}" ]; then
       [ "${HANDOFF_CLAIMS:-}" = 1 ] || fail "HANDOFF_DEADLINE_RETRIES goes with HANDOFF_CLAIMS=1"
       no_commas=${HANDOFF_DEADLINE_RETRIES//,/}

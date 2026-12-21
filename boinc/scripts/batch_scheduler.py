@@ -204,7 +204,10 @@ OPTIONAL_FIELDS = {
     "gold_onboarding", "pages_per_unit", "bundle_app_version", "handoff_root", "native_hosts",
     "units_per_cpu", "native_spot_check", "spot_check", "pages_per_host_max",
     "page_deadline_secs", "scan_stage", "column_cut", "column_cut_app_version",
+    "reread_list", "reread_list_sha256",
 }
+# A re-read list (#2122) is at most this many bytes: one page key a line.
+REREAD_LIST_MAX_BYTES = 4 << 20
 # A plan's own page deadline: the CPU seconds the engine gets for one page (the job's
 # `engine.timeout_secs`), passed to export as HANDOFF_TIMEOUT_SECS. Without it export keeps its
 # default, PAGE_DEADLINE_DEFAULT. A plan may only raise it, to at most the most any job may
@@ -238,7 +241,9 @@ GOLD_HELD_INTERVAL_SECONDS = 60 * 60
 GOLD_STEPS = ("gold-onboard", "gold-promote")
 GOLD_SKIPPED_AT_CAP = "skipped: global safety cap"
 QUEUES = ("ocr-bulk", "ocr-priority")
-PAGE_KEY = re.compile(r"[A-Za-z0-9_-]+/\d{4}-\d{2}-\d{2}/ed-\d+/seq-\d+")
+PAGE_KEY = re.compile(r"[A-Za-z0-9_-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}/ed-[0-9]+/seq-[0-9]+")
+# The ed and seq of a page key as it is written: no leading zero (#2122).
+CANONICAL_ED_SEQ = re.compile(r"/ed-(?:0|[1-9][0-9]*)/seq-(?:0|[1-9][0-9]*)$")
 
 
 def _nonneg_int(value, maximum=MAX_GLOBAL_PENDING, message="invalid integer counter"):
@@ -644,6 +649,17 @@ def load_config(path):
                 "whose worker reads engine.column_cut")
     else:
         require("column_cut_app_version" not in config, "column_cut_app_version goes with column_cut")
+    if "reread_list" in config or "reread_list_sha256" in config:
+        # A pinned re-read list (#2122): pages to read again with the cut although another plan
+        # read them whole. `reread_list` is where the file is (not allocation);
+        # `reread_list_sha256` pins its bytes (allocation). A listed page's journals of other
+        # plans without the cut don't make it theirs (owned_records), and each export marks the
+        # listed pages it exports (HANDOFF_REREAD_PAGES), so the release serves their reads.
+        # Queue-fed only: the pages come back as messages queued again by hand, while a fixed
+        # page list reserves its pages in the ledger, which refuses a page with prior OCR work.
+        require(config.get("column_cut") is True, "a re-read list is for a column_cut plan")
+        require(queue, "a re-read list is for a queue-fed plan")
+        config["reread_pages"] = load_reread_list(config.get("reread_list"), config.get("reread_list_sha256"))
     _validate_native_plan(config)
     _validate_native_spot(config)
     _validate_container_spot(config)
@@ -699,14 +715,58 @@ def load_config(path):
     return config
 
 
+def is_rust_page_key(key):
+    """Whether usnm-core's PageKey reads `key`, a PAGE_KEY: an LCCN of 1-16 lowercase ASCII
+    letters or digits, a calendar date, and an edition and sequence in 1-65535."""
+    lccn, day, ed, seq = key.split("/")
+    if not (1 <= len(lccn) <= 16 and re.fullmatch(r"[a-z0-9]+", lccn)):
+        return False
+    try:
+        datetime.date.fromisoformat(day)
+    except ValueError:
+        return False
+    return all(1 <= int(n) <= 65535 for n in (ed[3:], seq[4:]))
+
+
+def load_reread_list(path, sha256):
+    """The page keys of a pinned re-read list (#2122): the file at the absolute `path`, at most
+    REREAD_LIST_MAX_BYTES, whose sha256 is `sha256`, holding one page key a line, none twice."""
+    require(isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9_./-]+", path) and ".." not in path,
+            "reread_list is the list file's absolute path")
+    require(isinstance(sha256, str) and ID.fullmatch(sha256),
+            "reread_list_sha256 is the list's sha256, 64 lowercase hex digits")
+    try:
+        with open(path, "rb") as f:
+            data = f.read(REREAD_LIST_MAX_BYTES + 1)
+    except OSError as error:
+        raise ValueError(f"can't read the re-read list: {error}") from None
+    require(len(data) <= REREAD_LIST_MAX_BYTES, f"the re-read list is at most {REREAD_LIST_MAX_BYTES} bytes")
+    require(hashlib.sha256(data).hexdigest() == sha256, "the re-read list does not hash to reread_list_sha256")
+    pages = set()
+    for line in data.decode("utf-8").splitlines():
+        require(PAGE_KEY.fullmatch(line) is not None, "the re-read list holds one page key a line")
+        # Canonical keys only, as the export reads them: a zero-padded ed-01 or seq-007 names
+        # no page the plan journals, so the plan would read past nothing.
+        require(CANONICAL_ED_SEQ.search(line) is not None,
+                "the re-read list holds canonical page keys (no zero-padded ed or seq)")
+        require(is_rust_page_key(line), "the re-read list holds page keys the export reads: a lowercase "
+                "LCCN of at most 16 bytes, a real date, and ed and seq in 1-65535")
+        require(line not in pages, "the re-read list names a page twice")
+        pages.add(line)
+    require(pages, "the re-read list is empty")
+    return frozenset(pages)
+
+
 # Not allocation: turning these on or changing them needs no migration. A native plan's hosts
 # (#1780) are widened one at a time, by hand. pages_per_host_max (#2029) only bounds what
 # pages_per_host may be, and pages_per_host is allocation. page_deadline_secs is the deadline of
 # the pages exported from now on: a page the plan journaled already keeps its own (#1159).
 # scan_stage is how a scan reaches the BOINC host's staging tree, which holds the same files
-# under the same names either way.
+# under the same names either way. reread_list is where the re-read list is: its sha256 pins
+# what it holds, and reread_pages is load_config's reading of it.
 UNALLOCATED = ("gold_onboarding", "native_hosts", "native_spot_check", "spot_check",
-               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled")
+               "pages_per_host_max", "page_deadline_secs", "scan_stage", "retire_settled",
+               "reread_list", "reread_pages")
 
 
 def digest(config):
@@ -2312,6 +2372,14 @@ class Transport:
                 variables["HANDOFF_TIMEOUT_SECS"] = str(self.config["page_deadline_secs"])
             if self.config.get("column_cut"):
                 variables["HANDOFF_COLUMN_CUT"] = "1"
+            if "reread_list_sha256" in self.config:
+                # A plan with a re-read list (#2122) names it to every export, so the export
+                # refuses a page reserved as a re-read off another list, or off none of the
+                # group's own pages; it marks the group's listed pages' jobs.
+                variables["HANDOFF_REREAD_LIST_SHA256"] = self.config["reread_list_sha256"]
+                rereads = [page["page"] for _, page in group if page["page"] in self.config["reread_pages"]]
+                if rereads:
+                    variables["HANDOFF_REREAD_PAGES"] = ",".join(rereads)
             self.step("handoff", "export", **variables)
         return truncated_pages
 
@@ -2849,7 +2917,90 @@ def deadline_retried(page, roots, deadline_retries):
     return [chain[-1]]
 
 
-def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None):
+def rereads_past(config, record):
+    """Whether this plan reads past another plan's journal `record` (#2122): the page is on
+    this plan's re-read list, and that journal read it without the cut and is settled for good:
+    published, kept by a held scope or in an archived run. A whole-page journal still in flight
+    stays a conflict, so the old plan is drained before its pages are re-read; nothing else
+    (archive_history's collisions, the other plan's own tick) has to know about the re-read."""
+    job = record["job"]
+    return (job["message"]["page"] in config.get("reread_pages", ())
+            and job.get("engine", {}).get("column_cut") is not True
+            and (record.get("stage") == "published" or kept_by_policy(record)
+                 or bool(record.get("archived_run"))))
+
+
+def reread_past_jobs(config, records, deadline_retries=None):
+    """The (plan, job id) of each other plan's journal this plan reads past (#2122), judged by its
+    retry lineage's current job: a failed whole-page journal whose reviewed retry (#1328) or
+    deadline retry (#1417) is published is read past with it, and one whose retry is still in
+    flight stays a conflict. A lineage is followed only while each failed journal has exactly
+    one successor: a reviewed retry that names it (`retry.previous_job`, `job.retry_of`) for the
+    same page at the next attempt, or the one root journal of the same plan and page that its
+    deadline retry binding names by the newer message's queued_at and deadline
+    (`deadline_retries`: plan -> that plan's controller state of that name, as
+    deadline_retried reads it). A plan missing from `deadline_retries` was not inspected, so
+    its deadline retries aren't followed. Anything else is judged as it stands. Ownership
+    (`owned_records`), the tick's export filter and archive_history's collisions all use this
+    set."""
+    listed = config.get("reread_pages", ())
+    foreign = [record for record in records if record["plan"] != config["plan"]
+               and record["job"]["message"]["page"] in listed]
+    children = {}
+    roots = {}
+    for record in foreign:
+        previous = (record.get("retry") or {}).get("previous_job")
+        if previous:
+            children.setdefault((record["plan"], previous), []).append(record)
+        else:
+            job = record["job"]
+            roots.setdefault((record["plan"], job["message"]["page"], job["message"].get("queued_at"),
+                              job.get("engine", {}).get("timeout_secs")), []).append(record)
+
+    def follows(parent, child):
+        job, before = child["job"], parent["job"]
+        return (job.get("retry_of") == before["id"]
+                and job["message"]["page"] == before["message"]["page"]
+                and type(job.get("attempt")) is int
+                and job["attempt"] == before.get("attempt", 0) + 1)
+
+    def successor(current):
+        """The failed `current`'s one successor; None when it has none; False when its
+        deadline retry was taken but no one journal of it is found, so the retry is still in
+        flight (its export hasn't journaled it yet) and the page stays a conflict."""
+        retries = children.get((current["plan"], current["job"]["id"]), [])
+        if retries:
+            return retries[0] if len(retries) == 1 and follows(current, retries[0]) else None
+        entry = ((deadline_retries or {}).get(current["plan"]) or {}).get(current["job"]["id"])
+        if entry is None:
+            return None
+        page = current["job"]["message"]["page"]
+        if not (isinstance(entry, dict) and entry.get("page") == page
+                and isinstance(entry.get("queued_at"), str) and type(entry.get("timeout_secs")) is int):
+            return False
+        matching = [other for other in roots.get((current["plan"], page, entry["queued_at"],
+                                                  entry["timeout_secs"]), [])
+                    if other is not current]
+        return matching[0] if len(matching) == 1 else False
+
+    past = set()
+    for record in foreign:
+        if record["job"].get("engine", {}).get("column_cut") is True:
+            continue
+        current, seen = record, set()
+        while current is not False and current["job"]["id"] not in seen:
+            seen.add(current["job"]["id"])
+            following = successor(current) if current.get("stage") == "failed" else None
+            if following is None:
+                break
+            current = following
+        if current is not False and rereads_past(config, current):
+            past.add((record["plan"], record["job"]["id"]))
+    return past
+
+
+def owned_records(config, records, deadline_retries=None, conflicts=None, abandoned=None, superseded=None,
+                  sibling_deadline_retries=None):
     """Each allocated page's current journal: its one root, or its last reviewed retry
     (#1328). `deadline_retries` (the controller's state of that name, #1417) lets a page's
     dead-lettered root give way to the root an operator's deadline retry exported.
@@ -2866,9 +3017,16 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
     `abandoned` (#2146 part 2, with `conflicts`) is a test of another plan's journal: one it
     passes is an abandoned reservation this plan supersedes (`abandoned_reservation`), so a page
     whose every other journal passes it is no conflict and stays this plan's. `superseded`, a
-    dict, gets page -> [{"plan", "job"}] of the journals superseded."""
+    dict, gets page -> [{"plan", "job"}] of the journals superseded.
+
+    A page on the plan's re-read list (`reread_pages`, #2122) ignores other plans' journals of
+    it read without the cut and settled, each judged by its retry lineage's current job
+    (`reread_past_jobs`, which follows other plans' deadline retries by
+    `sibling_deadline_retries`, plan -> that plan's `deadline_retries`): neither a conflict nor
+    settled elsewhere."""
     # Each allocated page's base batch: one for the whole cohort, or the claimed page's own.
     wanted = {page["page"]: page.get("batch") or config["batch"] for page in config["pages"]}
+    read_past = reread_past_jobs(config, records, sibling_deadline_retries)
     by_page = {}
     foreign_records = {}
     for record in records:
@@ -2877,6 +3035,12 @@ def owned_records(config, records, deadline_retries=None, conflicts=None, abando
         job = record["job"]
         page = job["message"]["page"]
         if record["plan"] != config["plan"]:
+            if (record["plan"], job["id"]) in read_past:
+                # A page on the plan's re-read list (#2122) is read again with the cut: another
+                # plan's reading of it without the cut, live or archived, doesn't make it
+                # theirs. Another plan's cut journal of it still does, so two cut plans never
+                # read a page twice.
+                continue
             if page in wanted:
                 require(conflicts is not None,
                         f"page {page} is already allocated to another plan ({str(record['plan'])[:64]}); "
@@ -3061,6 +3225,7 @@ class QueueFeed:
         # exports the same job id, which BOINC already has, so their messages are kept
         # hidden here too rather than claimed as new work.
         self.sibling_archived = sibling_archived or {}
+        self.rereads = config.get("reread_pages") or frozenset()
         # Other plans' live claims by identity (sibling_claim_times, --check-state-dir): plan ->
         # page -> {(message sha256, claimed_at, adopted)}. A claim recorded without claimed_at can't tell
         # its own claim file from another plan's later claim of the same message, so renew_held
@@ -3173,7 +3338,13 @@ class QueueFeed:
         for item in fresh:
             page, claim = self.checked(item)
             archived = self.archived_held.get(page)
-            if archived is None and page in self.sibling_archived:
+            # Another plan's archived held page is that plan's whole reading, unless the page is
+            # on this plan's re-read list (#2122) and every such archive read it whole: the
+            # re-read is new work, with another job id. An archive that read the page with the
+            # cut, or predates the `column_cut` entry, keeps the page.
+            if archived is None and page in self.sibling_archived and not (
+                    page in self.rereads
+                    and all(entry.get("column_cut") is False for entry in self.sibling_archived[page])):
                 # Any other plan's archive of the page with this message stands for it; one
                 # with another message is two attempts at once, as below.
                 others = self.sibling_archived[page]
@@ -4145,6 +4316,27 @@ def sibling_live_claims(own_dir, dirs):
             message = claim.get("message")
             if isinstance(message, str) and ID.fullmatch(message):
                 live.setdefault(page, set()).add(message)
+    return found
+
+
+def sibling_deadline_retries(own_dir, dirs):
+    """Plan -> that plan's `deadline_retries` (QueueFeed.deadline_retry, #1417), for each
+    --check-state-dir state that names its plan: how reread_past_jobs follows another plan's
+    dead-lettered journal to the deadline retry that replaced it (#2122)."""
+    own = Path(own_dir).resolve()
+    found = {}
+    for directory in dirs:
+        directory = Path(directory).resolve()
+        require(directory != own, "--check-state-dir names this plan's own state directory")
+        state = json.loads((directory / "state.json").read_text())
+        retries = state.get("deadline_retries", {})
+        require(isinstance(retries, dict), f"{directory}/state.json has no valid deadline_retries")
+        plan = state.get("plan")
+        if not isinstance(plan, str) or not plan:
+            continue
+        require(plan not in found,
+                f"two --check-state-dir states name plan {plan[:64]}: give each plan's state once")
+        found[plan] = retries
     return found
 
 
@@ -5870,7 +6062,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          release_spot_pages=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
          gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
-         sibling_live=None, sibling_claimed=None,
+         sibling_live=None, sibling_claimed=None, sibling_deadline_retries=None,
          journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
     gold, and publishing held pages through claims, exports, submits and spot replays, run only
@@ -5952,7 +6144,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         passed = {} if feed else None
         fresh_jobs = fresh.get("jobs") if isinstance(fresh.get("jobs"), dict) else server
         fresh_owned = owned_records(config, fresh_records, state.get("deadline_retries"), passed,
-                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None)
+                                    abandoned_reservation(state, fresh_jobs, sibling_live, config.get("image")) if feed else None,
+                                    sibling_deadline_retries=sibling_deadline_retries)
         stand_down(fresh_owned, passed, state, fresh_jobs)
         in_flight = max(fresh["pending_workunits"], ocr_workunit_counts(fresh, fresh_pending)[0])
         uncollected, missing = retained_backlog(config, fresh_records, fresh_owned, selected, fresh_pending,
@@ -6100,7 +6293,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         found = {} if feed else None
         taken = {}
         owned = owned_records(config, records, state.get("deadline_retries"), found,
-                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken)
+                              abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None, taken,
+                              sibling_deadline_retries)
         down = stand_down(owned, found, state, server)
         conflicts.clear()
         conflicts.update(found or {})
@@ -6367,7 +6561,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             # what a later summary adds beyond the pages collect already reported.
             conflicting = {} if feed else None
             mine = owned_records(config, found, state.get("deadline_retries"), conflicting,
-                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None)
+                                 abandoned_reservation(state, server, sibling_live, config.get("image")) if feed else None,
+                                 sibling_deadline_retries=sibling_deadline_retries)
             stand_down(mine, conflicting, state, server)
             total = sum(record["stage"] == "published" for record in mine.values()) + sum(
                 bool(conflict["own"]) and conflict["own"]["stage"] == "published"
@@ -6758,8 +6953,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
 
         # Never a page any other plan's journal is for, a page claimed this tick included (#1685),
         # unless that journal is an abandoned reservation this plan supersedes (#2146 part 2).
+        # Nor a whole reading of a page on the re-read list (#2122), as owned_records.
+        read_past = reread_past_jobs(config, records, sibling_deadline_retries)
         foreign = {record["job"]["message"]["page"] for record in records
-                   if record["plan"] != config["plan"]} - set(superseded)
+                   if record["plan"] != config["plan"]
+                   and (record["plan"], record["job"]["id"]) not in read_past} - set(superseded)
         export = [page for page in config["pages"] if page["page"] in selected and
                   not page.get("cut_short") and
                   page["page"] not in foreign and page["page"] not in conflicts and
@@ -6776,9 +6974,13 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             export = export[:min(refill, journal_room())]
             for group in chunks(export, WIDE_STEP_IDS):  # an export step: WIDE_STEP_IDS pages and journals
                 pages = {page["page"] for page in group}
-                # Each journal's page, so each execution reads only its own pages' journals.
+                # Each journal's page, so each execution reads only its own pages' journals. Not
+                # another plan's whole reading of a page on the re-read list (#2122): the plan
+                # reads past it, and it would count against the step's WIDE_STEP_IDS.
                 journals = {record["job"]["id"]: record["job"]["message"]["page"] for record in records
-                            if record["job"]["message"]["page"] in pages}
+                            if record["job"]["message"]["page"] in pages
+                            and not (record["plan"] != config["plan"]
+                                     and (record["plan"], record["job"]["id"]) in read_past)}
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)
@@ -7679,6 +7881,8 @@ def run_main(argv=None):
                         tick_kwargs["sibling_live"] = sibling_live_claims(args.state_dir, args.check_state_dir)
                         tick_kwargs["sibling_claimed"] = sibling_claim_times(
                             args.state_dir, args.check_state_dir, time.time())
+                        tick_kwargs["sibling_deadline_retries"] = sibling_deadline_retries(
+                            args.state_dir, args.check_state_dir)
                     event = tick(config, state, transport, lambda: save(path, state), **tick_kwargs)
             finally:
                 if admission is not None:

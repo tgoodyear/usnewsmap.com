@@ -106,7 +106,7 @@ rmcp = { version = "3.11", default-features = false, features = ["server", "tran
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 tar = "0.4"
 tempfile = "3"

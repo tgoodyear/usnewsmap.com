@@ -511,6 +511,7 @@ mod tests {
                 function_share: Some(0.20),
                 head: Some(80),
             },
+            column_cut_reread: None,
         };
         let ocr_parquet = encode_ocr_local(&[imported]).unwrap();
         curated

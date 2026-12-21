@@ -83,6 +83,7 @@ mod cache_tests {
                 plan: "hit-results".into(),
                 batch: None,
                 include_outstanding: false,
+                column_cut_reread: None,
                 dry_run: false,
             },
             None,
@@ -91,6 +92,7 @@ mod cache_tests {
                 ..QueuePolicy::default()
             },
             &ScanGate::Unavailable(String::new()),
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -236,6 +238,7 @@ mod cache_tests {
             plan: "hit-results".into(),
             batch: None,
             include_outstanding: false,
+            column_cut_reread: None,
             dry_run: false,
         };
         let policy = QueuePolicy {
@@ -253,7 +256,15 @@ mod cache_tests {
             ]
         }));
         let paused = enqueue_with_policy(
-            &state, &store, &store, &queue, &options, None, policy, &gate,
+            &state,
+            &store,
+            &store,
+            &queue,
+            &options,
+            None,
+            policy,
+            &gate,
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -283,6 +294,7 @@ mod cache_tests {
                 ..policy
             },
             &gate,
+            &crate::seed::Settled::Off,
         )
         .await
         .unwrap();
@@ -344,6 +356,29 @@ pub struct QueueReport {
     pub skipped: BTreeMap<String, usize>,
     pub ledger: Option<String>,
     pub paused: bool,
+    /// Column-cut re-reads reserved over an old whole-page attempt whose own
+    /// message the controller's held-pages lists hold ([`held_attempt_settled`]).
+    pub replaced_held: usize,
+}
+
+/// Whether the controller's held-pages lists hold the old whole-page attempt
+/// `old`'s own message (#2122): the message rebuilt from its row with the
+/// page's score now, with no score, or with that score one float ulp up or
+/// down (the export's rounding, see the held-pages list docs). An attempt
+/// still pending, in flight or failed is never on a list, and an older
+/// message of the page on a list settles only that read, so such a row stays
+/// `outstanding`.
+fn held_attempt_settled(old: &Queued, score: Option<f64>, settled: &crate::seed::Settled) -> bool {
+    let mut scores = vec![None];
+    if let Some(s) = score {
+        scores.extend([Some(s), Some(s.next_up()), Some(s.next_down())]);
+    }
+    scores.into_iter().any(|s| {
+        old.message_with_score(s).is_some_and(|m| {
+            let sha = usnm_ocr_contract::boinc::sha256(m.encode().as_bytes());
+            settled.holds_message(&old.doc_id, &sha)
+        })
+    })
 }
 
 pub(super) struct SendContext<'a> {
@@ -668,8 +703,19 @@ pub struct EnqueueOptions {
     /// Only look for the pages in this base batch.
     pub batch: Option<String>,
     /// Queue pages the ledger has outstanding too: to recover from a run
-    /// that wrote its ledger rows but failed to put some messages.
+    /// that wrote its ledger rows but failed to put some messages. Without
+    /// `column_cut_reread` an outstanding re-read is skipped
+    /// (`outstanding_reread`), since a new row would drop its mark.
     pub include_outstanding: bool,
+    /// Queue the pages as column-cut re-reads (#2122): the pinned re-read
+    /// list's sha256, written on each page's ledger row. Only a read whose
+    /// published ALTO carries it settles such a row. A page whose scan isn't
+    /// held is skipped (`reread_scan_not_held`) rather than left waiting for
+    /// it. With `include_outstanding` it is recovery only: a page whose
+    /// outstanding row carries this sha under this plan gets its original
+    /// message sent again with no new row, and every other page is skipped
+    /// (`not_a_marked_reservation`).
+    pub column_cut_reread: Option<String>,
     pub dry_run: bool,
 }
 
@@ -707,13 +753,31 @@ pub async fn enqueue(
     queue: &Arc<dyn Queue>,
     opts: &EnqueueOptions,
     gate: &ScanGate,
+    handoff: Option<&dyn ObjectStore>,
 ) -> anyhow::Result<QueueReport> {
     let owner = usnm_state::owner_id();
     let lease = take(state, &owner, opts.dry_run).await?;
-    let result = enqueue_locked(state, curated, reference, queue, opts, lease.as_ref(), gate).await;
+    // The controller's held-pages lists, read only for a column-cut re-read:
+    // an old whole-page attempt they hold is settled ([`held_attempt_settled`]).
+    let settled = match opts.column_cut_reread {
+        Some(_) => crate::seed::Settled::load(handoff).await,
+        None => crate::seed::Settled::Off,
+    };
+    let result = enqueue_locked(
+        state,
+        curated,
+        reference,
+        queue,
+        opts,
+        lease.as_ref(),
+        gate,
+        &settled,
+    )
+    .await;
     release(state, &owner, lease, result).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_locked(
     state: &State,
     curated: &dyn ObjectStore,
@@ -722,6 +786,7 @@ async fn enqueue_locked(
     opts: &EnqueueOptions,
     lease: Option<&Lease>,
     gate: &ScanGate,
+    settled: &crate::seed::Settled,
 ) -> anyhow::Result<QueueReport> {
     enqueue_with_policy(
         state,
@@ -732,6 +797,7 @@ async fn enqueue_locked(
         lease,
         QueuePolicy::default(),
         gate,
+        settled,
     )
     .await
 }
@@ -763,6 +829,7 @@ pub(super) async fn enqueue_hit_requests(
         plan: "hit-results".into(),
         batch: None,
         include_outstanding: false,
+        column_cut_reread: None,
         dry_run: false,
     };
     enqueue_with_policy(
@@ -781,6 +848,7 @@ pub(super) async fn enqueue_hit_requests(
             deadline: requests.deadline,
         },
         gate,
+        &crate::seed::Settled::Off,
     )
     .await
 }
@@ -795,6 +863,7 @@ async fn enqueue_with_policy(
     lease: Option<&Lease>,
     policy: QueuePolicy,
     gate: &ScanGate,
+    settled: &crate::seed::Settled,
 ) -> anyhow::Result<QueueReport> {
     if opts.pages.len() > MAX_PAGES {
         bail!(
@@ -804,6 +873,11 @@ async fn enqueue_with_policy(
     }
     if !usnm_store::is_safe_segment(&opts.plan) {
         bail!("--plan must be letters, digits, `.`, `_` or `-`");
+    }
+    if let Some(sha) = &opts.column_cut_reread {
+        if !crate::pages::is_sha256(sha) {
+            bail!("--column-cut-reread takes the re-read list's lowercase sha256");
+        }
     }
     let mut report = QueueReport::default();
     let prepare = async {
@@ -861,6 +935,10 @@ async fn enqueue_with_policy(
     let message_queued_at = policy.message_queued_at.unwrap_or(now);
     let run = run_id(now);
     let mut out = Vec::new();
+    // Marked reservations being recovered: their original messages, sent
+    // again with no new ledger row.
+    let mut resend: Vec<OcrMessage> = Vec::new();
+    let recovering = opts.include_outstanding && opts.column_cut_reread.is_some();
     let mut seen = HashSet::new();
     let charged = policy
         .request_day
@@ -882,10 +960,73 @@ async fn enqueue_with_policy(
             skip_page(&mut report, "charged_request_day", doc_id, true);
             continue;
         }
-        if !opts.include_outstanding && ledger.outstanding(doc_id).is_some() {
-            skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
-            continue;
-        }
+        let mut held_old: Option<Queued> = None;
+        // With `--column-cut-reread`, `--include-outstanding` only recovers
+        // that list's own outstanding reservations, under the same plan.
+        // Without it, an outstanding re-read is never replaced, since a new
+        // row would drop its mark (#2122).
+        let reserved = match ledger.outstanding(doc_id) {
+            None if recovering => {
+                skip_page(
+                    &mut report,
+                    "not_a_marked_reservation",
+                    doc_id,
+                    policy.private_pages,
+                );
+                continue;
+            }
+            None => None,
+            // An old whole-page attempt the controller holds (published, or
+            // kept under a held scope) may give way to the re-read, but only
+            // once its own message is confirmed held, below.
+            Some(q)
+                if opts.column_cut_reread.is_some()
+                    && !opts.include_outstanding
+                    && q.column_cut_reread.is_none()
+                    && settled.has(doc_id) =>
+            {
+                held_old = Some(q.clone());
+                None
+            }
+            Some(_) if !opts.include_outstanding => {
+                skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
+                continue;
+            }
+            Some(q) if recovering => {
+                // A deliberate retry (`retry_run`) is `ocr-requeue`'s, which
+                // sends its own message again; recovering it here would put a
+                // second message for the same reservation.
+                if q.retry_run.is_some() {
+                    skip_page(
+                        &mut report,
+                        "deliberate_retry",
+                        doc_id,
+                        policy.private_pages,
+                    );
+                    continue;
+                }
+                if q.column_cut_reread != opts.column_cut_reread || q.plan != opts.plan {
+                    skip_page(
+                        &mut report,
+                        "not_a_marked_reservation",
+                        doc_id,
+                        policy.private_pages,
+                    );
+                    continue;
+                }
+                Some(q.clone())
+            }
+            Some(q) if q.column_cut_reread.is_some() => {
+                skip_page(
+                    &mut report,
+                    "outstanding_reread",
+                    doc_id,
+                    policy.private_pages,
+                );
+                continue;
+            }
+            Some(_) => None,
+        };
         // A bulk list never resends a permanent failure. The BOINC plan that
         // settled it may still hold the page, so a second message would be
         // claimed as new work, and the bound retry would refuse the page.
@@ -931,6 +1072,18 @@ async fn enqueue_with_policy(
             skip_page(&mut report, "not_published", doc_id, policy.private_pages);
             continue;
         };
+        // A re-read (#2122) goes out only with its scan held: the scan gate's
+        // release drops a page the controller lists as settled, and a page
+        // read whole is, so a parked re-read would never be sent.
+        if opts.column_cut_reread.is_some() && !gate.held(&found.batch, doc_id) {
+            skip_page(
+                &mut report,
+                "reread_scan_not_held",
+                doc_id,
+                policy.private_pages,
+            );
+            continue;
+        }
         if policy
             .min_damage
             .is_some_and(|min| !found.damage_rate.is_some_and(|damage| damage >= min))
@@ -953,6 +1106,48 @@ async fn enqueue_with_policy(
                 .next_message_time(doc_id, message_queued_at)?
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         };
+        if let Some(old) = &held_old {
+            if !held_attempt_settled(old, msg.score, settled) {
+                skip_page(&mut report, "outstanding", doc_id, policy.private_pages);
+                continue;
+            }
+            report.replaced_held += 1;
+        }
+        if let Some(q) = reserved {
+            // The reservation's own message goes out again, unchanged: the
+            // page must still be found where it was reserved, and the
+            // message is rebuilt from the row, with the time and score the
+            // reservation recorded, not the score the page has now.
+            let original = q.retry_message_at.filter(|_| {
+                q.batch == msg.batch
+                    && q.batch_version == found.batch_version
+                    && q.language == msg.language
+                    && q.reason == msg.reason.as_str()
+            });
+            let Some(at) = original else {
+                skip_page(
+                    &mut report,
+                    "reservation_differs",
+                    doc_id,
+                    policy.private_pages,
+                );
+                continue;
+            };
+            let msg = OcrMessage {
+                score: q.message_score,
+                queued_at: at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                ..msg
+            };
+            if let Err(e) = msg.validate() {
+                skip_page(&mut report, e.kind(), doc_id, policy.private_pages);
+                continue;
+            }
+            resend.push(msg);
+            if policy.max_queued.is_some_and(|max| resend.len() >= max) {
+                break;
+            }
+            continue;
+        }
         if let Err(e) = msg.validate() {
             skip_page(&mut report, e.kind(), doc_id, policy.private_pages);
             continue;
@@ -978,6 +1173,8 @@ async fn enqueue_with_policy(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
+                column_cut_reread: opts.column_cut_reread.clone(),
+                message_score: msg.score,
             },
             msg,
         ));
@@ -986,9 +1183,22 @@ async fn enqueue_with_policy(
         }
     }
     if opts.dry_run {
-        report.queued = dry_run_gate(gate, &out, &mut report);
+        report.queued = dry_run_gate(gate, &out, &mut report) + resend.len();
         tracing::info!(would_queue = report.queued, skipped = ?report.skipped, "ocr-enqueue dry run");
         return Ok(report);
+    }
+    for msg in &resend {
+        if let Some(l) = lease {
+            l.check()?;
+        }
+        queue
+            .send(queue_for(msg.reason), &msg.encode())
+            .await
+            .map_err(|e| {
+                e.context(format!("resending the reserved re-read of {}", msg.page))
+                    .context(SuccessfulSends(report.queued))
+            })?;
+        report.queued += 1;
     }
     if !out.is_empty() {
         send_all(
@@ -1095,8 +1305,8 @@ async fn withdraw_locked(
     for q in mine {
         let why = if q.reason != Reason::Bulk.as_str() {
             Some("not_bulk")
-        } else if ledger.outstanding(&q.doc_id).is_some() {
-            settled.has(&q.doc_id).then_some("controller_settled")
+        } else if let Some(reserved) = ledger.outstanding(&q.doc_id) {
+            settled.holds(reserved).then_some("controller_settled")
         } else if ledger.imported(&q.doc_id) {
             Some("imported")
         } else if ledger.withdrawn_from(&q.doc_id).is_some() {
@@ -1292,6 +1502,17 @@ async fn requeue_locked(
             skip(&mut report, e.kind(), &doc_id);
             continue;
         }
+        // A dead-lettered re-read (#2122) is queued again as one, and only
+        // with its scan held: the scan gate would park it and then drop it,
+        // since the page was read whole before.
+        let column_cut_reread = ledger
+            .queued
+            .get(&doc_id)
+            .and_then(|q| q.column_cut_reread.clone());
+        if column_cut_reread.is_some() && !gate.held(&msg.batch, &doc_id) {
+            skip(&mut report, "reread_scan_not_held", &doc_id);
+            continue;
+        }
         let attempt = ledger
             .attempts
             .get(&(doc_id.clone(), opts.plan.clone()))
@@ -1313,6 +1534,8 @@ async fn requeue_locked(
                     DateTime::parse_from_rfc3339(&msg.queued_at)?.with_timezone(&Utc),
                 ),
                 retry_run: None,
+                column_cut_reread,
+                message_score: msg.score,
             },
             msg,
         ));

@@ -2284,6 +2284,24 @@ class BoincJournalTests(unittest.TestCase):
             with self.assertRaises(c.CatalogError):
                 self.ingest("bad")
 
+    def test_a_cut_re_reads_marker_is_read_and_not_kept(self):
+        # #2122: the bridge marks a listed page of a column-cut plan with the list's sha256.
+        cut = copy.deepcopy(self.job)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        self.write(self.record(cut, reread="ab" * 32))
+        self.assertEqual(self.ingest()["inserted"], 1)
+        (item,) = self.runs()
+        self.assertTrue(item["data"]["engine"]["column_cut"])
+        self.assertNotIn("reread", json.dumps(item["data"]))
+        self.assertNotIn("reread", (self.work / "boinc-1.jsonl").read_text())
+        # A marker on a whole-page read, or one that is not a sha256, is refused.
+        for job, bad in ((self.job, "ab" * 32), (cut, "AB" * 32), (cut, "ab" * 31), (cut, 1), (cut, ["ab" * 32])):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            self.write(self.record(job, reread=bad))
+            with self.subTest(bad=bad), self.assertRaisesRegex(c.CatalogError, "re-read marker"):
+                self.ingest("bad")
+
     def test_failed_jobs_are_counted_by_class_and_profile(self):
         terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
         failed = lambda job, retry=None, **failure: self.record(
