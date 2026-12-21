@@ -1375,12 +1375,14 @@ pub(crate) fn checked_result(
 /// as its puts took, and `ocr-sync` checks every part against the ledger again before it
 /// imports it.
 ///
-/// The shared copy is locked only to pick the files it has not merged, to merge them and to
+/// The shared copy is locked only to pick the files it has not merged, to merge one file and to
 /// take the page: the listing and the reads run outside the lock, so one slow listing doesn't
-/// hold up the other jobs' lookups. Each import merges every file its own listing found before
-/// it takes its page. Two imports at once may both read a file written while they ran; it is
-/// merged once. The first load is made by one import while the others wait for it, so a group
-/// starting several imports at once reads the whole ledger once, not once per import.
+/// hold up the other jobs' lookups, and each file is merged as soon as it is read. Each import
+/// merges every file its own listing found before it takes its page. Two imports at once may
+/// both read a file written while they ran; it is merged once. The first load is made by one
+/// import while the others wait for it, so a group starting several imports at once reads the
+/// whole ledger once, not once per import; it then refreshes once more, for files written while
+/// it read.
 #[derive(Default)]
 pub struct CollectLedger {
     loaded: std::sync::Mutex<ledger::Tracked>,
@@ -1397,6 +1399,10 @@ impl CollectLedger {
     ) -> anyhow::Result<ledger::Ledger> {
         let mut first = self.first.lock().await;
         if !*first {
+            // The first load lists everything before it reads, and the reads take a while: a
+            // file written meanwhile (a dead letter, say) is picked up by a second, short
+            // refresh before any page is answered.
+            self.refresh_page(curated, doc_id).await?;
             let page = self.refresh_page(curated, doc_id).await?;
             *first = true;
             return Ok(page);
@@ -1413,15 +1419,13 @@ impl CollectLedger {
         let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
         let listed = ledger::list_files(curated).await?;
         let new = self.tracked().unseen(listed);
-        let mut files = Vec::with_capacity(new.len());
+        // Each file is merged as soon as it is read, under a short lock, so the decoded rows of
+        // the whole history are never held at once.
         for listed in new {
-            files.push(ledger::read_file(curated, listed, cache.as_deref()).await?);
+            let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+            self.tracked().merge(file);
         }
-        let mut tracked = self.tracked();
-        for file in files {
-            tracked.merge(file);
-        }
-        Ok(tracked.ledger.for_page(doc_id))
+        Ok(self.tracked().ledger.for_page(doc_id))
     }
 
     /// The shared copy. A file is marked merged only once its rows are in, and a row merged

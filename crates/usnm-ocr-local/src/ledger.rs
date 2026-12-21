@@ -748,7 +748,11 @@ async fn ledger_file(
         .await?
         .with_context(|| format!("{path} vanished"))?;
     if let Some(local) = local {
-        let partial = local.with_extension(format!("{}.partial", std::process::id()));
+        // One name per write: tasks of one process may cache the same file at once, and a
+        // shared name would be renamed away under the other.
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let partial = local.with_extension(format!("{}.{n}.partial", std::process::id()));
         std::fs::write(&partial, &bytes)
             .and_then(|()| std::fs::rename(&partial, &local))
             .with_context(|| format!("caching {path}"))?;

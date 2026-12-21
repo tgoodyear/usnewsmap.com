@@ -3501,6 +3501,89 @@ async fn a_cached_load_fetches_only_new_files_and_matches_a_full_load() {
     assert_eq!(third.outcomes, full.outcomes);
 }
 
+/// Holds every `get` until `n` have started, so that many tasks miss the cache together.
+#[derive(Debug)]
+struct GatedStore {
+    inner: Arc<dyn ObjectStore>,
+    gate: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl ObjectStore for GatedStore {
+    async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, usnm_store::StoreError> {
+        self.gate.wait().await;
+        self.inner.get(path).await
+    }
+    async fn put_new(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<bool, usnm_store::StoreError> {
+        self.inner.put_new(path, body, content_type).await
+    }
+    async fn put(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<(), usnm_store::StoreError> {
+        self.inner.put(path, body, content_type).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, usnm_store::StoreError> {
+        self.inner.list(prefix).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tasks_that_miss_the_cache_together_all_read_the_file() {
+    const TASKS: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path(), "curated");
+    let at = DateTime::from_timestamp(1_790_000_000, 0).unwrap();
+    let outcome = ledger::Outcome {
+        doc_id: "a".into(),
+        outcome: ledger::IMPORTED.into(),
+        cause: None,
+        kind: None,
+        source: "a.parquet".into(),
+        at,
+        run: "one".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(store.as_ref(), &[outcome], at, "one")
+        .await
+        .unwrap();
+    let curated = Arc::new(GatedStore {
+        inner: store,
+        gate: tokio::sync::Barrier::new(TASKS),
+    });
+    let cache = Arc::new(dir.path().join("cache"));
+    std::fs::create_dir(cache.as_ref()).unwrap();
+    let listed = ledger::list_files(curated.as_ref()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..TASKS {
+        let (curated, cache, listed) = (curated.clone(), cache.clone(), listed[0].clone());
+        tasks.spawn(async move {
+            ledger::read_file(curated.as_ref(), listed, Some(cache.as_ref())).await
+        });
+    }
+    while let Some(read) = tasks.join_next().await {
+        read.unwrap().expect("every task reads the file");
+    }
+    let left: Vec<_> = std::fs::read_dir(cache.as_ref())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        left.len(),
+        1,
+        "one cached copy and no partial files: {left:?}"
+    );
+}
+
 // The scan gate: nothing goes on the OCR queues unless its scan is held.
 
 /// Publish a fetched list newer than the fixture's, holding these
