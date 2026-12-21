@@ -883,12 +883,15 @@ select {
   min-height: 300px;
   isolation: isolate;
 }
-/* Overlaid deck canvas: basemap readiness is independent of result arrival.
+/* Basemap and deck canvases stay hidden until the first view's tiles are drawn, then fade in
+   together, so the style's blank background never flashes before tiles and dots.
    The shared reduced-motion rule below disables this transition. */
+.map--gated .maplibregl-canvas,
 .map--gated #search-overlay {
   opacity: 0;
   transition: opacity 180ms ease-out;
 }
+.map--basemap-ready .maplibregl-canvas,
 .map--basemap-ready #search-overlay {
   opacity: 1;
 }
