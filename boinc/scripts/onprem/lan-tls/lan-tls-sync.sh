@@ -4,13 +4,18 @@
 #
 #   lan-tls-sync.sh [--vault NAME] [--secret NAME] [--host NAME] [--dir DIR] [--group GROUP]
 #
+# There is no built-in vault name: it comes from --vault, else the environment variable
+# USNM_TLS_VAULT (the unit reads it from /etc/usnm-boinc/lan-tls.env), and must be the vault
+# the repository variable USNM_TLS_VAULT names. A missing, empty or malformed name stops
+# the script before it contacts anything.
+#
 # The secret (published by .github/workflows/origin-tls.yml, --target boinc-lan) is the
 # private key followed by the full chain, in PEM. The host can read only that secret. A
 # certificate that fails a check (wrong name, under 7 days left, key mismatch, untrusted
 # chain, or older than the installed one) leaves the installed pair untouched and exits 1.
 # "uninitialized", the bootstrap placeholder, is not an error.
 set -euo pipefail
-VAULT=usnmtlskvprodffapzy SECRET=usnm-prod-boinc-lan-tls HOST=boinc.usnewsmap.com
+VAULT='' VAULT_FLAG='' SECRET=usnm-prod-boinc-lan-tls HOST=boinc.usnewsmap.com
 DIR=/etc/usnm-boinc/lan-tls GROUP=caddy
 LOCK_FILE=/run/usnm-boinc-lan-tls.lock
 IDENTITY_ENDPOINT=${IDENTITY_ENDPOINT:-http://localhost:40342/metadata/identity/oauth2/token}
@@ -18,7 +23,7 @@ log() { echo "lan-tls-sync: $*" >&2; }
 fail() { log "$*"; exit 1; }
 while [ $# -gt 0 ]; do
   case "$1" in
-    --vault) VAULT=${2:?}; shift 2 ;;
+    --vault) [ $# -ge 2 ] || fail "--vault needs a value"; VAULT=$2 VAULT_FLAG=1; shift 2 ;;
     --secret) SECRET=${2:?}; shift 2 ;;
     --host) HOST=${2:?}; shift 2 ;;
     --dir) DIR=${2:?}; shift 2 ;;
@@ -26,7 +31,14 @@ while [ $# -gt 0 ]; do
     *) fail "unknown option $1" ;;
   esac
 done
-[[ $VAULT =~ ^[a-z0-9-]{3,24}$ && $SECRET =~ ^[A-Za-z0-9-]{1,127}$ ]] || fail "bad --vault or --secret"
+if [ -z "$VAULT_FLAG" ]; then
+  VAULT=${USNM_TLS_VAULT:-}
+  [ -n "$VAULT" ] || fail "the TLS Key Vault name is not set: pass --vault or set USNM_TLS_VAULT"
+fi
+# Azure's vault-name syntax; the name goes into a URL that carries a bearer token.
+[[ $VAULT =~ ^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$ && $VAULT != *--* ]] ||
+  fail "the TLS Key Vault name (--vault or USNM_TLS_VAULT) is not valid: 3-24 letters, digits and hyphens, starting with a letter, ending with a letter or digit, no two hyphens in a row"
+[[ $SECRET =~ ^[A-Za-z0-9-]{1,127}$ ]] || fail "bad --secret"
 [[ $DIR =~ ^/[A-Za-z0-9._/-]+$ ]] || fail "--dir: an absolute path"
 # The Arc key file's contents go to this endpoint: loopback only, as lib.sh's kv_token checks.
 [[ $IDENTITY_ENDPOINT =~ ^http://(localhost|127\.[0-9]+\.[0-9]+\.[0-9]+|\[::1\])(:[0-9]{1,5})?/[^[:space:]?#]*$ ]] ||

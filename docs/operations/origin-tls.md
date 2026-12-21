@@ -26,12 +26,16 @@ letters, digits and hyphens, starting with a letter, no two hyphens in a row); a
 and an explicitly empty flag, is rejected. The workflow reads `USNM_TLS_VAULT` from the
 repository variable of the same name.
 
-The BOINC server container's host reads the BOINC LAN certificate with
-`boinc/scripts/onprem/lan-tls/lan-tls-sync.sh`, which has its own vault setting (`--vault`,
-defaulting to the original production vault) and its unit does not pass one. The repository
-variable and the host's setting must name the same vault. Changing the variable alone leaves
-the host reading the old vault, and renewal still succeeds while the served certificate
-expires, so change the host's setting in the same rollout.
+The BOINC server's host reads the BOINC LAN certificate with
+`boinc/scripts/onprem/lan-tls/lan-tls-sync.sh`, which has no built-in vault name either. It
+takes the name from `--vault` or `USNM_TLS_VAULT`, checks it against the same syntax before
+any request, and rejects an empty `--vault` instead of falling back. Its unit reads
+`USNM_TLS_VAULT` from `/etc/usnm-boinc/lan-tls.env`, which `lan-tls-setup.sh` writes from its
+own `--vault` or `USNM_TLS_VAULT` (an existing file is kept when neither is given; with no
+name at all, setup stops). That value must name the same vault as the repository variable.
+Changing the variable alone leaves the host reading the old vault, and renewal still succeeds
+while the served certificate expires, so rerun the setup with the new name in the same
+rollout.
 
 If the vault already exists, the bootstrap changes its network rules and policy exemption only
 when it carries the tags this bootstrap sets (`purpose=production-origin-dns01`,

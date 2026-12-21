@@ -5,5 +5,7 @@ After=network-online.target himdsd.service
 
 [Service]
 Type=oneshot
+# USNM_TLS_VAULT=<vault name>, written by lan-tls-setup.sh. No leading dash: a missing file fails the unit.
+EnvironmentFile=/etc/usnm-boinc/lan-tls.env
 TimeoutStartSec=180
 ExecStart=/usr/local/sbin/usnm-boinc-lan-tls-sync

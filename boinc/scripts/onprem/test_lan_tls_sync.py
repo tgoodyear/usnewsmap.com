@@ -12,6 +12,110 @@ import unittest
 
 
 SCRIPT = Path(__file__).parent / "lan-tls/lan-tls-sync.sh"
+SETUP = Path(__file__).parent / "lan-tls/lan-tls-setup.sh"
+BAD_NAMES = ("ab", "a" * 25, "1vault", "vault-", "va--ult", "va_ult", "va.ult", "va ult",
+             "v/../x", "vault?x=1")
+
+
+class VaultSettingTests(unittest.TestCase):
+    """The TLS vault name has no default: --vault or USNM_TLS_VAULT, validated before any request."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        # Every curl and systemctl call is logged; curl then fails, so nothing is installed.
+        for name in ("curl", "systemctl"):
+            stub = self.bin / name
+            stub.write_text('#!/bin/sh\necho "$0 $*" >> "$CALL_LOG"\nexit 22\n')
+            stub.chmod(0o755)
+        self.calls = self.work / "calls.log"
+
+    def run_script(self, *args, vault=None):
+        """The script as the unit runs it, so an early exit shows nothing was contacted."""
+        env = {k: v for k, v in os.environ.items() if k != "USNM_TLS_VAULT"}
+        env.update(PATH=str(self.bin) + os.pathsep + os.environ["PATH"], CALL_LOG=str(self.calls))
+        if vault is not None:
+            env["USNM_TLS_VAULT"] = vault
+        return subprocess.run(
+            ["bash", str(SCRIPT.resolve()), *args], env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+
+    def secret_url(self, *args, vault):
+        """The Key Vault URL the script requests, with the token step stubbed."""
+        env = {**os.environ, "USNM_TLS_VAULT": vault, "CALL_LOG": str(self.calls),
+               "PATH": str(self.bin) + os.pathsep + os.environ["PATH"], "SCRIPT": str(SCRIPT.resolve())}
+        subprocess.run(
+            ["bash", "-c", 'source "$SCRIPT" "$@"; kv_token() { echo fake-token; }; '
+             f'DIR={self.work}/installed; sync_certificate', "bash", *args],
+            env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        return self.calls.read_text()
+
+    def assert_refused_first(self, result, pattern):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertRegex(result.stderr, pattern)
+        self.assertFalse(self.calls.exists(), "the script contacted something before refusing")
+
+    def test_missing_setting_names_flag_and_variable(self):
+        self.assert_refused_first(self.run_script(), r"--vault.*USNM_TLS_VAULT")
+        self.assert_refused_first(self.run_script(vault=""), r"--vault.*USNM_TLS_VAULT")
+
+    def test_malformed_names_are_rejected_from_flag_and_environment(self):
+        for bad in BAD_NAMES:
+            with self.subTest(bad=bad):
+                self.assert_refused_first(self.run_script(vault=bad), "not valid")
+                self.assert_refused_first(self.run_script("--vault", bad), "not valid")
+
+    def test_empty_flag_is_rejected_not_replaced_by_environment(self):
+        self.assert_refused_first(
+            self.run_script("--vault", "", vault="tls-vault-env"), "not valid|not set")
+
+    def test_no_built_in_default(self):
+        self.assertNotIn("usnmtlskvprodffapzy", SCRIPT.read_text())
+
+    def test_environment_name_is_used(self):
+        self.assertIn("https://tls-vault-env.vault.azure.net/secrets/",
+                      self.secret_url(vault="tls-vault-env"))
+
+    def test_flag_wins_over_environment(self):
+        url = self.secret_url("--vault", "tls-vault-flag", vault="tls-vault-env")
+        self.assertIn("https://tls-vault-flag.vault.azure.net/secrets/", url)
+        self.assertNotIn("tls-vault-env", url)
+
+
+class SetupEnvFileTests(unittest.TestCase):
+    """lan-tls-setup.sh reuses an existing EnvironmentFile value the way systemd reads it."""
+
+    def read(self, line):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lan-tls.env"
+            path.write_text(line + "\n")
+            out = subprocess.run(
+                ["bash", "-c", 'source "$1"; read_env_vault "$2"', "bash", str(SETUP), str(path)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
+        return out.stdout
+
+    def accepted(self, value):
+        return subprocess.run(
+            ["bash", "-c", 'v=$1; [[ $v =~ ^[A-Za-z][A-Za-z0-9-]{1,22}[A-Za-z0-9]$ && $v != *--* ]]',
+             "bash", value]).returncode == 0
+
+    def test_forms_systemd_accepts_give_the_bare_name(self):
+        for line in ("USNM_TLS_VAULT=tls-vault-test", 'USNM_TLS_VAULT="tls-vault-test"',
+                     "USNM_TLS_VAULT='tls-vault-test'", "  USNM_TLS_VAULT = tls-vault-test  ",
+                     '  USNM_TLS_VAULT="tls-vault-test"  '):
+            with self.subTest(line=line):
+                value = self.read(line)
+                self.assertEqual(value, "tls-vault-test")
+                self.assertTrue(self.accepted(value))
+
+    def test_mismatched_quotes_are_refused(self):
+        for line in ("USNM_TLS_VAULT=\"tls-vault-test'", "USNM_TLS_VAULT='tls-vault-test",
+                     'USNM_TLS_VAULT="tls-vault-test'):
+            with self.subTest(line=line):
+                self.assertFalse(self.accepted(self.read(line)))
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the host script requires GNU date")
@@ -92,6 +196,7 @@ class LanTlsSyncTests(unittest.TestCase):
             "SSL_CERT_FILE": str(self.root / "ca.pem"),
             "SSL_CERT_DIR": str(self.work / "no-system-certificates"),
             "IDENTITY_ENDPOINT": "http://localhost:40342/metadata/identity/oauth2/token",
+            "USNM_TLS_VAULT": "tls-vault-test",
             "FETCH_LOG": str(self.work / "fetch.log"),
             "TEST_LOCK": str(self.work / "sync.lock"),
             "START_LOG": str(self.work / "started.log"),
@@ -189,6 +294,7 @@ class LanTlsSyncTests(unittest.TestCase):
                     "PATH": str(self.bin) + os.pathsep + os.environ["PATH"],
                     "RUNTIME_DIRECTORY": str(self.work / "unrelated-runtime"),
                     "IDENTITY_ENDPOINT": "http://localhost:40342/metadata/identity/oauth2/token",
+                    "USNM_TLS_VAULT": "tls-vault-test",
                     "IDENTITY_REQUEST": str(marker),
                 },
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
