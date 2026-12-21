@@ -1,3 +1,4 @@
+import argparse
 import base64
 import gzip
 import json
@@ -5,6 +6,7 @@ import os
 import tempfile
 from pathlib import Path
 import shutil
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,58 @@ if __package__:
 else:
     import origin_tls as tls
     import origin_tls_bootstrap as bootstrap
+
+_SETTINGS = patch.dict(os.environ, {"USNM_TLS_VAULT": "tls-vault.example.invalid",
+                                    "USNM_OPERATOR_VAULT": "operator-vault.example.invalid"})
+
+
+def setUpModule():
+    """The scripts have no built-in vault names: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
+
+
+class VaultSettingTests(unittest.TestCase):
+    def test_missing_vault_names_the_flag_and_variable(self):
+        with patch.dict(os.environ):
+            os.environ.pop("USNM_TLS_VAULT")
+            with self.assertRaisesRegex(RuntimeError, "--vault.*USNM_TLS_VAULT"):
+                tls.vault()
+            with self.assertRaisesRegex(RuntimeError, "--vault.*USNM_TLS_VAULT"):
+                tls.secret("anything")
+
+    def test_missing_operator_vault_names_the_flag_and_variable(self):
+        with patch.dict(os.environ):
+            os.environ["USNM_OPERATOR_VAULT"] = " "
+            with self.assertRaisesRegex(RuntimeError, "--operator-vault.*USNM_OPERATOR_VAULT"):
+                tls.operator_vault()
+
+    def test_flag_is_copied_to_the_environment_for_certbot_hooks(self):
+        parser = argparse.ArgumentParser()
+        tls.add_vault_flags(parser, operator=True)
+        with patch.dict(os.environ):
+            tls.apply_vault_flags(parser.parse_args(["--vault", "a", "--operator-vault", "b"]))
+            self.assertEqual((os.environ["USNM_TLS_VAULT"], os.environ["USNM_OPERATOR_VAULT"]), ("a", "b"))
+            self.assertEqual((tls.vault(), tls.operator_vault()), ("a", "b"))
+
+    def test_main_fails_before_acting_without_a_vault(self):
+        with patch.dict(os.environ), patch.object(sys, "argv", ["origin_tls.py", "renew"]), \
+                patch.object(tls, "renew") as renew:
+            os.environ.pop("USNM_TLS_VAULT")
+            with self.assertRaises(RuntimeError):
+                tls.main()
+            renew.assert_not_called()
+
+    def test_bootstrap_requires_operator_vault_except_boinc_lan(self):
+        with patch.dict(os.environ), patch.object(bootstrap, "bootstrap_boinc_lan") as lan:
+            os.environ.pop("USNM_OPERATOR_VAULT")
+            with self.assertRaisesRegex(RuntimeError, "USNM_OPERATOR_VAULT"):
+                bootstrap.main([])
+            bootstrap.main(["--boinc-lan"])
+            lan.assert_called_once()
 
 
 class OriginTlsTests(unittest.TestCase):
@@ -203,7 +257,7 @@ class OriginTlsTests(unittest.TestCase):
                    c.args[c.args.index("--scope") + 1]) for c in azure.call_args_list]
         host = [g for g in grants if g[0] == bootstrap.BOINC_HOST_PRINCIPAL]
         self.assertEqual(host, [(bootstrap.BOINC_HOST_PRINCIPAL, "Key Vault Secrets User",
-                                 bootstrap.VAULT_SCOPE + "/secrets/" + spec["deploy"])])
+                                 bootstrap.vault_scope() + "/secrets/" + spec["deploy"])])
 
     def test_bootstrap_revokes_new_token_if_vault_write_fails(self):
         created = {"success": True, "result": {"id": "new-id", "value": "new-secret"}}
@@ -287,27 +341,27 @@ class OriginTlsTests(unittest.TestCase):
         self.assertEqual(vault["properties"]["publicNetworkAccess"], "Disabled")
         self.assertTrue(vault["properties"]["enableRbacAuthorization"])
         diagnostic, exemption, enable_network = request.call_args_list[1:]
-        self.assertIn(bootstrap.VAULT_SCOPE + "/providers/Microsoft.Insights/diagnosticSettings/",
+        self.assertIn(bootstrap.vault_scope() + "/providers/Microsoft.Insights/diagnosticSettings/",
                       diagnostic.args[1])
         self.assertEqual(diagnostic.args[3]["properties"], {
             "workspaceId": bootstrap.WORKSPACE,
             "logs": [{"category": "AuditEvent", "enabled": True}],
         })
-        self.assertIn(bootstrap.VAULT_SCOPE + "/providers/Microsoft.Authorization/policyExemptions/",
+        self.assertIn(bootstrap.vault_scope() + "/providers/Microsoft.Authorization/policyExemptions/",
                       exemption.args[1])
         self.assertEqual(exemption.args[3]["properties"]["exemptionCategory"], "Mitigated")
         self.assertEqual(enable_network.args[0], "PATCH")
-        self.assertIn(bootstrap.VAULT_SCOPE + "?", enable_network.args[1])
+        self.assertIn(bootstrap.vault_scope() + "?", enable_network.args[1])
         role_call = azure.call_args_list[-1].args
         self.assertEqual(role_call[role_call.index("--assignee-object-id") + 1],
                          "operator-object-id")
-        self.assertEqual(role_call[role_call.index("--scope") + 1], bootstrap.VAULT_SCOPE)
+        self.assertEqual(role_call[role_call.index("--scope") + 1], bootstrap.vault_scope())
         self.assertFalse(list(Path.cwd().glob(".origin-tls-vault-*.json")))
 
     def test_bootstrap_cli_pins_subscription_for_resource_writes(self):
         commands = (
             ("deployment", "group", "create", "--resource-group", "rg-usnm-prod"),
-            ("role", "assignment", "create", "--scope", bootstrap.VAULT_SCOPE),
+            ("role", "assignment", "create", "--scope", bootstrap.vault_scope()),
             ("role", "definition", "create", "--role-definition", "public-role.json"),
         )
         with patch.object(bootstrap.subprocess, "check_output", return_value=b"{}") as run:

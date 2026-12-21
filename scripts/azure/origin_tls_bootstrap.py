@@ -19,10 +19,15 @@ PRINCIPAL = "4d3deafd-dffb-4bc6-98ee-484b2bf61c89"
 # the BOINC server container's Arc machine identity, usnm-boinc-arcs-prod (#1357): it reads only the
 # BOINC LAN deploy secret.
 BOINC_HOST_PRINCIPAL = "0dd45a40-23bb-45e0-b205-b704bd10f3c6"
-VAULT_SCOPE = (
-    f"/subscriptions/{tls.SUBSCRIPTION}/resourceGroups/rg-usnm-prod"
-    f"/providers/Microsoft.KeyVault/vaults/{tls.VAULT}"
-)
+
+
+def vault_scope():
+    return (
+        f"/subscriptions/{tls.SUBSCRIPTION}/resourceGroups/rg-usnm-prod"
+        f"/providers/Microsoft.KeyVault/vaults/{tls.vault()}"
+    )
+
+
 WORKSPACE = (
     f"/subscriptions/{tls.SUBSCRIPTION}/resourceGroups/rg-usnm-prod"
     "/providers/Microsoft.OperationalInsights/workspaces/log-usnm-prod"
@@ -41,7 +46,7 @@ def provision_vault():
     operator = json.loads(az("ad", "signed-in-user", "show", "--query", "id"))
     role_id = "b86a8fe4-44ce-4948-aee5-eccb2c155cd7"  # Key Vault Secrets Officer
     management_token = tls.azure_token("https://management.azure.com/")
-    vault_url = f"https://management.azure.com{VAULT_SCOPE}?api-version=2023-07-01"
+    vault_url = f"https://management.azure.com{vault_scope()}?api-version=2023-07-01"
     try:
         tls.request("GET", vault_url, management_token)
         exists = True
@@ -54,7 +59,7 @@ def provision_vault():
         "contentVersion": "1.0.0.0",
         "resources": [{
             "type": "Microsoft.KeyVault/vaults", "apiVersion": "2023-07-01",
-            "name": tls.VAULT, "location": "eastus2",
+            "name": tls.vault(), "location": "eastus2",
             "tags": {"purpose": "production-origin-dns01", "managed-by": "origin_tls_bootstrap.py"},
             "properties": {
                 "tenantId": "a203c0c8-bd4b-4679-b826-4de746bee5da",
@@ -78,7 +83,7 @@ def provision_vault():
         path.unlink(missing_ok=True)
     tls.request(
         "PUT",
-        f"https://management.azure.com{VAULT_SCOPE}/providers/"
+        f"https://management.azure.com{vault_scope()}/providers/"
         "Microsoft.Insights/diagnosticSettings/usnm-origin-tls"
         "?api-version=2021-05-01-preview",
         management_token,
@@ -88,7 +93,7 @@ def provision_vault():
     # Never weaken the group policy or exempt any other vault. GitHub-hosted
     # runners need this endpoint; Entra secret-level RBAC remains enforced.
     exemption_url = (
-        f"https://management.azure.com{VAULT_SCOPE}/providers/"
+        f"https://management.azure.com{vault_scope()}/providers/"
         "Microsoft.Authorization/policyExemptions/usnm-origin-tls-github"
         "?api-version=2022-07-01-preview"
     )
@@ -107,18 +112,18 @@ def provision_vault():
                         "ipRules": [], "virtualNetworkRules": []},
     }})
     assignments = json.loads(az("role", "assignment", "list",
-                               "--assignee", operator, "--scope", VAULT_SCOPE))
+                               "--assignee", operator, "--scope", vault_scope()))
     if not any(item["roleDefinitionId"].endswith("/" + role_id) for item in assignments):
         az("role", "assignment", "create", "--assignee-object-id", operator,
-           "--assignee-principal-type", "User", "--role", role_id, "--scope", VAULT_SCOPE)
+           "--assignee-principal-type", "User", "--role", role_id, "--scope", vault_scope())
 
 
 def operator_token():
-    return tls.secret("cloudflare-api-token", vault=tls.OPERATOR_VAULT)
+    return tls.secret("cloudflare-api-token", vault_name=tls.operator_vault())
 
 
 def read_existing_token(timeout=300):
-    url = f"https://{tls.VAULT}.vault.azure.net/secrets/{tls.TOKEN_SECRET}?api-version=7.4"
+    url = f"https://{tls.vault()}.vault.azure.net/secrets/{tls.TOKEN_SECRET}?api-version=7.4"
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -185,7 +190,7 @@ def bootstrap_credentials():
     ):
         az("role", "assignment", "create", "--assignee-object-id", PRINCIPAL,
            "--assignee-principal-type", "ServicePrincipal", "--role", role,
-           "--scope", VAULT_SCOPE + "/secrets/" + name)
+           "--scope", vault_scope() + "/secrets/" + name)
     role_name = "usnm-origin-certificate-prod"
     roles = json.loads(az("role", "definition", "list", "--name", role_name))
     if not roles:
@@ -226,7 +231,7 @@ def bootstrap_boinc_lan():
     ):
         az("role", "assignment", "create", "--assignee-object-id", principal,
            "--assignee-principal-type", "ServicePrincipal", "--role", role,
-           "--scope", VAULT_SCOPE + "/secrets/" + name)
+           "--scope", vault_scope() + "/secrets/" + name)
     print("BOINC LAN certificate: OIDC identity writes its state and deploy secrets; "
           "the BOINC host reads only the deploy secret.")
 
@@ -241,7 +246,12 @@ def main(argv=None):
         "--boinc-lan", action="store_true",
         help="Only create the BOINC LAN certificate secrets and their secret-scoped grants",
     )
+    tls.add_vault_flags(parser, operator=True)
     args = parser.parse_args(argv)
+    tls.apply_vault_flags(args)
+    tls.vault()
+    if not args.boinc_lan:
+        tls.operator_vault()
     if args.rotate_dns_token:
         rotate_dns_token(force=True)
         return

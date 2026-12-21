@@ -19,6 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: prod
     timeout-minutes: 20
+    env:
+      # The script has no built-in vault name; certbot's hook processes inherit this.
+      USNM_TLS_VAULT: ${{ vars.USNM_TLS_VAULT }}
     concurrency:
       group: origin-tls-prod
       cancel-in-progress: false

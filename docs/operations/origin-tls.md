@@ -16,7 +16,16 @@ Run from the repository root as the authorized operator, signed in with `az
 login`. Requires `python3`, `certbot`, `openssl` and `dig`. Certbot's manual hooks
 use only Python's standard library; no Cloudflare plugin or token file is needed.
 
+Neither script has a built-in Key Vault name. Each takes the production vault from
+`--vault` or the environment variable `USNM_TLS_VAULT`, and the bootstrap also takes the
+operator's vault (the one holding the IP-restricted Cloudflare token) from `--operator-vault`
+or `USNM_OPERATOR_VAULT`. A run with a missing name exits at once with an error naming the
+flag and the variable. A flag is copied into the environment, so certbot's `auth` and
+`cleanup` hook processes see it too. The workflow reads `USNM_TLS_VAULT` from the repository
+variable of the same name.
+
 ```sh
+export USNM_TLS_VAULT=<production vault> USNM_OPERATOR_VAULT=<operator vault>
 python3 scripts/azure/origin_tls_bootstrap.py
 python3 scripts/azure/origin_tls.py renew --staging --no-bind
 python3 scripts/azure/origin_tls.py renew --no-bind
