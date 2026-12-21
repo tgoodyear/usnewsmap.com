@@ -608,7 +608,8 @@ def flocked(paths, existing, wait_secs, hold_limit=0.0, step=""):
                     taken = time.monotonic()
                     if hold_limit:
                         # Entered after the unlock callback: it stops before the lock goes.
-                        stack.enter_context(watched(hold_limit, step, " while it held the locks", hold_limit))
+                        stack.enter_context(watched(hold_limit, step, " while it held the locks",
+                                                    taken + hold_limit))
             if busy is None:
                 yield taken
                 return
@@ -1125,8 +1126,9 @@ def kept_digest(a):
 WATCHDOG = [sys.executable, "-I", "-c", """
 import os, select, signal, sys, time
 pid, secs, step, held = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
-limit = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
-end = time.monotonic() + limit if limit else None
+# The limit's end on time.monotonic(), which is the same clock in every process on the host:
+# the run's own start, not this process's.
+end = float(sys.argv[5]) if len(sys.argv) > 5 and float(sys.argv[5]) else None
 why = "did nothing for %g s" % secs
 while True:
     if end is not None and time.monotonic() >= end:
@@ -1151,11 +1153,11 @@ os._exit(1)
 
 
 @contextlib.contextmanager
-def watched(secs, step, held="", limit=0.0):
+def watched(secs, step, held="", until=0.0):
     """Yields the call that tells the watchdog the run is alive. The run reads the hand-off
     root and, for prune-job-pages, the archive while it holds the bridge's locks, and a read
     on a mount that stops answering has no time limit of its own."""
-    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs), step, held, str(limit)],
+    dog = subprocess.Popen(WATCHDOG + [str(os.getpid()), str(secs), step, held, repr(until)],
                            stdin=subprocess.PIPE, close_fds=True)
     try:
         yield lambda: os.write(dog.stdin.fileno(), b".")
@@ -1228,11 +1230,11 @@ def prune_job_pages(a):
             if a.delete and a.cursor and totals["last"] != written \
                     and time.monotonic() - checkpoint >= CHECKPOINT_SECS:
                 # Every job before this one is done: a run the watchdog ends keeps that.
-                try:
+                # Best effort: the write after the loop decides whether the run reports an error.
+                with contextlib.suppress(OSError):
                     write_cursor(a.cursor, totals["last"])
-                    written, checkpoint = totals["last"], time.monotonic()
-                except OSError as e:
-                    cursor_error = e
+                    written = totals["last"]
+                checkpoint = time.monotonic()
             # Before the cursor's jobs are skipped too: listing them takes time under the locks.
             # A resumed run starts with this job.
             if over_hold():

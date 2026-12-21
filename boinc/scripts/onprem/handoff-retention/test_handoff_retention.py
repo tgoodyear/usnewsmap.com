@@ -1112,10 +1112,28 @@ class PruneJobPages(unittest.TestCase):
             self.p.run("--delete", "--cursor", str(cursor))
         self.assertEqual(seen, [f"live/{jobs[0].name}", f"live/{jobs[1].name}", None])
 
+    def test_a_checkpoint_that_cannot_be_written_is_not_an_error(self):
+        jobs = [self.p.job(n) for n in (1, 2, 3)]
+        cursor = Path(self.tmp.name) / "pages.cursor"
+        calls = []
+        real = hr.write_cursor
+
+        def write_cursor(path, bundle):
+            calls.append(bundle)
+            if len(calls) == 1:
+                raise OSError("disk full")
+            real(path, bundle)
+
+        with mock.patch.object(hr, "CHECKPOINT_SECS", 0.0), mock.patch.object(hr, "write_cursor", write_cursor):
+            summary = self.p.run("--delete", "--cursor", str(cursor), "--max-jobs", "2")
+        self.assertEqual((self.p.code, summary["pages"], summary["stopped"]), (0, 2, "bound reached"))
+        self.assertEqual(cursor.read_text(), f"live/{jobs[1].name}\n")
+
     def test_the_watchdog_limit_holds_while_the_run_says_it_is_alive(self):
         started = time.monotonic()
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        dog = subprocess.Popen(hr.WATCHDOG + [str(sleeper.pid), "5", "test", "", "0.5"],
+        # The limit's end, on the clock both processes share.
+        dog = subprocess.Popen(hr.WATCHDOG + [str(sleeper.pid), "5", "test", "", repr(time.monotonic() + 0.5)],
                                stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         while dog.poll() is None and time.monotonic() - started < 10:
             with contextlib.suppress(BrokenPipeError):
