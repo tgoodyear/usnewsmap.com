@@ -420,7 +420,7 @@ class ResultsTest(unittest.TestCase):
         with mock.patch.object(results, "publish", side_effect=RuntimeError("load failed")), \
                 self.assertRaises(RuntimeError):
             results.run(args)
-        self.assertEqual(list(args.state_dir.iterdir()), [])
+        self.assertEqual([p.name for p in args.state_dir.iterdir()], ["v1-test.run.lock"])
 
     def test_a_record_that_expires_during_the_warm_does_not_skip(self):
         args = self.skip_args()
@@ -442,7 +442,7 @@ class ResultsTest(unittest.TestCase):
         self.assertIsNotNone(ours)
         self.assertIsNone(results.take_publication_record(args, self.collect_args_of(args)))  # the other run
         self.assertFalse(results.put_back_publication_record(args, self.collect_args_of(args), ours))
-        self.assertEqual(list(args.state_dir.iterdir()), [])
+        self.assertEqual([p.name for p in args.state_dir.iterdir()], ["v1-test.run.lock"])
 
     @staticmethod
     def collect_args_of(args):
@@ -450,6 +450,28 @@ class ResultsTest(unittest.TestCase):
         return [args.collector, "quality", "collect", "--campaign", args.campaign, "--root", root,
                 "--spool", "/project/usnmocr/results/0", "--qwen-root", root + "/no-qwen",
                 "--qwen-spool", root + "/no-qwen", "--cache", root + "/collected-parts"]
+
+    def test_a_second_run_of_the_same_root_is_deferred_while_the_first_holds_it(self):
+        args = self.skip_args()
+        args.state_dir.mkdir(parents=True)
+        with (args.state_dir / "v1-test.run.lock").open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with mock.patch.object(results.subprocess, "run") as remote, \
+                    mock.patch.object(results.sys, "stderr", new_callable=io.StringIO), \
+                    self.assertRaises(subprocess.CalledProcessError) as busy:
+                results.run(args)
+            self.assertEqual(busy.exception.returncode, 75)
+            remote.assert_not_called()
+        self.assertNotIn("unchanged", self.skip_run(args, warm_dirty=0)[0])
+
+    def test_a_record_that_cannot_be_set_aside_fails_the_root_before_it_collects(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        with mock.patch.object(results.os, "replace", side_effect=PermissionError("read-only")), \
+                mock.patch.object(results.subprocess, "run") as remote, \
+                self.assertRaises(RuntimeError):
+            results.run(args)
+        remote.assert_not_called()
 
     def test_a_skipped_root_keeps_the_time_of_its_load(self):
         args = self.skip_args()

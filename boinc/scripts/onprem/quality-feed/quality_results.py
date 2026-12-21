@@ -242,6 +242,13 @@ def take_publication_record(args, collect_args):
     held = path.with_name(f"{path.name}.held.{uuid.uuid4().hex}")
     try:
         os.replace(path, held)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        # Collecting with the record still in place could leave it standing for rows this run
+        # caches and never loads.
+        raise RuntimeError(f"cannot set aside {path}: {error}") from error
+    try:
         if publication_stands(args, collect_args, json.loads(held.read_bytes())):
             return held
     except (OSError, ValueError):
@@ -274,6 +281,23 @@ def record_publication(args, record):
 
 
 def run(args):
+    """One root, alone: with a --state-dir, a second run of the same root is deferred (exit 75)
+    while this one may still cache rows, so neither can put back a record of a publication that
+    the other's rows are not in."""
+    state_dir = getattr(args, "state_dir", None)
+    if state_dir is None:
+        return run_root(args)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / f"{args.campaign}.run.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"phase": "root_busy", "exit": 75}), file=sys.stderr, flush=True)
+            raise subprocess.CalledProcessError(75, ["root-lock"]) from None
+        return run_root(args)
+
+
+def run_root(args):
     root = f"/project/quality/{args.campaign}"
     qwen_root = f"/project/qwen/{args.qwen_campaign}" if args.qwen_campaign else root + "/no-qwen"
     warm = bool(getattr(args, "warm_without_lock", False))
