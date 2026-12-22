@@ -704,6 +704,23 @@ select {
 .toolbar__options:empty {
   display: none;
 }
+/* What an example's pages say, cut short until "More" is pressed. */
+.example-summary {
+  padding: 0 16px 8px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.example-summary p {
+  max-width: 60rem;
+  margin: 0;
+}
+.example-summary p.example-summary__cut {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
 /* Wide enough for "Link copied", so copying the link doesn't shift the buttons beside it. */
 .toolbar__share {
   min-width: 7em;
@@ -1414,6 +1431,11 @@ select {
 }
 #search-about details li p {
   margin: 0.25em 0;
+}
+
+/* Shown above the results instead (ExampleSummary.tsx). */
+body:has(.example-summary) #search-about .written-summary {
+  display: none;
 }
 
 /* An example page's links to other examples of its era, which the API puts

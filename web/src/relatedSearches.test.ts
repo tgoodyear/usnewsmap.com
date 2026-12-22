@@ -1,51 +1,99 @@
-import { afterEach, expect, test } from "vitest";
-import { syncRelatedSearches } from "./relatedSearches";
+import { renderHook, act, waitFor } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import { syncRelatedSearches, useExampleSummary } from "./relatedSearches";
 
 let stop = () => {};
 
 afterEach(() => {
   stop();
+  vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
   document.body.innerHTML = "";
 });
 
-const navigate = (url: string) => {
-  window.history.pushState(null, "", url);
-  window.dispatchEvent(new PopStateEvent("popstate"));
-};
+const navigate = (url: string) =>
+  act(() => {
+    window.history.pushState(null, "", url);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
 
-test("shows the links only while the loaded example's path is current", () => {
+const parts = (name: string) =>
+  `<section id="search-about"><h2>About this search: ${name}</h2><p class="written-summary">${name} summary</p></section>` +
+  `<nav id="related-searches"><a href="/examples/populists">${name} links</a></nav>`;
+const about = () => document.getElementById("search-about");
+const related = () => document.getElementById("related-searches");
+
+test("keeps the loaded example's parts only while its path is current", () => {
+  vi.stubGlobal("fetch", vi.fn());
   window.history.replaceState(null, "", "/examples/cross-of-gold");
-  document.body.innerHTML = '<div id="root"></div><nav id="related-searches"><a href="/examples/populists">P</a></nav>';
+  document.body.innerHTML = `<div id="root"></div>${parts("Gold")}`;
   stop = syncRelatedSearches();
-  const nav = document.getElementById("related-searches")!;
-  expect(nav.hidden).toBe(false);
+  const { result } = renderHook(() => useExampleSummary());
+  expect(result.current).toBe("Gold summary");
   navigate("/examples/cross-of-gold?place=P00001");
-  expect(nav.hidden).toBe(false);
-  navigate("/examples/whigs");
-  expect(nav.hidden).toBe(true);
+  expect(related()).not.toBeNull();
   navigate("/search/gold");
-  expect(nav.hidden).toBe(true);
-  window.history.replaceState(null, "", "/examples/cross-of-gold");
-  window.dispatchEvent(new PopStateEvent("popstate"));
-  expect(nav.hidden).toBe(false);
+  expect(about()).toBeNull();
+  expect(related()).toBeNull();
+  expect(result.current).toBe("");
+  navigate("/examples/cross-of-gold");
+  expect(about()).not.toBeNull();
+  expect(result.current).toBe("Gold summary");
+  expect(fetch).not.toHaveBeenCalled();
 });
 
-test("hides the About this search section with the links", () => {
-  window.history.replaceState(null, "", "/examples/cross-of-gold");
-  document.body.innerHTML =
-    '<div id="root"></div><section id="search-about"><h2>About this search</h2></section><nav id="related-searches"></nav>';
-  stop = syncRelatedSearches();
-  const about = document.getElementById("search-about")!;
-  expect(about.hidden).toBe(false);
-  navigate("/search/gold");
-  expect(about.hidden).toBe(true);
-  expect(document.getElementById("related-searches")!.hidden).toBe(true);
-});
-
-test("does nothing on a page without the links", () => {
+test("fetches the parts of an example opened from the home page, once", async () => {
+  const get = vi.fn(async () => new Response(`<html><body><div id="root"></div>${parts("Whigs")}</body></html>`));
+  vi.stubGlobal("fetch", get);
   document.body.innerHTML = '<div id="root"></div>';
   stop = syncRelatedSearches();
+  const { result } = renderHook(() => useExampleSummary());
+  navigate("/examples/whigs");
+  await waitFor(() => expect(result.current).toBe("Whigs summary"));
+  expect(about()?.textContent).toContain("About this search: Whigs");
+  expect(related()?.textContent).toBe("Whigs links");
+  navigate("/");
+  expect(about()).toBeNull();
+  navigate("/examples/whigs");
+  expect(result.current).toBe("Whigs summary");
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
+test("ignores an example's parts that arrive after leaving it", async () => {
+  let answer: (response: Response) => void = () => {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))),
+  );
+  stop = syncRelatedSearches();
+  navigate("/examples/whigs");
   navigate("/search/gold");
-  expect(document.getElementById("related-searches")).toBeNull();
+  await act(async () => {
+    answer(new Response(parts("Whigs")));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  expect(about()).toBeNull();
+});
+
+test("shows nothing when the fetch fails, and tries again on the next visit", async () => {
+  const get = vi
+    .fn()
+    .mockResolvedValueOnce(new Response("busy", { status: 503 }))
+    .mockResolvedValueOnce(new Response(parts("Whigs")));
+  vi.stubGlobal("fetch", get);
+  stop = syncRelatedSearches();
+  navigate("/examples/whigs");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  expect(about()).toBeNull();
+  navigate("/");
+  navigate("/examples/whigs");
+  await waitFor(() => expect(about()).not.toBeNull());
+});
+
+test("fetches nothing for a search that is not an example", () => {
+  vi.stubGlobal("fetch", vi.fn());
+  stop = syncRelatedSearches();
+  navigate("/search/gold");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(related()).toBeNull();
 });

@@ -902,8 +902,10 @@ const ABOUT_PLACES: usize = 5;
 /// if a summary was written, then what the search finds, in figures, then
 /// sample pages. The API puts it at
 /// the end of `<body>`, below the app, so it stays once the app replaces the
-/// static landing; `web/src/relatedSearches.ts` hides it when the address
-/// leaves the example. Empty when there is nothing to say.
+/// static landing. `web/src/relatedSearches.ts` takes it off the page when the
+/// address leaves the example, fetches it for an example opened in the app,
+/// and shows the written summary above the results. Empty when there is
+/// nothing to say.
 fn about_section(example: &crate::prewarm::Example, about: &str) -> String {
     if about.is_empty() {
         return String::new();
@@ -939,7 +941,12 @@ fn generated_summary(example: &crate::prewarm::Example) -> String {
     WRITTEN_SUMMARIES
         .get(&example.id)
         .filter(|written| written.aggregate == example.aggregate)
-        .map(|written| format!("<p>{}</p>", escape_html(&written.summary)))
+        .map(|written| {
+            format!(
+                "<p class=\"written-summary\">{}</p>",
+                escape_html(&written.summary)
+            )
+        })
         .unwrap_or_default()
 }
 
