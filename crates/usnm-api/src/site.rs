@@ -1570,7 +1570,7 @@ mod tests {
         let html = about_section(&example(&written.aggregate), "<p>Figures.</p>");
         assert!(
             html.contains(&format!(
-                "Gold &amp; silver</h2><p>{}</p><p>Figures.</p></section>",
+                "Gold &amp; silver</h2><p class=\"written-summary\">{}</p><p>Figures.</p></section>",
                 escape_html(&written.summary)
             )),
             "{html}"
