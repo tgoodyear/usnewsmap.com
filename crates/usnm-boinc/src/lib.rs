@@ -1302,6 +1302,15 @@ pub async fn export(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
             );
+            // Two scores one ulp apart can share an id (#2600): reuse the journal only for the
+            // same score, or for the reading a pre-#2574 exporter stored of it.
+            let (stored, score) = (old.job.message.score, job.message.score);
+            ensure!(
+                stored == score || stored == score.map(boinc::legacy_score),
+                "job {} was journaled for page {} with score {stored:?}, not {score:?}",
+                job.id,
+                row.doc_id
+            );
             if let Some((failed, timeout_secs, ..)) = retry {
                 ensure!(
                     old.job.message.queued_at == job.message.queued_at,

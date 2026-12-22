@@ -2246,6 +2246,20 @@ class BoincJournalTests(unittest.TestCase):
     def test_the_fixture_job_id_is_the_contract_crates_real_hash(self):
         self.assertEqual(c.boinc_job_identity(self.job), self.job["id"])
 
+    def test_scores_read_as_the_rust_contract_reads_them(self):
+        # The same values as legacy_score_tests in the contract crate (#2600).
+        self.assertEqual(c.boinc_legacy_score(0.23529411764705882), 0.2352941176470588)
+        self.assertEqual(c.boinc_legacy_score(32769.0 / 262144.0), 12500381469726562 / 1e17)
+        for same in (0.17192268565615462, 0.1724137931034483, 0.1, 1.0 / 3.0, 0.0, 1.0, 2.5e-9, None):
+            self.assertEqual(c.boinc_legacy_score(same), same)
+
+    def test_an_affected_score_accepts_the_new_and_the_exact_id(self):
+        job = json.loads(json.dumps(self.job))
+        job["message"]["score"] = 0.23529411764705882
+        new, exact = c.boinc_job_identity(job), c.boinc_job_identity(job, score=0.23529411764705882)
+        self.assertNotEqual(new, exact)
+        self.assertEqual(c.boinc_job_identities(job), {new, exact})
+
     def test_a_submitted_and_a_published_job_become_page_runs(self):
         published = self.other_job("sn00000001/1900-01-01/ed-1/seq-2")
         self.write(self.record(), None)
