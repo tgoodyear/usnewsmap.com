@@ -461,7 +461,17 @@ present, `jobs/<job id>/accepted/result.json`. It does not read the scan, the te
 or the layout, and a job directory that has no `record.json` yet is skipped and
 counted in the result. Anything the bridge would reject (an unknown field, a job
 directory that is not the job's id, a result for another job or scan, a symlink,
-an oversized file) fails the whole batch.
+an oversized file) fails the whole batch. A result whose engine writes out the
+default `kind: "tesseract"` matches a job that leaves it out, as it does in the
+bridge.
+
+A journal of any size is ingested. When it holds more than 10,000 jobs, or its
+evidence would pass 16 MiB, it is cut in job-id order into numbered parts: batch
+`<batch id>.p0001` in `<evidence-out stem>.p0001<suffix>`, and so on. Each part
+commits on its own. If a run stops partway, the same command with the same
+`--observed-at` finishes it: parts already in replay, an evidence file with the
+same bytes is reused, and one with other bytes is refused. The result reports
+`parts` and, for a cut journal, `replayed_parts`.
 
 Each row has the page's `loc:<doc_id>` page id and these fields:
 

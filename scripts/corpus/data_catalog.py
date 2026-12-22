@@ -23,6 +23,7 @@ import uuid
 MAX_BATCH = 16 * 1024 * 1024
 MAX_LINE = 64 * 1024
 MAX_EVENTS = 10000
+BOINC_PART_EVENTS = MAX_EVENTS  # Events per part of a large BOINC journal (#2490).
 MAX_RESULT = 1024 * 1024
 MAX_LIMIT = 100
 MAX_AGGREGATES = 24  # Eight built-in stages also fit dashboard coverage's 32-entry cap.
@@ -1209,10 +1210,42 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     return page_id, projection
 
 
+def boinc_parts(events):
+    """The journal's events cut, in job-id order, into batches the catalog takes in one piece:
+    at most BOINC_PART_EVENTS events and MAX_BATCH bytes each."""
+    parts, current, size = [], [], 0
+    for event in events:
+        line = len((canonical(event) + "\n").encode())
+        if current and (len(current) >= BOINC_PART_EVENTS or size + line > MAX_BATCH):
+            parts.append(current)
+            current, size = [], 0
+        current.append(event)
+        size += line
+    parts.append(current)
+    return parts
+
+
+def write_or_match_evidence(evidence_out, db, lines):
+    """Writes a new evidence file, or accepts one an earlier run of the same read left behind
+    when its bytes are identical, so an interrupted multi-part run can be run again."""
+    out = Path(evidence_out)
+    if out.exists() and not out.is_symlink():
+        protect_catalog_output(out, db)
+        with out.open("rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and
+                    stream.read(MAX_BATCH + 1) == "".join(lines).encode(),
+                    "evidence output exists with other content")
+        return out
+    return write_atomic_evidence(out, db, lines)
+
+
 def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_at=None):
     """The bridge's `jobs/<id>/record.json` journal (and each job's `accepted/result.json`, when
     present) -> boinc_run evidence, one per page job. Reads no other file: not the scan, text or
-    layout. A job directory with no record.json yet (a half-prepared job) is skipped and counted."""
+    layout. A job directory with no record.json yet (a half-prepared job) is skipped and counted.
+    A journal over one batch's limits is ingested as numbered parts (#2490): batch `<id>.pNNNN`
+    in `<evidence-out stem>.pNNNN<suffix>`. Each part is its own transaction, and running the
+    same read again replays the parts already in and adds the rest."""
     token(batch_id)
     token(source)
     observed = timestamp(observed_at if observed_at is not None else now())
@@ -1238,10 +1271,26 @@ def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_a
                  "source": source, "observed_at": observed, "page_id": page_id, "payload": projection}
         validate_event(event)
         require(len(canonical(event).encode()) <= MAX_LINE, "projected BOINC event exceeds 64 KiB")
-        events.append(canonical(event) + "\n")
+        events.append(event)
     require(events, "journal holds no job records")
-    result = ingest(db, write_atomic_evidence(evidence_out, db, events))
-    return dict(result, skipped=skipped)
+    parts = boinc_parts(events)
+    if len(parts) == 1:
+        result = ingest(db, write_or_match_evidence(evidence_out, db, [canonical(e) + "\n" for e in events]))
+        return dict(result, skipped=skipped, parts=1)
+    out = Path(evidence_out)
+    require(len(parts) <= 9999, "journal needs more than 9999 parts")
+    totals = {"batch_id": batch_id, "inserted": 0, "replayed": True, "skipped": skipped,
+              "parts": len(parts), "replayed_parts": 0}
+    for number, part in enumerate(parts, 1):
+        part_id = "%s.p%04d" % (batch_id, number)
+        token(part_id)
+        lines = [canonical(dict(event, batch_id=part_id)) + "\n" for event in part]
+        path = out.with_name("%s.p%04d%s" % (out.stem, number, out.suffix))
+        result = ingest(db, write_or_match_evidence(path, db, lines))
+        totals["inserted"] += result["inserted"]
+        totals["replayed_parts"] += result["replayed"]
+        totals["replayed"] = totals["replayed"] and result["replayed"]
+    return totals
 
 
 def ingest_worker(db, input_path, evidence_out, batch_id, source):
