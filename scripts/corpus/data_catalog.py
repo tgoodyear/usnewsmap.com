@@ -1028,18 +1028,45 @@ def boinc_engine_value(engine):
     return {"kind": "tesseract", "column_cut": False, **engine}
 
 
-def boinc_job_identity(job):
+def boinc_legacy_score(score):
+    """The score as serde_json read it before float_roundtrip (#2574, legacy_score in the Rust
+    contract): the digits of its JSON spelling as an integer, then one multiply or divide by a
+    power of ten. Job ids hash this value since #2600."""
+    if type(score) is not float or not math.isfinite(score) or score == 0.0:
+        return score
+    mantissa, _, exp = json.dumps(abs(score)).lower().partition("e")
+    fraction = mantissa.partition(".")[2]
+    significand = int(mantissa.replace(".", ""))
+    exponent = int(exp or 0) - len(fraction)
+    if abs(exponent) > 308:
+        return score
+    power = float(f"1e{abs(exponent)}")
+    read = float(significand) * power if exponent >= 0 else float(significand) / power
+    return math.copysign(read, score)
+
+
+def boinc_job_identities(job):
+    """The ids a first-attempt page job may carry: the current one (Job::identity, legacy score)
+    and the exact-score one exporters wrote between #2574 and #2600 (Job::exact_identity)."""
+    score = job["message"].get("score")
+    return {boinc_job_identity(job), boinc_job_identity(job, score=score)}
+
+
+def boinc_job_identity(job, score=None):
     """The job id the bridge computes for a first-attempt page job (Job::identity): SHA-256 of the
     compact JSON of (v, page, batch, language, reason, score, batch_version, scan, engine), with
-    the nested objects in the Rust structs' field order, not the file's."""
+    the nested objects in the Rust structs' field order, not the file's. The score is hashed as
+    boinc_legacy_score reads it unless one is given."""
     message, scan, engine = job["message"], job["scan"], job["engine"]
+    if score is None:
+        score = boinc_legacy_score(message.get("score"))
     ordered_engine = {key: engine[key] for key in BOINC_ENGINE_ORDER if key in engine}
     if ordered_engine.get("kind") == "tesseract":
         del ordered_engine["kind"]  # Skipped when serializing the default kind.
     if ordered_engine.get("column_cut") is False:
         del ordered_engine["column_cut"]  # Skipped when off (#2122), so a legacy job keeps its id.
     legacy = [job["v"], message["page"], message["batch"], message["language"], message["reason"],
-              message.get("score"), job["batch_version"], {key: scan[key] for key in BOINC_SCAN_ORDER},
+              score, job["batch_version"], {key: scan[key] for key in BOINC_SCAN_ORDER},
               ordered_engine]
     return hashlib.sha256(json.dumps(legacy, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -1171,7 +1198,7 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     check_boinc_job(job, record)
     attempt = job.get("attempt", 0)
     if attempt == 0 and job.get("retry_of") is None and job.get("lines") is None:
-        require(job["id"] == boinc_job_identity(job), "job identity mismatch")
+        require(job["id"] in boinc_job_identities(job), "job identity mismatch")
     require(record["stage"] in BOINC_STAGES, "invalid BOINC bridge stage")
     page_id = "loc:" + message["page"].replace("/", "_")
     terminal = record.get("terminal")

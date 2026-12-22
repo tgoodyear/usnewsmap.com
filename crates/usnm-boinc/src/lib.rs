@@ -1295,12 +1295,30 @@ pub async fn export(
                 "the deadline retry of job {failed} builds that job again"
             );
         }
+        // A journal written between #2574 and #2600 sits under the exact-score id. Exporting
+        // the page again under the new id would give it two root journals, so stop: settle or
+        // cancel that job first.
+        let exact = job.exact_identity()?;
+        ensure!(
+            exact == job.id || !dir(&opts.root, &exact)?.join("record.json").exists(),
+            "page {} has job {exact} journaled under its exact-score id (#2600); settle or cancel it before exporting the page again",
+            row.doc_id
+        );
         let job_dir = dir(&opts.root, &job.id)?;
         let record = if job_dir.join("record.json").exists() {
             let old = load(&opts.root, &job.id)?;
             ensure!(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
+            );
+            // Two scores one ulp apart can share an id (#2600): reuse the journal only for the
+            // same score, or for the reading a pre-#2574 exporter stored of it.
+            let (stored, score) = (old.job.message.score, job.message.score);
+            ensure!(
+                stored == score || stored == score.map(boinc::legacy_score),
+                "job {} was journaled for page {} with score {stored:?}, not {score:?}",
+                job.id,
+                row.doc_id
             );
             if let Some((failed, timeout_secs, ..)) = retry {
                 ensure!(

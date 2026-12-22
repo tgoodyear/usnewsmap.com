@@ -204,16 +204,63 @@ pub struct Job {
 fn is_first_attempt(attempt: &u32) -> bool {
     *attempt == 0
 }
+/// The score as serde_json read it before `float_roundtrip` (#2574): the digits of the JSON
+/// spelling as an integer, then one multiply or divide by a power of ten. Workers built before
+/// that change hash this value, so the id does too (#2600); the job still carries the exact
+/// score. Most scores read the same both ways. Some 16- and 17-digit ones read one ulp off.
+#[cfg(feature = "pipeline")]
+pub fn legacy_score(score: f64) -> f64 {
+    legacy_read(score).unwrap_or(score)
+}
+
+#[cfg(feature = "pipeline")]
+fn legacy_read(score: f64) -> Option<f64> {
+    if !score.is_finite() || score == 0.0 {
+        return None;
+    }
+    // The spelling a job file carries, plain (0.125) or exponential (1.25e-9).
+    let text = serde_json::to_string(&score.abs()).ok()?;
+    let (mantissa, exp) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.trim_start_matches('+').parse::<i32>().ok()?),
+        None => (text.as_str(), 0),
+    };
+    let fraction = mantissa.split_once('.').map_or("", |(_, f)| f);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let significand = digits.trim_start_matches('0').parse::<u64>().ok()?;
+    let exponent = exp - i32::try_from(fraction.len()).ok()?;
+    if exponent.unsigned_abs() > 308 {
+        return None;
+    }
+    let pow = format!("1e{}", exponent.unsigned_abs())
+        .parse::<f64>()
+        .ok()?;
+    let read = if exponent >= 0 {
+        significand as f64 * pow
+    } else {
+        significand as f64 / pow
+    };
+    Some(read.copysign(score))
+}
+
 #[cfg(feature = "pipeline")]
 impl Job {
+    /// The job's id: its score hashed as workers built before #2574 read it (#2600).
     pub fn identity(&self) -> anyhow::Result<String> {
+        self.identity_with(self.message.score.map(legacy_score))
+    }
+    /// The id an exporter between #2574 and #2600 gave the job, from its exact score. Journals
+    /// written then keep it, so validation still accepts it.
+    pub fn exact_identity(&self) -> anyhow::Result<String> {
+        self.identity_with(self.message.score)
+    }
+    fn identity_with(&self, score: Option<f64>) -> anyhow::Result<String> {
         let legacy = (
             self.v,
             &self.message.page,
             &self.message.batch,
             &self.message.language,
             self.message.reason,
-            self.message.score,
+            score,
             self.batch_version,
             &self.scan,
             &self.engine,
@@ -313,7 +360,8 @@ impl Job {
             "invalid batch version"
         );
         ensure!(
-            is_sha256(&self.id) && self.id == self.identity()?,
+            is_sha256(&self.id)
+                && (self.id == self.identity()? || self.id == self.exact_identity()?),
             "job identity mismatch"
         );
         ensure!(is_sha256(&self.scan.sha256), "invalid scan checksum");
@@ -967,6 +1015,41 @@ mod routing_tests {
 }
 
 #[cfg(all(test, feature = "pipeline"))]
+mod legacy_score_tests {
+    use super::legacy_score;
+
+    /// 0.23529411764705882 reads one ulp off the old way (#2600). The rest are from a bundle
+    /// that worker 106 refused, and read the same both ways.
+    #[test]
+    fn reads_scores_as_the_old_parser_did() {
+        let off = 0.235_294_117_647_058_82_f64;
+        assert_eq!(legacy_score(off), 0.235_294_117_647_058_8);
+        assert_ne!(legacy_score(off), off);
+        for same in [
+            0.171_922_685_656_154_62,
+            0.172_413_793_103_448_3,
+            0.1,
+            1.0 / 3.0,
+            0.0,
+            1.0,
+            2.5e-9,
+        ] {
+            assert_eq!(legacy_score(same).to_bits(), f64::to_bits(same), "{same}");
+        }
+        assert_eq!(legacy_score(-off), -legacy_score(off));
+    }
+
+    /// serde_json spells 32769/262144 as 0.12500381469726562, `{:e}` as ...563: the digits
+    /// come from the JSON spelling (review of #2601).
+    #[test]
+    fn reads_the_json_spelling() {
+        let tie = 32769.0_f64 / 262144.0;
+        assert_eq!(serde_json::to_string(&tie).unwrap(), "0.12500381469726562");
+        assert_eq!(legacy_score(tie), 12500381469726562_u64 as f64 / 1e17);
+    }
+}
+
+#[cfg(all(test, feature = "pipeline"))]
 mod column_cut_tests {
     use super::*;
     use crate::routing::EngineKind;
@@ -979,6 +1062,23 @@ mod column_cut_tests {
         job.engine.column_cut = true;
         job.id = job.identity().unwrap();
         job
+    }
+
+    /// An affected score hashes the way worker 106 reads it, and a journal written between
+    /// #2574 and #2600 under the exact score still validates (#2600).
+    #[test]
+    fn affected_score_ids() {
+        let mut job: Job = serde_json::from_str(LEGACY.trim_end()).unwrap();
+        job.message.score = Some(0.235_294_117_647_058_82);
+        let (new, exact) = (job.identity().unwrap(), job.exact_identity().unwrap());
+        assert_ne!(new, exact);
+        let mut read = job.clone();
+        read.message.score = Some(0.235_294_117_647_058_8);
+        assert_eq!(read.exact_identity().unwrap(), new);
+        for id in [new, exact] {
+            job.id = id;
+            job.validate().unwrap();
+        }
     }
 
     #[test]
