@@ -1,10 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { useExampleSummary } from "../relatedSearches";
 
-/** What the open example's pages say, above its results: two lines until "More" is pressed. */
+/**
+ * What the open example's pages say, above its results: two lines until "More" is pressed.
+ * Left out of share images, where the map needs the room.
+ */
 export function ExampleSummary() {
   const summary = useExampleSummary();
-  return summary ? <Text key={summary} text={summary} /> : null;
+  return summary && !("__USNM_SHARE_CAPTURE__" in window) ? <Text key={summary} text={summary} /> : null;
 }
 
 function Text({ text }: { text: string }) {
