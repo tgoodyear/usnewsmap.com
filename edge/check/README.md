@@ -607,6 +607,21 @@ Run it again after a change to `lookalike.py` or to a language's `equivalents`: 
 
 A dry run that fails for any reason, including an input file that is missing, unreadable or malformed JSON, removes that language's earlier `tasks.jsonl` and `report.txt` and replaces `report.json` with a failed one, so a stale dry run can't be loaded. The load's read-back compares the ids of both snapshots (before and after the send): a task another loader edits, deletes or inserts during the load fails the check.
 
+### Line pictures that show little more than the word
+
+An OCR line that holds one or two words made a line picture that was the word crop again, which shows the volunteer nothing new. When the word fills more than a third of the line picture's width, `line_clip.context_window` cuts the picture from the page again: at least 3.5 times the word's width and 20 word heights (up to 1600 pixels), with two word heights of page above and below, and with the word's box marked in it as before. `en_pick.py` and `tess_pick.py` do this when they build tasks. `build_tasks.py` and the tools that feed it take ready-made line images, so run `widen_lines.py` on what they built.
+
+For tasks that are already loaded, `tools/widen_lines.py` replaces the picture in two steps:
+
+```sh
+# where the page scans are (Pillow and numpy); its docstring has the row format
+python3 widen_lines.py cut --rows rows.jsonl --clips CLIPS --out-dir OUT
+# from the operator's machine: checks only, then again with --yes to send
+python3 widen_lines.py load --vault usnmtlskvprodffapzy --out-dir OUT
+```
+
+The bodies hold no page coordinates, so `cut` finds the loaded picture on its scan by matching pixels and accepts a correlation of 0.95 or more. `OUT/report.json` lists the tasks it left alone and why. A new picture gets a new clip key ending `_c`, because clips are cached for good. `load` changes `line` and `box` and no other key: ids, readings, word crops, answers and counts stay as they are. It sends each body with `if_body`, as `recompute_marks.py` does, and reads them all back. Record a load on the set's issue, since answers given before it were given with the old picture.
+
 ## Keeping build inputs
 
 From now on, when a language's tasks are built, the inputs are archived before the tasks are loaded, under the lake path `check-site/<lang>/<set>/` on the project's storage host (the host that holds the lake and the scan archive; the build host copies to it). The directory holds:

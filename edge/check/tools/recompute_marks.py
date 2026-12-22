@@ -143,9 +143,11 @@ class Site:
         self.base = f"{parsed.scheme}://{parsed.netloc}"
         self._token = token
 
-    def _request(self, path: str, data: bytes = None, timeout: int = 300) -> bytes:
-        req = urllib.request.Request(self.base + path, data=data, method="POST" if data is not None else "GET",
-                                     headers={"authorization": "Bearer " + self._token, "user-agent": "usnm-check-recompute/1"})
+    def _request(self, path: str, data: bytes = None, timeout: int = 300, method: str = None, content_type: str = None) -> bytes:
+        headers = {"authorization": "Bearer " + self._token, "user-agent": "usnm-check-recompute/1"}
+        if content_type:
+            headers["content-type"] = content_type
+        req = urllib.request.Request(self.base + path, data=data, method=method or ("POST" if data is not None else "GET"), headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
@@ -154,6 +156,10 @@ class Site:
 
     def dump_records(self, texts: dict = None) -> list:
         return records_from_dump(self._request("/admin/dump").decode("utf-8"), texts)
+
+    def put_clip(self, key: str, data: bytes) -> None:
+        """Store one JPEG clip (widen_lines.py)."""
+        self._request("/admin/clips/" + urllib.parse.quote(key), data, method="PUT", content_type="image/jpeg")
 
     def post_tasks(self, lines: list) -> dict:
         return json.loads(self._request("/admin/tasks", ("\n".join(lines) + "\n").encode("utf-8")))
