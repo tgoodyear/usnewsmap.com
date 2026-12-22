@@ -827,8 +827,8 @@ test("the toolbar's buttons stay put whichever measure is chosen", async ({ page
         }),
       ),
     );
-  // Both sides of the 1100 px switch between the one-row and stacked toolbars, and between.
-  for (const width of [1440, 1100, 1099, 900, 641]) {
+  // Both sides of the 1100 px switch between the one-row and stacked toolbars, and between; then phones.
+  for (const width of [1440, 1100, 1099, 900, 641, 390, 320]) {
     await page.setViewportSize({ width, height: 900 });
     await measure.getByRole("button", { name: "Pages" }).click();
     const first = await where();
@@ -847,6 +847,8 @@ test("the toolbar's buttons stay put whichever measure is chosen", async ({ page
     );
     const sorted = [...order].sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!);
     expect(order, `${width} px reading order`).toEqual(sorted);
+    // Phones: the view, the layer and Share in one row, over the measures.
+    if (width <= 640) expect(new Set(order.map(([row]) => row)).size, `${width} px rows`).toBe(2);
   }
 });
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { PHONE, useMediaQuery } from "../lib/useMediaQuery";
 
 async function preparePreview(link: string, signal: AbortSignal) {
   // Read fresh server metadata: the SPA's initial tags may describe another view.
@@ -31,6 +32,7 @@ async function preparePreview(link: string, signal: AbortSignal) {
 }
 
 export function ShareButton() {
+  const narrow = useMediaQuery(PHONE);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
   const [preview, setPreview] = useState<"idle" | "preparing" | "ready" | "error">("idle");
@@ -76,8 +78,14 @@ export function ShareButton() {
 
   return (
     <div className="toolbar__share">
-      <button type="button" className="button" disabled={preview === "preparing"} onClick={share}>
-        {copied ? "Link copied" : "Share"}
+      <button
+        type="button"
+        className="button"
+        aria-label={copied ? "Link copied" : undefined}
+        disabled={preview === "preparing"}
+        onClick={share}
+      >
+        {copied ? (narrow ? "Copied" : "Link copied") : "Share"}
       </button>
       <span className="share-status" role="status">
         {copyError && "Copy failed. Copy the address bar link."}
