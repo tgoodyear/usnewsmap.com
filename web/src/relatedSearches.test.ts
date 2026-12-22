@@ -59,6 +59,20 @@ test("fetches the parts of an example opened from the home page, once", async ()
   expect(get).toHaveBeenCalledTimes(1);
 });
 
+test("fetches the parts of an example first loaded at an address without them", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(parts("Whigs"))),
+  );
+  window.history.replaceState(null, "", "/examples/whigs?tab=table");
+  document.body.innerHTML = '<div id="root"></div>';
+  stop = syncRelatedSearches();
+  navigate("/");
+  navigate("/examples/whigs");
+  await waitFor(() => expect(about()).not.toBeNull());
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 test("ignores an example's parts that arrive after leaving it", async () => {
   let answer: (response: Response) => void = () => {};
   vi.stubGlobal(

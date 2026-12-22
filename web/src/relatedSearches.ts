@@ -47,7 +47,9 @@ async function fetchParts(path: string): Promise<HTMLElement[]> {
 export function syncRelatedSearches(): () => void {
   let path = pathNow();
   let shown = partsOf(document);
-  const known = new Map<string, HTMLElement[]>([[path, shown]]);
+  // The server leaves the parts out of an address with parameters, so none
+  // here does not mean the example has none.
+  const known = new Map<string, HTMLElement[]>(shown.length ? [[path, shown]] : []);
   const loading = new Set<string>();
   setSummary(shown);
 

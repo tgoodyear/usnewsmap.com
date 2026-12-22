@@ -1433,8 +1433,9 @@ select {
   margin: 0.25em 0;
 }
 
-/* Shown above the results instead (ExampleSummary.tsx). */
-body:has(.example-summary) #search-about .written-summary {
+/* Shown above the results instead (ExampleSummary.tsx), unless the app is
+   hidden for the static page (searchLanding.ts). */
+body:has(#root:not([hidden]) .example-summary) #search-about .written-summary {
   display: none;
 }
 
