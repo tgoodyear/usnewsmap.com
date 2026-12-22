@@ -700,6 +700,10 @@ pub(super) struct SearchPreview {
     html: String,
     total_hits: u64,
     sample_hits: usize,
+    /// The facts and sample pages of the "About this search" section, which
+    /// stays on the page below the app (`about_section`).
+    #[serde(default)]
+    about: String,
 }
 
 #[cfg(test)]
@@ -757,6 +761,7 @@ async fn search_preview_data(
         } else {
             ""
         };
+        let facts = about_facts(&summary, &search.bucket_spec(), rd);
         let top = summary.places.iter().max_by(|a, b| {
             a.hits
                 .cmp(&b.hits)
@@ -767,6 +772,7 @@ async fn search_preview_data(
                 html: format!("<section aria-label=\"Sample results\"><h2>Sample results</h2>{demo}<p>No matching newspaper pages.</p></section>"),
                 total_hits: summary.total_hits,
                 sample_hits: 0,
+                about: facts,
             });
         };
         let place = rd
@@ -789,6 +795,7 @@ async fn search_preview_data(
         .await?;
         let mut html = format!("<section aria-label=\"Sample results\"><h2>Sample results</h2>{demo}<p>{} matching newspaper pages in total. {} has the most hits ({} pages). Showing up to 10 earliest results from this city.</p><ol>", summary.total_hits, escape_html(&place), result.total);
         let sample_hits = result.hits.len();
+        let mut samples = String::new();
         for hit in result.hits {
             let title = rd
                 .titles
@@ -816,24 +823,30 @@ async fn search_preview_data(
                     )
                 })
                 .unwrap_or_default();
-            html.push_str(&format!("<li><p>{citation}{full_text}</p>"));
-            html.push_str(&preview_sources(&hit, rd));
+            samples.push_str(&format!("<li><p>{citation}{full_text}</p>"));
+            samples.push_str(&preview_sources(&hit, rd));
             for snippet in hit.snippets {
                 // Backend snippets already escape text; only highlight tags are markup.
-                html.push_str(&format!(
+                samples.push_str(&format!(
                     "<p>{}</p>",
                     snippet.replace("<mark>", "").replace("</mark>", "")
                 ));
             }
-            html.push_str("</li>");
+            samples.push_str("</li>");
         }
+        html.push_str(&samples);
         html.push_str(
             "</ol><p>The interactive map and full results require JavaScript.</p></section>",
+        );
+        let about = format!(
+            "{facts}<details><summary>Sample pages: the {sample_hits} earliest from {}</summary><ol>{samples}</ol></details>",
+            escape_html(&place)
         );
         Ok::<_, ApiError>(SearchPreview {
             html,
             total_hits: summary.total_hits,
             sample_hits,
+            about,
         })
     };
     let job = Job::search("site-preview", background, state.config.compute_cap);
@@ -851,6 +864,154 @@ async fn search_preview_data(
     let body = body.ok_or(ApiError::Busy)?;
     serde_json::from_slice(&body)
         .map_err(|error| ApiError::Backend(format!("invalid search preview cache: {error}")))
+}
+
+/// How many places the "About this search" section lists.
+const ABOUT_PLACES: usize = 5;
+
+/// The "About this search" section of an example page: what the search
+/// finds, in figures from its summary, then sample pages. The API puts it at
+/// the end of `<body>`, below the app, so it stays once the app replaces the
+/// static landing; `web/src/relatedSearches.ts` hides it when the address
+/// leaves the example. Empty when there is nothing to say.
+fn about_section(example: &crate::prewarm::Example, about: &str) -> String {
+    if about.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<section id=\"search-about\" aria-labelledby=\"search-about-title\"><h2 id=\"search-about-title\">About this search: {}</h2>{about}</section>",
+        escape_html(&example.title)
+    )
+}
+
+/// The figures the "About this search" section gives, as HTML.
+fn about_facts(
+    summary: &usnm_search::Summary,
+    buckets: &usnm_core::time::BucketSpec,
+    rd: &crate::refdata::RefData,
+) -> String {
+    use usnm_core::time::date_from_day;
+
+    let (Some(first), Some(last)) = (summary.first_day, summary.last_day) else {
+        return "<p>No matching newspaper pages.</p>".to_owned();
+    };
+    let pages = plural(summary.total_hits, "matching page", "matching pages");
+    let papers = plural(summary.papers.len() as u64, "newspaper", "newspapers");
+    let days = plural(summary.days, "day", "days");
+    let span = if first == last {
+        format!("on {}", long_date(date_from_day(first)))
+    } else {
+        format!(
+            "from {} to {}, on about {days}",
+            long_date(date_from_day(first)),
+            long_date(date_from_day(last))
+        )
+    };
+    let mut html = format!("<p>{pages} in {papers}, {span}.");
+    // The busiest bucket of the timeline; the earliest on a tie.
+    let peak = summary
+        .series
+        .iter()
+        .enumerate()
+        .rev()
+        .max_by_key(|(_, hits)| **hits)
+        .filter(|(_, hits)| **hits > 0);
+    if let Some((index, hits)) = peak {
+        if summary.series.iter().filter(|h| **h > 0).count() > 1 {
+            html.push_str(&format!(
+                " The most came in {} ({}).",
+                bucket_label(buckets, index),
+                plural(*hits, "page", "pages")
+            ));
+        }
+    }
+    html.push_str("</p>");
+    let mut places: Vec<_> = summary.places.iter().collect();
+    places.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.place_id.cmp(&b.place_id))
+    });
+    if !places.is_empty() {
+        html.push_str("<p>Places with the most matching pages:</p><ol>");
+        for place in places.iter().take(ABOUT_PLACES) {
+            let name = rd.place(&place.place_id).map_or_else(
+                || place.place_id.clone(),
+                |p| format!("{}, {}", p.name, p.state),
+            );
+            html.push_str(&format!(
+                "<li>{}: {}</li>",
+                escape_html(&name),
+                plural(place.hits, "page", "pages")
+            ));
+        }
+        html.push_str("</ol>");
+    }
+    let languages: Vec<String> = summary
+        .languages
+        .iter()
+        .map(|l| {
+            format!(
+                "{} ({})",
+                escape_html(&usnm_core::names::language_name(&l.key)),
+                plural(l.hits, "page", "pages")
+            )
+        })
+        .collect();
+    if languages.len() > 1 || summary.languages.iter().any(|l| l.key != "eng") {
+        // A page of a paper catalogued in several languages counts in each.
+        let counted: u64 = summary.languages.iter().map(|l| l.hits).sum();
+        let note = if counted > summary.total_hits {
+            " A paper catalogued in several languages counts in each."
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            "<p>Languages of the papers: {}.{note}</p>",
+            languages.join(", ")
+        ));
+    }
+    html
+}
+
+/// "1 page", "4,210 pages".
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", group_digits(n))
+    }
+}
+
+/// 4210 as "4,210".
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "April 15, 1912".
+fn long_date(date: chrono::NaiveDate) -> String {
+    date.format("%B %-d, %Y").to_string()
+}
+
+/// A timeline bucket in words: "1912", "April 1912", "the week of April 15,
+/// 1912" or "April 15, 1912".
+fn bucket_label(buckets: &usnm_core::time::BucketSpec, index: usize) -> String {
+    use usnm_core::time::BucketUnit;
+    let start = buckets.bucket_start(index);
+    match buckets.unit {
+        BucketUnit::Year => start.format("%Y").to_string(),
+        BucketUnit::Month => start.format("%B %Y").to_string(),
+        BucketUnit::Week => format!("the week of {}", long_date(start)),
+        BucketUnit::Day => long_date(start),
+    }
 }
 
 fn preview_sources(hit: &usnm_search::Hit, rd: &crate::refdata::RefData) -> String {
@@ -954,6 +1115,8 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
                         let map = social::search_map_path(&state, example).await;
                         let related = related_links(example, |path| state.sitemap.contains(path));
                         body = search_landing(body, &preview.html, example, map.as_deref());
+                        body =
+                            insert_before_body_end(body, &about_section(example, &preview.about));
                         body = insert_before_body_end(body, &related);
                     }
                     Err(error) => {
@@ -1261,6 +1424,26 @@ mod tests {
                 assert!(examples::for_path(path).is_some_and(|e| e.era == example.era));
             }
         }
+    }
+
+    #[test]
+    fn about_figures_read_as_words() {
+        use usnm_core::time::{BucketSpec, BucketUnit};
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(4210), "4,210");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(plural(1, "page", "pages"), "1 page");
+        assert_eq!(plural(1000, "page", "pages"), "1,000 pages");
+        let d = |s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let spec = |unit| BucketSpec::new(unit, d("1912-01-01"), d("1913-12-31"));
+        assert_eq!(bucket_label(&spec(BucketUnit::Year), 1), "1913");
+        assert_eq!(bucket_label(&spec(BucketUnit::Month), 3), "April 1912");
+        assert_eq!(
+            bucket_label(&spec(BucketUnit::Week), 15),
+            "the week of April 15, 1912"
+        );
+        assert_eq!(bucket_label(&spec(BucketUnit::Day), 0), "January 1, 1912");
     }
 
     #[test]

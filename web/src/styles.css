@@ -1388,6 +1388,38 @@ select {
   text-decoration: underline;
 }
 
+/* An example page's "About this search" section, which the API puts at the
+   end of <body>, below the app (site.rs about_section). */
+#search-about {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 24px 16px 8px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+#search-about h2 {
+  font-size: 1.05rem;
+  margin: 0 0 0.5em;
+}
+#search-about ol {
+  margin: 0.25em 0 0.75em;
+  padding-left: 1.5em;
+}
+#search-about details {
+  margin-top: 0.75em;
+}
+#search-about summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+#search-about details li p {
+  margin: 0.25em 0;
+}
+#search-about .about-generated-note {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
 /* An example page's links to other examples of its era, which the API puts
    at the end of <body>, below the app (site.rs related_links). */
 #related-searches {

@@ -31,6 +31,18 @@ test("shows the links only while the loaded example's path is current", () => {
   expect(nav.hidden).toBe(false);
 });
 
+test("hides the About this search section with the links", () => {
+  window.history.replaceState(null, "", "/examples/cross-of-gold");
+  document.body.innerHTML =
+    '<div id="root"></div><section id="search-about"><h2>About this search</h2></section><nav id="related-searches"></nav>';
+  stop = syncRelatedSearches();
+  const about = document.getElementById("search-about")!;
+  expect(about.hidden).toBe(false);
+  navigate("/search/gold");
+  expect(about.hidden).toBe(true);
+  expect(document.getElementById("related-searches")!.hidden).toBe(true);
+});
+
 test("does nothing on a page without the links", () => {
   document.body.innerHTML = '<div id="root"></div>';
   stop = syncRelatedSearches();
