@@ -786,12 +786,14 @@ impl IndexSink for QuickwitSink {
         }
         let id = self.index.clone().context("no index created")?;
         let via_kafka = self.kafka_index.as_ref() == Some(&id);
-        // A writer cluster: first the source's checkpoint at the last record
-        // of every partition. A release's producer waited for that already
-        // (`Producer::drain`); a finish sends nothing, so it waits here.
-        // Unless the stopped release deleted the source and not yet its
-        // topic: a deleted source has no checkpoint to move, and it went
-        // only after every record was indexed.
+        // A finish on a writer cluster: first the source's checkpoint at the
+        // last record of every partition. A release's producer waited for
+        // that already (`Producer::drain`), so a release asks Kafka nothing
+        // here: a broker that is gone by now would fail it before the line
+        // that lets a finish take it up. Nor does a finish whose stopped
+        // release deleted the source and not yet its topic: a deleted source
+        // has no checkpoint to move, and it went only after every record was
+        // indexed.
         let source_left = match (via_kafka, &self.cluster) {
             (true, Some(_)) if self.resumed => {
                 let sources = self.node().sources(&id).await?;
@@ -805,10 +807,9 @@ impl IndexSink for QuickwitSink {
                 }
                 left
             }
-            _ => true,
+            _ => false,
         };
-        if let (true, true, Some(_), Some(k)) = (via_kafka, source_left, &self.cluster, &self.kafka)
-        {
+        if let (true, Some(k)) = (source_left, &self.kafka) {
             match k.ends(&id).await? {
                 Some((earliest, ends)) => {
                     tracing::info!(
