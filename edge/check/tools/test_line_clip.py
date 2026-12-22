@@ -180,5 +180,27 @@ class BuildTasks(unittest.TestCase):
             self.assertEqual(both_size, (108 - (13 - 7), 51))
 
 
+class Context(unittest.TestCase):
+    def test_a_line_with_other_words_keeps_its_picture(self):
+        self.assertIsNone(line_clip.context_window((0, 90, 300, 130), [50, 100, 100, 20], (5000, 7000)))
+
+    def test_a_one_word_line_is_widened_round_the_word(self):
+        """sn83045348 1883-04-25 page 6: the line picture was the word crop again."""
+        x0, y0, x1, y1 = line_clip.context_window((990, 1990, 1110, 2040), [1000, 2000, 100, 30], (5000, 7000))
+        self.assertEqual((x0, x1), (750, 1350))  # 20 word heights, centred
+        self.assertEqual((y0, y1), (1940, 2090))
+
+    def test_stays_on_the_page_and_holds_the_old_picture(self):
+        window = line_clip.context_window((0, 0, 130, 45), [10, 5, 110, 30], (5000, 7000))
+        self.assertEqual(window, (0, 0, 600, 95))
+        self.assertEqual(line_clip.context_window((880, 100, 1000, 150), [890, 110, 100, 30], (1000, 7000))[2], 1000)
+
+    def test_no_wider_window_on_a_small_image(self):
+        self.assertIsNone(line_clip.context_window((0, 0, 120, 50), [10, 10, 100, 30], (120, 50)))
+
+    def test_key(self):
+        self.assertEqual(line_clip.context_key("cs/s/lines/sn1.x_w7_b.jpg"), "cs/s/lines/sn1.x_w7_b_c.jpg")
+
+
 if __name__ == "__main__":
     unittest.main()

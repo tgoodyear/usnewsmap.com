@@ -54,6 +54,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import line_clip  # noqa: E402
 import merged_lines as ml  # noqa: E402
 import recompute_marks as rm  # noqa: E402  (the admin-route client; stdlib only)
 
@@ -308,7 +309,7 @@ def measure(tasks: dict, alto: dict, clips: Clips, factor: float, min_lines: int
         for tid in everyone[(page, set_name)]:
             key = tasks[tid]["body"].get("line")
             if key not in got:
-                got[key] = clips.height(key)
+                got[key] = None if line_clip.is_context_key(key) else clips.height(key)  # a widened picture is taller than its line
         lines = {}  # by the source line, not the clip key: one line is several tasks
         for tid in everyone[(page, set_name)]:
             ref = line_ref(page, split_task_id(tid)[2])
@@ -321,7 +322,9 @@ def measure(tasks: dict, alto: dict, clips: Clips, factor: float, min_lines: int
             if h:
                 results[tid].update(how="clip", height=h, median=median)
             else:
-                results[tid].update(how="unmeasured", flagged=False, why="page not in the archives and no line clip" if page else "no page in the body")
+                why = "page not in the archives and the line picture was widened" if line_clip.is_context_key(tasks[tid]["body"].get("line")) \
+                    else "page not in the archives and no line clip"
+                results[tid].update(how="unmeasured", flagged=False, why=why if page else "no page in the body")
     for tid, res in results.items():
         if res["how"] != "unmeasured":
             res["flagged"] = ml.is_merged(res["height"], res["median"], factor)

@@ -48,9 +48,13 @@ import json
 import os
 import random
 import re
+import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
 from difflib import SequenceMatcher
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import line_clip  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("build_tasks", os.path.join(HERE, "build_tasks.py"))
@@ -300,6 +304,23 @@ def clip(page_img, box: list, pad_x: int, pad_y: int) -> tuple:
     return page_img.crop(c), c
 
 
+def write_line_clip(page_img, line: list, word: list, key: str, quality: int, out_dir: str) -> tuple:
+    """Save the line picture of `word` in the line box `line` (both [x, y, w, h]) and return (its clip key, its window on the
+    page). A line the word nearly fills is cut with more of the page around it, under a key of its own
+    (line_clip.context_window)."""
+    h = word[3]
+    img, crop = clip(page_img, line, max(6, int(h // 2)), max(4, int(h // 3)))
+    window = line_clip.context_window(crop, word, page_img.size)
+    if window:
+        img, crop, key = page_img.crop(window), window, line_clip.context_key(key)
+    if img.size[0] > MAX_LINE_WIDTH:
+        img = img.resize((MAX_LINE_WIDTH, max(1, round(img.size[1] * MAX_LINE_WIDTH / img.size[0]))))
+    path = os.path.join(out_dir, "clips", key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    img.save(path, quality=quality)
+    return key, crop
+
+
 def write_task(r: dict, args, root: str, out_dir: str, images: dict, f) -> None:
     from PIL import Image
     page = r["page"]
@@ -316,11 +337,7 @@ def write_task(r: dict, args, root: str, out_dir: str, images: dict, f) -> None:
     wimg, _ = clip(img, [x, y, w, h], max(4, h // 4), max(3, h // 6))
     wimg.save(os.path.join(out_dir, "clips", word_key), quality=args.quality)
     lx0, ly0, lx1, ly1 = r["word"]["line_box"]
-    limg, (cx0, cy0, cx1, cy1) = clip(img, [lx0, ly0, lx1 - lx0, ly1 - ly0], max(6, int(h // 2)), max(4, int(h // 3)))
-    if limg.size[0] > MAX_LINE_WIDTH:
-        scale = MAX_LINE_WIDTH / limg.size[0]
-        limg = limg.resize((MAX_LINE_WIDTH, max(1, round(limg.size[1] * scale))))
-    limg.save(os.path.join(out_dir, "clips", line_key), quality=args.quality)
+    line_key, (cx0, cy0, cx1, cy1) = write_line_clip(img, [lx0, ly0, lx1 - lx0, ly1 - ly0], [x, y, w, h], line_key, args.quality, out_dir)
     cw, ch = cx1 - cx0, cy1 - cy0
     a_is = side(args.side_key, r["id"])
     b_is = "loc" if a_is == "xiaomi" else "xiaomi"
