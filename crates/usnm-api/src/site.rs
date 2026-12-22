@@ -935,8 +935,8 @@ static WRITTEN_SUMMARIES: std::sync::LazyLock<std::collections::HashMap<String, 
         })
     });
 
-/// What the example's sampled pages say, written ahead of time by Claude,
-/// with a note that says so. Empty when the example has no summary, or its
+/// What the example's sampled pages say, written ahead of time by an AI
+/// model, with a note that says so. Empty when the example has no summary, or its
 /// query has changed since the pages were sampled.
 fn generated_summary(example: &crate::prewarm::Example) -> String {
     WRITTEN_SUMMARIES
@@ -944,7 +944,7 @@ fn generated_summary(example: &crate::prewarm::Example) -> String {
         .filter(|written| written.aggregate == example.aggregate)
         .map(|written| {
             format!(
-                "<p>{}</p><p class=\"about-generated-note\">Written by Claude, an AI model, from the machine-read text of {}. It may contain errors.</p>",
+                "<p>{}</p><p class=\"about-generated-note\">Written by an AI model from the machine-read text of {}. It may contain errors.</p>",
                 escape_html(&written.summary),
                 plural(written.pages, "sampled page", "sampled pages")
             )
@@ -1573,7 +1573,7 @@ mod tests {
         let html = about_section(&example(&written.aggregate), "<p>Figures.</p>");
         assert!(
             html.contains(&format!(
-                "Gold &amp; silver</h2><p>{}</p><p class=\"about-generated-note\">Written by Claude, an AI model, from the machine-read text of {} sampled pages. It may contain errors.</p><p>Figures.</p></section>",
+                "Gold &amp; silver</h2><p>{}</p><p class=\"about-generated-note\">Written by an AI model from the machine-read text of {} sampled pages. It may contain errors.</p><p>Figures.</p></section>",
                 escape_html(&written.summary),
                 written.pages
             )),

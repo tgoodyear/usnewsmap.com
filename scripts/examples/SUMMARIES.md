@@ -1,8 +1,8 @@
 # Written summaries on example pages
 
 Each example page (`/examples/ID`) can open its "About this search" section
-with a short summary of what its matching pages say. Claude, an AI model,
-writes them ahead of time from a sample of pages; the page says so below the
+with a short summary of what its matching pages say. An AI model writes them
+ahead of time from a sample of pages; the page says so below the
 text. The site reads them from
 `crates/usnm-api/src/site/example_summaries.json` and shows one only while the
 example's query is the one its pages were sampled with.
@@ -11,7 +11,7 @@ example's query is the one its pages were sampled with.
    `python3 scripts/examples/sample_pages.py --out-dir DIR --base URL`.
    It takes up to 24 pages per example, spread over its places by hits. Point
    `--base` at a local API to keep the load off the public site.
-2. Have Claude write one `ID.json` per example, by the rules below:
+2. Have the model write one `ID.json` per example, by the rules below:
    `{"id": "ID", "summary": "TEXT" or null, "pages_used": N}`.
 3. Have every summary checked against its excerpts, claim by claim, by a
    reader that did not write it, and correct what fails. In the first run 258
