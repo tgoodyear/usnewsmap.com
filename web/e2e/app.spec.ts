@@ -811,7 +811,8 @@ test("Pages and Median date list places beside the map, and the lists can be hid
 });
 
 test("the toolbar's buttons stay put whichever measure is chosen", async ({ page }) => {
-  await page.goto("/?q=gold&from=1895-01-01&to=1897-12-31&bucket=month");
+  // A term in English and French papers, so the fixtures have the five places the relative rate needs.
+  await page.goto("/?q=convention&bucket=month");
   const measure = page.getByRole("group", { name: "Measure" });
   await expect(measure).toBeVisible();
   const where = async () =>
