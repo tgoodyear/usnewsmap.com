@@ -2625,7 +2625,11 @@ impl Release {
                 .or_default() += 1;
             *title_pages.entry(p.key.lccn.clone()).or_default() += 1;
             title_days.add(&p.key.lccn, day);
-            sources.pages(&p.batch, &p.key.lccn, day, 1);
+            // A document of our Latin text stays when the overlay has a newer
+            // reading, which can be of another batch's scan.
+            let kept = latin.version.pages.get(&p.key.doc_id());
+            let batch = kept.map_or(&p.batch, |k| &k.batch);
+            sources.pages(batch, &p.key.lccn, day, 1);
             if let Some(set) = language_set(title) {
                 *by_language
                     .entry(set)

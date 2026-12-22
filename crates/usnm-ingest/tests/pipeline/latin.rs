@@ -715,6 +715,65 @@ async fn an_empty_copy_from_loc_does_not_take_our_pages_from_penn_state() {
     );
 }
 
+/// A page no batch has text or counts for keeps its document, and so its
+/// source, when the overlay has a newer reading of another source's scan.
+#[tokio::test]
+async fn a_newer_reading_of_another_scan_does_not_change_a_pages_source() {
+    let e = env().await;
+    let blank = fixture_pages()
+        .into_iter()
+        .find(|p| p.text.is_empty())
+        .expect("an empty page");
+    let page = |seq| Page {
+        lccn: blank.lccn.clone(),
+        date: blank.date,
+        seq,
+        text: "The council met on Monday evening".to_owned(),
+    };
+    let archive = |name: &str, p: &Page| {
+        let path = e.root.join(format!("{name}.tar.gz"));
+        write_archive(&path, &[p], false, true);
+        listed(name, &path, None)
+    };
+    let row = |batch, ocred_at| JaRow {
+        lccn: &blank.lccn,
+        date: blank.date,
+        seq: 90,
+        batch,
+        loc_text: "missing",
+        text: "Moritz Drug Co, 2001 Larimer Street",
+        ocred_at,
+    };
+    let pages_of = |v: String| {
+        let e = &e;
+        async move {
+            let m = e.reference_json(&format!("{v}/manifest.json")).await;
+            let sources = m["built_from"]["sources"].as_array().unwrap().clone();
+            sources
+                .iter()
+                .map(|s| {
+                    (
+                        s["id"].as_str().unwrap().to_owned(),
+                        s["pages"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    curate(&e, vec![archive("pst_a_ver01", &page(80))]).await;
+    put_overlay_part(&e, "ocr-ja/pages/a.parquet", &[row("pst_a", 1)]).await;
+    let v1 = e.release_latin(5, true, true).await.expect("base");
+    assert_eq!(pages_of(v1.index_version).await, [("loc".to_owned(), 2)]);
+
+    curate(&e, vec![archive("psu_pst_a_ver01", &page(81))]).await;
+    put_overlay_part(&e, "ocr-ja/pages/b.parquet", &[row("psu_pst_a", 2)]).await;
+    let v2 = e.release_latin(6, false, true).await.expect("delta");
+    assert_eq!(
+        pages_of(v2.index_version).await,
+        [("loc".to_owned(), 2), ("psu".to_owned(), 1)]
+    );
+}
+
 /// Our OCR's Latin text in a version laid out by decade (#203 with #123):
 /// its documents carry the `decade` field like LoC's, in the partitioned
 /// base and in a tagged delta, so a date-limited search that skips the
