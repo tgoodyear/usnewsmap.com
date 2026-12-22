@@ -805,6 +805,14 @@ test("Pages and Median date list places beside the map, and the lists can be hid
   await expect(page.getByRole("button", { name: showPages })).toHaveAttribute("aria-expanded", "false");
   await page.reload();
   await expectAccessible(page);
+  if (phone) {
+    // The heading fills the width, so its focus ring is drawn inside it, where nothing clips it.
+    const heading = page.getByRole("button", { name: showPages });
+    await page.keyboard.press("Tab");
+    await heading.focus();
+    await expect(heading).toHaveCSS("outline-style", "solid");
+    await expect(heading).toHaveCSS("outline-offset", "-4px");
+  }
   await page.getByRole("button", { name: showPages }).click();
   // A place from the list opens its pages.
   const first = most.locator("ol").first().getByRole("button").first();

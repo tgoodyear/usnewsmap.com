@@ -1635,6 +1635,10 @@ body:has(#root[hidden]) #page-footer {
     text-align: left;
     white-space: normal;
   }
+  /* The button fills the screen's width, so its focus ring goes inside it. */
+  .panel--collapsed .panel__toggle:focus-visible {
+    outline-offset: -4px;
+  }
   .panel--collapsed .panel__toggle::after {
     content: "";
     flex: none;
