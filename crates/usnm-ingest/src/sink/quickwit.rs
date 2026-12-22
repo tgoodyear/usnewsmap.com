@@ -72,9 +72,6 @@ fn title_fields_of(v: &Value) -> anyhow::Result<TitleFieldsByLccn> {
     Ok(out)
 }
 
-/// The range aggregation of `day` that cuts a title's days into its periods
-/// at `cuts` (`crate::catalog::Title::period_cuts`): one range from the start
-/// to the first cut, one between each two cuts, one from the last cut on.
 /// Whether a finish on a writer cluster has a Kafka checkpoint to wait for
 /// in the index it took up, given the index's `sources`: not when the
 /// stopped release had deleted the source already (its topic may be left).
@@ -82,6 +79,9 @@ fn checkpoint_to_wait_for(sources: &[String]) -> bool {
     sources.iter().any(|s| s == "kafka")
 }
 
+/// The range aggregation of `day` that cuts a title's days into its periods
+/// at `cuts` (`crate::catalog::Title::period_cuts`): one range from the start
+/// to the first cut, one between each two cuts, one from the last cut on.
 fn period_ranges(cuts: &[u32]) -> Value {
     let mut ranges = vec![serde_json::json!({"to": cuts[0]})];
     ranges.extend(
