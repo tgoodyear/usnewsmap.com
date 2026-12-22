@@ -699,7 +699,8 @@ describe("DatasetsPage", () => {
     const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
     expect(penn.textContent).toContain("372 pages from 3 newspapers, in 2 batches, dated Feb 3, 1896 to Apr 5, 1897");
     expect(penn.textContent).toContain("Issues before 1931");
-    expect(penn.textContent).toContain("When both copies have text, we keep the Library of Congress's.");
+    expect(penn.textContent).toContain("When both have text, we normally keep the Library of Congress's.");
+    expect(penn.textContent).toContain("except on the pages we read again ourselves (below)");
     expect(within(penn).getByRole("link", { name: "Rights statement" }).getAttribute("href")).toContain(
       "libraries.psu.edu",
     );

@@ -178,7 +178,7 @@ export function TheDatasets({ s, meta, now }: { s: Status; meta: Meta | undefine
         described below.
       </p>
       {hasLoc && <ChroniclingAmerica s={s} layout={meta?.text_layout} />}
-      {penn && <PennState scans={penn} />}
+      {penn && <PennState scans={penn} layout={meta?.text_layout} />}
       <AmericanStories as={as} known={sources !== undefined} layout={meta?.text_layout} />
       <JapanesePages s={s} now={now} />
       <section aria-labelledby="ds-later" className="status-subsection">
@@ -261,7 +261,7 @@ function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layou
 }
 
 /** Penn State's own scans, beside the ones it sent to LoC (04 §4.12). */
-function PennState({ scans }: { scans: ScanSource }) {
+function PennState({ scans, layout }: { scans: ScanSource; layout: Meta["text_layout"] }) {
   const psu = sourceById("psu");
   return (
     <section aria-labelledby="ds-psu" className="status-subsection">
@@ -298,13 +298,18 @@ function PennState({ scans }: { scans: ScanSource }) {
           [
             "Pages in both collections",
             <>
-              Some of these pages are also in Chronicling America. Each is counted and searched once. When both copies
-              have text, we keep the Library of Congress&apos;s.
+              Some of these pages are also in Chronicling America. Each is counted and searched once. We keep a copy
+              with text over one without. When both have text, we normally keep the Library of Congress&apos;s.
             </>,
           ],
           [
             "How it's searched",
-            <>Every search reads Penn State&apos;s text of these pages. Each result links to the page at Penn State.</>,
+            <>
+              {layout === 3
+                ? "Every search reads Penn State's text of these pages, and on the pages we read again ourselves (below) our text too."
+                : "Every search reads Penn State's text of these pages, except on the pages we read again ourselves (below), where our text is searched in its place."}{" "}
+              Each result links to the page at Penn State.
+            </>,
           ],
         ]}
       />
