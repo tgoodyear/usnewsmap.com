@@ -52,6 +52,8 @@ pub struct Plan {
     keep: HashMap<PageKey, (String, bool)>,
     /// Copies beyond the first, per (lccn, day), to take off the counts.
     excess: HashMap<(String, u32), u32>,
+    /// The same copies by the batch they lost in: batch, then (lccn, day).
+    excess_in: HashMap<String, HashMap<(String, u32), u32>>,
     /// Copies with text that won't be indexed, per batch.
     skipped_docs: HashMap<String, u64>,
     /// Losing copies already in an index the version keeps, sorted.
@@ -80,6 +82,15 @@ impl Plan {
     /// Pages the summed counts overstate: (lccn, day, pages).
     pub fn excess(&self) -> impl Iterator<Item = (&str, u32, u32)> {
         self.excess.iter().map(|((l, d), n)| (l.as_str(), *d, *n))
+    }
+
+    /// `batch`'s pages of `lccn` on `day` that another batch's copy wins over.
+    pub fn excess_in(&self, batch: &str, lccn: &str, day: u32) -> u32 {
+        self.excess_in
+            .get(batch)
+            .and_then(|days| days.get(&(lccn.to_owned(), day)))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Pages with text in `batch` that the release won't index.
@@ -249,6 +260,11 @@ pub async fn plan(
         for &(b, ok) in c.iter().filter(|(b, _)| *b != kept) {
             out.duplicate_pages += 1;
             *out.excess
+                .entry((key.lccn.clone(), day_number(key.date)))
+                .or_default() += 1;
+            *out.excess_in
+                .entry(name(b).to_owned())
+                .or_default()
                 .entry((key.lccn.clone(), day_number(key.date)))
                 .or_default() += 1;
             *out.pairs

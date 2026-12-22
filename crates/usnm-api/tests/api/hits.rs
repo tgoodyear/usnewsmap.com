@@ -197,7 +197,10 @@ async fn hits_on_our_ocr_in_place_of_locs_are_marked_as_our_ocr() {
         {"batch": "batch_fx_late", "version": 1, "counts": "y"},
     ], "american_stories": {
         "version": 1, "years": 2, "parts": 5, "bytes": 100, "docs": 40, "only_american_stories": 3,
-    }});
+    }, "sources": [
+        {"id": "loc", "batches": 2, "pages": 60, "titles": 3, "first": "1895-01-05", "last": "1897-12-25"},
+        {"id": "psu", "batches": 1, "pages": 0, "titles": 0, "first": null, "last": null},
+    ]});
     std::fs::write(&manifest, m.to_string()).unwrap();
     let rd = RefData::load(&LocalStore::new(&dir)).await.unwrap();
     assert_eq!(rd.ocr_local.len(), 1);
@@ -209,6 +212,12 @@ async fn hits_on_our_ocr_in_place_of_locs_are_marked_as_our_ocr() {
             docs: 40,
             only_american_stories: 3,
         })
+    );
+    // So are its counts by where the scans are from, on `/v1/status` as the
+    // manifest has them.
+    assert_eq!(
+        serde_json::to_value(usnm_api::status::assemble::sources(&rd).scans).unwrap(),
+        m["built_from"]["sources"]
     );
     let s = Arc::new(AppState::new(config(), Arc::new(fixture_backend()), rd));
 

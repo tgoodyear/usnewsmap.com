@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use usnm_core::digest::hex;
@@ -247,6 +248,10 @@ pub struct RefData {
     /// `built_from.american_stories`, 04 §4.9); `None` when it built none
     /// with that text.
     pub american_stories_built: Option<AmericanStoriesBuilt>,
+    /// The version's batches, pages and titles by where the scans are from
+    /// (the manifest's `built_from.sources`, 04 §4.13); empty for snapshots
+    /// that don't record them.
+    pub scan_sources: Vec<ScanSource>,
     /// Copies of duplicated pages that an index of the version holds but
     /// searches must not see, from the snapshot's `duplicates.json`.
     pub hidden: Vec<HiddenCopy>,
@@ -303,6 +308,23 @@ struct BuiltFrom {
     batches: Vec<BuiltFromBatch>,
     #[serde(default)]
     american_stories: Option<AmericanStoriesBuilt>,
+    #[serde(default)]
+    sources: Vec<ScanSource>,
+}
+
+/// One source's scans in the version. Each page counts once, for the source
+/// whose copy the version keeps; a title with pages from two sources counts
+/// for both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+pub struct ScanSource {
+    /// Its id in `catalog/sources.toml` (`loc`, `psu`).
+    pub id: String,
+    pub batches: u64,
+    pub pages: u64,
+    pub titles: u64,
+    /// The first and last dates of its pages, `null` when it has none.
+    pub first: Option<NaiveDate>,
+    pub last: Option<NaiveDate>,
 }
 
 /// The manifest's `built_from.american_stories`: what a release took from
@@ -439,6 +461,11 @@ impl RefData {
             .built_from
             .as_mut()
             .and_then(|b| b.american_stories.take());
+        let scan_sources = manifest
+            .built_from
+            .as_mut()
+            .map(|b| std::mem::take(&mut b.sources))
+            .unwrap_or_default();
         let published_batches = manifest.built_from.map(|b| {
             b.batches
                 .into_iter()
@@ -492,6 +519,7 @@ impl RefData {
         refdata.batches = batch_order.clone();
         refdata.duplicate_pages = manifest.duplicate_pages;
         refdata.american_stories_built = american_stories_built;
+        refdata.scan_sources = scan_sources;
         // A copy of ours that the version hides isn't what its hits show.
         if !refdata.ja_latin.is_empty() {
             let hidden_ours: std::collections::HashSet<(&str, &str)> = hidden
@@ -649,6 +677,7 @@ impl RefData {
             published_batches: None,
             duplicate_pages: None,
             american_stories_built: None,
+            scan_sources: Vec::new(),
             hidden: Vec::new(),
             ja_latin: HashMap::new(),
             ocr_credits: None,

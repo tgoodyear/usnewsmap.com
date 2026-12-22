@@ -375,6 +375,7 @@ mod tests {
         assert_eq!(
             p.sources,
             Sources {
+                scans: Vec::new(),
                 ocr_credits: None,
                 ocr_ja: None,
                 american_stories: None,

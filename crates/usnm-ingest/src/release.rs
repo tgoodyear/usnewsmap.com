@@ -58,6 +58,7 @@ use crate::page_language::{self as page_lang, Moves};
 use crate::progress::{self, Progress};
 use crate::sink::{Decades, IndexSink, MainLayout, SinkStats};
 use crate::source::hex;
+use crate::sources::{Tally, SOURCES};
 use crate::state::{
     Curated, IndexRun, JaLatin, JaLatinPage, LanguageBaselines, LanguageSet, RunBatch, RunStatus,
     State, Step, TitleDates, DUPLICATES_FILE, JA_LATIN_FILE, LANGUAGE_BASELINES_FILE,
@@ -712,6 +713,11 @@ impl Release {
         if scope.is_empty() && !nothing_new {
             tracing::info!("no curated batches; nothing to release");
             return Ok(None);
+        }
+        // Every batch is from a source we have on record (04 §4.13), checked
+        // before anything is indexed. The fixture batches are from none.
+        if !self.synthetic {
+            SOURCES.check(version_batches.iter().map(|b| b.batch.as_str()))?;
         }
         // The Congress pages (#229): listed once, from their counts.
         let congress_plan = self
@@ -2516,8 +2522,17 @@ impl Release {
         let mut by_language: BTreeMap<Vec<String>, BTreeMap<String, BTreeMap<u32, u32>>> =
             BTreeMap::new();
         let (mut first, mut last) = (u32::MAX, u32::MIN);
+        // And by the source of the copy kept (04 §4.13).
+        let mut sources = Tally::default();
         for b in batches {
+            sources.batch(&b.batch);
             for (lccn, days) in dedup::load_counts(self.curated.as_ref(), b).await? {
+                for (&day, &pages) in &days {
+                    let kept = pages
+                        .checked_sub(dedup.excess_in(&b.batch, &lccn, day))
+                        .context("more duplicated pages than the batch has")?;
+                    sources.pages(&b.batch, &lccn, day, kept);
+                }
                 let title = catalog
                     .title(&lccn)
                     .with_context(|| format!("title `{lccn}` is missing from the catalog"))?;
@@ -2587,6 +2602,7 @@ impl Release {
                 .or_default() += 1;
             *title_pages.entry(p.key.lccn.clone()).or_default() += 1;
             title_days.add(&p.key.lccn, day);
+            sources.pages(&p.batch, &p.key.lccn, day, 1);
             if let Some(set) = language_set(title) {
                 *by_language
                     .entry(set)
@@ -2783,6 +2799,10 @@ impl Release {
                 })).collect::<Vec<_>>(),
             },
         });
+        let sources = sources.counts();
+        if !sources.is_empty() {
+            manifest["built_from"]["sources"] = serde_json::to_value(&sources)?;
+        }
         if !layout.is_empty() {
             manifest["indexes"] = serde_json::to_value(layout)?;
         }

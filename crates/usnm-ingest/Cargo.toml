@@ -52,6 +52,8 @@ sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "sync", "time"] }
+# The registry of sources (catalog/sources.toml).
+toml.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 zstd.workspace = true
