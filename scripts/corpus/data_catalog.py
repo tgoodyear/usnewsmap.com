@@ -141,8 +141,10 @@ BOINC_RETRY_FIELDS = {"previous_job", "previous_attempt", "previous_workunit", "
 BOINC_NATIVE_RETRY_FIELDS = {"previous_image", "previous_timeout_secs", "target_host"}
 # `provenance` is only on a controller-side retry of a container page (#1938): the parent, the
 # image it ran on, why it is read again and the hosts the child may go to (none: the pool).
-BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts"}
-BOINC_RETRY_REASONS = ("slow-class", "segfault-once")
+BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts", "parent_platform"}
+# Mirrors usnm-boinc retry::Reason; platform-reroute is the native re-read of a page another
+# platform's build failed (#1919), and only it names the parent platform.
+BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute")
 BOINC_PAGE = re.compile(r"([A-Za-z0-9-]+)/(\d{4}-\d\d-\d\d)/(ed-[1-9]\d*)/(seq-[1-9]\d*)\Z")
 BOINC_JOB_ID = re.compile(r"[0-9a-f]{64}\Z")
 BOINC_RECORD_BYTES = 1024 * 1024  # The bridge reads record.json up to twice its 512 KiB request limit.
@@ -1090,9 +1092,26 @@ def check_boinc_job(job, record):
                     isinstance(provenance["parent_image"], str) and
                     re.fullmatch(r"sha256:[0-9a-f]{64}", provenance["parent_image"]) and
                     provenance["reason"] in BOINC_RETRY_REASONS and isinstance(hosts, list) and
-                    all(type(h) is int and h > 0 for h in hosts) and hosts == sorted(set(hosts))),
+                    all(type(h) is int and h > 0 for h in hosts) and hosts == sorted(set(hosts)) and
+                    len(hosts) <= 64 and
+                    ("parent_platform" not in provenance or (
+                        isinstance(provenance["parent_platform"], str) and
+                        re.fullmatch(r"[a-z0-9_.-]{1,32}", provenance["parent_platform"])))),
                 "invalid retry provenance")
-        require(native is None or provenance is None, "a retry is native or controller-side, not both")
+        # As the bridge (retry::validate): a retry carries both notes only when it is a platform
+        # re-route, which reads the parent's page on another build of the one host it names, at the
+        # parent's deadline.
+        rerouted = isinstance(provenance, dict) and "parent_platform" in provenance
+        require(provenance is None or (
+                    (native is not None) == rerouted and
+                    (provenance["reason"] == "platform-reroute") == rerouted),
+                "a retry is native or controller-side, not both, unless it is a platform re-route")
+        require(not rerouted or (
+                    provenance["parent_image"] == native["previous_image"] and
+                    hosts == [native["target_host"]] and
+                    engine.get("image") != native["previous_image"] and
+                    engine.get("timeout_secs") == native["previous_timeout_secs"]),
+                "invalid platform re-route")
         optional = {"native", "provenance"}
         require(isinstance(retry, dict) and set(retry) - optional == BOINC_RETRY_FIELDS - optional and
                 retry["previous_job"] == retry_of and
