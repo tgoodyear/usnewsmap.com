@@ -1415,10 +1415,6 @@ select {
 #search-about details li p {
   margin: 0.25em 0;
 }
-#search-about .about-generated-note {
-  color: var(--muted);
-  font-size: 0.8rem;
-}
 
 /* An example page's links to other examples of its era, which the API puts
    at the end of <body>, below the app (site.rs related_links). */
