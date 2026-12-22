@@ -317,7 +317,6 @@ def main():
     parser.add_argument('--command-timeout', type=int, default=120)
     parser.add_argument('--cleanup-timeout', type=int, default=600)
     parser.add_argument('--poll-interval', type=float, default=15)
-    parser.add_argument('--coordination-claim', help='deprecated and ignored; older callers still pass it')
     parser.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     try:
@@ -325,9 +324,6 @@ def main():
                 and 0 < args.cleanup_timeout <= 1800 and 0 < args.poll_interval <= 300):
             raise AcceptanceError('invalid bounds (maximum run 4h, cleanup 30m)')
         config, release = load(args.config, args.app, args.version, args.platform, args.plan_class)
-        if args.coordination_claim is not None:
-            # A pipeline checkout older than main still passes the argument to main's copy of this script.
-            print('acceptance: --coordination-claim is deprecated and ignored', file=sys.stderr)
         if args.dry_run:
             print(json.dumps(dict(dry_run=True, release=release, fixture=config['fixture'],
                                   client_mode=config['client']['mode'], timeout=args.timeout,

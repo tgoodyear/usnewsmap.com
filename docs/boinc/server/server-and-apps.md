@@ -63,8 +63,12 @@ hosting work in [#439](https://github.com/tgoodyear/usnewsmap.com/pull/439)
 supplies server deployment and bootstrap configuration; it is not a prerequisite
 for self-hosting.
 
-`sample_trivial_validator` accepts results for this trusted-friends pilot; it is
-not an accuracy or security check. `batch_collect_assimilator` moves canonical
+Before merging the fragment, copy `boinc/images/server/usnm_ocr_check` into the
+project's `bin/` and make it executable (`install -m 755
+boinc/images/server/usnm_ocr_check <project>/bin/`). `script_validator` runs it
+for each `usnm_ocr` result. It only checks that every output file arrived, so a
+client that reports success with a missing upload gets an invalid result and the
+page goes to another host (#2518). It is not an accuracy or security check. `batch_collect_assimilator` moves canonical
 outputs to `results/0/<workunit>__file_<logical_name>` and records terminal
 errors there. Our central collector validates every result before publishing.
 Keep the spool until central publication succeeds. A partial or missing spool is
@@ -233,9 +237,7 @@ Results already sent can still be reported, and workunits and signed versions st
 Rollback restores the saved `deprecated` values and needs the same reload and
 coordinated feeder refresh. Before you start, check that no controller plan, timer
 or feed still stages work for the app.
-`usnm_surya` was retired this way on 2 November 2026; its
-[retirement notes](../apps/surya.md#retirement-2-november-2026) list the steps and the
-state before and after.
+`usnm_surya` was retired this way on 2 November 2026.
 
 `usnm_assess`, `usnm_iris` and `usnm_qwen_train` were retired the same way later on
 2 November 2026 (#529), when two app names were also corrected:
@@ -271,7 +273,9 @@ does not itself refresh the slot map; coordinate the feeder-only boundary after 
 
 Retiring an app no longer leaves its daemons running. Restoring `usnm_surya`, `usnm_assess`,
 `usnm_iris` or `usnm_qwen_train` now also needs its daemons and validator links back in
-`render_config`, and a new server image.
+`render_config`, and a new server image. `usnm_iris` also needs, from before their removal in git history: its work-unit templates, job
+contracts and campaign scripts, the `usnm_iris_check` validator and `iris-check.py` with their
+build steps in the bridge image, and the `iris-bundle-*` commands in `bridge-job.sh`.
 
 ## Moving the project share
 
@@ -287,7 +291,7 @@ The project directory (`/project`: uploads, downloads, staging, results) is one 
    - Start it (`az containerapp job start`) while BOINC runs; repeat runs send only what changed. Files being written at that moment (logs, `run_state`, the web cache) fail and the execution shows Failed; that's expected while live.
    - The server isn't touched in this stage.
 2. **Cutover.** Make the tree still:
-   - stop the quality wave job and the batch controller in CT 211, and wait for running bridge executions;
+   - stop the quality wave job and the batch controller in the scan-fetch container, and wait for running bridge executions;
    - as `boincadm` in `/project/usnmocr`: `touch stop_maintenance`, `bin/stop`, then `touch stop_sched stop_upload`. `stop_maintenance` keeps the server image's startup wrapper (`boinc-daemons.sh`) from running `bin/start`, which would reopen the scheduler on the new revision before it is checked. The scheduler then answers "temporarily shut down for maintenance" and the upload handler refuses uploads with a transient error that clients retry. Apache keeps running, so the liveness probe (`get_project_config.php`) stays healthy;
    - wait a minute for requests already in flight to finish.
 

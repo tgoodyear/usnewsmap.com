@@ -1,4 +1,5 @@
 import contextlib
+import tempfile
 import datetime as dt
 import importlib.util
 import io
@@ -9,7 +10,6 @@ import sys
 import types
 import unittest
 from unittest import mock
-import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("replica_cost", ROOT / "boinc/scripts/qwen-replica-cost.py")
@@ -116,8 +116,7 @@ class Analyse(unittest.TestCase):
 
 class Report(unittest.TestCase):
     def setUp(self):
-        self.dir = ROOT / (".local-replica-cost-tests-" + uuid.uuid4().hex)
-        self.dir.mkdir()
+        self.dir = Path(tempfile.mkdtemp(prefix="local-replica-cost-tests-"))
         self.addCleanup(shutil.rmtree, self.dir)
 
     def test_tables(self):
@@ -158,7 +157,7 @@ class FakeCursor:
 
 class Collect(unittest.TestCase):
     def setUp(self):
-        self.dir = ROOT / (".local-replica-cost-tests-" + uuid.uuid4().hex)
+        self.dir = Path(tempfile.mkdtemp(prefix="local-replica-cost-tests-"))
         self.addCleanup(shutil.rmtree, self.dir)
         units = self.dir / "qwen/campaign/units"
         (units / "a").mkdir(parents=True)

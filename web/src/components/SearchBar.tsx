@@ -62,9 +62,9 @@ export function activeOptions(view: OptionsView): number {
 }
 
 /**
- * What a query in Japanese script searches (#139): only the Japanese pages we
- * read ourselves, or nothing yet on a version without them, or nothing in
- * Congress pages (#229). Null otherwise.
+ * Why a query in Japanese script can't be searched: the version has no
+ * Japanese pages yet (#139), or the source is Congress pages (#229). Null
+ * otherwise. Which pages a search covers is on the dataset page, not here.
  */
 export function japaneseHint(
   q: string,
@@ -75,9 +75,8 @@ export function japaneseHint(
   if (!hasJapanese(q) || !meta) return null;
   // The API refuses a Japanese query in Congress pages, which are all English.
   if (source === "congress") return "Japanese text can't be searched in Congress pages.";
-  const ja = meta.ja;
-  if (!ja) return "Searching Japanese text isn't available yet. It arrives with the next update.";
-  return `Japanese searches cover only the ${ja.pages.toLocaleString("en-US")} Japanese-language pages we read ourselves. The Library of Congress has no searchable text for them.`;
+  if (!meta.ja) return "Searching Japanese text isn't available yet. It arrives with the next update.";
+  return null;
 }
 
 /** Identity of the search in the URL; remount the form when it changes. */

@@ -33,7 +33,7 @@ pub(crate) struct OniFetchArgs {
     /// (default: USNM_RAW_URL).
     #[arg(long, env = "USNM_RAW_URL")]
     to: String,
-    /// Optional pve-big scan archive root. JP2s go under keep/psu_* and are
+    /// Optional storage-host scan archive root. JP2s go under keep/psu_* and are
     /// cataloged separately from the LoC-only OCR scan index.
     #[arg(long)]
     scans_root: Option<PathBuf>,

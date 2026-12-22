@@ -529,6 +529,7 @@ Volunteers see one entry per language. A configuration's `includes` names other 
 
 - **Nothing about a word changes.** It keeps its id, language, set, answers, export (`/api/export?lang=de-read` as before) and settle rule. A blind task stays blind: `private` is never served. The included languages keep their own pages, so old links work as their own queues.
 - **Queue.** `/api/next?lang=de` draws from `de` and the languages it includes, nearest to settling first by answer count (`n`), as every queue does. Only a page that asks with `mix=1` gets the included words (`/api/papers` likewise), and the page asks only when the configuration it loaded names `includes`. A tab opened before this change, or one holding a cached configuration from before it (without `includes` or `guide_skip`), keeps getting its own language's words until it is reloaded, so it never shows a `de-read` word with the `de` letter guide. The task carries `lang`, and the page draws it with that language's configuration (letter notes, names, look-alike labels, example pictures, characters), fetched once. If that configuration doesn't load, the word isn't shown and the page says the next word didn't load. The page's own configuration keeps the intro, rules, newspapers and letter guide. `/api/papers?mix=1` counts the included languages' words too.
+- **Served last.** A configuration's `serve_last` names included languages whose words come only after every other open word the visitor could get from that page, whatever their answer counts; a name not in `includes` is ignored, and `languages.test.mjs` rejects one. It is for a set that builds human truth from the same volunteers as an open test, so the set never draws answers the test needs. Held words don't count as open. On the included language's own page the words are served as usual.
 - **Home list.** `/api/languages` lists an included language with `part_of` (the language that includes it), and adds its words to that language's row; the page leaves it out of the list. A configuration's `unit` names what its tasks are on the list (`lines` for gutters, `blocks` for missing text, `items` for English, which mixes kinds); words otherwise. A language included by one that is itself included stays on its own.
 - **Letter guide and blind tests.** `guide_skip` lists included languages whose words hide the [letter guide](#one-newspaper-at-a-time) while they are shown: German skips `de-read`, a blind test of a new reader against LoC, where letters labelled from another reader's agreement could lean toward one reading. Those words keep their own letter key as before.
 - **Disclosure.** From the deploy of this change, `de-read` answers also come through `/de` (one newspaper at a time, with the `/de` intro); #2127's closing analysis reports the estimate before and after that time as a sensitivity check.
@@ -544,17 +545,17 @@ Fraktur type differs from paper to paper, so a language with `by_paper: true` in
 
 ## Loading a language
 
-On the build host (pve-big for Cherokee and Yiddish), make the files. For Cherokee:
+On the build host (the storage host for Cherokee and Yiddish), make the files. For Cherokee:
 
 ```sh
 python3 tools/from_tap_data.py --data data.json --lang chr --set phoenix-nt-v1 \
   --language-config languages/chr.json --out-dir check-out
 ```
 
-Then, from the operator's machine:
+Then, from the operator's machine (`<onprem-host>` is the storage host):
 
 ```sh
-edge/check/load.sh --vault usnmtlskvprodffapzy --host root@pve-big.tjg.fyi \
+edge/check/load.sh --vault usnmtlskvprodffapzy --host root@<onprem-host> \
   --dir /scratch/usnm-chr/testset/glyph-check/check-out --lang chr \
   --seed /scratch/usnm-chr/testset/glyph-check/check-out/seed.jsonl
 ```
@@ -605,6 +606,21 @@ Cherokee is measured in the font the site serves (`public/fonts/`); `--font CHER
 Run it again after a change to `lookalike.py` or to a language's `equivalents`: the report says what that change did to the loaded tasks before anything is sent.
 
 A dry run that fails for any reason, including an input file that is missing, unreadable or malformed JSON, removes that language's earlier `tasks.jsonl` and `report.txt` and replaces `report.json` with a failed one, so a stale dry run can't be loaded. The load's read-back compares the ids of both snapshots (before and after the send): a task another loader edits, deletes or inserts during the load fails the check.
+
+### Line pictures that show little more than the word
+
+An OCR line that holds one or two words made a line picture that was the word crop again, which shows the volunteer nothing new. When the word fills more than a third of the line picture's width, `line_clip.context_window` cuts the picture from the page again: at least 3.5 times the word's width and 20 word heights (up to 1600 pixels), with two word heights of page above and below, and with the word's box marked in it as before. `en_pick.py` and `tess_pick.py` do this when they build tasks. `build_tasks.py` and the tools that feed it take ready-made line images, so run `widen_lines.py` on what they built.
+
+For tasks that are already loaded, `tools/widen_lines.py` replaces the picture in two steps:
+
+```sh
+# where the page scans are (Pillow and numpy); its docstring has the row format
+python3 widen_lines.py cut --rows rows.jsonl --clips CLIPS --out-dir OUT
+# from the operator's machine: checks only, then again with --yes to send
+python3 widen_lines.py load --vault NAME --out-dir OUT
+```
+
+The bodies hold no page coordinates, so `cut` finds the loaded picture on its scan by matching pixels and accepts a correlation of 0.95 or more, if no other place on the page reaches it too. `OUT/report.json` lists the tasks it left alone and why. A new picture gets a new clip key, named after its content and ending `_c`, because clips are cached for good. `merged_lines_loaded.py` does not measure line heights from these pictures. `load` changes `line` and `box` and no other key: ids, readings, word crops, answers and counts stay as they are. It sends each body with `if_body`, as `recompute_marks.py` does, and reads them all back. A load that stopped part way can be run again: tasks that already have their new picture are skipped. Record a load on the set's issue, since answers given before it were given with the old picture.
 
 ## Keeping build inputs
 

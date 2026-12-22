@@ -1,17 +1,93 @@
+import { useSyncExternalStore } from "react";
+import { findsExamplePages } from "./state/url";
+
 /**
- * The API puts an example page's links to other examples of its era at the
- * end of <body> (`related_links` in crates/usnm-api/src/site.rs), outside the
- * app. They describe the page that was loaded, so they show only while the
- * address is still that page's path: a search or another example picked in
- * the app hides them, and Back shows them again.
+ * The API puts an example page's "About this search" section and its links
+ * to other examples of its era at the end of <body> (`about_section` and
+ * `related_links` in crates/usnm-api/src/site.rs), outside the app. They
+ * describe one example's pages, so they are on the page only while the
+ * address is that example's and its filters are unchanged. For an example
+ * opened in the app they come from its own page, fetched once.
  */
+const IDS = ["search-about", "related-searches"];
+
+/** The path of the example whose pages the address finds, or "". */
+const exampleNow = () => {
+  const { pathname, search } = window.location;
+  return findsExamplePages(pathname + search) ? pathname.replace(/\/$/, "") : "";
+};
+
+const partsOf = (page: Document) =>
+  IDS.map((id) => page.getElementById(id)).filter((el): el is HTMLElement => el !== null);
+
+/** The written summary of the example on the page, or "". */
+let summary = "";
+const listeners = new Set<() => void>();
+
+function setSummary(parts: readonly HTMLElement[]) {
+  const next = parts.map((el) => el.querySelector(".written-summary")?.textContent ?? "").join("");
+  if (next === summary) return;
+  summary = next;
+  for (const listener of listeners) listener();
+}
+
+export function useExampleSummary(): string {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => summary,
+  );
+}
+
+async function fetchParts(path: string): Promise<HTMLElement[]> {
+  const response = await fetch(path, { headers: { accept: "text/html" } });
+  if (!response.ok) throw new Error(`${path}: ${response.status}`);
+  const page = new DOMParser().parseFromString(await response.text(), "text/html");
+  return partsOf(page).map((el) => document.importNode(el, true));
+}
+
 export function syncRelatedSearches(): () => void {
-  const nav = document.getElementById("related-searches");
-  if (!nav) return () => {};
-  const path = window.location.pathname;
-  const sync = () => {
-    nav.hidden = window.location.pathname !== path;
+  let path = exampleNow();
+  let shown = partsOf(document);
+  // The server leaves the parts out of an address with parameters, so none
+  // here does not mean the example has none.
+  const known = new Map<string, HTMLElement[]>(shown.length ? [[path, shown]] : []);
+  const loading = new Set<string>();
+  setSummary(shown);
+
+  const show = (parts: HTMLElement[]) => {
+    for (const el of shown) el.remove();
+    shown = parts;
+    document.body.append(...shown);
+    setSummary(shown);
   };
+  const load = async (wanted: string) => {
+    loading.add(wanted);
+    try {
+      const parts = await fetchParts(wanted);
+      known.set(wanted, parts);
+      if (path === wanted) show(parts);
+    } catch {
+      // The search itself still works; the next visit to the example tries again.
+    } finally {
+      loading.delete(wanted);
+    }
+  };
+  const loadMissing = () => {
+    if (path && !known.has(path) && !loading.has(path)) void load(path);
+  };
+  const sync = () => {
+    if (exampleNow() === path) return;
+    path = exampleNow();
+    show(known.get(path) ?? []);
+    loadMissing();
+  };
+  loadMissing();
   window.addEventListener("popstate", sync);
-  return () => window.removeEventListener("popstate", sync);
+  return () => {
+    window.removeEventListener("popstate", sync);
+    path = "";
+  };
 }

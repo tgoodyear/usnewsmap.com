@@ -8,7 +8,7 @@
 | [Operations](operations/README.md)        | Running the pipeline and the site: environments and deploys, releases, full rebuilds, search serving and the Azure spare, on-prem OCR, the search log |
 | [BOINC](boinc/README.md)                  | All OCR runs on volunteer computers through BOINC: volunteer setup, the apps and their releases, and the on-prem server and its steps                 |
 | [OCR evaluation](ocr/README.md)           | Benchmark releases, the gold set, scoring an engine, text agreement and LoC's OCR words                                                               |
-| [Design](design/README.md)                | Design documents 01–14 and the architecture decision records                                                                                          |
+| [Design](design/README.md)                | Design documents 01–14 and 17, an image-reuse study and the architecture decision records                                                             |
 | [Notes](notes/README.md)                  | Dated write-ups: what was tried, measured and decided, and when                                                                                       |
 | [Reports](reports/README.md)              | Research reports with their scripts and data                                                                                                          |
 | [Infrastructure](../infra/README.md)      | What the Bicep deploys, standing an environment up, settings, DNS, the container registry                                                             |

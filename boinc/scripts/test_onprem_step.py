@@ -897,6 +897,42 @@ class OnpremStep(unittest.TestCase):
                 done = self.run_step(*base, "--var", var)
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn("takes only", done.stderr)
+        # The host's kept-scans file gives the retry the kept store (#2508): each directory that
+        # is there is mounted read-only, and one that is not is still named.
+        kept = (Path(self.conf.name) / "kept").resolve()
+        kept.mkdir()
+        kept_file = Path(self.conf.name) / "kept-scans"
+        kept_file.write_text(f"{kept}\n/nowhere/kept\n")
+        done = self.run_step(*base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # At their own paths: a link the cold mover left still leads into a listed directory.
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept (1 mounted read-only", done.stdout)
+        self.assertIn("/nowhere/kept is not there", done.stderr)
+        done = self.run_step("--env", "prod", "--step", "native-spot", "--what-if")
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:/nowhere/kept", done.stdout + done.stderr)
+        done = self.run_step("--env", "prod", "--target", "handoff", "--step", "claim", "--what-if")
+        self.assertNotIn("USNM_KEPT_SCANS", done.stdout)
+        # A trailing slash, a repeat and a link to a listed directory give one mount each
+        # destination: two mounts would share one, which podman refuses.
+        alias = kept.parent / "kept-alias"
+        alias.symlink_to(kept)
+        kept_file.write_text(f"{kept}/\n{kept}\n{kept}//\n{alias}/\n")
+        done = self.run_step(*base)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias} (2 mounted read-only", done.stdout)
+        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/."):
+            with self.subTest(bad=bad):
+                kept_file.write_text(bad + "\n")
+                done = self.run_step(*base)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("kept-scans:", done.stderr)
+        kept_file.write_text("relative/kept\n")
+        done = self.run_step(*base)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("kept-scans: each line is an absolute path", done.stderr)
+        kept_file.unlink()
+        done = self.run_step(*base)
+        self.assertNotIn("USNM_KEPT_SCANS", done.stdout)
         evidence = Path(self.conf.name) / "evidence"
         archive = evidence / "queue-feed-old"
         archive.mkdir(parents=True)
@@ -1821,7 +1857,7 @@ class ArchiveSteps(unittest.TestCase):
 
     def test_a_change_is_fenced_by_the_controllers_lock(self):
         module = self.lock()
-        record = module.acquire(self.root, "archive-x", "ct211", 1, 300)
+        record = module.acquire(self.root, "archive-x", "host-a", 1, 300)
         items = [{"name": self.name, "etag": self.etag(self.name)}]
         done = self.delete(items, "LOCK_HOLDER=someone-else", f"LOCK_GENERATION={record['generation']}")
         self.assertIn("controller lock is not this controller's", done.stderr.decode())
@@ -1834,7 +1870,7 @@ class ArchiveSteps(unittest.TestCase):
 
     def test_a_plans_fence_is_its_own_record(self):
         module = self.lock()
-        record = module.acquire(self.root, "archive-y", "ct211", 1, 300, plan="native-feed-7")
+        record = module.acquire(self.root, "archive-y", "host-a", 1, 300, plan="native-feed-7")
         items = [{"name": self.name, "etag": self.etag(self.name)}]
         done = self.delete(items, "LOCK_HOLDER=archive-y", f"LOCK_GENERATION={record['generation']}", "PLAN_SCOPE=native-feed-7")
         self.assertIn("controller lock is not this controller's", done.stderr.decode())  # no LOCK_PLAN: the global record

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import tempfile
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,8 +33,7 @@ def manifest(kind="container"):
 
 class OnpremTests(unittest.TestCase):
     def setUp(self):
-        self.directory = pipeline.ROOT / "target" / ("onprem-test-" + uuid.uuid4().hex)
-        self.directory.mkdir(parents=True)
+        self.directory = Path(tempfile.mkdtemp(prefix="onprem-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.directory)
         self.acceptance = self.directory / "client.json"
         self.acceptance.write_text(json.dumps({"client": {"mode": "existing"}}))
@@ -204,6 +204,17 @@ ssh_host() {
             artifacts.wait_for_jobs()
         self.assertEqual(sleep.call_count, 2)
 
+    @staticmethod
+    def alive(pid):
+        """Whether pid is a running process: a zombie that nothing has reaped yet is not."""
+        try:
+            os.kill(pid, 0)
+            return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+        except ProcessLookupError:
+            return False
+        except OSError:  # no /proc here, and the process exists
+            return True
+
     def test_supervisor_keeps_exclusion_after_outer_helper_is_killed(self):
         program = self.directory / "child.py"
         ready, release = self.directory / "ready", self.directory / "release"
@@ -214,8 +225,17 @@ parser.add_argument('--operation')
 parser.add_argument('--payload')
 parser.add_argument('--lock-fd', type=int)
 args = parser.parse_args()
-Path({str(ready)!r}).write_text(str(os.getpid()))
+# The pid is written whole or not at all, so a reader never sees an empty file. The loop ends
+# when the test directory is gone, and after two minutes in any case: an orphan that waits for
+# a release that was deleted with the directory would hold the test runner's output pipe open
+# for as long as it lives.
+staged = Path({str(ready)!r}).with_suffix('.tmp')
+staged.write_text(str(os.getpid()))
+os.replace(staged, {str(ready)!r})
+deadline = time.monotonic() + 120
 while not Path({str(release)!r}).exists():
+    if not staged.parent.exists() or time.monotonic() > deadline:
+        raise SystemExit(3)
     time.sleep(.01)
 os.close(args.lock_fd)
 """)
@@ -256,11 +276,18 @@ with open({str(lock_path)!r}, 'a') as lock:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+            if child is None and ready.exists():
+                child = int(ready.read_text())
             if child is not None:
-                try:
-                    os.kill(child, 15)
-                except ProcessLookupError:
-                    pass
+                # The supervised child runs in its own session, so killing the outer process does
+                # not reach it. It holds this process's output pipe until it exits, so wait for it
+                # and end it if it does not.
+                deadline = time.monotonic() + 10
+                while self.alive(child):
+                    if time.monotonic() > deadline:
+                        os.kill(child, 9)
+                        break
+                    time.sleep(.02)
 
     def test_ephemeral_azure_client_rejected_before_resource_operations(self):
         self.acceptance.write_text('{"client":{"mode":"ephemeral"}}')
@@ -699,18 +726,140 @@ with open({str(lock_path)!r}, 'a') as lock:
         iid = source.parent / "base.iid"
         iid.write_text("1" * 64)
         ids = iter(str(i) * 64 for i in (2, 3, 4))
-        def build(argv, **kwargs):
+        def build(argv, timeout):
             self.assertEqual(argv[argv.index("--network") + 1], "host")
+            self.assertTrue(0 < timeout <= artifacts.BUILD_STAGE_SECS)
             Path(argv[argv.index("--iidfile") + 1]).write_text(next(ids))
         with patch.object(artifacts, "inspect", side_effect=lambda image, source: image), patch.object(
-                artifacts.subprocess, "run", side_effect=build) as run:
+                artifacts, "run_build", side_effect=build) as run:
             images = artifacts.build(source, "a" * 40)
         self.assertEqual(run.call_count, 3)
         self.assertEqual(images["base"], "sha256:" + "1" * 64)
-        with patch.object(artifacts, "inspect", side_effect=ValueError("source differs")), patch.object(artifacts.subprocess, "run") as run:
+        with patch.object(artifacts, "inspect", side_effect=ValueError("source differs")), patch.object(artifacts, "run_build") as run:
             with self.assertRaises(ValueError):
                 artifacts.build(source, "b" * 40)
         run.assert_not_called()
+
+    def test_the_four_image_builds_share_one_limit_shorter_than_the_pipelines_wait(self):
+        # #2493: each build had its own 4 hours and the pipeline waited 4 hours in all, so a
+        # long build held the step lock after the pipeline had stopped waiting.
+        source = self.directory / "build/source"
+        source.mkdir(parents=True)
+        clock, given = [1000.0], []
+        def build(argv, timeout):
+            given.append(timeout)
+            if len(given) == 3:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            clock[0] += 40
+            Path(argv[argv.index("--iidfile") + 1]).write_text(str(len(given)) * 64)
+        with patch.object(artifacts, "inspect", side_effect=lambda image, source: image), patch.object(
+                artifacts.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
+                artifacts, "run_build", side_effect=build):
+            with self.assertRaisesRegex(TimeoutError, "shared 100 s during the server build"):
+                artifacts.build(source, "a" * 40, stage_secs=100)
+            # Each build gets what is left of the stage, not a limit of its own.
+            self.assertEqual(given, [100, 60, 20])
+            # A rerun reuses the two finished images. With no time left it starts no build.
+            with patch.object(artifacts, "run_build") as run, self.assertRaisesRegex(
+                    TimeoutError, "before the server build started"):
+                artifacts.build(source, "a" * 40, stage_secs=0)
+            run.assert_not_called()
+
+    def test_a_build_past_its_time_ends_its_whole_process_group(self):
+        process = Mock(pid=4242)
+        process.wait.side_effect = [subprocess.TimeoutExpired("podman", 5), -9]
+        with patch.object(artifacts.subprocess, "Popen", return_value=process) as popen, patch.object(
+                artifacts.os, "killpg") as killpg:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                artifacts.run_build(["podman", "build"], 5)
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        killpg.assert_called_once_with(4242, artifacts.signal.SIGKILL)
+        self.assertEqual(process.wait.call_count, 2)
+        process = Mock(pid=1)
+        process.wait.return_value = 3
+        with patch.object(artifacts.subprocess, "Popen", return_value=process):
+            with self.assertRaises(subprocess.CalledProcessError):
+                artifacts.run_build(["podman", "build"], 5)
+
+    def test_a_timed_out_builds_background_child_no_longer_holds_the_inherited_lock(self):
+        # Real processes, no mocks: the build's shell leaves a background child that inherited
+        # the lock, and ending only the shell would leave the lock held.
+        path = self.directory / "step.lock"
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            started = self.directory / "started"
+            script = "sleep 60 & touch " + str(started) + "; wait"
+            with patch.object(artifacts, "LOCK_FD", lock.fileno()):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    artifacts.run_build(["bash", "-c", script], 2)
+            self.assertTrue(started.exists())
+        # This process has closed its own handle. Any survivor of the group would still hold it.
+        with path.open("a") as other:
+            for _ in range(50):
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            else:
+                self.fail("a process of the timed-out build still holds the lock")
+
+    def build_step(self, failure, helper):
+        self.p.state.setdefault("workspaces", {})["artifacts"] = {"commit": "a" * 40}
+        seen = {}
+        def remote(work, action, value, **limits):
+            seen.update(limits)
+            raise failure
+        def git(*args, **kwargs):
+            return helper if args[0] == "show" else ""
+        with patch.object(self.p, "git", side_effect=git) as shown, patch.object(self.p, "run"), patch.object(
+                self.p, "ct"), patch.object(self.p, "ssh"), patch.object(
+                onprem.Path, "read_bytes", return_value=b""), patch.object(self.p, "remote", side_effect=remote):
+            with self.assertRaises(pipeline.PipelineError) as raised:
+                self.p.build(self.directory)
+        self.assertIn(("show", "a" * 40 + ":boinc/scripts/onprem_artifacts.py"), [c.args for c in shown.call_args_list])
+        return str(raised.exception), seen
+
+    def test_the_build_wait_outlasts_the_pinned_helpers_own_limit(self):
+        # The build runs the helper archived at the pinned commit. One from before #2493 gives
+        # each of four builds 4 hours, so the wait for it covers all four.
+        current = Path(artifacts.__file__).read_text()
+        self.assertEqual(onprem.build_limit_secs(current), artifacts.BUILD_STAGE_SECS)
+        self.assertEqual(onprem.build_limit_secs("BUILD_STAGE_SECS = 7200\n"), 7200)
+        for old in ("", "timeout=14400", "# BUILD_STAGE_SECS = 60", "BUILD_STAGE_SECS = 0"):
+            self.assertEqual(onprem.build_limit_secs(old), 4 * 14400)
+        message, seen = self.build_step(subprocess.TimeoutExpired("ssh", 1), current)
+        self.assertEqual(seen, {"timeout": artifacts.BUILD_STAGE_SECS + artifacts.BUILD_WAIT_MARGIN_SECS})
+        self.assertRegex(message, "did not report within 14400 s; .*may still be.*holding the production step lock")
+        self.assertIn("--approve-retry server", message)
+        _, seen = self.build_step(subprocess.TimeoutExpired("ssh", 1), "old helper")
+        self.assertEqual(seen, {"timeout": 4 * 14400 + artifacts.BUILD_WAIT_MARGIN_SECS})
+
+    def test_a_build_failure_says_whether_the_lock_may_still_be_held(self):
+        current = Path(artifacts.__file__).read_text()
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", artifacts.BUILD_TIMED_OUT), current)
+        self.assertRegex(message, "shared limit of 13800 s and were ended with their process group; "
+                                  "a process that left the group could still hold the production step lock")
+        self.assertIn("--approve-retry server", message)
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", 255), current)
+        self.assertRegex(message, "connection failed or was lost.*may still be.*holding the production step lock")
+        # Any other failure is the build's own and stays as it was. A busy lock stays a wait.
+        message, _ = self.build_step(pipeline.CommandFailed("ssh", 1), current)
+        self.assertEqual(message, "ssh failed (exit 1); output suppressed")
+        self.assertNotEqual(artifacts.BUILD_TIMED_OUT, artifacts.BUSY)
+
+    def test_a_build_stage_past_its_limit_exits_with_its_own_status(self):
+        lock = self.directory / "step.lock"
+        lock.touch()
+        payload = json.dumps({"source": str(self.directory), "commit": "a" * 40})
+        with lock.open("a") as held, patch.object(
+                sys, "argv", ["onprem_artifacts.py", "--operation", "build", "--payload", payload,
+                              "--lock-fd", str(os.dup(held.fileno()))]), patch.object(
+                artifacts.os, "stat", return_value=os.fstat(held.fileno())), patch.object(
+                artifacts, "build", side_effect=TimeoutError("the image builds passed their shared 13800 s")), patch.object(
+                artifacts.sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(artifacts.main(), artifacts.BUILD_TIMED_OUT)
+        self.assertIn("shared 13800 s", err.getvalue())
 
     def test_end_to_end_two_reviews_worker_receipt_sign_publish_acceptance_and_retry(self):
         self.lifecycle(interrupt=True)

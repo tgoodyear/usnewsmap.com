@@ -175,7 +175,7 @@ def evidence(run_id, **changes):
 
 class Workspace(unittest.TestCase):
     def setUp(self):
-        self.work = tempfile.TemporaryDirectory(prefix='.acceptance-test-', dir=ROOT)
+        self.work = tempfile.TemporaryDirectory(prefix='.acceptance-test-')
         self.addCleanup(self.work.cleanup)
         self.root = Path(self.work.name)
         handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
@@ -558,15 +558,14 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)['dry_run'])
         self.assertFalse(receipt.exists())
-        # A pipeline checkout older than main still passes the retired argument: accepted, ignored, noted.
+        # The retired argument is now rejected like any unknown option.
         result = subprocess.run([sys.executable, str(HERE / 'acceptance.py'), '--env', 'prod', '--config', str(config),
                                  '--app', 'usnm_qwen', '--version', '1.0', '--platform', RELEASE['platform'],
                                  '--plan-class', RELEASE['plan_class'], '--evidence', str(receipt), '--dry-run',
                                  '--coordination-claim', 'retired'],
                                 capture_output=True, text=True, env={**os.environ, 'PATH': '/nonexistent'})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(result.stdout)['dry_run'])
-        self.assertIn('--coordination-claim is deprecated and ignored', result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('unrecognized arguments: --coordination-claim', result.stderr)
         self.assertFalse(receipt.exists())
 
 
@@ -626,8 +625,11 @@ class ProvisioningHelper(Workspace):
     def test_caller_owned_workspace_is_private_empty_and_not_removed_by_child(self):
         auth = self.root / 'authenticator'
         auth.write_text('a' * 32)
-        workspace = self.root / 'private-provision'
-        workspace.mkdir(mode=0o700)
+        # The helper changes to the checkout and accepts only a workspace beneath it, so this one
+        # directory lives in target/, which git ignores, and is removed whatever the outcome.
+        (ROOT / 'target').mkdir(exist_ok=True)
+        workspace = Path(tempfile.mkdtemp(prefix='acceptance-workspace-', dir=ROOT / 'target'))
+        self.addCleanup(shutil.rmtree, workspace, ignore_errors=True)
         args = ['--create', '--what-if', '--authenticator-file', str(auth), '--work-dir', str(workspace)]
         result = self.helper(*args)
         self.assertEqual(result.returncode, 0, result.stderr)

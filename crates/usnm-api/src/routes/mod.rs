@@ -4,7 +4,6 @@ mod coverage;
 mod days;
 mod hits;
 pub(crate) mod layout;
-pub(crate) use hits::ocr_for_hit;
 mod meta;
 pub(crate) mod page_text;
 mod scan_image;

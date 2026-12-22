@@ -5,6 +5,7 @@
   "custom_domains": {
     "check.usnewsmap.com": "usnm-check",
     "healthcheck.usnewsmap.com": "usnm-fallback",
+    "nativeground.usnewsmap.com": "native-ground",
     "phoenix.usnewsmap.com": "cherokee-phoenix",
     "southernblackout.usnewsmap.com": "great-southern-blackout"
   },

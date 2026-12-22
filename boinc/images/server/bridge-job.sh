@@ -49,7 +49,7 @@
 #                               against the committed lock and writes <campaign>/bundle.tar
 #                               (gold-bundle.sh; the gold bundle job, bridge image only)
 #
-# The Surya 2 test (#516, docs/boinc/apps/surya.md), under $SHARE_DIR/surya/<SURYA_CAMPAIGN> (same
+# The retired Surya 2 test (#516), under $SHARE_DIR/surya/<SURYA_CAMPAIGN> (same
 # name rule as ASSESS_CAMPAIGN):
 #   BRIDGE_STEP=surya-stage     SURYA_PAGES=group:lang:doc_id:batch[+batch...],... (at most
 #                               SURYA_MAX, default 20; batches as <name>_ver<NN>), or
@@ -127,20 +127,6 @@
 #                               [QWEN_DOC_IDS=legacy|sample] as for qwen-benchmark-stage
 #   BRIDGE_STEP=qwen-benchmark-collect QWEN_SPOOL=<canonical assimilator directory>
 #                               writes coverage and CER/WER to <campaign>/out
-#   BRIDGE_STEP=train-prepare TRAIN_CAMPAIGN=<name> TRAIN_WORKER_IMAGE=<public digest>
-#                               prepares two bounded permissive, source-disjoint GPU trials
-#   BRIDGE_STEP=train-submit TRAIN_CAMPAIGN=<name>
-#                               submits prepared trials with write-ahead markers
-#   BRIDGE_STEP=train-collect TRAIN_CAMPAIGN=<name>
-#                               reports quarantined candidates; never promotes an adapter
-#   BRIDGE_STEP=iris-bundle-stage IRIS_CAMPAIGN=<name> IRIS_WORKER_IMAGE=<public digest>
-#                               IRIS_ARCHIVE_URL=<release tar> IRIS_ARCHIVE_SHA256=<hex>
-#                               [IRIS_SUBSET=legacy/overproof-en-100] [IRIS_BUNDLE_SIZE=16]
-#                               bundles the benchmark subset for host 9 (usnm_iris 1.1); no database
-#   BRIDGE_STEP=iris-bundle-submit IRIS_CAMPAIGN=<name>   [IRIS_APPLY=1] (else a dry run)
-#   BRIDGE_STEP=iris-bundle-collect IRIS_CAMPAIGN=<name>  per-crop CER and drift from 1.0 results
-#   BRIDGE_STEP=iris-bundle-cancel IRIS_CAMPAIGN=<name>   [IRIS_APPLY=1] cancels the workunits of a
-#                               batch-105 campaign, which the scheduler can never send (dry run without)
 #
 # The remote hand-off (#469, docs/boinc/server/scan-cache-handoff.md#one-page-from-the-scan-cache), through the
 # hand-off container HANDOFF_URL=https://<account>.blob.core.windows.net/boinc-handoff, read
@@ -197,6 +183,12 @@
 #                               read-only queue/host/journal/spool inventory to scheduler/, or
 #                               with BATCH_SCOPE=<plan> to scheduler/plans/<plan>/ (#1836), as
 #                               native-spot and container-spot do their reports
+#                               Before the inventory it gives a single page that ran past the
+#                               Tesseract limit one attempt (#2518): single-page-timeouts.py
+#                               closes the workunit to further results and lists it in
+#                               maintenance/single-page-timeouts.jsonl on the project share
+#                               (USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE=0 in bridge.env skips it,
+#                               preview only prints)
 #   BRIDGE_STEP=native-spot     BATCH_NONCE HANDOFF_URL, NATIVE_SPOT_SUBMIT and/or NATIVE_SPOT_CHECK
 #                               (#1863): usnm-boinc host-trust native-spot creates the native
 #                               replays and compares the ones back, holding both hosts in
@@ -387,11 +379,6 @@ if [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   exit 0
 fi
 # End of the batch modes (#932).
-TRAIN=""
-if [[ "$step" == train-* ]]; then
-  [[ "${TRAIN_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "TRAIN_CAMPAIGN must be 1-41 of [a-z0-9-]"
-  TRAIN="$SHARE_DIR/training/$TRAIN_CAMPAIGN"
-fi
 ASSESS=""
 if [[ "$step" == assess-* ]]; then
   [[ "${ASSESS_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "ASSESS_CAMPAIGN must be 1-41 of [a-z0-9-]"
@@ -422,11 +409,6 @@ qwen_doc_ids_args() {
     *) fail "QWEN_DOC_IDS must be legacy or sample" ;;
   esac
 }
-IRIS=""
-if [[ "$step" == iris-bundle-* ]]; then
-  [[ "${IRIS_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "IRIS_CAMPAIGN must be 1-41 of [a-z0-9-]"
-  IRIS="$SHARE_DIR/iris-bundle/$IRIS_CAMPAIGN"
-fi
 GOLD=""
 if [[ "$step" == gold-* ]]; then
   [[ "${GOLD_CAMPAIGN:-}" =~ ^[a-z0-9][a-z0-9-]{0,40}$ ]] || fail "GOLD_CAMPAIGN must be 1-41 of [a-z0-9-]"
@@ -436,24 +418,6 @@ assess_mode() {
   case "${ASSESS_MODE:-}" in ocr|crash) ;; *) fail "ASSESS_MODE must be ocr or crash" ;; esac
 }
 case "$step" in
-  train-prepare)
-    exec python3 "$TEMPLATES/train/campaign.py" prepare \
-      --cache "$SHARE_DIR/gold/build-v1/out" --root "$TRAIN" \
-      --worker-image "${TRAIN_WORKER_IMAGE:?set TRAIN_WORKER_IMAGE}" ;;
-  train-collect)
-    exec python3 "$TEMPLATES/train/campaign.py" collect --root "$TRAIN" --seen "$PROJ/qwen-train/seen" ;;
-  iris-bundle-stage)
-    # No database or secrets: downloads the pinned public benchmark release and writes the share.
-    [[ "${IRIS_SUBSET:-legacy/overproof-en-100}" =~ ^[A-Za-z0-9/_.-]+$ ]] || fail "bad IRIS_SUBSET"
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" stage --out "$IRIS" \
-      --archive-url "${IRIS_ARCHIVE_URL:?set IRIS_ARCHIVE_URL}" \
-      --archive-sha256 "${IRIS_ARCHIVE_SHA256:?set IRIS_ARCHIVE_SHA256}" \
-      --subset "${IRIS_SUBSET:-legacy/overproof-en-100}" \
-      --worker-image "${IRIS_WORKER_IMAGE:?set IRIS_WORKER_IMAGE}" \
-      --bundle-size "${IRIS_BUNDLE_SIZE:-16}" ;;
-  iris-bundle-collect)
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" collect --root "$IRIS" --seen "$PROJ/iris/seen" \
-      --v1-seen "$PROJ/iris/seen" ;;
   assess-stage)
     # No database or secrets: this step only reads the scan archive and LoC and writes the share.
     assess_mode
@@ -700,10 +664,10 @@ case "$step" in
       --out "$SHARE_DIR/gold/trust.json" ;;
 esac
 if [ "$step" != assess-submit ] && [ "$step" != gold-submit ] && [ "$step" != surya-submit ] &&
-  [ "$step" != quality-submit ] && [ "$step" != qwen-submit ] && [ "$step" != train-submit ] &&
+  [ "$step" != quality-submit ] && [ "$step" != qwen-submit ] &&
   [ "$step" != register-apps ] && [ "$step" != work-volume ] && [ "$step" != batch-inventory ] &&
   [ "$step" != wu-terminal ] && [ "$step" != host-eligibility ] && [ "$step" != app-version-outcomes ] &&
-  [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] && [ "$step" != iris-bundle-submit ] && [ "$step" != iris-bundle-cancel ] &&
+  [ "$step" != gold-onboard ] && [ "$step" != gold-promote ] && [ "$step" != gold-collect ] &&
   [ "$step" != native-spot ] && [ "$step" != container-spot ]; then
   : "${JOB_ID:?set JOB_ID}" "${HANDOFF_DIR:?}"
   [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]+$ ]] || fail "JOB_ID has characters outside [A-Za-z0-9_-]"
@@ -867,6 +831,28 @@ PY
       log "could not list the native trusted hosts; the inventory leaves them out"
       trusted_args=()
     }
+    # One attempt for a single page that ran past the Tesseract limit (#2518): its workunit is
+    # closed to further results and listed in a journal, before the inventory counts the queue.
+    # USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE in bridge.env: unset or 1 applies, preview only prints
+    # what it would do, 0 skips the step. Any other value is logged and skips the step. A
+    # failure here never stops the inventory.
+    set_aside=${USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE-1}
+    case "$set_aside" in
+      1) set_aside_args=(--apply) ;;
+      preview) set_aside_args=() ;;
+      0) set_aside=skip ;;
+      *) log "USNM_SINGLE_PAGE_TIMEOUT_SET_ASIDE must be 1, preview or 0; the step is skipped"
+         set_aside=skip ;;
+    esac
+    if [ "$set_aside" != skip ]; then
+      # The step stops itself after 120 s. The outer limit is for a step that cannot.
+      timeout 180 python3 "$TEMPLATES/single-page-timeouts.py" settle \
+        --mysql-defaults-file "$mycnf" --database "$DB_NAME" --handoff "$HANDOFF_DIR" \
+        --deadline-secs 120 \
+        --journal "$SHARE_DIR/maintenance/single-page-timeouts.jsonl" \
+        ${set_aside_args[@]+"${set_aside_args[@]}"} >&2 ||
+        log "could not set aside the timed out single pages; the inventory carries on"
+    fi
     python3 "$TEMPLATES/batch-inventory.py" --mysql-defaults-file "$mycnf" --database "$DB_NAME" \
       --root "$HANDOFF_DIR" --results "$PROJ/results" --nonce "$BATCH_NONCE" \
       --out "$out/inventory.json" ${trusted_args[@]+"${trusted_args[@]}"}
@@ -976,31 +962,6 @@ set_fail_for_good() {
   [ "$rows" = 1 ] || fail "workunit $wu was created but does not have max_error_results 0 (found $rows rows)"
 }
 case "$step" in
-  iris-bundle-cancel)
-    apply=()
-    [ "${IRIS_APPLY:-}" = 1 ] && apply=(--apply)
-    exec python3 "$TEMPLATES/iris/iris-bundle-campaign.py" cancel-stranded --root "$IRIS" --project "$PROJ" \
-      ${apply[@]+"${apply[@]}"} ;;
-  iris-bundle-submit)
-    for template in usnm_iris_bundle_in usnm_iris_bundle_out; do
-      cp "$TEMPLATES/$template" "$PROJ/templates/$template"
-      chmod 0664 "$PROJ/templates/$template"
-    done
-    apply=()
-    [ "${IRIS_APPLY:-}" = 1 ] && apply=(--apply)
-    stamp="$(mktemp)"
-    rc=0
-    python3 "$TEMPLATES/iris/iris-bundle-campaign.py" submit --root "$IRIS" --project "$PROJ" \
-      ${apply[@]+"${apply[@]}"} || rc=$?
-    share_readable "$stamp" "$PROJ/download" "$PROJ/templates" "$PROJ/iris"
-    rm -f "$stamp"
-    exit "$rc" ;;
-  train-submit)
-    for template in usnm_qwen_train_in usnm_qwen_train_out; do
-      cp "$TEMPLATES/$template" "$PROJ/templates/$template"
-      chmod 0664 "$PROJ/templates/$template"
-    done
-    exec python3 "$TEMPLATES/train/campaign.py" submit --root "$TRAIN" --project "$PROJ" ;;
   assess-submit)
     assess_mode
     stamp="$(mktemp)"
@@ -1119,7 +1080,11 @@ case "$step" in
     [[ "${CONTAINER_SPOT_CHECK:-}" =~ ^($check(,$check){0,99})?$ ]] && [[ "${CONTAINER_SPOT_CHECK:-}" != *..* ]] ||
       fail "CONTAINER_SPOT_CHECK is up to 100 <job>=<source>:<target>:<spool under $PROJ/results>"
     host='[1-9][0-9]{0,9}'
-    [[ "${CONTAINER_SPOT_ACTIVE:-0}" =~ ^($host(,$host){0,999}|0)$ ]] || fail "CONTAINER_SPOT_ACTIVE is up to 1000 host ids"
+    # The count is checked apart from the pattern: macOS regex caps a repeat at 255.
+    active=${CONTAINER_SPOT_ACTIVE:-0}
+    no_commas=${active//,/}
+    [[ $active =~ ^($host(,$host)*|0)$ ]] && [ "$((${#active} - ${#no_commas}))" -le 999 ] ||
+      fail "CONTAINER_SPOT_ACTIVE is up to 1000 host ids"
     [[ "${CONTAINER_SPOT_BUDGET_SECS:-60}" =~ ^[1-9][0-9]{0,2}$ ]] && [ "${CONTAINER_SPOT_BUDGET_SECS:-60}" -le 600 ] ||
       fail "CONTAINER_SPOT_BUDGET_SECS is 1 to 600"
     [ -n "${CONTAINER_SPOT_SUBMIT:-}${CONTAINER_SPOT_CHECK:-}" ] || fail "set CONTAINER_SPOT_SUBMIT or CONTAINER_SPOT_CHECK"
@@ -1229,5 +1194,5 @@ case "$step" in
   reconcile)
     case "${BRIDGE_FOUND:-}" in present|absent) ;; *) fail "BRIDGE_FOUND must be present or absent" ;; esac
     exec usnm-boinc reconcile --root "$HANDOFF_DIR" --job "$JOB_ID" --found "$BRIDGE_FOUND" ;;
-  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, train-prepare, train-submit, train-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc, native-spot, iris-bundle-stage, iris-bundle-submit, iris-bundle-cancel or iris-bundle-collect" ;;
+  *) fail "BRIDGE_STEP must be submit, submit-remote, spool-out, reconcile, register-apps, work-volume, host-eligibility, app-version-outcomes, assess-stage, assess-submit, assess-collect, surya-stage, surya-stage-crops, surya-stage-gold, surya-submit, surya-collect, surya-gold-hyp, surya-summary, quality-stage, quality-submit, quality-collect, quality-summary, qwen-stage, qwen-submit, qwen-summary, qwen-benchmark-prepare, qwen-benchmark-stage, qwen-benchmark-collect, gold-prepare, gold-submit, gold-onboard, gold-promote, gold-collect, gold-trust, gold-bundle, gold-mirror-loc or native-spot" ;;
 esac

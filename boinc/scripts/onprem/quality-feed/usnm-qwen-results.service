@@ -8,8 +8,8 @@ ConditionPathExists=/etc/usnm/quality-ship.env
 
 [Service]
 Type=oneshot
+# SERVER_HOST, SERVER_CT (the BOINC server container) and CTID (the batch container) are set here.
 EnvironmentFile=/etc/usnm/quality-ship.env
-Environment=CTID=215
 # One --native-campaign NAME[=COLLECTOR] per root the feed writes (word-split on purpose). Roots at
 # 3 and 4 need a build from #1437 on. A root's cache is keyed to its collector, so moving every root
 # to one collector warms the moved roots first (docs/boinc/apps/quality.md, "One submit binary and one

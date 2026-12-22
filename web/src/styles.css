@@ -66,6 +66,7 @@ a {
 p a,
 .credits a,
 .dataset-facts a,
+.ocr-credit a,
 a:not(.brand):hover,
 a:not(.brand):focus-visible,
 .link-button:hover,
@@ -704,6 +705,23 @@ select {
 .toolbar__options:empty {
   display: none;
 }
+/* What an example's pages say, cut short until "More" is pressed. */
+.example-summary {
+  padding: 0 16px 8px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.example-summary p {
+  max-width: 60rem;
+  margin: 0;
+}
+.example-summary p.example-summary__cut {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
 /* Wide enough for "Link copied", so copying the link doesn't shift the buttons beside it. */
 .toolbar__share {
   min-width: 7em;
@@ -883,12 +901,15 @@ select {
   min-height: 300px;
   isolation: isolate;
 }
-/* Overlaid deck canvas: basemap readiness is independent of result arrival.
+/* Basemap and deck canvases stay hidden until the first view's tiles are drawn, then fade in
+   together, so the style's blank background never flashes before tiles and dots.
    The shared reduced-motion rule below disables this transition. */
+.map--gated .maplibregl-canvas,
 .map--gated #search-overlay {
   opacity: 0;
   transition: opacity 180ms ease-out;
 }
+.map--basemap-ready .maplibregl-canvas,
 .map--basemap-ready #search-overlay {
   opacity: 1;
 }
@@ -1383,6 +1404,40 @@ select {
 .browse-examples li a:focus-visible {
   color: var(--accent);
   text-decoration: underline;
+}
+
+/* An example page's "About this search" section, which the API puts at the
+   end of <body>, below the app (site.rs about_section). */
+#search-about {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 24px 16px 8px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+#search-about h2 {
+  font-size: 1.05rem;
+  margin: 0 0 0.5em;
+}
+#search-about ol {
+  margin: 0.25em 0 0.75em;
+  padding-left: 1.5em;
+}
+#search-about details {
+  margin-top: 0.75em;
+}
+#search-about summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+#search-about details li p {
+  margin: 0.25em 0;
+}
+
+/* Shown above the results instead (ExampleSummary.tsx), unless the app is
+   hidden for the static page (searchLanding.ts). */
+body:has(#root:not([hidden]) .example-summary) #search-about .written-summary {
+  display: none;
 }
 
 /* An example page's links to other examples of its era, which the API puts

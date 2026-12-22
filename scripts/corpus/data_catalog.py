@@ -23,6 +23,7 @@ import uuid
 MAX_BATCH = 16 * 1024 * 1024
 MAX_LINE = 64 * 1024
 MAX_EVENTS = 10000
+BOINC_PART_EVENTS = MAX_EVENTS  # Events per part of a large BOINC journal (#2490).
 MAX_RESULT = 1024 * 1024
 MAX_LIMIT = 100
 MAX_AGGREGATES = 24  # Eight built-in stages also fit dashboard coverage's 32-entry cap.
@@ -107,7 +108,8 @@ MAX_BOINC_FAILURE_GROUPS = 1000
 # crates/usnm-ocr-contract/src/boinc.rs). Stage is the bridge's, not a release or validation state.
 BOINC_STAGES = ("prepared", "reserved", "submitting", "submitted", "published", "failed")
 BOINC_RECORD_FIELDS = {"job", "plan", "stage", "stamp", "error", "terminal", "retry", "ledger",
-                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status"}
+                       "bundle", "unbundled", "held", "origin", "engine_failure", "result_exit_status",
+                       "reread"}
 # How the engine ended a page that failed for good (#1869, EngineFailure in
 # crates/usnm-ocr-worker/src/engine.rs). The projection keeps the class, exit status and signal;
 # the stderr tail may name local paths and is never kept.
@@ -118,14 +120,16 @@ BOINC_JOB_FIELDS = {"v", "id", "attempt", "retry_of", "message", "batch_version"
                     "lines"}
 BOINC_MESSAGE_FIELDS = {"v", "page", "batch", "language", "reason", "score", "queued_at"}
 BOINC_SCAN_FIELDS = {"url", "iiif_base", "sha256", "bytes", "md5"}
-BOINC_ENGINE_FIELDS = {"kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs"}
+BOINC_ENGINE_FIELDS = {"kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs",
+                       "column_cut"}
 BOINC_RESULT_FIELDS = {"v", "job_id", "scan_sha256", "engine", "text_sha256", "alto_sha256",
                        "elapsed_ms", "completed_at"}
 BOINC_RUN_FIELDS = ("job_id", "workunit", "status", "plan", "attempt", "retry_of", "bundle",
                     "line_job", "batch", "reason", "language", "queued_at", "batch_version",
                     "engine", "scan_sha256", "scan_bytes", "held", "failure", "has_error", "result")
 BOINC_SCAN_ORDER = ("url", "iiif_base", "sha256", "bytes", "md5")
-BOINC_ENGINE_ORDER = ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs")
+BOINC_ENGINE_ORDER = ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs",
+                      "column_cut")
 BOINC_LINE_PSM, BOINC_MAX_LINES, BOINC_MAX_LINE_ID, BOINC_MAX_COORD = 13, 2000, 32, 100000
 BOINC_LINE_LANGUAGES = ("chr",)
 BOINC_MAX_SCAN = 128 * 1024 * 1024
@@ -137,8 +141,10 @@ BOINC_RETRY_FIELDS = {"previous_job", "previous_attempt", "previous_workunit", "
 BOINC_NATIVE_RETRY_FIELDS = {"previous_image", "previous_timeout_secs", "target_host"}
 # `provenance` is only on a controller-side retry of a container page (#1938): the parent, the
 # image it ran on, why it is read again and the hosts the child may go to (none: the pool).
-BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts"}
-BOINC_RETRY_REASONS = ("slow-class", "segfault-once")
+BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts", "parent_platform"}
+# Mirrors usnm-boinc retry::Reason; platform-reroute is the native re-read of a page another
+# platform's build failed (#1919), and only it names the parent platform.
+BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute")
 BOINC_PAGE = re.compile(r"([A-Za-z0-9-]+)/(\d{4}-\d\d-\d\d)/(ed-[1-9]\d*)/(seq-[1-9]\d*)\Z")
 BOINC_JOB_ID = re.compile(r"[0-9a-f]{64}\Z")
 BOINC_RECORD_BYTES = 1024 * 1024  # The bridge reads record.json up to twice its 512 KiB request limit.
@@ -973,8 +979,13 @@ def check_boinc_run(p, page_id):
             "invalid BOINC journal flag")
     timestamp(p["queued_at"])
     boinc_uint(p["batch_version"], 1, 32767)
-    obj(p["engine"], ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs"))
+    # column_cut (#2122) is in the projection only when the job cut the page.
+    obj(p["engine"], ("kind", "image", "version", "profile", "models", "psm", "dpi", "timeout_secs")
+        + (("column_cut",) if "column_cut" in p["engine"] else ()))
+    require(p["engine"].get("column_cut", True) is True, "invalid BOINC column_cut")
     require(p["engine"]["kind"] in ("tesseract", "ndlocr-lite"), "invalid BOINC engine kind")
+    require(not p["engine"].get("column_cut") or (p["engine"]["kind"] == "tesseract" and not p["line_job"]),
+            "the column cut is for Tesseract page jobs only")
     sha(p["engine"]["image"], prefixed=True)
     require(p["engine"]["image"].startswith("sha256:"), "BOINC worker image must be a full digest")
     require(re.fullmatch(r"sha256:[0-9a-f]{12}", str(p["engine"]["models"])), "invalid BOINC profile digest")
@@ -1007,16 +1018,55 @@ def check_boinc_run(p, page_id):
     return dict(p)
 
 
-def boinc_job_identity(job):
+def boinc_engine_value(engine):
+    """An engine as the bridge compares it: its serde defaults filled in, so a field written out
+    at its default (kind tesseract, column_cut false) equals one left out."""
+    require(isinstance(engine, dict), "invalid BOINC engine")
+    # Rust's Engine takes only a JSON bool here: 0 and 1 equal False and True in Python, so a
+    # value that isn't a bool is refused before the comparison could accept it.
+    require(isinstance(engine.get("column_cut", False), bool), "invalid BOINC column_cut")
+    return {"kind": "tesseract", "column_cut": False, **engine}
+
+
+def boinc_legacy_score(score):
+    """The score as serde_json read it before float_roundtrip (#2574, legacy_score in the Rust
+    contract): the digits of its JSON spelling as an integer, then one multiply or divide by a
+    power of ten. Job ids hash this value since #2600."""
+    if type(score) is not float or not math.isfinite(score) or score == 0.0:
+        return score
+    mantissa, _, exp = json.dumps(abs(score)).lower().partition("e")
+    fraction = mantissa.partition(".")[2]
+    significand = int(mantissa.replace(".", ""))
+    exponent = int(exp or 0) - len(fraction)
+    if abs(exponent) > 308:
+        return score
+    power = float(f"1e{abs(exponent)}")
+    read = float(significand) * power if exponent >= 0 else float(significand) / power
+    return math.copysign(read, score)
+
+
+def boinc_job_identities(job):
+    """The ids a first-attempt page job may carry: the current one (Job::identity, legacy score)
+    and the exact-score one exporters wrote between #2574 and #2600 (Job::exact_identity)."""
+    score = job["message"].get("score")
+    return {boinc_job_identity(job), boinc_job_identity(job, score=score)}
+
+
+def boinc_job_identity(job, score=None):
     """The job id the bridge computes for a first-attempt page job (Job::identity): SHA-256 of the
     compact JSON of (v, page, batch, language, reason, score, batch_version, scan, engine), with
-    the nested objects in the Rust structs' field order, not the file's."""
+    the nested objects in the Rust structs' field order, not the file's. The score is hashed as
+    boinc_legacy_score reads it unless one is given."""
     message, scan, engine = job["message"], job["scan"], job["engine"]
+    if score is None:
+        score = boinc_legacy_score(message.get("score"))
     ordered_engine = {key: engine[key] for key in BOINC_ENGINE_ORDER if key in engine}
     if ordered_engine.get("kind") == "tesseract":
         del ordered_engine["kind"]  # Skipped when serializing the default kind.
+    if ordered_engine.get("column_cut") is False:
+        del ordered_engine["column_cut"]  # Skipped when off (#2122), so a legacy job keeps its id.
     legacy = [job["v"], message["page"], message["batch"], message["language"], message["reason"],
-              message.get("score"), job["batch_version"], {key: scan[key] for key in BOINC_SCAN_ORDER},
+              score, job["batch_version"], {key: scan[key] for key in BOINC_SCAN_ORDER},
               ordered_engine]
     return hashlib.sha256(json.dumps(legacy, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
@@ -1069,9 +1119,26 @@ def check_boinc_job(job, record):
                     isinstance(provenance["parent_image"], str) and
                     re.fullmatch(r"sha256:[0-9a-f]{64}", provenance["parent_image"]) and
                     provenance["reason"] in BOINC_RETRY_REASONS and isinstance(hosts, list) and
-                    all(type(h) is int and h > 0 for h in hosts) and hosts == sorted(set(hosts))),
+                    all(type(h) is int and h > 0 for h in hosts) and hosts == sorted(set(hosts)) and
+                    len(hosts) <= 64 and
+                    ("parent_platform" not in provenance or (
+                        isinstance(provenance["parent_platform"], str) and
+                        re.fullmatch(r"[a-z0-9_.-]{1,32}", provenance["parent_platform"])))),
                 "invalid retry provenance")
-        require(native is None or provenance is None, "a retry is native or controller-side, not both")
+        # As the bridge (retry::validate): a retry carries both notes only when it is a platform
+        # re-route, which reads the parent's page on another build of the one host it names, at the
+        # parent's deadline.
+        rerouted = isinstance(provenance, dict) and "parent_platform" in provenance
+        require(provenance is None or (
+                    (native is not None) == rerouted and
+                    (provenance["reason"] == "platform-reroute") == rerouted),
+                "a retry is native or controller-side, not both, unless it is a platform re-route")
+        require(not rerouted or (
+                    provenance["parent_image"] == native["previous_image"] and
+                    hosts == [native["target_host"]] and
+                    engine.get("image") != native["previous_image"] and
+                    engine.get("timeout_secs") == native["previous_timeout_secs"]),
+                "invalid platform re-route")
         optional = {"native", "provenance"}
         require(isinstance(retry, dict) and set(retry) - optional == BOINC_RETRY_FIELDS - optional and
                 retry["previous_job"] == retry_of and
@@ -1087,6 +1154,9 @@ def check_boinc_job(job, record):
     require(scan["md5"] is None or (isinstance(scan["md5"], str) and re.fullmatch(r"[0-9a-fA-F]{32}", scan["md5"])),
             "invalid scan md5")
     route = lines["language"] if lines is not None else message["language"]
+    require(type(engine.get("column_cut", False)) is bool, "invalid BOINC column_cut")
+    require(not engine.get("column_cut") or (engine.get("kind", "tesseract") == "tesseract" and lines is None),
+            "the column cut is for Tesseract page jobs only")
     require(engine.get("kind", "tesseract") == ("ndlocr-lite" if route == "jpn" else "tesseract"),
             "engine does not match language route")
     if lines is None:
@@ -1128,7 +1198,7 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     check_boinc_job(job, record)
     attempt = job.get("attempt", 0)
     if attempt == 0 and job.get("retry_of") is None and job.get("lines") is None:
-        require(job["id"] == boinc_job_identity(job), "job identity mismatch")
+        require(job["id"] in boinc_job_identities(job), "job identity mismatch")
     require(record["stage"] in BOINC_STAGES, "invalid BOINC bridge stage")
     page_id = "loc:" + message["page"].replace("/", "_")
     terminal = record.get("terminal")
@@ -1141,7 +1211,8 @@ def adapt_boinc_record(record, job_dir_id, result=None):
         "queued_at": message["queued_at"], "batch_version": job["batch_version"],
         "engine": {"kind": kind, "image": engine["image"], "version": engine["version"],
                    "profile": engine["profile"], "models": engine["models"], "psm": engine["psm"],
-                   "dpi": engine["dpi"], "timeout_secs": engine["timeout_secs"]},
+                   "dpi": engine["dpi"], "timeout_secs": engine["timeout_secs"],
+                   **({"column_cut": True} if engine.get("column_cut") else {})},
         "scan_sha256": scan["sha256"], "scan_bytes": scan["bytes"],
         "held": record.get("held") is not None,
         "failure": None if terminal is None else {
@@ -1164,13 +1235,20 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     require(result_exit_status is None or (type(result_exit_status) is int and
                                            -2147483648 <= result_exit_status <= 2147483647),
             "invalid BOINC result exit status")
+    # A cut re-read's marker (#2122): the sha256 of the pinned page list that admitted the page.
+    # Checked as the bridge writes it and not kept: the stored row carries it to the release.
+    reread = record.get("reread")
+    require(reread is None or (isinstance(reread, str) and re.fullmatch(r"[0-9a-f]{64}", reread) is not None
+                               and engine.get("column_cut") is True),
+            "invalid BOINC re-read marker")
     if projection["bundle"] is not None:
         projection["workunit"] = "usnm_ocrb_" + str(projection["bundle"])
     if result is not None:
         require(isinstance(result, dict) and set(result) == BOINC_RESULT_FIELDS, "unexpected BOINC result fields")
         # Same rules as ResultManifest::matches, short of re-hashing the output files.
         require(result["v"] == job["v"] and result["job_id"] == job["id"] and
-                result["scan_sha256"] == scan["sha256"] and result["engine"] == engine,
+                result["scan_sha256"] == scan["sha256"] and
+                boinc_engine_value(result["engine"]) == boinc_engine_value(engine),
                 "returned BOINC result does not match its job")
         projection["result"] = {key: result[key] for key in
                                 ("text_sha256", "alto_sha256", "elapsed_ms", "completed_at")}
@@ -1178,10 +1256,66 @@ def adapt_boinc_record(record, job_dir_id, result=None):
     return page_id, projection
 
 
+def boinc_parts(events):
+    """The journal's events cut, in job-id order, into batches the catalog takes in one piece:
+    at most BOINC_PART_EVENTS events and MAX_BATCH bytes each."""
+    whole = sum(len((canonical(event) + "\n").encode()) for event in events)
+    if len(events) <= BOINC_PART_EVENTS and whole <= MAX_BATCH:
+        return [events]  # Fits one batch as written: no suffix, the layout this read always had.
+    parts, current, size = [], [], 0
+    for event in events:
+        # Measured with the longest part id, so the `.pNNNN` suffix cannot push a part over.
+        line = len((canonical(dict(event, batch_id=event["batch_id"] + ".p0000")) + "\n").encode())
+        if current and (len(current) >= BOINC_PART_EVENTS or size + line > MAX_BATCH):
+            parts.append(current)
+            current, size = [], 0
+        current.append(event)
+        size += line
+    parts.append(current)
+    return parts
+
+
+def write_or_match_evidence(evidence_out, db, lines):
+    """Writes a new evidence file, or accepts one an earlier run of the same read left behind
+    when its bytes are identical, so an interrupted multi-part run can be run again."""
+    out = Path(evidence_out)
+    if out.exists() and not out.is_symlink():
+        protect_catalog_output(out, db)
+        # Nonblocking and not through a symlink, so a FIFO is refused instead of waited on.
+        descriptor = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "evidence output must be a regular file")
+            require(stream.read(MAX_BATCH + 1) == "".join(lines).encode(),
+                    "evidence output exists with other content")
+        return out
+    return write_atomic_evidence(out, db, lines)
+
+
+def check_boinc_layout(db, batch_id, multipart):
+    """One batch id is one layout: a read already in as one batch cannot come back as parts, or
+    the reverse, since their catalog batch ids differ and the replay check would not see it."""
+    if not Path(db).is_file():
+        return
+    conn = connect(db, writable=True)  # Writable, so an older catalog is migrated as ingest would.
+    try:
+        if multipart:
+            found = conn.execute("SELECT 1 FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
+        else:
+            found = conn.execute("SELECT 1 FROM batches WHERE substr(batch_id,1,?)=? AND batch_id GLOB ?",
+                                 (len(batch_id) + 2, batch_id + ".p",
+                                  "*.p[0-9][0-9][0-9][0-9]")).fetchone()
+    finally:
+        conn.close()
+    require(not found, "batch id already used for a journal read with another part layout")
+
+
 def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_at=None):
     """The bridge's `jobs/<id>/record.json` journal (and each job's `accepted/result.json`, when
     present) -> boinc_run evidence, one per page job. Reads no other file: not the scan, text or
-    layout. A job directory with no record.json yet (a half-prepared job) is skipped and counted."""
+    layout. A job directory with no record.json yet (a half-prepared job) is skipped and counted.
+    A journal over one batch's limits is ingested as numbered parts (#2490): batch `<id>.pNNNN`
+    in `<evidence-out stem>.pNNNN<suffix>`. Each part is its own transaction, and running the
+    same read again replays the parts already in and adds the rest."""
     token(batch_id)
     token(source)
     observed = timestamp(observed_at if observed_at is not None else now())
@@ -1207,10 +1341,27 @@ def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_a
                  "source": source, "observed_at": observed, "page_id": page_id, "payload": projection}
         validate_event(event)
         require(len(canonical(event).encode()) <= MAX_LINE, "projected BOINC event exceeds 64 KiB")
-        events.append(canonical(event) + "\n")
+        events.append(event)
     require(events, "journal holds no job records")
-    result = ingest(db, write_atomic_evidence(evidence_out, db, events))
-    return dict(result, skipped=skipped)
+    parts = boinc_parts(events)
+    check_boinc_layout(db, batch_id, len(parts) > 1)
+    if len(parts) == 1:
+        result = ingest(db, write_or_match_evidence(evidence_out, db, [canonical(e) + "\n" for e in events]))
+        return dict(result, skipped=skipped, parts=1)
+    out = Path(evidence_out)
+    require(len(parts) <= 9999, "journal needs more than 9999 parts")
+    totals = {"batch_id": batch_id, "inserted": 0, "replayed": True, "skipped": skipped,
+              "parts": len(parts), "replayed_parts": 0}
+    for number, part in enumerate(parts, 1):
+        part_id = "%s.p%04d" % (batch_id, number)
+        token(part_id)
+        lines = [canonical(dict(event, batch_id=part_id)) + "\n" for event in part]
+        path = out.with_name("%s.p%04d%s" % (out.stem, number, out.suffix))
+        result = ingest(db, write_or_match_evidence(path, db, lines))
+        totals["inserted"] += result["inserted"]
+        totals["replayed_parts"] += result["replayed"]
+        totals["replayed"] = totals["replayed"] and result["replayed"]
+    return totals
 
 
 def ingest_worker(db, input_path, evidence_out, batch_id, source):

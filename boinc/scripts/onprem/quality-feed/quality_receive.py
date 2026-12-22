@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Checks and files one feeder chunk on the BOINC host (CT230), before quality-stage (#962).
+"""Checks and files one feeder chunk on the BOINC server container, before quality-stage (#962).
 
-quality-ship.sh runs it in CT230 as `python3 - --campaign C --chunk c00001` with this file on
+quality-ship.sh runs it in the BOINC server container as `python3 - --campaign C --chunk c00001` with this file on
 stdin, after it has unpacked the chunk into <share>/quality/<campaign>/incoming/<chunk>/.
 
   quality_receive.py --campaign NAME --chunk NAME [--share /srv/usnm-boinc/project]

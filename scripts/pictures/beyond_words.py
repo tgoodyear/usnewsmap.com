@@ -185,7 +185,10 @@ def evaluate(args):
             require(part["path"] not in hashes, f"Repeated part: {part['path']}")
             body = part_bytes(curated, part)
             hashes[part["path"]] = part["sha256"]
-            table = pq.read_table(pa.BufferReader(body), columns=[
+            # ParquetFile reads the buffer directly. pq.read_table goes through the dataset layer,
+            # which starts background threads that occasionally abort the interpreter at exit
+            # ("terminate called without an active exception") on a busy machine.
+            table = pq.ParquetFile(pa.BufferReader(body)).read(use_threads=False, columns=[
                 "kind", "batch", "lccn", "date", "edition", "reel", "frame", "box", "score",
             ])
             require(table.num_rows == part["rows"], f"Part row count mismatch: {part['path']}")

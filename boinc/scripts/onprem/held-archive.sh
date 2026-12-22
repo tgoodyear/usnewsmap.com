@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The daily held-page archive (#835) on the controller host (CT 211), as
+# The daily held-page archive (#835) on the controller host, as
 # usnm-boinc-held-archive.timer runs it. While a trust scope is held, its pages' journals, claims
 # and bridge journals pile up toward the controller's caps (10,000 each); this moves them out,
 # as docs/boinc/server/batch-scheduler.md "Archive held pages (#835)" does by hand:
@@ -135,7 +135,7 @@
 # under (controller/controller-tick.sh; usnm-boinc-held-archive.service sets it). Once the
 # controller tick it waited for has ended, the run takes that lock and holds it until it exits,
 # so another plan's tick that was already queued on the lock can't take the controller's lease
-# mid-run (CT 211, 11 Nov 2026: "the controller lease is leased" at dispatch). Without it,
+# mid-run (the scan-fetch container, 11 Nov 2026: "the controller lease is leased" at dispatch). Without it,
 # nothing changes.
 #
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page

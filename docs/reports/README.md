@@ -1,24 +1,25 @@
 # Reports
 
-One directory per report, named `<year>-<month>-<topic>`. A report is `report.md` (or `README.md`), the scripts that built it, and its figures. Its data (CSV, JSON, JSONL, parquet, archives, PDFs) is published as a GitHub release asset and fetched back into place when someone needs it. The source-rights notice and inventory remain in the tree.
+One directory per report, named `<year>-<month>-<topic>`. A report is `report.md` (or `README.md`), the scripts that built it, and its figures. One report, `2026-10-29-beyond-words-baseline.md`, is a single file; its evaluator lives in `scripts/pictures/`. Its data (CSV, JSON, JSONL, parquet, archives, PDFs) is published as a GitHub release asset and fetched back into place when someone needs it. The source-rights notice and inventory remain in the tree.
 
-| Report                                                      | What it is                                                                   |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| [2026-10-boinc-quality-pilot](2026-10-boinc-quality-pilot/) | The `usnm_quality` scoring and `usnm_qwen` crop transcription pilot on BOINC |
-| [2026-10-iris-model-reuse](2026-10-iris-model-reuse/)       | Iris Xe: model reuse and compile cache (#736)                                |
-| [2026-10-jp2-vs-jpeg-ocr](2026-10-jp2-vs-jpeg-ocr/)         | JP2 against JPEG page inputs for OCR                                         |
-| [2026-10-language-analysis](2026-10-language-analysis/)     | Languages in the index, October 2026 (`build.sh` renders the PDF)            |
-| [2026-10-ocr-damage-ranking](2026-10-ocr-damage-ranking/)   | Corpus-wide OCR damage ranking and the German Fraktur pilot list             |
-| [2026-10-ocr-engine-survey](2026-10-ocr-engine-survey/)     | The OCR engine survey behind [ocr-gold-set.md](../ocr/gold-set.md)           |
-| [2026-10-surya-volunteer](2026-10-surya-volunteer/)         | Surya 2 on BOINC volunteers                                                  |
-| [2026-11-cherokee](2026-11-cherokee/)                       | Cherokee: searchable volume, OCR accuracy proxies, models tried, and a plan  |
-| [2026-11-gain-measures](2026-11-gain-measures/)             | Which gain measure tracks real CER: damage rate against qe-v1 `lm_oov`       |
-| [2026-11-gpu-studies](2026-11-gpu-studies/)                 | GPU OCR studies and their reproduction notes                                 |
-| [2026-11-layout-and-ocr-evidence](2026-11-layout-and-ocr-evidence/) | Layout and OCR-evidence studies of 22–27 November: decisions, corrections, methods caveats and open items (#2103, #2107, #2122, #2167, #1922, #968, #1915) |
-| [2026-11-ocr-quality-estimation](2026-11-ocr-quality-estimation/) | Reference-free OCR quality: `lm_oov` against true CER, and the evidence rule (`qe-v1`) |
-| [2026-11-reader-comparison](2026-11-reader-comparison/)     | Per-language reader comparison (#968): protocol and results          |
-| [2026-11-tesseract-5-5-4](2026-11-tesseract-5-5-4/) | Tesseract 5.5.4 beside 5.5.0: output comparison, CPU time and the three patches (#1835) |
-| [2026-12-alto-position](2026-12-alto-position/) | Word positions: our ALTO against LoC's on a seeded sample, and the `en-as` gold pages (#1438) |
+| Report                                                                  | What it is                                                                                                                                                 |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [2026-10-29-beyond-words-baseline](2026-10-29-beyond-words-baseline.md) | Beyond Words / Newspaper Navigator baseline, 29 October 2026                                                                                               |
+| [2026-10-boinc-quality-pilot](2026-10-boinc-quality-pilot/)             | The `usnm_quality` scoring and `usnm_qwen` crop transcription pilot on BOINC                                                                               |
+| [2026-10-iris-model-reuse](2026-10-iris-model-reuse/)                   | Iris Xe: model reuse and compile cache (#736)                                                                                                              |
+| [2026-10-jp2-vs-jpeg-ocr](2026-10-jp2-vs-jpeg-ocr/)                     | JP2 against JPEG page inputs for OCR                                                                                                                       |
+| [2026-10-language-analysis](2026-10-language-analysis/)                 | Languages in the index, October 2026 (`build.sh` renders the PDF)                                                                                          |
+| [2026-10-ocr-damage-ranking](2026-10-ocr-damage-ranking/)               | Corpus-wide OCR damage ranking and the German Fraktur pilot list                                                                                           |
+| [2026-10-ocr-engine-survey](2026-10-ocr-engine-survey/)                 | The OCR engine survey behind [ocr-gold-set.md](../ocr/gold-set.md)                                                                                         |
+| [2026-10-surya-volunteer](2026-10-surya-volunteer/)                     | Surya 2 on BOINC volunteers                                                                                                                                |
+| [2026-11-cherokee](2026-11-cherokee/)                                   | Cherokee: searchable volume, OCR accuracy proxies, models tried, and a plan                                                                                |
+| [2026-11-gain-measures](2026-11-gain-measures/)                         | Which gain measure tracks real CER: damage rate against qe-v1 `lm_oov`                                                                                     |
+| [2026-11-gpu-studies](2026-11-gpu-studies/)                             | GPU OCR studies and their reproduction notes                                                                                                               |
+| [2026-11-layout-and-ocr-evidence](2026-11-layout-and-ocr-evidence/)     | Layout and OCR-evidence studies of 22–27 November: decisions, corrections, methods caveats and open items (#2103, #2107, #2122, #2167, #1922, #968, #1915) |
+| [2026-11-ocr-quality-estimation](2026-11-ocr-quality-estimation/)       | Reference-free OCR quality: `lm_oov` against true CER, and the evidence rule (`qe-v1`)                                                                     |
+| [2026-11-reader-comparison](2026-11-reader-comparison/)                 | Per-language reader comparison (#968): protocol and results                                                                                                |
+| [2026-11-tesseract-5-5-4](2026-11-tesseract-5-5-4/)                     | Tesseract 5.5.4 beside 5.5.0: output comparison, CPU time and the three patches (#1835)                                                                    |
+| [2026-12-alto-position](2026-12-alto-position/)                         | Word positions: our ALTO against LoC's on a seeded sample, and the `en-as` gold pages (#1438)                                                              |
 
 ## Data
 

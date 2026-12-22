@@ -271,7 +271,7 @@ scripts/ocr-survey/gold.py cut --selection fixtures/ocr-gold/selection.jsonl --s
 
 `select` with `--manifest SAMPLE/manifest-final.jsonl` gives the same choice and carries the image and ALTO URLs and checksums.
 
-The 40 Czech, Serbian, Polish and Russian crops (ten each) were cut on 22 October 2026 with `gold.py cut`'s box rule at seed 296. Polish and Russian have five pages each, so each of those pages gives a second, non-overlapping box. Their manifest and the empty transcription template are in `fixtures/ocr-gold/cze-srp-pol-rus/` (`manifest.jsonl`, `crops.jsonl`; the crop images are not committed), and the crops are out for transcription. Surya reads the same boxes as BOINC crop units, so its character error rate can be scored once the transcriptions come back: see [Surya on the gold crops](../boinc/apps/surya.md#surya-on-the-gold-crops-968).
+The 40 Czech, Serbian, Polish and Russian crops (ten each) were cut on 22 October 2026 with `gold.py cut`'s box rule at seed 296. Polish and Russian have five pages each, so each of those pages gives a second, non-overlapping box. Their manifest and the empty transcription template are in `fixtures/ocr-gold/cze-srp-pol-rus/` (`manifest.jsonl`, `crops.jsonl`; the crop images are not committed), and the crops are out for transcription. Surya reads the same boxes as BOINC crop units, so its character error rate can be scored once the transcriptions come back.
 
 ## Japanese crops
 
@@ -579,7 +579,7 @@ The BOINC server can run the same build and check it against the lock, on the on
 
 For [#527](https://github.com/tgoodyear/usnewsmap.com/issues/527), the published
 worker `80bf2d6586fb3a9f6ef644937ddd40ca2304b1b433d3b9e657e193ba6f573ae0`
-was measured offline on pve-big CT 100 (AMD64) and the local Mac's ARM Linux
+was measured offline in a Linux BOINC client container on the storage host (AMD64) and a macOS Apple Silicon host's ARM Linux
 Docker runtime. Both used the locked v1 tar (`42520de4...`) and manifest
 (`150e20d7...`); all 19 original cached inputs were verified by SHA-256 before
 copying to isolated directories. No source download or live-client cache write

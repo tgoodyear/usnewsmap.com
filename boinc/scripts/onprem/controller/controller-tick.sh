@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One controller tick for one plan (#1690), as usnm-boinc-priority-controller@PLAN.service runs
-# it on the controller host (CT 211). Each plan has its own unit and timer, so one plan's failed
+# it on the controller host. Each plan has its own unit and timer, so one plan's failed
 # tick no longer stops the others, and the next tick of that plan runs on its own timer.
 #
 #   controller-tick.sh --plan PLAN [--dry-run] [--print-command] [--print-timer]

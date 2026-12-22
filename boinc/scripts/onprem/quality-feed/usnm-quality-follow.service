@@ -1,5 +1,5 @@
 # The quality piggyback and the full image pass's feeder (#962), in the batch container
-# CT215: quality_feed.py follow gives every page the scan fetcher writes (OCR's and the
+# the batch container: quality_feed.py follow gives every page the scan fetcher writes (OCR's and the
 # quality pass's) that no campaign has staged a usnm_quality unit, in fetch order. It
 # deletes no scan (rule of 8 November 2026): it only GETs from the scan server. Settings in
 # /etc/usnm/quality-follow.env (CAMPAIGN, SCAN_SERVER).

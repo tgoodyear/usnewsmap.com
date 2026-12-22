@@ -6,13 +6,14 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import tempfile
 import textwrap
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 STUDY = ROOT / "docs/reports/2026-11-gpu-studies/scripts"
-WORK = ROOT / f".gpu-study-transport-tests-{os.getpid()}"
+WORK = Path(tempfile.gettempdir()).resolve() / f".gpu-study-transport-tests-{os.getpid()}"
 RESULT = b"synthetic completed result\n"
 
 
@@ -171,7 +172,7 @@ class GPUStudyTransportTests(unittest.TestCase):
         ):
             self.assertIn(old, source)
             source = source.replace(old, new)
-        self.assertNotIn("/tmp/", source)
+        self.assertNotIn("/tmp/", source.replace(str(case), ""))
         script = case / "local-gpu.sh"
         script.write_text(source, encoding="utf-8")
         env = self.env.copy()

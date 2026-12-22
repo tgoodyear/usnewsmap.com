@@ -19,6 +19,7 @@ permissions:
 jobs:
   publish:
     name: publish ${{ inputs.set }}
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: write

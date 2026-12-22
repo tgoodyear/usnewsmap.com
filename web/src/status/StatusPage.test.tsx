@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ScanSource } from "../api/types";
+import { SOURCES } from "../sources/registry";
+import { DESCRIBED_SCANS } from "./DatasetSections";
 import DatasetsPage, { ErrorText } from "./StatusPage";
 
 const unavailable = {
@@ -81,6 +84,17 @@ function indexRun(r: Record<string, unknown>) {
     error: null,
     ...r,
   };
+}
+
+/** One source's row in `published.sources.scans`. */
+function scanCounts(id: string, pages: number, more: Partial<ScanSource> = {}): ScanSource {
+  return { id, batches: 1, pages, titles: 6, first: "1895-01-01", last: "1897-12-31", ...more };
+}
+
+/** The status document of a version whose scans are from `scans`. */
+function withScans(scans: ScanSource[]) {
+  const sources = { scans, american_stories: null, ja_latin: null, ocr_local: null };
+  return { ...body, published: { ...body.published, sources } };
 }
 
 /** `/v1/meta` for the fixture version: one searched field per text, title languages. */
@@ -661,6 +675,68 @@ describe("DatasetsPage", () => {
     expect(screen.queryByText("Published", { selector: "dt" })).toBeNull();
   });
 
+  it("describes every source of scans in the registry", () => {
+    // A release takes batches of these sources only (04 §4.13).
+    const scans = SOURCES.filter((x) => x.batch_prefixes?.length).map((x) => x.id);
+    expect(scans.length).toBeGreaterThan(0);
+    expect([...scans].sort()).toEqual([...DESCRIBED_SCANS].sort());
+    // And each has its section when a version has its pages.
+    serve(withScans(scans.map((id) => scanCounts(id, 10))));
+    renderPage();
+    return Promise.all(
+      scans.map((id) => screen.findByRole("heading", { level: 3, name: SOURCES.find((x) => x.id === id)!.name })),
+    );
+  });
+
+  it("shows Penn State's pages apart from the Library of Congress's", async () => {
+    serve(
+      withScans([
+        scanCounts("loc", 1500, { titles: 5 }),
+        scanCounts("psu", 372, { batches: 2, titles: 3, first: "1896-02-03", last: "1897-04-05" }),
+      ]),
+    );
+    renderPage();
+    const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
+    expect(penn.textContent).toContain("372 pages from 3 newspapers, in 2 batches, dated Feb 3, 1896 to Apr 5, 1897");
+    expect(penn.textContent).toContain("Issues before 1931");
+    expect(penn.textContent).toContain("When both have text, we normally keep the Library of Congress's.");
+    expect(penn.textContent).toContain("except on the pages we read again ourselves (below)");
+    expect(within(penn).getByRole("link", { name: "Rights statement" }).getAttribute("href")).toContain(
+      "libraries.psu.edu",
+    );
+    const loc = screen.getByRole("region", { name: "Chronicling America" });
+    expect(loc.textContent).toContain("1,500 pages from 5 newspapers");
+    expect(screen.getByRole("region", { name: "The datasets" }).textContent).toContain(
+      "Newspaper scans come from Chronicling America and from Penn State's Pennsylvania Newspaper Archive. Search combines the Library of Congress text, Penn State's text, ",
+    );
+    expect(screen.getByRole("contentinfo").textContent).toContain("and Penn State's Pennsylvania Newspaper Archive.");
+  });
+
+  it("leaves Penn State out while the version has none of its pages", async () => {
+    serve(withScans([scanCounts("loc", 1872), scanCounts("psu", 0, { titles: 0, first: null, last: null })]));
+    renderPage();
+    await screen.findByRole("region", { name: "Chronicling America" });
+    expect(screen.queryByText(/Penn State|Pennsylvania Newspaper Archive/)).toBeNull();
+  });
+
+  it("credits no page to the Library of Congress when the version has none of its scans", async () => {
+    // With a row of zero pages, and with no row.
+    for (const loc of [[scanCounts("loc", 0, { titles: 0, first: null, last: null })], []]) {
+      serve(withScans([...loc, scanCounts("psu", 1872)]));
+      renderPage();
+      const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
+      expect(penn.textContent).toContain("1,872 pages from 6 newspapers");
+      expect(screen.queryByRole("region", { name: "Chronicling America" })).toBeNull();
+      expect(screen.getByRole("region", { name: "The datasets" }).textContent).toContain(
+        "Newspaper scans come from Penn State's Pennsylvania Newspaper Archive. Search combines Penn State's text, ",
+      );
+      expect(screen.getByRole("contentinfo").textContent).toContain(
+        "Newspaper pages from Penn State's Pennsylvania Newspaper Archive.",
+      );
+      cleanup();
+    }
+  });
+
   it("links Chronicling America at loc.gov and words the fixed text for the current index", async () => {
     serve(body);
     renderPage();
@@ -732,5 +808,170 @@ describe("DatasetsPage", () => {
     expect(container.querySelectorAll("details")).toHaveLength(1);
     // No error: a dash.
     expect(container.textContent!.endsWith("–")).toBe(true);
+  });
+});
+
+describe("DatasetsPage download section (backfill)", () => {
+  const hour = (h: number, batches: number, pages: number) => ({
+    start: `2026-09-28T${String(h).padStart(2, "0")}:00:00Z`,
+    batches,
+    pages,
+  });
+  const backfill = (over: Record<string, unknown> = {}, loc: Record<string, unknown> = {}) => ({
+    available: true,
+    total: 200,
+    by_status: { queued: 120, downloading: 2, curated: 76, failed: 2 },
+    in_progress: 2,
+    stale_leases: 1,
+    retrying: 3,
+    percent: 38,
+    pages: 91234,
+    ok_pages: 90000,
+    versions: {},
+    newer_versions_pending: 4,
+    throughput: {
+      hours: [hour(1, 0, 0), hour(2, 5, 1000), hour(3, 1, 150)],
+      rate_window_hours: 6,
+      rate_per_hour: 2.5,
+      remaining: 124,
+      eta: null,
+    },
+    loc: { next_slot: null, blocked_until: null, throttled: false, ...loc },
+    in_progress_batches: [
+      {
+        batch: "ak_alaska_a",
+        version: 3,
+        worker: "w1",
+        since: "2026-09-28T01:00:00Z",
+        lease_until: "2026-09-28T02:00:00Z",
+        lease_expired: false,
+        attempts: 1,
+      },
+      {
+        batch: "ga_macon_b",
+        version: 12,
+        worker: null,
+        since: "2026-09-28T01:30:00Z",
+        lease_until: "2026-09-28T01:45:00Z",
+        lease_expired: true,
+        attempts: 4,
+      },
+    ],
+    recent: [{ batch: "tx_dallas_c", version: 1, pages: 812, curated_at: "2026-09-28T00:30:00Z" }],
+    failed_batches: [
+      { batch: "ny_albany_d", version: 2, attempts: 5, error: "boom", updated_at: "2026-09-28T00:10:00Z" },
+    ],
+    listed_limit: 20,
+    ...over,
+  });
+
+  async function show(b: unknown) {
+    serve({ ...body, backfill: b });
+    renderPage();
+    return await screen.findByRole("heading", { level: 3, name: "Downloads (backfill: curating batches)" });
+  }
+  const section = (h: HTMLElement) => h.closest("section")!;
+
+  it("gives the progress as batches curated, with the counts that explain it", async () => {
+    const s = section(await show(backfill()));
+    expect(within(s).getByText("76 of 200 batches curated (38%)", { selector: "p" })).toBeTruthy();
+    expect(within(s).getByRole("progressbar", { name: "76 of 200 batches curated (38%)" })).toBeTruthy();
+    const stat = (label: string) => within(s).getByText(label, { selector: "dt" }).nextElementSibling!.textContent;
+    expect(stat("Queued")).toBe("120");
+    expect(stat("Pages curated")).toBe("91,234");
+    expect(stat("Rate (last 6 h)")).toBe("2.5 batches/h");
+    expect(stat("Stopped workers' leases")).toBe("1");
+  });
+
+  it("says why there is no finish estimate: no recent rate, or nothing left", async () => {
+    let s = section(await show(backfill()));
+    expect(within(s).getByText("unknown (no recent rate)")).toBeTruthy();
+    cleanup();
+    s = section(
+      await show(
+        backfill({ throughput: { hours: [], rate_window_hours: 6, rate_per_hour: 0, remaining: 0, eta: null } }),
+      ),
+    );
+    expect(within(s).getByText("done")).toBeTruthy();
+  });
+
+  it("says what the Library of Congress pacing is doing: throttled, a next slot, or nothing waiting", async () => {
+    let s = section(await show(backfill({}, { throttled: true, blocked_until: "2026-09-28T05:00:00Z" })));
+    expect(within(s).getByText("Throttled")).toBeTruthy();
+    expect(s.textContent).toMatch(/every worker waits until/);
+    cleanup();
+    s = section(await show(backfill({}, { next_slot: "2026-09-28T05:00:00Z" })));
+    expect(s.textContent).toMatch(/paced across all workers.*next slot/);
+    expect(within(s).queryByText("Throttled")).toBeNull();
+    cleanup();
+    s = section(await show(backfill()));
+    expect(s.textContent).toMatch(/no download is waiting for a slot\./);
+  });
+
+  it("lists the batches in progress, marking an expired lease and a worker that is not known", async () => {
+    const s = section(await show(backfill()));
+    const rows = within(within(s).getByRole("table", { name: "Batches in progress" }))
+      .getAllByRole("row")
+      .slice(1);
+    expect(rows.map((r) => within(r).getAllByRole("cell")[0]!.textContent)).toEqual([
+      "ak_alaska_a_ver03",
+      "ga_macon_b_ver12",
+    ]);
+    expect(within(rows[0]!).getByText("w1")).toBeTruthy();
+    expect(within(rows[1]!).getAllByRole("cell")[1]!.textContent).toBe("–");
+    expect(within(rows[1]!).getByText("Expired")).toBeTruthy();
+    expect(within(rows[0]!).queryByText("Expired")).toBeNull();
+  });
+
+  it("says how many failures it lists when there are more than it lists, and says when there are none", async () => {
+    let s = section(await show(backfill()));
+    // 2 failed in all, 1 listed.
+    expect(within(s).getByRole("table", { name: "Failed batches (latest 1)" })).toBeTruthy();
+    cleanup();
+    s = section(
+      await show(
+        backfill({
+          by_status: { queued: 0, downloading: 0, curated: 200, failed: 0 },
+          failed_batches: [],
+          in_progress_batches: [],
+          recent: [],
+        }),
+      ),
+    );
+    expect(within(s).queryByRole("table", { name: /Failed batches/ })).toBeNull();
+    expect(within(s).getByText("No failed batches.")).toBeTruthy();
+    expect(within(s).getByText("No batch is being curated right now.")).toBeTruthy();
+    expect(within(s).getByText("Nothing curated yet.")).toBeTruthy();
+  });
+
+  describe("batches per hour", () => {
+    const plot = (s: HTMLElement) => within(s).getByRole("img");
+
+    it("sums the 48 hours and names the busiest hour", async () => {
+      const s = section(await show(backfill()));
+      expect(plot(s).getAttribute("aria-label")).toMatch(
+        /^6 batches curated in the last 48 hours; the most in one hour was 5, starting /,
+      );
+      const bars = Array.from(s.querySelectorAll("rect.throughput__bar"));
+      expect(bars).toHaveLength(3);
+      const heights = bars.map((b) => Number(b.getAttribute("height")));
+      expect(heights[0]).toBe(0);
+      expect(heights[1]).toBeCloseTo(116);
+      expect(heights[2]).toBeCloseTo(23.2);
+      const titles = bars.map((b) => b.querySelector("title")!.textContent!);
+      expect(titles[1]).toMatch(/: 5 batches, 1,000 pages$/);
+      expect(titles[2]).toMatch(/: 1 batch, 150 pages$/);
+    });
+
+    it("says so when nothing was curated", async () => {
+      const s = section(
+        await show(
+          backfill({
+            throughput: { hours: [hour(1, 0, 0)], rate_window_hours: 6, rate_per_hour: 0, remaining: 5, eta: null },
+          }),
+        ),
+      );
+      expect(plot(s).getAttribute("aria-label")).toBe("No batches curated in the last 48 hours.");
+    });
   });
 });

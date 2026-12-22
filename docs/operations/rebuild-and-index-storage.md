@@ -221,10 +221,10 @@ scripts/onprem/release.sh --run-dir "$R" --step publish \
 - `publish` refuses unless the lake still serves the release's rollback (mirror and build again otherwise), every split is published, and no same-name object in Azure differs; reruns resume. Use [`restore`](#restoring-serving-to-azure) for a version the lake already serves.
 - `publish` records the run in Cosmos `index_runs` (ADR-0027 settled decision 5) with `usnm-ingest import-staged-run`, from the snapshot's `index_run.json`, so the version is listed before promotion. It needs `--cosmos-endpoint` or `USNM_COSMOS_ENDPOINT` (the `COSMOS_ENDPOINT` setting, `https://<account>.documents.azure.com/`) and checks it and the staged pointer before copying; a dry run doesn't. It doesn't set `ops/current` (no `ops` role; cutover step 5 does). If only the record failed (Cosmos firewall still closed, role not provisioned), fix it and rerun `--step publish`.
 
-After promotion `publish` refuses, so record a missing run from the batch container (`USNM_INGEST_ONPREM` grants it `index_runs` and `ops`), as root on its host:
+After promotion `publish` refuses, so record a missing run from the batch container (`USNM_INGEST_ONPREM` grants it `index_runs` and `ops`), as root on its host (`<batch-ct>` is the batch container's ID):
 
 ```sh
-pct exec 215 -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version pages-v<date>-<n>
+pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version pages-v<date>-<n>
 ```
 
 The import is idempotent: it creates a missing run, keeps an identical one, replaces a failed same-name attempt with no snapshot, and stops on a different published one. Prune then keeps the version as a newer published run, so rollback can roll forward. A Cosmos-backed release or prune also imports a run `current.json` names but lacks. Check `/v1/versions` lists it (`serving` false until the switch) and `/v1/status` (on `/datasets`) has it under `indexing.runs`; the API rereads `index_runs` about once a minute.
@@ -335,13 +335,13 @@ The #283/#245/#416 move ([ADR-0021](../design/adr/0021-separate-index-storage.md
    - **Damage version list** `audit/damage/v2/versions/pages-v<date>-<n>.json` (curated store), written only by `ocr-damage`. The pass is incremental (it skips batch versions already scored); rerun it until `ocr damage finished` shows `left` 0. Run it as the damage writer ([Japanese OCR](japanese-ocr.md), "On-prem"; #1090), as root on the batch container's host:
 
      ```sh
-     pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-damage -- --version pages-v<date>-<n> --max-runtime-secs 165600
+     pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-damage -- --version pages-v<date>-<n> --max-runtime-secs 165600
      ```
 
    - **Prefetch manifest**, with `USNM_OCR_SEED_SOURCE=fetched`. Unpinned, the seeder reads the `ops/current` version's manifest and its newest fetched list (`ocr-out/fetched/<version>/`). Build the manifest after the version list and publish a fetched list (`USNM_OCR_PUBLISH_FETCHED`, or `usnm-ocr-worker publish-fetched --manifest pages-v<date>-<n>`):
 
      ```sh
-     pct exec 215 -- /usr/local/bin/usnm-ingest-run --command ocr-prefetch-manifest -- --version pages-v<date>-<n>
+     pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command ocr-prefetch-manifest -- --version pages-v<date>-<n>
      ```
 
      or pin `USNM_OCR_SEED_MANIFEST` to the version whose manifest and fetched list the seeder reads now, and provision.
@@ -351,7 +351,7 @@ The #283/#245/#416 move ([ADR-0021](../design/adr/0021-separate-index-storage.md
    As root on the batch container's host:
 
    ```sh
-   pct exec 215 -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version pages-v<date>-<n> --current
+   pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version pages-v<date>-<n> --current
    ```
 
    Back on the controller host:
@@ -372,7 +372,7 @@ The #283/#245/#416 move ([ADR-0021](../design/adr/0021-separate-index-storage.md
 6. **Rollback across accounts.** Stop writers and prune, upload `serving-before.json` as `reference/current.json`, set only `USNM_INDEX_STORAGE_SERVE=false`, provision. Then, with step 5's OCR prerequisites met for that version (it also needs a fetched list for its manifest), record it between ticks with the same image:
 
    ```sh
-   pct exec 215 -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version <rollback version> --current
+   pct exec <batch-ct> -- /usr/local/bin/usnm-ingest-run --command import-staged-run --wait -- --version <rollback version> --current
    ```
 
    Nothing else fixes `ops/current` while SERVE is false (every release stages); left alone, `/v1/status` keeps announcing the new version and the OCR pipeline works on a version the site doesn't serve. Keep schedules off: with SERVE false a release stages another full rebuild rather than sending incremental writes to the lake. **Never turn `USNM_INDEX_STORAGE` off**: the stack deletes the account and data. Roll forward by promoting the saved pending pointer, SERVE true, and `--current`. A new-account rollback needs only the pointer and `--current`.

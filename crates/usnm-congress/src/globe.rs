@@ -30,7 +30,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{bail, Context};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -55,9 +54,6 @@ pub const SET: &str = "collection:CGLOB";
 
 /// UNT's ARK prefix.
 const ARK: &str = "ark:/67531";
-
-/// UNT's robots.txt asks for 3 seconds between requests.
-pub const CRAWL_DELAY: Duration = Duration::from_secs(3);
 
 /// Who is asking, and why, on every request.
 pub const USER_AGENT: &str = concat!(
@@ -879,6 +875,8 @@ pub async fn locked<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]

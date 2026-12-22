@@ -30,6 +30,7 @@ jobs:
     name: codeql languages
     # The on-prem usnm-light runners (see the note at the top of ci.yml's jobs); a fork's pull
     # request stays on GitHub's.
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     outputs:
       languages: ${{ steps.l.outputs.languages }}
@@ -49,6 +50,7 @@ jobs:
     if: needs.languages.outputs.languages != '[]'
     # GitHub-hosted: CodeQL sizes its memory to the machine, and on a 16 GB CI CT it would compete
     # with that CT's Rust build.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -62,10 +64,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: none
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}

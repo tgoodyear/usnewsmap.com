@@ -129,13 +129,21 @@ HANDOFF_R2_FAILED_HOLD_S = 45 * 60
 # within about 85 minutes. 90 minutes is past that and well inside the three hours
 # usnm_ocr_no_work can wait behind a run.
 MAIN_TIMER_STOPPED_HOLD_S = 90 * 60
+# Free space on the server's root filesystem (#2508), on only when the config sets
+# "server_root_disk". A tick failed in submit once the filesystem that holds the hand-off root was
+# full, and nothing had said it was filling. The check fires as soon as less than the floor is
+# free: space does not come back by itself, so there is no hold. The default is the 50 GB at which
+# the Qwen feed already holds shipments (qwen_feed.py --min-free-gb); the config's
+# "server_root_disk_min_free_gb" changes it (feed_collect.collect puts the result in
+# facts["server_root_disk_limits"]).
+ROOT_DISK_MIN_FREE_BYTES = 50 * 1024**3
 # Which source each check waits on (#1698). An unknown check carries the first of its sources
 # that is down as `cause` ("source:server"), and the alert rule raises one alert per cause, not one
 # per check: a server source going down turned six checks unknown, and each was its own email.
 DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
                 "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
-                "main_timer_stopped")),
+                "main_timer_stopped", "server_root_disk")),
     ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped") + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
@@ -476,6 +484,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     copy = facts.get("handoff_r2_copy")
     if copy is not None:
         handoff_r2_check(check, copy, now, facts.get("handoff_r2_limits"))
+    disk = facts.get("server_root_disk")
+    if disk is not None:
+        root_disk_check(check, disk, facts.get("server_root_disk_limits"))
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
@@ -558,6 +569,20 @@ def main_timer_check(check, stopped):
     else:
         check("main_timer_stopped", True, MAIN_TIMER_STOPPED_HOLD_S, generation="timer_stopped",
               reason="timer_stopped", unsent=0)
+
+
+def root_disk_check(check, disk, limits=None):
+    """server_root_disk (#2508) from the server source's statvfs record: fires at once while the
+    root filesystem has less than the floor free. A path that can't be measured, or a server
+    source that doesn't report one, proves nothing and is unknown."""
+    floor = (limits or {}).get("min_free_bytes", ROOT_DISK_MIN_FREE_BYTES)
+    if disk["status"] != "ok":
+        check("server_root_disk", None, reason=disk["reason"])
+        return
+    low = disk["free_bytes"] < floor
+    check("server_root_disk", low, generation="root_disk_low" if low else None,
+          reason="root_disk_low" if low else None, free_gb=round(disk["free_bytes"] / 1024**3, 1),
+          threshold_gb=round(floor / 1024**3, 1))
 
 
 def handoff_r2_check(check, copy, now, limits=None):
@@ -794,7 +819,7 @@ def metrics(document):
             lines.append(f'boinc_feed_check{{check={label},state="{state}"}} {int(check["state"] == state)}')
         lines.append(f'boinc_feed_condition_seconds{{check={label}}} {check["duration_s"]}')
         for field in ("remaining_s", "backlog", "last_workunit_at", "idle_slots", "eligible_results", "seconds",
-                      "percent", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
+                      "percent", "free_gb", "paused_age_s", "p50_s", "threshold_p50_s", "per_hour", "hours_to_cap"):
             if check.get(field) is not None:
                 lines.append(f'boinc_feed_{field}{{check={label}}} {check[field]}')
     return "\n".join(lines) + "\n"

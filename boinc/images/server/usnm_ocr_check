@@ -1,0 +1,8 @@
+#!/bin/sh
+# script_validator init script for usnm_ocr and usnm_ocr_native (#2518). BOINC passes the
+# result's output file paths. Every one must exist as a file: a client that reports success
+# without uploading them all gets an invalid result, and BOINC sends the page to another host.
+[ "$#" -ge 1 ] || { echo "usage: usnm_ocr_check FILE..." >&2; exit 2; }
+for f in "$@"; do
+  [ -f "$f" ] || { echo "usnm_ocr_check: missing output $f" >&2; exit 1; }
+done

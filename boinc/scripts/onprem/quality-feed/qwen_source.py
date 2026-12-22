@@ -258,7 +258,8 @@ def main():
     parser.add_argument("--state", type=Path, default=Path("/var/lib/usnm-qwen-feed"))
     parser.add_argument("--campaign", required=True)
     parser.add_argument("--server-host", required=True)
-    parser.add_argument("--server-ct", type=int, default=230)
+    parser.add_argument("--server-ct", type=int, default=os.environ.get("SERVER_CT") or None,
+                        help="the BOINC server container's id (else SERVER_CT); needed by --mode inspect")
     parser.add_argument("--prep-ct", type=ctid_arg, default=default_ctid(),
                         help="batch container id, or 'local' when running inside it")
     parser.add_argument("--scan-server", required=True)
@@ -266,6 +267,8 @@ def main():
     args = parser.parse_args()
     if args.prep_ct is None:
         parser.error("set CTID or pass --prep-ct")
+    if args.mode == "inspect" and args.server_ct is None:
+        parser.error("the BOINC server container's id is not set: pass --server-ct or set SERVER_CT")
     payload = json.loads(sys.stdin.read(65537))
     spec = specification(payload["source"], payload["max_pages"], args.campaign)
     identity = digest(spec)

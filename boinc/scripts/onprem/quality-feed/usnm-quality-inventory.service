@@ -1,4 +1,4 @@
-# On pve-laptop: refresh the partial loader's full scheduling inventory. It reads units and spool
+# On the batch container's host: refresh the partial loader's full scheduling inventory. It reads units and spool
 # files only, takes no step lock, and runs apart from usnm-quality-results.service so its 13
 # minutes or more never stop that service from loading. The loader runs with --no-inline-inventory
 # once this timer is on.
@@ -11,8 +11,8 @@ ConditionPathExists=/etc/usnm/quality-ship.env
 [Service]
 Type=oneshot
 SuccessExitStatus=75
+# SERVER_HOST, SERVER_CT (the BOINC server container) and CTID (the batch container) are set here.
 EnvironmentFile=/etc/usnm/quality-ship.env
-Environment=CTID=215
 Environment=QUALITY_COLLECTOR=/project/ops/quality-results/usnm-boinc
 Environment=INVENTORY_BUDGET_SECS=3600
 # PARTIAL_WARM_ARGS as in usnm-quality-results.service (set in quality-results.env for both).

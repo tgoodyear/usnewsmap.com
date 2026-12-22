@@ -58,7 +58,8 @@ pub fn parse_list(bytes: &[u8]) -> anyhow::Result<Vec<ListedBatch>> {
     })
 }
 
-/// Split `batch_az_acacia_ver02` into (`batch_az_acacia`, 2).
+/// Split `vi_elgar_ver02` into (`vi_elgar`, 2). LoC's names have no `batch_`
+/// prefix (04 §4.1).
 pub fn split_version(name: &str) -> anyhow::Result<(String, u16)> {
     let (base, ver) = name
         .rsplit_once("_ver")

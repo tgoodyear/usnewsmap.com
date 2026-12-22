@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The daily BOINC page provenance run (#1956): resolves the published BOINC pages that the table
 # does not hold as `resolved` yet (new pages, and pages that were unresolved) and upserts them.
-# In the batch container (CT 215 on pve-laptop), as root, from usnm-quality-provenance.timer.
+# In the batch container, as root, from usnm-quality-provenance.timer.
 #
 #   provenance-daily.sh [--env-file /etc/usnm/quality-provenance.env]
 #

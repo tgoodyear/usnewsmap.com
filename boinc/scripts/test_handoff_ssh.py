@@ -30,7 +30,7 @@ S = load("handoff_ssh")
 A = load("handoff_archive")
 L = load("handoff_lock")
 JOB = "c" * 64
-COMMAND = ["ssh", "-i", "/root/.ssh/usnm-boinc-step", "root@usnm-boinc.tjg.fyi", "--"]
+COMMAND = ["ssh", "-i", "/root/.ssh/usnm-boinc-step", "root@boinc-server.example", "--"]
 FENCED = {"archive-delete", "archive-write"}
 
 
@@ -238,7 +238,7 @@ class SshHandoffTests(unittest.TestCase):
         self.assertEqual(self.host.lock_waits, [("archive-delete", S.LOCK_WAIT_SECS), ("archive-write", S.LOCK_WAIT_SECS)])
 
     def test_a_lock_held_by_a_tick_refuses_the_archive(self):
-        L.acquire(self.root, "a-tick", "ct211", 1, 300, plan="native-feed-7")
+        L.acquire(self.root, "a-tick", "host-a", 1, 300, plan="native-feed-7")
         box = S.SshHandoff(config(), plan_scope=True, runner=self.host)
         self.assertEqual(box.lease_state("x"), "leased")
         with self.assertRaisesRegex(S.HandoffRefused, "could not take the controller lock"):
@@ -263,7 +263,7 @@ class SshHandoffTests(unittest.TestCase):
         record = json.loads((self.root / L.RECORD).read_text())
         record["expires_at"] = "2000-01-01T00:00:00Z"
         (self.root / L.RECORD).write_text(json.dumps(record))
-        L.acquire(self.root, "another", "ct211", 2, 300)
+        L.acquire(self.root, "another", "host-a", 2, 300)
         with self.assertRaisesRegex(S.HandoffRefused, "not this controller's"):
             box.delete(self.name, entry["etag"])
         self.assertTrue((self.root / self.name).exists())

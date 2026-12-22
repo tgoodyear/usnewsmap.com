@@ -434,3 +434,278 @@ fn summarize(data: Value) -> Option<Value> {
         "guidance": "For source snippets, call search_pages with q and one of: lccn (a top_newspapers lccn), place (a top_newspapers place_id) or one state. Earliest/latest matches reflect this digitized corpus, not first/last historical use.",
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &'static str) -> Tool {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "maxLength": 8},
+                "state": {"type": "string"},
+                "sort": {"type": "string", "enum": ["relevant", "date"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "bucket": {"type": "string", "enum": ["year", "month"]},
+            },
+        });
+        let Value::Object(schema) = schema else {
+            unreachable!()
+        };
+        Tool::new(name, "test tool", schema)
+    }
+
+    fn args(value: Value) -> Map<String, Value> {
+        let Value::Object(map) = value else {
+            panic!("arguments must be an object")
+        };
+        map
+    }
+
+    /// The query's pairs in order of key, so a test doesn't depend on the order
+    /// arguments were appended in.
+    fn pairs(query: &str) -> Vec<(String, String)> {
+        let mut p: Vec<_> = form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        p.sort();
+        p
+    }
+
+    fn pair(k: &str, v: &str) -> (String, String) {
+        (k.to_owned(), v.to_owned())
+    }
+
+    #[test]
+    fn only_the_two_mcp_paths_are_mcp_paths() {
+        assert!(is_mcp_path("/mcp"));
+        assert!(is_mcp_path("/mcp/"));
+        for other in [
+            "",
+            "/",
+            "/MCP",
+            "/mcpx",
+            "/mcp//",
+            "/mcp/tools",
+            "mcp",
+            "/v1/mcp",
+        ] {
+            assert!(!is_mcp_path(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn search_requires_q_with_text_in_it() {
+        let t = tool("search");
+        for bad in [
+            json!({}),
+            json!({"q": ""}),
+            json!({"q": "   "}),
+            json!({"q": 5}),
+            json!({"q": null}),
+            json!({"state": "GA"}),
+        ] {
+            assert_eq!(
+                query_string(&t, &args(bad.clone())),
+                Err("q is required and must contain search terms".into()),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn corpus_info_needs_no_q() {
+        // It is the one tool whose schema has no required argument.
+        let t = tool("get_corpus_info");
+        assert_eq!(query_string(&t, &args(json!({}))), Ok(String::new()));
+    }
+
+    #[test]
+    fn search_defaults_to_yearly_buckets() {
+        let q = query_string(&tool("search"), &args(json!({"q": "gold"}))).unwrap();
+        assert_eq!(pairs(&q), [pair("bucket", "year"), pair("q", "gold")]);
+    }
+
+    #[test]
+    fn search_keeps_a_bucket_it_was_given() {
+        let q = query_string(
+            &tool("search"),
+            &args(json!({"q": "gold", "bucket": "month"})),
+        )
+        .unwrap();
+        assert_eq!(pairs(&q), [pair("bucket", "month"), pair("q", "gold")]);
+    }
+
+    #[test]
+    fn search_pages_defaults_limit_and_sort() {
+        let q = query_string(&tool("search_pages"), &args(json!({"q": "gold"}))).unwrap();
+        assert_eq!(
+            pairs(&q),
+            [
+                pair("limit", "10"),
+                pair("q", "gold"),
+                pair("sort", "relevant")
+            ]
+        );
+    }
+
+    #[test]
+    fn search_pages_keeps_the_limit_and_sort_it_was_given() {
+        let q = query_string(
+            &tool("search_pages"),
+            &args(json!({"q": "gold", "limit": 3, "sort": "date"})),
+        )
+        .unwrap();
+        assert_eq!(
+            pairs(&q),
+            [pair("limit", "3"), pair("q", "gold"), pair("sort", "date")]
+        );
+    }
+
+    #[test]
+    fn values_are_form_encoded() {
+        let q = query_string(&tool("search_pages"), &args(json!({"q": "a b&c"}))).unwrap();
+        assert!(q.contains("q=a+b%26c"), "{q}");
+    }
+
+    #[test]
+    fn an_argument_the_schema_lacks_is_refused() {
+        assert_eq!(
+            query_string(
+                &tool("search"),
+                &args(json!({"q": "gold", "format": "csv"}))
+            ),
+            Err("Unknown argument or wrong type: format".into())
+        );
+    }
+
+    #[test]
+    fn an_argument_of_the_wrong_type_is_refused() {
+        let t = tool("search_pages");
+        for bad in [
+            json!({"q": "gold", "limit": "5"}),
+            json!({"q": "gold", "limit": 2.5}),
+            json!({"q": "gold", "limit": -1}),
+            json!({"q": "gold", "state": 7}),
+            json!({"q": "gold", "state": ["GA"]}),
+        ] {
+            let err = query_string(&t, &args(bad.clone())).unwrap_err();
+            assert!(
+                err.starts_with("Unknown argument or wrong type"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_outside_an_enum_is_refused() {
+        assert_eq!(
+            query_string(
+                &tool("search_pages"),
+                &args(json!({"q": "gold", "sort": "oldest"}))
+            ),
+            Err("Unsupported value for sort".into())
+        );
+    }
+
+    #[test]
+    fn integers_are_held_to_their_bounds() {
+        let t = tool("search_pages");
+        for ok in [1, 50] {
+            assert!(query_string(&t, &args(json!({"q": "gold", "limit": ok}))).is_ok());
+        }
+        for bad in [0, 51] {
+            assert_eq!(
+                query_string(&t, &args(json!({"q": "gold", "limit": bad}))),
+                Err("limit is outside the supported range".into())
+            );
+        }
+    }
+
+    #[test]
+    fn text_is_held_to_its_length_in_characters() {
+        let t = tool("search");
+        // Eight characters, sixteen bytes: within maxLength 8.
+        assert!(query_string(&t, &args(json!({"q": "éééééééé"}))).is_ok());
+        assert_eq!(
+            query_string(&t, &args(json!({"q": "ééééééééé"}))),
+            Err("q is empty or too long".into())
+        );
+    }
+
+    #[test]
+    fn a_blank_optional_text_argument_is_refused() {
+        assert_eq!(
+            query_string(&tool("search"), &args(json!({"q": "gold", "state": " "}))),
+            Err("state is empty or too long".into())
+        );
+    }
+
+    fn aggregate(papers: usize, total: u64) -> Value {
+        let lccns: Vec<String> = (0..papers).map(|i| format!("sn{i:08}")).collect();
+        json!({
+            "index_version": "v1",
+            "query": {"q": "gold"},
+            "total": {"papers": total, "pages": 9},
+            "papers": {
+                "lccn": lccns,
+                "title": (0..papers).map(|i| format!("Paper {i}")).collect::<Vec<_>>(),
+                "hits": (0..papers).map(|i| 100 - i).collect::<Vec<_>>(),
+                "place_id": (0..papers).map(|i| format!("P{i}")).collect::<Vec<_>>(),
+            },
+            "series": [1, 2],
+        })
+    }
+
+    #[test]
+    fn summarize_lists_each_newspaper_with_its_columns() {
+        let s = summarize(aggregate(2, 2)).unwrap();
+        assert_eq!(s["index_version"], "v1");
+        assert_eq!(s["total"]["pages"], 9);
+        assert_eq!(s["series"], json!([1, 2]));
+        assert_eq!(s["newspapers_omitted"], 0);
+        assert_eq!(
+            s["top_newspapers"],
+            json!([
+                {"lccn": "sn00000000", "title": "Paper 0", "hits": 100, "place_id": "P0"},
+                {"lccn": "sn00000001", "title": "Paper 1", "hits": 99, "place_id": "P1"},
+            ])
+        );
+        assert!(s["guidance"].as_str().unwrap().contains("search_pages"));
+    }
+
+    #[test]
+    fn summarize_keeps_twenty_newspapers_and_counts_the_rest() {
+        let s = summarize(aggregate(25, 25)).unwrap();
+        assert_eq!(s["top_newspapers"].as_array().unwrap().len(), 20);
+        assert_eq!(s["top_newspapers"][19]["lccn"], "sn00000019");
+        assert_eq!(s["newspapers_omitted"], 5);
+    }
+
+    #[test]
+    fn summarize_never_reports_a_negative_omitted_count() {
+        // A total below the rows given (a stale or odd response) reads as none omitted.
+        let s = summarize(aggregate(3, 1)).unwrap();
+        assert_eq!(s["newspapers_omitted"], 0);
+    }
+
+    #[test]
+    fn summarize_counts_beyond_the_rows_the_response_carried() {
+        let s = summarize(aggregate(4, 1000)).unwrap();
+        assert_eq!(s["top_newspapers"].as_array().unwrap().len(), 4);
+        assert_eq!(s["newspapers_omitted"], 996);
+    }
+
+    #[test]
+    fn summarize_gives_none_for_an_unexpected_shape() {
+        assert!(summarize(json!({})).is_none());
+        assert!(summarize(json!({"papers": {"lccn": "x"}, "total": {"papers": 1}})).is_none());
+        let mut no_total = aggregate(1, 1);
+        no_total["total"] = json!({});
+        assert!(summarize(no_total).is_none());
+        let mut negative = aggregate(1, 1);
+        negative["total"]["papers"] = json!(-1);
+        assert!(summarize(negative).is_none());
+    }
+}

@@ -256,6 +256,13 @@ fn feed_panel(v: &crate::feed::FeedView, o: &mut String) {
                     (measure, reason) => measure.or(reason),
                 }
             }
+            // Free space on the server's root filesystem (#2508), or why it isn't known.
+            "server_root_disk" => match (check.free_gb, check.threshold_gb) {
+                (Some(free), Some(floor)) => {
+                    Some(format!("{free:.1} GB free (alert under {floor:.0} GB)"))
+                }
+                _ => check.reason.clone(),
+            },
             "general_admission" => check.reason.as_ref().map(|reason| {
                 let classes = check.plan_classes.as_deref().unwrap_or_default();
                 if classes.is_empty() {

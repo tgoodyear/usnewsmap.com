@@ -11,10 +11,13 @@
 # Without --workdir it works in a new temporary directory.
 #
 # QUICKWIT_BIN   path to the quickwit binary (default: quickwit on PATH)
-# QUICKWIT_PORT  REST port (default 7280)
+# QUICKWIT_PORT  REST port (default 7280), or `auto` for a free one. With
+#                `auto` a node that finds its port taken starts again on
+#                another, up to three times, and the searcher's port may
+#                differ from the writer's: read it from the printed URL.
 set -euo pipefail
 
-usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,17s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 # The positional form (`quickwit-fixtures.sh DIR`) works for one release,
 # with a warning (#277).
 if [ $# -eq 1 ] && [[ $1 != -* ]]; then
@@ -33,7 +36,15 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 [ -n "$work" ] || work=$(mktemp -d)
 bin="${QUICKWIT_BIN:-quickwit}"
 port="${QUICKWIT_PORT:-7280}"
+auto_port=no
+if [ "$port" = auto ]; then
+  auto_port=yes
+  port=$(python3 "$root/scripts/dev/free_port.py")
+fi
 url="http://127.0.0.1:${port}"
+# In every node's id, so that a node which answers can be told from another
+# run's node on the same port.
+run_id="$$-${RANDOM}"
 
 mkdir -p "$work/data" "$work/meta" "$work/indexes"
 
@@ -42,7 +53,7 @@ node_config() {
   cat <<YAML
 version: 0.8
 cluster_id: usnm-$1
-node_id: $1
+node_id: $1-${run_id}
 listen_address: 127.0.0.1
 rest:
   listen_port: ${port}
@@ -57,15 +68,84 @@ YAML
   fi
 }
 
-start() {
-  node_config "$1" > "$work/$1.yaml"
-  "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
-  echo $! > "$work/quickwit.pid"
-  for _ in $(seq 1 60); do
-    curl -sf "$url/api/v1/version" > /dev/null && return 0
+# The node this run started and has not stopped: a failed run stops it, so it
+# does not keep the port.
+node_pid=""
+stop_node_on_failure() {
+  local rc=$?
+  [ "$rc" -eq 0 ] || [ -z "$node_pid" ] && return 0
+  trap - EXIT INT TERM
+  # The whole log: it is the only record of why a node hung.
+  [ -e "$work/writer.log" ] && cat "$work/writer.log" >&2
+  echo "readiness at failure: $(curl -s --max-time 5 "$url/health/readyz" || echo "no answer")" >&2
+  kill "$node_pid" 2> /dev/null || true
+  for _ in $(seq 1 180); do
+    kill -0 "$node_pid" 2> /dev/null || break
     sleep 1
   done
-  cat "$work/$1.log" >&2
+  kill -KILL "$node_pid" 2> /dev/null || true
+  return "$rc"
+}
+trap stop_node_on_failure EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# One attempt to start a node on $port. Returns 0 when it is ready, 3 when
+# the port was taken (something answers there, or the node ended saying an
+# address is in use), and exits on any other failure.
+start_once() {
+  # Anything already answering here, with an error status too, would take the
+  # requests meant for this node.
+  if curl -s --max-time 5 "$url/api/v1/version" > /dev/null; then
+    echo "something already answers at $url" >&2
+    return 3
+  fi
+  node_config "$1" > "$work/$1.yaml"
+  "$bin" run --config "$work/$1.yaml" > "$work/$1.log" 2>&1 &
+  node_pid=$!
+  echo "$node_pid" > "$work/quickwit.pid"
+  # The REST server may answer before the node is ready in its cluster. An
+  # ingest sent in that gap may never be answered (one CI run hung this way).
+  # Another run's node may have taken the port since the check above, and it
+  # would answer as ready while this run's node ends. So readiness counts only
+  # while this node runs and the node that answers names this run's id.
+  for _ in $(seq 1 120); do
+    kill -0 "$node_pid" 2> /dev/null || break
+    if [ "$(curl -sf --max-time 5 "$url/health/readyz")" = true ] &&
+      curl -sf --max-time 5 "$url/api/v1/cluster" | grep -q "\"$1-${run_id}\"" &&
+      kill -0 "$node_pid" 2> /dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  if ! kill -0 "$node_pid" 2> /dev/null && grep -qi 'address already in use' "$work/$1.log"; then
+    echo "quickwit $1 found port $port, $((port + 1)) or UDP $port in use" >&2
+    node_pid=""
+    return 3
+  fi
+  echo "quickwit $1 did not become ready" >&2
+  [ "$1" = writer ] || cat "$work/$1.log" >&2
+  exit 1
+}
+
+start() {
+  local attempt rc
+  for attempt in 1 2 3; do
+    rc=0
+    start_once "$1" || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    if [ "$auto_port" != yes ]; then
+      echo "error: port $port is taken; set QUICKWIT_PORT (\`auto\` picks a free one)" >&2
+      exit 1
+    fi
+    [ "$attempt" -lt 3 ] || break
+    # Kept for the failure output: the next attempt writes the log again.
+    [ -e "$work/$1.log" ] && mv "$work/$1.log" "$work/$1.port-taken-$attempt.log"
+    port=$(python3 "$root/scripts/dev/free_port.py")
+    url="http://127.0.0.1:${port}"
+    echo "trying port $port" >&2
+  done
+  echo "error: quickwit $1 found its port taken three times" >&2
   exit 1
 }
 
@@ -73,11 +153,22 @@ stop() {
   local pid
   pid="$(cat "$work/quickwit.pid")"
   kill "$pid"
-  for _ in $(seq 1 60); do
-    kill -0 "$pid" 2> /dev/null || return 0
+  # The writer takes 30 to 45 s to stop (it decommissions its ingester). Now
+  # and then it never does (quickwit-oss/quickwit#6616 may be the same
+  # hang). Every ingest is sent with commit=force, so its splits are
+  # published before it answers and nothing is lost by ending the writer.
+  for _ in $(seq 1 120); do
+    kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
     sleep 1
   done
-  echo "quickwit writer did not stop" >&2
+  echo "quickwit writer did not stop in 120 s; ending it. The end of its log:" >&2
+  tail -n 20 "$work/writer.log" >&2
+  kill -KILL "$pid" 2> /dev/null || true
+  for _ in $(seq 1 30); do
+    kill -0 "$pid" 2> /dev/null || { node_pid=""; return 0; }
+    sleep 1
+  done
+  echo "quickwit writer could not be ended" >&2
   exit 1
 }
 
@@ -100,7 +191,7 @@ for index in pages-base-fixture pages-delta-fixture-1 pages-ja-fixture congress-
       < "$docs" > "$work/${index}.jsonl"
     docs="$work/${index}.jsonl"
   fi
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$docs" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -115,7 +206,7 @@ for index in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-core --example add_text_cg -- --common-grams-version 1 \
     < "$root/fixtures/data/indexes/${index}.jsonl" > "$work/${copy}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${copy}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${copy}/ingest?commit=force" \
     --data-binary @"$work/${copy}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${copy} rejected documents" >&2; exit 1; }
 done
@@ -132,7 +223,7 @@ for pair in pages-base-fixture:partitioned pages-delta-fixture-1:tagged; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example decade_fixture -- \
     --docs < "$root/fixtures/data/indexes/${pair%%:*}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -148,7 +239,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -165,7 +256,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example single_field_fixture -- \
     --docs --loc-original < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done
@@ -181,7 +272,7 @@ for from in pages-base-fixture pages-delta-fixture-1; do
       "$url/api/v1/indexes" > /dev/null
   cargo run -q --manifest-path "$root/Cargo.toml" -p usnm-ingest --example page_language_fixture -- \
     --docs < "$root/fixtures/data/indexes/${from}.jsonl" > "$work/${index}.jsonl"
-  curl -sf -XPOST "$url/api/v1/${index}/ingest?commit=force" \
+  curl -sf --max-time 600 -XPOST "$url/api/v1/${index}/ingest?commit=force" \
     --data-binary @"$work/${index}.jsonl" |
     grep -q '"num_rejected_docs": 0' || { echo "ingest of ${index} rejected documents" >&2; exit 1; }
 done

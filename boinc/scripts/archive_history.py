@@ -689,7 +689,9 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
         candidates.append({"plan": plan, "page": page, "published_at": int(published_at),
                            "stamp": str(current.get("stamp", "")),
                            "jobs": [record["job"]["id"] for record in chain],
-                           **({"held": True} if held else {})})
+                           **({"held": True,
+                               "column_cut": current["job"].get("engine", {}).get("column_cut") is True}
+                              if held else {})})
     candidates.sort(key=lambda page: (page["published_at"], page["stamp"], page["plan"], page["page"]))
     chosen = candidates[:pages]
     summary = {"eligible": len(candidates), "skipped": dict(sorted(skipped.items())),
@@ -703,7 +705,9 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
 def state_entries(config, state, chosen, now):
     """The controller state entries the batch moves out, and for each held page (#835) the
     `archived_held` entry left in their place: its job and message, so a re-claim of that
-    message keeps the archived job (batch_scheduler.QueueFeed.record)."""
+    message keeps the archived job (batch_scheduler.QueueFeed.record), and whether the job read
+    the page with the column cut (#2122), so a re-read plan passes over only an archive read
+    whole and never another cut read."""
     entries = {key: {} for key in STATE_KEYS}
     published = held = 0
     tombstones = {}
@@ -714,7 +718,8 @@ def state_entries(config, state, chosen, now):
             held += 1
             tombstones[page["page"]] = {"job": page["jobs"][-1],
                                         "message": state["claims"][page["page"]]["message"],
-                                        "held_at": page["published_at"], "archived_at": int(now)}
+                                        "held_at": page["published_at"], "archived_at": int(now),
+                                        "column_cut": page.get("column_cut") is True}
         else:
             published += 1
         for key in ("claims", "selected"):
@@ -1258,35 +1263,50 @@ class Plan:
                 f"{self.state_path} changed allocation; stop and reconcile by hand")
 
 
+def plan_deadline_retries(plans, states=None):
+    """Plan -> its state's deadline_retries (#1417), from the states given or each plan's own:
+    how a re-read list follows another plan's deadline retries (reread_past_jobs, #2122)."""
+    return {plan.name: (states or {}).get(plan.name, plan.state).get("deadline_retries") or {}
+            for plan in plans}
+
+
 def ownership(scheduler, plans, records, states=None):
     """Each plan's own owned_records on the journals and states given, as a tick runs it before
     any export, with no page passed over: {plan: {"ok", "owned"} or {"ok": False, "error"}}."""
     out = {}
+    siblings = plan_deadline_retries(plans, states)
     for plan in plans:
         state = (states or {}).get(plan.name, plan.state)
         config = plan.config
         if config.get("source") == "queue":
             config = {**config, "pages": claimed_pages(state)}
         try:
-            owned = scheduler.owned_records(config, records, state.get("deadline_retries"))
+            owned = scheduler.owned_records(config, records, state.get("deadline_retries"),
+                                            sibling_deadline_retries=siblings)
             out[plan.name] = {"ok": True, "owned": len(owned)}
         except ValueError as error:
             out[plan.name] = {"ok": False, "error": str(error)}
     return out
 
 
-def collisions(plans, records, states=None):
+def collisions(scheduler, plans, records, states=None):
     """The pages a plan has claimed (or, with a fixed list, allocated) that another plan's
-    journal is for: the conflicts a queue-fed tick passes over."""
+    journal is for: the conflicts a queue-fed tick passes over. A journal the plan's re-read
+    list reads past (batch_scheduler.reread_past_jobs, #2122, judged by its retry lineage's
+    current job, deadline retries included) is none: the tick passes over it too."""
+    siblings = plan_deadline_retries(plans, states)
     journals = {}
     for record in records:
-        journals.setdefault(record["job"]["message"]["page"], set()).add(record["plan"])
+        journals.setdefault(record["job"]["message"]["page"], []).append(record)
     found = []
     for plan in plans:
         state = (states or {}).get(plan.name, plan.state)
         pages = claimed_pages(state) if plan.config.get("source") == "queue" else plan.config.get("pages", [])
+        read_past = scheduler.reread_past_jobs(plan.config, records, siblings)
         for page in pages:
-            others = sorted(journals.get(page["page"], set()) - {plan.name})
+            others = sorted({record["plan"] for record in journals.get(page["page"], [])
+                             if record["plan"] != plan.name
+                             and (record["plan"], record["job"]["id"]) not in read_past})
             if others:
                 found.append({"page": page["page"], "allocated_to": plan.name, "journals_of": others})
     return sorted(found, key=lambda item: (item["page"], item["allocated_to"]))
@@ -1504,8 +1524,8 @@ def plan_reconcile(scheduler, target, plans, container, bridge, args):
                    "state_sha256": sha256_file(target.state_path),
                    **{f"state_{key}": value for key, value in state_counts(state).items()}},
     }
-    before_collisions = collisions(plans, records)
-    after_collisions = collisions(plans, remaining, after_states)
+    before_collisions = collisions(scheduler, plans, records)
+    after_collisions = collisions(scheduler, plans, remaining, after_states)
     # Journal-less pages whose journal belongs to another plan: the only pages a live plan may give back.
     owned_elsewhere = {item["page"] for item in before_collisions if item["allocated_to"] == target.name}
     summary = {
@@ -1728,7 +1748,7 @@ def reconcile(args):
                         f"reconcile run {batch.name} names {not_planned[:5]}, which it does not give back as "
                         "journal-less pages; resume it with --confirm-plan-draining")
                 # Claims still to be removed need collision evidence now, as a fresh run would.
-                now = collisions(plans, read_records(container, list_job_blobs(container)))
+                now = collisions(scheduler, plans, read_records(container, list_job_blobs(container)))
                 owned_elsewhere = {item["page"] for item in now if item["allocated_to"] == target.name}
                 claimed = set(target.state.get("claims", {}))
                 lacking = sorted(page["page"] for page in manifest["pages"]
@@ -1797,7 +1817,7 @@ def reconcile(args):
             "after": {"journals": sum(1 for name in blobs if RECORD_BLOB.fullmatch(name)),
                       "state_sha256": sha256_file(target.state_path),
                       **{f"state_{key}": value for key, value in state_counts(target.state).items()}},
-            "owned_records": after, "collisions": len(collisions(plans, records)),
+            "owned_records": after, "collisions": len(collisions(scheduler, plans, records)),
             **({"left_refusing": {"count": len(left), "pages": left[:RECONCILE_LISTED],
                                   "owned_records": judged}} if left else {}),
             "controller": controller_result, "handoff": handoff_result,
@@ -2001,29 +2021,41 @@ def bridge(args):
             require(shutil.disk_usage(batch).free > need * 1.1 + (64 << 20),
                     "not enough free space in --batch-dir for the batch")
             write_json(plan_path, plan)
-        for job, files in plan["jobs"].items():
-            for entry in files:
-                move(handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"], entry)
-            remove_empty(handoff_dir / "jobs" / job)
-        for entry in plan["spool"]:
-            move(results / entry["path"], batch / "spool" / entry["path"], entry)
-        left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
-        require(not left, f"{len(left)} of the batch's bridge journals are still in place")
-        journals = archived_entries(batch / "bridge/jobs")
-        spool = archived_entries(batch / "spool")
-        after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
-        after_entries = sum(1 for _ in walk(results))
-        receipt = {
-            "schema_version": SCHEMA_VERSION, "step": "bridge", "batch": batch.name, "complete": True,
-            "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
-            "plan_sha256": sha256_file(plan_path), "before": plan["before"],
-            "after": {"server_jobs": after_jobs, "results_entries": after_entries},
-            "journals": {"jobs": len(plan["jobs"]), "absent_jobs": len(plan["absent_jobs"]),
-                         "files": len(journals), "archive_digest": tree_digest(journals)},
-            "spool": {"files": len(spool), "archive_digest": tree_digest(spool)},
-            "drained_bundles": plan["drained_bundles"], "workunits": plan["workunits"],
-        }
-        write_json(receipt_path, receipt)
+        if plan_path.is_file() and receipt_path.is_file():
+            # The step finished: the receipt was written after every planned file was checked in
+            # the archive. A retry (the caller never saw the receipt) gives it again, and does
+            # not look for the files, since handoff_retention.py prune-job-pages may have freed
+            # archived `page` copies since (#2508).
+            receipt = read_json(receipt_path)
+            require(receipt.get("complete") is True and receipt.get("step") == "bridge"
+                    and receipt.get("batch") == batch.name
+                    and receipt.get("manifest_sha256") == manifest_sha256
+                    and receipt.get("plan_sha256") == sha256_file(plan_path),
+                    "receipts/bridge.json is not the receipt of this batch's bridge plan")
+        else:
+            for job, files in plan["jobs"].items():
+                for entry in files:
+                    move(handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"], entry)
+                remove_empty(handoff_dir / "jobs" / job)
+            for entry in plan["spool"]:
+                move(results / entry["path"], batch / "spool" / entry["path"], entry)
+            left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
+            require(not left, f"{len(left)} of the batch's bridge journals are still in place")
+            journals = archived_entries(batch / "bridge/jobs")
+            spool = archived_entries(batch / "spool")
+            after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
+            after_entries = sum(1 for _ in walk(results))
+            receipt = {
+                "schema_version": SCHEMA_VERSION, "step": "bridge", "batch": batch.name, "complete": True,
+                "finished_at": int(time.time()), "manifest_sha256": sha256_file(batch / "manifest.json"),
+                "plan_sha256": sha256_file(plan_path), "before": plan["before"],
+                "after": {"server_jobs": after_jobs, "results_entries": after_entries},
+                "journals": {"jobs": len(plan["jobs"]), "absent_jobs": len(plan["absent_jobs"]),
+                             "files": len(journals), "archive_digest": tree_digest(journals)},
+                "spool": {"files": len(spool), "archive_digest": tree_digest(spool)},
+                "drained_bundles": plan["drained_bundles"], "workunits": plan["workunits"],
+            }
+            write_json(receipt_path, receipt)
     emit({"event": "boinc_archive_bridge", "apply": True,
           **{key: value for key, value in receipt.items() if key != "workunits"},
           "workunits": len(receipt["workunits"])})

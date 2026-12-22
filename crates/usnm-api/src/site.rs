@@ -653,9 +653,10 @@ pub(super) fn related_links(
         .take(RELATED_LIMIT)
         .map(|(other, path)| {
             format!(
-                r#"<li><a href="{}">{}</a></li>"#,
+                r#"<li><a href="{}">{}</a>{}</li>"#,
                 escape_html(&path),
-                escape_html(&other.title)
+                escape_html(&other.title),
+                language_note(other)
             )
         })
         .collect();
@@ -666,6 +667,34 @@ pub(super) fn related_links(
         "<nav id=\"related-searches\" aria-label=\"More newspaper searches\"><h2>More searches from {}</h2><ul>{links}</ul></nav>",
         escape_html(&example.era.replace('-', "–"))
     )
+}
+
+/// " (Slovenian papers)" after a related link whose search is limited to
+/// languages, so a list that mixes languages says which each one searches.
+/// Empty for a search of every language, or when the title names them.
+fn language_note(example: &crate::prewarm::Example) -> String {
+    let mut names: Vec<String> = example
+        .view
+        .get("lang")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|code| code.as_str())
+        .map(usnm_core::names::language_name)
+        .collect();
+    names.dedup();
+    // "Sarajevo in Slovenian papers" already says so. "Danish West Indies
+    // sale" names the islands, not the papers, so it still gets the note.
+    if names.is_empty()
+        || names.iter().all(|name| {
+            ["papers", "press"]
+                .iter()
+                .any(|noun| example.title.contains(&format!("{name} {noun}")))
+        })
+    {
+        return String::new();
+    }
+    format!(" ({} papers)", escape_html(&names.join(" and ")))
 }
 
 fn search_links(sitemap: &sitemap::Service) -> String {
@@ -700,6 +729,10 @@ pub(super) struct SearchPreview {
     html: String,
     total_hits: u64,
     sample_hits: usize,
+    /// The facts and sample pages of the "About this search" section, which
+    /// stays on the page below the app (`about_section`).
+    #[serde(default)]
+    about: String,
 }
 
 #[cfg(test)]
@@ -757,6 +790,7 @@ async fn search_preview_data(
         } else {
             ""
         };
+        let facts = about_facts(&summary, &search.bucket_spec(), rd);
         let top = summary.places.iter().max_by(|a, b| {
             a.hits
                 .cmp(&b.hits)
@@ -767,6 +801,7 @@ async fn search_preview_data(
                 html: format!("<section aria-label=\"Sample results\"><h2>Sample results</h2>{demo}<p>No matching newspaper pages.</p></section>"),
                 total_hits: summary.total_hits,
                 sample_hits: 0,
+                about: facts,
             });
         };
         let place = rd
@@ -789,6 +824,7 @@ async fn search_preview_data(
         .await?;
         let mut html = format!("<section aria-label=\"Sample results\"><h2>Sample results</h2>{demo}<p>{} matching newspaper pages in total. {} has the most hits ({} pages). Showing up to 10 earliest results from this city.</p><ol>", summary.total_hits, escape_html(&place), result.total);
         let sample_hits = result.hits.len();
+        let mut samples = String::new();
         for hit in result.hits {
             let title = rd
                 .titles
@@ -816,24 +852,29 @@ async fn search_preview_data(
                     )
                 })
                 .unwrap_or_default();
-            html.push_str(&format!("<li><p>{citation}{full_text}</p>"));
-            html.push_str(&preview_sources(&hit, rd));
+            samples.push_str(&format!("<li><p>{citation}{full_text}</p>"));
             for snippet in hit.snippets {
                 // Backend snippets already escape text; only highlight tags are markup.
-                html.push_str(&format!(
+                samples.push_str(&format!(
                     "<p>{}</p>",
                     snippet.replace("<mark>", "").replace("</mark>", "")
                 ));
             }
-            html.push_str("</li>");
+            samples.push_str("</li>");
         }
+        html.push_str(&samples);
         html.push_str(
             "</ol><p>The interactive map and full results require JavaScript.</p></section>",
+        );
+        let about = format!(
+            "{facts}<details><summary>Sample pages: the {sample_hits} earliest from {}</summary><ol>{samples}</ol></details>",
+            escape_html(&place)
         );
         Ok::<_, ApiError>(SearchPreview {
             html,
             total_hits: summary.total_hits,
             sample_hits,
+            about,
         })
     };
     let job = Job::search("site-preview", background, state.config.compute_cap);
@@ -853,37 +894,204 @@ async fn search_preview_data(
         .map_err(|error| ApiError::Backend(format!("invalid search preview cache: {error}")))
 }
 
-fn preview_sources(hit: &usnm_search::Hit, rd: &crate::refdata::RefData) -> String {
-    let mut html = String::new();
-    if let Some(ocr) = crate::routes::ocr_for_hit(hit, rd) {
-        let href = ocr.engine.as_deref().map_or_else(
-            || "/credits".to_owned(),
-            |engine| {
-                let fragment: String = form_urlencoded::byte_serialize(engine.as_bytes()).collect();
-                format!("/credits#{}", fragment.replace('+', "%20"))
-            },
-        );
-        html.push_str(&format!("<p>Our OCR: machine-read text replacing missing or poorly read Library of Congress text. Expect some misread characters. <a href=\"{}\">Engine and model credits</a>.</p>", escape_html(&href)));
+/// How many places the "About this search" section lists.
+const ABOUT_PLACES: usize = 5;
+
+/// The "About this search" section of an example page: what its pages say,
+/// if a summary was written, then what the search finds, in figures, then
+/// sample pages. The API puts it at
+/// the end of `<body>`, below the app, so it stays once the app replaces the
+/// static landing. `web/src/relatedSearches.ts` takes it off the page when the
+/// address leaves the example, fetches it for an example opened in the app,
+/// and shows the written summary above the results. Empty when there is
+/// nothing to say.
+fn about_section(example: &crate::prewarm::Example, about: &str) -> String {
+    if about.is_empty() {
+        return String::new();
     }
-    let matched = hit.matched_in.as_deref().unwrap_or_default();
-    if matched == [usnm_search::SNIPPETS_FROM_AMERICAN_STORIES] {
-        html.push_str("<p>The Library of Congress text does not contain the match. It was found in American Stories (Dell et al. 2023), a second machine reading of the scans. <a href=\"/credits\">OCR credits</a>.</p>");
-    }
-    if matched.contains(&usnm_search::SNIPPETS_FROM_LOC_ORIGINAL)
-        && !matched.contains(&usnm_search::MATCHED_IN_LOC)
-    {
-        html.push_str("<p>Our OCR text does not contain the match. It was found in the original Library of Congress OCR text retained beside ours.</p>");
-    }
-    match hit.snippet_source {
-        Some(usnm_search::SNIPPETS_FROM_AMERICAN_STORIES) => {
-            html.push_str("<p>These excerpts come from American Stories OCR.</p>");
+    format!(
+        "<section id=\"search-about\" aria-labelledby=\"search-about-title\"><h2 id=\"search-about-title\">About this search: {}</h2>{}{about}</section>",
+        escape_html(&example.title),
+        generated_summary(example)
+    )
+}
+
+/// One example's written summary (`scripts/examples/SUMMARIES.md`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenSummary {
+    /// The example's `aggregate` query when its pages were sampled.
+    aggregate: String,
+    summary: String,
+}
+
+static WRITTEN_SUMMARIES: std::sync::LazyLock<std::collections::HashMap<String, WrittenSummary>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("site/example_summaries.json")).unwrap_or_else(|error| {
+            // Checked by this module's tests; never block serving over it.
+            tracing::error!(%error, "example_summaries.json is unreadable; showing no summaries");
+            Default::default()
+        })
+    });
+
+/// What the example's sampled pages say, written ahead of time. Empty when the example has no summary, or its
+/// query has changed since the pages were sampled.
+fn generated_summary(example: &crate::prewarm::Example) -> String {
+    WRITTEN_SUMMARIES
+        .get(&example.id)
+        .filter(|written| written.aggregate == example.aggregate)
+        .map(|written| {
+            format!(
+                "<p class=\"written-summary\">{}</p>",
+                escape_html(&written.summary)
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// The figures the "About this search" section gives, as HTML.
+fn about_facts(
+    summary: &usnm_search::Summary,
+    buckets: &usnm_core::time::BucketSpec,
+    rd: &crate::refdata::RefData,
+) -> String {
+    use usnm_core::time::date_from_day;
+
+    let (Some(first), Some(last)) = (summary.first_day, summary.last_day) else {
+        return "<p>No matching newspaper pages.</p>".to_owned();
+    };
+    let pages = plural(summary.total_hits, "matching page", "matching pages");
+    let papers = plural(summary.papers.len() as u64, "newspaper", "newspapers");
+    let days = plural(summary.days, "day", "days");
+    let span = if first == last {
+        format!("on {}", long_date(date_from_day(first)))
+    } else {
+        format!(
+            "from {} to {}, on about {days}",
+            long_date(date_from_day(first)),
+            long_date(date_from_day(last))
+        )
+    };
+    let mut html = format!("<p>{pages} in {papers}, {span}.");
+    // The busiest bucket of the timeline; the earliest on a tie.
+    let peak = summary
+        .series
+        .iter()
+        .enumerate()
+        .rev()
+        .max_by_key(|(_, hits)| **hits)
+        .filter(|(_, hits)| **hits > 0);
+    if let Some((index, hits)) = peak {
+        if summary.series.iter().filter(|h| **h > 0).count() > 1 {
+            html.push_str(&format!(
+                " The most came in {} ({}).",
+                bucket_label(buckets, index),
+                plural(*hits, "page", "pages")
+            ));
         }
-        Some(usnm_search::SNIPPETS_FROM_LOC_ORIGINAL) => {
-            html.push_str("<p>These excerpts come from the original Library of Congress OCR.</p>");
+    }
+    html.push_str("</p>");
+    let mut places: Vec<_> = summary.places.iter().collect();
+    places.sort_by(|a, b| {
+        b.hits
+            .cmp(&a.hits)
+            .then_with(|| a.place_id.cmp(&b.place_id))
+    });
+    if !places.is_empty() {
+        html.push_str("<p>Places with the most matching pages:</p><ol>");
+        for place in places.iter().take(ABOUT_PLACES) {
+            let name = rd.place(&place.place_id).map_or_else(
+                || place.place_id.clone(),
+                |p| format!("{}, {}", p.name, p.state),
+            );
+            html.push_str(&format!(
+                "<li>{}: {}</li>",
+                escape_html(&name),
+                plural(place.hits, "page", "pages")
+            ));
         }
-        _ => {}
+        html.push_str("</ol>");
+    }
+    let languages: Vec<String> = summary
+        .languages
+        .iter()
+        .map(|l| {
+            format!(
+                "{} ({})",
+                escape_html(&usnm_core::names::language_name(&l.key)),
+                plural(l.hits, "page", "pages")
+            )
+        })
+        .collect();
+    if languages.len() > 1 || summary.languages.iter().any(|l| l.key != "eng") {
+        // Releases with page-language baselines count each page's detected
+        // languages; older ones count the paper's catalogued languages. Either
+        // way a page with several counts in each.
+        let counted: u64 = summary.languages.iter().map(|l| l.hits).sum();
+        let (heading, note) =
+            languages_wording(rd.uses_page_language(), counted > summary.total_hits);
+        html.push_str(&format!(
+            "<p>{heading}: {}.{note}</p>",
+            languages.join(", ")
+        ));
     }
     html
+}
+
+/// "1 page", "4,210 pages".
+/// The languages line's heading and overlap note: page-language releases
+/// count each page's detected languages, older ones the paper's catalogue.
+fn languages_wording(by_page: bool, overlap: bool) -> (&'static str, &'static str) {
+    let heading = if by_page {
+        "Languages of the pages"
+    } else {
+        "Languages of the papers"
+    };
+    let note = match (overlap, by_page) {
+        (false, _) => "",
+        (true, true) => " A page read as several languages counts in each.",
+        (true, false) => " A paper catalogued in several languages counts in each.",
+    };
+    (heading, note)
+}
+
+fn plural(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{} {many}", group_digits(n))
+    }
+}
+
+/// 4210 as "4,210".
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "April 15, 1912".
+fn long_date(date: chrono::NaiveDate) -> String {
+    date.format("%B %-d, %Y").to_string()
+}
+
+/// A timeline bucket in words: "1912", "April 1912", "the week of April 15,
+/// 1912" or "April 15, 1912".
+fn bucket_label(buckets: &usnm_core::time::BucketSpec, index: usize) -> String {
+    use usnm_core::time::BucketUnit;
+    let start = buckets.bucket_start(index);
+    match buckets.unit {
+        BucketUnit::Year => start.format("%Y").to_string(),
+        BucketUnit::Month => start.format("%B %Y").to_string(),
+        BucketUnit::Week => format!("the week of {}", long_date(start)),
+        BucketUnit::Day => long_date(start),
+    }
 }
 
 /// A path with no file behind it: `index.html` for app routes (404 unless
@@ -954,6 +1162,8 @@ async fn app_route(req: Request, index: PathBuf, state: Arc<AppState>) -> Respon
                         let map = social::search_map_path(&state, example).await;
                         let related = related_links(example, |path| state.sitemap.contains(path));
                         body = search_landing(body, &preview.html, example, map.as_deref());
+                        body =
+                            insert_before_body_end(body, &about_section(example, &preview.about));
                         body = insert_before_body_end(body, &related);
                     }
                     Err(error) => {
@@ -1261,6 +1471,115 @@ mod tests {
                 assert!(examples::for_path(path).is_some_and(|e| e.era == example.era));
             }
         }
+    }
+
+    #[test]
+    fn about_figures_read_as_words() {
+        use usnm_core::time::{BucketSpec, BucketUnit};
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(4210), "4,210");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+        assert_eq!(plural(1, "page", "pages"), "1 page");
+        assert_eq!(plural(1000, "page", "pages"), "1,000 pages");
+        let d = |s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let spec = |unit| BucketSpec::new(unit, d("1912-01-01"), d("1913-12-31"));
+        assert_eq!(bucket_label(&spec(BucketUnit::Year), 1), "1913");
+        assert_eq!(bucket_label(&spec(BucketUnit::Month), 3), "April 1912");
+        assert_eq!(
+            bucket_label(&spec(BucketUnit::Week), 15),
+            "the week of April 15, 1912"
+        );
+        assert_eq!(bucket_label(&spec(BucketUnit::Day), 0), "January 1, 1912");
+        assert_eq!(
+            languages_wording(true, true),
+            (
+                "Languages of the pages",
+                " A page read as several languages counts in each."
+            )
+        );
+        assert_eq!(
+            languages_wording(false, true),
+            (
+                "Languages of the papers",
+                " A paper catalogued in several languages counts in each."
+            )
+        );
+        assert_eq!(languages_wording(true, false).1, "");
+    }
+
+    #[test]
+    fn written_summaries_match_their_examples() {
+        let written: std::collections::HashMap<String, WrittenSummary> =
+            serde_json::from_str(include_str!("site/example_summaries.json")).unwrap();
+        assert!(!written.is_empty());
+        for (id, summary) in &written {
+            assert!(
+                crate::prewarm::examples().iter().any(|e| &e.id == id),
+                "{id} is not an example"
+            );
+            let words = summary.summary.split_whitespace().count();
+            assert!((40..=120).contains(&words), "{id}: {words} words");
+        }
+    }
+
+    #[test]
+    fn a_summary_shows_only_for_the_query_it_was_written_from() {
+        let example = |aggregate: &str| -> crate::prewarm::Example {
+            serde_json::from_value(serde_json::json!({
+                "id": "cross-of-gold", "aggregate": aggregate, "title": "Gold & silver",
+                "blurb": "", "view": {}, "era": "1877-1900",
+            }))
+            .unwrap()
+        };
+        let written = &WRITTEN_SUMMARIES["cross-of-gold"];
+        let html = about_section(&example(&written.aggregate), "<p>Figures.</p>");
+        assert!(
+            html.contains(&format!(
+                "Gold &amp; silver</h2><p class=\"written-summary\">{}</p><p>Figures.</p></section>",
+                escape_html(&written.summary)
+            )),
+            "{html}"
+        );
+        let html = about_section(&example("q=other"), "<p>Figures.</p>");
+        assert!(html.contains("</h2><p>Figures.</p></section>"), "{html}");
+        assert_eq!(about_section(&example(&written.aggregate), ""), "");
+    }
+
+    #[test]
+    fn related_links_name_a_limited_language() {
+        let sarajevo = crate::prewarm::examples()
+            .iter()
+            .find(|e| e.id == "sarajevo-1914-slovenian")
+            .unwrap();
+        let links = related_links(sarajevo, |_| true);
+        assert!(
+            links.contains(r#"<li><a href="/examples/corfu-declaration-slovenian">Corfu Declaration, 1917</a> (Slovenian papers)</li>"#),
+            "{links}"
+        );
+        assert!(
+            links.contains(r#"<li><a href="/examples/canal-de-panama-spanish">Canal de Panamá</a> (Spanish papers)</li>"#),
+            "{links}"
+        );
+        let calumet = crate::prewarm::examples()
+            .iter()
+            .find(|e| e.id == "calumet-strike-slovenian")
+            .unwrap();
+        let links = related_links(calumet, |_| true);
+        assert!(
+            links.contains(r#">Sarajevo in Slovenian papers</a></li>"#),
+            "{links}"
+        );
+        let note = |id: &str| {
+            language_note(
+                crate::prewarm::examples()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(note("danish-west-indies-sale-danish"), " (Danish papers)");
+        assert_eq!(note("sarajevo-1914-slovenian"), "");
     }
 
     #[test]

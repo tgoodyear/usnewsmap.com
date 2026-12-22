@@ -64,7 +64,8 @@ const NAMES: Record<string, string> = {
  * used for a code this table doesn't list.
  */
 export function languageName(code: string, fallback?: string): string {
-  const known = NAMES[code];
+  // An own entry only: "constructor" and the like are on every object's prototype.
+  const known = Object.hasOwn(NAMES, code) ? NAMES[code] : undefined;
   if (known) return known;
   if (fallback) return fallback;
   // Unlisted languages arrive as the catalog's lowercase name, which may

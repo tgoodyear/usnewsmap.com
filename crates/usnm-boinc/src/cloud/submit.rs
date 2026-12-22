@@ -1170,6 +1170,7 @@ mod tests {
                 psm: 3,
                 dpi: 300,
                 timeout_secs: 60,
+                column_cut: false,
             },
         };
         job.id = job.identity().unwrap();
@@ -1189,6 +1190,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         };
         mutate(&mut r);
         r
@@ -1413,6 +1415,8 @@ mod tests {
                 queued_at: "2026-10-17T00:00:00Z".into(),
                 retry_message_at: None,
                 retry_run: None,
+                column_cut_reread: None,
+                message_score: None,
             },
             terminal: crate::TerminalFailure::from_marker(None),
             previous_error: "e".into(),

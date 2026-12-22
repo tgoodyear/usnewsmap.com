@@ -1,6 +1,6 @@
-# Prefetch manifests for OCR's queued pages (#1055, #962), in the batch container CT215:
+# Prefetch manifests for OCR's queued pages (#1055, #962), in the batch container:
 # ocr_manifest.py build finds the pages queued for OCR (users' first) that have no outcome
-# and no scan on pve-big's scan server, and PUTs them through the scan server as
+# and no scan on the storage host's scan server, and PUTs them through the scan server as
 # queue-ocr-<stamp>, which the scan fetcher takes before the quality pass. Settings in
 # /etc/usnm/ocr-manifest.env (SCAN_SERVER, MAX_PAGES, REASONS). The ledger it reads is the
 # on-prem lake, /srv/usnm-lake/curated (the script's default).

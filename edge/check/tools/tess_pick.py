@@ -558,14 +558,10 @@ def write_task(r: dict, args, img, out_dir: str, f) -> bool:
     """Write one task and its clips; True when its word box was cut to the line (new clip keys, --clip-band)."""
     page = r["page"]
     (x, y, w, h), cut, word_key, line_key = clip_keys(r, args, img.size)
-    os.makedirs(os.path.dirname(os.path.join(out_dir, "clips", line_key)), exist_ok=True)
     write_word_clip(img, [x, y, w, h], word_key, args, out_dir)
     lx0, ly0, lx1, ly1 = r["line_box"]
     lb = union([lx0, ly0, lx1 - lx0, ly1 - ly0], [x, y, w, h])
-    limg, (cx0, cy0, cx1, cy1) = en_pick.clip(img, lb, max(6, int(h // 2)), max(4, int(h // 3)))
-    if limg.size[0] > MAX_LINE_WIDTH:
-        limg = limg.resize((MAX_LINE_WIDTH, max(1, round(limg.size[1] * MAX_LINE_WIDTH / limg.size[0]))))
-    limg.save(os.path.join(out_dir, "clips", line_key), quality=args.quality)
+    line_key, (cx0, cy0, cx1, cy1) = en_pick.write_line_clip(img, lb, [x, y, w, h], line_key, args.quality, out_dir)
     cw, ch = cx1 - cx0, cy1 - cy0
     names, texts = READINGS, r
     if "readings" in r:  # --ours-readings: another reader's reading of this crop is ours

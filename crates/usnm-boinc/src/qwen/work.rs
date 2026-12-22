@@ -1130,4 +1130,85 @@ mod tests {
         assert_eq!(dechunk(b"3\r\nabc\r\n0\r\n\r\n").unwrap(), b"abc");
         assert!(dechunk(b"5\r\nab").is_err());
     }
+
+    fn staged_job(tmp: &Path) -> (Job, PathBuf) {
+        let unit = tmp.join("q");
+        crate::quality::work::tests::unit(&unit);
+        let dir = tmp.join("u");
+        let j = super::super::stage::local_unit(
+            &unit.join("page.jpg"),
+            &unit.join("loc.xml"),
+            &dir,
+            super::super::stage::tests::engine(),
+            1,
+            4,
+            600,
+            4,
+        )
+        .unwrap();
+        (j, dir)
+    }
+
+    #[test]
+    fn a_checkpoint_resumes_only_the_same_unit_engine_and_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (j, dir) = staged_job(tmp.path());
+        assert!(j.crops.len() >= 2);
+        let reading = |i: usize| Reading {
+            id: j.crops[i].id.clone(),
+            ms: 5,
+            text: "text".into(),
+            tokens: 2,
+        };
+        let cp = QwenCheckpoint {
+            v: VERSION,
+            job_id: j.id.clone(),
+            engine: j.engine.clone(),
+            model: "m".into(),
+            device: "cpu".into(),
+            readings: vec![reading(0)],
+        };
+        // Nothing saved yet.
+        assert_eq!(QwenCheckpoint::load_valid(&dir, &j, "m", "cpu"), None);
+        cp.save(&dir).unwrap();
+        assert_eq!(
+            QwenCheckpoint::load_valid(&dir, &j, "m", "cpu"),
+            Some(cp.clone())
+        );
+        // Another model or device read different text: start over.
+        assert_eq!(QwenCheckpoint::load_valid(&dir, &j, "other", "cpu"), None);
+        assert_eq!(QwenCheckpoint::load_valid(&dir, &j, "m", "cuda"), None);
+        let saved = |c: &QwenCheckpoint| {
+            c.save(&dir).unwrap();
+            QwenCheckpoint::load_valid(&dir, &j, "m", "cpu")
+        };
+        let mut other_job = cp.clone();
+        other_job.job_id = "someone-else".into();
+        assert_eq!(saved(&other_job), None);
+        let mut other_version = cp.clone();
+        other_version.v = VERSION + 1;
+        assert_eq!(saved(&other_version), None);
+        let mut other_engine = cp.clone();
+        other_engine.engine.image.push('x');
+        assert_eq!(saved(&other_engine), None);
+        // Readings must be the unit's first crops, in order, and no more than it has.
+        let mut swapped = cp.clone();
+        swapped.readings = vec![reading(1)];
+        assert_eq!(saved(&swapped), None);
+        let mut too_many = cp.clone();
+        too_many.readings = (0..=j.crops.len())
+            .map(|i| Reading {
+                id: format!("c{i}"),
+                ..reading(0)
+            })
+            .collect();
+        assert_eq!(saved(&too_many), None);
+        // A complete list of readings is still a valid checkpoint.
+        let mut all = cp.clone();
+        all.readings = (0..j.crops.len()).map(reading).collect();
+        assert_eq!(saved(&all), Some(all.clone()));
+        // A damaged file is not a checkpoint.
+        std::fs::write(dir.join(CHECKPOINT_FILE), "{\"v\": 1").unwrap();
+        assert_eq!(QwenCheckpoint::load_valid(&dir, &j, "m", "cpu"), None);
+    }
 }

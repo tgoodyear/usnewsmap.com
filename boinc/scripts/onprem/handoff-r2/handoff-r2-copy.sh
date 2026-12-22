@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Optional offsite copy of the hand-off root to a Cloudflare R2 bucket (#1367). Runs as root on the
-# BOINC host (CT 230) from usnm-handoff-r2-copy.timer, which is not enabled by default. It is its
+# BOINC server container from usnm-handoff-r2-copy.timer, which is not enabled by default. It is its
 # own unit, not a controller step: a failure here fails this unit only and never a tick, a claim or
 # a collect, and nothing on-prem reads the copy back.
 #
@@ -12,7 +12,7 @@
 # pattern, as for the db-backup bucket): never the account's keys. Kept in a root-only env file
 # (R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT), read here and not printed.
 #
-# Defaults are CT 230's:
+# Defaults are the BOINC server container's:
 #   --bucket NAME   usnm-boinc-handoff-copy
 #   --r2-env FILE   /etc/usnm-boinc/secrets/r2-handoff-copy.env
 #   --root DIR      /srv/usnm-boinc/handoff-state

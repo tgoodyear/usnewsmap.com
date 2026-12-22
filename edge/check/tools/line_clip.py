@@ -12,6 +12,10 @@ engine's own has a box that ends where the engine's reading ends, so a letter th
 is printed in the gap beside the box, outside a crop made from the box and a small pad. `gap_span` runs the crop to the
 edge of the nearest word on each side of the same printed line, or to the printed line's own box at a line end, at most
 GAP_MAX median word heights from the box.
+
+Give a line picture more of the page around it (`context_window`): an OCR line that holds one or two words makes a line
+picture that is the word crop again, which shows the checker nothing new. When the word fills more than CONTEXT_SHARE of
+the line picture's width, the picture is cut wider and taller, so the words beside it and the lines above and below show.
 Standard library only.
 """
 
@@ -20,6 +24,12 @@ REACH = 0.5  # a side is cut only when it reaches more than this many word heigh
 MARGIN = 0.1  # and is cut to the line plus this many word heights
 SHRINK = 0.25  # the cut is kept only when it makes the crop more than this much shorter
 GAP_MAX = 2.0  # a crop is widened at most this many median word heights past the word's box on a side
+CONTEXT_SHARE = 1 / 3  # a line picture is widened when the word fills more than this share of its width
+CONTEXT_WORDS = 3.5  # and is then at least this many times the word's width
+CONTEXT_HEIGHTS = 20  # and at least this many word heights wide
+CONTEXT_ABOVE = 2  # with this many word heights of page above and below the word
+CONTEXT_MAX = 1600  # pixels: word heights alone never widen it past this (the widest line picture that is stored)
+CONTEXT_SUFFIX = "_c"  # a widened picture's clip key ends in this: clips are cached for good, so a key is never reused
 SAME_LINE = 0.5  # a word is beside another when their boxes share more than this much of the shorter one's height
 
 
@@ -81,3 +91,31 @@ def gap_span(boxes: list, own: list, pad: float, gap_max: float = GAP_MAX, line:
     wide_right = min(after) if after else (line[0] + line[2] if line else right)
     new_left, new_right = min(left, max(wide_left, x - reach)), max(right, min(wide_right, x + w + reach))
     return new_left, new_right, (new_left, new_right) != (left, right)
+
+
+def context_window(crop: tuple, word: list, size: tuple):
+    """(x0, y0, x1, y1), whole pixels: the window to cut instead of the line picture `crop` (x0, y0, x1, y1) for the word box
+    `word` [x, y, w, h] on a page of `size` (width, height), or None when the word fills no more than CONTEXT_SHARE of the
+    crop's width and the crop stays as it is. The window holds the whole crop, is centred on the word, and moves sideways to
+    stay on the page."""
+    x, y, w, h = word
+    x0, y0, x1, y1 = crop
+    if w <= 0 or h <= 0 or w <= CONTEXT_SHARE * (x1 - x0):
+        return None
+    W, H = size
+    width = min(W, max(CONTEXT_WORDS * w, min(CONTEXT_HEIGHTS * h, CONTEXT_MAX), x1 - x0))
+    left = min(max(0, x + w / 2 - width / 2), W - width)
+    window = (max(0, min(x0, int(left))), max(0, min(y0, int(y - CONTEXT_ABOVE * h))),
+              min(W, max(x1, int(left + width))), min(H, max(y1, int(y + h + CONTEXT_ABOVE * h))))
+    return window if window != (x0, y0, x1, y1) else None
+
+
+def context_key(key: str) -> str:
+    """The clip key of a widened line picture: `key` with CONTEXT_SUFFIX before its extension."""
+    stem, dot, ext = key.rpartition(".")
+    return f"{stem}{CONTEXT_SUFFIX}{dot}{ext}"
+
+
+def is_context_key(key: str) -> bool:
+    """True for a widened line picture's key: its height is not the line's."""
+    return str(key or "").rpartition(".")[0].endswith(CONTEXT_SUFFIX)

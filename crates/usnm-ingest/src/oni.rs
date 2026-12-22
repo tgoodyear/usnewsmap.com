@@ -65,7 +65,7 @@ pub struct Options {
     pub exts: Vec<String>,
     /// Issues from this day on are left out, their files too.
     pub issued_before: NaiveDate,
-    /// Optional pve-big scan archive root. JP2s go under `keep/psu_*` and
+    /// Optional storage-host scan archive root. JP2s go under `keep/psu_*` and
     /// receive a source-specific catalog; they are not duplicated in the
     /// batch store.
     pub scans_root: Option<PathBuf>,

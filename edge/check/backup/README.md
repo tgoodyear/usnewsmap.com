@@ -1,6 +1,6 @@
 # Nightly backup of check.usnewsmap.com
 
-The answers live only in Cloudflare D1 (`usnm-check`). D1's own point-in-time restore covers recent days. This job keeps a copy of everything off Cloudflare as well, on pve-big.
+The answers live only in Cloudflare D1 (`usnm-check`). D1's own point-in-time restore covers recent days. This job keeps a copy of everything off Cloudflare as well, on the storage host.
 
 Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/`:
 
@@ -12,7 +12,7 @@ Each night at 03:30 ET, `backup.sh` saves into `/tank/backups/usnm-check/<date>/
 
 `latest` points at the newest day. The script fails, and the timer shows it, if the dump is missing, doesn't parse, or has an empty table. Files are mode 600.
 
-## Install (pve-big)
+## Install (storage host)
 
 Give the backups their own ZFS dataset, mounted at the backup directory, with 30 daily sanoid snapshots, so a deleted or overwritten night can be recovered from a snapshot. `DATASET` is the dataset name you choose. `BACKUP_DIR` must be the directory the service writes to, `/tank/backups/usnm-check` (`--out-dir` in `usnm-check-backup.service`). To use another directory, change `--out-dir` and the `install -d` line below to match, or the snapshots will cover a dataset that gets no backups:
 
@@ -39,9 +39,9 @@ install -d -m 755 /opt/usnm-check-backup /tank/backups/usnm-check
 install -m 755 backup.sh /opt/usnm-check-backup/
 install -m 644 usnm-check-backup.service usnm-check-backup.timer /etc/systemd/system/
 install -d -m 700 /etc/usnm-check-backup
-# The admin token (Key Vault usnmtlskvprodffapzy, usnm-prod-check-admin-token), written without echoing it:
+# <onprem-host> is the storage host. The admin token (Key Vault usnmtlskvprodffapzy, usnm-prod-check-admin-token), written without echoing it:
 az keyvault secret show --vault-name usnmtlskvprodffapzy -n usnm-prod-check-admin-token --query value -o tsv |
-  ssh root@pve-big.tjg.fyi 'umask 077; cat > /etc/usnm-check-backup/admin-token'
+  ssh root@<onprem-host> 'umask 077; cat > /etc/usnm-check-backup/admin-token'
 systemctl daemon-reload && systemctl enable --now usnm-check-backup.timer
 ```
 

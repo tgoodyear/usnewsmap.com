@@ -2,7 +2,7 @@
 """LoC's text of one page, for the native spot check's low-F1 scoring (batch_scheduler.py,
 `native_spot_score_low`; docs/boinc/server/batch-scheduler.md).
 
-The controller on CT 211 reads it from what that host already holds, never from the BOINC server
+The controller in the scan-fetch container reads it from what that host already holds, never from the BOINC server
 and never from /tank/ocr:
 
 1. `quality.loc_alto`, joined with `quality.pages` on the batch version the corpus takes, names the bulk OCR archive (the quality reader's DSN file).

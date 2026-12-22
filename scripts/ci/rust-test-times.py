@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Summarize stable libtest's per-binary durations without changing test execution."""
+"""Summarize per-binary test durations: from stable libtest output (--log) or from the JUnit
+report cargo-nextest writes (--junit, given once for each report)."""
 import argparse
 from pathlib import Path
 import re
+import xml.etree.ElementTree as ET
 
 
 def timings(text):
@@ -20,14 +22,33 @@ def timings(text):
     return sorted(rows, reverse=True)
 
 
+def junit_timings(text):
+    """One row per test binary in a nextest JUnit report: the sum of its tests' times (they
+    run side by side, so this is CPU-ish time, not the binary's wall time), `FAILED` when
+    any test failed or errored, else `ok`."""
+    rows = []
+    for suite in ET.fromstring(text).iter("testsuite"):
+        cases = list(suite.iter("testcase"))
+        failed = any(c.find("failure") is not None or c.find("error") is not None for c in cases)
+        total = sum(float(c.get("time", 0)) for c in cases)
+        rows.append((total, "FAILED" if failed else "ok", suite.get("name", "")))
+    return sorted(rows, reverse=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--log", type=Path, required=True)
+    sources = parser.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--log", type=Path)
+    sources.add_argument("--junit", type=Path, action="append")
     args = parser.parse_args()
-    rows = timings(args.log.read_text())
+    if args.log:
+        rows = timings(args.log.read_text())
+    else:
+        rows = sorted((r for path in args.junit for r in junit_timings(path.read_text())), reverse=True)
     if not rows:
-        parser.error("no completed Rust test binaries found in log")
-    print("| Seconds | Result | Test binary |")
+        parser.error("no completed Rust test binaries found")
+    # nextest runs a binary's tests side by side: the figure is their times added up.
+    print("| Summed test seconds | Result | Test binary |" if args.junit else "| Seconds | Result | Test binary |")
     print("|---:|---|---|")
     for seconds, result, binary in rows:
         print(f"| {seconds:.2f} | {result} | `{binary}` |")

@@ -1,7 +1,7 @@
 //! Published reference counts and source summaries.
 
 use super::percent;
-use crate::refdata::RefData;
+use crate::refdata::{RefData, ScanSource};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -48,10 +48,14 @@ pub struct YearPages {
     pub pages: u64,
 }
 
-/// The texts the version searches besides LoC's own OCR, each `None` when
-/// the version has none of it.
+/// Where the version's scans are from, and the texts it searches besides
+/// LoC's own OCR, each `None` when the version has none of it.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 pub struct Sources {
+    /// Batches, pages and titles by where the scans are from (04 §4.13), in
+    /// the registry's order; absent on releases that don't record them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scans: Vec<ScanSource>,
     /// Attribution frozen with the serving version; absent on old releases.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ocr_credits: Option<serde_json::Value>,
@@ -295,7 +299,8 @@ pub fn published(rd: &RefData) -> Published {
     }
 }
 
-/// The texts the version searches besides LoC's, from its reference data.
+/// Where its scans are from and the texts the version searches besides
+/// LoC's, from its reference data.
 pub fn sources(rd: &RefData) -> Sources {
     let american_stories = rd.has_american_stories().then(|| {
         // The manifest counts the main index its release built: the whole
@@ -383,6 +388,7 @@ pub fn sources(rd: &RefData) -> Sources {
         }
     });
     Sources {
+        scans: rd.scan_sources.clone(),
         ocr_credits: rd.ocr_credits.clone(),
         ocr_ja: rd
             .ocr_credits

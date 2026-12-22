@@ -259,6 +259,7 @@ pub(crate) mod tests {
                 psm: 3,
                 dpi: 300,
                 timeout_secs: 2,
+                column_cut: false,
             },
             engine_base: format!("sha256:{}", "f".repeat(64)),
         };

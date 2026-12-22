@@ -15,6 +15,7 @@ cd web && npm ci && npm run dev  # http://localhost:5173
 | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `npm run lint` / `typecheck` / `test` | ESLint, `tsc` (TypeScript 7), Vitest unit tests (engine, URL state, dates, snippets)                                                                                                                                                                                                   |
 | `npm run format` / `format:check`     | Prettier, from the repo root: this app and the repo's Markdown ([development guide](../docs/guides/development.md#checks))                                                                                                                                                             |
+| `npm run coverage`                    | The unit tests with coverage (v8): prints line, branch and function totals and writes a per-file summary to `coverage/coverage-summary.json`, which git ignores. Not part of `npm test` or CI, and no threshold                                                                        |
 | `npm run build`                       | Production build into `dist/`. The API image also runs `node scripts/precompress.mjs dist` for brotli and gzip copies                                                                                                                                                                  |
 | `npm run e2e`                         | Playwright end-to-end tests with axe accessibility checks. By default against `vite preview` and a running API. With `PW_BASE_URL` (as CI does), against an API serving the build (`USNM_SITE_DIR=web/dist cargo run -p usnm-api`). Set `PW_CHROMIUM_PATH` to use an existing Chromium |
 
@@ -443,7 +444,7 @@ is invented. A changed page is never backdated behind its previous date.
 
 Vite also emits `sitemap-pages.json` with source-content fingerprints for `/`,
 `/privacy`, `/credits` and `/datasets`, following their local imports (including
-shared visible components and the OCR credit catalog) and source HTML shell.
+shared visible components, the OCR credit catalog and the registry of sources) and source HTML shell.
 It also has `/blog` and each post (`blogFingerprints` in `sitemap.ts`): a post's
 fingerprint is its `src/blog/posts.json` entry, its `.mdx` text and the modules
 that text imports (the charts), so a new or edited post leaves the other posts'

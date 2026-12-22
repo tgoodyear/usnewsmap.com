@@ -34,6 +34,7 @@ pub mod release;
 pub mod searchlog_copy;
 pub mod sink;
 pub mod source;
+pub mod sources;
 pub mod telemetry;
 pub mod text_agreement;
 pub mod titles;

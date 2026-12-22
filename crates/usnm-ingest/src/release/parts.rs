@@ -466,6 +466,7 @@ mod tests {
                 ocred_at: 0,
                 ours: Default::default(),
                 loc: Default::default(),
+                column_cut_reread: None,
             },
             text: text.into(),
         }

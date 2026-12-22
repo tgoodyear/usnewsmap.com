@@ -291,6 +291,7 @@ fn job(image: &str, language: &str, profile: &str) -> usnm_ocr_contract::boinc::
             psm: 3,
             dpi: 300,
             timeout_secs: 600,
+            column_cut: false,
         },
     }
 }
@@ -1552,7 +1553,7 @@ fn admitting_hosts_refuses_a_held_scope() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// The policy reviewed for CT 230 (#835): byte for byte what `gold trust` would write back.
+/// The policy reviewed for the BOINC server container (#835): byte for byte what `gold trust` would write back.
 #[test]
 fn the_reviewed_german_hold_keeps_english_as_it_is_live() {
     const REVIEWED: &[u8] =
@@ -1584,7 +1585,7 @@ fn the_reviewed_german_hold_keeps_english_as_it_is_live() {
     );
 }
 
-/// The policy reviewed for CT 230 on 7 November: the live German hold plus a Serbian hold, byte
+/// The policy reviewed for the BOINC server container on 7 November: the live German hold plus a Serbian hold, byte
 /// for byte what `gold trust` would write back. The Serbian scope is the one a Serbian job
 /// carries: `export` routes `srp` to the first catalog profile whose models the image holds.
 #[test]

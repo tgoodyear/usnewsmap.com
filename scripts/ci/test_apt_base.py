@@ -1,5 +1,5 @@
-"""Tests for the pinned apt bases of the native Tesseract build and the usnm_iris, usnm_qwen and
-usnm_surya images (#1683).
+"""Tests for the pinned apt bases of the native Tesseract build and the usnm_qwen
+image (#1683).
 
 scripts/ci/apt-base.sh reads boinc/apps/<app>/base.lock; the Containerfiles install from the
 Debian or Ubuntu snapshot only in their apt-* stages, which the bases are built from.
@@ -18,10 +18,9 @@ SCRIPT = ROOT / "scripts/ci/apt-base.sh"
 BASE_WORKFLOW = ROOT / ".github/workflows/tesseract-base.yml"
 IMAGE = "ghcr.io/tgoodyear/usnm-tesseract-base"
 DIGEST = {name: "sha256:" + name * 64 for name in "abcd"}
-KEYS = {"native": ["NATIVE_BASE"], "iris": ["IRIS_TOOLS_BASE", "IRIS_BASE"],
-        "qwen": ["QWEN_BASE"], "surya": ["SURYA_CUDA_BASE", "SURYA_VULKAN_BASE"]}
+KEYS = {"native": ["NATIVE_BASE"], "qwen": ["QWEN_BASE"]}
 # The apps on llama.cpp's Ubuntu images; the others are on Debian.
-UBUNTU = ("qwen", "surya")
+UBUNTU = ("qwen",)
 INSTALL = ROOT / "boinc/apps/apt-ubuntu-snapshot.sh"
 
 
@@ -87,8 +86,8 @@ class Script(unittest.TestCase):
     def test_a_pinned_app_prints_its_build_arguments(self):
         done = self.run_script(self.lock("native", f"{IMAGE}@{DIGEST['a']}"), "--app", "native")
         self.assertEqual((done.returncode, done.stdout), (0, f"NATIVE_BASE={IMAGE}@{DIGEST['a']}\n"), done.stderr)
-        done = self.run_script(self.lock("iris", f"{IMAGE}@{DIGEST['a']}", f"{IMAGE}@{DIGEST['b']}"), "--app", "iris")
-        self.assertEqual(done.stdout, f"IRIS_TOOLS_BASE={IMAGE}@{DIGEST['a']}\nIRIS_BASE={IMAGE}@{DIGEST['b']}\n", done.stderr)
+        done = self.run_script(self.lock("qwen", f"{IMAGE}@{DIGEST['b']}"), "--app", "qwen")
+        self.assertEqual(done.stdout, f"QWEN_BASE={IMAGE}@{DIGEST['b']}\n", done.stderr)
 
     def test_a_malformed_lock_fails(self):
         good = f"{IMAGE}@{DIGEST['a']}"
@@ -96,12 +95,10 @@ class Script(unittest.TestCase):
             ("a tag, not a digest", "native", self.lock("native", f"{IMAGE}:latest")),
             ("another image", "native", self.lock("native", f"ghcr.io/someone/else@{DIGEST['a']}")),
             ("a short digest", "native", self.lock("native", f"{IMAGE}@sha256:abc")),
-            ("one base of two", "iris", self.lock("iris", good, "")),
-            ("one base of two", "surya", self.lock("surya", "", good)),
-            ("another app's key", "qwen", self.lock("qwen", "") + "SURYA_CUDA_BASE=\n"),
-            ("a missing key", "iris", "IRIS_BASE=\n"),
+            ("another app's key", "qwen", self.lock("qwen", "") + "NATIVE_BASE=\n"),
+            ("a missing key", "qwen", "NATIVE_BASE=\n"),
             ("a repeated key", "native", self.lock("native", "") + "NATIVE_BASE=\n"),
-            ("another app's key", "native", self.lock("native", "") + "IRIS_BASE=\n"),
+            ("another app's key", "native", self.lock("native", "") + "QWEN_BASE=\n"),
             ("no equals sign", "native", "NATIVE_BASE\n"),
         ]:
             with self.subTest(why=why):
@@ -112,7 +109,7 @@ class Script(unittest.TestCase):
     def test_flags_are_named_and_checked(self):
         for args in [[], ["--app", "worker"], ["--app", "native", "--check-label", "buildah"], ["native"],
                      ["--print-recipe"], ["--app", "native", "--print-recipe", "--check-label", "docker"],
-                     ["--app", "native", "--only", "IRIS_BASE"], ["--app", "native", "--only"],
+                     ["--app", "native", "--only", "QWEN_BASE"], ["--app", "native", "--only"],
                      ["--app", "native", "--print-recipe", "--only", "NATIVE_BASE"]]:
             with self.subTest(args=args):
                 self.assertEqual(self.run_script(self.lock("native", ""), *args).returncode, 1)
@@ -146,25 +143,7 @@ class Script(unittest.TestCase):
                         self.assertIn(message, done.stderr)
                         self.assertEqual(done.stdout, "")
 
-    def test_only_names_one_base_of_a_whole_lock(self):
-        # A usnm_surya build uses one of its two bases: the other isn't pulled, but the lock is
-        # still read whole.
-        snapshot = re.search(r"^ARG SNAPSHOT=(\S+)$", containerfile("surya").read_text(), re.M).group(1)
-        recipe = subprocess.run(["bash", str(SCRIPT), "--app", "surya", "--print-recipe"],
-                                capture_output=True, text=True, check=True).stdout.strip()
-        text = self.lock("surya", f"{IMAGE}@{DIGEST['a']}", f"{IMAGE}@{DIGEST['b']}")
-        done = self.run_script(text, "--app", "surya", "--only", "SURYA_VULKAN_BASE", "--check-label", "docker",
-                               env=self.fake_tool("docker", snapshot, recipe, "ubuntu"))
-        self.assertEqual((done.returncode, done.stdout), (0, f"SURYA_VULKAN_BASE={IMAGE}@{DIGEST['b']}\n"), done.stderr)
-        calls = (self.dir / "calls").read_text()
-        self.assertIn(DIGEST["b"], calls)
-        self.assertNotIn(DIGEST["a"], calls)
-        done = self.run_script(self.lock("surya", "", ""), "--app", "surya", "--only", "SURYA_CUDA_BASE")
-        self.assertEqual((done.returncode, done.stdout), (0, ""), done.stderr)
-        done = self.run_script(self.lock("surya", "", f"{IMAGE}@{DIGEST['b']}"), "--app", "surya", "--only", "SURYA_VULKAN_BASE")
-        self.assertEqual(done.returncode, 1, done.stdout)
-
-    def test_the_ubuntu_recipes_cover_the_install_script_and_the_llama_digests(self):
+    def test_the_ubuntu_recipe_covers_the_install_script_and_the_llama_digest(self):
         def recipe(app, change=None):
             root = self.dir / "tree"
             subprocess.run(["rm", "-rf", str(root)], check=True)
@@ -172,8 +151,6 @@ class Script(unittest.TestCase):
             (root / f"boinc/apps/{app}").mkdir(parents=True)
             (root / "scripts/ci/apt-base.sh").write_text(SCRIPT.read_text())
             files = {"Containerfile": containerfile(app).read_text(), "../apt-ubuntu-snapshot.sh": INSTALL.read_text()}
-            if app == "surya":
-                files["engine.lock"] = (ROOT / "boinc/apps/surya/engine.lock").read_text()
             if change:
                 name, old, new = change
                 self.assertIn(old, files[name])
@@ -190,27 +167,14 @@ class Script(unittest.TestCase):
         self.assertNotEqual(recipe("qwen", ("Containerfile", '--packages "procps"', '--packages "procps curl"')), same)
         self.assertNotEqual(recipe("qwen", ("Containerfile", "ARG LLAMA_DIGEST=sha256:", "ARG LLAMA_DIGEST=sha256:0")), same)
         self.assertNotEqual(recipe("qwen", ("../apt-ubuntu-snapshot.sh", "main universe", "main")), same)
-        same = recipe("surya")
-        self.assertRegex(same, r"^[0-9a-f]{64}\n$")
-        self.assertNotEqual(recipe("surya", ("Containerfile", "libgl1 libglib2.0-0", "libgl1")), same)
-        self.assertNotEqual(recipe("surya", ("../apt-ubuntu-snapshot.sh", "main universe", "main")), same)
-        lock = (ROOT / "boinc/apps/surya/engine.lock").read_text()
-        for key in ("LLAMA_DIGEST", "LLAMA_VULKAN_DIGEST"):
-            value = re.search(rf"^{key}=sha256:([0-9a-f]{{64}})$", lock, re.M).group(1)
-            other = ("1" if value[0] == "0" else "0") + value[1:]
-            self.assertNotEqual(recipe("surya", ("engine.lock", f"{key}=sha256:{value}", f"{key}=sha256:{other}")), same)
-        # Another pin of the lock isn't part of the apt stages.
-        other = next(line for line in lock.splitlines() if re.match(r"[A-Z_]+=", line) and not line.startswith("LLAMA_"))
-        self.assertEqual(recipe("surya", ("engine.lock", other, other + "x")), same)
 
-    def test_the_recipe_covers_the_apt_stages_and_iris_runtime_lock_only(self):
-        def recipe(app, body, runtime=None):
+    def test_the_recipe_covers_the_apt_stages_only(self):
+        def recipe(app, body):
             root = self.dir / "tree"
             (root / "scripts/ci").mkdir(parents=True, exist_ok=True)
             (root / f"boinc/apps/{app}").mkdir(parents=True, exist_ok=True)
             (root / "scripts/ci/apt-base.sh").write_text(SCRIPT.read_text())
             (root / f"boinc/apps/{app}/Containerfile").write_text(body)
-            (root / f"boinc/apps/{app}/runtime.lock").write_text(runtime or (ROOT / "boinc/apps/iris/runtime.lock").read_text())
             return subprocess.run(["bash", str(root / "scripts/ci/apt-base.sh"), "--app", app, "--print-recipe"],
                                   capture_output=True, text=True, check=True).stdout
 
@@ -219,11 +183,6 @@ class Script(unittest.TestCase):
         self.assertEqual(recipe("native", native.replace("COPY stubs.c", "COPY  stubs.c")), same)
         self.assertEqual(recipe("native", native.replace("# The apt base (#1683).", "# The base.")), same)
         self.assertNotEqual(recipe("native", native.replace("libtiff-dev", "libtiff-dev libtiff-tools")), same)
-        iris = containerfile("iris").read_text()
-        same = recipe("iris", iris)
-        self.assertEqual(recipe("iris", iris.replace("model.lock boinc", "model.lock  boinc")), same)
-        self.assertNotEqual(recipe("iris", iris.replace("python3 python3-venv", "python3 python3-venv python3-pip")), same)
-        self.assertNotEqual(recipe("iris", iris, (ROOT / "boinc/apps/iris/runtime.lock").read_text() + "x\n"), same)
 
 
 class Containerfiles(unittest.TestCase):
@@ -256,49 +215,28 @@ class Containerfiles(unittest.TestCase):
         native = containerfile("native").read_text()
         self.assertIn("ARG NATIVE_BASE=apt-native\n", native)
         self.assertEqual([h for h, _ in stages(native).values() if "${NATIVE_BASE}" in h], ["FROM ${NATIVE_BASE}"])
-        iris = containerfile("iris").read_text()
-        self.assertIn("ARG IRIS_TOOLS_BASE=apt-iris-tools\n", iris)
-        self.assertIn("ARG IRIS_BASE=apt-iris\n", iris)
-        uses = {name: head for name, (head, _) in stages(iris).items() if "_BASE}" in head}
-        self.assertEqual(list(uses.values()), ["FROM ${IRIS_TOOLS_BASE} AS fetch", "FROM ${IRIS_BASE}"])
-        self.assertEqual(list(uses)[0], "fetch")
-        self.assertEqual(list(uses)[1], list(stages(iris))[-1])
         qwen = containerfile("qwen").read_text()
         self.assertIn("ARG QWEN_BASE=apt-qwen\n", qwen)
         self.assertEqual([n for n, (h, _) in stages(qwen).items() if "_BASE}" in h], [list(stages(qwen))[-1]])
         self.assertEqual(stages(qwen)[list(stages(qwen))[-1]][0], "FROM ${QWEN_BASE}")
-        surya = containerfile("surya").read_text()
-        self.assertIn("ARG SURYA_CUDA_BASE=apt-surya-cuda\n", surya)
-        self.assertIn("ARG SURYA_VULKAN_BASE=apt-surya-vulkan\n", surya)
-        uses = [head for head, _ in stages(surya).values() if "_BASE}" in head]
-        self.assertEqual(uses, ["FROM ${SURYA_CUDA_BASE} AS base-cuda", "FROM ${SURYA_VULKAN_BASE} AS base-vulkan"])
-        self.assertEqual(stages(surya)[list(stages(surya))[-1]][0], "FROM base-${LLAMA_VARIANT}")
-        for text, names in [(native, ["apt-native"]), (iris, ["apt-sources", "apt-iris-tools", "apt-iris-debs", "apt-iris"]),
-                            (qwen, ["apt-qwen"]), (surya, ["apt-surya-cuda", "apt-surya-vulkan"])]:
+        for text, names in [(native, ["apt-native"]), (qwen, ["apt-qwen"])]:
             for name in names:
                 self.assertIn(name, stages(text))
 
     def test_the_bases_record_and_check_the_snapshot(self):
-        for app, published in [("native", ["apt-native"]), ("iris", ["apt-sources"])]:
+        for app, published in [("native", ["apt-native"])]:
             built = stages(containerfile(app).read_text())
             for name in published:
                 self.assertIn("LABEL org.usnewsmap.debian-snapshot=${SNAPSHOT}", built[name][1])
             checked = [name for name, (head, body) in built.items() if "_BASE}" in head and "grep -qxF" in body]
             last = list(built)[-1]
-            self.assertEqual(checked, [last] if app == "native" else ["fetch", last], checked)
-        for app, published in [("qwen", ["apt-qwen"]), ("surya", ["apt-surya-cuda", "apt-surya-vulkan"])]:
+            self.assertEqual(checked, [last], checked)
+        for app, published in [("qwen", ["apt-qwen"])]:
             built = stages(containerfile(app).read_text())
             for name in published:
                 self.assertIn("LABEL org.usnewsmap.ubuntu-snapshot=${SNAPSHOT}", built[name][1])
             last = list(built)[-1]
             self.assertIn('grep -qF "https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} " /etc/apt/usnm-snapshot.list', built[last][1])
-
-    def test_iris_downloads_each_deb_once_and_the_licence_in_the_fetch_stage(self):
-        built = stages(containerfile("iris").read_text())
-        self.assertIn("*.deb) dest=", built["apt-iris-debs"][1])
-        self.assertIn("LICENSE) continue", built["apt-iris-debs"][1])
-        self.assertIn("*.deb) continue", built["fetch"][1])
-        self.assertIn("LICENSE) dest=/out/LICENSE", built["fetch"][1])
 
 
 class Workflows(unittest.TestCase):
@@ -308,12 +246,8 @@ class Workflows(unittest.TestCase):
         include = re.findall(
             r"- \{app: (\w+), name: ([\w-]+), target: (apt-[\w-]+), context: ([\w./]+), distro: (\w+)\}", self.text)
         self.assertEqual(sorted(include), [
-            ("iris", "iris", "apt-iris", ".", "debian"),
-            ("iris", "iris-tools", "apt-iris-tools", ".", "debian"),
             ("native", "native", "apt-native", "boinc/apps/native", "debian"),
             ("qwen", "qwen", "apt-qwen", ".", "ubuntu"),
-            ("surya", "surya-cuda", "apt-surya-cuda", ".", "ubuntu"),
-            ("surya", "surya-vulkan", "apt-surya-vulkan", ".", "ubuntu"),
         ])
         for app, name, target, _, distro in include:
             self.assertEqual(distro, "ubuntu" if app in UBUNTU else "debian")
@@ -327,29 +261,22 @@ class Workflows(unittest.TestCase):
             self.assertIn(f"boinc/apps/{app}/base.lock", self.text)
 
     def test_the_consuming_workflows_pass_the_pinned_bases(self):
-        for workflow, app in [("boinc-ocr-native.yml", "native"), ("boinc-iris.yml", "iris")]:
+        for workflow, app in [("boinc-ocr-native.yml", "native")]:
             text = (ROOT / ".github/workflows" / workflow).read_text()
             with self.subTest(workflow=workflow):
-                if workflow == "boinc-ocr-native.yml":
-                    selector = re.search(r"(?m)^boinc_ocr_native='(.*)'$", (ROOT / "scripts/ci/changes.sh").read_text())[1]
-                    self.assertIn(r"scripts/ci/apt-base\.sh", selector)
+                selector = re.search(r"(?m)^boinc_ocr_native='(.*)'$", (ROOT / "scripts/ci/changes.sh").read_text())[1]
+                self.assertIn(r"scripts/ci/apt-base\.sh", selector)
                 self.assertIn(f"scripts/ci/apt-base.sh --app {app} --check-label docker", text)
                 self.assertIn('"${bases[@]}" -f boinc/apps/', text)
-                if workflow == "boinc-iris.yml":
-                    self.assertRegex(text, r"(?m)^\s+- \"?scripts/ci/apt-base\.sh\"?$")
         changes = (ROOT / "scripts/ci/changes.sh").read_text()
-        for app, only in [("qwen", ""), ("surya", ' --only "$key"')]:
-            action = (ROOT / f".github/actions/boinc-{app}-build/action.yml").read_text()
-            with self.subTest(app=app):
-                self.assertIn(f"scripts/ci/apt-base.sh --app {app}{only} --check-label docker", action)
-                self.assertIn("--build-arg \"$line\"", action)
+        action = (ROOT / ".github/actions/boinc-qwen-build/action.yml").read_text()
+        self.assertIn("scripts/ci/apt-base.sh --app qwen --check-label docker", action)
+        self.assertIn("--build-arg \"$line\"", action)
         # ci.yml calls the Qwen workflow when changes.sh says so (#1585), so a change to an apt
-        # input must be in the pattern that sets the output. The retired Surya image has no
-        # pattern: boinc-surya.yml runs only on a manual dispatch.
+        # input must be in the pattern that sets the output.
         selector = re.search(r"(?m)^boinc_qwen='(.*)'$", changes)[1]
         for path in (r"scripts/ci/apt-base\.sh", r"boinc/apps/apt-ubuntu-snapshot\.sh"):
             self.assertIn(path, selector)
-        self.assertNotRegex(changes, r"(?m)^boinc_surya")
 
 
 if __name__ == "__main__":

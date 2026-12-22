@@ -3,7 +3,7 @@
 `usnm_quality` holds every quality signal we have about a page, keyed by `doc_id`, so pages
 can be ranked for OCR and for the image pass with one query (#962). Before it, the results
 were per-campaign Parquet and JSONL files on the BOINC share and the damage audit's files in
-curated. It lives on the queue container's PostgreSQL 17 server (CT231 `usnm-queue`, home-infra
+curated. It lives on the queue container's PostgreSQL 17 server (`usnm-queue`, home-infra
 `scripts/lab/queue-ct.sh --quality-db`), beside `usnm_queue` and separate from it: its own
 database, roles and `pg_hba` line, the same CA, TLS 1.3 and client certificates only
 ([ADR-0025](../../../docs/design/adr/0025-onprem-database-client-certificates.md)).
@@ -47,18 +47,18 @@ release time, on the replica, as `quality_reader` (`USNM_QUALITY_DSN_FILE`;
 docs/ocr/revoke-page-list.md); nothing is exported to the lake.
 
 `provenance-daily.sh` (with `usnm-quality-provenance.{service,timer}`) is the daily run in the batch
-container (CT 215 on pve-laptop): it skips the readings already `resolved`, resolves the new and
+container: it skips the readings already `resolved`, resolves the new and
 unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_load.sql`, as
 `quality_loader`; a resolved row is never lowered). Three pieces feed it, none with a new secret:
 
-- **BOINC export, read-only.** `boinc/scripts/provenance-export.py` runs inside the BOINC server
-  container on CT 230 with the server's own database login (`config.xml`), in a `READ ONLY`
+- **BOINC export, read-only.** `boinc/scripts/provenance-export.py` runs inside the `usnm-boinc-server`
+  container on the BOINC server container, with the server's own database login (`config.xml`), in a `READ ONLY`
   transaction, and writes `export.tar.gz` (`wu.tsv`, `av.tsv`, the bundle request files; about
-  4 MB) to stdout. `provenance-export-fetch.sh` runs on the **pve-laptop host** (it has the key
-  for pve; the container has none) from `usnm-quality-provenance-fetch.{service,timer}` at
-  05:00 UTC and keeps the file in the container's outbox mount,
+  4 MB) to stdout. `provenance-export-fetch.sh` runs in the batch container (over its ssh
+  access to the BOINC server's host) from `usnm-quality-provenance-fetch.{service,timer}` at
+  05:00 UTC and keeps the file in the container's outbox,
   `/var/lib/usnm-quality-feed/outbox/provenance/`. The walk of the download tree takes about
-  six minutes. Pve to pve-laptop, nothing through a workstation.
+  six minutes. Nothing passes through a workstation.
 - **BOINC_EXPORT.** `provenance-export-unpack.sh --out-dir DIR` unpacks that file; it fails if the file is
   older than 36 hours, so a stopped fetch shows as a failed unit.
 - **Current pages.** `/srv/curated/ocr-local/pages` on the container is a mirror that stopped
@@ -69,7 +69,7 @@ unresolved pages (`boinc_provenance.py --skip`) and upserts them (`provenance_lo
 Install on the batch container (`/opt/usnm-quality-feed/`): `provenance-daily.sh`,
 `provenance-export-unpack.sh`, `sync_curated_pages.py`, `boinc_provenance.py`,
 `provenance_load.sql`; units `usnm-quality-provenance.{service,timer}` in `/etc/systemd/system/`.
-On the pve-laptop host: `provenance-export-fetch.sh` and `boinc/scripts/provenance-export.py` in
+Also there: `provenance-export-fetch.sh` and `boinc/scripts/provenance-export.py` in
 `/opt/usnm-quality-feed/`, units `usnm-quality-provenance-fetch.{service,timer}`. Settings in
 `/etc/usnm/quality-provenance.env` on the container:
 
@@ -79,8 +79,20 @@ CURATED_URL=https://<data account>.blob.core.windows.net/curated
 BOINC_EXPORT=/opt/usnm-quality-feed/provenance-export-unpack.sh
 ```
 
-Then `systemctl enable --now usnm-quality-provenance.timer` on the container and
-`usnm-quality-provenance-fetch.timer` on the host. It must run before `db_purge` starts removing
+`provenance-export-fetch.sh` has no built-in host or container: it takes the host that holds the
+BOINC server container and that container's id from `--boinc-host` and `--boinc-ct`, else from
+`SERVER_HOST` and `SERVER_CT`, and exits with an error when neither is set. The fetch unit reads
+both from `/etc/usnm/quality-ship.env` in the batch container. `quality-feed-install.sh` writes that
+file on the batch container's host, for the shipper there, so create the container's copy by hand
+before enabling the fetch timer:
+
+```sh
+install -d -m 0755 /etc/usnm
+printf 'SERVER_HOST=%s\nSERVER_CT=%s\n' <onprem-host> <onprem-ct> >> /etc/usnm/quality-ship.env
+```
+
+Then `systemctl enable --now usnm-quality-provenance.timer usnm-quality-provenance-fetch.timer`
+in the batch container. It must run before `db_purge` starts removing
 the OCR workunits (about 24 November 2026).
 
 **Switching to weekly** once #1959 is deployed and verified: change `OnCalendar` in both timers
@@ -130,7 +142,7 @@ LoC-against-American-Stories comparison (its whole-page `cer_sym`, and agreement
 `local_cer_sym` and `matched_loc`), our OCR runs, and whether the page has image features
 yet. `page_summary` is its stored copy, which the ranking queries read;
 `quality.refresh_summary()` rebuilds it (plainly the first time, then concurrently), and only
-the loader may call it. CT231's disk grew to 96 GiB for it (24 October 2026). A change to
+the loader may call it. The queue container's disk grew to 96 GiB for it (24 October 2026). A change to
 `page_signals`' columns needs `DROP MATERIALIZED VIEW quality.page_summary` before `setup.sql`.
 
 ## Roles
@@ -143,19 +155,20 @@ the loader may call it. CT231's disk grew to 96 GiB for it (24 October 2026). A 
 
 Each logs in only with a certificate whose CN is the role (`queue-ct.sh --issue-client --role
 <name>`), and none has a password. `test_roles.sql` checks every row of this table, and CI runs it
-with the loader's upserts and the ranking queries (`ci-check.sh`). Certificates go from CT231 to
+with the loader's upserts and the ranking queries (`ci-check.sh`). Certificates go from the queue container to
 the client host through the Proxmox hosts, never through a workstation, and the key stays only on
-the client host (mode 0600). The loader's is in CT215 on pve-laptop, `/etc/usnm/quality-db/`.
+the client host (mode 0600). The loader's is in the batch container, `/etc/usnm/quality-db/`.
 
 ## Loading
 
-`load.py` runs where the files are, on-prem: CT215, which mounts the curated copy read-only at
+`load.py` runs where the files are, on-prem: the batch container, which mounts the curated copy read-only at
 `/srv/curated`. Campaign results come from the BOINC server first, host to host
-(`boinc/scripts/onprem/quality-feed/quality-results-pull.sh`, on pve-laptop). Each load is COPY
+(`boinc/scripts/onprem/quality-feed/quality-results-pull.sh`). Each load is COPY
 into a temporary table and then `INSERT ... ON CONFLICT`, so a rerun replaces what it loaded.
 
 ```sh
-DSN="host=usnm-queue.tjg.fyi dbname=usnm_quality user=quality_loader sslmode=verify-full \
+# <queue-host>: the host name of the queue container
+DSN="host=<queue-host> dbname=usnm_quality user=quality_loader sslmode=verify-full \
   sslcert=/etc/usnm/quality-db/client.crt sslkey=/etc/usnm/quality-db/client.key \
   sslrootcert=/etc/usnm/quality-db/ca.pem"
 load.py results --dsn "$DSN" --campaign v1-wave9 --engine sha256:... --file <part>.parquet ...
@@ -173,10 +186,10 @@ Where each source comes in:
   one Parquet file per batch version under `text-agreement/v1/`. `load.py agreement`, as
   `quality_text_writer`, loads each finished one (its `.summary.json` is there) into
   `text_compare` as `loc-hist` against `as`, campaign `text-agreement-v1`.
-  `usnm-quality-agree-load.timer` runs it hourly in CT215, which mounts that tree read-only
+  `usnm-quality-agree-load.timer` runs it hourly in the batch container, which mounts that tree read-only
   at `/srv/text-agreement`.
-- **LoC's word confidence:** `usnm-ocr-worker loc-alto-stats` in CT211 reads each bulk OCR
-  archive in `/tank/locbulk/ocr` into one Parquet file in `tank/locstats`, which CT215 mounts
+- **LoC's word confidence:** `usnm-ocr-worker loc-alto-stats` in the scan-fetch container reads each bulk OCR
+  archive in `/tank/locbulk/ocr` into one Parquet file in `tank/locstats`, which the batch container mounts
   read-only at `/srv/locstats`; `load.py locwc` (hourly, `usnm-quality-locwc-load.timer`) loads
   them into `loc_alto`. Ranking averages the damage score with `1 - wc_mean`.
 - **LoC's OCR software:** `usnm-ocr-worker loc-software`, run with

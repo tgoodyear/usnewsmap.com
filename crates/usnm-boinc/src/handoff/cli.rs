@@ -87,6 +87,20 @@ pub enum HandoffCommands {
         #[arg(long)]
         failed_result: Option<PathBuf>,
     },
+    /// Server side, by an operator (#2518): settle a submitted single-page job whose own
+    /// workunit BOINC assimilated without result.json or text.txt as a terminal failure. Writes
+    /// the `_no_output_files` marker in its assimilator spool and nothing else, so the next tick
+    /// collects it as `failed` and `--dead-letter-failed` dead-letters its claim. Refuses
+    /// unless outputs are really missing. Prints what it wrote, or `already`.
+    SettleMissingOutput {
+        #[arg(long)]
+        root: PathBuf,
+        /// The job's assimilator results directory (the one holding its layout.xml).
+        #[arg(long)]
+        spool: PathBuf,
+        #[arg(long)]
+        job: String,
+    },
     /// Server side: print the BOINC workunit a job runs in (its own, or its OCR bundle's).
     Workunit {
         #[arg(long)]
@@ -204,6 +218,13 @@ pub async fn run(command: HandoffCommands) -> anyhow::Result<()> {
                     eprintln!("{job} failed in its bundle ({why}); requeued to go alone");
                     println!("requeued");
                 }
+            }
+        }
+        HandoffCommands::SettleMissingOutput { root, spool, job } => {
+            use crate::bundle::spool::Settled;
+            match crate::bundle::spool::settle_missing_output(&root, &spool, &job)? {
+                Settled::Marked(path) => println!("wrote {}", path.display()),
+                Settled::Already(path) => println!("already {}", path.display()),
             }
         }
         HandoffCommands::Workunit { root, job } => {

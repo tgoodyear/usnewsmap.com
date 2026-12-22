@@ -127,7 +127,7 @@ class DaemonConfig(unittest.TestCase):
         source = (root / "boinc/images/server/lib.sh").read_text()
         links = source.split('  if [ "$(readlink "$PROJ/config.xml"', 1)[1]
         links = 'if [ "$(readlink "$PROJ/config.xml"' + links.split("\n}", 1)[0]
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             project = work / "project"
             secrets = work / "secrets"
@@ -150,7 +150,7 @@ class DaemonConfig(unittest.TestCase):
         # #1449: the apps retired in "Retiring an app" (docs/boinc/server/server-and-apps.md) leave the
         # status page; every other app keeps one validator and one assimilator.
         root = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             for name in ("path", "secrets", "share/usnmocr/bin"):
                 (work / name).mkdir(parents=True)
@@ -170,14 +170,14 @@ class DaemonConfig(unittest.TestCase):
             daemons = sorted((cmd[0], cmd[cmd.index("--app") + 1]) for cmd in commands if "--app" in cmd)
             links = sorted(path.name for path in (work / "share/usnmocr/bin").iterdir())
         live = ("usnm_gold", "usnm_gold_native", "usnm_ndlocr", "usnm_quality", "usnm_qwen")
-        self.assertEqual(daemons, sorted([("sample_trivial_validator", "usnm_ocr"),
+        self.assertEqual(daemons, sorted([("script_validator", "usnm_ocr"),
                                           ("batch_collect_assimilator", "usnm_ocr"),
-                                          ("sample_trivial_validator", "usnm_ocr_native"),
+                                          ("script_validator", "usnm_ocr_native"),
                                           ("batch_collect_assimilator", "usnm_ocr_native"),
                                           *(("script_validator", app) for app in live),
                                           *(("batch_collect_assimilator", app) for app in live)]))
         self.assertEqual(links, ["usnm_gold_check", "usnm_ndlocr_check", "usnm_ndlocr_compare",
-                                 "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
+                                 "usnm_ocr_check", "usnm_quality_check", "usnm_quality_compare", "usnm_qwen_check",
                                  "usnm_qwen_compare"])
 
     def test_db_purge_runs_continuously_with_thirty_day_retention(self):

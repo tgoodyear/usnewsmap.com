@@ -14,7 +14,7 @@ Part of the [BOINC batch pilot guide](../README.md).
 | `client`     | Loopback GUI RPC on a project-owned client: CPU preferences, suspend and no-work flags, GPUs, queued tasks, installed app versions and disk allowance. A client whose running tasks it can't count still publishes its host, devices and versions, with `capacity_unproven` (below). Never install it on volunteers                                                                                                                                                                                                                                                                               |
 | `controller` | The OCR priority controller's journal and `systemctl show`, for completed and running ticks. Durations use `CLOCK_MONOTONIC`. A failed tick's error is kept only as a fixed class (`reason`) with `same_error_in_a_row`; its text never leaves the host. It also reports the controller's own signals (#1698): the largest share of each lifetime cap from `boinc_batch_cap_warning`, the live plans' `ownership_conflicts`, when a live plan last published, and the p90 of the last hour's tick durations. Don't point it at a long-running Temporal worker: service uptime isn't tick duration |
 | `backlog`    | The dashboard's queue metrics for `ocr-priority` and `ocr-bulk`, the Qwen source requests and their `.progress` receipts, the campaign's `c*/READY` markers and, optionally, the selector's `selected.jsonl`. Only a fresh selection proves an empty backlog; fresh request receipts with pending pages, or `READY` chunks in the outbox, prove an open one. The monitor never runs preparation, so keep the source inspector's observations fresh                                                                                                                                                |
-| `dbbackup`   | On the BOINC database replica (CT 237, [db-replica.md](db-replica.md)): `SHOW REPLICA STATUS` as `usnmmonitor` (REPLICATION CLIENT only), the newest dump manifest and shipped binlog in the R2 bucket with the reader key (listed every 5 minutes, cached in between), and the last restore drill's outcome, which `restore-drill.sh` leaves in the CT ([db-backup.md](db-backup.md)). Each part fails on its own with a fixed code                                                                                                                                                              |
+| `dbbackup`   | On the BOINC database replica ([db-replica.md](db-replica.md)): `SHOW REPLICA STATUS` as `usnmmonitor` (REPLICATION CLIENT only), the newest dump manifest and shipped binlog in the R2 bucket with the reader key (listed every 5 minutes, cached in between), and the last restore drill's outcome, which `restore-drill.sh` leaves in the container ([db-backup.md](db-backup.md)). Each part fails on its own with a fixed code                                                                                                                                                               |
 
 **Server source failures.** A failed server run publishes `error` as one code from `SERVER_FAILURES` in `feed_collect.py`, never error text: `database_query_timeout` (a read ran past its 5 s limit), `database_query_failed`, `database_row_limit`, `database_unavailable`, `scheduler_config_invalid`, `one_result_per_host_missing`, `config_changed`, `inventory_php_error`, `inventory_timeout`, `inventory_command_failed`, `inventory_invalid`, `policy_unreadable`, `policy_invalid`, `policy_changed`, `preferences_invalid` or `window_invalid`. The evaluator copies a listed code into the source's `reason` in the health output; anything else is `unavailable_or_invalid`. A well-formed document of any source whose `observed_at` is older than 180 s (`MAX_AGE`) or in the future is `stale` instead: the source's publisher has stopped, which isn't the same as a source that can't be read or is invalid. Its `sources` entry keeps `observed_at` null and carries the document's own time as `last_observed_at`, so the age shows. Before 11 Nov 2026 every failure was `source unavailable`, and the 2 s statement limit failed many minutes while the server host was short of memory.
 
@@ -108,7 +108,7 @@ The fail-closed behaviour of the controller, the archive and the feeder is uncha
 
 The 7-day p50 is 62 s and the p90 552 s, but both mostly describe the days before the 16 Nov change to 150-page refills and a dispatch-journal count near 9,000, which made every tick list and push far more; they are not what a tick takes now. The baseline is therefore the 18 Nov median, 660 s, not the 7-day one. Over the 36 hours to 02:20 UTC on 19 Nov, the p50 of the trailing hour exceeded 1,320 s in 15% of evaluations, never for more than 40 minutes at a stretch with two ticks or more, so it would not have fired: the old p90 rule (630 s) was over its limit in 52 of the 140 hours with ticks in the last seven days. Ticks lengthened as the journals grew (4,279 dispatch journals at 4:46 UTC on 17 Nov, 9,231 at 00:35 UTC on 19 Nov, while the daily p50 went from 309 s to 998 s), so when the held-page archive keeps `dispatch_journals` low the p50 should fall back well under the baseline; re-derive the constant from the same journal read then, and lower it. `controller_tick`'s slow limit (15 minutes) no longer makes a finished tick a failure: a tick that takes 40 minutes and succeeds is `tick_trend`'s concern only.
 
-**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`), `source:controller` (`controller_tick`, `main_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
+**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`, `server_root_disk`), `source:controller` (`controller_tick`, `main_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
 
 **Rotation window (#1687).** A planned plan rotation onto a new app version stops the controller and leaves the queue empty for a while. `feed_status.py --rotation-start --state-dir DIR --minutes N --reason TEXT` (N at most 240) writes `rotation.json` in the evaluator's state directory. Until it ends, `cpu_shortage`, `usnm_ocr_no_work` and, when it is on, `main_timer_stopped` stay pending (the check carries `rotation_until`) and fire at its end if still true, and a missing controller tick doesn't count towards `collection`. The controller's checks stay unknown but carry `excused`, and the alert sends no row for them, even while another source's outage fires `collection`. Every other check, and a controller tick that fails, fires as usual. `--rotation-end --state-dir DIR` closes it early; an expired or malformed file is ignored. The order a rotation follows is in [boinc-ocr-bundles.md](../apps/ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version).
 
@@ -174,7 +174,7 @@ Deploy the dashboard first so the exclusion shows from the start, then update th
 `seconds` is the lag or the age. With the source down the four checks wait on `source:dbbackup`, one alert; a part that failed makes only its own check unknown, which `collection` counts. An R2 listing older than 15 minutes is `r2_unavailable`. The alert rule (`infra/modules/boinc-feed-alerts.bicep`) needs no change. Roll out in this order:
 
 1. Deploy a dashboard that accepts the `dbbackup` source and the four checks (`source_kind` and `OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`), and add `dbbackup=[replica host name]` to its `USNM_OCRDASH_FEED_PUSH`.
-2. On CT 237: the feed monitor (`install.sh` as below), `python3-pymysql`, the pinned rclone at `/usr/local/lib/usnm-db-backup/rclone`, the bucket's reader key in `/etc/usnm-boinc/secrets/r2-reader.env`, and `/etc/usnm-boinc/secrets/monitor.cnf` for `usnmmonitor` (`replica-source.sh --monitor-user` on CT 230; `[client]` with `user`, `password`, `host=127.0.0.1`, `port=3306`, `ssl-ca=/srv/usnm-boinc/mysql-tls/ca.pem`; the password is `usnm-boinc-mysql-monitor-password` in the home Key Vault). Then `feed-source-dbbackup.env` with `SOURCE_ARGS="dbbackup --replica-cnf /etc/usnm-boinc/secrets/monitor.cnf --r2-env /etc/usnm-boinc/secrets/r2-reader.env"` and `PUSH_URL` ending in `/dbbackup`, and the source timer.
+2. On the BOINC database replica: the feed monitor (`install.sh` as below), `python3-pymysql`, the pinned rclone at `/usr/local/lib/usnm-db-backup/rclone`, the bucket's reader key in `/etc/usnm-boinc/secrets/r2-reader.env`, and `/etc/usnm-boinc/secrets/monitor.cnf` for `usnmmonitor` (`replica-source.sh --monitor-user` on the BOINC server container; `[client]` with `user`, `password`, `host=127.0.0.1`, `port=3306`, `ssl-ca=/srv/usnm-boinc/mysql-tls/ca.pem`; the password is `usnm-boinc-mysql-monitor-password` in the home Key Vault). Then `feed-source-dbbackup.env` with `SOURCE_ARGS="dbbackup --replica-cnf /etc/usnm-boinc/secrets/monitor.cnf --r2-env /etc/usnm-boinc/secrets/r2-reader.env"` and `PUSH_URL` ending in `/dbbackup`, and the source timer.
 3. Check `dbbackup.json` on the dashboard has no part with an error, then set `"dbbackup": "/var/lib/usnm-ocrdash/feed-sources/dbbackup.json"` in the evaluator config. That resets the durations once.
 
 **Hand-off R2 copy (#1898).** The optional offsite copy of the hand-off root ([`handoff-r2-copy.sh`](../../../boinc/scripts/onprem/handoff-r2/handoff-r2-copy.sh), off until its token is installed and its timer enabled) leaves one JSON line per finished run in `/var/lib/usnm-handoff-r2/status.json`. With `--handoff-r2-status FILE`, the server source reports `handoff_r2_copy`. It asks systemd about the timer first (`--handoff-r2-timer`, default `usnm-handoff-r2-copy.timer`; `handoff_r2_timer` in `feed_collect.py`, which runs `systemctl show` and changes nothing):
@@ -214,7 +214,7 @@ With `"main_timer_stopped": true` in the evaluator config it becomes a check. `c
 - It is unknown with `timer_state_not_reported` (a controller source without the flag, or down for another reason than a missing tick) or `unsent_unavailable` (the server source down), which `collection` counts, and waits on `source:server` or `source:controller`.
 - In a rotation window it stays pending and fires at the window's end if still true.
 
-The 90 minutes come from the archive unit's own limits. `usnm-boinc-held-archive.service` runs `held-archive.sh` with `--max-minutes 55 --gap-mins 10 --max-pause-mins 10`. The script sizes each batch for a pause of about 10 minutes and starts the timer again in the 10-minute gap after it. A batch that runs long is never cut short: before `--max-pause-mins`, a 1,000-page batch took 30 to 40 minutes (26 Nov 2026) and the measured pauses were 10 to 36 minutes (20 and 21 Nov 2026). No batch starts once the 55-minute budget cannot cover a typical batch, 10 minutes until the run has measured one, so the last batch starts by about minute 45 and one as long as the longest on record ends by minute 85. One pause therefore stays well under the hold, and so does a whole run counted as one unbroken pause. A unit with a larger budget or batch size needs the constant derived again.
+The 90 minutes come from the archive unit's own limits. `usnm-boinc-held-archive.service` runs `held-archive.sh` with `--max-minutes 55 --gap-mins 10 --max-pause-mins 30` (10 until 22 Dec 2026). The script sizes each batch for a pause of about 30 minutes and starts the timer again in the 10-minute gap after it. A batch that runs long is never cut short: before `--max-pause-mins`, a 1,000-page batch took 30 to 40 minutes (26 Nov 2026) and the measured pauses were 10 to 36 minutes (20 and 21 Nov 2026). No batch starts once the 55-minute budget cannot cover the longest batch the run has measured (10 minutes until it has measured one). With 1,000-page batches the last batch started by about minute 45, and one as long as the longest on record ended by minute 85, under the hold. Since 22 Dec 2026 a batch may hold up to 2,000 pages and is sized from the run's measured rate to pause for about 30 minutes, so the last batch should start by about minute 25 and end near minute 55. A batch is still never cut short: if the rate drops mid-batch, a 2,000-page batch at the 26 Nov 2026 pace would take about 80 minutes, and a run could then pass 90 minutes as one unbroken pause. The 90-minute margin has not been measured with the larger batch cap and needs checking against the first runs' batch times. A unit with a larger budget or batch size needs the constant derived again.
 
 The check does not tell a pause an operator made from one an archive left: stopping the timer by hand for over 90 minutes with the queue empty fires it, unless a rotation window is open. The hold is time the evaluator observed, so a reboot, a config change or a gap in evaluations starts it again.
 
@@ -224,6 +224,29 @@ To turn it on, in this order:
 2. Update the feed monitor's scripts on the controller host and on the evaluator's host.
 3. Add `--timer-state` to the controller source's `SOURCE_ARGS` and check that `controller.json` has `timer_active`.
 4. Set `"main_timer_stopped": true` in the evaluator config. That resets the durations once.
+
+#### Server root disk
+
+On 16 Dec 2026 a controller tick failed in submit because the BOINC server's root filesystem was full (#2508). No check watched its free space.
+
+With `--root-disk PATH` (use `/`), the server source adds `root_disk`: the bytes `statvfs` reports as available to an unprivileged writer on the filesystem that holds the path, and that filesystem's size (`root_disk` in `feed_collect.py`, which reads and changes nothing). The source runs on the BOINC host, so the path is a host path. A path that can't be measured is reported as `unknown` with reason `disk_unreadable` and leaves the rest of the server source intact.
+
+With `"server_root_disk": true` in the evaluator config it becomes a check:
+
+- It is healthy while at least the floor is free.
+- It fires at once, with reason `root_disk_low`, when less than the floor is free. There is no hold, because space does not come back without someone freeing it.
+- It is unknown with `disk_unreadable` or `not_reported` (a server source without the flag), which `collection` counts, and waits on `source:server` with the server source down.
+
+The floor is `server_root_disk_min_free_gb` in the evaluator config, in GB of 1024³ bytes (default 50; a whole number from 1 to 1000000). 50 GB is the free space at which the Qwen feed already holds its shipments (`--min-free-gb` in `qwen_feed.py`), so the alert and that hold start at the same level. Raise it if the alert should leave more time: the hand-off `jobs` directory had grown by about 10 GB a day before the incident (541 GB in 52 days). `collect()` passes the floor to the evaluator as `server_root_disk_limits`, and `ROOT_DISK_MIN_FREE_BYTES` in `feed_status.py` is the default.
+
+`free_gb` and `threshold_gb` ride on the check, and `feed-health.prom` carries `boinc_feed_free_gb{check="server_root_disk"}`. The check measures one filesystem. A hand-off root or archive on another mount needs its own path and is not covered.
+
+To turn it on, in this order:
+
+1. Deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`).
+2. Update the feed monitor's scripts on the server source's host and on the evaluator's host.
+3. Add `--root-disk /` to the server source's `SOURCE_ARGS` and check that `server.json` has `root_disk` with status `ok`.
+4. Set `"server_root_disk": true` in the evaluator config, with `server_root_disk_min_free_gb` if 50 is not the floor wanted. That resets the durations once.
 
 ### Outputs
 
@@ -249,6 +272,7 @@ SOURCE_ARGS="server --project [host-project-path] --window-env /etc/usnm-boinc/q
 # Optional feeder allocation check (#1462), after a server image that ships the guard:
 # append --feeder-guard /usr/local/lib/usnm-boinc/feeder-slot-guard.py to the server SOURCE_ARGS.
 PUSH_URL="http://[existing-dashboard]/api/feed-source/server"
+# Optional root filesystem check (#2508): append --root-disk / to the server SOURCE_ARGS; see "Server root disk".
 # controller: SOURCE_ARGS="controller --unit usnm-boinc-priority-controller@main.service --maintenance-unit usnm-boinc-held-archive.service --archive-runs"
 # (--unit is the live plan's own unit, #1690; a host still on the shared service names usnm-boinc-priority-controller.service.)
 # (--maintenance-unit, #835: the daily held-page archive pauses the controller; its failures fire `controller_tick` only when the controller then has no good tick for 30 minutes.)
@@ -389,14 +413,12 @@ flowchart LR
     CTRL[Priority controller<br/>claim · export · collect]
     SRV[BOINC server<br/>boinc.usnewsmap.com]
     SYNC[ocr-sync pickup<br/>hourly]
+    Q[(ocr-priority · ocr-bulk<br/>PostgreSQL · pgmq)]
+    OUT[(ocr-out<br/>local NFS)]
+    HO[(Hand-off state<br/>journals · lease)]
+    LAKE[(Curated lake<br/>local NFS)]
     REL[Release build]
     API[API and searcher]
-  end
-  subgraph AZ["Azure"]
-    HO[(boinc-handoff<br/>journals · lease)]
-    Q[(ocr-priority · ocr-bulk<br/>Storage queues)]
-    OUT[(ocr-out)]
-    LAKE[(Curated lake)]
   end
   V[Volunteers<br/>pinned worker]
   R2[(R2 · Qwen model files)]
@@ -412,7 +434,9 @@ flowchart LR
   OUT --> SYNC --> LAKE --> REL --> API
 ```
 
-The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. The hand-off state in `boinc-handoff` is moving to the BOINC host ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367); [local hand-off journals](onprem.md#local-handoff-journals)).
+The OCR queues are PostgreSQL with pgmq on a queue host of their own: `ocr-sync` sends to them as `ingest_producer`, and the controller's `claim` and `collect` steps read and delete as `boinc_claim` ([queues](../../../scripts/onprem/queue/README.md)). The Azure Storage queues are not used by anything running today.
+
+The controller pushes each claimed page's scan straight to the BOINC host, so no scan goes through Azure (#1116; [batch scheduler](batch-scheduler.md)). `collect` publishes a trusted host's result to `ocr-out` and deletes its queue message, and holds an untrusted host's result in quarantine. Since 19 November 2026 ([#1367](https://github.com/tgoodyear/usnewsmap.com/issues/1367)) `ocr-out` is a local on-prem directory shared over NFS by the BOINC host and the batch container ([local lake mounts](local-state.md#local-lake-mounts)), and the hand-off state is on the BOINC host ([local hand-off journals](onprem.md#local-handoff-journals)).
 
 ## Boundaries
 

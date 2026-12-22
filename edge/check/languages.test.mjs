@@ -8,7 +8,7 @@ import { readFileSync, readdirSync } from "node:fs";
 
 const dir = new URL("./languages/", import.meta.url);
 const files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "title", "unit"]);
+const KNOWN = new Set(["by_paper", "confusions", "dir", "drop_examples", "equivalents", "glyph_font", "glyph_ligatures", "glyphs", "guidance", "guide_skip", "includes", "insert_chars", "intro", "key_notes", "labels", "links", "marks", "min_examples", "name", "notes", "question", "rules", "serve_last", "title", "unit"]);
 // The period typefaces public/style.css bundles for letter keys, and public/app.js accepts in a key (KEY_FONTS there).
 const KEY_FONTS = ["UnifrakturMaguntia", "IM Fell English", "Noto Sans Cherokee"];
 const strings = (obj) => obj && typeof obj === "object" && !Array.isArray(obj) && Object.values(obj).every((v) => typeof v === "string" && v);
@@ -69,6 +69,11 @@ for (const file of files) {
       assert.ok(Array.isArray(cfg[key]) && cfg[key].length > 0, `${key} is a list of language codes`);
       for (const c of cfg[key]) assert.match(c, /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/, `${c} is a language code`);
       assert.ok(!cfg[key].includes(code), `${key} doesn't name the language itself`);
+    }
+    // Words served only once nothing else is open (README.md, "One entry per language"): a subset of `includes`.
+    if ("serve_last" in cfg) {
+      assert.ok(Array.isArray(cfg.serve_last) && cfg.serve_last.length > 0, "serve_last is a list of language codes");
+      for (const c of cfg.serve_last) assert.ok((cfg.includes || []).includes(c), `serve_last names ${c}, which includes names`);
     }
     if ("drop_examples" in cfg) assert.equal(typeof cfg.drop_examples, "string");
     // Build options for tools/letter_key.py: the letters of the language's letter key, and the bundled period typeface
@@ -154,4 +159,24 @@ test("the three Cherokee files caption Ꮎ in the letter key as G-shaped at the 
   assert.match(notes[0]["Ꮎ"], /G-shaped at the start of a word/);
   const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
   assert.match(app, /fontCfg\.key_notes\[g\]/, "letterLists reads key_notes for each letter");
+});
+
+test("sync compares configurations by content: key order is ignored, array order and types are not", async () => {
+  const { canonical } = await import("./sync-languages.mjs");
+  assert.equal(canonical({ a: { y: 1, x: 2 } }), canonical({ a: { x: 2, y: 1 } }));
+  assert.notEqual(canonical({ a: ["x", "y"] }), canonical({ a: ["y", "x"] }), "a reordered list is a change");
+  assert.notEqual(canonical({ n: 1 }), canonical({ n: "1" }));
+  assert.notEqual(canonical({ n: null }), canonical({}), "an explicit null is not an absent field");
+  assert.notEqual(canonical([]), canonical({}));
+  assert.notEqual(canonical({ k: 'a","b' }), canonical({ k: "a", b: "" }), "quotes in a value cannot forge another key");
+});
+
+test("sync's desired configuration copes with a site that has no examples or no row yet", async () => {
+  const { desired, sent, umbrella } = await import("./sync-languages.mjs");
+  const repo = { intro: "i", name: "N", title: "T", min_examples: 3 };
+  assert.deepEqual(desired(repo, null), { intro: "i", name: "N", title: "T" });
+  assert.deepEqual(desired(repo, { intro: "old" }), { intro: "i", name: "N", title: "T" }, "no examples on the site, none invented");
+  assert.deepEqual(desired(repo, { examples: {} }).examples, {}, "an empty set of examples is still kept");
+  assert.ok(!("examples" in sent({ examples: { a: [] }, name: "N" })));
+  assert.equal(umbrella({ includes: "en-read" }), false, "includes must be a list");
 });

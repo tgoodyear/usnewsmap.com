@@ -1,6 +1,5 @@
 import importlib.util
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -38,19 +37,56 @@ class Shards(unittest.TestCase):
         self.assertEqual(len(set(heavy)), 3)
         self.assertEqual(runner.shard_files(list(reversed(files)), 0, 3), shards[0])
 
+    def test_untracked_files_left_by_the_run_fail_it_and_are_listed(self):
+        import contextlib
+        import io
+        for before, after, status, listed in [
+            ({"old.txt"}, {"old.txt"}, 0, False),
+            ({"old.txt"}, {"old.txt", ".qwen-x/"}, 1, True),
+            (None, {".qwen-x/"}, 0, False),
+            ({"old.txt"}, None, 0, False),
+        ]:
+            with self.subTest(before=before, after=after), \
+                    patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \
+                    patch.object(runner, "run_module", return_value=(0, "Ran 1 test in 0.1s\nOK\n", False)), \
+                    patch.object(runner, "untracked", side_effect=[before, after]):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(runner.main([]), status)
+                self.assertEqual(".qwen-x/" in out.getvalue(), listed)
+
+    def test_untracked_reads_git_and_tolerates_a_checkout_that_is_not_a_repository(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+            with patch.dict(os.environ, env):
+                self.assertIsNone(runner.untracked(root))
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                (root / "tracked.txt").write_text("x")
+                subprocess.run(["git", "add", "tracked.txt"], cwd=root, check=True)
+                (root / "new dir").mkdir()
+                (root / "new dir" / "f.txt").write_text("x")
+                (root / "plain.txt").write_text("x")
+                self.assertEqual(runner.untracked(root), {"new dir/f.txt", "plain.txt"})
+                # A file added inside a directory that was already untracked is a new path too.
+                before = runner.untracked(root)
+                (root / "new dir" / "g.txt").write_text("x")
+                self.assertEqual(runner.untracked(root) - before, {"new dir/g.txt"})
+
     def test_module_failure_and_zero_collection_still_fail(self):
         for code, output in [(1, "Ran 2 tests in 0.1s\nFAILED\n"), (0, "Ran 0 tests in 0.0s\nOK\n")]:
             with self.subTest(code=code, output=output), \
                     patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \
-                    patch.object(runner.subprocess, "run",
-                                 return_value=subprocess.CompletedProcess([], code, output)):
+                    patch.object(runner, "run_module", return_value=(code, output, False)):
                 self.assertEqual(runner.main([]), 1)
 
     def test_timings_are_written_for_failed_modules(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \
-                patch.object(runner.subprocess, "run",
-                             return_value=subprocess.CompletedProcess([], 1, "Ran 1 test in 0.1s\nFAILED\n")):
+                patch.object(runner, "run_module",
+                             return_value=(1, "Ran 1 test in 0.1s\nFAILED\n", False)):
             import json
             path = Path(directory) / "timings.json"
             self.assertEqual(runner.main(["--timings", str(path)]), 1)
@@ -61,11 +97,53 @@ class Shards(unittest.TestCase):
         for count, status in [(4, 0), (0, 1)]:
             with self.subTest(count=count), tempfile.TemporaryDirectory() as directory, \
                     patch.object(runner, "selected", return_value=([("scripts/test_x.py", None)], [])), \
-                    patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess(
-                        [], 0, f"Ran 2 tests in 0.1s\nOK\nRan {count} tests in 0.2s\nOK\n")):
+                    patch.object(runner, "run_module", return_value=(
+                        0, f"Ran 2 tests in 0.1s\nOK\nRan {count} tests in 0.2s\nOK\n", False)):
                 path = Path(directory) / "timings.json"
                 self.assertEqual(runner.main(["--timings", str(path)]), status)
                 self.assertEqual(json.loads(path.read_text())[0]["tests"], count)
+
+    def test_a_test_file_that_hangs_is_killed_and_fails_even_when_a_child_keeps_its_output_open(self):
+        import contextlib
+        import io
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_hang.py").write_text(
+                "import subprocess, sys, time, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_orphan_then_wait(self):\n"
+                "        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                "                         start_new_session=True)\n"
+                "        time.sleep(300)\n")
+            started = time.monotonic()
+            output = io.StringIO()
+            with patch.object(runner, "ROOT", root), \
+                    patch.object(runner, "selected", return_value=([("test_hang.py", None)], [])), \
+                    contextlib.redirect_stdout(output):
+                status = runner.main(["--module-timeout-seconds", "2"])
+            self.assertEqual(status, 1)
+            self.assertLess(time.monotonic() - started, 20)
+            self.assertIn("TIMED OUT: test_hang.py", output.getvalue())
+            self.assertIn("FAILED: test_hang.py (timed out)", output.getvalue())
+
+    def test_a_finished_file_is_not_held_up_by_an_orphan_that_inherited_its_output(self):
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_orphan.py").write_text(
+                "import subprocess, sys, unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_leaves_an_orphan(self):\n"
+                "        subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'],\n"
+                "                         start_new_session=True)\n")
+            started = time.monotonic()
+            with patch.object(runner, "ROOT", root):
+                code, output, timed_out = runner.run_module("test_orphan.py", 60)
+            self.assertEqual((code, timed_out), (0, False))
+            self.assertIn("Ran 1 test", output)
+            self.assertLess(time.monotonic() - started, 10)
 
 
 class RustTimings(unittest.TestCase):
@@ -81,3 +159,10 @@ class RustTimings(unittest.TestCase):
             (2.5, "FAILED", "tests/b.rs (target/b)"),
             (1.2, "ok", "tests/a.rs (target/a)"), (0.0, "ok", "crate_a"),
         ])
+
+    def test_nextest_junit_sums_each_binary_and_flags_failures(self):
+        report = """<testsuites>
+          <testsuite name="a::lib"><testcase name="x" time="1.5"/><testcase name="y" time="0.5"/></testsuite>
+          <testsuite name="b::api"><testcase name="z" time="0.25"><failure message="boom"/></testcase></testsuite>
+        </testsuites>"""
+        self.assertEqual(rust.junit_timings(report), [(2.0, "ok", "a::lib"), (0.25, "FAILED", "b::api")])

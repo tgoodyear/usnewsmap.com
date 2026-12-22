@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
         subprocess.run(
             [os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
              "-I", str(Path(__file__).parent), "-x", "c++", "-", "-o", str(cls.binary)],
-            input=source, text=True, check=True,
+            input=source, text=True, check=True, cwd=tempfile.gettempdir(),
         )
 
     @classmethod

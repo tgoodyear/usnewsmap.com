@@ -17,9 +17,9 @@ export default defineConfig({
     { enforce: "pre", ...mdx() },
     react(),
     {
-      name: "ocr-credit-catalog",
+      name: "toml-catalogs",
       transform(text, id) {
-        if (!id.endsWith("/ocr/engines/engines.toml")) return;
+        if (!/\/(ocr\/engines\/engines|catalog\/sources)\.toml$/.test(id)) return;
         return { code: `export default ${JSON.stringify(parse(text))}`, map: null };
       },
     },
@@ -72,5 +72,13 @@ export default defineConfig({
     include: ["src/**/*.test.{ts,tsx}"],
     // The status page writes times in the visitor's zone; tests pin one.
     env: { TZ: "America/New_York" },
+    // Only used by `npm run coverage`; no thresholds, and CI does not run it.
+    coverage: {
+      provider: "v8",
+      include: ["src/**/*.{ts,tsx}"],
+      exclude: ["src/**/*.test.{ts,tsx}", "src/**/*.d.ts"],
+      reporter: ["text-summary", "json-summary"],
+      reportsDirectory: "coverage",
+    },
   },
 });

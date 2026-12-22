@@ -58,6 +58,7 @@ use crate::page_language::{self as page_lang, Moves};
 use crate::progress::{self, Progress};
 use crate::sink::{Decades, IndexSink, MainLayout, SinkStats};
 use crate::source::hex;
+use crate::sources::{Tally, SOURCES};
 use crate::state::{
     Curated, IndexRun, JaLatin, JaLatinPage, LanguageBaselines, LanguageSet, RunBatch, RunStatus,
     State, Step, TitleDates, DUPLICATES_FILE, JA_LATIN_FILE, LANGUAGE_BASELINES_FILE,
@@ -712,6 +713,11 @@ impl Release {
         if scope.is_empty() && !nothing_new {
             tracing::info!("no curated batches; nothing to release");
             return Ok(None);
+        }
+        // Every batch is from a source we have on record (04 §4.13), checked
+        // before anything is indexed. The fixture batches are from none.
+        if !self.synthetic {
+            SOURCES.check(version_batches.iter().map(|b| b.batch.as_str()))?;
         }
         // The Congress pages (#229): listed once, from their counts.
         let congress_plan = self
@@ -2516,8 +2522,40 @@ impl Release {
         let mut by_language: BTreeMap<Vec<String>, BTreeMap<String, BTreeMap<u32, u32>>> =
             BTreeMap::new();
         let (mut first, mut last) = (u32::MAX, u32::MIN);
+        // And by the source of the copy kept (04 §4.13).
+        let mut sources = Tally::default();
+        // A page whose document is our Latin text (#203) keeps the batch of
+        // that document when another batch's copy without text is the one
+        // counted: it counts for the document's source.
+        let mut ours_elsewhere: HashMap<(&str, String, u32), u32> = HashMap::new();
+        for (id, p) in &latin.version.pages {
+            let Some(copies) = latin.curated_keys.get(id).filter(|c| !c.with_text) else {
+                continue;
+            };
+            let key =
+                usnm_core::ids::PageKey::from_doc_id(id).context("a page of our Latin text")?;
+            let counted = dedup
+                .kept_batch(&key)
+                .or(copies.without_text.first().map(String::as_str));
+            if let Some(counted) = counted.filter(|b| *b != p.batch) {
+                let day = day_number(key.date);
+                sources.pages(&p.batch, &key.lccn, day, 1);
+                *ours_elsewhere.entry((counted, key.lccn, day)).or_default() += 1;
+            }
+        }
         for b in batches {
+            sources.batch(&b.batch);
             for (lccn, days) in dedup::load_counts(self.curated.as_ref(), b).await? {
+                for (&day, &pages) in &days {
+                    let ours = ours_elsewhere
+                        .get(&(b.batch.as_str(), lccn.clone(), day))
+                        .copied()
+                        .unwrap_or(0);
+                    let kept = pages
+                        .checked_sub(dedup.excess_in(&b.batch, &lccn, day) + ours)
+                        .context("more duplicated pages than the batch has")?;
+                    sources.pages(&b.batch, &lccn, day, kept);
+                }
                 let title = catalog
                     .title(&lccn)
                     .with_context(|| format!("title `{lccn}` is missing from the catalog"))?;
@@ -2587,6 +2625,11 @@ impl Release {
                 .or_default() += 1;
             *title_pages.entry(p.key.lccn.clone()).or_default() += 1;
             title_days.add(&p.key.lccn, day);
+            // A document of our Latin text stays when the overlay has a newer
+            // reading, which can be of another batch's scan.
+            let kept = latin.version.pages.get(&p.key.doc_id());
+            let batch = kept.map_or(&p.batch, |k| &k.batch);
+            sources.pages(batch, &p.key.lccn, day, 1);
             if let Some(set) = language_set(title) {
                 *by_language
                     .entry(set)
@@ -2783,6 +2826,10 @@ impl Release {
                 })).collect::<Vec<_>>(),
             },
         });
+        let sources = sources.counts();
+        if !sources.is_empty() {
+            manifest["built_from"]["sources"] = serde_json::to_value(&sources)?;
+        }
         if !layout.is_empty() {
             manifest["indexes"] = serde_json::to_value(layout)?;
         }
@@ -3280,6 +3327,41 @@ mod tests {
                 "sn2": {"first": "1890-05-01", "last": "1890-05-01"},
             })
         );
+    }
+
+    #[test]
+    fn decades_are_counted_for_the_documents_that_have_one() {
+        let mut by = finish::DecadeDocs::new();
+        count_decades(
+            &mut by,
+            &[
+                json!({"decade": 1890}),
+                json!({"decade": 1890}),
+                json!({"decade": 1900}),
+                // No decade, a decade that is not a number, and one too large for a u16.
+                json!({"doc_id": "x"}),
+                json!({"decade": "1890"}),
+                json!({"decade": -10}),
+                json!({"decade": 70_000}),
+            ],
+        );
+        assert_eq!(by, finish::DecadeDocs::from([(1890, 2), (1900, 1)]));
+        // Counts add to what is there.
+        count_decades(&mut by, &[json!({"decade": 1900})]);
+        assert_eq!(by[&1900], 2);
+    }
+
+    #[test]
+    fn language_baselines_keep_each_sets_places_with_days_in_order() {
+        let by: page_lang::BySet = BTreeMap::from([(
+            vec!["eng".to_owned(), "ger".to_owned()],
+            BTreeMap::from([("P1".to_owned(), BTreeMap::from([(70_001, 3), (70_000, 5)]))]),
+        )]);
+        let b = language_baselines(by);
+        assert_eq!(b.sets.len(), 1);
+        assert_eq!(b.sets[0].languages, ["eng", "ger"]);
+        assert_eq!(b.sets[0].baselines["P1"], [(70_000, 5), (70_001, 3)]);
+        assert!(language_baselines(BTreeMap::new()).sets.is_empty());
     }
 
     /// A sink that never answers, like a writer that stopped taking pages.

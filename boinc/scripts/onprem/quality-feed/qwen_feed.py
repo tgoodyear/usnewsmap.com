@@ -9,6 +9,7 @@ import argparse
 import fcntl
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -522,8 +523,10 @@ def ship_main():
     ap.add_argument("--qwen-subsets", action="store_true")
     ap.add_argument("--campaign", required=True)
     ap.add_argument("--outbox", type=Path, default=Path("/var/lib/usnm-quality-feed/outbox"))
-    ap.add_argument("--server-host", default="pve.tjg.fyi")
-    ap.add_argument("--server-ct", type=int, default=230)
+    ap.add_argument("--server-host", default=os.environ.get("SERVER_HOST") or None,
+                    help="ssh host of the BOINC server container (else SERVER_HOST)")
+    ap.add_argument("--server-ct", type=int, default=os.environ.get("SERVER_CT") or None,
+                    help="the BOINC server container's id (else SERVER_CT)")
     ap.add_argument("--engine-image", required=True)
     ap.add_argument("--qwen-engine-plan", required=True)
     ap.add_argument("--qwen-models", required=True)
@@ -545,6 +548,10 @@ def ship_main():
     ap.add_argument("--step-window-minutes", type=int, default=0)
     ap.add_argument("--what-if", action="store_true")
     a = ap.parse_args()
+    if not a.server_host:
+        ap.error("the BOINC server's host is not set: pass --server-host or set SERVER_HOST")
+    if a.server_ct is None:
+        ap.error("the BOINC server container's id is not set: pass --server-ct or set SERVER_CT")
     if (any(not re.fullmatch(shipment.NAME, name) for name in
             (a.campaign, a.qwen_root or a.campaign, a.qwen_yiddish_root or a.campaign))
             or not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", a.server_host)
@@ -620,7 +627,7 @@ def _tick(a):
     producer_free = shutil.disk_usage(a.outbox).free
     # The server's thin pool and share keep --min-free-gb; the producer's outbox has its own floor
     # (--min-producer-free-gb, the same by default). The outbox only holds chunks in transit, and
-    # on a small disk (CT 215's is 24 GB) the server's 50 GB floor held every tick back (#2159).
+    # on a small disk (the batch container's is 24 GB) the server's 50 GB floor held every tick back (#2159).
     producer_floor = getattr(a, "min_producer_free_gb", None) or a.min_free_gb
     server_free = min(pool_free, inv["free_bytes"])
     phase("inventory", fresh_pairs=inv["fresh_pairs"], unresolved_native=inv["unresolved_native"])
@@ -820,7 +827,8 @@ def main():
     ap.add_argument("--prep-ct", type=ctid_arg, default=default_ctid(),
                     help="batch container id, or 'local' when running inside it")
     ap.add_argument("--server-host", required=True)
-    ap.add_argument("--server-ct", type=int, default=230)
+    ap.add_argument("--server-ct", type=int, default=os.environ.get("SERVER_CT") or None,
+                    help="the BOINC server container's id (else SERVER_CT)")
     ap.add_argument("--archive-host", required=True)
     ap.add_argument("--archives", default="/tank/locbulk/ocr")
     ap.add_argument("--alto-export", default="/tank/locstats/qwen-alto")
@@ -891,6 +899,8 @@ def main():
         ap.error("--reread-half is a full-resolution re-read: it needs --full-res")
     if a.prep_ct is None:
         ap.error("set CTID or pass --prep-ct")
+    if a.server_ct is None:
+        ap.error("the BOINC server container's id is not set: pass --server-ct or set SERVER_CT")
     if a.write_half_res_pages:
         write_half_res_pages(a, a.write_half_res_pages)
         return

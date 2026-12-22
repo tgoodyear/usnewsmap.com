@@ -422,6 +422,42 @@ class DurationTest(unittest.TestCase):
                              ("unknown", reason))
             self.assertNotEqual(checks["collection"]["state"], "healthy")
 
+    def test_server_root_disk_is_opt_in_and_fires_under_the_free_space_floor(self):
+        # #2508: the root filesystem filled and a tick failed in submit with nothing firing first.
+        self.assertNotIn("server_root_disk", self.tick(0))
+        self.state = {}
+        gb = 1024**3
+        disk = self.facts["server_root_disk"] = {"status": "ok", "reason": "measured",
+                                                 "free_bytes": 50 * gb, "total_bytes": 900 * gb}
+        checks = self.tick(0)
+        self.assertEqual((checks["server_root_disk"]["state"], checks["server_root_disk"]["free_gb"],
+                          checks["server_root_disk"]["threshold_gb"]), ("healthy", 50.0, 50.0))
+        self.assertNotIn("reason", {k: v for k, v in checks["server_root_disk"].items() if v is not None})
+        disk["free_bytes"] = 50 * gb - 1
+        checks = self.tick(60)
+        self.assertEqual((checks["server_root_disk"]["state"], checks["server_root_disk"]["reason"]),
+                         ("firing", "root_disk_low"))
+        self.assertIn('boinc_feed_free_gb{check="server_root_disk"} 50.0', F.metrics(self.document))
+        disk["free_bytes"] = 0
+        self.assertEqual(self.tick(120)["server_root_disk"]["state"], "firing")
+        disk["free_bytes"] = 51 * gb
+        self.assertEqual(self.tick(180)["server_root_disk"]["state"], "healthy")
+        # The floor is a setting: collect() passes it in bytes.
+        self.facts["server_root_disk_limits"] = {"min_free_bytes": 100 * gb}
+        checks = self.tick(240)
+        self.assertEqual((checks["server_root_disk"]["state"], checks["server_root_disk"]["threshold_gb"]),
+                         ("firing", 100.0))
+        for reason in ("disk_unreadable", "not_reported"):
+            self.facts["server_root_disk"] = {"status": "unknown", "reason": reason,
+                                              "free_bytes": None, "total_bytes": None}
+            checks = self.tick(300)
+            self.assertEqual((checks["server_root_disk"]["state"], checks["server_root_disk"]["reason"]),
+                             ("unknown", reason))
+            self.assertNotEqual(checks["collection"]["state"], "healthy")
+        self.facts.setdefault("sources", {})["server"] = {"state": "error", "reason": "unreadable"}
+        self.facts["server_root_disk"]["reason"] = "server_unavailable"
+        self.assertEqual(self.tick(360)["server_root_disk"]["cause"], "source:server")
+
     def test_a_handoff_r2_copy_that_is_not_configured_is_healthy_and_quiet(self):
         self.facts["handoff_r2_copy"] = {"status": "off", "reason": "timer_not_installed", "finished_at": None}
         for at in (0, F.HANDOFF_R2_MAX_AGE_S * 2, F.HANDOFF_R2_MAX_AGE_S * 4):

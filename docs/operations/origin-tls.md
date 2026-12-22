@@ -16,7 +16,36 @@ Run from the repository root as the authorized operator, signed in with `az
 login`. Requires `python3`, `certbot`, `openssl` and `dig`. Certbot's manual hooks
 use only Python's standard library; no Cloudflare plugin or token file is needed.
 
+Neither script has a built-in Key Vault name. Each takes the production vault from
+`--vault` or the environment variable `USNM_TLS_VAULT`, and the bootstrap also takes the
+operator's vault (the one holding the IP-restricted Cloudflare token) from `--operator-vault`
+or `USNM_OPERATOR_VAULT`. A run with a missing name exits at once with an error naming the
+flag and the variable. A flag is copied into the environment, so certbot's `auth` and
+`cleanup` hook processes see it too. A name must follow Azure's vault-name syntax (3 to 24
+letters, digits and hyphens, starting with a letter, no two hyphens in a row); anything else,
+and an explicitly empty flag, is rejected. The workflow reads `USNM_TLS_VAULT` from the
+repository variable of the same name.
+
+The BOINC server's host reads the BOINC LAN certificate with
+`boinc/scripts/onprem/lan-tls/lan-tls-sync.sh`, which has no built-in vault name either. It
+takes the name from `--vault` or `USNM_TLS_VAULT`, checks it against the same syntax before
+any request, and rejects an empty `--vault` instead of falling back. Its unit reads
+`USNM_TLS_VAULT` from `/etc/usnm-boinc/lan-tls.env`, which `lan-tls-setup.sh` writes from its
+own `--vault` or `USNM_TLS_VAULT` (an existing file is kept when neither is given; with no
+name at all, setup stops). That value must name the same vault as the repository variable.
+Changing the variable alone leaves the host reading the old vault, and renewal still succeeds
+while the served certificate expires, so rerun the setup with the new name in the same
+rollout.
+
+If the vault already exists, the bootstrap changes its network rules and policy exemption only
+when it carries the tags this bootstrap sets (`purpose=production-origin-dns01`,
+`managed-by=origin_tls_bootstrap.py`). Otherwise it stops with an error. Pass
+`--adopt-existing-vault` only for a vault that is the dedicated TLS vault but lacks the tags; the
+bootstrap then adds them and keeps its other tags.
+Rotating the DNS token (`--rotate-dns-token`) always needs the operator vault.
+
 ```sh
+export USNM_TLS_VAULT=<production vault> USNM_OPERATOR_VAULT=<operator vault>
 python3 scripts/azure/origin_tls_bootstrap.py
 python3 scripts/azure/origin_tls.py renew --staging --no-bind
 python3 scripts/azure/origin_tls.py renew --no-bind
@@ -76,7 +105,7 @@ Do not delete the previous managed certificates until cutover is validated.
 `origin_tls.py --target boinc-lan` issues a separate certificate for `boinc.usnewsmap.com`
 over the same DNS-01 path, with its own ACME state (`usnm-prod-boinc-lan-acme-state`). It never
 touches Azure ingress: it writes the private key and full chain only to the deploy secret
-`usnm-prod-boinc-lan-tls`, which CT230's Arc identity can read (Secrets User on that secret
+`usnm-prod-boinc-lan-tls`, which the BOINC server container's Arc identity can read (Secrets User on that secret
 alone). The weekly workflow renews it after the origin certificate. Grants:
 `origin_tls_bootstrap.py --boinc-lan`. The host side is in [boinc-onprem.md](../boinc/server/onprem.md#lan-access-1357).
 

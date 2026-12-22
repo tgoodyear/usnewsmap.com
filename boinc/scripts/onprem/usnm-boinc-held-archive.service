@@ -13,10 +13,14 @@ Environment=USNM_SETTINGS_HOME=/root/.config/usnewsmap
 # run so no plan's tick takes the controller's lease meanwhile (#1766, #1690).
 Environment=USNM_HELD_ARCHIVE_TICK_LOCK=/run/usnm-boinc-controller-tick.lock
 # The main plan's cadence since 24 Nov 2026 (#2131, #2156): an hourly run inside a 55-minute
-# budget, a controller tick between batches, and each batch sized to a 10-minute pause. It was
+# budget, a controller tick between batches. Each batch was sized to a 10-minute pause until
+# 22 Dec 2026; it is now sized to a 30-minute pause, up to 2,000 pages. A 10-minute pause
+# archived about 1,000 pages an hour, about what the fleet returns, so the journals stayed at
+# the controller's soft cap and refill stopped (22 Dec 2026). A 30-minute pause leaves room for
+# one batch an hour, about 1,700 pages at the measured rate of about one page a second. It was
 # a drop-in on the controller host until this file caught up; a drop-in that sets ExecStart
 # still wins over this line.
-ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --skip-if-busy --pages 1000 --max-batches 10 --gap-mins 10 --max-pause-mins 10 --max-minutes 55 --lock-wait-mins 30
+ExecStart=/usr/bin/bash /opt/usnm/boinc/scripts/onprem/held-archive.sh --skip-if-busy --pages 2000 --max-batches 10 --gap-mins 10 --max-pause-mins 30 --max-minutes 55 --lock-wait-mins 30
 # The budget stops new batches, never one under way, and a run may first wait 30 minutes for
 # another archive's locks, so the limit stays well above the hour. On a stop or a
 # timeout only the script gets SIGTERM: it interrupts the archive tool, waits for it to release

@@ -120,17 +120,31 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      # The self-hosted runners keep their target directory between jobs. Remove the last job's
+      # test reports first, so "Test binary timings" can only show this job's.
+      - name: Remove earlier test reports
+        run: rm -rf "${CARGO_TARGET_DIR:-target}/nextest" target/nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Workspace tests
-        shell: bash
-        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"
-      - name: Test binary timings
-        if: always()
+      # cargo-nextest runs each test in its own process, many at once, where `cargo test` runs one
+      # test binary after another (settings: .config/nextest.toml). A pinned release binary, as
+      # for Bicep: no sudo, no compile, no marketplace action.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.154
+          NEXTEST_SHA256: 4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
         run: |
-          if [ -f "$RUNNER_TEMP/rust-tests.log" ]; then
-            python3 scripts/ci/rust-test-times.py --log "$RUNNER_TEMP/rust-tests.log" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tgz" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tgz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
+      - name: Workspace tests
+        run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run doctests.
+      - name: Workspace doctests
+        run: cargo test --doc --workspace --locked
       # The stored ALTO profile (13 §13.8.2): the writer's golden pages
       # against LoC's ALTO 3.1 schema.
       - name: Stored ALTO against alto-3-1.xsd
@@ -147,7 +161,25 @@ jobs:
       # The damage metric and its word lists are behind a feature nothing in
       # the workspace turns on yet (12 §12.5 Step 4).
       - run: cargo clippy -p usnm-core --all-targets --features damage --locked -- -D warnings
-      - run: cargo test -p usnm-core --features damage --locked
+      - run: cargo nextest run -p usnm-core --features damage --locked --profile ci-damage
+      - run: cargo test --doc -p usnm-core --features damage --locked
+      # nextest writes its reports under the target directory, as nextest/<profile>/junit.xml.
+      - name: Test binary timings
+        if: always()
+        run: |
+          reports=()
+          for report in ci ci-damage; do
+            for dir in "${CARGO_TARGET_DIR:-target}" target; do
+              path="$dir/nextest/$report/junit.xml"
+              if [ -f "$path" ]; then
+                reports+=(--junit "$path")
+                break
+              fi
+            done
+          done
+          if [ "${#reports[@]}" -gt 0 ]; then
+            python3 scripts/ci/rust-test-times.py "${reports[@]}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # The OCR work queues in PostgreSQL + pgmq (#967): usnm-store's PgmqQueue against a real
   # database set up like the queue container (TLS 1.3, client certificates, setup.sql, the
@@ -157,6 +189,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.queue == 'true'
     # GitHub-hosted: Docker: the PostgreSQL + pgmq fixture is a container (scripts/onprem/queue/ci-fixture.sh).
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,6 +230,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
     # GitHub-hosted: Docker: the MySQL service container.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     services:
       mysql:
@@ -272,6 +306,11 @@ jobs:
         run: python3 -m unittest -v boinc/images/server/test_batch_inventory.py
         env:
           USNM_WORK_VOLUME_MYSQL_PORT: '3307'
+      - name: The single-page time limit step's tests pass
+        working-directory: .
+        run: python3 -m unittest -v boinc/images/server/test_single_page_timeouts.py
+        env:
+          USNM_WORK_VOLUME_MYSQL_PORT: '3307'
       - name: The host-eligibility step's tests pass
         working-directory: .
         run: python3 -m unittest -v boinc/images/server/test_host_eligibility.py
@@ -329,6 +368,7 @@ jobs:
     name: boinc pages (php lint)
     needs: changes
     if: needs.changes.outputs.boinc_pages == 'true'
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,6 +376,7 @@ jobs:
           persist-credentials: false
       - run: find boinc/project/html -name '*.php' -print0 | xargs -0 -n1 php -l
       - run: python3 -m unittest -v boinc/images/server/test_work_summary.py
+      - run: python3 -m unittest -v boinc/images/server/test_pipeline_summary.py
 
   boinc-db-tls:
     name: BOINC actual database TLS (private disposable fixture)
@@ -409,12 +450,13 @@ jobs:
           path: target/boinc-node-client.tar.gz
 
   # The BOINC server image and the bridge job image (boinc/images). Built, smoke-tested
-  # and not pushed: where they are published is the maintainer's step (docs/images.md).
+  # and not pushed: where they are published is the maintainer's step (docs/boinc/apps/images.md).
   contrib-images:
     name: contrib-compute (server and bridge images)
     needs: changes
     if: needs.changes.outputs.contrib == 'true'
     # GitHub-hosted: Docker: BuildKit image builds.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -483,6 +525,7 @@ jobs:
     name: page language samples
     needs: changes
     if: needs.changes.outputs.page_language == 'true'
+    timeout-minutes: 30
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-rust"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -500,6 +543,7 @@ jobs:
     name: edge (fallback worker tests)
     needs: changes
     if: needs.changes.outputs.edge == 'true'
+    timeout-minutes: 15
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -583,7 +627,17 @@ jobs:
         run: scripts/ci/install-quickwit.sh
       - name: Load fixtures, serve them from a read-only searcher
         if: matrix.suite == 'parity'
-        run: echo "QUICKWIT_URL=$(scripts/dev/quickwit-fixtures.sh --workdir "$RUNNER_TEMP/qw")" >> "$GITHUB_ENV"
+        # The assignment is its own command so that a failed script fails the
+        # step: inside `echo "...$(...)"` its exit status is lost, and the
+        # parity tests skip without a URL.
+        # A free port, not 7280: runners that share a network namespace
+        # would otherwise fail each other's run or answer its requests (#2375).
+        env:
+          QUICKWIT_PORT: auto
+        run: |
+          url=$(scripts/dev/quickwit-fixtures.sh --workdir "$RUNNER_TEMP/qw")
+          [ -n "$url" ]
+          echo "QUICKWIT_URL=$url" >> "$GITHUB_ENV"
       - name: Search parity
         if: matrix.suite == 'parity'
         shell: bash
@@ -626,6 +680,7 @@ jobs:
     name: quickwit (parity, ingest release)
     needs: [changes, quickwit-tests]
     if: always() && needs.changes.outputs.quickwit == 'true'
+    timeout-minutes: 30
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: All selected isolated suites must pass
@@ -637,6 +692,7 @@ jobs:
     name: fixtures are reproducible
     needs: changes
     if: needs.changes.outputs.fixtures == 'true'
+    timeout-minutes: 30
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -649,6 +705,7 @@ jobs:
     name: ops data (version snapshots, index history)
     needs: changes
     if: needs.changes.outputs.ops == 'true'
+    timeout-minutes: 15
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -673,6 +730,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.image == 'true'
     # GitHub-hosted: Docker: BuildKit image builds and container smoke tests.
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -742,6 +800,7 @@ jobs:
     name: container image builds
     needs: [changes, image-tests]
     if: always() && needs.changes.outputs.image == 'true'
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: All image builds and smoke tests must pass
@@ -756,6 +815,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ocr_worker == 'true' || needs.changes.outputs.ocr_dash == 'true'
     # GitHub-hosted: Docker: the job runs in an AlmaLinux 9 container.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     env:
       # A pull request that changes only the dashboard builds only the
@@ -775,7 +835,7 @@ jobs:
           cache-key: el9
       # --version prints the commit (USNM_GIT_SHA at build time).
       # The LAN dashboard (usnm-ocrdash, 12 §12.2.5) ships in the same
-      # release; its container on pve-big is Debian 12 (glibc 2.36).
+      # release; its container on the storage host is Debian 12 (glibc 2.36).
       - name: Build
         run: |
           packages=(-p usnm-ocr-dash)
@@ -820,6 +880,7 @@ jobs:
       needs.changes.outputs.ocr_worker == 'true'
       || (needs.changes.outputs.ocr_dash == 'true' && github.event_name != 'pull_request')
     # GitHub-hosted: Docker and podman: runs the worker on AlmaLinux 10 and builds the Tesseract image.
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -901,6 +962,7 @@ jobs:
       always() && needs.changes.result == 'success'
       && !(needs.changes.outputs.contrib == 'false' && needs.changes.outputs.boinc_pages == 'false'
       && needs.changes.outputs.ocr_worker == 'false' && needs.changes.outputs.ocr_dash == 'false')
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Every applicable worker and BOINC check must pass
@@ -961,6 +1023,7 @@ jobs:
       && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
       && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     # GitHub-hosted: Publishes a release with write and attestation tokens, so it stays off-prem.
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1012,6 +1075,7 @@ jobs:
   # Docker Hub base images are pulled from their GHCR copies (scripts/ci/base-images.sh).
   private-addresses:
     name: no private addresses
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1037,8 +1101,6 @@ jobs:
   # them, as before. Their check jobs run with the read-only token of the called workflow's top-level
   # `permissions`; the `packages: write` below is only the ceiling GitHub requires for the called
   # file's dispatch-only publish jobs, which never run from here.
-  # boinc-surya.yml is not called: the app is retired, and since 7 December 2026 its image builds
-  # only on a manual dispatch of that workflow (docs/boinc/apps/surya.md, "Retirement").
   boinc-worker:
     name: boinc-worker
     needs: changes
@@ -1129,19 +1191,11 @@ jobs:
         run: scripts/ci/no-shared-keys.sh
       - name: Scripts and CLIs take named arguments, not positional ones (#277)
         run: scripts/ci/no-positional-args.py
-      # The Surya image's pins live in boinc/apps/surya/engine.lock and the NDLOCR-Lite commit in its
-      # models.lock; this checks the places that can't read them (the Containerfiles, the adapter's
-      # COMMIT, the engine catalog). Its unit test runs with the others below.
+      # The NDLOCR-Lite commit is pinned in its models.lock; this checks the places that can't read
+      # it (the Containerfiles, the adapter's COMMIT, the engine catalog). Its unit test runs with the others below.
       - name: Engine pins written in more than one place agree
         if: needs.changes.outputs.infra == 'true'
         run: scripts/ci/check-engine-pins.py
-      - name: Qwen transactions retain frozen inputs and the real host bridge lock
-        if: needs.changes.outputs.infra == 'true'
-        run: |
-          command -v flock
-          mkdir -p "$PWD/target/qwen-test-scratch"
-          TMPDIR="$PWD/target/qwen-test-scratch" PYTHONDONTWRITEBYTECODE=1 \
-            python3 -m unittest -v boinc/scripts/onprem/quality-feed/test_qwen_feed.py
       - name: The OCR gold set's tests pass (#296)
         if: needs.changes.outputs.ocr_gold == 'true'
         run: |
@@ -1150,6 +1204,8 @@ jobs:
           python3 -m unittest -v scripts/ocr-survey/test_cherokee_testset.py
           python3 -m unittest -v scripts/ocr-survey/test_loc_column.py
           python3 -m unittest -v scripts/ocr-survey/chr_ghn_layout/test_ghn_boxes.py
+          python3 -m unittest -v scripts/ocr-survey/retrieval/test_name_recall.py
+          python3 -m unittest -v scripts/ocr-survey/ensemble/test_vote.py
           python3 -m unittest discover -s scripts/ocr-survey -p test_transcription.py -v
       - name: The layout study code's tests pass (#2107, #2122)
         if: needs.changes.outputs.ocr_gold == 'true'
@@ -1195,6 +1251,9 @@ jobs:
             boinc/scripts/onprem/feed-monitor/*.sh scripts/ci/feed-monitor-release.sh \
             boinc/scripts/onprem/controller/*.sh
           sudo python3 -m unittest -v boinc/scripts/onprem/test_lan_tls_sync.py
+      - name: The CI scripts pass shellcheck
+        if: needs.changes.outputs.infra == 'true'
+        run: shellcheck -x -S warning scripts/ci/*.sh scripts/ci/ocr-engine-contract/contract-test-adapter.sh
       # Every setting infra/main.bicepparam reads is in the schema, and the
       # committed files hold only known public ones, typed and sorted (#295).
       - name: Each environment's committed settings match infra/env/schema.json
@@ -1267,6 +1326,10 @@ jobs:
         run: python -m pip install -r scripts/pictures/requirements.txt
       - name: Install pinned Bicep for ARM contract tests
         run: scripts/ci/install-bicep.sh
+      # The Qwen feed and quality results tests rehearse the host and container lock with
+      # util-linux flock and skip without it: a runner that lacks it fails here, not quietly there.
+      - name: flock is installed for the lock rehearsals
+        run: command -v flock
       - name: Every selected script module runs in exactly one isolated shard
         env:
           SHARD: ${{ matrix.shard }}
@@ -1283,6 +1346,7 @@ jobs:
     name: infra (bicep lint, build)
     needs: [changes, infra-checks, script-tests]
     if: always() && needs.changes.outputs.code == 'true'
+    timeout-minutes: 20
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     steps:
       - name: Configuration and all relevant script shards must pass
@@ -1329,6 +1393,7 @@ jobs:
     name: markdown (format)
     needs: changes
     if: needs.changes.outputs.markdown == 'true' && needs.changes.outputs.web != 'true'
+    timeout-minutes: 30
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     defaults:
       run:
@@ -1374,6 +1439,10 @@ jobs:
         run: scripts/ci/web-e2e.sh --step build
       - name: Start the API on the synthetic fixtures
         run: scripts/ci/start-api-fixtures.sh
+        # A free port, not 8080: runners that share a network namespace would
+        # otherwise fail each other's run or serve each other's tests (#2375).
+        env:
+          USNM_E2E_PORT: auto
       - name: Run the end-to-end suite
         run: scripts/ci/web-e2e.sh --step test
         env:
@@ -1387,6 +1456,7 @@ jobs:
             web/playwright-report
             web/test-results
             api.log
+            api.port-taken-*.log
             cargo-build.log
             playwright-install.log
 
@@ -1401,6 +1471,7 @@ jobs:
     if: >-
       needs.changes.outputs.provision == 'true'
       && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    timeout-minutes: 10
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "usnm-light"]') || 'ubuntu-latest' }}
     permissions: {}
     steps:
@@ -1442,6 +1513,7 @@ jobs:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
     # GitHub-hosted: Deploys: Azure OIDC sign-in and registry pushes, kept off-prem.
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     # id-token: the Azure sign-in below uses OIDC, so no secret is stored;
     # the API image's attestation step needs it too, for its Sigstore
@@ -1573,6 +1645,7 @@ jobs:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
     # GitHub-hosted: Deploys: Azure OIDC sign-in, kept off-prem.
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1635,6 +1708,7 @@ jobs:
         environment: ${{ fromJSON(vars.USNM_DEPLOY_ENVIRONMENTS || '[]') }}
     environment: ${{ matrix.environment }}
     # GitHub-hosted: Holds deploy credentials (Azure OIDC), kept off-prem.
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write

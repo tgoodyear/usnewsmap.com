@@ -401,14 +401,6 @@ pub fn model_physical_name(logical: &str, sha256: &str) -> String {
     format!("usnm_qwen_{sha256}_{logical}")
 }
 
-/// All physical file names passed to `create_work` in input template order
-/// (`<id>_page_jpg`, `<id>_qwen_json`, and optional digest-qualified shared
-/// sticky `.gguf` and `.mmproj`).
-pub fn workunit_physical_names(job: &Job, target: Target) -> Vec<String> {
-    workunit_physical_names_with_lock(job, target, EMBEDDED_WEIGHTS_LOCK)
-        .expect("embedded weights.lock is valid")
-}
-
 pub fn workunit_physical_names_with_lock(
     job: &Job,
     target: Target,

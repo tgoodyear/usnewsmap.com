@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -15,6 +16,16 @@ LOCK_FD = None
 # EX_TEMPFAIL: another step held the production step lock, so the operation did not start.
 BUSY = 75
 # What install reports about the Qwen cohort controller's config.xml pin (#551).
+# The four image builds of one build operation share this many seconds (#2493). The pipeline waits
+# BUILD_WAIT_SECS for the operation, so the stage ends, and frees the step lock it holds, before
+# the pipeline stops waiting. A full rebuild that needs longer fails and needs both raised.
+BUILD_STAGE_SECS = 13800
+# What the pipeline waits past the stage's limit for the operation to report.
+BUILD_WAIT_MARGIN_SECS = 600
+# The build operation's exit status when the stage passed its limit: the running build's process
+# group was ended and the images already built are kept. A process that left the group is not
+# ended, so this status alone does not show that the lock is free.
+BUILD_TIMED_OUT = 76
 COHORT_PINS = ("absent", "unchanged", "updated", "updated-renew-pin-left", "updated-controller-unseen", "left-unread",
                "left-pin-mismatch", "left-config-differs", "left-write-failed")
 
@@ -313,9 +324,29 @@ def wait_for_jobs():
         time.sleep(1)
 
 
-def build(source, commit):
+def run_build(argv, timeout):
+    """Runs one image build in its own process group and ends the whole group when the time runs
+    out, so nothing in the group keeps the inherited step lock open after it. A process that
+    moved to a session of its own is outside the group and is not ended."""
+    process = subprocess.Popen(argv, stdout=sys.stderr, start_new_session=True,
+                               pass_fds=() if LOCK_FD is None else (LOCK_FD,))
+    try:
+        code = process.wait(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, argv)
+
+
+def build(source, commit, stage_secs=BUILD_STAGE_SECS):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("invalid build source")
+    deadline = time.monotonic() + stage_secs
     images = {}
     for key, directory, args in (
             ("base", "base", []), ("bin", "bridge-bin", []),
@@ -330,8 +361,15 @@ def build(source, commit):
                 "--file", str(source / "boinc/images" / directory / "Containerfile")]
         for name in args:
             argv += ["--build-arg", name + "=" + images[{"BASE_IMAGE": "base", "SERVER_IMAGE": "server", "BIN_IMAGE": "bin"}[name]]]
-        subprocess.run([*argv, str(source)], check=True, stdout=sys.stderr, timeout=14400,
-                       start_new_session=True, pass_fds=() if LOCK_FD is None else (LOCK_FD,))
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"the image builds passed their shared {stage_secs} s before the {key} "
+                               "build started; finished images are kept, rerun to resume")
+        try:
+            run_build([*argv, str(source)], left)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"the image builds passed their shared {stage_secs} s during the {key} "
+                               "build; finished images are kept, rerun to resume") from exc
         images[key] = inspect(image_id(iid.read_text().strip()), commit)
     return images
 
@@ -368,7 +406,11 @@ def main():
         LOCK_FD = lock.fileno()
         try:
             if args.operation == "build":
-                result = build(Path(value["source"]), value["commit"])
+                try:
+                    result = build(Path(value["source"]), value["commit"])
+                except TimeoutError as exc:
+                    print(exc, file=sys.stderr)
+                    return BUILD_TIMED_OUT
             elif args.operation == "install":
                 result = {"installed": value["images"]["bridge"], "cohort_pin": install(value)}
             elif args.operation == "verify":

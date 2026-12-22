@@ -71,7 +71,7 @@ struct SeedArgs {
     bulk_refill_below: u64,
     /// Where new pages come from: `damage` (units ranked from the damage
     /// tables) or `fetched` (the prefetch manifest's keep set in the
-    /// fetcher's order, only pages whose scans are on pve-big, from the
+    /// fetcher's order, only pages whose scans are on the storage host, from the
     /// newest list a node published to `ocr-out/fetched/`; 12 Step 11).
     #[arg(long, env = "USNM_OCR_SEED_SOURCE", default_value = "damage")]
     seed_source: usnm_ocr_local::seed::Source,
@@ -309,6 +309,11 @@ pub(crate) struct OcrSyncArgs {
     /// and write `ocr-local/report/<run>.json`; picks nothing up.
     #[arg(long, conflicts_with = "from_quarantine")]
     report: bool,
+    /// With `--report`: apply no `quality.boinc_page_holds` rows. Without it
+    /// the report reads the holds as a release does (`USNM_QUALITY_DSN_FILE`),
+    /// and stops if they can't be read.
+    #[arg(long, requires = "report")]
+    no_db_holds: bool,
     /// First put the rejects with `--reason` back where they came
     /// from, so this run checks them again.
     #[arg(long, requires = "reason")]
@@ -375,9 +380,25 @@ pub(crate) struct OcrEnqueueArgs {
     #[arg(long)]
     batch: Option<String>,
     /// Queue pages the ledger already has outstanding: after a run that
-    /// wrote its ledger rows but failed to put some messages.
+    /// wrote its ledger rows but failed to put some messages. Without
+    /// `--column-cut-reread`, an outstanding re-read is skipped.
     #[arg(long)]
     include_outstanding: bool,
+    /// Queue the pages as column-cut re-reads (#2122): the sha256 of the
+    /// pinned re-read list (`HANDOFF_REREAD_LIST_SHA256`). Each ledger row
+    /// carries it, and only output marked with it settles the row. A page
+    /// whose scan isn't held is skipped. With `--include-outstanding` it only
+    /// recovers this list's outstanding reservations under `--plan`: each
+    /// one's original message is sent again, with no new ledger row.
+    #[arg(long)]
+    column_cut_reread: Option<String>,
+    /// The BOINC controller's hand-off state, read only with
+    /// `--column-cut-reread` for its held-pages lists: a page whose old
+    /// whole-page attempt is still outstanding is re-read only when the
+    /// lists hold that attempt's own message. Unset: such a page is skipped
+    /// as `outstanding`.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: Option<String>,
     /// The exchange account's `ocr-out`, for the scan gate: only pages on
     /// the newest fetched list there (`fetched/<manifest>/`) are sent; the
     /// rest get their ledger rows and wait under `ocr-local/awaiting/` for
@@ -749,6 +770,7 @@ pub(crate) async fn ocr_sync_command(
         max_dead_letters,
         user_daily_max,
         report,
+        no_db_holds,
         from_quarantine,
         reason,
         max_runtime_secs,
@@ -757,7 +779,15 @@ pub(crate) async fn ocr_sync_command(
     let seed = seed.options(false)?;
     let curated = usnm_store::open(&cli.stores.curated)?;
     if *report {
-        usnm_ocr_local::report::run(curated.as_ref()).await?;
+        let holds = usnm_ocr_local::quality_db::DbHolds::from_flags(*no_db_holds, None)?;
+        let db = holds.open()?;
+        usnm_ocr_local::report::run(
+            curated.as_ref(),
+            db.as_ref()
+                .map(|d| d as &dyn usnm_ocr_local::quality_db::QualityHolds),
+            holds,
+        )
+        .await?;
         return Ok(None);
     }
     let need = |v: &Option<String>, flag: &str| {
@@ -840,6 +870,8 @@ pub(crate) async fn ocr_enqueue_command(
         plan,
         batch,
         include_outstanding,
+        column_cut_reread,
+        handoff_url,
         out_url,
         manifest,
         fetched_list,
@@ -851,9 +883,11 @@ pub(crate) async fn ocr_enqueue_command(
         plan: plan.clone(),
         batch: batch.clone(),
         include_outstanding: *include_outstanding,
+        column_cut_reread: column_cut_reread.clone(),
         dry_run: *dry_run,
     };
     let gate = scan_gate(&state, out_url, manifest, fetched_list).await?;
+    let handoff = handoff_url.as_deref().map(usnm_store::open).transpose()?;
     usnm_ocr_local::enqueue::enqueue(
         &state,
         usnm_store::open(&cli.stores.curated)?.as_ref(),
@@ -861,6 +895,7 @@ pub(crate) async fn ocr_enqueue_command(
         &usnm_store::queue::open(queue_url)?,
         &opts,
         &gate,
+        handoff.as_deref(),
     )
     .await
     .map(|_| None)

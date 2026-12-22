@@ -556,6 +556,7 @@ pub(crate) mod tests {
                         origin: None,
                         engine_failure: None,
                         result_exit_status: None,
+                        reread: None,
                     },
                 )
                 .unwrap();

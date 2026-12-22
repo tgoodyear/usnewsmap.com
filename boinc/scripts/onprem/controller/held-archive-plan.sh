@@ -34,7 +34,7 @@ die() {
 }
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-DEFAULT_FLAGS=(--skip-if-busy --skip-if-idle --pages 1000 --max-batches 10 --gap-mins 10 --max-pause-mins 10
+DEFAULT_FLAGS=(--skip-if-busy --skip-if-idle --pages 2000 --max-batches 10 --gap-mins 10 --max-pause-mins 30
   --max-minutes 55 --lock-wait-mins 30)
 PLAN=""
 CONFIG_DIR=/etc/usnm

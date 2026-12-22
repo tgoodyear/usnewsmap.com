@@ -11,6 +11,6 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/usnm-image-security-check --php-floor 8.2.35-1~deb12u1 --apache-floor 2.4.67-1~deb12u3
+ExecStart=/usr/local/bin/usnm-image-security-check --php-floor 8.2.37-1~deb12u1 --apache-floor 2.4.67-1~deb12u3
 Nice=10
 TimeoutStartSec=30min

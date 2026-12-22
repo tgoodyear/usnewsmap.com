@@ -35,11 +35,13 @@ pub mod bundle;
 pub mod claim;
 pub mod cli;
 pub mod cloud;
+pub mod collect_group;
 pub mod controller_retry;
 pub mod failed_result;
 pub mod gold;
 pub mod handoff;
 pub mod host_trust;
+pub mod kept;
 pub mod lines;
 pub mod memgate;
 #[cfg(any(
@@ -379,6 +381,12 @@ pub struct Record {
     /// and absent when the server sent none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_exit_status: Option<i32>,
+    /// For a column-cut job of a page on the plan's pinned re-read list (#2122): the list's
+    /// sha256. `import` publishes it in the ALTO as the `usnm_column_cut_reread` note, which
+    /// `ocr-sync` stores on the page's row, and the release serves the marked read over the
+    /// page's other reads. Set when the job is exported and never changed; a retry keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reread: Option<String>,
 }
 
 /// The host a result came from, as `collect` was told it.
@@ -436,6 +444,24 @@ pub fn set_origin(
     Ok(())
 }
 
+/// `collect` found the job's workunit failed for good and its journal now says so. The page
+/// is handled, not published, so this is still an error. The command ends with
+/// `TERMINAL_RECORDED_EXIT`, which tells the hand-off job this apart from a collect that
+/// could not do its work (#2518). No other error of `collect` has this type.
+#[derive(Debug)]
+pub struct TerminalRecorded;
+
+impl std::fmt::Display for TerminalRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BOINC terminal failure")
+    }
+}
+
+impl std::error::Error for TerminalRecorded {}
+
+/// The exit status of `usnm-boinc collect` for `TerminalRecorded`.
+pub const TERMINAL_RECORDED_EXIT: i32 = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalFailure {
@@ -464,7 +490,7 @@ impl TerminalFailure {
 }
 /// A native ledger row as a claim carries it (`ledger::Queued` with its
 /// times as RFC 3339 text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerRow {
     pub batch_version: u16,
@@ -478,6 +504,12 @@ pub struct LedgerRow {
     pub retry_message_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_run: Option<String>,
+    /// The re-read list's sha256 when the row reserves a column-cut re-read (#2122).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_cut_reread: Option<String>,
+    /// A marked row's message score (`Queued::message_score`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_score: Option<f64>,
 }
 impl LedgerRow {
     pub fn from_queued(q: &Queued) -> Self {
@@ -489,6 +521,8 @@ impl LedgerRow {
             attempt: q.attempt,
             request_day: q.request_day.map(|d| d.to_string()),
             retry_run: q.retry_run.clone(),
+            column_cut_reread: q.column_cut_reread.clone(),
+            message_score: q.message_score,
             retry_message_at: q
                 .retry_message_at
                 .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
@@ -508,6 +542,8 @@ impl LedgerRow {
             attempt: self.attempt,
             request_day: self.request_day.as_deref().map(str::parse).transpose()?,
             retry_run: self.retry_run.clone(),
+            column_cut_reread: self.column_cut_reread.clone(),
+            message_score: self.message_score,
             queued_at: DateTime::parse_from_rfc3339(&self.queued_at)?.with_timezone(&Utc),
             retry_message_at: self
                 .retry_message_at
@@ -535,6 +571,10 @@ impl Record {
             request_day: None,
             retry_message_at: None,
             retry_run: None,
+            // A manifest-fed re-read writes its mark into the reservation, so only output
+            // marked with the same list settles it.
+            column_cut_reread: self.reread.clone(),
+            message_score: self.reread.as_ref().and(self.job.message.score),
             queued_at: DateTime::parse_from_rfc3339(&self.job.message.queued_at)?
                 .with_timezone(&Utc),
         })
@@ -685,14 +725,18 @@ fn claimed_rows<'a>(
         .collect::<anyhow::Result<_>>()?;
     Ok((rows, claims))
 }
+/// A deadline retry's failed job id, recorded deadline, column cut and re-read mark.
+type DeadlineRetry = (String, u32, bool, Option<String>);
+
 /// The selected pages that `opts.deadline_retries` retry with another deadline (#1417), with
-/// the failed job and the recorded deadline. Each retry is checked against its failed journal
-/// (this plan's, failed, queue-fed) and the page's claim, which its record names by message.
+/// the failed job, the recorded deadline, the failed job's column cut and its re-read mark.
+/// Each retry is checked against its failed journal (this plan's, failed, queue-fed) and the
+/// page's claim, which its record names by message.
 fn deadline_retries(
     opts: &ExportOptions,
     selected: &BTreeSet<String>,
     claims: Option<&BTreeMap<String, claim::Claim>>,
-) -> anyhow::Result<BTreeMap<String, (String, u32)>> {
+) -> anyhow::Result<BTreeMap<String, DeadlineRetry>> {
     let mut retried = BTreeMap::new();
     for id in &opts.deadline_retries {
         let failed = load(&opts.root, id)
@@ -723,7 +767,15 @@ fn deadline_retries(
         record.check(&failed, claim)?;
         ensure!(
             retried
-                .insert(page.clone(), (id.clone(), record.timeout_secs))
+                .insert(
+                    page.clone(),
+                    (
+                        id.clone(),
+                        record.timeout_secs,
+                        failed.job.engine.column_cut,
+                        failed.reread.clone(),
+                    ),
+                )
                 .is_none(),
             "two deadline retries for {page}"
         );
@@ -771,6 +823,56 @@ pub struct ExportOptions {
     /// the English model on the words that are Latin, under profile `chr_phoenix+eng` and rule
     /// `line-merge-v2`. Without it the line job is the one of #1621, `chr_phoenix` alone.
     pub line_words: bool,
+    /// Every job reads its page in column strips cut at the gutters (#2467, the job's
+    /// `engine.column_cut`). Tesseract page jobs only: not with `line_read`, and a page whose
+    /// language routes to another engine fails the export. A page this plan journaled already
+    /// keeps the job it was exported with.
+    pub column_cut: bool,
+    /// With `column_cut`: the selected pages on the plan's pinned re-read list (#2122), as a
+    /// file of canonical page keys like `pages`, each one among them, and the list's sha256.
+    /// The scheduler checks the whole list against the sha256 it pins; the export takes the
+    /// pages it is given and records the sha256. A new job for one of these pages carries the
+    /// sha256 in [`Record::reread`]; a journaled job keeps what it was exported with.
+    /// The scheduler passes it for every export of a plan with a list, the file empty when
+    /// none of the selected pages is listed. A queue-fed page's reservation must carry the
+    /// mark this gives it, and without it no reservation may be marked.
+    pub reread_pages: Option<(PathBuf, String)>,
+}
+/// The page keys of `ExportOptions::reread_pages` (#2122): one canonical page key a line, none
+/// twice, each one among `selected`, and a sha256 of 64 lowercase hex digits. The file may be
+/// empty: the export still knows the plan's list, so it refuses a page reserved under another.
+pub fn read_reread_pages(
+    path: &Path,
+    sha256: &str,
+    selected: &BTreeSet<String>,
+) -> anyhow::Result<BTreeSet<String>> {
+    ensure!(
+        boinc::is_sha256(sha256),
+        "the re-read list's sha256 must be 64 lowercase hex digits"
+    );
+    let mut pages = BTreeSet::new();
+    for line in String::from_utf8(read(path, 64 * 1024)?)?.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let key: PageKey = line
+            .parse()
+            .with_context(|| format!("the re-read pages hold `{line}`, not a page key"))?;
+        ensure!(
+            key.to_string() == line,
+            "the re-read pages hold `{line}`, not a canonical page key"
+        );
+        ensure!(
+            selected.contains(line),
+            "the re-read pages name {line}, which --pages does not select"
+        );
+        ensure!(
+            pages.insert(line.to_owned()),
+            "the re-read pages name {line} twice"
+        );
+    }
+    Ok(pages)
 }
 /// `ExportOptions::page_batches`: {page key: base batch} from `<page key> <base batch>` lines.
 /// A page named twice, a line of another shape or an invalid batch name is refused.
@@ -856,13 +958,24 @@ pub async fn export(
         opts.line_boxes.is_none() || opts.line_read.is_some(),
         "the line finder's boxes are for a line read"
     );
+    ensure!(
+        !opts.column_cut || opts.line_read.is_none(),
+        "the column cut is for page jobs, not a line read"
+    );
+    ensure!(
+        opts.reread_pages.is_none() || opts.column_cut,
+        "a re-read list is for a column-cut plan"
+    );
     let _lock = Lock::take(&opts.root)?;
     // A page this plan journaled already keeps the deadline it was exported with, so a resumed
     // export builds the same job, whatever --timeout-secs is now (#1159). A page journaled
     // again with another deadline (#1417) keeps its latest message's: the greatest
     // (`queued_at`, deadline), where a `queued_at` that doesn't parse sorts first and the longer
-    // deadline breaks a tie, so the choice never depends on directory order.
-    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32)> =
+    // deadline breaks a tie, so the choice never depends on directory order. Its column cut
+    // (#2122) is kept with the deadline, so a resumed export with another --column-cut builds
+    // the same job rather than a second one for the page.
+    #[allow(clippy::type_complexity)]
+    let mut kept: BTreeMap<String, (Option<chrono::DateTime<chrono::FixedOffset>>, u32, bool)> =
         BTreeMap::new();
     if let Ok(entries) = std::fs::read_dir(opts.root.join("jobs")) {
         for entry in entries.flatten() {
@@ -870,19 +983,18 @@ pub async fn export(
             if let Ok(old) = load(&opts.root, &id) {
                 let at = chrono::DateTime::parse_from_rfc3339(&old.job.message.queued_at).ok();
                 if old.plan == opts.plan {
-                    let latest = kept
-                        .entry(old.job.message.page.clone())
-                        .or_insert((at, old.job.engine.timeout_secs));
-                    if (at, old.job.engine.timeout_secs) > *latest {
-                        *latest = (at, old.job.engine.timeout_secs);
+                    let this = (at, old.job.engine.timeout_secs, old.job.engine.column_cut);
+                    let latest = kept.entry(old.job.message.page.clone()).or_insert(this);
+                    if this > *latest {
+                        *latest = this;
                     }
                 }
             }
         }
     }
-    let kept_timeouts: BTreeMap<String, u32> = kept
+    let kept_engines: BTreeMap<String, (u32, bool)> = kept
         .into_iter()
-        .map(|(page, (_, timeout_secs))| (page, timeout_secs))
+        .map(|(page, (_, timeout_secs, cut))| (page, (timeout_secs, cut)))
         .collect();
     let selected: BTreeSet<String> = String::from_utf8(read(&opts.pages, 64 * 1024)?)?
         .lines()
@@ -909,6 +1021,13 @@ pub async fn export(
             }
         );
     }
+    let reread = opts
+        .reread_pages
+        .as_ref()
+        .map(|(path, sha256)| {
+            read_reread_pages(path, sha256, &selected).map(|pages| (pages, sha256.clone()))
+        })
+        .transpose()?;
     if let Some(batches) = &page_batches {
         ensure!(
             batches.len() == selected.len() && selected.iter().all(|s| batches.contains_key(s)),
@@ -963,11 +1082,28 @@ pub async fn export(
     let snapshot = ocr_local::boinc::Snapshot::load(state, reference).await?;
     let mut records = Vec::new();
     for (page, row) in chosen {
+        let listed = reread
+            .as_ref()
+            .and_then(|(pages, sha256)| pages.contains(&page).then(|| sha256.clone()));
         let retry = retried.get(&page);
         let timeout_secs = retry
-            .map(|(_, timeout_secs)| *timeout_secs)
-            .or_else(|| kept_timeouts.get(&page).copied())
+            .map(|(_, timeout_secs, ..)| *timeout_secs)
+            .or_else(|| {
+                kept_engines
+                    .get(&page)
+                    .map(|(timeout_secs, _)| *timeout_secs)
+            })
             .unwrap_or(opts.timeout_secs);
+        // A deadline retry reads the page as the failed job did, and a page this plan
+        // journaled already keeps its cut: only a new page takes this export's flag.
+        let column_cut = retry.map_or_else(
+            || {
+                kept_engines
+                    .get(&page)
+                    .map_or(opts.column_cut, |(_, cut)| *cut)
+            },
+            |(_, _, cut, _)| *cut,
+        );
         let (scan, side) = cached(&opts.scans, &row)?;
         // A GHN page's title is the LoC title of the LCCN inside its wire key (#1622).
         let title_lccn = usnm_core::page_id::ghn_wire_lccn(&row.lccn).unwrap_or(&row.lccn);
@@ -1147,17 +1283,27 @@ pub async fn export(
                 },
                 dpi: 300,
                 timeout_secs,
+                column_cut,
             },
             lines: line_read.as_ref().map(|(read, ..)| read.clone()),
         };
         job.id = job.identity()?;
         job.validate()?;
-        if let Some((failed, _)) = retry {
+        if let Some((failed, ..)) = retry {
             ensure!(
                 job.id != *failed,
                 "the deadline retry of job {failed} builds that job again"
             );
         }
+        // A journal written between #2574 and #2600 sits under the exact-score id. Exporting
+        // the page again under the new id would give it two root journals, so stop: settle or
+        // cancel that job first.
+        let exact = job.exact_identity()?;
+        ensure!(
+            exact == job.id || !dir(&opts.root, &exact)?.join("record.json").exists(),
+            "page {} has job {exact} journaled under its exact-score id (#2600); settle or cancel it before exporting the page again",
+            row.doc_id
+        );
         let job_dir = dir(&opts.root, &job.id)?;
         let record = if job_dir.join("record.json").exists() {
             let old = load(&opts.root, &job.id)?;
@@ -1165,7 +1311,16 @@ pub async fn export(
                 old.plan == opts.plan,
                 "job belongs to another allocation plan"
             );
-            if let Some((failed, timeout_secs)) = retry {
+            // Two scores one ulp apart can share an id (#2600): reuse the journal only for the
+            // same score, or for the reading a pre-#2574 exporter stored of it.
+            let (stored, score) = (old.job.message.score, job.message.score);
+            ensure!(
+                stored == score || stored == score.map(boinc::legacy_score),
+                "job {} was journaled for page {} with score {stored:?}, not {score:?}",
+                job.id,
+                row.doc_id
+            );
+            if let Some((failed, timeout_secs, ..)) = retry {
                 ensure!(
                     old.job.message.queued_at == job.message.queued_at,
                     "the deadline retry of job {failed} with a {timeout_secs} s deadline builds job {}, which the plan journaled for an earlier message",
@@ -1174,6 +1329,51 @@ pub async fn export(
             }
             old
         } else {
+            // A listed page read with the cut is a re-read; a page this plan journaled already
+            // keeps its record, marked or not, and a page read whole is never marked. A
+            // deadline retry reads the page as the failed job did, its mark included, whatever
+            // this export's list says. The mark is settled before the first file is written, so
+            // a refused export leaves no job directory behind.
+            let reread = match (&ledger_row, retry) {
+                // A queue-fed page is a re-read when its reservation says so: `ocr-enqueue
+                // --column-cut-reread` wrote the list's sha256 on the ledger row.
+                (Some(reserved), _) => {
+                    ensure!(
+                        reserved.column_cut_reread.is_none() || job.engine.column_cut,
+                        "page {} is reserved as a column-cut re-read; export it with --column-cut",
+                        row.doc_id
+                    );
+                    if let Some((failed, _, _, failed_reread)) = retry {
+                        ensure!(
+                            *failed_reread == reserved.column_cut_reread,
+                            "the deadline retry of job {failed} differs from its reservation in the column-cut re-read mark"
+                        );
+                    } else if let Some((_, list)) = &reread {
+                        // With `--reread-pages`, the reservation and the export's list agree:
+                        // a listed page is reserved under this list, and no page is reserved
+                        // under another one.
+                        let expected = listed.clone().filter(|_| job.engine.column_cut);
+                        ensure!(
+                            reserved.column_cut_reread == expected,
+                            "page {} is reserved with column-cut re-read mark {:?}, but this export's re-read list {list} gives {:?}",
+                            row.doc_id,
+                            reserved.column_cut_reread,
+                            expected
+                        );
+                    } else {
+                        // No re-read list: the plan has none, so a marked reservation is
+                        // another list's and not this plan's to read.
+                        ensure!(
+                            reserved.column_cut_reread.is_none(),
+                            "page {} is reserved as a column-cut re-read, but this export has no re-read list",
+                            row.doc_id
+                        );
+                    }
+                    reserved.column_cut_reread.clone()
+                }
+                (None, Some((.., failed_reread))) => failed_reread.clone(),
+                (None, None) => listed.clone().filter(|_| job.engine.column_cut),
+            };
             if let Some((_, (name, bytes), record)) = &line_read {
                 atomic(&job_dir.join(name), bytes)?;
                 atomic(
@@ -1201,6 +1401,7 @@ pub async fn export(
                 origin: None,
                 engine_failure: None,
                 result_exit_status: None,
+                reread,
             };
             save(&opts.root, &record)?;
             record
@@ -1308,6 +1509,100 @@ pub(crate) fn checked_result(
     })
 }
 
+/// The ledger one `collect` process's imports read: loaded in full by the first import that
+/// needs it and shared by the rest, so a group of jobs reads and decodes its files once, not
+/// once per job.
+///
+/// Nothing a collect does writes the ledger (an import's outcome is `ocr-sync`'s to write, when
+/// it takes the part), but other producers do: a page can be dead-lettered and queued again
+/// while a group runs, and the copy loaded for the group's first job would still show the old
+/// reservation as the page's latest. So every import brings the shared copy up to date before
+/// it reads its page ([`ledger::Tracked`]): it lists the ledger again and reads only the files
+/// that are new, which is what a full load at that moment would answer, without the load. An
+/// import is then as current as one in a process of its own, which was stale only for as long
+/// as its puts took, and `ocr-sync` checks every part against the ledger again before it
+/// imports it.
+///
+/// The shared copy is locked only to pick the files it has not merged, to merge one file and to
+/// take the page: the listing and the reads run outside the lock, so one slow listing doesn't
+/// hold up the other jobs' lookups, and each file is merged as soon as it is read. Each import
+/// merges every file its own listing found before it takes its page. Two imports at once may
+/// both read a file written while they ran; it is merged once. The first load is made by one
+/// import while the others wait for it, so a group starting several imports at once reads the
+/// whole ledger once, not once per import. Every lookup lists the ledger again after its reads
+/// until a listing finds nothing new, so files written while it read are merged too.
+#[derive(Default)]
+pub struct CollectLedger {
+    loaded: std::sync::Mutex<ledger::Tracked>,
+    /// Whether the first load is done; held while it is made.
+    first: futures::lock::Mutex<bool>,
+}
+
+impl CollectLedger {
+    /// What the ledger says of one page now ([`ledger::Ledger::for_page`]).
+    async fn page(
+        &self,
+        curated: &dyn ObjectStore,
+        doc_id: &str,
+    ) -> anyhow::Result<ledger::Ledger> {
+        let mut first = self.first.lock().await;
+        if !*first {
+            let page = self.refresh_page(curated, doc_id).await?;
+            *first = true;
+            return Ok(page);
+        }
+        drop(first);
+        self.refresh_page(curated, doc_id).await
+    }
+
+    async fn refresh_page(
+        &self,
+        curated: &dyn ObjectStore,
+        doc_id: &str,
+    ) -> anyhow::Result<ledger::Ledger> {
+        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
+        // A listing names the queued files, then the outcomes, before any is read, so a file
+        // written while the new ones are read (a dead letter and its requeue, say) is not in
+        // it. The ledger is listed again until a listing finds nothing new: the page is then
+        // answered from a listing made after every read. A ledger still changing after
+        // `LISTINGS` listings is answered as the last one left it; `ocr-sync` checks each part
+        // against the ledger again before it imports it.
+        const LISTINGS: usize = 5;
+        for _ in 0..LISTINGS {
+            let listed = ledger::list_files(curated).await?;
+            let new = self.tracked().unseen(listed);
+            if new.is_empty() {
+                break;
+            }
+            // Each file is merged as soon as it is read, under a short lock, so the decoded
+            // rows of the whole history are never held at once.
+            for listed in new {
+                let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+                self.tracked().merge(file);
+            }
+        }
+        Ok(self.tracked().ledger.for_page(doc_id))
+    }
+
+    /// The shared copy. A file is marked merged only once its rows are in, and a row merged
+    /// twice changes nothing, so a copy whose lock a panic poisoned is still sound.
+    fn tracked(&self) -> std::sync::MutexGuard<'_, ledger::Tracked> {
+        self.loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Where one job's collect spent its time, for the `boinc_collect_timing` log line.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CollectTiming {
+    /// Getting the ledger: the load or, for the shared one, listing it again and reading the
+    /// files that are new, and any wait for another job doing the same.
+    pub ledger: std::time::Duration,
+    /// The two publishing puts (ALTO, then the part), with their retries.
+    pub put: std::time::Duration,
+}
+
 /// Publish a validated result using fixed names. No source scans are deleted.
 pub async fn import(
     root: &Path,
@@ -1317,6 +1612,28 @@ pub async fn import(
     alto_path: &Path,
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
+) -> anyhow::Result<()> {
+    import_with(
+        root,
+        id,
+        [manifest, text_path, alto_path],
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`import`] with the ledger its process shares and the job's timing.
+pub(crate) async fn import_with(
+    root: &Path,
+    id: &str,
+    [manifest, text_path, alto_path]: [&Path; 3],
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
 ) -> anyhow::Result<()> {
     let _lock = Lock::take(root)?;
     let mut record = load(root, id)?;
@@ -1427,8 +1744,15 @@ pub async fn import(
     let part = usnm_overlay::write_part(&[row])?;
     let (alto_name, part_name) = record.paths()?;
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
-    let ledger = ledger::load(curated).await?;
+    let started = std::time::Instant::now();
+    let ledger = ledgers.page(curated, &key.doc_id()).await?;
+    timing.ledger += started.elapsed();
     let expected = record.queued()?;
+    ensure!(
+        record.reread == expected.column_cut_reread,
+        "job {} differs from its reservation in the column-cut re-read mark",
+        record.job.id
+    );
     if ledger
         .outcomes
         .get(&key.doc_id())
@@ -1441,7 +1765,7 @@ pub async fn import(
     }
     if record.ledger.is_some()
         && ledger.outstanding(&key.doc_id()).is_none()
-        && ledger.imported(&key.doc_id())
+        && ledger.imported_for(&expected)
     {
         // A queue-fed job shares its reservation with the nodes: its claim lapsed, and a
         // node imported the page first. That answer stands; this one is not published.
@@ -1462,6 +1786,7 @@ pub async fn import(
         titles: BTreeMap::from([(key.lccn.clone(), vec![record.job.message.language.clone()])])
             .into_iter()
             .collect(),
+        // This page's rows only: the part's checks ask only whether this page is outstanding.
         ledger,
     };
     checks::check_part(&parsed, part.clone(), &ctx).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
@@ -1478,8 +1803,14 @@ pub async fn import(
         origin.sealed = true;
         save(root, &record)?;
     }
-    put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
-    put_same(out, &part_name, part, "application/vnd.apache.parquet").await?;
+    let started = std::time::Instant::now();
+    let put = async {
+        put_same(out, &alto_name, alto.into_bytes(), "application/xml").await?;
+        put_same(out, &part_name, part, "application/vnd.apache.parquet").await
+    }
+    .await;
+    timing.put += started.elapsed();
+    put?;
     record.stage = Stage::Published;
     record.error = None;
     record.terminal = None;
@@ -1491,6 +1822,14 @@ pub async fn import(
 /// controller-side retry (#1938), the page it re-reads, the build it replaces and why, so a
 /// rebuild counts re-reads. Checked as published.
 pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
+    // The column-cut re-read note (#2122) is the controller's alone: the release serves a
+    // marked read over the page's other reads, so a worker's ALTO that names it is refused.
+    ensure!(
+        !alto
+            .windows(usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.len())
+            .any(|w| w == usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE.as_bytes()),
+        "the worker's ALTO carries the controller's column-cut re-read note"
+    );
     let alto = engine::set_alto_source(
         std::str::from_utf8(alto)?,
         &record.job.scan.url,
@@ -1513,6 +1852,13 @@ pub fn published_alto(record: &Record, alto: &[u8]) -> anyhow::Result<String> {
     }
     if let Some(family) = origin.and_then(|o| o.platform_family.as_deref()) {
         notes.push((retry::ALTO_PLATFORM_FAMILY, family));
+    }
+    if let Some(list) = record.reread.as_deref() {
+        ensure!(
+            boinc::is_sha256(list) && record.job.engine.column_cut,
+            "job {job_id} is marked as a column-cut re-read but is not a column-cut job with a list sha256"
+        );
+        notes.push((usnm_ocr_local::pages::COLUMN_CUT_REREAD_NOTE, list));
     }
     let alto = retry::splice_notes(&alto, &notes)?;
     checks::check_alto(alto.as_bytes()).map_err(|r| anyhow::anyhow!("{}", r.code()))?;
@@ -1698,6 +2044,28 @@ pub async fn collect(
     curated: &dyn ObjectStore,
     out: &dyn ObjectStore,
 ) -> anyhow::Result<()> {
+    collect_with(
+        root,
+        spool,
+        id,
+        curated,
+        out,
+        &CollectLedger::default(),
+        &mut CollectTiming::default(),
+    )
+    .await
+}
+
+/// [`collect`] with the ledger its process shares and the job's timing.
+pub(crate) async fn collect_with(
+    root: &Path,
+    spool: &Path,
+    id: &str,
+    curated: &dyn ObjectStore,
+    out: &dyn ObjectStore,
+    ledgers: &CollectLedger,
+    timing: &mut CollectTiming,
+) -> anyhow::Result<()> {
     let job = load(root, id)?.job;
     let workunit = job.workunit();
     let error_marker = spool.join(format!("{workunit}_error"));
@@ -1743,7 +2111,7 @@ pub async fn collect(
                 eprintln!("{line}");
             }
         }
-        bail!("BOINC terminal failure");
+        return Err(TerminalRecorded.into());
     }
     // The host id the caller gave is already saved (`set_origin`); the spool's is the fallback.
     if load(root, id)?
@@ -1756,14 +2124,18 @@ pub async fn collect(
             set_origin(root, id, text.trim().parse().ok(), None)?;
         }
     }
-    import(
+    import_with(
         root,
         id,
-        &spool.join(format!("{workunit}__file_result.json")),
-        &spool.join(format!("{workunit}__file_text.txt")),
-        &spool.join(format!("{workunit}__file_layout.xml")),
+        [
+            &spool.join(format!("{workunit}__file_result.json")),
+            &spool.join(format!("{workunit}__file_text.txt")),
+            &spool.join(format!("{workunit}__file_layout.xml")),
+        ],
         curated,
         out,
+        ledgers,
+        timing,
     )
     .await
 }
@@ -1959,6 +2331,130 @@ mod put_same_tests {
                 .await
                 .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2, "{status}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod collect_ledger_tests {
+    use super::*;
+    use std::sync::Arc;
+    use usnm_store::{local::LocalStore, StoreError};
+
+    /// A store whose listing of the queued rows waits, once armed, until two listings are
+    /// under way together. The gate opens once: later listings (a lookup lists again after
+    /// its reads) don't wait.
+    #[derive(Debug)]
+    struct Gated {
+        inner: LocalStore,
+        gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Gated {
+        async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(path).await
+        }
+        async fn put_new(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<bool, StoreError> {
+            self.inner.put_new(path, body, ct).await
+        }
+        async fn put(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<(), StoreError> {
+            self.inner.put(path, body, ct).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+            let gate = self.gate.lock().unwrap().clone();
+            if let (Some(gate), true) = (gate, prefix.ends_with("/queued")) {
+                gate.wait().await;
+                *self.gate.lock().unwrap() = None;
+            }
+            self.inner.list(prefix).await
+        }
+    }
+
+    fn queued(doc_id: &str, at: DateTime<Utc>) -> ledger::Queued {
+        ledger::Queued {
+            doc_id: doc_id.into(),
+            batch: "batch".into(),
+            batch_version: 1,
+            reason: "ocr_bad".into(),
+            language: "eng".into(),
+            plan: "test".into(),
+            attempt: 1,
+            request_day: None,
+            retry_message_at: None,
+            retry_run: None,
+            queued_at: at,
+            column_cut_reread: None,
+            message_score: None,
+        }
+    }
+
+    /// Two lookups list the ledger at the same time: neither holds the shared copy while it
+    /// lists, and each sees every file written before its own listing.
+    #[tokio::test]
+    async fn lookups_list_the_ledger_without_holding_the_shared_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated {
+            inner: LocalStore::new(dir.path()),
+            gate: std::sync::Mutex::new(None),
+        };
+        let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+        let a = queued("a", t0);
+        ledger::write_queued(&store, std::slice::from_ref(&a), t0, "first")
+            .await
+            .unwrap();
+        let ledgers = CollectLedger::default();
+        let page = ledgers.page(&store, "a").await.unwrap();
+        assert_eq!(page.outstanding("a"), Some(&a));
+        // Written after the first load.
+        let b = queued("b", t0 + chrono::Duration::seconds(1));
+        ledger::write_queued(&store, std::slice::from_ref(&b), t0, "second")
+            .await
+            .unwrap();
+        *store.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+        // With the copy held across a listing, the second lookup would wait for the first,
+        // which waits at the gate for the second.
+        let (pa, pb) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a"), ledgers.page(&store, "b"))
+        })
+        .await
+        .expect("the two lookups listed together");
+        assert_eq!(pa.unwrap().outstanding("a"), Some(&a));
+        assert_eq!(pb.unwrap().outstanding("b"), Some(&b));
+    }
+}
+
+#[cfg(test)]
+mod ledger_row_score_tests {
+    /// A marked row's score must come back bit for bit from a claim or a
+    /// journal (#2122): adoption compares it exactly. 0.23529411764705882 is
+    /// the value that once read one ulp off without `float_roundtrip`.
+    #[test]
+    fn a_message_score_round_trips_exactly() {
+        for score in [0.23529411764705882_f64, 0.1, 1.0 / 3.0, 0.9999999999999999] {
+            let row = super::LedgerRow {
+                batch_version: 1,
+                reason: "bulk".into(),
+                language: "eng".into(),
+                plan: "colcut-reread".into(),
+                attempt: 1,
+                request_day: None,
+                queued_at: "2026-12-20T00:00:00.000000Z".into(),
+                retry_message_at: Some("2026-12-20T00:00:00.000000Z".into()),
+                retry_run: None,
+                column_cut_reread: Some("c".repeat(64)),
+                message_score: Some(score),
+            };
+            let text = serde_json::to_string(&row).unwrap();
+            let back: super::LedgerRow = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                back.message_score.map(f64::to_bits),
+                Some(score.to_bits()),
+                "{text}"
+            );
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let back: super::LedgerRow = serde_json::from_value(value).unwrap();
+            assert_eq!(back.message_score.map(f64::to_bits), Some(score.to_bits()));
         }
     }
 }

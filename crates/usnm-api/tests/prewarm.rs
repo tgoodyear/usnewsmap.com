@@ -578,9 +578,12 @@ async fn a_searcher_that_is_still_starting_is_retried() {
 #[tokio::test]
 async fn slow_failures_share_one_limit_per_query() {
     let dir = temp_reference("slow-failing");
-    let backend = Counting::new(Duration::from_millis(100), true);
+    // An attempt takes 20 ms and the first pause is 10 ms, so a query ends its
+    // second attempt at 50 ms with 20 ms left, too little for the 20 ms pause
+    // before a third. The times are short because every example waits them out.
+    let backend = Counting::new(Duration::from_millis(20), true);
     let mut cfg = config();
-    let limit = Duration::from_millis(350);
+    let limit = Duration::from_millis(70);
     cfg.prewarm_query_timeout = limit;
     let n = examples().len();
     // Room for every example to use its whole limit, however many there are.
@@ -591,8 +594,8 @@ async fn slow_failures_share_one_limit_per_query() {
     // Every example got its turn: none used up the run's budget.
     assert_eq!(report.skipped, 0, "{report:?}");
     assert_eq!(report.failed + report.timed_out, n, "{report:?}");
-    // Each gave up at about its own limit. Resetting the limit on every
-    // attempt would take about three times as long here.
+    // Each gave up within its own limit. Resetting the limit on every
+    // attempt would run all six, about six times as long here.
     let bound = limit * n as u32 + Duration::from_millis(800);
     assert!(
         started.elapsed() < bound,
@@ -619,7 +622,12 @@ async fn a_rejected_request_is_not_retried() {
 async fn a_failing_backend_does_not_block_the_swap() {
     let dir = temp_reference("failing");
     let backend = Counting::new(Duration::ZERO, true);
-    let state = Arc::new(reloading_state(&dir, config(), backend).await);
+    let mut cfg = config();
+    // Every query fails all six attempts. With the 10 ms first pause of the
+    // other tests that is 310 ms a query, and the examples file had grown until
+    // the run was within seconds of the startup budget, where the rest are skipped.
+    cfg.prewarm_retry_first = Duration::from_micros(100);
+    let state = Arc::new(reloading_state(&dir, cfg, backend).await);
     let report = prewarm::run(&state, state.snapshot.load_full(), Trigger::Startup).await;
     assert_eq!(report.ok, 1, "{report:?}");
     assert_eq!(report.failed, examples().len(), "{report:?}");

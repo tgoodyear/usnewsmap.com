@@ -1059,4 +1059,203 @@ mod tests {
             assert_eq!(m, j.manifest());
         }
     }
+
+    fn submitted_unit(root: &Path, j: &QeTextJob) -> PathBuf {
+        let unit = units(root).join(&j.id);
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(j).unwrap()).unwrap();
+        std::fs::write(unit.join("submitted"), "1").unwrap();
+        unit
+    }
+
+    fn put_result(spool: &Path, wu: &str, r: &QeTextResult) {
+        std::fs::write(
+            spool.join(format!("{wu}__file_{RESULT_FILE}")),
+            serde_json::to_vec(r).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn plain_job(skip: usize) -> QeTextJob {
+        (1..400)
+            .map(job_of)
+            .filter(|j| !is_spot(&j.id))
+            .nth(skip)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn collect_sorts_units_by_what_the_spool_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let (none, failed, done, no_host, waiting) = (
+            plain_job(0),
+            plain_job(1),
+            plain_job(2),
+            plain_job(3),
+            plain_job(4),
+        );
+        let mut hosts = BTreeMap::new();
+        for j in [&none, &failed, &done, &no_host, &waiting] {
+            submitted_unit(tmp.path(), j);
+        }
+        // No result yet.
+        // The server marked it failed.
+        std::fs::write(
+            spool.join(format!("{}_error", workunit_of(&failed, 0, 0))),
+            "",
+        )
+        .unwrap();
+        // A good result with its host exported.
+        put_result(&spool, &workunit_of(&done, 0, 0), &result_for(&done));
+        hosts.insert(workunit_of(&done, 0, 0), (5, "1.5 linux".to_owned()));
+        // A result whose host is not exported yet is not read as done.
+        put_result(&spool, &workunit_of(&no_host, 0, 0), &result_for(&no_host));
+        // A unit that was never submitted is not looked at.
+        let unsent = plain_job(5);
+        let unit = units(tmp.path()).join(&unsent.id);
+        std::fs::create_dir_all(&unit).unwrap();
+        std::fs::write(unit.join(JOB_FILE), serde_json::to_vec(&unsent).unwrap()).unwrap();
+        // One that is already collected is not looked at either.
+        std::fs::write(units(tmp.path()).join(&waiting.id).join("collected"), "9").unwrap();
+        let s = collect(tmp.path(), &spool, &hosts, None, 100)
+            .await
+            .unwrap();
+        assert_eq!(
+            (s.units_collected, s.units_pending, s.units_failed),
+            (1, 2, 1)
+        );
+        assert!(s.hosts_failed.is_empty());
+        // Without a database writer nothing is marked collected, so a rerun sees it again.
+        assert!(!units(tmp.path()).join(&done.id).join("collected").exists());
+    }
+
+    #[tokio::test]
+    async fn collect_accepts_nothing_from_a_host_that_failed_a_spot_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let j = plain_job(0);
+        submitted_unit(tmp.path(), &j);
+        put_result(&spool, &workunit_of(&j, 0, 0), &result_for(&j));
+        let mut hosts = BTreeMap::new();
+        hosts.insert(workunit_of(&j, 0, 0), (7, "1.5 linux".to_owned()));
+        std::fs::write(tmp.path().join("bad-hosts.json"), "[7]").unwrap();
+        let s = collect(tmp.path(), &spool, &hosts, None, 100)
+            .await
+            .unwrap();
+        assert_eq!((s.units_collected, s.units_pending), (0, 1));
+        // The same result from another host is taken.
+        hosts.insert(workunit_of(&j, 0, 0), (8, "1.5 linux".to_owned()));
+        let s = collect(tmp.path(), &spool, &hosts, None, 100)
+            .await
+            .unwrap();
+        assert_eq!((s.units_collected, s.units_pending), (1, 0));
+    }
+
+    /// One spot unit with its first result from host 1; `replica` is what comes back for the
+    /// second host, if anything.
+    async fn spot_run(
+        replica: impl FnOnce(&QeTextJob, &Path, &mut BTreeMap<String, (i64, String)>),
+    ) -> CollectSummary {
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = tmp.path().join("spool");
+        std::fs::create_dir_all(&spool).unwrap();
+        let j = (1..300).map(job_of).find(|j| is_spot(&j.id)).unwrap();
+        submitted_unit(tmp.path(), &j);
+        put_result(&spool, &workunit_of(&j, 0, 0), &result_for(&j));
+        let mut hosts = BTreeMap::new();
+        hosts.insert(workunit_of(&j, 0, 0), (1, "1.5 linux".to_owned()));
+        replica(&j, &spool, &mut hosts);
+        collect(tmp.path(), &spool, &hosts, None, 100)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_spot_unit_is_collected_only_when_two_hosts_agree() {
+        // The replica has not come back.
+        let s = spot_run(|_, _, _| {}).await;
+        assert_eq!(
+            (s.units_collected, s.units_pending, s.spot_checked),
+            (0, 1, 0)
+        );
+        // It ran on the same host: another is asked for.
+        let s = spot_run(|j, spool, hosts| {
+            let wu = workunit_of(j, 0, 1);
+            put_result(spool, &wu, &result_for(j));
+            hosts.insert(wu, (1, "1.5 linux".to_owned()));
+        })
+        .await;
+        assert_eq!(
+            (s.units_collected, s.units_pending, s.spot_same_host),
+            (0, 1, 1)
+        );
+        // A second host agrees.
+        let s = spot_run(|j, spool, hosts| {
+            let wu = workunit_of(j, 0, 1);
+            put_result(spool, &wu, &result_for(j));
+            hosts.insert(wu, (2, "1.5 windows".to_owned()));
+        })
+        .await;
+        assert_eq!((s.units_collected, s.spot_checked), (1, 1));
+        assert!(s.hosts_failed.is_empty());
+        // A second host disagrees: neither is trusted and nothing is collected.
+        let s = spot_run(|j, spool, hosts| {
+            let wu = workunit_of(j, 0, 1);
+            let mut r = result_for(j);
+            r.rows[0].null_reason = Some("no_resource_file".into());
+            put_result(spool, &wu, &r);
+            hosts.insert(wu, (2, "1.5 windows".to_owned()));
+        })
+        .await;
+        assert_eq!((s.units_collected, s.spot_checked), (0, 0));
+        assert_eq!(s.hosts_failed, vec![1, 2]);
+        // The replica failed on the server: the unit waits for another one.
+        let s = spot_run(|j, spool, _| {
+            std::fs::write(spool.join(format!("{}_error", workunit_of(j, 0, 1))), "").unwrap();
+        })
+        .await;
+        assert_eq!((s.units_collected, s.units_pending), (0, 1));
+    }
+
+    #[test]
+    fn read_hosts_takes_tab_separated_lines_and_skips_bad_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("hosts.tsv");
+        std::fs::write(
+            &f,
+            "wu_a\t12\t1.5 x86_64-pc-linux-gnu\nwu_b\tnot-a-number\t1.5 p\nwu_c\t3\nwu_d\t4\t1.5 p \n\n",
+        )
+        .unwrap();
+        let hosts = read_hosts(&f).unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts["wu_a"], (12, "1.5 x86_64-pc-linux-gnu".to_owned()));
+        // The app version is trimmed.
+        assert_eq!(hosts["wu_d"], (4, "1.5 p".to_owned()));
+        assert!(read_hosts(&tmp.path().join("missing.tsv")).is_err());
+    }
+
+    #[test]
+    fn the_state_lock_admits_one_run_and_frees_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = StateLock::acquire(tmp.path()).unwrap();
+        let err = StateLock::acquire(tmp.path()).err().unwrap();
+        assert!(format!("{err:#}").contains("another submit or collect is running"));
+        drop(first);
+        assert!(StateLock::acquire(tmp.path()).is_ok());
+    }
+
+    #[test]
+    fn failed_hosts_are_kept_sorted_and_without_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(bad_hosts(tmp.path()).is_empty());
+        save_bad_hosts(tmp.path(), &[9, 3]).unwrap();
+        save_bad_hosts(tmp.path(), &[3, 5]).unwrap();
+        assert_eq!(bad_hosts(tmp.path()), vec![3, 5, 9]);
+        // A damaged file reads as no failed hosts rather than stopping a collect.
+        std::fs::write(tmp.path().join("bad-hosts.json"), "{").unwrap();
+        assert!(bad_hosts(tmp.path()).is_empty());
+    }
 }

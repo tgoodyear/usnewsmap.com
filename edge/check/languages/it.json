@@ -130,6 +130,12 @@
     "8",
     "9"
   ],
+  "guide_skip": [
+    "it-truth"
+  ],
+  "includes": [
+    "it-truth"
+  ],
   "insert_chars": [
     "à",
     "è",
@@ -161,5 +167,8 @@
     "̂": "circumflex"
   },
   "name": "Italian",
+  "serve_last": [
+    "it-truth"
+  ],
   "title": "Italian newspapers"
 }

@@ -114,6 +114,8 @@ starts. Caller-selected container paths are refused; HTTPS stores retain their
 existing behavior. Each configured local store is mounted read-write at its
 fixed path.
 
+In prod the hand-off settings use all three (checked 18 December 2026): `ocr-out` is a local on-prem directory shared over NFS by the BOINC host and the batch container, with `ocr-local` and `reference` beside it on the BOINC host. The batch container uses it for `ocr-sync`, and the scan fetcher's `publish-fetched` writes its list to it. Prod's hand-off settings name no Azure Blob endpoint.
+
 This only exposes staged files; it does not switch settings or establish
 authority. Reconcile existing on-prem content using source checksums and retained
 transfer receipts before downloading missing or changed objects. Qualify atomic

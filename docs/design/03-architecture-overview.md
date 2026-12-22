@@ -56,11 +56,13 @@ flowchart LR
     SCAN[Scan fetcher + scan cache]
     BOINC[BOINC server · controller]
     PG[(PostgreSQL<br/>OCR quality results)]
+    PGQ[(PostgreSQL · pgmq<br/>ocr-priority · ocr-bulk)]
+    LLAKE[(Local lake<br/>reference · curated OCR ALTO<br/>search log · OCR requests)]
+    EXCH[(OCR exchange<br/>ocr-out · local NFS)]
   end
   subgraph AZ["Azure"]
     LAKE[(Blob lake<br/>curated · reference · cache<br/>searches · ocr-requests)]
     IDX[(Index account<br/>spare's copy of the release)]
-    EXCH[(OCR exchange<br/>ocr-priority · ocr-bulk · ocr-out)]
     COS[(Cosmos DB<br/>pipeline state · index runs)]
     ACR[(Container registry)]
     MON[App Insights · Log Analytics<br/>alert rules]
@@ -71,7 +73,8 @@ flowchart LR
   W -->|while /readyz is ready| CADDY --> API --> QW
   W -.->|only when on-prem is down| SPARE
   SPARE -.-> IDX
-  API & SPARE --> LAKE
+  SPARE --> LAKE
+  API --> LLAKE
   API & SPARE --> COS
   API & SPARE --> MON
   ACR -->|attested images| API
@@ -81,9 +84,10 @@ flowchart LR
   PIPE --> COS
   PIPE -->|release| QW
   PIPE -->|release| IDX
-  PIPE -->|pages to OCR| EXCH
+  PIPE -->|pages to OCR| PGQ
   SCAN --> BOINC
-  BOINC <-->|claim · collect| EXCH
+  PGQ -->|claim| BOINC
+  BOINC -->|collect| EXCH
   BOINC <--> V
   V --> R2
   BOINC --> PG
@@ -91,16 +95,16 @@ flowchart LR
   B -. page images and links .-> LOC
 ```
 
-| Piece                 | Where it runs today                                                                                                                                                                                                                                                         |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Edge                  | Cloudflare: DNS, TLS, the cache rules and the health-check Worker in [`edge/fallback-worker/`](../../edge/fallback-worker/README.md), which sends each request to on-prem while its `/readyz` answers and to the Azure spare when it doesn't                                |
-| API, site and search  | One on-prem container behind the Cloudflare Tunnel `usnm-serving`: Caddy, the API image CI builds and attests, in blue/green colors, and the pinned Quickwit binary reading the index from local disk ([`scripts/onprem/serving/`](../../scripts/onprem/serving/README.md)) |
-| Azure spare           | The same API image and Quickwit in a Container Apps environment without a VNet, at zero replicas until the Worker wakes them, with its own copy of the current release ([search serving](../operations/search-serving.md#the-azure-cold-spare))                             |
-| Ingest and releases   | On-prem hosts with their own Azure Arc identities. Prod has no Container Apps ingest jobs (`USNM_INGEST_JOBS` is `false`; [environments and deploys](../operations/environments-and-deploys.md))                                                                            |
-| OCR                   | BOINC only: the BOINC server and its controller run on-prem ([BOINC server on-prem](../boinc/server/onprem.md)); work and results pass through the Azure exchange account's Storage queues and `ocr-out`                                                                    |
-| Shared state          | Azure: the Blob lake, Cosmos DB, the index account, the registry and Key Vault. Both serving origins read and write the same stores (ADR-0029 decision 7)                                                                                                                   |
-| OCR quality results   | On-prem PostgreSQL ([`scripts/onprem/quality/`](../../scripts/onprem/quality/README.md))                                                                                                                                                                                    |
-| Monitoring and alerts | Azure Monitor: Application Insights, Log Analytics and the alert rules in `infra/modules/`, with the on-prem hosts reporting through Arc                                                                                                                                    |
+| Piece                 | Where it runs today                                                                                                                                                                                                                                                                                                                                |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Edge                  | Cloudflare: DNS, TLS, the cache rules and the health-check Worker in [`edge/fallback-worker/`](../../edge/fallback-worker/README.md), which sends each request to on-prem while its `/readyz` answers and to the Azure spare when it doesn't                                                                                                       |
+| API, site and search  | One on-prem container behind the Cloudflare Tunnel `usnm-serving`: Caddy, the API image CI builds and attests, in blue/green colors, and the pinned Quickwit binary reading the index from local disk ([`scripts/onprem/serving/`](../../scripts/onprem/serving/README.md))                                                                        |
+| Azure spare           | The same API image and Quickwit in a Container Apps environment without a VNet, at zero replicas until the Worker wakes them, with its own copy of the current release ([search serving](../operations/search-serving.md#the-azure-cold-spare))                                                                                                    |
+| Ingest and releases   | On-prem hosts with their own Azure Arc identities. Prod has no Container Apps ingest jobs (`USNM_INGEST_JOBS` is `false`; [environments and deploys](../operations/environments-and-deploys.md))                                                                                                                                                   |
+| OCR                   | BOINC only: the BOINC server and its controller run on-prem ([BOINC server on-prem](../boinc/server/onprem.md)); work passes through the OCR queues, PostgreSQL with pgmq ([queues](../../scripts/onprem/queue/README.md)), and results through `ocr-out`, a local on-prem directory shared over NFS by the BOINC host and the ingest host         |
+| Shared state          | Azure: the Blob lake, Cosmos DB, the index account, the registry and Key Vault. The spare reads the Azure lake. The on-prem API reads a local lake and reaches Cosmos DB and Application Insights in Azure ([serving](../../scripts/onprem/serving/README.md)); ADR-0029 decision 7 describes the interim, when both origins used the Azure stores |
+| OCR quality results   | On-prem PostgreSQL ([`scripts/onprem/quality/`](../../scripts/onprem/quality/README.md))                                                                                                                                                                                                                                                           |
+| Monitoring and alerts | Azure Monitor: Application Insights, Log Analytics and the alert rules in `infra/modules/`, with the on-prem hosts reporting through Arc                                                                                                                                                                                                           |
 
 ## 3.4 Container view as first designed (Azure lean profile)
 

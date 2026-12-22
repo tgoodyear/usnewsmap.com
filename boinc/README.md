@@ -12,12 +12,12 @@ Volunteers should start with [docs/boinc/volunteer/README.md](../docs/boinc/volu
 
 ## Contents
 
-- `boinc/infra/boinc/`: the Azure fallback Bicep for the stock server (prod runs it on-prem and deploys only the identities, Key Vault, VNet and static site): a Container App (Apache, PHP and the stock daemons, one replica, no scale to zero), a MySQL flexible server, an Azure Files share, Key Vault, Log Analytics, a static site for the human pages, and a manual-trigger Container Apps Job that runs `usnm-boinc submit`. Lint and compile only.
+- `boinc/infra/boinc/`: the Azure fallback Bicep for the stock server (prod runs it on-prem and deploys only the identities, Key Vault, VNet and static site): a Container App (Apache, PHP and the stock daemons, one replica, no scale to zero), a MySQL flexible server, an Azure Files share, Key Vault, Log Analytics, a static site for the human pages, and a manual-trigger Container Apps Job that runs `usnm-boinc submit`. CI lints and compiles the Bicep, and also builds and smoke-tests the server and bridge images, runs the database TLS checks and builds the node client (the `contrib-compute`, `BOINC actual database TLS` and `BOINC stable node client` jobs in [What CI runs](../docs/guides/development.md#what-ci-runs)).
 - `project/`: `config.xml.template` (daemons come from `apps/daemons.xml`), `project.xml` and `plan_class_spec.xml` (the `docker` plan class).
 - `apps/`: container recipes, app templates, engine locks and native app support.
 - `images/`: the server image (stock BOINC, Apache, PHP and the daemons in one container), the bridge job image and the signed app-version image; see [docs/images.md](../docs/boinc/apps/images.md).
 - `boinc/scripts/provision-boinc.sh` and `boinc/scripts/build-boinc-images.sh`: provision the stack and build and pin its server and bridge images. For an Azure-hosted server, secrets and project initialization run as in-VNet Container Apps Jobs. The signing and app-version release workflow remains in `boinc/scripts/boinc-app-release.sh`; its private signing key stays offline.
-- `docs/`: [design](../docs/boinc/design.md), [interface](../docs/boinc/interface.md) (what is assumed of #441), and [verified facts](../docs/boinc/verified-facts.md) (each with its source and fetch date), and [images and deployment steps](../docs/boinc/apps/images.md).
+- The documents are in [`docs/boinc/`](../docs/boinc/README.md): [design](../docs/boinc/design.md), [interface](../docs/boinc/interface.md) (what is assumed of #441), [verified facts](../docs/boinc/verified-facts.md) (each with its source and fetch date), and [images and deployment steps](../docs/boinc/apps/images.md).
 
 The Rust apps and work generator remain in the workspace crates. Later options for anonymous volunteers, and a deferred fetch idea, are one short section each in the design.
 

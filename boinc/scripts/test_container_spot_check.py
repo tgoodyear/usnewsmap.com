@@ -468,6 +468,32 @@ class ContainerSpotTests(unittest.TestCase):
         self.tick()
         self.assertEqual([c for c in self.fake.spot_calls if c["submit"]], [])
 
+    def test_a_column_cut_plan_makes_no_replay_while_an_older_worker_is_loaded(self):
+        # A replay is a cut job with an unpinned unit (#2122): none while an older usnm_ocr is
+        # loaded. Comparisons of replays already out go on.
+        versions = {"min_version": 109, "versions": [
+            {"platform": "x86_64-pc-linux-gnu", "plan_class": "docker", "version_num": 110}]}
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "ocr_app_versions": versions}
+        self.fake.cut = True
+        self.config.update(column_cut=True, claim_languages=["eng"], column_cut_app_version=110)
+        self.cycle()
+        self.spot()["pending"].clear()
+        self.spot()["pending"][f"{1:064x}"] = {"spool": SPOOL, "at": NOW, "stage": "queued"}
+        self.spot()["pending"][f"{9:064x}"] = {"spool": SPOOL, "at": NOW, "stage": "submitted",
+                                               "source": 1, "target": 9}
+        self.fake.waiting.clear()
+        self.fake.spot_calls.clear()
+        self.tick()
+        self.assertEqual(self.fake.spot_calls[-1]["submit"], f"{1:064x}")
+        versions["versions"].append({"platform": "x86_64-pc-linux-gnu", "plan_class": "docker",
+                                     "version_num": 109})
+        self.fake.spot_calls.clear()
+        self.tick()
+        (call,) = self.fake.spot_calls
+        self.assertEqual(call["submit"], "")
+        self.assertIn(f"{9:064x}=1:9:", call["check"])
+
     def test_peers_are_the_hosts_the_inventory_saw_ask_for_work(self):
         self.fake.cpus = {1: 8, 9: 8, 2: 4}
         self.cycle()

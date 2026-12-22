@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import tempfile
 from pathlib import Path
 import re
 import shutil
@@ -72,8 +73,7 @@ def event(event_id="e1", kind="artifact", when=T0, **kwargs):
 class CatalogTests(unittest.TestCase):
     def setUp(self):
         # Explicit project-local scratch, never the OS temporary directory.
-        self.work = ROOT / (".catalog-test-" + uuid.uuid4().hex)
-        self.work.mkdir(mode=0o700)
+        self.work = Path(tempfile.mkdtemp(prefix="catalog-test-"))
         self.db = self.work / "catalog.sqlite"
         self.batch_counter = 0
 
@@ -232,9 +232,22 @@ class CatalogTests(unittest.TestCase):
             # Recording the batch becomes one long statement, as on a cold cache.
             conn.execute("""CREATE TRIGGER slow AFTER INSERT ON batches BEGIN SELECT count(*) FROM
                 (SELECT 1 FROM events a, events b, events c, events d LIMIT 100000000); END""")
-        with mock.patch.object(c, "REFRESH_SECONDS", 0.5):
+        path = self.throughput(ocr_import_pages=[1, 2, 3])
+        real_ingest = c.ingest
+
+        def ingest_with_short_deadline(db, batch, deadline=None):
+            # refresh_live reads and validates its inputs before it opens the catalog, and on a
+            # busy machine that alone can outlast a short REFRESH_SECONDS. What is proved here is
+            # that the deadline handed to ingest bounds the transaction, so ingest gets a deadline
+            # of 0.5 s counted from the moment it is called.
+            self.assertIsNotNone(deadline)
+            return real_ingest(db, batch, time.monotonic() + 0.5)
+
+        # The refresh's own deadline is long, so the steps before the ingest cannot run out of it.
+        with mock.patch.object(c, "REFRESH_SECONDS", 300), \
+                mock.patch.object(c, "ingest", ingest_with_short_deadline):
             with self.assertRaises(sqlite3.OperationalError) as caught:
-                self.refresh(self.throughput(ocr_import_pages=[1, 2, 3]))
+                self.refresh(path)
         self.assertEqual(c.failure_cause(caught.exception), "SQLITE_INTERRUPT")
         self.assertEqual(self.committed_batches(), before)
 
@@ -491,7 +504,7 @@ class CatalogTests(unittest.TestCase):
         evidence = self.work / "cached-evidence.jsonl"
         self.cli("ingest-cached-scans", "--index", str(index), "--scan-root", str(scan_root), "--cache-set", "keep",
                  "--evidence-out", str(evidence), "--batch-id", "cached-1",
-                 "--source", "pve-big-stat")
+                 "--source", "storage-host-stat")
         item = c.query(self.db, "artifact", {})["items"][0]
         self.assertEqual(item["page_id"], "loc:" + doc)
         self.assertEqual(item["data"]["state"], "present")
@@ -503,25 +516,25 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(c.timestamp(fetched), fetched)
         scan.unlink()
         c.ingest_cached_scans(self.db, index, scan_root,
-                              self.work / "cached-missing.jsonl", "cached-2", "pve-big-stat", "keep")
+                              self.work / "cached-missing.jsonl", "cached-2", "storage-host-stat", "keep")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["state"], "missing")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["condition"], "absent")
         # Wrong-size files are not considered present either.
         scan.write_bytes(b"x")
         c.ingest_cached_scans(self.db, index, scan_root,
-                              self.work / "cached-size.jsonl", "cached-3", "pve-big-stat", "keep")
+                              self.work / "cached-size.jsonl", "cached-3", "storage-host-stat", "keep")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["state"], "missing")
         self.assertEqual(c.query(self.db, "artifact", {})["items"][0]["data"]["condition"], "size_mismatch")
         self.assertIn("artifact_size_mismatch", {i["code"] for i in c.snapshot(self.db)["issues"]})
         with self.assertRaises(c.CatalogError):
-            c.ingest_cached_scans(self.db, index, scan_root, evidence, "cached-4", "pve-big-stat", "keep")
+            c.ingest_cached_scans(self.db, index, scan_root, evidence, "cached-4", "storage-host-stat", "keep")
         self.assertEqual(c.ingest(self.db, evidence)["inserted"], 0)
         # Untrusted cache coordinates cannot traverse outside the provided root.
         row["batch"] = "../escape"
         index.write_text(c.canonical(row) + "\n")
         with self.assertRaises(c.CatalogError):
             c.ingest_cached_scans(self.db, index, scan_root,
-                                  self.work / "bad.jsonl", "bad", "pve-big-stat", "keep")
+                                  self.work / "bad.jsonl", "bad", "storage-host-stat", "keep")
         self.assertFalse((self.work / "bad.jsonl").exists())
 
     def test_actual_worker_capture_success_failures_roundtrip(self):
@@ -2110,8 +2123,7 @@ class BoincJournalTests(unittest.TestCase):
     and the field lists of the bridge's Record and ResultManifest; no live journal was read."""
 
     def setUp(self):
-        self.work = ROOT / (".catalog-test-" + uuid.uuid4().hex)
-        self.work.mkdir(mode=0o700)
+        self.work = Path(tempfile.mkdtemp(prefix="catalog-test-"))
         self.db = self.work / "catalog.sqlite"
         self.journal = self.work / "journal"
         self.job = json.loads(BOINC_JOB.read_text())
@@ -2153,8 +2165,100 @@ class BoincJournalTests(unittest.TestCase):
         job["id"] = c.boinc_job_identity(job)
         return job
 
+    def test_a_result_with_the_default_kind_written_out_matches_a_job_without_it(self):
+        # #2490: the bridge serializes the default kind away, so either spelling is the same engine.
+        self.assertNotIn("kind", self.job["engine"])
+        result = self.result()
+        result["engine"] = dict(result["engine"], kind="tesseract")
+        self.write(self.record(stage="published"), result)
+        self.assertEqual(self.ingest()["inserted"], 1)
+        self.assertEqual(self.runs()[0]["data"]["result"]["elapsed_ms"], 4200)
+
+    def test_another_kind_in_the_result_is_still_rejected(self):
+        result = self.result()
+        result["engine"] = dict(result["engine"], kind="ndlocr-lite")
+        self.write(self.record(stage="published"), result)
+        with self.assertRaisesRegex(c.CatalogError, "does not match its job"):
+            self.ingest()
+
+    def test_a_journal_over_one_batch_is_ingested_in_parts_and_reruns_cleanly(self):
+        # #2490: a journal over the batch limit used to fail whole. The limit is lowered here so
+        # five jobs stand in for more than 10,000.
+        for number in range(5):
+            self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-%d" % (number + 2))))
+        with mock.patch.object(c, "BOINC_PART_EVENTS", 2):
+            first = self.ingest("big")
+            self.assertEqual((first["inserted"], first["parts"], first["replayed"]), (5, 3, False))
+            self.assertEqual(len(self.runs()), 5)
+            parts = sorted(path.name for path in self.work.glob("big.p*.jsonl"))
+            self.assertEqual(parts, ["big.p0001.jsonl", "big.p0002.jsonl", "big.p0003.jsonl"])
+            self.assertFalse((self.work / "big.jsonl").exists())
+            # A run cut short after its first part: the same read again finishes the rest.
+            (self.work / "big.p0003.jsonl").unlink()
+            (self.work / "big.p0002.jsonl").unlink()
+            conn = sqlite3.connect(self.db)
+            with conn:
+                conn.execute("DELETE FROM latest WHERE event_id IN (SELECT event_id FROM events "
+                             "WHERE batch_id IN ('big.p0002','big.p0003'))")
+                conn.execute("DELETE FROM events WHERE batch_id IN ('big.p0002','big.p0003')")
+                conn.execute("DELETE FROM batches WHERE batch_id IN ('big.p0002','big.p0003')")
+            conn.close()
+            again = self.ingest("big")
+            self.assertEqual((again["inserted"], again["replayed_parts"]), (3, 1))
+            self.assertEqual(self.ingest("big")["replayed"], True)
+            self.assertEqual(len(self.runs()), 5)
+            # A part file that differs from this read is refused, not overwritten.
+            (self.work / "big.p0001.jsonl").write_text("{}\n")
+            with self.assertRaisesRegex(c.CatalogError, "exists with other content"):
+                self.ingest("big")
+
+    def test_a_part_is_also_cut_by_size(self):
+        for number in range(3):
+            self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-%d" % (number + 2))))
+        c.ingest_boinc_journal(self.work / "probe.sqlite", self.journal, self.work / "probe.jsonl", "probe",
+                               "bridge-test-fixture", "2026-10-11T00:00:00Z")
+        line = max(len(raw) + 1 for raw in (self.work / "probe.jsonl").read_bytes().splitlines())
+        with mock.patch.object(c, "MAX_BATCH", 2 * line + 4):  # Two lines fit, two with suffixes do not.
+            result = self.ingest("sized")
+        self.assertEqual((result["inserted"], result["parts"]), (3, 3))
+        # A read that fits one batch unsuffixed stays one batch, even at the edge.
+        with mock.patch.object(c, "MAX_BATCH", 3 * line + 4):
+            again = c.ingest_boinc_journal(self.work / "edge.sqlite", self.journal, self.work / "edge.jsonl",
+                                           "edge", "bridge-test-fixture", "2026-10-11T00:00:00Z")
+        self.assertEqual(again["parts"], 1)
+
+    def test_a_batch_id_keeps_its_layout(self):
+        self.write(self.record())
+        self.ingest("layout")
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-2")))
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-3")))
+        with mock.patch.object(c, "BOINC_PART_EVENTS", 2), \
+                self.assertRaisesRegex(c.CatalogError, "another part layout"):
+            c.ingest_boinc_journal(self.db, self.journal, self.work / "layout2.jsonl", "layout",
+                                   "bridge-test-fixture", "2026-10-11T00:00:00Z")
+
+    def test_a_fifo_at_the_evidence_path_is_refused_without_waiting(self):
+        self.write(self.record())
+        os.mkfifo(self.work / "fifo.jsonl")
+        with self.assertRaisesRegex(c.CatalogError, "regular file"):
+            self.ingest("fifo")
+
     def test_the_fixture_job_id_is_the_contract_crates_real_hash(self):
         self.assertEqual(c.boinc_job_identity(self.job), self.job["id"])
+
+    def test_scores_read_as_the_rust_contract_reads_them(self):
+        # The same values as legacy_score_tests in the contract crate (#2600).
+        self.assertEqual(c.boinc_legacy_score(0.23529411764705882), 0.2352941176470588)
+        self.assertEqual(c.boinc_legacy_score(32769.0 / 262144.0), 12500381469726562 / 1e17)
+        for same in (0.17192268565615462, 0.1724137931034483, 0.1, 1.0 / 3.0, 0.0, 1.0, 2.5e-9, None):
+            self.assertEqual(c.boinc_legacy_score(same), same)
+
+    def test_an_affected_score_accepts_the_new_and_the_exact_id(self):
+        job = json.loads(json.dumps(self.job))
+        job["message"]["score"] = 0.23529411764705882
+        new, exact = c.boinc_job_identity(job), c.boinc_job_identity(job, score=0.23529411764705882)
+        self.assertNotEqual(new, exact)
+        self.assertEqual(c.boinc_job_identities(job), {new, exact})
 
     def test_a_submitted_and_a_published_job_become_page_runs(self):
         published = self.other_job("sn00000001/1900-01-01/ed-1/seq-2")
@@ -2270,6 +2374,24 @@ class BoincJournalTests(unittest.TestCase):
             shutil.rmtree(self.journal, ignore_errors=True)
             self.write(self.record(stage="failed", error="failed", terminal=terminal, result_exit_status=bad))
             with self.assertRaises(c.CatalogError):
+                self.ingest("bad")
+
+    def test_a_cut_re_reads_marker_is_read_and_not_kept(self):
+        # #2122: the bridge marks a listed page of a column-cut plan with the list's sha256.
+        cut = copy.deepcopy(self.job)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        self.write(self.record(cut, reread="ab" * 32))
+        self.assertEqual(self.ingest()["inserted"], 1)
+        (item,) = self.runs()
+        self.assertTrue(item["data"]["engine"]["column_cut"])
+        self.assertNotIn("reread", json.dumps(item["data"]))
+        self.assertNotIn("reread", (self.work / "boinc-1.jsonl").read_text())
+        # A marker on a whole-page read, or one that is not a sha256, is refused.
+        for job, bad in ((self.job, "ab" * 32), (cut, "AB" * 32), (cut, "ab" * 31), (cut, 1), (cut, ["ab" * 32])):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            self.write(self.record(job, reread=bad))
+            with self.subTest(bad=bad), self.assertRaisesRegex(c.CatalogError, "re-read marker"):
                 self.ingest("bad")
 
     def test_failed_jobs_are_counted_by_class_and_profile(self):
@@ -2397,6 +2519,50 @@ class BoincJournalTests(unittest.TestCase):
             ingest_retry(good, native={"previous_image": "sha256:" + "a" * 64,
                                        "previous_timeout_secs": 1800, "target_host": 13}, tag="both")
 
+    def test_a_platform_reroute_retry_carries_both_notes(self):
+        # #1919: a page another platform's build failed is re-read natively on the one host named,
+        # so its journal has the native note and a provenance naming the parent platform (#2490).
+        def ingest_reroute(provenance=None, native=None, tag="ok"):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            failed = self.other_job("sn00000001/1900-01-01/ed-1/seq-3")
+            retry = copy.deepcopy(failed)
+            retry.update(v=2, attempt=1, retry_of=failed["id"], id="d" * 64)
+            parent_image = "sha256:" + "c" * 64
+            self.assertNotEqual(retry["engine"]["image"], parent_image)
+            native = {"previous_image": parent_image, "target_host": 13,
+                      "previous_timeout_secs": retry["engine"]["timeout_secs"], **(native or {})}
+            provenance = {"retry_of": failed["id"], "parent_image": parent_image,
+                          "reason": "platform-reroute", "target_hosts": [13],
+                          "parent_platform": "windows_x86_64", **(provenance or {})}
+            provenance = {k: v for k, v in provenance.items() if v is not None}
+            terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
+            self.write(self.record(failed, stage="failed", error="failed for good", terminal=terminal))
+            ledger = {"batch_version": 1, "reason": "bulk", "language": "eng", "plan": "plan-a", "attempt": 1,
+                      "request_day": None, "queued_at": "2026-10-10T12:00:00.000000Z"}
+            body = {"previous_job": failed["id"], "previous_attempt": 0,
+                    "previous_workunit": "usnm_" + failed["id"], "previous_ledger": ledger,
+                    "terminal": terminal, "previous_error": "failed", "app_version_num": 7,
+                    "reviewed_reason": "reviewed", "native": native, "provenance": provenance}
+            self.write(self.record(retry, stage="reserved", retry=body))
+            return self.ingest(tag)
+
+        self.assertEqual(ingest_reroute()["inserted"], 2)
+        bad = {
+            "platform is upper case": ({"parent_platform": "Windows"}, None),
+            "platform is empty": ({"parent_platform": ""}, None),
+            "platform is too long": ({"parent_platform": "x" * 33}, None),
+            "platform is not a string": ({"parent_platform": 7}, None),
+            "platform without the re-route reason": ({"reason": "slow-class"}, None),
+            "re-route reason without a platform": ({"parent_platform": None}, None),
+            "host is not the native host": ({"target_hosts": [14]}, None),
+            "parent image is not the native one": ({"parent_image": "sha256:" + "b" * 64}, None),
+            "deadline is not the parent's": (None, {"previous_timeout_secs": 1}),
+            "more than 64 hosts": ({"target_hosts": list(range(1, 66))}, None),
+        }
+        for name, (provenance, native) in bad.items():
+            with self.subTest(name), self.assertRaises(c.CatalogError):
+                ingest_reroute(provenance, native, tag="bad-" + name.replace(" ", "-"))
+
     def test_a_half_prepared_job_directory_is_skipped_and_counted(self):
         self.write(self.record())
         (self.journal / "jobs" / ("9" * 64)).mkdir()
@@ -2515,6 +2681,75 @@ class BoincJournalTests(unittest.TestCase):
         self.write(self.record(job))
         self.assertEqual(self.ingest()["inserted"], 1)
 
+    def test_column_cut_is_in_the_identity_only_when_on(self):
+        # #2122: a legacy job (no column_cut) and one written out with column_cut false share the
+        # bridge's id; a cut job has its own, and its projection says it was cut.
+        legacy = copy.deepcopy(self.job)
+        self.assertNotIn("column_cut", legacy["engine"])
+        self.assertEqual(c.boinc_job_identity(legacy), legacy["id"])
+        off = copy.deepcopy(legacy)
+        off["engine"]["column_cut"] = False
+        self.assertEqual(c.boinc_job_identity(off), legacy["id"])
+        cut = copy.deepcopy(legacy)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        self.assertNotEqual(cut["id"], legacy["id"])
+        for job, flag in ((legacy, None), (off, None), (cut, True)):
+            with self.subTest(flag=flag, written=job["engine"].get("column_cut")):
+                page_id, projection = c.adapt_boinc_record(self.record(job), job["id"])
+                self.assertEqual(projection["engine"].get("column_cut"), flag)
+                c.check_boinc_run(projection, page_id)
+        for bad in (1, "true", None):
+            job = copy.deepcopy(legacy)
+            job["engine"]["column_cut"] = bad
+            with self.subTest(bad=bad), self.assertRaises(c.CatalogError):
+                c.adapt_boinc_record(self.record(job), job["id"])
+        page_id, projection = c.adapt_boinc_record(self.record(cut), cut["id"])
+        projection["engine"]["column_cut"] = False
+        with self.assertRaisesRegex(c.CatalogError, "column_cut"):
+            c.check_boinc_run(projection, page_id)
+
+    def test_a_default_column_cut_matches_its_result_either_way(self):
+        # The bridge compares engines as structs: column_cut false written out equals it left
+        # out, on the record's job or on the result's engine, and true matches only true.
+        legacy = copy.deepcopy(self.job)
+        off = copy.deepcopy(legacy)
+        off["engine"]["column_cut"] = False
+        for job, result_engine in ((legacy, off["engine"]), (off, legacy["engine"])):
+            with self.subTest(job=job["engine"].get("column_cut"), result=result_engine.get("column_cut")):
+                result = dict(self.result(job), engine=copy.deepcopy(result_engine))
+                _, projection = c.adapt_boinc_record(self.record(job, stage="published"), job["id"], result)
+                self.assertIsNotNone(projection["result"])
+        cut = copy.deepcopy(legacy)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        with self.assertRaisesRegex(c.CatalogError, "does not match its job"):
+            c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"],
+                                 dict(self.result(cut), engine=copy.deepcopy(off["engine"])))
+        c.adapt_boinc_record(self.record(cut, stage="published"), cut["id"], self.result(cut))
+        # Rust's Engine takes only a bool: 0, 1 and "true" on the result's engine are refused.
+        for job in (legacy, cut):
+            for bad in (0, 1, "true"):
+                engine = dict(copy.deepcopy(job["engine"]), column_cut=bad)
+                with self.subTest(job=job["engine"].get("column_cut"), bad=bad), \
+                        self.assertRaisesRegex(c.CatalogError, "invalid BOINC column_cut"):
+                    c.adapt_boinc_record(self.record(job, stage="published"), job["id"],
+                                         dict(self.result(job), engine=engine))
+
+    def test_a_hand_ingested_run_takes_the_cut_only_on_a_tesseract_page_job(self):
+        cut = copy.deepcopy(self.job)
+        cut["engine"]["column_cut"] = True
+        cut["id"] = c.boinc_job_identity(cut)
+        page_id, projection = c.adapt_boinc_record(self.record(cut), cut["id"])
+        c.check_boinc_run(copy.deepcopy(projection), page_id)
+        line = copy.deepcopy(projection)
+        line["line_job"] = True
+        ndlocr = copy.deepcopy(projection)
+        ndlocr["engine"]["kind"] = "ndlocr-lite"
+        for bad in (line, ndlocr):
+            with self.assertRaisesRegex(c.CatalogError, "Tesseract page jobs only"):
+                c.check_boinc_run(bad, page_id)
+
     def test_findings_the_bridge_would_reject_fail_the_batch(self):
         def case(mutate):
             shutil.rmtree(self.journal, ignore_errors=True)
@@ -2542,9 +2777,18 @@ class BoincJournalTests(unittest.TestCase):
             job["message"]["language"] = "jpn"
         def scan_off_loc(job, record):
             job["scan"]["url"] = "https://example.com/x.jp2"
+        def column_cut_on_a_line_job(job, record):
+            line_job_with_the_wrong_psm(job, record)
+            job["lines"]["psm"] = job["engine"]["psm"] = 13
+            job["lines"]["language"], job["message"]["language"] = "chr", "chr"
+            job["engine"]["column_cut"] = True
+        def column_cut_on_ndlocr(job, record):
+            job["message"]["language"] = "jpn"
+            job["engine"].update(kind="ndlocr-lite", column_cut=True)
         for mutate in (unsupported_version, retry_missing_its_journal, retry_with_partial_journal,
                        line_job_with_the_wrong_psm, line_job_with_no_lines, page_job_with_the_wrong_psm,
-                       japanese_page_on_tesseract, scan_off_loc):
+                       japanese_page_on_tesseract, scan_off_loc, column_cut_on_a_line_job,
+                       column_cut_on_ndlocr):
             with self.subTest(mutate.__name__), self.assertRaises(c.CatalogError):
                 case(mutate)
                 self.ingest("bad-" + mutate.__name__.replace("_", "-"))

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup of the on-prem BOINC MySQL on CT 230 (#942). Safe to re-run: keeps the CA,
+# One-time setup of the on-prem BOINC MySQL in the BOINC server container (#942). Safe to re-run: keeps the CA,
 # certs, data and secrets that already exist.
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

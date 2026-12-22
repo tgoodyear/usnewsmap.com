@@ -522,9 +522,8 @@ fake migration.
    classes (`docker`, `docker_mt`, `docker_nvidia_cuda`, `docker_mt_2b`, `docker_nvidia_cuda_8b`).
    - `usnm_ocr`, `usnm_assess`, `usnm_gold` and container `usnm_quality` use `--plan-class docker`
      (the default) and `images.worker` from `boinc/infra/boinc/env/<env>.json`.
-   - `usnm_surya` (#516) and container `usnm_qwen` (#522) have their own worker images
-     (`.github/workflows/boinc-surya.yml` and `.github/workflows/boinc-qwen.yml`). Surya retains
-     `docker_mt` and `docker_nvidia_cuda`; Qwen uses **separate immutable 2B/8B images** with
+   - Container `usnm_qwen` (#522) has its own worker images
+     (`.github/workflows/boinc-qwen.yml`). Qwen uses **separate immutable 2B/8B images** with
      `docker_mt_2b` and `docker_nvidia_cuda_8b`, passed with `--plan-class` and the
      corresponding digest-pinned `--worker-image`. Qwen release checks reject legacy dual-model
      or wrong-model images using anonymous config metadata; signing is unchanged. See
@@ -728,6 +727,10 @@ flowchart LR
    `publish-appver.sh` with the server's settings and mounts, as the Azure job did. Nothing goes
    to ACR, and `images.appver` isn't written: the on-prem host has no publish job to keep on
    it. `--prepare-only` builds the image and stops, printing the publish command to run there.
+
+### The column cut (#2122)
+
+A job's engine may set `column_cut` (`usnm-boinc export --column-cut`, or a plan's `column_cut`). The engine is `deny_unknown_fields`, so a worker built before the field refuses every such job instead of reading the page whole. Release a `usnm_ocr` version whose worker has the field, and onboard its hosts with gold for the new image, before any plan sets the key; the plan's `column_cut_app_version` names that version, and its tick submits nothing while an older page version is loaded. `usnm_ocr_native` doesn't take the cut: its CPU limit is per Tesseract process, so the strips of one page would each get a full limit, and the native worker refuses the job. Jobs without the cut are unchanged: the field is not written when off, and their ids stay the same.
 
 ### Held versions
 
@@ -951,10 +954,8 @@ python3 boinc/scripts/acceptance.py --env prod \
 
 Remove `--dry-run` only with the maintainer's approval for the production run.
 The scripts no longer take a `--coordination-claim` URL: #529, the issue it
-pointed to, is closed. `acceptance.py` still accepts the argument and ignores it
-with a note on stderr, because a pipeline checkout older than `main` passes it;
-`boinc-app-release.sh` rejects it. No automation here approves paid resources or
-publishes an app on its own.
+pointed to, is closed. `acceptance.py` and `boinc-app-release.sh` both reject it.
+No automation here approves paid resources or publishes an app on its own.
 
 Example **operator-local, secret-free** config for an existing dedicated client
 (the paths/transport must be adapted to the actual test installation):

@@ -1,4 +1,4 @@
-# The quality wave's page JPEG cache (#850), in the scan-fetch container (CT 211):
+# The quality wave's page JPEG cache (#850), in the scan-fetch container:
 # quality-jpeg-cache.py converts the listed masters with the runner's recipe and puts
 # them in the BOINC hand-off container as quality-jpeg/<recipe>/<blob name>.jpg, as
 # the container's Arc machine identity. It reads /tank/ocr/scans and asks LoC for

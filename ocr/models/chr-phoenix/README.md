@@ -82,7 +82,7 @@ xychart-beta
 
 ## Training
 
-Everything ran on pve-big's CPUs in the `recipe/Containerfile` image (Debian trixie, Tesseract 5.5.0).
+Everything ran on the storage host's CPUs in the `recipe/Containerfile` image (Debian trixie, Tesseract 5.5.0).
 
 1. **Glyph bank.** `crates/usnm-glyphs` cut LoC's ALTO word boxes from 190 page scans and split each word LoC read as a known New Testament form into its letters. Of its 92,139 glyphs, it kept the 87,657 that agreed with their nearest neighbours on other pages. Word-initial Ꮎ is its own class. Pages of the frozen test set are excluded from everything below.
 

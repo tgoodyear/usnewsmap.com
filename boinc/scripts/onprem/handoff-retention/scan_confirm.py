@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lists the scans whose copy is confirmed on the storage host, for the hand-off retention step.
 
-The BOINC host (CT 230) never reads /tank/ocr, and the scan server's allow list does not
+The BOINC server container never reads /tank/ocr, and the scan server's allow list does not
 include it, so it cannot ask whether a scan it holds a second copy of still has its original.
 This runs on the storage host, which sees /tank/ocr/scans (keep/ and buffer/) and
 /cold/ocr-scans (where scan-cold-mover moves buffer batches, leaving symlinks), and writes the

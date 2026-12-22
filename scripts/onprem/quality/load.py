@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Loads OCR-quality results into usnm_quality (#962), as quality_loader.
 
-Runs where the files are read, on-prem (the batch container CT215, which mounts the curated
+Runs where the files are read, on-prem (the batch container, which mounts the curated
 copy read-only); it writes only the database. Rows go through psql (COPY into a temporary
 table, then INSERT ... ON CONFLICT), so a rerun replaces what it loaded before.
 
@@ -37,7 +37,7 @@ locsw    which software made LoC's OCR, one row per bulk OCR archive (usnm-ocr-w
 refresh  rebuilds quality.page_summary (quality_loader only).
 
 DSN is a libpq connection string with the client certificate, for example
-"host=usnm-queue.tjg.fyi dbname=usnm_quality user=quality_loader sslmode=verify-full
+"host=<queue-host> dbname=usnm_quality user=quality_loader sslmode=verify-full
 sslcert=... sslkey=... sslrootcert=...".
 """
 import argparse

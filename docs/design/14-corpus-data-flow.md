@@ -173,7 +173,7 @@ adapter and timestamp. Until connected, the corresponding stage is unknown.
    failures and execution/acceptance separation.
 3. Add dashboard snapshot support and remove intentionally retired node 4 from
    active OCR polling. Preserve host monitoring, TLS and access restrictions.
-4. Review and merge scoped PRs; deploy the dashboard on existing CT 212 with a
+4. Review and merge scoped PRs; deploy the dashboard on the existing dashboard container with a
    preserved binary/config rollback. Seed only evidence observed from real
    sources, showing all unconnected stages as unknown.
 5. Activate adapters and worker emission on approved hosts without interrupting
@@ -226,15 +226,15 @@ file stat does not replace that dated acceptance or prove current cloud presence
 
 ## Deployed baseline and run ingestion
 
-CT 212 runs `usnm-data-catalog.service` on `127.0.0.1:8764`, beside the
+The dashboard container runs `usnm-data-catalog.service` on `127.0.0.1:8764`, beside the
 dashboard and five-minute observer. The database and retained evidence are under
 `/var/lib/usnm-data-flow`; executables are under `/usr/local/lib/usnm-data-flow`.
 The query listener is not exposed through the LAN dashboard. Administrators can
-query it through the existing host access:
+query it through the existing host access (`<onprem-host>` is the storage host and `<dashboard-ct>` the dashboard container's ID):
 
 ```bash
-ssh root@pve-big.tjg.fyi \
-  'pct exec 212 -- curl --fail --silent http://127.0.0.1:8764/health'
+ssh root@<onprem-host> \
+  'pct exec <dashboard-ct> -- curl --fail --silent http://127.0.0.1:8764/health'
 ```
 
 `/page?page_id=loc%3A<doc_id>` returns page evidence; `/runs` and `/executions`
@@ -356,7 +356,7 @@ other subcommands; the unit's two-minute `TimeoutStartSec` still bounds the
 process. The 60 seconds cover the ingest transaction and each wait for a lock,
 including the commit's: before each wait the busy timeout is set to what is left,
 and once none is left the run fails with `catalog deadline exceeded`. Two seconds
-was too short once deployed (#1436). On CT 212 the first run failed after 2.5
+was too short once deployed (#1436). On the dashboard container the first run failed after 2.5
 seconds and the two runs in the next 10 minutes passed in about 1.5 seconds, but
 from the next hour every hourly run failed after 2.3 to 2.5 seconds with about 0.5
 seconds of CPU. The error named no cause; a missed deadline on a cold page cache,
@@ -461,7 +461,20 @@ present, `jobs/<job id>/accepted/result.json`. It does not read the scan, the te
 or the layout, and a job directory that has no `record.json` yet is skipped and
 counted in the result. Anything the bridge would reject (an unknown field, a job
 directory that is not the job's id, a result for another job or scan, a symlink,
-an oversized file) fails the whole batch.
+an oversized file) fails the whole batch. A result whose engine writes out the
+default `kind: "tesseract"` matches a job that leaves it out, as it does in the
+bridge.
+
+A journal of any size is ingested. When it holds more than 10,000 jobs, or its
+evidence would pass 16 MiB, it is cut in job-id order into numbered parts: batch
+`<batch id>.p0001` in `<evidence-out stem>.p0001<suffix>`, and so on. Each part
+commits on its own. If a run stops partway and the journal has not changed, the
+same command with the same `--observed-at` finishes it: parts already in replay,
+an evidence file with the same bytes is reused, and one with other bytes is
+refused. The bridge keeps updating job records, so a read of a changed journal
+needs a new `--batch-id` and a later `--observed-at`. A batch id stays with the
+layout it was first ingested in, one batch or parts. The result reports `parts`
+and, for a cut journal, `replayed_parts`.
 
 Each row has the page's `loc:<doc_id>` page id and these fields:
 

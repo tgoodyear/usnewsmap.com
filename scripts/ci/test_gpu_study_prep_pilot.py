@@ -5,12 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docs/reports/2026-11-gpu-studies/scripts/prep-pilot.sh"
-FIXTURES = ROOT / f".gpu-study-prep-pilot-tests-{os.getpid()}"
+FIXTURES = Path(tempfile.gettempdir()).resolve() / f".gpu-study-prep-pilot-tests-{os.getpid()}"
 
 
 BOINC = r'''#!/usr/bin/env python3

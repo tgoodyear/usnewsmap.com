@@ -835,7 +835,10 @@ class HeldArchive(unittest.TestCase):
                                 INVOCATION_ID="fedcba9876543210fedcba9876543210")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("another held-page archive is running", done.stderr)
-        self.assertEqual(list(Path(f"{lock}.queued.d").iterdir()), [])
+        # On a busy machine the 1 s can pass before the run reaches the lock: it then never
+        # waits, so it never makes the marker directory. Either way no marker is left.
+        queued = Path(f"{lock}.queued.d")
+        self.assertEqual(list(queued.iterdir()) if queued.exists() else [], [])
 
     def test_a_run_outside_systemd_marks_nothing(self):
         lock = self.root / "lock"

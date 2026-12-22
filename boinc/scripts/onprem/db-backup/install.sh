@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sets up the off-site BOINC MySQL backups (db-backup.sh) on the BOINC host, CT 230. Run as root
+# Sets up the off-site BOINC MySQL backups (db-backup.sh) in the BOINC server container. Run as root
 # there from a checkout of reviewed main. Safe to run again; it restarts nothing and changes no
 # MySQL setting.
 #

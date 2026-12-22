@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The on-prem quality feeder (#962): turns scans we already hold into usnm_quality inputs.
 
-It runs in the batch container CT215 on pve-laptop and makes no LoC request. Each page's
-scan comes from pve-big's scan server (the keep set on tank, read over the LAN), its texts
+It runs in the batch container and makes no LoC request. Each page's
+scan comes from the storage host's scan server (the keep set on tank, read over the LAN), its texts
 from the on-prem curated copy (/srv/curated, read-only), and its ALTO is empty, as in
-v1-wave9 (LoC's ALTO would be a LoC request, and CT211's fetcher is the only LoC client).
+v1-wave9 (LoC's ALTO would be a LoC request, and the scan-fetch container's fetcher is the only LoC client).
 Our own ALTO, where ocr-local has it, goes beside the texts as <doc_id>.ours.xml.
 
   quality_feed.py select --index FILE --staged FILE --curated DIR --count N --out FILE

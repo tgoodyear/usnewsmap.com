@@ -1,5 +1,5 @@
-# On pve-laptop: upsert one verified partial scope under CT230's bridge lock.
-# Complete campaign outputs are not replaced. Never runs on pve-big.
+# On the batch container's host: upsert one verified partial scope under the BOINC server container's bridge lock.
+# Complete campaign outputs are not replaced. Never runs on the storage host.
 [Unit]
 Description=usnewsmap bounded partial canonical quality results into usnm_quality
 Wants=network-online.target
@@ -9,8 +9,8 @@ ConditionPathExists=/etc/usnm/quality-ship.env
 [Service]
 Type=oneshot
 SuccessExitStatus=75
+# SERVER_HOST, SERVER_CT (the BOINC server container) and CTID (the batch container) are set here.
 EnvironmentFile=/etc/usnm/quality-ship.env
-Environment=CTID=215
 Environment=QUALITY_COLLECTOR=/project/ops/quality-results/usnm-boinc
 # Seconds for the full scheduling inventory outside the step lock; override in quality-results.env.
 Environment=INVENTORY_BUDGET_SECS=3600

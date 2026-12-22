@@ -8,7 +8,22 @@ import subprocess
 import sys
 
 from bootstrap_pipeline import Blocked, CommandFailed, Pipeline, PipelineError, atomic, fingerprint, load, release_mode_args
-from onprem_artifacts import BUSY, COHORT_PINS, validate
+from onprem_artifacts import BUILD_TIMED_OUT, BUILD_WAIT_MARGIN_SECS, BUSY, COHORT_PINS, validate
+
+# A helper from before the shared build limit (#2493) gives each of its four image builds 4 hours.
+LEGACY_BUILD_SECS = 4 * 14400
+# ssh's own exit status when the connection fails or is lost.
+SSH_FAILED = 255
+
+
+def build_limit_secs(helper):
+    """The longest the build operation of this onprem_artifacts.py text may hold the step lock.
+
+    The build runs the helper archived at the pinned commit, not the one beside this pipeline, so
+    a phase pinned before the shared limit still builds under the old per-image limits."""
+    found = re.search(r"^BUILD_STAGE_SECS = ([1-9][0-9]{0,5})$", helper, re.MULTILINE)
+    return int(found.group(1)) if found else LEGACY_BUILD_SECS
+
 
 
 def load_onprem(path, args):
@@ -104,11 +119,12 @@ class OnpremPipeline(Pipeline):
                         " -- env -u XDG_RUNTIME_DIR PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bash -c " +
                         shlex.quote(command), **limits)
 
-    def remote(self, work, action, value):
+    def remote(self, work, action, value, **limits):
         program = self.remote_directory + "/source/boinc/scripts/onprem_artifacts.py"
         try:
             return json.loads(self.ct("python3 " + shlex.quote(program) + " --operation " +
-                                      shlex.quote(action) + " --payload " + shlex.quote(json.dumps(value))))
+                                      shlex.quote(action) + " --payload " + shlex.quote(json.dumps(value)),
+                                      **limits))
         except CommandFailed as exc:
             if exc.returncode != BUSY:
                 raise
@@ -232,7 +248,26 @@ class OnpremPipeline(Pipeline):
         self.ct("echo " + shlex.quote(checksum + "  " + upload) +
                 " | sha256sum -c - >/dev/null && mkdir -p -m 700 " + source +
                 " && tar -xf " + upload + " -C " + source + " && rm -- " + upload)
-        images = self.remote(work, "build", {"source": source, "commit": commit})
+        # The wait outlasts the pinned helper's own limit (#2493), so the build ends and frees the
+        # step lock before this stops waiting for it.
+        limit = build_limit_secs(self.git("show", commit + ":boinc/scripts/onprem_artifacts.py"))
+        wait = limit + BUILD_WAIT_MARGIN_SECS
+        still_held = ("; its supervisor may still be running in the container and holding the production "
+                      "step lock, so check that it has ended before --approve-retry server")
+        try:
+            images = self.remote(work, "build", {"source": source, "commit": commit}, timeout=wait)
+        except subprocess.TimeoutExpired as exc:
+            raise PipelineError(f"the image build did not report within {wait} s" + still_held) from exc
+        except CommandFailed as exc:
+            if exc.returncode == BUILD_TIMED_OUT:
+                raise PipelineError(
+                    f"the image builds passed their shared limit of {limit} s and were ended with their "
+                    "process group; a process that left the group could still hold the production step "
+                    "lock, so check that none is left before --approve-retry server, which resumes from "
+                    "the images already built") from exc
+            if exc.returncode == SSH_FAILED:
+                raise PipelineError("the connection failed or was lost during the image build" + still_held) from exc
+            raise
         images["worker"] = None
         value = dict(schema=1, env=self.config["env"], host=self.config["onprem_host"],
                      ct=self.config["onprem_ct"], source_commit=commit,

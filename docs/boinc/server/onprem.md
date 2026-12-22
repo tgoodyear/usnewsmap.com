@@ -55,14 +55,14 @@ Offline parser check (no SSH, builds, signing, installation or publication):
 
 ```sh
 python3 boinc/scripts/bootstrap_pipeline.py --config target/release/config.json \
-  --state-dir target/release/state --onprem-host pve.example --onprem-ct 230 --dry-run
+  --state-dir target/release/state --onprem-host <onprem-host> --onprem-ct <onprem-ct> --dry-run
 ```
 
 Only in a separately authorized serialized window, invoke/resume the same command:
 
 ```sh
 python3 boinc/scripts/bootstrap_pipeline.py --config target/release/config.json \
-  --state-dir target/release/state --onprem-host pve.example --onprem-ct 230 \
+  --state-dir target/release/state --onprem-host <onprem-host> --onprem-ct <onprem-ct> \
   --authorize-runtime-install
 ```
 
@@ -337,7 +337,10 @@ child's job id.
 record (the live hand-off's page is used when it is not). The step mounts that directory
 read-only; it must be under `/var/lib/usnm-priority-controller-evidence` or the local hand-off root
 (`USNM_BOINC_RETRY_JOURNAL_ROOTS` changes the list). A copy that lives on another host, such as a
-hand-off archive, is copied to one of those first. Nothing is ever written to it.
+hand-off archive, is copied to one of those first. Nothing is ever written to it. When neither
+the copy nor the live hand-off has the page (`prune-job-pages` frees the page of a published
+job), the step reads the kept copy of the same scan from the directories the host's `kept-scans`
+file names, and uses it only when its sha256 is the one in the job's request.
 
 **Terminal proof** is the BOINC database's, not the journal's. `wu-terminal` writes
 `scheduler/wu-terminal.json` (each workunit's id, `error_mask`, `canonical_resultid` and
@@ -555,7 +558,7 @@ the host's own automatic updates never reach them. Each image that serves Apache
 Debian's security updates when it is built: the server and bridge Containerfiles, the overlays
 and `security-overlay.Containerfile` run `apt-get upgrade` from the image's sources, which
 include `bookworm-security`. The build then fails if `php8.2-common` or `apache2` is older than
-`PHP_FLOOR` or `APACHE_FLOOR`, now 8.2.35-1~deb12u1 from DLA-4848-1 (21 October 2026) and
+`PHP_FLOOR` or `APACHE_FLOOR`, now 8.2.37-1~deb12u1 from DLA-4993-1 (17 December 2026) and
 2.4.67-1~deb12u3 from DSA-6323-1 (6 June 2026). Each floor is the version of bookworm's last
 advisory for that package, so a newer build from bookworm's own suite passes it too.
 `test_security_updates.py` in `boinc/images/server` checks that every one of them
@@ -689,9 +692,9 @@ amendment gives the hand-off job's grants. The container mounts only the Arc age
 directory, with no project tree, database or Key Vault. It takes `HANDOFF_STEP` and only that
 step's inputs, over ssh or as root.
 
-`/etc/usnm-boinc/handoff.env` holds the Azure job's settings, without its Container Apps
+Before the Azure exit (19 November 2026, #1367), `/etc/usnm-boinc/handoff.env` held the Azure job's settings, in the form of the example below. Prod's file now points `HANDOFF_URL`, `CURATED_URL`, `REFERENCE_URL` and `OUT_URL` at local directories on the BOINC host (hand-off state, curated lake, reference and `ocr-out`; see [local state](local-state.md#local-lake-mounts)) and `QUEUE_URL` at the pgmq database; `COSMOS_ENDPOINT` still names the Azure Cosmos DB account. The file has the Azure job's settings, without its Container Apps
 `AZURE_CLIENT_ID`, plus the Arc endpoints, and nothing else (`usnm-boinc-step` refuses any
-other name):
+other name). The Azure form:
 
 ```sh
 HANDOFF_URL=https://<exchange account>.blob.core.windows.net/boinc-handoff
@@ -736,6 +739,26 @@ private directory it removes when it ends): one process fetches a token and the 
 until five minutes before it expires. With that image, a batched `collect` takes
 `COLLECT_PARALLEL=<1 to 8>` (the controller's `--collect-parallel`) and collects that many jobs
 at once. The default is still one at a time.
+
+A batched `collect` (`JOB_IDS`) runs one `usnm-boinc collect --jobs` process for a group of its
+jobs, between each job's own copy down and write back. A process per job took about 8 s a job,
+and each loaded the whole ledger and opened its stores to look up one page; the one process
+loads the ledger once. Before each job reads its page, the process lists the ledger again and
+reads only the files written since, so a page that was dead-lettered and queued again while
+the group ran is refused as it would be by a process of its own.
+Each job still has its own dispatch root and its own status, so one failed job does not stop the
+rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two
+puts and the whole job took.
+
+`COLLECT_GROUP_JOBS=<1 to 100>` is how many jobs are in a group, and so how many jobs' files
+are on disk at once: a group is copied down, collected and written back, and its files are
+deleted before the next group is copied down. The default is 10. One job's files can reach
+about 100 MiB (ALTO is up to 32 MiB, and a job can hold it three times: in its spool, in the
+journal's accepted or kept copy, and as a line job's LoC ALTO), so ten jobs need at most about
+1 GiB of the Azure job's 2 GiB of scratch, where 100 jobs copied down together could need more
+than it has. A larger group is one ledger load for more jobs; raise it only where the scratch
+disk is larger. `JOB_IDS` names each job once: a repeated id is refused before anything is
+copied down.
 
 A batched `export` of queue-fed pages takes `EXPORT_TOGETHER=1` (the controller's
 `--export-together`, #2387): one `usnm-boinc export --page-batches` run for all the batches of the
@@ -788,7 +811,7 @@ Local handoff calls without this marker are refused.
 For the initial local cutover, colocate the priority controller and authoritative
 handoff root on the BOINC host. Separate containers may bind the same host
 directory, but a cross-host filesystem mount is not qualified by the local
-locking tests. Do not retain an independently writing controller on CT211.
+locking tests. Do not retain an independently writing controller on the scan-fetch container.
 Before enabling the replacement timer, stop the old timer, wait for its current
 tick to exit, and verify that no old controller or bridge writer remains.
 
@@ -819,12 +842,12 @@ With `"server": "onprem"`, `provision-boinc.sh` deploys only what the on-prem se
 
 Work that ran as Azure jobs, and where it runs now:
 
-| Work                                                         | On-prem                                                                                                                                                                                                     |
-| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Bridge steps (the controller's submit, spool-out, inventory) | `usnm-boinc-step`                                                                                                                                                                                           |
-| Gold bundle                                                  | `usnm-boinc-step --env prod --step gold-bundle --var GOLD_CAMPAIGN=<campaign> --wait-mins 360`, run as root on the host                                                                                     |
-| App version publish                                          | `boinc/scripts/boinc-app-release.sh --onprem-host <Proxmox host> --onprem-ct <id>`: builds the `appver` image in the container and runs `usnm-boinc-step --target publish` (#961)                           |
-| Quality wave                                                 | the on-prem feeder on pve-laptop (#962, [boinc-quality.md](../apps/quality.md#on-prem-feeder-v1-wave10-on)): staged inputs reach the server through `usnm-boinc-step`; the server reads no scan data itself |
+| Work                                                         | On-prem                                                                                                                                                                                                              |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bridge steps (the controller's submit, spool-out, inventory) | `usnm-boinc-step`                                                                                                                                                                                                    |
+| Gold bundle                                                  | `usnm-boinc-step --env prod --step gold-bundle --var GOLD_CAMPAIGN=<campaign> --wait-mins 360`, run as root on the host                                                                                              |
+| App version publish                                          | `boinc/scripts/boinc-app-release.sh --onprem-host <Proxmox host> --onprem-ct <id>`: builds the `appver` image in the container and runs `usnm-boinc-step --target publish` (#961)                                    |
+| Quality wave                                                 | the on-prem feeder in the batch container (#962, [boinc-quality.md](../apps/quality.md#on-prem-feeder-v1-wave10-on)): staged inputs reach the server through `usnm-boinc-step`; the server reads no scan data itself |
 
 ## Cloudflare
 
@@ -835,27 +858,30 @@ Work that ran as Azure jobs, and where it runs now:
 **Status: the network-wide records were rolled back on 30 October 2026, and [project-run clients](#project-run-clients) now use a hosts entry instead.** Everything else on the LAN goes through Cloudflare. Firefox failed with `SSL_ERROR_INTERNAL_ERROR_ALERT`, because the gateway still forwarded the public HTTPS record advertising Cloudflare's Encrypted Client Hello, and Caddy here can't answer its outer name, `cloudflare-ech.com`. Both local records were removed. Caddy, the certificate, its timer and the guard remain. Don't restore the records until browsers are handled and tested as well as BOINC clients. The rest of this section, up to the 30 October live acceptance, describes that setup as designed.
 
 Home hosts don't go out to Cloudflare and back in through the tunnel. The UniFi gateway's local
-DNS answers `boinc.usnewsmap.com` with CT230's LAN IPv4 and IPv6 addresses. Its IPv4 address has a DHCP reservation. The address isn't written here. Anywhere else, the name is still Cloudflare's.
+DNS answers `boinc.usnewsmap.com` with the BOINC server container's LAN IPv4 and IPv6 addresses. Its IPv4 address has a DHCP reservation. The address isn't written here. Anywhere else, the name is still Cloudflare's.
 Clients keep the master URL, scheduler, download and upload URLs, and normal certificate
 checks. The controller's `--server-status-url` is unchanged.
 
-On CT230, Debian's Caddy serves 443 with a public Let's Encrypt certificate for the name and
+On the BOINC server container, Debian's Caddy serves 443 with a public Let's Encrypt certificate for the name and
 reverse-proxies to `localhost:80`, Apache's only allowed path, which cloudflared also uses. There's
 no image change or server restart. `origin-tls.yml` issues the certificate (`origin_tls.py --target
 boinc-lan`, with its own ACME state) into the deploy-only secret `usnm-prod-boinc-lan-tls`. The
 host's Arc identity can read only that secret, never the DNS token or the ACME account.
 `usnm-boinc-lan-tls.timer` pulls it daily, checks name, expiry, key, chain and that it's not older
-than the installed one, and restarts Caddy when it changes. Caddy's access log,
+than the installed one, and restarts Caddy when it changes. The vault name has no default: the
+unit reads `USNM_TLS_VAULT` from `/etc/usnm-boinc/lan-tls.env`, which the setup script writes
+from `--vault` and which must match the repository variable of the same name
+(`docs/operations/origin-tls.md`). Caddy's access log,
 `/var/log/caddy/boinc-lan.log`, shows the LAN clients; Apache sees `::1` for both paths.
 
 ```sh
 python3 scripts/azure/origin_tls_bootstrap.py --boinc-lan   # operator, once: the secrets and grants
 gh workflow run origin-tls.yml -f validate-dns=true         # then check the run
 tar -C boinc/scripts/onprem/lan-tls -cf - . | ssh root@<Proxmox host> 'cat > /root/lan-tls.tar'
-ssh root@<Proxmox host> 'pct push 230 /root/lan-tls.tar /root/lan-tls.tar && pct exec 230 -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh"'
+ssh root@<Proxmox host> 'pct push <onprem-ct> /root/lan-tls.tar /root/lan-tls.tar && pct exec <onprem-ct> -- sh -c "mkdir -p /root/lan-tls && tar -C /root/lan-tls -xf /root/lan-tls.tar && /root/lan-tls/lan-tls-setup.sh --vault <TLS vault name>"'
 ```
 
-Then add the gateway's local A and AAAA records (using CT230's current LAN addresses).
+Then add the gateway's local A and AAAA records (using the BOINC server container's current LAN addresses).
 Wait for both cached public record types to expire before checking the cutover.
 **Rollback:** delete both local records, and clients go back
 through Cloudflare when their resolver cache expires. Caddy and the guard can stay. To remove the
@@ -864,20 +890,20 @@ guard, `systemctl disable --now usnm-boinc-lan-guard`.
 ### Live acceptance (30 October 2026 UTC)
 
 The public certificate expires 27 January 2027. Both local DNS record types now resolve to
-CT230; public resolvers still return Cloudflare. Direct HTTPS passes normal certificate
-validation from a LAN workstation, CT100, CT214 and CT211. Caddy recorded actual BOINC scheduler RPCs,
+the BOINC server container; public resolvers still return Cloudflare. Direct HTTPS passes normal certificate
+validation from a LAN workstation, the first client container, the local evaluation container and the scan-fetch container. Caddy recorded actual BOINC scheduler RPCs,
 downloads and uploads returning 200, including Linux and Mac clients, without changing their
 master URL or work-acquisition settings. The public tunnel still returns 200.
 
 Non-loopback port 80 is refused. Reloading nftables preserved the guard; its enabled boot
 dependencies include nftables, and nftables wants the guard. The certificate sync succeeded
 again with an unchanged certificate. The BOINC server's PID and startup timestamp did not
-change. A CT230 reboot was deliberately not performed during active work; boot ordering was
+change. A reboot of the BOINC server container was deliberately not performed during active work; boot ordering was
 checked with systemd instead.
 
 ### Project-run clients
 
-Clients the project runs on the LAN reach CT230 through one entry in their own
+Clients the project runs on the LAN reach the BOINC server container through one entry in their own
 `/etc/hosts`, so the network's DNS and every browser stay as they are. This covers hosts 2, 9, 10
 and 12. The master URL, scheduler, download and upload URLs don't change. Certificate validation
 stays on. The client checks Caddy's public Let's Encrypt certificate against the roots it already
@@ -886,11 +912,11 @@ connection, so running tasks and the client itself need no restart. A connection
 Cloudflare stays in use until it's been idle for about two minutes, so the Caddy log can lag the
 change by a few minutes.
 
-In the client's container, as root, using CT230's current LAN IPv4 address:
+In the client's container, as root, using the BOINC server container's current LAN IPv4 address:
 
 ```sh
 cp -p /etc/hosts "/etc/hosts.pre-boinc-lan-$(date -u +%Y%m%dT%H%M%SZ)"
-printf '%s boinc.usnewsmap.com\n' "$CT230_LAN_IPV4" >> /etc/hosts
+printf '%s boinc.usnewsmap.com\n' "$BOINC_LAN_IPV4" >> /etc/hosts
 getent ahosts boinc.usnewsmap.com    # only that address
 curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://boinc.usnewsmap.com/server_status.php?xml=1
 ```
@@ -902,7 +928,7 @@ the client's LAN address appears, and in the validator log.
 
 **There's no automatic fallback to Cloudflare.** If Caddy or its certificate fails, these clients
 retry with BOINC's usual backoff and keep their finished work. The tunnel runs on the same container,
-so losing the container stops both paths anyway. If CT230's address changes, update each entry.
+so losing the container stops both paths anyway. If the BOINC server container's address changes, update each entry.
 
 **Rollback:** delete the entry, or restore the backup, on that client. Its next connection goes
 through Cloudflare. No restart is needed.

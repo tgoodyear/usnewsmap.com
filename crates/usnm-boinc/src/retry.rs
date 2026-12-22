@@ -11,7 +11,7 @@ use usnm_state::state::State;
 use usnm_store::queue::{Queue, BULK, DEADLETTER, PRIORITY};
 use usnm_store::ObjectStore;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Retry {
     pub previous_job: String,
@@ -109,6 +109,10 @@ pub const ALTO_ENGINE_IMAGE: &str = "usnm_engine_image";
 pub const ALTO_BOINC_HOST: &str = "usnm_boinc_host";
 pub const ALTO_PLATFORM_FAMILY: &str = "usnm_platform_family";
 pub const ALTO_JOB_ID: &str = "usnm_job_id";
+/// The `fileIdentifierLocation` of a column-cut read's options (#2122): the read's
+/// `options_json`, whose `column_cut` gives the cut positions, `none`, `right to left` or
+/// `not decoded`, so a cut read and one read whole can be told apart.
+pub const ALTO_READ_OPTIONS: &str = "usnm_read_options";
 
 impl Provenance {
     /// The ALTO with the note as `fileIdentifier`s after the others in `sourceImageInformation`
@@ -573,12 +577,15 @@ pub async fn prepare(
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            // A column-cut re-read's retry is the same re-read (#2122).
+            reread: previous.reread.clone(),
         };
         validate(&child)?;
         child
     };
     if matches!(record.stage, Stage::Prepared | Stage::Reserved) {
-        let scan = read(&previous_dir.join("page"), boinc::MAX_SCAN)?;
+        // The parent's page, or once that is freed the kept copy of the same scan (#2508).
+        let scan = crate::kept::job_page(&previous_dir, &record.job)?;
         ensure!(
             scan.len() as u64 == record.job.scan.bytes
                 && boinc::sha256(&scan) == record.job.scan.sha256,
@@ -781,6 +788,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         };
         save(&root, &parent).unwrap();
         let parent_path = dir(&root, &parent.job.id).unwrap();
@@ -1496,6 +1504,7 @@ mod tests {
             origin: None,
             engine_failure: None,
             result_exit_status: None,
+            reread: None,
         }
     }
 }

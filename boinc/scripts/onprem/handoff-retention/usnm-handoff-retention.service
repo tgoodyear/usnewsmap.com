@@ -1,5 +1,7 @@
-# The hand-off retention step on the BOINC host (CT 230): frees the held `pages` copy of each
+# The hand-off retention step in the BOINC server container: frees the held `pages` copy of each
 # OCR bundle once nothing reads it. Journalled in /var/lib/usnm-handoff-retention.
+# It reads each scan from the kept store first: the directories listed in
+# /etc/usnm-handoff-retention/kept-scans, mounted read-only here. Without that file it fails.
 [Unit]
 Description=usnewsmap hand-off retention (held copies of submitted OCR bundles' scans)
 

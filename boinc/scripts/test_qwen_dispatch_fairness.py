@@ -2,13 +2,13 @@ import contextlib
 import importlib.util
 import io
 import json
+import tempfile
 from pathlib import Path
 import shutil
 import sys
 import types
 import unittest
 from unittest import mock
-import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location("dispatch_fairness", ROOT / "boinc/scripts/qwen-dispatch-fairness.py")
@@ -67,8 +67,7 @@ class Report(unittest.TestCase):
                                       "blocked cached": 3, "oldest": 302})
 
     def test_tables(self):
-        d = ROOT / (".local-dispatch-fairness-tests-" + uuid.uuid4().hex)
-        d.mkdir()
+        d = Path(tempfile.mkdtemp(prefix="local-dispatch-fairness-tests-"))
         self.addCleanup(shutil.rmtree, d)
         (d / "snapshot.json").write_text(json.dumps(snapshot()))
         out = io.StringIO()
@@ -109,8 +108,7 @@ class FakeCursor:
 
 class Collect(unittest.TestCase):
     def setUp(self):
-        self.dir = ROOT / (".local-dispatch-fairness-tests-" + uuid.uuid4().hex)
-        self.dir.mkdir()
+        self.dir = Path(tempfile.mkdtemp(prefix="local-dispatch-fairness-tests-"))
         self.addCleanup(shutil.rmtree, self.dir)
         (self.dir / "config.xml").write_text(
             "<boinc><config><db_host>h</db_host><db_user>u</db_user><db_passwd>p</db_passwd><db_name>n</db_name></config></boinc>")

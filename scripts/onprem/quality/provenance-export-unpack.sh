@@ -21,5 +21,5 @@ EXPORT=${EXPORT:-/var/lib/usnm-quality-feed/outbox/provenance/export.tar.gz}
 MAX_AGE_HOURS=${MAX_AGE_HOURS:-36}
 [ -s "$EXPORT" ] || die "no BOINC export at $EXPORT"
 age=$(( ($(date +%s) - $(stat -c %Y "$EXPORT")) / 3600 ))
-[ "$age" -lt "$MAX_AGE_HOURS" ] || die "the BOINC export is ${age} h old (limit ${MAX_AGE_HOURS} h): is provenance-export-fetch.sh failing on pve-laptop?"
+[ "$age" -lt "$MAX_AGE_HOURS" ] || die "the BOINC export is ${age} h old (limit ${MAX_AGE_HOURS} h): is provenance-export-fetch.sh failing in the batch container?"
 tar -xzf "$EXPORT" -C "$OUT"

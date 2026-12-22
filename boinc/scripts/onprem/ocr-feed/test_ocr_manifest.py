@@ -4,6 +4,7 @@ import datetime as dt
 import importlib.util
 import io
 import threading
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -17,9 +18,40 @@ spec.loader.exec_module(m)
 UTC = dt.timezone.utc
 
 
+def read_parquet(data):
+    """Read parquet bytes through a buffer that PyArrow owns.
+
+    pq.read_table(pa.BufferReader(data)) over Python bytes lets a PyArrow worker thread hold a
+    reference to the bytes. When that thread drops it after the interpreter has begun to shut
+    down, it cannot take the GIL, its thread is exited inside C++ code and the process aborts
+    with "terminate called without an active exception" after the tests passed (exit status 134,
+    about one run in ten under CPU load). A copy in PyArrow's own memory has no Python object
+    to release.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    sink = pa.BufferOutputStream()
+    sink.write(data)
+    return pq.read_table(pa.BufferReader(sink.getvalue()))
+
+
 def q(doc, reason, hour, batch="b"):
     return {"doc_id": doc, "batch": batch, "batch_version": 1, "reason": reason, "language": "eng",
             "queued_at": dt.datetime(2026, 10, 24, hour, tzinfo=UTC)}
+
+
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
 
 
 class PendingTest(unittest.TestCase):
@@ -466,16 +498,13 @@ class HeldOnlyTest(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for manifest compatibility")
     def test_the_selection_tag_is_manifest_metadata(self):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         r = self.rows[0]
         row = m.row_of({"doc_id": r[0], "batch": r[1], "batch_version": 1, "language": "eng"},
                        {r[0]: {"lang": "eng", "decision": "detected", "damage_rate": 0.5}})
-        meta = pq.read_table(pa.BufferReader(m.manifest_bytes([row], selection=m.HELD_ONLY))).schema.metadata
+        meta = read_parquet(m.manifest_bytes([row], selection=m.HELD_ONLY)).schema.metadata
         self.assertEqual(meta[b"usnm.format"], b"usnm-prefetch-manifest/1")
         self.assertEqual(meta[b"usnm.selection"], b"held-only-v1")
-        self.assertNotIn(b"usnm.selection", pq.read_table(pa.BufferReader(m.manifest_bytes([row]))).schema.metadata)
+        self.assertNotIn(b"usnm.selection", read_parquet(m.manifest_bytes([row])).schema.metadata)
         with self.assertRaises(ValueError):
             m.manifest_bytes([row], selection="Bad Tag")
 
@@ -533,9 +562,6 @@ class QuarantineExclusionTest(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "PyArrow required for manifest compatibility")
     def test_quarantines_are_excluded_and_only_an_ordinary_manifest_is_published(self):
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             quarantine = m.load_scan_quarantine()
@@ -576,7 +602,7 @@ class QuarantineExclusionTest(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertEqual(requests[0].get_method(), "PUT")
             self.assertIn("/manifests/queue-quality-qwen-", requests[0].full_url)
-            table = pq.read_table(pa.BufferReader(requests[0].data))
+            table = read_parquet(requests[0].data)
             self.assertEqual(table.schema.metadata[b"usnm.format"], b"usnm-prefetch-manifest/1")
             self.assertEqual([row["doc_id"] for row in table.to_pylist()], [healthy["doc_id"]])
 
@@ -721,6 +747,44 @@ class QuarantineExclusionTest(unittest.TestCase):
                     "--queue-decode-repairs", "on"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--queue-decode-repairs", output.getvalue())
+
+
+class ScanServerSettingTest(unittest.TestCase):
+    """--scan-server, else SCAN_SERVER, else an error: the script has no built-in scan server."""
+
+    def run_main(self, env, *argv):
+        without = {k: v for k, v in os.environ.items() if k != "SCAN_SERVER"}
+        with mock.patch.dict(os.environ, {**without, **env}, clear=True), mock.patch.object(m, "cmd_build") as build, \
+                mock.patch.object(m, "cmd_build_quality") as quality, contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                m.main(list(argv))
+                code = None
+            except SystemExit as exit:
+                code = exit.code
+        return code, err.getvalue(), build, quality
+
+    def test_the_environment_is_used_when_there_is_no_flag(self):
+        for argv, which in ((["build", "--state", "x"], 2), (["build-quality", "--state", "x", "--dsn", "d"], 3)):
+            with self.subTest(argv=argv):
+                code, _, build, quality = self.run_main({"SCAN_SERVER": "http://env.example.invalid:1"}, *argv)
+                self.assertIsNone(code)
+                called = build if which == 2 else quality
+                self.assertEqual(called.call_args.args[0].scan_server, "http://env.example.invalid:1")
+
+    def test_the_flag_wins(self):
+        code, _, build, _ = self.run_main({"SCAN_SERVER": "http://env.example.invalid:1"}, "build", "--state", "x",
+                                          "--scan-server", "http://flag.example.invalid:2")
+        self.assertEqual(build.call_args.args[0].scan_server, "http://flag.example.invalid:2")
+
+    def test_with_neither_it_names_both_and_builds_nothing(self):
+        for argv in (["build", "--state", "x"], ["build-quality", "--state", "x", "--dsn", "d"]):
+            with self.subTest(argv=argv):
+                code, err, build, quality = self.run_main({}, *argv)
+                self.assertEqual(code, 2)
+                self.assertIn("--scan-server", err)
+                self.assertIn("SCAN_SERVER", err)
+                build.assert_not_called()
+                quality.assert_not_called()
 
 
 if __name__ == "__main__":

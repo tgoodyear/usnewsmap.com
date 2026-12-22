@@ -187,6 +187,23 @@ class Run(unittest.TestCase):
         self.assertEqual([t for t, r in res.items() if r["flagged"]], ["sr/s/p_1900-01-01_ed-1_seq-1_l5~0"])
         self.assertEqual({r["how"] for r in res.values()}, {"clip"})
 
+    def test_a_widened_line_picture_is_not_measured_and_is_not_in_the_median(self):
+        clips_dir = os.path.join(self.d, "c5")
+        os.makedirs(clips_dir)
+        rows = []
+        for i, h in enumerate([100, 100, 100, 100, 330]):
+            name = f"{i}_c.png" if h == 330 else f"{i}.png"
+            with open(os.path.join(clips_dir, name), "wb") as f:
+                f.write(png(20, h))
+            rows.append((f"sr/s/p_1900-01-01_ed-1_seq-1_l{i}~0", "p/1900-01-01/ed-1/seq-1", name, {}))
+        tasks, _, _ = mll.read_dump(dump(rows), ("sr",))
+        res = mll.measure(tasks, {}, mll.Clips(clips_dir, None, 0), 1.6, 4)
+        self.assertFalse(any(r["flagged"] for r in res.values()))
+        self.assertEqual([r["how"] for r in res.values()], ["clip"] * 4 + ["unmeasured"])
+        self.assertIn("widened", res[rows[4][0]]["why"])
+        res = mll.measure(tasks, {}, mll.Clips(clips_dir, None, 0), 1.6, 5)
+        self.assertEqual({r["median"] for r in res.values() if r["how"] == "clip"}, {None})  # four lines, not five
+
     def test_missing_archive_or_page_falls_back_and_nothing_is_fetched(self):
         jobs, why, prefs = mll.plan_archives({PAGE_CHR, PAGE_YI, PAGE_LOST}, self.arch, {PAGE_CHR: ["gone_ver01.tar.bz2"]}, {PAGE_YI.replace("/", "_"): ["nyu_test_ver01.tar.bz2"]})
         self.assertEqual(jobs, {"nyu_test_ver01.tar.bz2": {mll.archive_member(PAGE_YI)}})

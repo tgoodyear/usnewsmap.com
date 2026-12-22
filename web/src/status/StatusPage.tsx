@@ -7,17 +7,9 @@ import { count, health, relative, span, when } from "./format";
 import { STATE_LABEL, headline, laterIndexRun, pipelineVersionNote, rightNow, steps, localDate } from "./now";
 import { TERMS } from "./terms";
 import { Brand } from "../components/Brand";
-import {
-  CHRONICLING_AMERICA,
-  InTheIndex,
-  Languages,
-  OurOcr,
-  Places,
-  TheDatasets,
-  VersionsSection,
-  lastPublished,
-} from "./DatasetSections";
-import { Bar, Stats, Table, Time, Unavailable } from "./parts";
+import { servedSources } from "../sources/registry";
+import { InTheIndex, Languages, OurOcr, Places, TheDatasets, VersionsSection, lastPublished } from "./DatasetSections";
+import { Bar, Ext, Stats, Table, Time, Unavailable } from "./parts";
 import { BoincSection } from "./BoincSection";
 
 const REFRESH_MS = 30_000;
@@ -61,6 +53,9 @@ export default function DatasetsPage() {
   const s = status.data;
   // Only when it describes the same version, so the page never mixes two.
   const m = s && meta.data?.index_version === s.published.index_version ? meta.data : undefined;
+  const served = servedSources(s?.published.sources);
+  const loc = served.find((x) => x.id === "loc");
+  const penn = served.find((x) => x.id === "psu");
   return (
     <div className="app status-page">
       <header className="topbar">
@@ -95,14 +90,22 @@ export default function DatasetsPage() {
       </main>
       <footer className="credits">
         <a href="/">Search</a> · Newspaper pages from{" "}
-        <a href={CHRONICLING_AMERICA} target="_blank" rel="noopener noreferrer">
-          Chronicling America
-        </a>{" "}
-        (
-        <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
-          NEH and Library of Congress
-        </a>
-        ). <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>
+        {loc && (
+          <>
+            <Ext href={loc.home}>{loc.name}</Ext> (
+            <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
+              NEH and Library of Congress
+            </a>
+            )
+          </>
+        )}
+        {loc && penn && " and "}
+        {penn && (
+          <>
+            Penn State&apos;s <Ext href={penn.home}>{penn.name}</Ext>
+          </>
+        )}
+        . <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>
       </footer>
     </div>
   );

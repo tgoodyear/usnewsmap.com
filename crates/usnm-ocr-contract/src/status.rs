@@ -495,11 +495,11 @@ mod tests {
 
     #[test]
     fn reads_proxmox_and_zfs_output() {
-        let j = r#"{"schema":1,"host":"pve-big","collected_at":"2026-10-11T23:20:00Z",
+        let j = r#"{"schema":1,"host":"storage-host","collected_at":"2026-10-11T23:20:00Z",
           "node":{"cpu":0.12,"cpuinfo":{"cpus":8,"model":"i7","flags":"fpu"},"loadavg":["0.46","0.38","0.46"],
                   "memory":{"available":9290186752,"free":1,"total":50394210304,"used":41104023552},"uptime":81439},
           "resources":[{"cpu":0.0017,"id":"qemu/200","maxcpu":8,"maxmem":42949672960,"mem":30764625920,
-                        "name":"usnm-ocr-node2-arcs-prod","node":"pve-big","status":"running","type":"qemu","uptime":80540,"vmid":200}],
+                        "name":"usnm-ocr-node2-arcs-prod","node":"storage-host","status":"running","type":"qemu","uptime":80540,"vmid":200}],
           "pools":[{"name":"tank","size":4982162063360,"alloc":8345436160,"free":4973816627200,"frag_pct":0,"cap_pct":0,
                     "health":"ONLINE","status_x":"pool 'tank' is healthy","scan":"scrub repaired 0B","errors":"No known data errors"}],
           "datasets":[{"name":"tank/ocr","used":3380035584,"available":3295154847744,"quota":3298534883328,"logicalused":3726113280,"compressratio":1.10}]}"#;

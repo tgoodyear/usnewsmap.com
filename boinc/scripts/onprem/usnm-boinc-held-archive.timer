@@ -15,7 +15,7 @@ AccuracySec=1min
 # the hour: a longer one would push a run past the next :30 and halve the cadence.
 RandomizedDelaySec=55min
 FixedRandomDelay=true
-# A run missed while CT 211 was down runs when it is back: a missed run could leave more
+# A run missed while the scan-fetch container was down runs when it is back: a missed run could leave more
 # journals than the cap.
 Persistent=true
 

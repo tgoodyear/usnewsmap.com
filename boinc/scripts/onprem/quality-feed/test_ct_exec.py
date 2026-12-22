@@ -19,6 +19,19 @@ partial = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(partial)
 
 
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
+
+
 class CtExecTest(unittest.TestCase):
     def test_argv_numeric_and_local(self):
         for module in (ct_exec, partial):
@@ -55,7 +68,7 @@ class CtExecTest(unittest.TestCase):
 
     def test_partial_main_accepts_local_ctid(self):
         for value, expected in (("local", "local"), ("102", 102)):
-            with self.subTest(value=value), tempfile.TemporaryDirectory(dir=HERE) as folder, \
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as folder, \
                     mock.patch.object(partial, "host_passes", return_value={}) as passes:
                 partial.main(["--campaign", "test", "--engine-image", "sha256:" + "a" * 64,
                               "--collector", "/project/x", "--ctid", value,
@@ -85,7 +98,7 @@ class PullScriptTest(unittest.TestCase):
     """quality-results-pull.sh with stub pct and ssh: only the batch container side changes."""
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.bin = self.root / "bin"

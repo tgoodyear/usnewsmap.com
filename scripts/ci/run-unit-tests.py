@@ -6,14 +6,19 @@ under scripts/, and discovery does not enter directories that are not packages (
 sits in a subdirectory, so it finds none). So this globs the files and runs each in its own
 `python3 -m unittest` process from the repository root, as CI always ran them, which keeps one
 file's imports and patches out of the next. Exits non-zero if any file fails or collects no
-tests. `--list` prints what would run and what is left out. A file left out here must run in a CI
+tests. After the modules finish it fails if the run left untracked files in the checkout that were
+not there when it started (a test must use a temporary directory outside the checkout); it skips
+that check when the checkout is not a git repository. `--list` prints what would run and what is left out. A file left out here must run in a CI
 step of its own.
 """
 import argparse
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,12 +34,35 @@ EXCLUDE = {
     "scripts/ops/test_check_version_snapshots.py": "needs fastjsonschema; ci.yml's ops job runs it in its hash-pinned venv",
     "boinc/scripts/test_patch_server_gold_routing.py": "compiles C++ against nlohmann-json3-dev; ci.yml's contrib job installs it",
 }
-# Seconds in production run 40389690376; other/new modules have equal weight.
+# Median seconds over six runs of ci from 15 to 18 December 2026 (the script-timings artifacts),
+# for the modules that took ten seconds or more. The other 168 took 158 seconds between them, so
+# they and new modules weigh 1. The two test_changes modules share the 598 seconds of the one
+# they were, in the proportion of the first run that had both (424 and 119 seconds).
 WEIGHTS = {
-    "scripts/ci/test_changes.py": 185,
-    "boinc/scripts/test_boinc_scripts.py": 109,
-    "scripts/azure/test_env_scripts.py": 90,
-    "scripts/ci/test_head_of_main.py": 19,
+    "scripts/ci/test_changes_build_inputs.py": 467,
+    "scripts/ci/test_changes.py": 131,
+    "boinc/scripts/onprem/test_held_archive.py": 129,
+    "boinc/scripts/test_boinc_scripts.py": 128,
+    "scripts/azure/test_env_scripts.py": 125,
+    "boinc/scripts/onprem/controller/test_controller_units.py": 49,
+    "scripts/ci/test_gpu_study_yiddish.py": 34,
+    "boinc/scripts/onprem/feed-monitor/test_feed_monitor.py": 28,
+    "scripts/corpus/test_data_catalog.py": 28,
+    "scripts/ci/test_head_of_main.py": 28,
+    "scripts/onprem/test_release.py": 27,
+    "boinc/scripts/test_onprem_step.py": 26,
+    "boinc/scripts/onprem/quality-feed/test_qwen_feed.py": 24,
+    "boinc/scripts/test_batch_scheduler.py": 19,
+    "boinc/scripts/test_qwen_auto_cohort.py": 18,
+    "boinc/scripts/test_boinc_provision.py": 17,
+    "boinc/scripts/onprem/quality-feed/test_quality_ship.py": 15,
+    "boinc/scripts/test_feed_collect.py": 15,
+    "boinc/scripts/onprem/controller/test_held_archive_units.py": 14,
+    "boinc/scripts/test_archive_history.py": 14,
+    "scripts/onprem/serving/test_serving.py": 12,
+    "boinc/scripts/test_handoff_lock.py": 12,
+    "scripts/ocr-node/test_check_scan_archive.py": 12,
+    "scripts/ci/test_indexnow.py": 11,
 }
 
 
@@ -59,11 +87,64 @@ def shard_files(files, index, count):
     return sorted(shards[index])
 
 
+def untracked(root=ROOT):
+    """Return the untracked, not ignored paths in the checkout, or None if git cannot say."""
+    try:
+        result = subprocess.run(["git", "status", "--porcelain", "-z", "--untracked-files=all"],
+                                cwd=root, capture_output=True, check=False, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    entries = result.stdout.decode(errors="replace").split("\0")
+    return {entry[3:] for entry in entries if entry.startswith("?? ")}
+
+
+def kill_group(proc):
+    """Kill the module's process group; it may already be gone."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_module(rel, timeout):
+    """Run one test file; return (exit code, its output, whether it timed out).
+
+    The output goes to a file, not a pipe. With a pipe, run() returns only when every process that
+    holds the write end has exited, so one orphaned grandchild of a test kept a job silent until
+    the job's own timeout, and a timeout here could not have ended the wait either. The module
+    gets its own process group, which is killed on a timeout.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "output")
+        # Append mode, and a separate handle to read with: a child that outlives the module
+        # shares the writing handle, and could otherwise move the reader or write over output.
+        with open(path, "ab") as output:
+            proc = subprocess.Popen([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT,
+                                    stdout=output, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        try:
+            code, timed_out = proc.wait(timeout=timeout), False
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            code, timed_out = proc.wait(), True
+        except BaseException:
+            # Its own session keeps the terminal's Ctrl-C from the module, so end it here.
+            kill_group(proc)
+            proc.wait()
+            raise
+        with open(path, errors="replace") as captured:
+            return code, captured.read(), timed_out
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="print the files to run and those left out, then stop")
     parser.add_argument("--shard-index", type=int, default=0, help="zero-based shard index")
     parser.add_argument("--shard-count", type=int, default=1, help="number of isolated CI shards")
+    parser.add_argument("--module-timeout-seconds", type=int, default=1200,
+                        help="kill a test file that runs longer than this and count it as failed")
     parser.add_argument("--timings", type=Path, help="write per-module durations and outcomes as JSON")
     args = parser.parse_args(argv)
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
@@ -78,18 +159,23 @@ def main(argv=None):
         print("error: no script test_*.py files found", file=sys.stderr)
         return 1
     total, failed, timings = 0, [], []
+    untracked_before = untracked()
     for rel, _ in run:
         print(f"=== {rel}", flush=True)
         started = time.monotonic()
-        proc = subprocess.run([sys.executable, "-m", "unittest", "-v", rel], cwd=ROOT, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(proc.stdout, end="", flush=True)
-        summaries = re.findall(r"^Ran (\d+) tests? in", proc.stdout, re.M)
+        code, output, timed_out = run_module(rel, args.module_timeout_seconds)
+        print(output, end="", flush=True)
+        if timed_out:
+            print(f"\nTIMED OUT: {rel} was still running after {args.module_timeout_seconds} seconds "
+                  "and was killed; the output above is all it wrote", flush=True)
+        summaries = re.findall(r"^Ran (\d+) tests? in", output, re.M)
         count = int(summaries[-1]) if summaries else 0
         timings.append({"file": rel, "seconds": round(time.monotonic() - started, 3),
-                        "tests": count, "exitcode": proc.returncode})
+                        "tests": count, "exitcode": code})
         total += count
-        if proc.returncode:
+        if timed_out:
+            failed.append((rel, "timed out"))
+        elif code:
             failed.append((rel, "failed"))
         elif count == 0:
             # unittest exits 0 for a module with no tests; a file this runs must contribute some.
@@ -97,6 +183,14 @@ def main(argv=None):
     print(f"\n{total} tests in {len(run)} files; {len(left_out)} files left out (see --list)")
     for rel, why in failed:
         print(f"FAILED: {rel} ({why})")
+    untracked_after = untracked()
+    if untracked_before is not None and untracked_after is not None:
+        leaked = sorted(untracked_after - untracked_before)
+        if leaked:
+            print("\nERROR: the run left untracked files in the checkout; a test must write to a "
+                  "temporary directory outside it (tempfile.TemporaryDirectory()):")
+            print("\n".join(f"  {path}" for path in leaked))
+            failed.append(("(checkout)", "left untracked files"))
     print("\nSlowest modules:")
     for item in sorted(timings, key=lambda item: item["seconds"], reverse=True)[:10]:
         print(f'{item["seconds"]:8.3f}s {item["file"]}')

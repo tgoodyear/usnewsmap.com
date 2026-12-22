@@ -2,6 +2,7 @@
 import argparse
 import importlib.util
 import json
+import tempfile
 from pathlib import Path
 import shutil
 import signal
@@ -10,7 +11,6 @@ import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
-import uuid
 
 SPEC = importlib.util.spec_from_file_location("pipeline", Path(__file__).with_name("bootstrap_pipeline.py"))
 pipeline = importlib.util.module_from_spec(SPEC)
@@ -26,8 +26,7 @@ def settings():
 
 class PipelineTests(unittest.TestCase):
     def setUp(self):
-        self.directory = pipeline.ROOT / "target" / ("pipeline-test-" + uuid.uuid4().hex)
-        self.directory.mkdir(parents=True)
+        self.directory = Path(tempfile.mkdtemp(prefix="pipeline-test-"))
         self.addCleanup(shutil.rmtree, self.directory)
         self.acceptance = self.directory / "acceptance-config.json"
         self.acceptance.write_text("{}")

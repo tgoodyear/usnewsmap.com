@@ -930,6 +930,26 @@ async fn legacy_searches_redirect_and_curated_results_render_without_javascript(
         r#"<nav id="related-searches" aria-label="More newspaper searches"><h2>More searches from 1877–1900</h2><ul><li><a href="/examples/populists">"#
     ), "{body}");
     assert!(!body.contains(r#"<li><a href="/examples/cross-of-gold">"#));
+    // "About this search" stays below the app, before the related links.
+    let about = body
+        .split(r#"<section id="search-about""#)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        about.contains("About this search: Cross of Gold, 1896</h2>"),
+        "{about}"
+    );
+    assert!(about.contains(" matching pages in "), "{about}");
+    assert!(about.contains("<p>Places with the most matching pages:</p><ol><li>Fixture City B (New York area), NY: 43 pages</li>"), "{about}");
+    assert!(
+        about.contains("<details><summary>Sample pages: the "),
+        "{about}"
+    );
+    assert!(
+        about.find("</section>") < about.find(r#"<nav id="related-searches""#),
+        "{about}"
+    );
+    assert!(body.find(r#"<div id="search-landing">"#) < body.find(r#"<section id="search-about""#));
     assert!(body.contains("</ul></nav></body>"), "{body}");
     assert!(!body.contains(r#"id="site-fallback""#));
     assert!(!body.contains(r#"class="visually-hidden" inert"#));
@@ -1052,8 +1072,7 @@ async fn search_previews_preserve_escaped_snippet_text_without_double_escaping()
     let s = Arc::new(AppState::new(cfg, Arc::new(backend), refdata().await));
     let (status, _, body) = get_site(&s, "/examples/cross-of-gold", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("Our OCR: machine-read text"));
-    assert!(body.contains("href=\"/credits#tesseract-test%2Fmodel\""));
+    assert!(!body.contains("Our OCR"), "{body}");
     assert!(
         body.contains("Reader&#39;s &amp; Co. &lt;archive&gt;"),
         "{body}"
@@ -1098,7 +1117,7 @@ async fn search_previews_show_long_snippets() {
 }
 
 #[tokio::test]
-async fn static_searches_explain_alternate_ocr_and_empty_demo_results() {
+async fn static_searches_show_excerpts_without_source_notes_and_say_when_empty() {
     for source in ["american_stories", "loc_original", "empty"] {
         let mut cfg = config();
         cfg.site_dir = Some(site_dir(&format!("static-source-{source}")));
@@ -1129,11 +1148,14 @@ async fn static_searches_explain_alternate_ocr_and_empty_demo_results() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body.contains("Demo data: this server is running on a small synthetic corpus"));
         let expected = match source {
-            "american_stories" => "These excerpts come from American Stories OCR.",
-            "loc_original" => "These excerpts come from the original Library of Congress OCR.",
-            _ => "No matching newspaper pages.",
+            "empty" => "No matching newspaper pages.",
+            _ => "<p>cross of gold</p>",
         };
         assert!(body.contains(expected), "{body}");
+        // Where the text comes from is on the dataset page.
+        for note in ["These excerpts come from", "does not contain the match"] {
+            assert!(!body.contains(note), "{body}");
+        }
     }
 }
 

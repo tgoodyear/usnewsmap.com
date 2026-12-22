@@ -1025,4 +1025,146 @@ mod line_tests {
             assert!(t.read_lines(&crops, "chr", dir.path()).await.is_err());
         }
     }
+
+    /// A stand-in `tesseract` that answers `--version` and `--list-langs`, and for a line run
+    /// does what the file `mode` next to it says: `ok` writes a TSV, `fail` exits non-zero,
+    /// `nothing` exits 0 with no output file, `garbage` writes a file that is not a TSV, `hang` does not return for 30 s. It
+    /// keeps the arguments it was given in `args.txt` in its working directory.
+    #[cfg(unix)]
+    async fn fake_tesseract(dir: &Path, mode: &str) -> Tesseract {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = dir.join("tesseract");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$1" in
+  --version) echo "tesseract 5.5.0"; exit 0 ;;
+  --list-langs) echo 'List of available languages in "/x" (1):'; echo eng; exit 0 ;;
+esac
+echo "$@" > args.txt
+case "$(cat "$(dirname "$0")/mode")" in
+  ok)
+    printf 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n' > lines.tsv
+    printf '5\t1\t1\t1\t1\t1\t10\t5\t40\t20\t90\tHello\n' >> lines.tsv
+    printf '5\t1\t1\t1\t1\t2\t60\t5\t40\t20\t70\tworld\n' >> lines.tsv
+    printf '5\t2\t1\t1\t1\t1\t0\t0\t10\t10\t-1\t \n' >> lines.tsv ;;
+  fail) echo 'Error in pixReadMem' >&2; exit 3 ;;
+  nothing) ;;
+  garbage) echo 'this is not a TSV' > lines.tsv ;;
+  hang) exec sleep 30 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("mode"), mode).unwrap();
+        Tesseract::detect(TesseractOptions {
+            runner: Runner::Host(bin),
+            psm: 13,
+            ..TesseractOptions::default()
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn line_crops_are_listed_in_order_and_read_back_by_image_number() {
+        let bin = tempfile::tempdir().unwrap();
+        let t = fake_tesseract(bin.path(), "ok").await;
+        let work = tempfile::tempdir().unwrap();
+        let crops = vec![
+            work.path().join("line-0000.png"),
+            work.path().join("line-0001.png"),
+        ];
+        let got = t.read_lines(&crops, "eng", work.path()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(work.path().join("lines.txt")).unwrap(),
+            "line-0000.png\nline-0001.png\n"
+        );
+        let args = std::fs::read_to_string(work.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.trim(),
+            "lines.txt lines -l eng --psm 13 --dpi 300 -c tessedit_create_tsv=1"
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].text, "Hello world");
+        assert!((got[0].conf.unwrap() - 0.8).abs() < 1e-9);
+        assert_eq!(got[0].words[1].rect, [60, 5, 100, 25]);
+        // A crop that read as a blank word is empty, not missing.
+        assert_eq!((got[1].text.as_str(), got[1].conf), ("", None));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_run_that_goes_wrong_is_an_error_naming_what_happened() {
+        let bin = tempfile::tempdir().unwrap();
+        let t = fake_tesseract(bin.path(), "fail").await;
+        let work = tempfile::tempdir().unwrap();
+        let crops = vec![work.path().join("line-0000.png")];
+        let e = format!(
+            "{:#}",
+            t.read_lines(&crops, "eng", work.path()).await.unwrap_err()
+        );
+        assert!(e.contains("pixReadMem"), "{e}");
+        for (mode, want) in [
+            ("nothing", "wrote no line TSV"),
+            ("garbage", "not Tesseract's TSV"),
+        ] {
+            std::fs::write(bin.path().join("mode"), mode).unwrap();
+            let e = format!(
+                "{:#}",
+                t.read_lines(&crops, "eng", work.path()).await.unwrap_err()
+            );
+            assert!(e.contains(want), "{mode}: {e}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_run_that_outlasts_the_timeout_is_a_timeout_failure() {
+        let bin = tempfile::tempdir().unwrap();
+        let mut t = fake_tesseract(bin.path(), "hang").await;
+        // Set after `detect`, whose own runs of the stand-in return at once.
+        t.timeout = Duration::from_millis(200);
+        let work = tempfile::tempdir().unwrap();
+        let crops = vec![work.path().join("line-0000.png")];
+        let started = std::time::Instant::now();
+        let e = format!(
+            "{:#}",
+            t.read_lines(&crops, "eng", work.path()).await.unwrap_err()
+        );
+        assert!(e.contains("tesseract took over 200ms"), "{e}");
+        // It did not wait for the stand-in to finish.
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_files_in_the_scratch_directory_are_read_as_line_crops() {
+        let bin = tempfile::tempdir().unwrap();
+        let t = fake_tesseract(bin.path(), "ok").await;
+        let work = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = vec![elsewhere.path().join("line-0000.png")];
+        let e = t
+            .read_lines(&outside, "eng", work.path())
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("scratch directory"), "{e:#}");
+        // A name with a line break would split the list into two files.
+        let broken = vec![work.path().join("a\nb.png")];
+        let e = t.read_lines(&broken, "eng", work.path()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("line break"), "{e:#}");
+        // Nothing was run for either.
+        assert!(!work.path().join("lines.txt").exists());
+        // A language with no line profile here is refused before anything runs.
+        let crops = vec![work.path().join("line-0000.png")];
+        let e = t.read_lines(&crops, "chr", work.path()).await.unwrap_err();
+        assert!(matches!(e, EngineError::Unsupported(_)), "{e:#}");
+    }
 }

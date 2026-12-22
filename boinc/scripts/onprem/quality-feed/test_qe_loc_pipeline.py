@@ -13,7 +13,7 @@ BEFORE = 1795010000  # 17 Nov 2026
 AFTER = 1795100000  # 18 Nov 2026 15:00 UTC
 
 FAKE_SSH = """#!/bin/sh
-# Records each call; answers the CT 230 helper from files in $FAKE.
+# Records each call; answers the BOINC server container helper from files in $FAKE.
 echo "$*" >> "$FAKE/calls"
 case "$*" in
   *"--command status"*) cat "$FAKE/status" ;;
@@ -54,8 +54,12 @@ class Pipeline(unittest.TestCase):
         d.mkdir()
         (d / "qe_text.json").write_text("{}")
 
-    def run_pipeline(self, now=BEFORE, *args):
+    def run_pipeline(self, now=BEFORE, *args, settings=True):
         env = dict(os.environ, QE_LOC_SSH=str(self.ssh), QE_LOC_NOW=str(now), FAKE=str(self.fake))
+        env.pop("SERVER_HOST", None)
+        env.pop("SERVER_CT", None)
+        if settings:
+            env.update(SERVER_HOST="env.example.invalid", SERVER_CT="103")
         r = subprocess.run(
             ["bash", str(PIPELINE), "--state", str(self.state), *args],
             env=env, capture_output=True, text=True,
@@ -127,6 +131,33 @@ class Pipeline(unittest.TestCase):
         self.assertTrue((self.fake / "shipped.tar").stat().st_size > 0)
         # zz went (again), aa waits.
         self.assertFalse((self.state / "shipped" / "aa").exists())
+
+    def test_the_server_host_and_container_come_from_the_environment(self):
+        self.run_pipeline(BEFORE)
+        calls = self.calls()
+        self.assertTrue(calls)
+        self.assertTrue(all("env.example.invalid" in c and "pct exec 103 --" in c for c in calls), calls)
+
+    def test_flags_win_over_the_environment(self):
+        self.run_pipeline(BEFORE, "--ssh-host", "flag.example.invalid", "--ct", "104")
+        calls = self.calls()
+        self.assertTrue(calls)
+        self.assertTrue(all("flag.example.invalid" in c and "pct exec 104 --" in c for c in calls), calls)
+        self.assertFalse(any("env.example.invalid" in c or "pct exec 103" in c for c in calls), calls)
+
+    def test_without_a_host_or_container_it_names_both_and_does_nothing(self):
+        for args, missing in (((), "SERVER_HOST"), (("--ssh-host", "flag.example.invalid"), "SERVER_CT")):
+            with self.subTest(missing=missing):
+                out = self.run_pipeline(BEFORE, *args, settings=False)
+                self.assertIn("error:", out)
+                self.assertIn(missing, out)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse((self.state / "shipped" / "aa").exists())
+
+    def test_a_paused_run_needs_no_host_or_container(self):
+        out = self.run_pipeline(AFTER, settings=False)
+        self.assertIn("paused for the rebuild", out)
+        self.assertEqual(self.calls(), [])
 
 
 if __name__ == "__main__":

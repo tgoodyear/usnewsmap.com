@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The BOINC host's (CT 230's) side of the live MySQL replica on pve-big (home-infra
-# scripts/lab/boinc-db-replica-ct.sh). Run as root on CT 230. Online only: it changes no MySQL
+# The BOINC server container's side of the live MySQL replica (home-infra
+# scripts/lab/boinc-db-replica-ct.sh). Run as root in the BOINC server container. Online only: it changes no MySQL
 # setting that needs a restart, and restarts nothing.
 #
 #   replica-source.sh --tunnel --pubkey FILE

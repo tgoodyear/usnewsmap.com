@@ -9,8 +9,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import shlex
-import tempfile
 import sys
+import tempfile
 import time
 import threading
 import types
@@ -23,6 +23,19 @@ sys.path.insert(0, str(HERE))  # quality_results imports its sibling ct_exec
 spec = importlib.util.spec_from_file_location("quality_results", HERE / "quality_results.py")
 results = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(results)
+
+
+_SETTINGS = mock.patch.dict(os.environ, {"SERVER_HOST": "settings.example.invalid", "SERVER_CT": "103",
+                                         "SCAN_SERVER": "http://scan.example.invalid:8380"})
+
+
+def setUpModule():
+    """The scripts have no built-in server host, container or scan server: the tests set them."""
+    _SETTINGS.start()
+
+
+def tearDownModule():
+    _SETTINGS.stop()
 
 
 class ResultsTest(unittest.TestCase):
@@ -41,7 +54,7 @@ class ResultsTest(unittest.TestCase):
 
     def args(self):
         return types.SimpleNamespace(campaign="v1-test", engine_image="sha256:" + "a" * 64,
-                                     server_host="server.example", server_ct=230, ctid=216,
+                                     server_host="server.example", server_ct=103, ctid=102,
                                      qwen_campaign=None, incremental=False, max_dirty_units=8,
                                      collector="usnm-boinc", step_lock_wait_secs=0)
 
@@ -55,8 +68,7 @@ class ResultsTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("flock"), "real util-linux flock requires Linux")
     def test_real_bounded_admission_busy_then_free_timeout_and_collect_failure(self):
-        root = HERE / (".results-admission-" + uuid.uuid4().hex)
-        root.mkdir()
+        root = Path(tempfile.mkdtemp(prefix="results-admission-"))
         self.addCleanup(shutil.rmtree, root)
         lock_path, ran = root / "step.lock", root / "collected"
         actual_run = subprocess.run
@@ -175,8 +187,8 @@ class ResultsTest(unittest.TestCase):
             self.assertIn("--spool /project/usnmocr/results/0", collect[-1])
             self.assertIn("--snapshot-only", pull)
             self.assertEqual(pull[pull.index("--snapshot-id") + 1], "a" * 32)
-            self.assertEqual(pull[pull.index("--ctid") + 1], "216")
-            self.assertEqual(load[:4], ["pct", "exec", "216", "--"])
+            self.assertEqual(pull[pull.index("--ctid") + 1], "102")
+            self.assertEqual(load[:4], ["pct", "exec", "102", "--"])
             self.assertIn('$(cat /etc/usnm/quality-db/dsn)', load[-1])
             self.assertIn("/results/v1-test/snapshots/" + "a" * 32 + "/out/pages.parquet", load[-1])
             self.assertEqual(cleanup[-1], "/var/lib/usnm-quality-feed/results/v1-test/snapshots/" + "a" * 32)
@@ -200,7 +212,7 @@ class ResultsTest(unittest.TestCase):
         self.assertFalse(any(part == "pct" for call in (load, cleanup) for part in call))
 
     def test_ctid_flag_accepts_local_and_rejects_junk(self):
-        with tempfile.TemporaryDirectory(dir=HERE) as folder, \
+        with tempfile.TemporaryDirectory() as folder, \
                 mock.patch.object(results, "run", return_value={}) as run:
             results.main(["--campaign", "test", "--engine-image", "sha256:" + "a" * 64, "--ctid", "local",
                           "--lock", str(Path(folder) / "lock")])
@@ -241,7 +253,7 @@ class ResultsTest(unittest.TestCase):
         args.locked_compute_secs = 20
         args.locked_timeout_secs = 150
         args.collector = "/project/ops/qwen-feed/new/usnm-boinc"
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         args.lock = Path(directory.name) / "host.lock"
         args.host_lock_wait_secs = 0
@@ -315,6 +327,187 @@ class ResultsTest(unittest.TestCase):
         self.assertEqual(len(calls), 5)  # one warm round, publish, pull, load, cleanup
         self.assertIn("warm_budget_spent", log.getvalue())
 
+    def skip_run(self, args, warm_dirty, publish_code=0):
+        """One run of a root with --skip-unchanged-secs: the remote commands it sent."""
+        locked = (results.LOCK_ACQUIRED + " 2026-11-12T08:00:00Z\n"
+                  + results.LOCK_RELEASED + " 2026-11-12T08:00:02Z\n")
+        calls = []
+
+        def fake(command, **kwargs):
+            calls.append(command)
+            if command[0] != "ssh":
+                return subprocess.CompletedProcess(command, 0)
+            if "--warm-only" in command[-1]:
+                return subprocess.CompletedProcess(command, 0, stderr=self.progress(False, dirty=warm_dirty))
+            return subprocess.CompletedProcess(command, publish_code, stderr=locked if not publish_code else "")
+
+        with mock.patch.object(results.subprocess, "run", side_effect=fake), \
+                mock.patch.object(results.sys, "stderr", new_callable=io.StringIO) as log:
+            try:
+                got = results.run(args)
+            except subprocess.CalledProcessError as error:
+                got = error
+        return got, calls, log.getvalue()
+
+    def skip_args(self):
+        args = self.warm_args()
+        args.skip_unchanged_secs = 3600
+        args.state_dir = args.lock.parent / "state"
+        return args
+
+    def test_an_idle_root_is_published_once_and_then_takes_no_lock(self):
+        args = self.skip_args()
+        first, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", first)  # no record of a publication yet: it publishes
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+        second, calls, log = self.skip_run(args, warm_dirty=0)
+        self.assertEqual(second, {"campaign": "v1-test", "unchanged": True, "qwen_campaign": None})
+        self.assertEqual(len(calls), 1)  # the warm round only
+        self.assertNotIn("flock", calls[0][-1])
+        self.assertIn("publication_skipped", log)
+
+    def test_new_rows_another_collector_or_an_old_publication_are_published(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        for name, change in (("new rows", lambda: None),
+                             ("collector", lambda: setattr(args, "collector", "/project/ops/other/usnm-boinc")),
+                             ("engine image", lambda: setattr(args, "engine_image", "sha256:" + "b" * 64)),
+                             ("server", lambda: setattr(args, "server_ct", 104)),
+                             ("batch container", lambda: setattr(args, "ctid", 105)),
+                             ("old", lambda: results.published_path(args).write_text(json.dumps(
+                                 {"at": time.time() - 3601, "inputs": json.loads(
+                                     results.published_path(args).read_text())["inputs"]})))):
+            with self.subTest(name):
+                change()
+                got, calls, _ = self.skip_run(args, warm_dirty=2 if name == "new rows" else 0)
+                self.assertNotIn("unchanged", got)
+                self.assertTrue(any("flock" in c[-1] for c in calls))
+                self.assertTrue(self.skip_run(args, warm_dirty=0)[0]["unchanged"])
+
+    def test_rows_warmed_before_a_deferred_publication_are_published_by_the_next_run(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        deferred, _, _ = self.skip_run(args, warm_dirty=4, publish_code=75)
+        self.assertEqual(deferred.returncode, 75)
+        got, calls, _ = self.skip_run(args, warm_dirty=0)  # nothing new to warm, tables still behind
+        self.assertNotIn("unchanged", got)
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+
+    def test_a_warm_that_caches_rows_and_then_fails_leaves_no_record(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        self.assertTrue(results.published_path(args).exists())
+        with mock.patch.object(results.subprocess, "run",
+                               return_value=subprocess.CompletedProcess(["ssh"], 1, stderr="boom\n")), \
+                self.assertRaises(subprocess.CalledProcessError):
+            results.run(args)
+        self.assertFalse(results.published_path(args).exists())
+        got, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", got)
+
+    def test_a_run_without_the_flag_removes_an_earlier_record(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        args.skip_unchanged_secs = 0
+        self.skip_run(args, warm_dirty=3, publish_code=75)
+        self.assertFalse(results.published_path(args).exists())
+
+    def test_a_run_that_does_not_warm_removes_the_record_before_it_collects(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        args.warm_without_lock = False
+        args.skip_unchanged_secs = 0
+        with mock.patch.object(results, "publish", side_effect=RuntimeError("load failed")), \
+                self.assertRaises(RuntimeError):
+            results.run(args)
+        self.assertEqual([p.name for p in args.state_dir.iterdir()], ["v1-test.run.lock"])
+
+    def test_a_record_that_expires_during_the_warm_does_not_skip(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        loaded = json.loads(results.published_path(args).read_text())["at"]
+        clock = iter([loaded + 3599, loaded + 3601])  # before the warm, then after it
+        with mock.patch.object(results.time, "time", side_effect=lambda: next(clock, loaded + 3602)):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+        self.assertNotIn("unchanged", got)
+        self.assertTrue(any("flock" in c[-1] for c in calls))
+
+    def test_a_record_another_run_took_meanwhile_is_not_put_back(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        held = results.take_publication_record(args, ["same"])  # not this run's inputs: nothing stands
+        self.assertIsNone(held)
+        self.skip_run(args, warm_dirty=0)
+        ours = results.take_publication_record(args, self.collect_args_of(args))
+        self.assertIsNotNone(ours)
+        self.assertIsNone(results.take_publication_record(args, self.collect_args_of(args)))  # the other run
+        self.assertFalse(results.put_back_publication_record(args, self.collect_args_of(args), ours))
+        self.assertEqual([p.name for p in args.state_dir.iterdir()], ["v1-test.run.lock"])
+
+    @staticmethod
+    def collect_args_of(args):
+        root = f"/project/quality/{args.campaign}"
+        return [args.collector, "quality", "collect", "--campaign", args.campaign, "--root", root,
+                "--spool", "/project/usnmocr/results/0", "--qwen-root", root + "/no-qwen",
+                "--qwen-spool", root + "/no-qwen", "--cache", root + "/collected-parts"]
+
+    def test_a_second_run_of_the_same_root_is_deferred_while_the_first_holds_it(self):
+        args = self.skip_args()
+        args.state_dir.mkdir(parents=True)
+        with (args.state_dir / "v1-test.run.lock").open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with mock.patch.object(results.subprocess, "run") as remote, \
+                    mock.patch.object(results.sys, "stderr", new_callable=io.StringIO), \
+                    self.assertRaises(subprocess.CalledProcessError) as busy:
+                results.run(args)
+            self.assertEqual(busy.exception.returncode, 75)
+            remote.assert_not_called()
+        self.assertNotIn("unchanged", self.skip_run(args, warm_dirty=0)[0])
+
+    def test_a_record_that_cannot_be_set_aside_fails_the_root_before_it_collects(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        with mock.patch.object(results.os, "replace", side_effect=PermissionError("read-only")), \
+                mock.patch.object(results.subprocess, "run") as remote, \
+                self.assertRaises(RuntimeError):
+            results.run(args)
+        remote.assert_not_called()
+
+    def test_a_skipped_root_keeps_the_time_of_its_load(self):
+        args = self.skip_args()
+        self.skip_run(args, warm_dirty=0)
+        before = results.published_path(args).read_text()
+        self.assertTrue(self.skip_run(args, warm_dirty=0)[0]["unchanged"])
+        self.assertEqual(results.published_path(args).read_text(), before)
+
+    def test_a_held_root_is_never_recorded_or_skipped(self):
+        args = self.skip_args()
+        args.hold = True
+        for _ in range(2):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+            self.assertNotIn("unchanged", got)
+        self.assertFalse(results.published_path(args).exists())
+
+    def test_without_the_flag_every_run_publishes_and_nothing_is_recorded(self):
+        args = self.warm_args()
+        args.state_dir = args.lock.parent / "state"
+        for _ in range(2):
+            got, calls, _ = self.skip_run(args, warm_dirty=0)
+            self.assertNotIn("unchanged", got)
+            self.assertTrue(any("flock" in c[-1] for c in calls))
+        self.assertFalse(results.published_path(args).exists())
+
+    def test_skipping_needs_warming_and_a_bounded_age(self):
+        base = ["--native-campaign", "v1-test", "--engine-image", "sha256:" + "a" * 64, "--ctid", "local"]
+        for extra in (["--skip-unchanged-secs", "600"],
+                      ["--skip-unchanged-secs", "600", "--hold", "--warm-without-lock", "--incremental",
+                       "--step-lock-wait-secs", "60"],
+                      ["--skip-unchanged-secs", "604801", "--warm-without-lock", "--incremental",
+                       "--step-lock-wait-secs", "60"]):
+            with self.subTest(extra=extra), mock.patch.object(results.sys, "stderr", new_callable=io.StringIO), \
+                    self.assertRaises(SystemExit):
+                results.main(base + extra)
+
     def test_warming_runs_while_the_host_lock_is_held_and_publication_defers_instead_of_waiting(self):
         args = self.warm_args()
         calls = []
@@ -370,7 +563,7 @@ class ResultsTest(unittest.TestCase):
                     results.main(argv)
 
     def root_lock(self, name):
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         return Path(directory.name) / name
 
@@ -559,7 +752,7 @@ class NativeCampaignsTest(unittest.TestCase):
     ENGINE = "sha256:" + "a" * 64
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(dir=HERE)
+        directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.state = Path(directory.name)
 
@@ -639,8 +832,7 @@ class NativeCampaignsTest(unittest.TestCase):
 
 class PullTest(unittest.TestCase):
     def setUp(self):
-        self.root = HERE / (".results-test-" + uuid.uuid4().hex)
-        self.root.mkdir()
+        self.root = Path(tempfile.mkdtemp(prefix="results-test-"))
         self.addCleanup(shutil.rmtree, self.root)
         self.bin = self.root / "bin"
         self.bin.mkdir()

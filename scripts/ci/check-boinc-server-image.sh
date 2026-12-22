@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The BOINC server image (--image, boinc/images/server) has the stock daemons PR #441
 # runs, the project tools, the wrapper, Apache with PHP, and can make an upload key pair. It does
-# not start the project: that needs MySQL, Key Vault and a share (UNVERIFIED, docs/images.md).
+# not start the project: that needs MySQL, Key Vault and a share (UNVERIFIED, docs/boinc/apps/images.md).
 set -euo pipefail
 usage() { echo "usage: scripts/ci/check-boinc-server-image.sh --image IMAGE" >&2; exit 2; }
 image=""
@@ -16,11 +16,12 @@ done
 docker run --rm --entrypoint bash "$image" -c '
 set -e
 cd /usr/local/boinc
-for f in sched/feeder sched/transitioner sched/file_deleter sched/db_purge sched/sample_trivial_validator \
+for f in sched/feeder sched/transitioner sched/file_deleter sched/db_purge sched/sample_trivial_validator sched/script_validator \
          sched/batch_collect_assimilator sched/cgi sched/file_upload_handler tools/create_work \
          tools/dir_hier_path tools/sign_executable lib/crypt_prog; do
   [ -x "$f" ] || { echo "missing $f" >&2; exit 1; }
 done
+[ -x /usr/local/lib/usnm-boinc/usnm_ocr_check ] || { echo "missing usnm_ocr_check" >&2; exit 1; }
 for f in tools/make_project tools/xadd tools/update_versions tools/upgrade; do
   [ -f "$f" ] || { echo "missing $f" >&2; exit 1; }
 done

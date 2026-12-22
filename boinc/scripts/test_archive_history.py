@@ -553,6 +553,107 @@ class DispatchTests(DispatchFixture):
 HELD = "scope deu/frak2021 is held from publication: not calibrated (#835)"
 
 
+class RereadCollisionTests(unittest.TestCase):
+    """#2122: a journal another plan's re-read list reads past is no collision, and an
+    archived held page records whether it was read with the cut."""
+
+    def test_a_settled_whole_reading_of_a_listed_page_is_no_collision(self):
+        page = page_key(1)
+        whole = journal(1, page, "published")
+        whole["plan"] = "old-plan"
+        live = journal(2, page, "submitted")
+        live["plan"] = "old-plan"
+        cut = journal(3, page, "published")
+        cut["plan"] = "cut-plan-2"
+        cut["job"]["engine"]["column_cut"] = True
+
+        class P:
+            name = "cut-plan"
+            state = {"claims": {page: claim(1)}, "selected": {}}
+            config = {"plan": "cut-plan", "source": "queue", "reread_pages": frozenset({page})}
+        self.assertEqual(archive.collisions(scheduler, [P], [whole]), [])
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole, live])],
+                         [["old-plan"]])
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole, cut])],
+                         [["cut-plan-2"]])
+        P.config = {"plan": "cut-plan", "source": "queue"}
+        self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], [whole])],
+                         [["old-plan"]])
+
+    def test_a_failed_whole_reading_is_judged_by_its_reviewed_retry(self):
+        # A failed whole-page journal whose reviewed retry (#1328) is published is settled with
+        # it; while the retry is in flight, or with no retry, it stays a collision.
+        page = page_key(1)
+        parent = journal(1, page, "failed")
+        parent["plan"] = "old-plan"
+        parent["job"]["attempt"] = 0
+
+        def retry(stage):
+            child = journal(2, page, stage)
+            child["plan"] = "old-plan"
+            child["job"].update({"v": 2, "retry_of": parent["job"]["id"], "attempt": 1})
+            child["retry"] = {"previous_job": parent["job"]["id"], "previous_attempt": 0,
+                              "app_version_num": 1}
+            return child
+
+        class P:
+            name = "cut-plan"
+            state = {"claims": {page: claim(1)}, "selected": {}}
+            config = {"plan": "cut-plan", "source": "queue", "reread_pages": frozenset({page})}
+        self.assertEqual(archive.collisions(scheduler, [P], [parent, retry("published")]), [])
+        for records in ([parent], [parent, retry("submitted")]):
+            with self.subTest(records=len(records)):
+                self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P], records)],
+                                 [["old-plan"]])
+
+    def test_a_failed_whole_reading_is_judged_by_its_deadline_retry(self):
+        # A dead-lettered whole-page journal whose deadline retry (#1417) is published is
+        # settled with it, by the old plan's deadline_retries binding; a retry not journaled
+        # yet or in flight stays a collision.
+        page = page_key(1)
+        parent = journal(1, page, "failed")
+        parent["plan"] = "old-plan"
+        parent["job"]["message"]["queued_at"] = "2026-12-01T00:00:00Z"
+        parent["job"]["engine"]["timeout_secs"] = 600
+
+        def retry(stage):
+            child = journal(2, page, stage)
+            child["plan"] = "old-plan"
+            child["job"]["message"]["queued_at"] = "2026-12-02T00:00:00Z"
+            child["job"]["engine"]["timeout_secs"] = 1200
+            return child
+
+        class P:
+            name = "cut-plan"
+            state = {"claims": {page: claim(1)}, "selected": {}}
+            config = {"plan": "cut-plan", "source": "queue", "reread_pages": frozenset({page})}
+
+        class Old:
+            name = "old-plan"
+            state = {"claims": {}, "selected": {}, "deadline_retries": {parent["job"]["id"]: {
+                "page": page, "message": "d" * 64, "queued_at": "2026-12-02T00:00:00Z", "timeout_secs": 1200}}}
+            config = {"plan": "old-plan", "source": "queue"}
+        self.assertEqual(archive.collisions(scheduler, [P, Old], [parent, retry("published")]), [])
+        for records in ([parent], [parent, retry("submitted")]):
+            with self.subTest(records=len(records)):
+                self.assertEqual([c["journals_of"] for c in archive.collisions(scheduler, [P, Old], records)],
+                                 [["old-plan"]])
+        # The binding read from the states given (a planned run's), not the plan's own.
+        self.assertEqual([c["journals_of"] for c in archive.collisions(
+            scheduler, [P, Old], [parent, retry("published")], {"old-plan": {"claims": {}}})],
+            [["old-plan"]])
+
+    def test_an_archived_held_entry_says_whether_the_page_was_read_with_the_cut(self):
+        state = {"claims": {page_key(1): claim(1), page_key(2): claim(2)}}
+        chosen = [{"plan": "p", "page": page_key(1), "published_at": 1, "jobs": [job_id(1)],
+                   "held": True, "column_cut": True},
+                  {"plan": "p", "page": page_key(2), "published_at": 1, "jobs": [job_id(2)],
+                   "held": True}]
+        entries = archive.state_entries({"plan": "p"}, state, chosen, 5)
+        self.assertEqual({page: entry["column_cut"] for page, entry in entries["archived_held"].items()},
+                         {page_key(1): True, page_key(2): False})
+
+
 class HeldTests(DispatchFixture):
     """--include-held (#835): pages kept from publication by a held trust scope, archived with
     their kept result, and restore-held putting them back exactly."""
@@ -637,6 +738,8 @@ class HeldTests(DispatchFixture):
         for n in (8, 9):
             entry = state["archived_held"][page_key(n)]
             self.assertEqual((entry["job"], entry["message"]), (job_id(n), claim(n)["message"]))
+            # #2122: read whole, so a re-read plan may pass over this archive.
+            self.assertIs(entry["column_cut"], False)
         self.assertEqual(receipt["after"]["state_archived_held"], 2)
         # The controller accepts what is left, and the tick's own check agrees.
         left = [json.loads(blob["data"]) for name, blob in self.container.blobs.items() if name.endswith("/record.json")]
@@ -821,7 +924,7 @@ class DiskContainer:
     @lease_blob_state.setter
     def lease_blob_state(self, state):
         if state == "leased":
-            self.holder = self.lock.acquire(self.root, "a-tick", "ct211", 1, 3600, plan=self.plan)
+            self.holder = self.lock.acquire(self.root, "a-tick", "host-a", 1, 3600, plan=self.plan)
         else:
             self.lock.release(self.root, "a-tick", self.holder["generation"], self.plan)
 
@@ -918,7 +1021,7 @@ class OpenContainerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.config_path = self.root / "boinc-priority-controller.native-feed-7.json"
         self.switch = self.root / "side-by-side"
-        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@usnm-boinc.tjg.fyi", "--"]}
+        self.cfg = {**config(), "env": "prod", "step_command": ["ssh", "root@boinc-server.example", "--"]}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1121,6 +1224,35 @@ class BridgeTests(unittest.TestCase):
         code, _, errors = run(self.argv())
         self.assertEqual(code, 1)
         self.assertIn("holds batch 0001's receipt", errors[-1]["error"])
+
+    def test_a_job_whose_page_was_freed_archives_without_it(self):
+        # handoff_retention.py prune-job-pages frees `page` and keeps the journals (#2508).
+        (self.handoff / "jobs" / job_id(1) / "page").unlink()
+        code, receipt, _ = run(self.argv("--apply", "--confirm-controller-paused"))
+        self.assertEqual(code, 0, receipt)
+        archived = self.batch / "bridge/jobs" / job_id(1)
+        self.assertEqual(sorted(path.name for path in archived.iterdir()), ["record.json", "request.json"])
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(2) / "page").exists())
+        self.assertFalse((self.handoff / "jobs" / job_id(1)).exists())
+
+    def test_a_retry_of_a_finished_step_gives_its_receipt_though_archived_pages_were_freed(self):
+        argv = self.argv("--apply", "--confirm-controller-paused")
+        code, receipt, _ = run(argv)
+        self.assertEqual(code, 0, receipt)
+        stored = (self.batch / "receipts/bridge.json").read_bytes()
+        # What prune-job-pages does to a batch whose bridge step is complete (#2508).
+        (self.batch / "bridge/jobs" / job_id(1) / "page").unlink()
+        code, again, _ = run(argv)
+        self.assertEqual(code, 0, again)
+        self.assertEqual(again["journals"], receipt["journals"])
+        self.assertEqual((self.batch / "receipts/bridge.json").read_bytes(), stored)
+        # A receipt that is not of this plan is refused.
+        changed = json.loads(stored)
+        changed["plan_sha256"] = "0" * 64
+        (self.batch / "receipts/bridge.json").write_text(json.dumps(changed))
+        code, _, errors = run(argv)
+        self.assertEqual(code, 1)
+        self.assertIn("not the receipt of this batch's bridge plan", errors[-1]["error"])
 
     def test_a_bridge_plan_resumes_only_with_its_own_manifest(self):
         argv = self.argv("--apply", "--confirm-controller-paused")

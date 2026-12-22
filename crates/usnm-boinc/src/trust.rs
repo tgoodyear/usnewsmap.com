@@ -47,6 +47,7 @@ mod promote;
 mod tests;
 
 pub use builds::BuildTrust;
+pub(crate) use gate::collect_with;
 use gate::immutable_image;
 pub use gate::{collect, quarantine_dir, Collected};
 pub use promote::{Admission, Release};

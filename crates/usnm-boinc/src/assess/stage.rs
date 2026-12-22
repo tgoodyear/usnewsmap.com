@@ -216,6 +216,7 @@ async fn page(
             psm: 3,
             dpi: 300,
             timeout_secs: opts.timeout_secs,
+            column_cut: false,
         },
         engine_base: opts.engine_base.clone(),
     };

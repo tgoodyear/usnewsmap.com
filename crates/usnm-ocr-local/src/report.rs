@@ -3,10 +3,12 @@
 //! The release scores both texts again; this is the pilot's estimate of the
 //! gain before a rebuild. Written to `ocr-local/report/<run>.json`.
 //!
-//! For each page, the row with the lowest stored damage rate (ties: the
-//! newest), weighed by rule v1 ([`super::rule`]).
+//! For each page, the row the release would choose ([`super::replace::prefer`])
+//! after the release's revocations and holds, weighed by rule v1
+//! ([`super::rule`]). A page whose every row is revoked counts under
+//! `kept.revoked`, as in the release.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
@@ -14,6 +16,7 @@ use serde::Serialize;
 use usnm_store::ObjectStore;
 
 use super::pages::{self, Scores, StoredRow};
+use super::quality_db::{DbHolds, QualityHolds};
 use super::{report_path, run_id, ROOT};
 
 pub use super::rule::MARGIN;
@@ -109,16 +112,18 @@ pub struct Damage {
 /// Choose each page's row and apply the rule.
 pub fn tally(rows: Vec<StoredRow>, run: &str, parts: usize) -> Report {
     let n = rows.len();
-    let mut best: HashMap<String, StoredRow> = HashMap::new();
-    for r in rows {
-        let rate = |s: &StoredRow| s.ours.damage_rate.unwrap_or(f64::INFINITY);
-        match best.get(&r.doc_id) {
-            Some(b) if rate(b) < rate(&r) || (rate(b) == rate(&r) && b.ocred_at >= r.ocred_at) => {}
+    // Each page's reading as the release chooses it (`replace::prefer`): a
+    // column-cut re-read first (#2122), then the lower rate, then the newer.
+    let mut chosen: HashMap<String, (StoredRow, usize)> = HashMap::new();
+    for (i, r) in rows.into_iter().enumerate() {
+        match chosen.get(&r.doc_id) {
+            Some((b, j)) if !crate::replace::prefer((&r, 0, i), (b, 0, *j)) => {}
             _ => {
-                best.insert(r.doc_id.clone(), r);
+                chosen.insert(r.doc_id.clone(), (r, i));
             }
         }
     }
+    let best: HashMap<String, StoredRow> = chosen.into_iter().map(|(k, (r, _))| (k, r)).collect();
     let mut report = Report {
         run: run.to_owned(),
         at: Utc::now(),
@@ -174,8 +179,16 @@ pub fn tally(rows: Vec<StoredRow>, run: &str, parts: usize) -> Report {
     report
 }
 
-/// Read every merged part's scores and write the report.
-pub async fn run(curated: &dyn ObjectStore) -> anyhow::Result<Report> {
+/// Read every merged part's scores and write the report. The revocations and
+/// holds are read as the release reads them
+/// ([`super::replace::release_revocations`]), so `db` and `holds` follow its
+/// `--no-db-holds` rule.
+pub async fn run(
+    curated: &dyn ObjectStore,
+    db: Option<&dyn QualityHolds>,
+    holds: DbHolds,
+) -> anyhow::Result<Report> {
+    let revoked = super::replace::release_revocations(curated, db, holds).await?;
     let run = run_id(Utc::now());
     let paths: Vec<String> = curated
         .list(&format!("{ROOT}/pages"))
@@ -184,13 +197,32 @@ pub async fn run(curated: &dyn ObjectStore) -> anyhow::Result<Report> {
         .filter(|p| p.ends_with(".parquet"))
         .collect();
     let mut rows = Vec::new();
+    let mut withdrawn: HashSet<String> = HashSet::new();
     for p in &paths {
         let Some(bytes) = curated.get(p).await? else {
             continue;
         };
-        rows.extend(pages::read_scores(Bytes::from(bytes))?);
+        let part = super::replace::run_of(p);
+        for row in pages::read_scores(Bytes::from(bytes))? {
+            if revoked.iter().any(|v| v.matches(&row, part)) {
+                withdrawn.insert(row.doc_id.clone());
+            } else {
+                rows.push(row);
+            }
+        }
     }
-    let report = tally(rows, &run, paths.len());
+    for row in &rows {
+        withdrawn.remove(&row.doc_id);
+    }
+    let mut report = tally(rows, &run, paths.len());
+    // A page whose every reading is revoked is considered and kept, as the
+    // release counts it.
+    if !withdrawn.is_empty() {
+        report.pages.considered += withdrawn.len() as u64;
+        report
+            .kept
+            .insert("revoked".to_owned(), withdrawn.len() as u64);
+    }
     let path = report_path(&run);
     curated
         .put_new(
