@@ -78,8 +78,15 @@ test("the app's footer goes after an example's parts, and back into the app else
   // Already out of the app while the parts load, so the map keeps its height when they arrive.
   navigate("/examples/whigs");
   expect(result.current).not.toBeNull();
+  // A link in it keeps the keyboard focus when they do.
+  const link = document.createElement("a");
+  link.href = "/privacy";
+  result.current!.append(link);
+  link.focus();
   await act(async () => answer(new Response(parts("Whigs"))));
   await waitFor(() => expect(related()?.nextElementSibling).toBe(result.current));
+  expect(document.activeElement).toBe(link);
+  link.remove();
 });
 
 test("fetches the parts of an example first loaded at an address without them", async () => {

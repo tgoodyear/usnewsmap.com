@@ -31,8 +31,8 @@ let hosting = false;
 
 /** `next` is the summary; `host` whether the footer follows the parts, which may still be loading. */
 function update(next: string | null, host: boolean) {
-  if (host) document.body.append(footerHost);
-  else footerHost.remove();
+  if (!host) footerHost.remove();
+  else if (!footerHost.isConnected) document.body.append(footerHost);
   if (next === summary && host === hosting) return;
   summary = next;
   hosting = host;
@@ -72,7 +72,9 @@ export function syncRelatedSearches(): () => void {
   const show = (parts: HTMLElement[]) => {
     for (const el of shown) el.remove();
     shown = parts;
-    document.body.append(...shown);
+    // Moving the footer would drop the keyboard focus from a link in it, so the parts go before it.
+    if (footerHost.isConnected) footerHost.before(...shown);
+    else document.body.append(...shown);
     update(summaryIn(shown), shown.length > 0);
   };
   const load = async (wanted: string) => {
