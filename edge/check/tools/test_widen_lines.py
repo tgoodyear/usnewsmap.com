@@ -10,6 +10,7 @@ import random
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import recompute_marks as rm  # noqa: E402
@@ -80,21 +81,51 @@ class Cut(unittest.TestCase):
         img, reason, _ = wl.widen(wl.Page(Image.fromarray(pixels)), Image.fromarray(clip), {"box": [0.1, 0.2, 0.8, 0.6]})
         self.assertEqual((img, reason), (None, "found in more than one place"))
 
-    def test_look_alikes_do_not_hide_a_second_copy(self):
-        """Many patches with the same block averages score higher on the small copies than a second copy that starts inside a block."""
+    def test_a_second_match_that_differs_only_in_coarse_brightness_is_found(self):
+        """Small brightness steps, one for each 4x4 block, barely change the match at full size but spoil it on a smaller copy."""
         import numpy as np
         from PIL import Image
-        rng = np.random.default_rng(4)
-        pixels = rng.integers(0, 255, (1200, 1200)).astype(np.uint8)
-        clip = rng.integers(0, 255, (48, 120)).astype(np.uint8)
-        blocks = np.kron(wl.shrink(clip.astype(np.float32), 4), np.ones((4, 4))).round().astype(np.uint8)
-        for i in range(12):
-            pixels[80 * i:80 * i + 48, 0:120] = blocks
-        pixels[400:448, 800:920] = clip
-        pixels[802:850, 602:722] = clip
+        rng = np.random.default_rng(5)
+        noise = rng.integers(-40, 41, (32, 48)).astype(float)
+        noise -= np.kron(noise.reshape(8, 4, 12, 4).mean(axis=(1, 3)), np.ones((4, 4)))  # every block has the same average
+        clip = (128 + noise).round().astype(np.uint8)
+        second = (128 + noise + np.kron(rng.choice([-6, 6], (8, 12)), np.ones((4, 4)))).round().astype(np.uint8)
+        pixels = rng.integers(0, 255, (300, 400)).astype(np.uint8)
+        pixels[40:72, 60:108] = clip
+        pixels[200:232, 300:348] = second
         page = wl.Page(Image.fromarray(pixels))
-        self.assertEqual([round(s, 3) for s in page.find(clip.astype(np.float32))[1:]], [1.0, 1.0])
+        place, best, other = page.find(clip)
+        self.assertEqual((place, round(best, 4)), ((60, 40), 1.0))
+        self.assertAlmostEqual(other, np.corrcoef(clip.ravel(), second.ravel())[0, 1], places=5)
+        self.assertGreaterEqual(other, wl.MIN_SCORE)
         self.assertEqual(wl.widen(page, Image.fromarray(clip), {"box": [0.1, 0.2, 0.8, 0.6]})[1], "found in more than one place")
+
+    def test_every_place_is_scored_as_a_plain_correlation(self):
+        import numpy as np
+        rng = np.random.default_rng(6)
+        page, clip = rng.integers(0, 256, (45, 61)).astype(float) - 128, rng.integers(0, 256, (17, 20)).astype(float) - 128
+        page[:20, :25] = 100  # a flat corner scores 0
+        want = [[np.corrcoef(page[y:y + 17, x:x + 20].ravel(), clip.ravel())[0, 1] if np.ptp(page[y:y + 17, x:x + 20]) else 0.0
+                 for x in range(42)] for y in range(29)]
+        np.testing.assert_allclose(wl.correlations(page, clip), want, atol=1e-9)
+
+    def test_matches_on_both_sides_of_a_band_edge_are_found(self):
+        import numpy as np
+        from PIL import Image
+        rng = np.random.default_rng(7)
+        pixels = rng.integers(0, 255, (wl.BAND + 200, 300)).astype(np.uint8)
+        clip = rng.integers(0, 255, (40, 60)).astype(np.uint8)
+        pixels[wl.BAND - 1:wl.BAND + 39, 20:80] = clip
+        pixels[wl.BAND + 100:wl.BAND + 140, 200:260] = clip
+        place, best, other = wl.Page(Image.fromarray(pixels)).find(clip)
+        self.assertEqual((place, round(best, 5), round(other, 5)), ((20, wl.BAND - 1), 1.0, 1.0))
+
+    def test_a_blank_picture_is_not_searched_for(self):
+        import numpy as np
+        from PIL import Image
+        page = wl.Page(Image.new("L", (600, 400), 255))
+        with unittest.mock.patch.object(wl, "correlations", side_effect=AssertionError("searched")):
+            self.assertEqual(page.find(np.full((48, 120), 255, dtype=np.uint8)), ((0, 0), 0.0, 0.0))
 
     def test_a_picture_from_another_page_is_not_found(self):
         import numpy as np

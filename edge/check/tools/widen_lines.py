@@ -37,83 +37,71 @@ import line_clip  # noqa: E402
 import recompute_marks as rm  # noqa: E402
 
 MIN_SCORE = 0.95  # correlation of the loaded picture with the scan under it
-COARSE = 4  # the first search is on pictures this many times smaller
-COARSE_SCORE = 0.9  # every place that reaches this on the smaller pictures is checked at full size
-PLACES = 100  # with more places than this, a match is never taken to be the only one
+SMALLEST = 16  # a picture with a side shorter than this is not searched for
+APART = 12  # a match this many pixels away from the best one, across or down, is another place
+BAND = 1024  # rows of the page searched at a time, to bound the memory
 MAX_WIDTH = 1600  # a stored picture is at most this wide (en_pick.MAX_LINE_WIDTH), so one this wide may have been scaled
 FIELDS = ("line", "box")
 
 
 # ---------------------------------------------------------------- finding a picture on its page
 
-def correlation(a, b) -> float:
-    """The correlation of two equal-sized arrays; 0 when either is flat."""
+def smooth(n: int) -> int:
+    """The smallest number of at least n with no prime factor above 5: a fast transform size."""
+    while True:
+        m = n
+        for f in (2, 3, 5):
+            while m % f == 0:
+                m //= f
+        if m == 1:
+            return n
+        n += 1
+
+
+def correlations(page, clip):
+    """The correlation of the array `clip` with the array `page` at every place it fits, 0 where either is flat. Both hold
+    whole numbers, so the running sums are exact and a flat place is known for certain."""
     import numpy as np
-    a, b = a - a.mean(), b - b.mean()
-    d = float(np.sqrt((a * a).sum() * (b * b).sum()))
-    return float((a * b).sum()) / d if d > 0 else 0.0
+    h, w = clip.shape
+    rows, cols = page.shape[0] - h + 1, page.shape[1] - w + 1
+    t = clip - clip.mean()
+    norm = float((t * t).sum())
+    if clip.min() == clip.max():
+        return np.zeros((rows, cols))
+    shape = [smooth(n) for n in page.shape]
+    num = np.fft.irfft2(np.fft.rfft2(page, shape) * np.conj(np.fft.rfft2(t, shape)), shape)[:rows, :cols]
 
-
-def shrink(a, by: int):
-    h, w = a.shape[0] // by * by, a.shape[1] // by * by
-    return a[:h, :w].reshape(h // by, by, w // by, by).mean(axis=(1, 3))
+    def window(a):
+        s = np.pad(a.cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+        return s[h:, w:] - s[:-h, w:] - s[h:, :-w] + s[:-h, :-w]
+    var = window(page * page) - window(page) ** 2 / clip.size
+    flat = var < 0.25  # whole numbers that are not all the same have at least (n - 1) / n
+    return np.where(flat, 0.0, num / np.sqrt(np.where(flat, 1.0, var) * norm))
 
 
 class Page:
-    """A page scan prepared for searching: its pixels, and its smaller copy's transform and running sums."""
+    """A page scan and its pixels."""
 
     def __init__(self, img):
         import numpy as np
         self.img = img
-        self.full = np.asarray(img, dtype=np.float32)
-        self.small = shrink(self.full, COARSE)
-        self.small = self.small - self.small.mean()
-        self.shape = [1 << (n - 1).bit_length() for n in self.small.shape]
-        self.fft = np.fft.rfft2(self.small, self.shape)
-        pad = lambda a: np.pad(a.astype(np.float64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))  # noqa: E731
-        self.sums, self.squares = pad(self.small), pad(self.small ** 2)
+        self.full = np.asarray(img, dtype=np.uint8)
 
     def find(self, clip):
         """((x, y), score, next score) of the best place of the array `clip` on the page, and the best score anywhere else on
-        it; scores are 0 when it doesn't fit."""
+        it; scores are 0 when it doesn't fit or is one flat colour. Every place is scored at full size."""
         import numpy as np
         h, w = clip.shape
         H, W = self.full.shape
-        if h > H or w > W or h < COARSE * 4 or w < COARSE * 4:
+        if h > H or w > W or min(h, w) < SMALLEST or clip.min() == clip.max():
             return (0, 0), 0.0, 0.0
-        places = []  # (score on the small copies, x, y)
-        for dy in range(COARSE):  # a copy can start anywhere in a block of the small page, so each start is searched for
-            for dx in range(COARSE):
-                score = self.coarse(shrink(clip[dy:, dx:], COARSE))
-                rows, cols = np.nonzero(score >= min(COARSE_SCORE, float(score.max())))
-                places += [(float(score[r, c]), int(c) * COARSE - dx, int(r) * COARSE - dy) for r, c in zip(rows, cols)]
-        found = []  # (score, x, y) at full size, one for each place looked at
-        looked = []
-        for _, cx, cy in sorted(places, reverse=True):
-            if any(abs(cx - u) <= COARSE and abs(cy - v) <= COARSE for u, v in looked):
-                continue
-            if len(looked) == PLACES:  # too many to tell that one of them is the only one
-                return max(found)[1:], max(found)[0], 1.0
-            looked.append((cx, cy))
-            for y in range(max(0, cy - COARSE), min(H - h, cy + COARSE) + 1):
-                for x in range(max(0, cx - COARSE), min(W - w, cx + COARSE) + 1):
-                    found.append((correlation(self.full[y:y + h, x:x + w], clip), x, y))
-        if not found:
-            return (0, 0), 0.0, 0.0
-        best, x, y = max(found)
-        apart = [s for s, u, v in found if max(abs(u - x), abs(v - y)) >= COARSE * 3]
-        return (x, y), best, max(apart, default=0.0)
-
-    def coarse(self, t):
-        """The correlation of the small array `t` with the small page at every place it fits."""
-        import numpy as np
-        t = t - t.mean()
-        th, tw = t.shape
-        rows, cols = self.small.shape[0] - th + 1, self.small.shape[1] - tw + 1
-        num = np.fft.irfft2(self.fft * np.conj(np.fft.rfft2(t, self.shape)), self.shape)[:rows, :cols]
-        window = lambda s: s[th:, tw:] - s[:-th, tw:] - s[th:, :-tw] + s[:-th, :-tw]  # noqa: E731
-        var = window(self.squares) - window(self.sums) ** 2 / t.size
-        return num / np.sqrt(np.maximum(var, 1e-3 * t.size) * max(float((t * t).sum()), 1e-9))
+        clip = clip.astype(np.float64) - 128
+        scores = np.concatenate([correlations(self.full[y:y + BAND + h - 1].astype(np.float64) - 128, clip).astype(np.float32)
+                                 for y in range(0, H - h + 1, BAND)])
+        y, x = (int(n) for n in np.unravel_index(scores.argmax(), scores.shape))
+        best = float(scores[y, x])
+        scores[max(0, y - APART + 1):y + APART, max(0, x - APART + 1):x + APART] = 0
+        return (x, y), best, max(0.0, float(scores.max()))
 
 
 # ---------------------------------------------------------------- cut
@@ -131,7 +119,7 @@ def widen(page: Page, clip_img, row: dict):
     import numpy as np
     if clip_img.size[0] >= MAX_WIDTH:
         return None, "the loaded picture may have been scaled", 0.0
-    (ox, oy), score, other = page.find(np.asarray(clip_img, dtype=np.float32))
+    (ox, oy), score, other = page.find(np.asarray(clip_img))
     if score < MIN_SCORE:
         return None, "not found on the scan", score
     if other >= MIN_SCORE:
