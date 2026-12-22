@@ -835,20 +835,31 @@ test("the toolbar's buttons stay put whichever measure is chosen", async ({ page
     for (const m of ["Relative rate", "Median date", "Pages"]) {
       await measure.getByRole("button", { name: m }).click();
       await expect(measure.getByRole("button", { name: m })).toHaveAttribute("aria-pressed", "true");
+      // Each measure's own options: the CSV button, nothing, or the map layer.
+      const options = page.locator(".toolbar__options");
+      if (m === "Relative rate") {
+        await expect(options.getByRole("button", { name: "Download CSV" })).toHaveText(
+          width <= 640 ? "CSV" : "Download CSV",
+        );
+      } else if (m === "Median date") {
+        await expect(options).toBeEmpty();
+      } else {
+        await expect(options.getByLabel("Map layer")).toBeVisible();
+      }
       expect(await where(), `${width} px, ${m}`).toBe(first);
+      // Tab goes through the toolbar in the order it reads: top to bottom, then left to right.
+      const order = await page.locator(".toolbar button, .toolbar select").evaluateAll((els) =>
+        els.map((e) => {
+          const r = e.getBoundingClientRect();
+          // Rows by their middle: the small info button sits lower than its neighbours' tops.
+          return [Math.round((r.top + r.height / 2) / 12), Math.round(r.left)];
+        }),
+      );
+      const sorted = [...order].sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!);
+      expect(order, `${width} px, ${m}, reading order`).toEqual(sorted);
+      // Phones: the view, the measure's options and Share in one row, over the measures.
+      if (width <= 640) expect(new Set(order.map(([row]) => row)).size, `${width} px, ${m}, rows`).toBe(2);
     }
-    // Tab goes through the toolbar in the order it reads: top to bottom, then left to right.
-    const order = await page.locator(".toolbar button, .toolbar select").evaluateAll((els) =>
-      els.map((e) => {
-        const r = e.getBoundingClientRect();
-        // Rows by their middle: the small info button sits lower than its neighbours' tops.
-        return [Math.round((r.top + r.height / 2) / 12), Math.round(r.left)];
-      }),
-    );
-    const sorted = [...order].sort((a, b) => a[0]! - b[0]! || a[1]! - b[1]!);
-    expect(order, `${width} px reading order`).toEqual(sorted);
-    // Phones: the view, the layer and Share in one row, over the measures.
-    if (width <= 640) expect(new Set(order.map(([row]) => row)).size, `${width} px rows`).toBe(2);
   }
 });
 
