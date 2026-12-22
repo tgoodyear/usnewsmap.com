@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
-import type { Meta, OcrJa, Sources, Status, Versions, YearPages } from "../api/types";
+import type { Meta, OcrJa, ScanSource, Sources, Status, Versions, YearPages } from "../api/types";
 import { languageName } from "../lib/languages";
 import { AMERICAN_STORIES_BADGE } from "../lib/matchSource";
+import { Rights } from "../sources/Rights";
+import { sourceById } from "../sources/registry";
 import { count, when } from "./format";
 import { auditRate, japaneseOcr, lastUpdate, localDate, longDate, ocrAudit } from "./now";
 import { LanguagesSection, PageLanguagesSection, SortableTable, StatesSection, type Column } from "./PagesTables";
@@ -22,12 +24,12 @@ import {
  * The sections of the dataset details page that say what the site searches
  * (07 §7.10): what's in the index, each dataset, the pages we read
  * ourselves, languages, places and versions. Every number comes from
- * `/v1/status`, `/v1/meta` or `/v1/versions`; the rest is fixed text. The
- * `meta` given here is for the version `/v1/status` describes, or undefined.
+ * `/v1/status`, `/v1/meta` or `/v1/versions`; the rest is fixed text, or a source's entry in
+ * `catalog/sources.toml`. The `meta` given here is for the version
+ * `/v1/status` describes, or undefined.
  */
 
 const REPO = "https://github.com/tgoodyear/usnewsmap.com";
-export const CHRONICLING_AMERICA = "https://www.loc.gov/collections/chronicling-america/";
 const LANGUAGE_REPORT = `${REPO}/tree/main/docs/reports/2026-10-language-analysis`;
 const OVERRIDES = `${REPO}/tree/main/catalog/overrides`;
 const issue = (n: number) => `${REPO}/issues/${n}`;
@@ -160,15 +162,21 @@ function Facts({ items }: { items: [string, ReactNode][] }) {
 export function TheDatasets({ s, meta, now }: { s: Status; meta: Meta | undefined; now: number }) {
   const sources = s.published.sources;
   const as = sources?.american_stories ?? null;
+  const loc = sourceById("loc");
+  const psu = sourceById("psu");
+  const penn = scansOf(s, "psu");
   return (
     <section aria-labelledby="datasets" className="status-section">
       <h2 id="datasets">The datasets</h2>
       <p>
-        Newspaper scans come from Chronicling America. Search combines the Library of Congress text,{" "}
+        Newspaper scans come from {loc.name}
+        {penn && <> and from Penn State&apos;s {psu.name}</>}. Search combines the Library of Congress text,{" "}
+        {penn && <>Penn State&apos;s text, </>}
         {as?.searched ? "American Stories' text" : "American Stories where enabled"}, and selected replacement OCR
         described below.
       </p>
       <ChroniclingAmerica s={s} layout={meta?.text_layout} />
+      {penn && <PennState scans={penn} />}
       <AmericanStories as={as} known={sources !== undefined} layout={meta?.text_layout} />
       <JapanesePages s={s} now={now} />
       <section aria-labelledby="ds-later" className="status-subsection">
@@ -184,16 +192,33 @@ export function TheDatasets({ s, meta, now }: { s: Status; meta: Meta | undefine
 }
 
 /**
+ * The sources of scans this page has a section for. A test holds it to
+ * `catalog/sources.toml`, so a release can't have pages from a source the
+ * page doesn't describe.
+ */
+export const DESCRIBED_SCANS = ["loc", "psu"];
+
+/** The version's scans from one source, or null when it has none or doesn't say. */
+function scansOf(s: Status, id: string): ScanSource | null {
+  return s.published.sources?.scans?.find((c) => c.id === id && c.pages > 0) ?? null;
+}
+
+/**
  * `layout` is the served version's `text_layout` (`/v1/meta`): with layout 3
  * the text of a page we read again is searched beside the Library of
  * Congress's, not in its place.
  */
 function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layout"] }) {
   const p = s.published;
-  const main = mainIndexPages(s);
+  const loc = sourceById("loc");
+  // LoC's own pages. All of the version's are when it has no other source, or doesn't say.
+  const scans = scansOf(s, "loc");
+  const pages = scans?.pages ?? p.pages;
+  // The pages with text aren't counted by source.
+  const main = pages === p.pages ? mainIndexPages(s) : null;
   return (
     <section aria-labelledby="ds-loc" className="status-subsection">
-      <h3 id="ds-loc">Chronicling America</h3>
+      <h3 id="ds-loc">{loc.name}</h3>
       <Facts
         items={[
           [
@@ -206,23 +231,15 @@ function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layou
           [
             "Source",
             <>
-              <Ext href={CHRONICLING_AMERICA}>Chronicling America</Ext>, at the Library of Congress
+              <Ext href={loc.home}>{loc.name}</Ext>, at the Library of Congress
             </>,
           ],
-          [
-            "Rights",
-            <>
-              The Library of Congress&apos;s{" "}
-              <Ext href="https://www.loc.gov/collections/chronicling-america/about-this-collection/rights-and-access/">
-                rights and access statement
-              </Ext>
-            </>,
-          ],
+          ["Rights", <Rights key="r" source={loc} />],
           [
             "In the index",
             <>
-              {plural(p.pages, "page", "pages")} from {plural(p.titles, "newspaper", "newspapers")}, dated{" "}
-              {longDate(p.bounds.from)} to {longDate(p.bounds.to)}
+              {plural(pages, "page", "pages")} from {plural(scans?.titles ?? p.titles, "newspaper", "newspapers")},
+              dated {longDate(scans?.first ?? p.bounds.from)} to {longDate(scans?.last ?? p.bounds.to)}
               {main !== null && <>, {count(main)} of them with text in the main index</>}
             </>,
           ],
@@ -234,6 +251,58 @@ function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layou
                 : "Every search reads the Library of Congress's text, except on the pages we read again ourselves (below), where our text is searched in its place."}{" "}
               Each result links to the page image at the Library of Congress.
             </>,
+          ],
+        ]}
+      />
+    </section>
+  );
+}
+
+/** Penn State's own scans, beside the ones it sent to LoC (04 §4.12). */
+function PennState({ scans }: { scans: ScanSource }) {
+  const psu = sourceById("psu");
+  return (
+    <section aria-labelledby="ds-psu" className="status-subsection">
+      <h3 id="ds-psu">{psu.name}</h3>
+      <Facts
+        items={[
+          [
+            "What it is",
+            <>
+              Pennsylvania newspapers digitized by Penn State University Libraries and served from its own site, with
+              text produced by optical character recognition (OCR).
+            </>,
+          ],
+          [
+            "Source",
+            <>
+              <Ext href={psu.home}>{psu.name}</Ext>, at {psu.holder}
+            </>,
+          ],
+          ["Dates", psu.dates],
+          ["Rights", <Rights key="r" source={psu} />],
+          [
+            "In the index",
+            <>
+              {plural(scans.pages, "page", "pages")} from {plural(scans.titles, "newspaper", "newspapers")}, in{" "}
+              {plural(scans.batches, "batch", "batches")}
+              {scans.first && scans.last && (
+                <>
+                  , dated {longDate(scans.first)} to {longDate(scans.last)}
+                </>
+              )}
+            </>,
+          ],
+          [
+            "Pages in both collections",
+            <>
+              Some of these pages are also in Chronicling America. Each is counted and searched once. When both copies
+              have text, we keep the Library of Congress&apos;s.
+            </>,
+          ],
+          [
+            "How it's searched",
+            <>Every search reads Penn State&apos;s text of these pages. Each result links to the page at Penn State.</>,
           ],
         ]}
       />
@@ -256,9 +325,10 @@ function AmericanStories({
   known: boolean;
   layout: Meta["text_layout"];
 }) {
+  const source = sourceById("american-stories");
   return (
     <section aria-labelledby="ds-american-stories" className="status-subsection">
-      <h3 id="ds-american-stories">American Stories</h3>
+      <h3 id="ds-american-stories">{source.name}</h3>
       <Facts
         items={[
           [
@@ -271,18 +341,11 @@ function AmericanStories({
           [
             "Source",
             <>
-              <Ext href="https://huggingface.co/datasets/dell-research-harvard/AmericanStories">
-                American Stories on Hugging Face
-              </Ext>
-              ; paper: <Ext href="https://arxiv.org/abs/2308.12477">arXiv:2308.12477</Ext>
+              <Ext href={source.home}>{source.name} on Hugging Face</Ext>; paper:{" "}
+              <Ext href="https://arxiv.org/abs/2308.12477">arXiv:2308.12477</Ext>
             </>,
           ],
-          [
-            "Licence",
-            <Ext key="l" href="https://creativecommons.org/licenses/by/4.0/">
-              CC BY 4.0
-            </Ext>,
-          ],
+          ["Licence", <Rights key="l" source={source} />],
           ["In the index", americanStoriesPages(as, known)],
           ["How it's searched", americanStoriesSearch(as, layout)],
         ]}
@@ -361,10 +424,8 @@ function JapanesePages({ s, now }: { s: Status; now: number }) {
             "Rights",
             <>
               For the page images, the Library of Congress&apos;s{" "}
-              <Ext href="https://www.loc.gov/collections/chronicling-america/about-this-collection/rights-and-access/">
-                rights and access statement
-              </Ext>
-              . The text is our own reading of them with NDLOCR-Lite, which the National Diet Library releases under{" "}
+              <Ext href={sourceById("loc").rights_url}>rights and access statement</Ext>. The text is our own reading of
+              them with NDLOCR-Lite, which the National Diet Library releases under{" "}
               <Ext href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</Ext>.
             </>,
           ],

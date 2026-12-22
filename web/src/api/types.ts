@@ -504,8 +504,21 @@ export interface YearPages {
   pages: number;
 }
 
-/** The texts a version searches besides LoC's OCR; each null when it has none. */
+/** One source's scans in the version (`catalog/sources.toml`, 04 §4.13); each page counts for one source. */
+export interface ScanSource {
+  id: string;
+  batches: number;
+  pages: number;
+  /** A title with pages from two sources counts for both. */
+  titles: number;
+  first: string | null;
+  last: string | null;
+}
+
+/** Where a version's scans are from, and the texts it searches besides LoC's OCR; each text null when it has none. */
 export interface Sources {
+  /** By source of scans; absent for releases that don't record them. */
+  scans?: ScanSource[];
   /** Frozen with the serving release; older releases use the build-time catalog. */
   ocr_credits?: import("../credits/data").CreditSnapshot;
   /** Union of Japanese-index and main-index Latin OCR pages (no duplicates per engine). */
