@@ -683,11 +683,14 @@ fn language_note(example: &crate::prewarm::Example) -> String {
         .map(usnm_core::names::language_name)
         .collect();
     names.dedup();
-    // "Sarajevo in Slovenian papers" already says so.
+    // "Sarajevo in Slovenian papers" already says so. "Danish West Indies
+    // sale" names the islands, not the papers, so it still gets the note.
     if names.is_empty()
-        || names
-            .iter()
-            .all(|name| example.title.contains(name.as_str()))
+        || names.iter().all(|name| {
+            ["papers", "press"]
+                .iter()
+                .any(|noun| example.title.contains(&format!("{name} {noun}")))
+        })
     {
         return String::new();
     }
@@ -1313,6 +1316,16 @@ mod tests {
             links.contains(r#">Sarajevo in Slovenian papers</a></li>"#),
             "{links}"
         );
+        let note = |id: &str| {
+            language_note(
+                crate::prewarm::examples()
+                    .iter()
+                    .find(|e| e.id == id)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(note("danish-west-indies-sale-danish"), " (Danish papers)");
+        assert_eq!(note("sarajevo-1914-slovenian"), "");
     }
 
     #[test]
