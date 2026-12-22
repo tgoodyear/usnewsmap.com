@@ -921,8 +921,6 @@ fn about_section(example: &crate::prewarm::Example, about: &str) -> String {
 struct WrittenSummary {
     /// The example's `aggregate` query when its pages were sampled.
     aggregate: String,
-    /// How many pages were sampled.
-    pages: u64,
     summary: String,
 }
 
@@ -935,20 +933,13 @@ static WRITTEN_SUMMARIES: std::sync::LazyLock<std::collections::HashMap<String, 
         })
     });
 
-/// What the example's sampled pages say, written ahead of time by an AI
-/// model, with a note that says so. Empty when the example has no summary, or its
+/// What the example's sampled pages say, written ahead of time. Empty when the example has no summary, or its
 /// query has changed since the pages were sampled.
 fn generated_summary(example: &crate::prewarm::Example) -> String {
     WRITTEN_SUMMARIES
         .get(&example.id)
         .filter(|written| written.aggregate == example.aggregate)
-        .map(|written| {
-            format!(
-                "<p>{}</p><p class=\"about-generated-note\">Written by an AI model from the machine-read text of {}. It may contain errors.</p>",
-                escape_html(&written.summary),
-                plural(written.pages, "sampled page", "sampled pages")
-            )
-        })
+        .map(|written| format!("<p>{}</p>", escape_html(&written.summary)))
         .unwrap_or_default()
 }
 
@@ -1554,7 +1545,6 @@ mod tests {
                 crate::prewarm::examples().iter().any(|e| &e.id == id),
                 "{id} is not an example"
             );
-            assert!(summary.pages > 0, "{id}");
             let words = summary.summary.split_whitespace().count();
             assert!((40..=120).contains(&words), "{id}: {words} words");
         }
@@ -1573,9 +1563,8 @@ mod tests {
         let html = about_section(&example(&written.aggregate), "<p>Figures.</p>");
         assert!(
             html.contains(&format!(
-                "Gold &amp; silver</h2><p>{}</p><p class=\"about-generated-note\">Written by an AI model from the machine-read text of {} sampled pages. It may contain errors.</p><p>Figures.</p></section>",
-                escape_html(&written.summary),
-                written.pages
+                "Gold &amp; silver</h2><p>{}</p><p>Figures.</p></section>",
+                escape_html(&written.summary)
             )),
             "{html}"
         );

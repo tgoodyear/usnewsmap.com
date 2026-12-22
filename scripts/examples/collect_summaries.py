@@ -55,7 +55,6 @@ def collect(examples, samples, summaries):
         bad += [f"{name}: {p}" for p in problems(written["summary"])]
         entries[name] = {
             "aggregate": aggregate,
-            "pages": len(sample["pages"]),
             "summary": written["summary"],
         }
     return entries, bad

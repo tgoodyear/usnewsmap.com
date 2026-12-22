@@ -2,8 +2,7 @@
 
 Each example page (`/examples/ID`) can open its "About this search" section
 with a short summary of what its matching pages say. An AI model writes them
-ahead of time from a sample of pages; the page says so below the
-text. The site reads them from
+ahead of time from a sample of pages. The site reads them from
 `crates/usnm-api/src/site/example_summaries.json` and shows one only while the
 example's query is the one its pages were sampled with.
 
