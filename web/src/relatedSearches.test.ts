@@ -1,6 +1,6 @@
 import { renderHook, act, waitFor } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { syncRelatedSearches, useExampleSummary } from "./relatedSearches";
+import { syncRelatedSearches, useExampleSummary, useFooterHost } from "./relatedSearches";
 
 let stop = () => {};
 
@@ -58,6 +58,28 @@ test("fetches the parts of an example opened from the home page, once", async ()
   navigate("/examples/whigs");
   expect(result.current).toBe("Whigs summary");
   expect(get).toHaveBeenCalledTimes(1);
+});
+
+test("the app's footer goes after an example's parts, and back into the app elsewhere", async () => {
+  let answer: (response: Response) => void = () => {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))),
+  );
+  window.history.replaceState(null, "", "/examples/cross-of-gold");
+  document.body.innerHTML = `<div id="root"></div>${parts("Gold")}`;
+  stop = syncRelatedSearches();
+  const { result } = renderHook(() => useFooterHost());
+  expect(result.current).not.toBeNull();
+  expect(related()?.nextElementSibling).toBe(result.current);
+  navigate("/search/gold");
+  expect(result.current).toBeNull();
+  expect(document.getElementById("page-footer")).toBeNull();
+  // Already out of the app while the parts load, so the map keeps its height when they arrive.
+  navigate("/examples/whigs");
+  expect(result.current).not.toBeNull();
+  await act(async () => answer(new Response(parts("Whigs"))));
+  await waitFor(() => expect(related()?.nextElementSibling).toBe(result.current));
 });
 
 test("fetches the parts of an example first loaded at an address without them", async () => {
@@ -122,6 +144,7 @@ test("shows nothing when the fetch fails, and tries again on the next visit", as
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   expect(about()).toBeNull();
   expect(result.current).toBe("");
+  expect(document.getElementById("page-footer")).toBeNull();
   navigate("/");
   navigate("/examples/whigs");
   await waitFor(() => expect(about()).not.toBeNull());
