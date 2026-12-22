@@ -80,6 +80,22 @@ class Cut(unittest.TestCase):
         img, reason, _ = wl.widen(wl.Page(Image.fromarray(pixels)), Image.fromarray(clip), {"box": [0.1, 0.2, 0.8, 0.6]})
         self.assertEqual((img, reason), (None, "found in more than one place"))
 
+    def test_look_alikes_do_not_hide_a_second_copy(self):
+        """Many patches with the same block averages score higher on the small copies than a second copy that starts inside a block."""
+        import numpy as np
+        from PIL import Image
+        rng = np.random.default_rng(4)
+        pixels = rng.integers(0, 255, (1200, 1200)).astype(np.uint8)
+        clip = rng.integers(0, 255, (48, 120)).astype(np.uint8)
+        blocks = np.kron(wl.shrink(clip.astype(np.float32), 4), np.ones((4, 4))).round().astype(np.uint8)
+        for i in range(12):
+            pixels[80 * i:80 * i + 48, 0:120] = blocks
+        pixels[400:448, 800:920] = clip
+        pixels[802:850, 602:722] = clip
+        page = wl.Page(Image.fromarray(pixels))
+        self.assertEqual([round(s, 3) for s in page.find(clip.astype(np.float32))[1:]], [1.0, 1.0])
+        self.assertEqual(wl.widen(page, Image.fromarray(clip), {"box": [0.1, 0.2, 0.8, 0.6]})[1], "found in more than one place")
+
     def test_a_picture_from_another_page_is_not_found(self):
         import numpy as np
         from PIL import Image

@@ -38,7 +38,8 @@ import recompute_marks as rm  # noqa: E402
 
 MIN_SCORE = 0.95  # correlation of the loaded picture with the scan under it
 COARSE = 4  # the first search is on pictures this many times smaller
-PEAKS = 8  # places from the first search that are checked at full size
+COARSE_SCORE = 0.9  # every place that reaches this on the smaller pictures is checked at full size
+PLACES = 100  # with more places than this, a match is never taken to be the only one
 MAX_WIDTH = 1600  # a stored picture is at most this wide (en_pick.MAX_LINE_WIDTH), so one this wide may have been scaled
 FIELDS = ("line", "box")
 
@@ -78,30 +79,41 @@ class Page:
         import numpy as np
         h, w = clip.shape
         H, W = self.full.shape
-        if h > H or w > W or h < COARSE * 3 or w < COARSE * 3:
+        if h > H or w > W or h < COARSE * 4 or w < COARSE * 4:
             return (0, 0), 0.0, 0.0
-        t = shrink(clip, COARSE)
+        places = []  # (score on the small copies, x, y)
+        for dy in range(COARSE):  # a copy can start anywhere in a block of the small page, so each start is searched for
+            for dx in range(COARSE):
+                score = self.coarse(shrink(clip[dy:, dx:], COARSE))
+                rows, cols = np.nonzero(score >= min(COARSE_SCORE, float(score.max())))
+                places += [(float(score[r, c]), int(c) * COARSE - dx, int(r) * COARSE - dy) for r, c in zip(rows, cols)]
+        found = []  # (score, x, y) at full size, one for each place looked at
+        looked = []
+        for _, cx, cy in sorted(places, reverse=True):
+            if any(abs(cx - u) <= COARSE and abs(cy - v) <= COARSE for u, v in looked):
+                continue
+            if len(looked) == PLACES:  # too many to tell that one of them is the only one
+                return max(found)[1:], max(found)[0], 1.0
+            looked.append((cx, cy))
+            for y in range(max(0, cy - COARSE), min(H - h, cy + COARSE) + 1):
+                for x in range(max(0, cx - COARSE), min(W - w, cx + COARSE) + 1):
+                    found.append((correlation(self.full[y:y + h, x:x + w], clip), x, y))
+        if not found:
+            return (0, 0), 0.0, 0.0
+        best, x, y = max(found)
+        apart = [s for s, u, v in found if max(abs(u - x), abs(v - y)) >= COARSE * 3]
+        return (x, y), best, max(apart, default=0.0)
+
+    def coarse(self, t):
+        """The correlation of the small array `t` with the small page at every place it fits."""
+        import numpy as np
         t = t - t.mean()
         th, tw = t.shape
         rows, cols = self.small.shape[0] - th + 1, self.small.shape[1] - tw + 1
         num = np.fft.irfft2(self.fft * np.conj(np.fft.rfft2(t, self.shape)), self.shape)[:rows, :cols]
         window = lambda s: s[th:, tw:] - s[:-th, tw:] - s[th:, :-tw] + s[:-th, :-tw]  # noqa: E731
         var = window(self.squares) - window(self.sums) ** 2 / t.size
-        score = num / np.sqrt(np.maximum(var, 1e-3 * t.size) * max(float((t * t).sum()), 1e-9))
-        found = []
-        for _ in range(PEAKS):
-            r, c = np.unravel_index(int(score.argmax()), score.shape)
-            best, where = 0.0, (0, 0)
-            for y in range(max(0, r * COARSE - COARSE), min(H - h, r * COARSE + COARSE) + 1):
-                for x in range(max(0, c * COARSE - COARSE), min(W - w, c * COARSE + COARSE) + 1):
-                    s = correlation(self.full[y:y + h, x:x + w], clip)
-                    if s > best:
-                        best, where = s, (x, y)
-            found.append((best, where))
-            score[max(0, r - 2):r + 3, max(0, c - 2):c + 3] = -1
-        best, (x, y) = max(found)
-        apart = [s for s, (u, v) in found if max(abs(u - x), abs(v - y)) >= COARSE * 3]
-        return (x, y), best, max(apart, default=0.0)
+        return num / np.sqrt(np.maximum(var, 1e-3 * t.size) * max(float((t * t).sum()), 1e-9))
 
 
 # ---------------------------------------------------------------- cut
