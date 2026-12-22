@@ -898,8 +898,9 @@ async fn search_preview_data(
 /// How many places the "About this search" section lists.
 const ABOUT_PLACES: usize = 5;
 
-/// The "About this search" section of an example page: what the search
-/// finds, in figures from its summary, then sample pages. The API puts it at
+/// The "About this search" section of an example page: what its pages say,
+/// if a summary was written, then what the search finds, in figures, then
+/// sample pages. The API puts it at
 /// the end of `<body>`, below the app, so it stays once the app replaces the
 /// static landing; `web/src/relatedSearches.ts` hides it when the address
 /// leaves the example. Empty when there is nothing to say.
@@ -908,9 +909,47 @@ fn about_section(example: &crate::prewarm::Example, about: &str) -> String {
         return String::new();
     }
     format!(
-        "<section id=\"search-about\" aria-labelledby=\"search-about-title\"><h2 id=\"search-about-title\">About this search: {}</h2>{about}</section>",
-        escape_html(&example.title)
+        "<section id=\"search-about\" aria-labelledby=\"search-about-title\"><h2 id=\"search-about-title\">About this search: {}</h2>{}{about}</section>",
+        escape_html(&example.title),
+        generated_summary(example)
     )
+}
+
+/// One example's written summary (`scripts/examples/SUMMARIES.md`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WrittenSummary {
+    /// The example's `aggregate` query when its pages were sampled.
+    aggregate: String,
+    /// How many pages were sampled.
+    pages: u64,
+    summary: String,
+}
+
+static WRITTEN_SUMMARIES: std::sync::LazyLock<std::collections::HashMap<String, WrittenSummary>> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("site/example_summaries.json")).unwrap_or_else(|error| {
+            // Checked by this module's tests; never block serving over it.
+            tracing::error!(%error, "example_summaries.json is unreadable; showing no summaries");
+            Default::default()
+        })
+    });
+
+/// What the example's sampled pages say, written ahead of time by Claude,
+/// with a note that says so. Empty when the example has no summary, or its
+/// query has changed since the pages were sampled.
+fn generated_summary(example: &crate::prewarm::Example) -> String {
+    WRITTEN_SUMMARIES
+        .get(&example.id)
+        .filter(|written| written.aggregate == example.aggregate)
+        .map(|written| {
+            format!(
+                "<p>{}</p><p class=\"about-generated-note\">Written by Claude, an AI model, from the machine-read text of {}. It may contain errors.</p>",
+                escape_html(&written.summary),
+                plural(written.pages, "sampled page", "sampled pages")
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// The figures the "About this search" section gives, as HTML.
@@ -1503,6 +1542,46 @@ mod tests {
             )
         );
         assert_eq!(languages_wording(true, false).1, "");
+    }
+
+    #[test]
+    fn written_summaries_match_their_examples() {
+        let written: std::collections::HashMap<String, WrittenSummary> =
+            serde_json::from_str(include_str!("site/example_summaries.json")).unwrap();
+        assert!(!written.is_empty());
+        for (id, summary) in &written {
+            assert!(
+                crate::prewarm::examples().iter().any(|e| &e.id == id),
+                "{id} is not an example"
+            );
+            assert!(summary.pages > 0, "{id}");
+            let words = summary.summary.split_whitespace().count();
+            assert!((40..=120).contains(&words), "{id}: {words} words");
+        }
+    }
+
+    #[test]
+    fn a_summary_shows_only_for_the_query_it_was_written_from() {
+        let example = |aggregate: &str| -> crate::prewarm::Example {
+            serde_json::from_value(serde_json::json!({
+                "id": "cross-of-gold", "aggregate": aggregate, "title": "Gold & silver",
+                "blurb": "", "view": {}, "era": "1877-1900",
+            }))
+            .unwrap()
+        };
+        let written = &WRITTEN_SUMMARIES["cross-of-gold"];
+        let html = about_section(&example(&written.aggregate), "<p>Figures.</p>");
+        assert!(
+            html.contains(&format!(
+                "Gold &amp; silver</h2><p>{}</p><p class=\"about-generated-note\">Written by Claude, an AI model, from the machine-read text of {} sampled pages. It may contain errors.</p><p>Figures.</p></section>",
+                escape_html(&written.summary),
+                written.pages
+            )),
+            "{html}"
+        );
+        let html = about_section(&example("q=other"), "<p>Figures.</p>");
+        assert!(html.contains("</h2><p>Figures.</p></section>"), "{html}");
+        assert_eq!(about_section(&example(&written.aggregate), ""), "");
     }
 
     #[test]
