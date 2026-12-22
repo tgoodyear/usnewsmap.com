@@ -653,9 +653,10 @@ pub(super) fn related_links(
         .take(RELATED_LIMIT)
         .map(|(other, path)| {
             format!(
-                r#"<li><a href="{}">{}</a></li>"#,
+                r#"<li><a href="{}">{}</a>{}</li>"#,
                 escape_html(&path),
-                escape_html(&other.title)
+                escape_html(&other.title),
+                language_note(other)
             )
         })
         .collect();
@@ -666,6 +667,31 @@ pub(super) fn related_links(
         "<nav id=\"related-searches\" aria-label=\"More newspaper searches\"><h2>More searches from {}</h2><ul>{links}</ul></nav>",
         escape_html(&example.era.replace('-', "–"))
     )
+}
+
+/// " (Slovenian papers)" after a related link whose search is limited to
+/// languages, so a list that mixes languages says which each one searches.
+/// Empty for a search of every language, or when the title names them.
+fn language_note(example: &crate::prewarm::Example) -> String {
+    let mut names: Vec<String> = example
+        .view
+        .get("lang")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|code| code.as_str())
+        .map(usnm_core::names::language_name)
+        .collect();
+    names.dedup();
+    // "Sarajevo in Slovenian papers" already says so.
+    if names.is_empty()
+        || names
+            .iter()
+            .all(|name| example.title.contains(name.as_str()))
+    {
+        return String::new();
+    }
+    format!(" ({} papers)", escape_html(&names.join(" and ")))
 }
 
 fn search_links(sitemap: &sitemap::Service) -> String {
@@ -1261,6 +1287,32 @@ mod tests {
                 assert!(examples::for_path(path).is_some_and(|e| e.era == example.era));
             }
         }
+    }
+
+    #[test]
+    fn related_links_name_a_limited_language() {
+        let sarajevo = crate::prewarm::examples()
+            .iter()
+            .find(|e| e.id == "sarajevo-1914-slovenian")
+            .unwrap();
+        let links = related_links(sarajevo, |_| true);
+        assert!(
+            links.contains(r#"<li><a href="/examples/corfu-declaration-slovenian">Corfu Declaration, 1917</a> (Slovenian papers)</li>"#),
+            "{links}"
+        );
+        assert!(
+            links.contains(r#"<li><a href="/examples/canal-de-panama-spanish">Canal de Panamá</a> (Spanish papers)</li>"#),
+            "{links}"
+        );
+        let calumet = crate::prewarm::examples()
+            .iter()
+            .find(|e| e.id == "calumet-strike-slovenian")
+            .unwrap();
+        let links = related_links(calumet, |_| true);
+        assert!(
+            links.contains(r#">Sarajevo in Slovenian papers</a></li>"#),
+            "{links}"
+        );
     }
 
     #[test]
