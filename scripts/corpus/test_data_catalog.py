@@ -2221,6 +2221,11 @@ class BoincJournalTests(unittest.TestCase):
         with mock.patch.object(c, "MAX_BATCH", 2 * line + 4):  # Two lines fit, two with suffixes do not.
             result = self.ingest("sized")
         self.assertEqual((result["inserted"], result["parts"]), (3, 3))
+        # A read that fits one batch unsuffixed stays one batch, even at the edge.
+        with mock.patch.object(c, "MAX_BATCH", 3 * line + 4):
+            again = c.ingest_boinc_journal(self.work / "edge.sqlite", self.journal, self.work / "edge.jsonl",
+                                           "edge", "bridge-test-fixture", "2026-10-11T00:00:00Z")
+        self.assertEqual(again["parts"], 1)
 
     def test_a_batch_id_keeps_its_layout(self):
         self.write(self.record())

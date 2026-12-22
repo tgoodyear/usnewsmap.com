@@ -1213,6 +1213,9 @@ def adapt_boinc_record(record, job_dir_id, result=None):
 def boinc_parts(events):
     """The journal's events cut, in job-id order, into batches the catalog takes in one piece:
     at most BOINC_PART_EVENTS events and MAX_BATCH bytes each."""
+    whole = sum(len((canonical(event) + "\n").encode()) for event in events)
+    if len(events) <= BOINC_PART_EVENTS and whole <= MAX_BATCH:
+        return [events]  # Fits one batch as written: no suffix, the layout this read always had.
     parts, current, size = [], [], 0
     for event in events:
         # Measured with the longest part id, so the `.pNNNN` suffix cannot push a part over.
@@ -1247,7 +1250,7 @@ def check_boinc_layout(db, batch_id, multipart):
     the reverse, since their catalog batch ids differ and the replay check would not see it."""
     if not Path(db).is_file():
         return
-    conn = connect(db)
+    conn = connect(db, writable=True)  # Writable, so an older catalog is migrated as ingest would.
     try:
         if multipart:
             found = conn.execute("SELECT 1 FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
