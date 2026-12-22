@@ -2524,12 +2524,35 @@ impl Release {
         let (mut first, mut last) = (u32::MAX, u32::MIN);
         // And by the source of the copy kept (04 §4.13).
         let mut sources = Tally::default();
+        // A page whose document is our Latin text (#203) keeps the batch of
+        // that document when another batch's copy without text is the one
+        // counted: it counts for the document's source.
+        let mut ours_elsewhere: HashMap<(&str, String, u32), u32> = HashMap::new();
+        for (id, p) in &latin.version.pages {
+            let Some(copies) = latin.curated_keys.get(id).filter(|c| !c.with_text) else {
+                continue;
+            };
+            let key =
+                usnm_core::ids::PageKey::from_doc_id(id).context("a page of our Latin text")?;
+            let counted = dedup
+                .kept_batch(&key)
+                .or(copies.without_text.first().map(String::as_str));
+            if let Some(counted) = counted.filter(|b| *b != p.batch) {
+                let day = day_number(key.date);
+                sources.pages(&p.batch, &key.lccn, day, 1);
+                *ours_elsewhere.entry((counted, key.lccn, day)).or_default() += 1;
+            }
+        }
         for b in batches {
             sources.batch(&b.batch);
             for (lccn, days) in dedup::load_counts(self.curated.as_ref(), b).await? {
                 for (&day, &pages) in &days {
+                    let ours = ours_elsewhere
+                        .get(&(b.batch.as_str(), lccn.clone(), day))
+                        .copied()
+                        .unwrap_or(0);
                     let kept = pages
-                        .checked_sub(dedup.excess_in(&b.batch, &lccn, day))
+                        .checked_sub(dedup.excess_in(&b.batch, &lccn, day) + ours)
                         .context("more duplicated pages than the batch has")?;
                     sources.pages(&b.batch, &lccn, day, kept);
                 }

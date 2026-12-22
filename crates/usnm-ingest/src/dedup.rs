@@ -73,6 +73,12 @@ impl Plan {
         self.keep.get(key).is_none_or(|(b, _)| b == batch)
     }
 
+    /// The batch whose copy of `key` the version keeps, when the page has more
+    /// than one copy (`None` when it has one).
+    pub fn kept_batch(&self, key: &PageKey) -> Option<&str> {
+        self.keep.get(key).map(|(b, _)| b.as_str())
+    }
+
     /// Whether the copy of `key` the version keeps has LoC's text, when the
     /// page has more than one copy (`None` when it has one).
     pub fn kept_has_text(&self, key: &PageKey) -> Option<bool> {
