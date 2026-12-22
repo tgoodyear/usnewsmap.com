@@ -662,12 +662,34 @@ A campaign with files in the spool and no record, a record the count can't read,
 
 An empty `blockers` list does not make a spool ready to archive. Limits that remain:
 
-- The count holds no lock. A collect or a new result between the count and a later step is not seen.
+- The count holds no lock. A collect or a new result between the count and a later step is not seen. The archive step lists the spool again under its own lock.
 - Only a `quality collect` run that publishes to `--out-dir` writes a record. A campaign collected only by `qwen page-collect` or with `--curated-url` has none and stays blocked.
 - No record exists for a campaign until a collector with the record has published for it.
 - Collect reads a unit's three outputs only when all three are there. A unit with one or two of them and no give-up file is read as having no result (`partial_without_give_up`), and the record never accounts for it.
 
-No archive step exists, and nothing moves these files. `usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+`usnm_quality` outputs are not counted here: they share batch 0 with `usnm_ocrb` files.
+
+### Archiving a Qwen results spool (#2407)
+
+`boinc/scripts/spool_archive.py` moves one batch directory's files into `--archive-dir`, never part of it. It is a dry run unless `--apply` is given, and `--apply` needs `--expect-files` with the file count of the dry run:
+
+```
+python3 boinc/scripts/spool_archive.py --spool /project/usnmocr/results/8 \
+    --campaign /project/qwen/<campaign>=<that campaign's collect --out-dir>/pages.parquet \
+    --campaign ... --archive-dir <archive>/8 [--expect-files N --apply]
+```
+
+It runs the count above and is refused while `blockers` is not empty. On top of the count:
+
+- Every campaign given needs its coverage record beside the table given, even a campaign with no file in this spool. A campaign without a table or without a usable record is refused.
+- Only files a record covers are planned, with the size and modification time the record lists. A spool file no record covers, or one that changed since the listing, is a blocker. The intent file names the files as the records list them.
+- Before it reads the intent or the receipt, it takes an exclusive lock on `<archive-dir>/.lock` and holds it until the receipt is written. A second run while one holds the lock is refused and reads nothing. A dry run on an archive directory that does not exist yet takes no lock and writes nothing.
+- Each file is copied, read back and compared by SHA-256. Then, before the first removal, it syncs `files/`, the archive directory and each of its ancestors up to `/`, as `crates/usnm-boinc/src/qwen/retain.rs` does for retained evidence. A resume does the same before it removes anything more.
+- Each file's size and time are read again right before its removal, and the spool is listed once more before the receipt.
+
+A run stopped half way is resumed with the same arguments. The intent names the files, and a resume is refused while a root of the plan has a `HOLD` file.
+
+What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
 
 ### The Qwen coverage record (#2407)
 
@@ -695,7 +717,7 @@ What the record does not do:
 
 - A `--curated-url` run writes none. The record holds local paths and is read on the host that holds the spool.
 - `qwen page-collect`, the collector of page-mode units, writes none.
-- `spool_account.py` reads it for its count ([Counting a Qwen results spool](#counting-a-qwen-results-spool-1864)). No archive step reads it yet. That step still needs a lock on the spool directory and a sync of the directories it renames into, which #2407 tracks.
+- `spool_account.py` reads it for its count ([Counting a Qwen results spool](#counting-a-qwen-results-spool-1864)), and `spool_archive.py` moves only the files it covers ([Archiving a Qwen results spool](#archiving-a-qwen-results-spool-2407)).
 
 The listing adds one read of each Qwen job file and five `stat` calls for each staged unit to every publishing run. Its cost on a large campaign has not been measured.
 

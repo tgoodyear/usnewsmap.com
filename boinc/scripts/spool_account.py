@@ -22,9 +22,9 @@ file with the size and modification time it has now, and says the file's unit is
 for. A campaign with files in the spool and no such record is a blocker.
 
 An empty `blockers` list does not make a spool ready to archive. Nothing here stops a collect
-or a new result between this count and a later step, and no archive step exists. That step
-still needs a lock on the spool directory and a sync of the directories it moves files into
-(#2407).
+or a new result between this count and a later step. `spool_archive.py` is that step: it runs
+this count again under a lock on the archive directory and moves only the files the records
+cover (#2407).
 
     spool_account.py --spool <results>/8 --campaign <root>=<published table> [...]
 """
