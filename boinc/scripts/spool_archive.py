@@ -90,20 +90,36 @@ def copy_file(source, path, mtime_ns):
     with open(source, "rb") as data, open(partial, "wb") as out:
         shutil.copyfileobj(data, out, 1 << 20)
         out.flush()
+        # The time first, so the fsync below makes it durable with the data.
+        os.utime(out.fileno(), ns=(mtime_ns, mtime_ns))
         os.fsync(out.fileno())
-    os.utime(partial, ns=(mtime_ns, mtime_ns))
     os.replace(partial, path)
 
 
 def take_lock(target):
     """An exclusive, non-blocking lock on `<archive-dir>/.lock`. Held while the file is open."""
-    fd = os.open(target / LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    return flock(os.open(target / LOCK, os.O_RDWR | os.O_CREAT, 0o644), target / LOCK)
+
+
+def flock(fd, what):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
-        raise Refused(f"{target / LOCK} is held by another archive run; nothing was read or changed")
+        raise Refused(f"{what} is held by another archive run; nothing was read or changed")
     return fd
+
+
+def check_holds(roots):
+    held = sorted(root for root in roots if (Path(root) / HOLD_FILE).exists())
+    require(not held, f"{', '.join(held[:1])} is on hold ({HOLD_FILE}); the archive is not resumed, "
+                      "and collect stays stopped while the spool is half moved")
+
+
+def check_files_dir(target):
+    """`files/` has to be a real directory inside the archive, so the syncs reach its parents."""
+    files = target / FILES
+    require(not files.is_symlink() and files.is_dir(), f"{files} is not a directory of its own")
 
 
 def inside(path, parent):
@@ -143,11 +159,18 @@ def archive(args, now):
         return plan(args, spool, target, now, None)
     lock = take_lock(target)
     try:
+        # The spool too: two runs that archive one spool into two directories don't share a lock file.
+        spool_lock = flock(os.open(spool, os.O_RDONLY), spool)
+    except BaseException:
+        os.close(lock)
+        raise
+    try:
         require(not (target / RECEIPT).exists(), f"{target / RECEIPT} exists: this archive is finished")
         if (target / INTENT).exists():
             return resume(args, spool, target)
         return plan(args, spool, target, now, lock)
     finally:
+        os.close(spool_lock)
         os.close(lock)
 
 
@@ -156,6 +179,8 @@ def plan(args, spool, target, now, lock):
     summary = {"event": "boinc_spool_archive", "applied": False, "archive_dir": str(target), **report}
     covered = covered_files(spool, args.campaign)
     entries = list_spool(spool)
+    if len(entries) != report["entries"]:
+        report["blockers"].append("the spool changed while it was counted")
     uncovered = sorted(name for name, entry in entries.items() if entry is None or covered.get(name) != entry)
     if uncovered:
         report["blockers"].append(f"{len(uncovered)} spool files are not covered by a coverage record "
@@ -167,7 +192,9 @@ def plan(args, spool, target, now, lock):
     require(args.expect_files is not None, "--apply needs --expect-files, the file count of the dry run")
     require(args.expect_files == report["files"],
             f"--expect-files {args.expect_files} is not the {report['files']} files the spool holds now")
+    require(entries, "the spool is empty")
     (target / FILES).mkdir(exist_ok=True)
+    check_files_dir(target)
     require(not any((target / FILES).iterdir()), f"{target / FILES} is not empty and no intent file names its files")
     # Only what the records cover, as they list it. The spool was checked equal to that above.
     write_json(target / INTENT, {
@@ -185,9 +212,7 @@ def resume(args, spool, target):
                **intent["account"]}
     # The plan's own roots, not this run's --campaign: a hold set after the plan stops the rest of
     # the move too, and a dry run says so.
-    held = sorted(root for root in intent["account"]["campaigns"] if (Path(root) / HOLD_FILE).exists())
-    require(not held, f"{', '.join(held[:1])} is on hold ({HOLD_FILE}); the archive is not resumed, "
-                      "and collect stays stopped while the spool is half moved")
+    check_holds(intent["account"]["campaigns"])
     if not args.apply:
         emit(summary)
         return 0
@@ -199,6 +224,9 @@ def move(spool, target, summary):
     holds nothing else and none of them changed. The caller holds the lock."""
     intent = json.loads((target / INTENT).read_text())
     wanted = {name: tuple(entry) for name, entry in intent["files"].items()}
+    require(wanted, f"{target / INTENT} names no file")
+    roots = intent["account"]["campaigns"]
+    check_files_dir(target)
     manifest_path = target / MANIFEST
     digests = json.loads(manifest_path.read_text())["files"] if manifest_path.exists() else {}
 
@@ -240,6 +268,8 @@ def move(spool, target, summary):
     there = check_spool()
     removed = 0
     for name in sorted(there):
+        # A hold set while the files were copied, or while they are removed, stops the rest.
+        check_holds(roots)
         # Checked again at each file: the listing above is as old as the removals before this one.
         state = (spool / name).lstat()
         require(stat.S_ISREG(state.st_mode) and (state.st_size, state.st_mtime_ns) == wanted[name],
@@ -250,6 +280,7 @@ def move(spool, target, summary):
     late = sorted(list_spool(spool))
     require(not late, f"{len(late)} entries arrived in the spool while it was being emptied "
                       f"({', '.join(late[:1])}); no receipt was written")
+    check_holds(roots)
     receipt = {"schema": SCHEMA_VERSION, "spool": str(spool), "files": len(wanted),
                "bytes": sum(entry[0] for entry in wanted.values()), "finished": iso(time.time())}
     write_json(target / RECEIPT, receipt)

@@ -683,13 +683,14 @@ It runs the count above and is refused while `blockers` is not empty. On top of 
 
 - Every campaign given needs its coverage record beside the table given, even a campaign with no file in this spool. A campaign without a table or without a usable record is refused.
 - Only files a record covers are planned, with the size and modification time the record lists. A spool file no record covers, or one that changed since the listing, is a blocker. The intent file names the files as the records list them.
-- Before it reads the intent or the receipt, it takes an exclusive lock on `<archive-dir>/.lock` and holds it until the receipt is written. A second run while one holds the lock is refused and reads nothing. A dry run on an archive directory that does not exist yet takes no lock and writes nothing.
+- Before it reads the intent or the receipt, it takes an exclusive lock on `<archive-dir>/.lock` and holds it until the receipt is written. A second run while one holds the lock is refused and reads nothing. It also locks the spool directory itself, so two runs that archive one spool into two archive directories can't both go on. The count and the intent come from listings taken under both locks, and a plan with no file is refused. A dry run on an archive directory that does not exist yet takes no lock and writes nothing.
 - Each file is copied, read back and compared by SHA-256. Then, before the first removal, it syncs `files/`, the archive directory and each of its ancestors up to `/`, as `crates/usnm-boinc/src/qwen/retain.rs` does for retained evidence. A resume does the same before it removes anything more.
 - Each file's size and time are read again right before its removal, and the spool is listed once more before the receipt.
+- `files/` has to be a directory of its own, not a symlink. A `HOLD` file on a root of the plan is checked again before each removal and before the receipt.
 
 A run stopped half way is resumed with the same arguments. The intent names the files, and a resume is refused while a root of the plan has a `HOLD` file.
 
-What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
+What it cannot see, and the operator checks before `--apply`: that the BOINC database holds no unsent or in-progress workunit of the batch, and that every collect that reads the batch directory is stopped. Collect stays stopped until `<archive-dir>/receipt.json` exists, and is then pointed at `<archive-dir>/files`. The scheduled runners `boinc/scripts/onprem/quality-feed/quality_results.py` and `quality_results_partial.py` build the batch paths themselves and take no archive path. Until they do, a campaign they collect is not archived, because restarting them unchanged would read the emptied spool. A campaign collected only by `qwen page-collect` or with `--curated-url` has no record, so its spool cannot be archived yet.
 
 ### The Qwen coverage record (#2407)
 

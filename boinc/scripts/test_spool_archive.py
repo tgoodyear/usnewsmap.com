@@ -300,6 +300,60 @@ class SpoolArchive(unittest.TestCase):
         self.assertIn("is held by another archive run", report["refused"])
         self.assertEqual(len(list(self.spool.iterdir())), 6)
 
+    def test_a_second_run_on_the_same_spool_into_another_archive_is_refused(self):
+        self.quiet_spool()
+        fd = os.open(self.spool, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        code, report = self.archive("--expect-files", "10", "--apply", target=self.base / "archive" / "other")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{self.spool} is held by another archive run", report["refused"])
+        self.assertEqual(len(list(self.spool.iterdir())), 10)
+
+    def test_a_symlinked_files_directory_is_refused(self):
+        self.quiet_spool()
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        self.target.mkdir(parents=True)
+        os.symlink(elsewhere, self.target / "files")
+        code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("is not a directory of its own", report["refused"])
+        self.assertEqual(len(list(self.spool.iterdir())), 10)
+
+    def test_a_hold_set_during_the_copy_stops_the_run_before_any_removal(self):
+        self.quiet_spool()
+        copy_file = tool.copy_file
+
+        def holding(source, path, mtime_ns):
+            copy_file(source, path, mtime_ns)
+            (self.roots["first"][0] / "HOLD").write_text("reopen pending\n")
+
+        with mock.patch.object(tool, "copy_file", holding):
+            code, report = self.archive("--expect-files", "10", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("is on hold (HOLD)", report["refused"])
+        self.assertEqual(len(list(self.spool.iterdir())), 10)
+        self.assertFalse((self.target / "receipt.json").exists())
+
+    def test_the_copy_time_is_set_before_its_fsync(self):
+        self.quiet_spool()
+        events, utime, fsync = [], os.utime, os.fsync
+        source = next(self.spool.iterdir())
+
+        def set_time(*args, **kwargs):
+            events.append("utime")
+            utime(*args, **kwargs)
+
+        def sync(fd):
+            events.append("fsync")
+            fsync(fd)
+
+        with mock.patch.object(tool.os, "utime", set_time), mock.patch.object(tool.os, "fsync", sync):
+            tool.copy_file(source, self.base / "copy", 123456789000)
+        self.assertEqual(events, ["utime", "fsync"])
+        self.assertEqual((self.base / "copy").stat().st_mtime_ns, 123456789000)
+
     # (c) syncing the ancestors
 
     def synced_before_removal(self, *extra):
