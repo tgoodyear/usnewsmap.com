@@ -71,13 +71,16 @@ export function syncRelatedSearches(): () => void {
       loading.delete(wanted);
     }
   };
+  const loadMissing = () => {
+    if (!known.has(path) && exampleForPath(path) && !loading.has(path)) void load(path);
+  };
   const sync = () => {
     if (pathNow() === path) return;
     path = pathNow();
-    const parts = known.get(path);
-    show(parts ?? []);
-    if (!parts && exampleForPath(path) && !loading.has(path)) void load(path);
+    show(known.get(path) ?? []);
+    loadMissing();
   };
+  loadMissing();
   window.addEventListener("popstate", sync);
   return () => {
     window.removeEventListener("popstate", sync);

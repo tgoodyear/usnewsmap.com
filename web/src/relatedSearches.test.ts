@@ -67,9 +67,11 @@ test("fetches the parts of an example first loaded at an address without them", 
   window.history.replaceState(null, "", "/examples/whigs?tab=table");
   document.body.innerHTML = '<div id="root"></div>';
   stop = syncRelatedSearches();
-  navigate("/");
-  navigate("/examples/whigs");
   await waitFor(() => expect(about()).not.toBeNull());
+  navigate("/");
+  expect(about()).toBeNull();
+  navigate("/examples/whigs");
+  expect(about()).not.toBeNull();
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
