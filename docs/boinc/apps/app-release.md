@@ -954,10 +954,8 @@ python3 boinc/scripts/acceptance.py --env prod \
 
 Remove `--dry-run` only with the maintainer's approval for the production run.
 The scripts no longer take a `--coordination-claim` URL: #529, the issue it
-pointed to, is closed. `acceptance.py` still accepts the argument and ignores it
-with a note on stderr, because a pipeline checkout older than `main` passes it;
-`boinc-app-release.sh` rejects it. No automation here approves paid resources or
-publishes an app on its own.
+pointed to, is closed. `acceptance.py` and `boinc-app-release.sh` both reject it.
+No automation here approves paid resources or publishes an app on its own.
 
 Example **operator-local, secret-free** config for an existing dedicated client
 (the paths/transport must be adapted to the actual test installation):

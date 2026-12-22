@@ -558,15 +558,14 @@ else: print(json.dumps(dict(released=True,dispatched=True)))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)['dry_run'])
         self.assertFalse(receipt.exists())
-        # A pipeline checkout older than main still passes the retired argument: accepted, ignored, noted.
+        # The retired argument is now rejected like any unknown option.
         result = subprocess.run([sys.executable, str(HERE / 'acceptance.py'), '--env', 'prod', '--config', str(config),
                                  '--app', 'usnm_qwen', '--version', '1.0', '--platform', RELEASE['platform'],
                                  '--plan-class', RELEASE['plan_class'], '--evidence', str(receipt), '--dry-run',
                                  '--coordination-claim', 'retired'],
                                 capture_output=True, text=True, env={**os.environ, 'PATH': '/nonexistent'})
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(result.stdout)['dry_run'])
-        self.assertIn('--coordination-claim is deprecated and ignored', result.stderr)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('unrecognized arguments: --coordination-claim', result.stderr)
         self.assertFalse(receipt.exists())
 
 
