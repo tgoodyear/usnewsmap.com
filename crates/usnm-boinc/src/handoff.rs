@@ -292,7 +292,9 @@ async fn pull_locked(
     incoming.job.validate()?;
     crate::retry::validate(&incoming)?;
     ensure!(
-        incoming.job.id == id && incoming.job.identity()? == id,
+        // validate() checked the id against the job: its current id, or the exact-score id a
+        // journal got between #2574 and #2600, so a replay of one of those still lands.
+        incoming.job.id == id,
         "the container's record is not job {id}"
     );
     ensure!(
