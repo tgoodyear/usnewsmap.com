@@ -54,26 +54,28 @@ def get(base, path, params):
 
 
 def allocate(places, n=SAMPLE, cap=MAX_PLACES):
-    """Pages per place: one each for the top places, the rest by hits."""
-    top = sorted(places, key=lambda p: (-p["hits"], p["place_id"]))[:cap]
-    if not top:
-        return {}
+    """Pages per place: one each for the top places, the rest by hits.
+
+    No place is given more pages than it has hits; what it can't fill goes to
+    the places with hits left, most hits first.
+    """
+    top = sorted((p for p in places if p["hits"] > 0), key=lambda p: (-p["hits"], p["place_id"]))[:cap]
     share = {p["place_id"]: 1 for p in top[:n]}
     left = n - len(share)
-    total = sum(p["hits"] for p in top) or 1
-    for p in top:
-        if left <= 0:
-            break
-        extra = min(left, int((n - len(top)) * p["hits"] / total))
-        share[p["place_id"]] = share.get(p["place_id"], 0) + extra
+    spare = left
+    total = sum(p["hits"] for p in top)
+    for p in top[:n]:
+        extra = min(left, spare * p["hits"] // total, p["hits"] - 1)
+        share[p["place_id"]] += extra
         left -= extra
-    i = 0
     while left > 0:
-        pid = top[i % len(top)]["place_id"]
-        share[pid] = share.get(pid, 0) + 1
-        left -= 1
-        i += 1
-    return {pid: min(k, p["hits"]) for p in top for pid, k in [(p["place_id"], share.get(p["place_id"], 0))] if k}
+        room = [p["place_id"] for p in top if share.get(p["place_id"], 0) < p["hits"]]
+        if not room:
+            break
+        for pid in room[:left]:
+            share[pid] += 1
+        left -= len(room[:left])
+    return share
 
 
 def clean(snippet):

@@ -103,6 +103,12 @@ fn build_at() -> DateTime<Utc> {
     .expect("valid build timestamp")
 }
 
+/// An example page's own content: its results, its "About this search" section
+/// with any written summary, and what else its HTML depends on.
+fn example_fingerprint(html: &str, about: &str, policy: &str, head: &str, view: &str) -> String {
+    fingerprint(format!("{html}\0{about}\0{policy}\0{head}\0{view}"))
+}
+
 fn fingerprint(bytes: impl AsRef<[u8]>) -> String {
     Sha256::digest(bytes.as_ref())
         .iter()
@@ -387,7 +393,13 @@ async fn generate(
         let view = serde_json::to_string(&example.view).map_err(backend)?;
         pages.insert(
             path.clone(),
-            fingerprint(format!("{}\0{policy}\0{head}\0{view}", preview.html)),
+            example_fingerprint(
+                &preview.html,
+                &super::about_section(example, &preview.about),
+                &policy,
+                &head,
+                &view,
+            ),
         );
         generation.content_provenance.insert(
             path.clone(),
@@ -1134,6 +1146,14 @@ mod tests {
             http(&fixture, "/sitemap.xml").await,
             (StatusCode::OK, "undated build fallback".into())
         );
+    }
+
+    #[test]
+    fn a_new_about_section_changes_an_example_page() {
+        let page = |about| example_fingerprint("results", about, "policy", "head", "view");
+        assert_eq!(page("<p>Old summary.</p>"), page("<p>Old summary.</p>"));
+        assert_ne!(page("<p>Old summary.</p>"), page("<p>New summary.</p>"));
+        assert_ne!(page(""), page("<p>New summary.</p>"));
     }
 
     #[tokio::test]

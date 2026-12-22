@@ -1416,7 +1416,10 @@ class Wiring(unittest.TestCase):
         areas = {
             "dashboard": (re.compile(r"usnm-ocr-dash|usnm_ocr_dash"), set()),
             "site": (re.compile(r"usnm-api/src/site\b|\bsite\.rs\b|join\([^)]*[\"']site[\"']"
-                                r"|/ *[\"']site[\"']"), set()),
+                                r"|/ *[\"']site[\"']"), {
+                # Run by hand: it writes the examples' summaries there.
+                "scripts/examples/collect_summaries.py",
+            }),
             "web": (re.compile(r"(?<![\w.-])web/(?!public\b|src/examples\.json)"
                                r"|join\([^)]*[\"']web[\"']|/ *[\"']web[\"']"), {
                 # The image job's smoke test, the end-to-end job's API, and a benchmark run by hand.
