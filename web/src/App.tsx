@@ -11,7 +11,7 @@ import { BrowseExamples, BrowseExamplesByLanguage } from "./components/BrowseExa
 import { reportEdgeSearch } from "./edgeSearches";
 import { bucketIndex, bucketLabel, bucketStart, dayNumber } from "./lib/time";
 import { cssColor, cssTimeColor } from "./lib/scale";
-import { searchParams, viewUrl, useView, type ViewState } from "./state/url";
+import { exampleForUrl, searchParams, viewUrl, useView, type ViewState } from "./state/url";
 import { SearchBar, searchKey } from "./components/SearchBar";
 import { Searching } from "./components/Searching";
 import { Timeline } from "./components/Timeline";
@@ -63,6 +63,9 @@ const LIST_NAMES = ["above", "below", "places", "states", "earliest", "latest"] 
 
 export function App({ searchLinks }: { searchLinks?: readonly { href: string; label: string }[] }) {
   const [view, setView] = useView();
+  // An example's name heads its results; share images keep the room for the map.
+  const example =
+    "__USNM_SHARE_CAPTURE__" in window ? undefined : exampleForUrl(window.location.pathname + window.location.search);
   // How many times "Show more" was pressed under the home page's examples;
   // kept across searches so Back returns to the same cards.
   const [exampleClicks, setExampleClicks] = useState(0);
@@ -632,6 +635,45 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
     </>
   );
 
+  const counts = data && (
+    <p className="summary">
+      <strong>{visible.length.toLocaleString()}</strong> places ·{" "}
+      {asOnlyNote ? (
+        <Tooltip note={asOnlyNote}>
+          <strong>{pageCount}</strong> pages
+        </Tooltip>
+      ) : (
+        <>
+          <strong>{pageCount}</strong> pages
+        </>
+      )}
+      {data.coarsened && " · buckets coarsened to fit"}
+    </p>
+  );
+
+  const mixLine = mix && <p className="mix">{mix}</p>;
+  // Not while the previous search stands in: its pages would get this search's links.
+  const mentions = data && data.total.hits > 0 && data.total.first && !agg.isPlaceholderData && (
+    <Mentions
+      first={data.total.first}
+      last={data.total.last ?? null}
+      placeName={placeName}
+      hrefFor={(hit, sort) => viewUrl({ ...view, place: hit.place_id, sort })}
+      onOpen={(hit, sort) => setView({ place: hit.place_id, sort })}
+    />
+  );
+  // On phones an example's summary, then these lines, follow the map, so its name and the map
+  // share the first screen. A table can be thousands of rows, so they go above one.
+  const tables = view.tab === "table" || !webgl;
+  const factsBelow = narrow && !!example && !tables;
+  const facts = factsBelow && (
+    <>
+      <ExampleSummary />
+      {mixLine}
+      {mentions}
+    </>
+  );
+
   return (
     <div className={view.q ? "app" : "app app--empty"} data-search-error={meta.isError || placesFailed || !!problem}>
       <header className="topbar">
@@ -641,6 +683,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
           view={view}
           meta={meta.data}
           onSearch={search}
+          startClosed={!!example}
           busy={agg.isFetching}
           titles={titles.data?.titles}
           titlesFailed={titles.isError}
@@ -753,19 +796,14 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
           {data && places.data && (
             <>
               <div className="toolbar">
-                <p className="summary">
-                  <strong>{visible.length.toLocaleString()}</strong> places ·{" "}
-                  {asOnlyNote ? (
-                    <Tooltip note={asOnlyNote}>
-                      <strong>{pageCount}</strong> pages
-                    </Tooltip>
-                  ) : (
-                    <>
-                      <strong>{pageCount}</strong> pages
-                    </>
-                  )}
-                  {data.coarsened && " · buckets coarsened to fit"}
-                </p>
+                {example ? (
+                  <div className="toolbar__head">
+                    <h1>{example.title}</h1>
+                    {counts}
+                  </div>
+                ) : (
+                  counts
+                )}
                 {/* Options for one measure sit left of the controls every measure has, which keep
                     their place against the right edge whichever measure is chosen. */}
                 <div className="toolbar__options">
@@ -819,8 +857,8 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
                 <ShareButton />
               </div>
 
-              <ExampleSummary />
-              {mix && <p className="mix">{mix}</p>}
+              {narrow && tables && <ExampleSummary />}
+              {!factsBelow && mixLine}
               {statesActive && data.total.places > data.places.id.length && (
                 <p className="notice" role="note">
                   State matching-page totals are incomplete: only {data.places.id.length.toLocaleString()} of{" "}
@@ -857,16 +895,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
                   </button>
                 </p>
               )}
-              {/* Not while the previous search stands in: its pages would get this search's links. */}
-              {data.total.hits > 0 && data.total.first && !agg.isPlaceholderData && (
-                <Mentions
-                  first={data.total.first}
-                  last={data.total.last ?? null}
-                  placeName={placeName}
-                  hrefFor={(hit, sort) => viewUrl({ ...view, place: hit.place_id, sort })}
-                  onOpen={(hit, sort) => setView({ place: hit.place_id, sort })}
-                />
-              )}
+              {!factsBelow && mentions}
               {skewNotice && (
                 <p
                   className={skewNotice.error ? "notice notice--error" : "notice"}
@@ -894,7 +923,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
                 // Busy is scoped to the stale map or table, not <main>: the status
                 // messages above stay live while a search runs.
                 <div className="stage" aria-busy={agg.isFetching}>
-                  {view.tab === "table" || !webgl ? (
+                  {tables ? (
                     <>
                       {!webgl && view.tab === "map" && (
                         <p className="notice" role="note">
@@ -988,7 +1017,10 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
               {narrow && data && (
                 <div className="after-timebar">
                   {view.tab === "map" && webgl && legend}
+                  {/* A chosen place's pages come straight after the map. */}
+                  {!view.place && facts}
                   {sidePanel}
+                  {view.place && facts}
                 </div>
               )}
               {samplePlace && (

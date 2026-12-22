@@ -49,6 +49,7 @@ test("fetches the parts of an example opened from the home page, once", async ()
   stop = syncRelatedSearches();
   const { result } = renderHook(() => useExampleSummary());
   navigate("/examples/whigs");
+  expect(result.current).toBeNull();
   await waitFor(() => expect(result.current).toBe("Whigs summary"));
   expect(about()?.textContent).toContain("About this search: Whigs");
   expect(related()?.textContent).toBe("Whigs links");
@@ -116,9 +117,11 @@ test("shows nothing when the fetch fails, and tries again on the next visit", as
     .mockResolvedValueOnce(new Response(parts("Whigs")));
   vi.stubGlobal("fetch", get);
   stop = syncRelatedSearches();
+  const { result } = renderHook(() => useExampleSummary());
   navigate("/examples/whigs");
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
   expect(about()).toBeNull();
+  expect(result.current).toBe("");
   navigate("/");
   navigate("/examples/whigs");
   await waitFor(() => expect(about()).not.toBeNull());

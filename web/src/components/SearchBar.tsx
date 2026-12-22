@@ -13,6 +13,8 @@ interface Props {
   view: ViewState;
   meta: Meta | undefined;
   onSearch: (patch: Partial<ViewState>) => void;
+  /** On phones, start with the options closed even when the search uses some: an example, named above its results. */
+  startClosed?: boolean;
   /** A search is running: the button shows a spinner (its width doesn't change). */
   busy?: boolean;
   /** The version's newspapers (`/v1/titles`), once loaded. */
@@ -120,6 +122,7 @@ export function SearchBar({
   view,
   meta,
   onSearch,
+  startClosed = false,
   busy = false,
   titles,
   titlesFailed,
@@ -155,7 +158,9 @@ export function SearchBar({
   const source = searchable(draft.source);
   const bounds = searchBounds(meta, source);
   const phone = useMediaQuery(PHONE);
-  const [open, setOpen] = useState(() => phone && activeOptions({ ...view, source: searchable(view.source) }) > 0);
+  const [open, setOpen] = useState(
+    () => phone && !startClosed && activeOptions({ ...view, source: searchable(view.source) }) > 0,
+  );
   const options = {
     ...draft,
     source,
@@ -170,7 +175,7 @@ export function SearchBar({
   const [wasPhone, setWasPhone] = useState(phone);
   if (wasPhone !== phone) {
     setWasPhone(phone);
-    setOpen(phone && activeOptions(options) > 0);
+    setOpen(phone && !startClosed && activeOptions(options) > 0);
   }
   const toggleRef = useRef<HTMLButtonElement>(null);
   const filtersRef = useRef<HTMLDivElement>(null);

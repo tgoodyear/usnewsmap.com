@@ -54,7 +54,7 @@ All pass 4.5:1. `--line` (about 1.5:1) is for borders only, never text. A new to
 | Size                         | Use                                                                                                                                   |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `clamp(1.6rem, 4vw, 2.4rem)` | The page's one `h1` (home, dataset details)                                                                                           |
-| `1.25rem`                    | Panel and dialog titles                                                                                                               |
+| `1.25rem`                    | Panel and dialog titles; an example's name (`h1`) over its results                                                                    |
 | `1.1rem`                     | Section headings, the brand                                                                                                           |
 | `1rem`                       | Body text, inputs, buttons                                                                                                            |
 | `0.9rem`                     | Secondary UI: card blurbs, table cells, era buttons' lists, legends                                                                   |
@@ -115,7 +115,7 @@ What each building block is for. Behaviour and accessibility details are in [07]
 
 **One primary action.** Each view has at most one `.button--primary`. Everything else is a plain button or a link button.
 
-**Progressive disclosure.** Show three, offer more: three example cards, five list entries, the first 25 table rows, each with a "Show more" that says what it adds. Disclosures start closed when their content is optional and open when a link needs them (on phones, the Options panel starts open when the search uses a setting it holds).
+**Progressive disclosure.** Show three, offer more: three example cards, five list entries, the first 25 table rows, each with a "Show more" that says what it adds. Disclosures start closed when their content is optional and open when a link needs them (on phones, the Options panel starts open when the search uses a setting it holds, except on an example, which its name describes).
 
 **Empty, loading and error states.** Every view that loads data has all three. Empty states suggest a next step (an example to try, a filter to remove). Loading dims the previous result rather than blanking it. Errors say what failed and what still works.
 

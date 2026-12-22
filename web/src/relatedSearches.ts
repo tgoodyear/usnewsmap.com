@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { findsExamplePages } from "./state/url";
+import { exampleForUrl } from "./state/url";
 
 /**
  * The API puts an example page's "About this search" section and its links
@@ -14,24 +14,26 @@ const IDS = ["search-about", "related-searches"];
 /** The path of the example whose pages the address finds, or "". */
 const exampleNow = () => {
   const { pathname, search } = window.location;
-  return findsExamplePages(pathname + search) ? pathname.replace(/\/$/, "") : "";
+  return exampleForUrl(pathname + search) ? pathname.replace(/\/$/, "") : "";
 };
 
 const partsOf = (page: Document) =>
   IDS.map((id) => page.getElementById(id)).filter((el): el is HTMLElement => el !== null);
 
-/** The written summary of the example on the page, or "". */
-let summary = "";
+/** The written summary of the example on the page: "" when it has none, null while its page loads. */
+let summary: string | null = "";
 const listeners = new Set<() => void>();
 
-function setSummary(parts: readonly HTMLElement[]) {
-  const next = parts.map((el) => el.querySelector(".written-summary")?.textContent ?? "").join("");
+function setSummary(next: string | null) {
   if (next === summary) return;
   summary = next;
   for (const listener of listeners) listener();
 }
 
-export function useExampleSummary(): string {
+const summaryIn = (parts: readonly HTMLElement[]) =>
+  parts.map((el) => el.querySelector(".written-summary")?.textContent ?? "").join("");
+
+export function useExampleSummary(): string | null {
   return useSyncExternalStore(
     (listener) => {
       listeners.add(listener);
@@ -55,28 +57,32 @@ export function syncRelatedSearches(): () => void {
   // here does not mean the example has none.
   const known = new Map<string, HTMLElement[]>(shown.length ? [[path, shown]] : []);
   const loading = new Set<string>();
-  setSummary(shown);
+  setSummary(summaryIn(shown));
 
   const show = (parts: HTMLElement[]) => {
     for (const el of shown) el.remove();
     shown = parts;
     document.body.append(...shown);
-    setSummary(shown);
+    setSummary(summaryIn(shown));
   };
   const load = async (wanted: string) => {
     loading.add(wanted);
+    setSummary(null);
     try {
       const parts = await fetchParts(wanted);
       known.set(wanted, parts);
       if (path === wanted) show(parts);
     } catch {
       // The search itself still works; the next visit to the example tries again.
+      if (path === wanted) setSummary("");
     } finally {
       loading.delete(wanted);
     }
   };
   const loadMissing = () => {
-    if (path && !known.has(path) && !loading.has(path)) void load(path);
+    if (!path || known.has(path)) return;
+    if (loading.has(path)) setSummary(null);
+    else void load(path);
   };
   const sync = () => {
     if (exampleNow() === path) return;
