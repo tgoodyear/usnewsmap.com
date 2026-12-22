@@ -959,15 +959,14 @@ fn about_facts(
         })
         .collect();
     if languages.len() > 1 || summary.languages.iter().any(|l| l.key != "eng") {
-        // A page of a paper catalogued in several languages counts in each.
+        // Releases with page-language baselines count each page's detected
+        // languages; older ones count the paper's catalogued languages. Either
+        // way a page with several counts in each.
         let counted: u64 = summary.languages.iter().map(|l| l.hits).sum();
-        let note = if counted > summary.total_hits {
-            " A paper catalogued in several languages counts in each."
-        } else {
-            ""
-        };
+        let (heading, note) =
+            languages_wording(rd.uses_page_language(), counted > summary.total_hits);
         html.push_str(&format!(
-            "<p>Languages of the papers: {}.{note}</p>",
+            "<p>{heading}: {}.{note}</p>",
             languages.join(", ")
         ));
     }
@@ -975,6 +974,22 @@ fn about_facts(
 }
 
 /// "1 page", "4,210 pages".
+/// The languages line's heading and overlap note: page-language releases
+/// count each page's detected languages, older ones the paper's catalogue.
+fn languages_wording(by_page: bool, overlap: bool) -> (&'static str, &'static str) {
+    let heading = if by_page {
+        "Languages of the pages"
+    } else {
+        "Languages of the papers"
+    };
+    let note = match (overlap, by_page) {
+        (false, _) => "",
+        (true, true) => " A page read as several languages counts in each.",
+        (true, false) => " A paper catalogued in several languages counts in each.",
+    };
+    (heading, note)
+}
+
 fn plural(n: u64, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
@@ -1444,6 +1459,21 @@ mod tests {
             "the week of April 15, 1912"
         );
         assert_eq!(bucket_label(&spec(BucketUnit::Day), 0), "January 1, 1912");
+        assert_eq!(
+            languages_wording(true, true),
+            (
+                "Languages of the pages",
+                " A page read as several languages counts in each."
+            )
+        );
+        assert_eq!(
+            languages_wording(false, true),
+            (
+                "Languages of the papers",
+                " A paper catalogued in several languages counts in each."
+            )
+        );
+        assert_eq!(languages_wording(true, false).1, "");
     }
 
     #[test]
