@@ -468,10 +468,13 @@ bridge.
 A journal of any size is ingested. When it holds more than 10,000 jobs, or its
 evidence would pass 16 MiB, it is cut in job-id order into numbered parts: batch
 `<batch id>.p0001` in `<evidence-out stem>.p0001<suffix>`, and so on. Each part
-commits on its own. If a run stops partway, the same command with the same
-`--observed-at` finishes it: parts already in replay, an evidence file with the
-same bytes is reused, and one with other bytes is refused. The result reports
-`parts` and, for a cut journal, `replayed_parts`.
+commits on its own. If a run stops partway and the journal has not changed, the
+same command with the same `--observed-at` finishes it: parts already in replay,
+an evidence file with the same bytes is reused, and one with other bytes is
+refused. The bridge keeps updating job records, so a read of a changed journal
+needs a new `--batch-id` and a later `--observed-at`. A batch id stays with the
+layout it was first ingested in, one batch or parts. The result reports `parts`
+and, for a cut journal, `replayed_parts`.
 
 Each row has the page's `loc:<doc_id>` page id and these fields:
 

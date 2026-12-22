@@ -2218,9 +2218,25 @@ class BoincJournalTests(unittest.TestCase):
         c.ingest_boinc_journal(self.work / "probe.sqlite", self.journal, self.work / "probe.jsonl", "probe",
                                "bridge-test-fixture", "2026-10-11T00:00:00Z")
         line = max(len(raw) + 1 for raw in (self.work / "probe.jsonl").read_bytes().splitlines())
-        with mock.patch.object(c, "MAX_BATCH", 2 * line + 64):  # Room for two lines, not three.
+        with mock.patch.object(c, "MAX_BATCH", 2 * line + 4):  # Two lines fit, two with suffixes do not.
             result = self.ingest("sized")
-        self.assertEqual((result["inserted"], result["parts"]), (3, 2))
+        self.assertEqual((result["inserted"], result["parts"]), (3, 3))
+
+    def test_a_batch_id_keeps_its_layout(self):
+        self.write(self.record())
+        self.ingest("layout")
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-2")))
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-3")))
+        with mock.patch.object(c, "BOINC_PART_EVENTS", 2), \
+                self.assertRaisesRegex(c.CatalogError, "another part layout"):
+            c.ingest_boinc_journal(self.db, self.journal, self.work / "layout2.jsonl", "layout",
+                                   "bridge-test-fixture", "2026-10-11T00:00:00Z")
+
+    def test_a_fifo_at_the_evidence_path_is_refused_without_waiting(self):
+        self.write(self.record())
+        os.mkfifo(self.work / "fifo.jsonl")
+        with self.assertRaisesRegex(c.CatalogError, "regular file"):
+            self.ingest("fifo")
 
     def test_the_fixture_job_id_is_the_contract_crates_real_hash(self):
         self.assertEqual(c.boinc_job_identity(self.job), self.job["id"])

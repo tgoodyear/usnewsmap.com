@@ -1215,7 +1215,8 @@ def boinc_parts(events):
     at most BOINC_PART_EVENTS events and MAX_BATCH bytes each."""
     parts, current, size = [], [], 0
     for event in events:
-        line = len((canonical(event) + "\n").encode())
+        # Measured with the longest part id, so the `.pNNNN` suffix cannot push a part over.
+        line = len((canonical(dict(event, batch_id=event["batch_id"] + ".p0000")) + "\n").encode())
         if current and (len(current) >= BOINC_PART_EVENTS or size + line > MAX_BATCH):
             parts.append(current)
             current, size = [], 0
@@ -1231,12 +1232,32 @@ def write_or_match_evidence(evidence_out, db, lines):
     out = Path(evidence_out)
     if out.exists() and not out.is_symlink():
         protect_catalog_output(out, db)
-        with out.open("rb") as stream:
-            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode) and
-                    stream.read(MAX_BATCH + 1) == "".join(lines).encode(),
+        # Nonblocking and not through a symlink, so a FIFO is refused instead of waited on.
+        descriptor = os.open(out, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "evidence output must be a regular file")
+            require(stream.read(MAX_BATCH + 1) == "".join(lines).encode(),
                     "evidence output exists with other content")
         return out
     return write_atomic_evidence(out, db, lines)
+
+
+def check_boinc_layout(db, batch_id, multipart):
+    """One batch id is one layout: a read already in as one batch cannot come back as parts, or
+    the reverse, since their catalog batch ids differ and the replay check would not see it."""
+    if not Path(db).is_file():
+        return
+    conn = connect(db)
+    try:
+        if multipart:
+            found = conn.execute("SELECT 1 FROM batches WHERE batch_id=?", (batch_id,)).fetchone()
+        else:
+            found = conn.execute("SELECT 1 FROM batches WHERE substr(batch_id,1,?)=? AND batch_id GLOB ?",
+                                 (len(batch_id) + 2, batch_id + ".p",
+                                  "*.p[0-9][0-9][0-9][0-9]")).fetchone()
+    finally:
+        conn.close()
+    require(not found, "batch id already used for a journal read with another part layout")
 
 
 def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_at=None):
@@ -1274,6 +1295,7 @@ def ingest_boinc_journal(db, journal, evidence_out, batch_id, source, observed_a
         events.append(event)
     require(events, "journal holds no job records")
     parts = boinc_parts(events)
+    check_boinc_layout(db, batch_id, len(parts) > 1)
     if len(parts) == 1:
         result = ingest(db, write_or_match_evidence(evidence_out, db, [canonical(e) + "\n" for e in events]))
         return dict(result, skipped=skipped, parts=1)
