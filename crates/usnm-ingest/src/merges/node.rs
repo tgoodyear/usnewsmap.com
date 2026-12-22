@@ -77,10 +77,13 @@ pub struct Node<'a> {
     pub base: &'a str,
 }
 
-/// The ids of `sources` ([`Node::source_configs`]).
-pub fn source_ids(sources: &[Value]) -> Vec<String> {
-    sources
-        .iter()
+/// The ids of an index's sources, given its metadata
+/// ([`Node::index_metadata`]).
+pub fn source_ids(metadata: &Value) -> Vec<String> {
+    metadata["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter_map(|s| s["source_id"].as_str().map(str::to_owned))
         .collect()
 }
@@ -182,19 +185,25 @@ impl Node<'_> {
 
     /// `index_id`'s config, as Quickwit has it.
     pub async fn index_config(&self, index_id: &str) -> anyhow::Result<Value> {
-        let v: Value = self
+        let v = self.index_metadata(index_id).await?;
+        match &v["index_config"] {
+            Value::Object(_) => Ok(v["index_config"].clone()),
+            _ => bail!("the metadata of `{index_id}` has no index_config"),
+        }
+    }
+
+    /// `index_id`'s metadata, as Quickwit keeps it: its `index_uid`,
+    /// `index_config` and `sources`.
+    pub async fn index_metadata(&self, index_id: &str) -> anyhow::Result<Value> {
+        Ok(self
             .http
             .get(format!("{}/api/v1/indexes/{index_id}", self.base))
             .send()
             .await?
             .error_for_status()
-            .with_context(|| format!("reading the config of `{index_id}`"))?
+            .with_context(|| format!("reading the metadata of `{index_id}`"))?
             .json()
-            .await?;
-        match &v["index_config"] {
-            Value::Object(_) => Ok(v["index_config"].clone()),
-            _ => bail!("the metadata of `{index_id}` has no index_config"),
-        }
+            .await?)
     }
 
     /// Replace `index_id`'s config. Quickwit restarts its indexing pipelines
@@ -235,22 +244,7 @@ impl Node<'_> {
 
     /// The ids of `index_id`'s sources (`_ingest-api-source`, `kafka`, …).
     pub async fn sources(&self, index_id: &str) -> anyhow::Result<Vec<String>> {
-        Ok(source_ids(&self.source_configs(index_id).await?))
-    }
-
-    /// `index_id`'s sources, as Quickwit keeps them: each with its
-    /// `source_id`, `num_pipelines` and `params`.
-    pub async fn source_configs(&self, index_id: &str) -> anyhow::Result<Vec<Value>> {
-        let v: Value = self
-            .http
-            .get(format!("{}/api/v1/indexes/{index_id}", self.base))
-            .send()
-            .await?
-            .error_for_status()
-            .with_context(|| format!("reading the metadata of `{index_id}`"))?
-            .json()
-            .await?;
-        Ok(v["sources"].as_array().cloned().unwrap_or_default())
+        Ok(source_ids(&self.index_metadata(index_id).await?))
     }
 
     /// `index_id`'s staged splits created before `before` (seconds since

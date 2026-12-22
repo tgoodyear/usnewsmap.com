@@ -113,9 +113,12 @@ impl Kafka {
         }))
     }
 
-    /// The topic for `index_id`.
-    pub fn topic(index_id: &str) -> String {
-        format!("usnm-{index_id}")
+    /// The topic for the index with this uid (`<index id>:<ulid>`, which
+    /// Quickwit gives each index it creates). Two runs can give their
+    /// indexes the same id (each release host has its own state), and a
+    /// finish of one must not delete the topic of the other.
+    pub fn topic(index_uid: &str) -> String {
+        format!("usnm-{}", index_uid.replace(':', "-"))
     }
 
     /// The indexer's CPU capacity the pipelines need (4 cores' worth each,
@@ -144,10 +147,9 @@ impl Kafka {
             .with_context(|| format!("connecting to Kafka at {}", self.bootstrap))
     }
 
-    /// Create `index_id`'s topic, empty: one that exists already is an
-    /// earlier attempt's, whose records would be indexed again.
-    pub async fn create_topic(&self, index_id: &str) -> anyhow::Result<()> {
-        let topic = Self::topic(index_id);
+    /// Create `topic`, empty: one that exists already holds records this
+    /// index would take as its own.
+    pub async fn create_topic(&self, topic: &str) -> anyhow::Result<()> {
         let client = self.client().await?;
         if client
             .list_topics()
@@ -156,27 +158,24 @@ impl Kafka {
             .iter()
             .any(|t| t.name == topic)
         {
-            bail!("Kafka topic {topic} exists already: delete it, or build a new version");
+            bail!("Kafka topic {topic} exists already: delete it");
         }
         client
             .controller_client()?
-            .create_topic(&topic, self.partitions, 1, 30_000)
+            .create_topic(topic, self.partitions, 1, 30_000)
             .await
             .with_context(|| format!("creating Kafka topic {topic}"))?;
         tracing::info!(topic, partitions = self.partitions, "Kafka topic");
         Ok(())
     }
 
-    /// Delete `index_id`'s topic once the index holds every record and the
-    /// source is gone: the next build of a version of the same name (a
-    /// rehearsal, a retry the same day) needs the name, and the records
-    /// are in the index.
-    pub async fn delete_topic(&self, index_id: &str) -> anyhow::Result<()> {
-        let topic = Self::topic(index_id);
+    /// Delete `topic` once the index holds every record and the source is
+    /// gone: the records are in the index.
+    pub async fn delete_topic(&self, topic: &str) -> anyhow::Result<()> {
         self.client()
             .await?
             .controller_client()?
-            .delete_topic(&topic, 30_000)
+            .delete_topic(topic, 30_000)
             .await
             .with_context(|| format!("deleting Kafka topic {topic}"))?;
         tracing::info!(topic, "Kafka topic deleted");
@@ -186,8 +185,7 @@ impl Kafka {
     /// [`Kafka::delete_topic`], for a release finished after it stopped
     /// (`crate::finish`): a topic that is gone already is no error. Returns
     /// whether there was one to delete.
-    pub async fn delete_topic_if_exists(&self, index_id: &str) -> anyhow::Result<bool> {
-        let topic = Self::topic(index_id);
+    pub async fn delete_topic_if_exists(&self, topic: &str) -> anyhow::Result<bool> {
         let exists = self
             .client()
             .await?
@@ -200,7 +198,7 @@ impl Kafka {
             tracing::info!(topic, "no Kafka topic to delete");
             return Ok(false);
         }
-        self.delete_topic(index_id).await?;
+        self.delete_topic(topic).await?;
         Ok(true)
     }
 
@@ -208,26 +206,22 @@ impl Kafka {
     /// [`Kafka::delete_topic_if_exists`], within [`DELETE_TIMEOUT`]: the
     /// client retries a broker that is down with no deadline of its own. A
     /// finish deletes a topic that is left.
-    pub async fn delete_topic_bounded(
-        &self,
-        index_id: &str,
-        if_exists: bool,
-    ) -> anyhow::Result<()> {
-        self.delete_topic_within(index_id, if_exists, DELETE_TIMEOUT)
+    pub async fn delete_topic_bounded(&self, topic: &str, if_exists: bool) -> anyhow::Result<()> {
+        self.delete_topic_within(topic, if_exists, DELETE_TIMEOUT)
             .await
     }
 
     async fn delete_topic_within(
         &self,
-        index_id: &str,
+        topic: &str,
         if_exists: bool,
         limit: Duration,
     ) -> anyhow::Result<()> {
         let delete = async {
             if if_exists {
-                self.delete_topic_if_exists(index_id).await.map(|_| ())
+                self.delete_topic_if_exists(topic).await.map(|_| ())
             } else {
-                self.delete_topic(index_id).await
+                self.delete_topic(topic).await
             }
         };
         match tokio::time::timeout(limit, delete).await {
@@ -236,34 +230,34 @@ impl Kafka {
                 "deleting Kafka topic {} at {} took over {} s. Every record is in the index and \
                  its Kafka source is gone: check the brokers, then finish the release \
                  (release-finish), which deletes the topic if it is still there",
-                Self::topic(index_id),
+                topic,
                 self.bootstrap,
                 limit.as_secs()
             ),
         }
     }
 
-    /// Each partition's oldest held record and its end in `index_id`'s
-    /// topic, for a wait that sends nothing ([`Watch::reach`]). `None` when
+    /// Each partition's oldest held record and its end in `topic`,
+    /// for a wait that sends nothing ([`Watch::reach`]). `None` when
     /// the topic is gone. The whole lookup (connecting, the topic list and
     /// every partition's offsets) has [`ENDS_TIMEOUT`]: the client retries
     /// a broker that is down, or a partition the topic doesn't have, with
     /// no deadline of its own, and nothing else times this wait.
-    pub async fn ends(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
-        self.ends_within(index_id, ENDS_TIMEOUT).await
+    pub async fn ends(&self, topic: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        self.ends_within(topic, ENDS_TIMEOUT).await
     }
 
     async fn ends_within(
         &self,
-        index_id: &str,
+        topic: &str,
         limit: Duration,
     ) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
-        match tokio::time::timeout(limit, self.ends_unbounded(index_id)).await {
+        match tokio::time::timeout(limit, self.ends_unbounded(topic)).await {
             Ok(ends) => ends,
             Err(_) => bail!(
                 "reading the ends of Kafka topic {} from {} took over {} s: check the brokers, \
                  and that {PARTITIONS_VAR} ({}) is the topic's partition count",
-                Self::topic(index_id),
+                topic,
                 self.bootstrap,
                 limit.as_secs(),
                 self.partitions
@@ -271,18 +265,17 @@ impl Kafka {
         }
     }
 
-    async fn ends_unbounded(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
-        let topic = Self::topic(index_id);
+    async fn ends_unbounded(&self, topic: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
         let client = self.client().await?;
         let topics = client.list_topics().await.context("listing Kafka topics")?;
         let Some(held) = topics.iter().find(|t| t.name == topic) else {
             return Ok(None);
         };
-        self.check_partitions(&topic, &held.partitions)?;
+        self.check_partitions(topic, &held.partitions)?;
         let (mut earliest, mut ends) = (Vec::new(), Vec::new());
         for p in 0..self.partitions {
             let pc = client
-                .partition_client(topic.clone(), p, UnknownTopicHandling::Retry)
+                .partition_client(topic, p, UnknownTopicHandling::Retry)
                 .await
                 .with_context(|| format!("Kafka partition {p} of {topic}"))?;
             for (at, out) in [
@@ -317,10 +310,9 @@ impl Kafka {
     /// Refuse a Kafka `source` of `index_id` (as the index's metadata has
     /// it) that these settings didn't make: a finish would wait for, and
     /// delete, another topic than the one the source reads.
-    pub fn check_source(&self, index_id: &str, source: &Value) -> anyhow::Result<()> {
+    pub fn check_source(&self, index_id: &str, topic: &str, source: &Value) -> anyhow::Result<()> {
         let params = &source["params"];
-        let topic = Self::topic(index_id);
-        if params["topic"].as_str() != Some(topic.as_str()) {
+        if params["topic"].as_str() != Some(topic) {
             bail!(
                 "the Kafka source of `{index_id}` doesn't read topic {topic}. The source and its topic are untouched"
             );
@@ -342,24 +334,24 @@ impl Kafka {
         Ok(())
     }
 
-    /// Note in `dir` that `index_id`'s source, which is about to be deleted,
-    /// read its topic from these brokers: afterwards nothing in the index
+    /// Note in `dir` that the source of `topic`, which is about to be
+    /// deleted, read it from these brokers: afterwards nothing in the index
     /// says so, and a finish may still have the topic to delete.
-    pub fn record_topic(&self, dir: &Path, index_id: &str) -> anyhow::Result<()> {
-        let path = Self::topic_record(dir, index_id);
+    pub fn record_topic(&self, dir: &Path, topic: &str) -> anyhow::Result<()> {
+        let path = Self::topic_record(dir, topic);
         std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(&path, &self.bootstrap))
             .with_context(|| format!("writing {}", path.display()))
     }
 
-    /// Whether [`Kafka::record_topic`] noted these brokers for `index_id`.
-    pub fn recorded_topic(&self, dir: &Path, index_id: &str) -> bool {
-        std::fs::read_to_string(Self::topic_record(dir, index_id))
+    /// Whether [`Kafka::record_topic`] noted these brokers for `topic`.
+    pub fn recorded_topic(&self, dir: &Path, topic: &str) -> bool {
+        std::fs::read_to_string(Self::topic_record(dir, topic))
             .is_ok_and(|brokers| brokers == self.bootstrap)
     }
 
-    fn topic_record(dir: &Path, index_id: &str) -> PathBuf {
-        dir.join(format!("{}.kafka-brokers", Self::topic(index_id)))
+    fn topic_record(dir: &Path, topic: &str) -> PathBuf {
+        dir.join(format!("{}.kafka-brokers", topic))
     }
 
     /// The index's Kafka source, as Quickwit takes it: one pipeline per
@@ -367,7 +359,7 @@ impl Kafka {
     /// enough to outlast a broker stalled on a busy disk (45 s in run e,
     /// #283), after which librdkafka's consumers left the group and never
     /// came back.
-    pub fn source_yaml(&self, index_id: &str) -> String {
+    pub fn source_yaml(&self, topic: &str) -> String {
         format!(
             "version: 0.8\nsource_id: kafka\nsource_type: kafka\nnum_pipelines: {}\nparams:\n  \
              topic: {}\n  client_params:\n    bootstrap.servers: {}\n    \
@@ -376,27 +368,24 @@ impl Kafka {
              session.timeout.ms: {CONSUMER_SESSION_MS}\n    \
              heartbeat.interval.ms: {CONSUMER_HEARTBEAT_MS}\n    \
              max.poll.interval.ms: {CONSUMER_MAX_POLL_MS}\n",
-            self.partitions,
-            Self::topic(index_id),
-            self.bootstrap
+            self.partitions, topic, self.bootstrap
         )
     }
 
-    /// A producer to `index_id`'s topic, kept within reach of the index by
+    /// A producer to `topic`, kept within reach of the index by
     /// `watch` when given.
     pub async fn producer(
         &self,
-        index_id: &str,
+        topic: &str,
         stats: Arc<SinkStats>,
         watch: Option<Watch>,
     ) -> anyhow::Result<Producer> {
-        let topic = Self::topic(index_id);
         let client = self.producer_client().await?;
         let mut partitions = Vec::new();
         let mut offsets = Vec::new();
         for p in 0..self.partitions {
             let pc = client
-                .partition_client(topic.clone(), p, UnknownTopicHandling::Retry)
+                .partition_client(topic, p, UnknownTopicHandling::Retry)
                 .await
                 .with_context(|| format!("Kafka partition {p} of {topic}"))?;
             offsets.push(
@@ -408,7 +397,7 @@ impl Kafka {
         }
         Ok(Producer {
             kafka: self.clone(),
-            topic,
+            topic: topic.to_owned(),
             partitions,
             offsets,
             next: 0,
@@ -1043,8 +1032,8 @@ mod tests {
             bootstrap: "kafka.local:9092".into(),
             partitions: 6,
         };
-        assert_eq!(Kafka::topic("pages-v7"), "usnm-pages-v7");
-        let yaml = k.source_yaml("pages-v7");
+        assert_eq!(Kafka::topic("pages-v7:01JABC"), "usnm-pages-v7-01JABC");
+        let yaml = k.source_yaml("usnm-pages-v7-01JABC");
         let line = |key: &str| {
             yaml.lines()
                 .find_map(|l| l.trim().strip_prefix(key))
@@ -1053,7 +1042,7 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(line("num_pipelines:"), "6");
-        assert_eq!(line("topic:"), "usnm-pages-v7");
+        assert_eq!(line("topic:"), "usnm-pages-v7-01JABC");
         assert_eq!(line("bootstrap.servers:"), "kafka.local:9092");
         // Records are read from the start of the topic, and the consumers outlast a stalled broker.
         assert_eq!(line("auto.offset.reset:"), "earliest");
@@ -1460,7 +1449,7 @@ mod tests {
                 "params": {"topic": topic, "client_params": {"bootstrap.servers": brokers}},
             })
         };
-        k.check_source("i", &source("usnm-i", "kafka-1:9092", 4))
+        k.check_source("i", "usnm-i", &source("usnm-i", "kafka-1:9092", 4))
             .unwrap();
         for (bad, says) in [
             (source("usnm-j", "kafka-1:9092", 4), "topic usnm-i"),
@@ -1468,7 +1457,7 @@ mod tests {
             (source("usnm-i", "kafka-1:9092", 8), PARTITIONS_VAR),
             (serde_json::json!({"source_id": "kafka"}), "topic usnm-i"),
         ] {
-            let err = k.check_source("i", &bad).unwrap_err().to_string();
+            let err = k.check_source("i", "usnm-i", &bad).unwrap_err().to_string();
             assert!(err.contains(says), "{err}");
         }
     }
@@ -1519,10 +1508,10 @@ mod tests {
         let k = Kafka::from_lookup(Some("127.0.0.1:9092".into()), Some("4".into()))
             .unwrap()
             .unwrap();
-        let y = k.source_yaml("pages-base-20261020-1");
+        let y = k.source_yaml("usnm-pages-base-20261020-1-01J");
         assert!(y.contains("source_type: kafka"));
         assert!(y.contains("num_pipelines: 4"));
-        assert!(y.contains("topic: usnm-pages-base-20261020-1"));
+        assert!(y.contains("topic: usnm-pages-base-20261020-1-01J"));
         assert!(y.contains("bootstrap.servers: 127.0.0.1:9092"));
         assert!(y.contains("auto.offset.reset: earliest"));
     }
