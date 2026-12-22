@@ -67,7 +67,9 @@ def choose(rule, t, l, q):
             return t
         if q == l:
             return l
-        return t if rule == "S3" else q
+        if rule == "S3" or t == l:
+            return t
+        return q
     if rule == "S4":
         if q is None:
             return t
@@ -108,6 +110,13 @@ def acc(recs, rule):
     return sum(r[rule] for r in recs) / len(recs) if recs else None
 
 
+def gain(recs, a, b):
+    """acc(a) - acc(b) from the integer difference in correct words, so an exact gain stays exact."""
+    if not recs:
+        return None
+    return sum(r[a] - r[b] for r in recs) / len(recs)
+
+
 def boot_diff(recs, a, b, seed, draws):
     """Page bootstrap of acc(a) - acc(b), words pooled. Returns [lo, hi] or None."""
     pages = {}
@@ -136,15 +145,14 @@ def summary(recs, seed, draws):
            "no_q": sum(not r["has_q"] for r in recs),
            "q_matched_neither": sum(r["q_neither"] for r in recs)}
     out["accuracy"] = {rule: acc(recs, rule) for rule in RULES}
-    s3, s0 = acc(recs, "S3"), acc(recs, "S0")
     out["primary"] = {
-        "S3_minus_S0": None if s3 is None else s3 - s0,
+        "S3_minus_S0": gain(recs, "S3", "S0"),
         "ci95": boot_diff(recs, "S3", "S0", seed, draws),
         "fixed": sum(r["S3"] and not r["S0"] for r in recs),
         "broken": sum(r["S0"] and not r["S3"] for r in recs),
     }
-    out["S3_minus_S1"] = None if s3 is None else s3 - acc(recs, "S1")
-    out["S3_minus_S2"] = None if s3 is None else s3 - acc(recs, "S2")
+    out["S3_minus_S1"] = gain(recs, "S3", "S1")
+    out["S3_minus_S2"] = gain(recs, "S3", "S2")
     return out
 
 

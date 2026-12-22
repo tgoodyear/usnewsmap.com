@@ -34,6 +34,9 @@ class Choose(unittest.TestCase):
         self.assertEqual(vote.choose("S5", "tbe", "tne", "the"), "the")
         self.assertEqual(vote.choose("S5", "tbe", "tne", None), "tbe")
 
+    def test_s5_keeps_t_when_t_and_l_agree(self):
+        self.assertEqual(vote.choose("S5", "the", "the", "tbe"), "the")
+
     def test_s4_nearest_tie_gives_t(self):
         self.assertEqual(vote.choose("S4", "abc", "xyz", "xyc"), "xyz")
         self.assertEqual(vote.choose("S4", "ab", "ac", "ad"), "ab")
@@ -87,6 +90,13 @@ class Score(unittest.TestCase):
         self.assertEqual(vote.decision({"S3_minus_S0": 0.03, "ci95": [-0.01, 0.05]}), "no change")
         self.assertEqual(vote.decision({"S3_minus_S0": 0.01, "ci95": [0.005, 0.02]}), "no change")
         self.assertEqual(vote.decision({"S3_minus_S0": None, "ci95": None}), "no data")
+
+    def test_exact_threshold_gain_passes(self):
+        # S0 right on 280 of 500 words, S3 on 290: a gain of exactly 0.02.
+        recs = [{"page": i % 50, "S0": i < 280, "S3": i < 290, "S1": False, "S2": False} for i in range(500)]
+        self.assertEqual(vote.gain(recs, "S3", "S0"), 0.02)
+        self.assertEqual(vote.decision({"S3_minus_S0": vote.gain(recs, "S3", "S0"), "ci95": [0.02, 0.02]}),
+                         "S3 goes to a canary plan")
 
     def test_qwen_loader(self):
         with tempfile.TemporaryDirectory() as d:
