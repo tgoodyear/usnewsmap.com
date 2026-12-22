@@ -617,10 +617,10 @@ For tasks that are already loaded, `tools/widen_lines.py` replaces the picture i
 # where the page scans are (Pillow and numpy); its docstring has the row format
 python3 widen_lines.py cut --rows rows.jsonl --clips CLIPS --out-dir OUT
 # from the operator's machine: checks only, then again with --yes to send
-python3 widen_lines.py load --vault usnmtlskvprodffapzy --out-dir OUT
+python3 widen_lines.py load --vault NAME --out-dir OUT
 ```
 
-The bodies hold no page coordinates, so `cut` finds the loaded picture on its scan by matching pixels and accepts a correlation of 0.95 or more. `OUT/report.json` lists the tasks it left alone and why. A new picture gets a new clip key ending `_c`, because clips are cached for good. `load` changes `line` and `box` and no other key: ids, readings, word crops, answers and counts stay as they are. It sends each body with `if_body`, as `recompute_marks.py` does, and reads them all back. Record a load on the set's issue, since answers given before it were given with the old picture.
+The bodies hold no page coordinates, so `cut` finds the loaded picture on its scan by matching pixels and accepts a correlation of 0.95 or more, if no other place on the page reaches it too. `OUT/report.json` lists the tasks it left alone and why. A new picture gets a new clip key, named after its content and ending `_c`, because clips are cached for good. `merged_lines_loaded.py` does not measure line heights from these pictures. `load` changes `line` and `box` and no other key: ids, readings, word crops, answers and counts stay as they are. It sends each body with `if_body`, as `recompute_marks.py` does, and reads them all back. A load that stopped part way can be run again: tasks that already have their new picture are skipped. Record a load on the set's issue, since answers given before it were given with the old picture.
 
 ## Keeping build inputs
 

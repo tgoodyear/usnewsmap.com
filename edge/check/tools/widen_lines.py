@@ -12,18 +12,22 @@ cut, where the page scans are (needs Pillow and numpy):
   --out-dir DIR writes patches.jsonl ({"id", "old_line", "old_box", "line", "box"}), clips/ and report.json
 
 The task bodies hold no page coordinates, so the picture is found on its scan by matching the pixels. A match counts only
-at a correlation of MIN_SCORE or more; the rest are listed in report.json with the reason and keep their picture.
+at a correlation of MIN_SCORE or more, and only when no other place on the page reaches it too; the rest are listed in
+report.json with the reason and keep their picture.
 
 load, from the operator's machine (standard library only): checks every patch against the site's current bodies, sends the
 clips, then sends each new body with `if_body`, the stored text it read, so a body changed meanwhile is left alone and
-reported. Then it reads the bodies back. Without --yes it stops after the checks and changes nothing.
+reported. Then it reads the bodies back. A task that already has its new picture and box is skipped, so a load that stopped
+part way can be run again. Without --yes it stops after the checks and changes nothing.
 
   python3 widen_lines.py cut --rows rows.jsonl --clips CLIPS --out-dir OUT
   python3 widen_lines.py load --vault NAME --out-dir OUT [--yes]
 """
 import argparse
 import collections
+import contextlib
 import hashlib
+import io
 import json
 import os
 import sys
@@ -69,12 +73,13 @@ class Page:
         self.sums, self.squares = pad(self.small), pad(self.small ** 2)
 
     def find(self, clip):
-        """((x, y), score) of the best place of the array `clip` on the page; score 0 when it doesn't fit."""
+        """((x, y), score, next score) of the best place of the array `clip` on the page, and the best score anywhere else on
+        it; scores are 0 when it doesn't fit."""
         import numpy as np
         h, w = clip.shape
         H, W = self.full.shape
         if h > H or w > W or h < COARSE * 3 or w < COARSE * 3:
-            return (0, 0), 0.0
+            return (0, 0), 0.0, 0.0
         t = shrink(clip, COARSE)
         t = t - t.mean()
         th, tw = t.shape
@@ -83,27 +88,30 @@ class Page:
         window = lambda s: s[th:, tw:] - s[:-th, tw:] - s[th:, :-tw] + s[:-th, :-tw]  # noqa: E731
         var = window(self.squares) - window(self.sums) ** 2 / t.size
         score = num / np.sqrt(np.maximum(var, 1e-3 * t.size) * max(float((t * t).sum()), 1e-9))
-        best, where = 0.0, (0, 0)
+        found = []
         for _ in range(PEAKS):
             r, c = np.unravel_index(int(score.argmax()), score.shape)
+            best, where = 0.0, (0, 0)
             for y in range(max(0, r * COARSE - COARSE), min(H - h, r * COARSE + COARSE) + 1):
                 for x in range(max(0, c * COARSE - COARSE), min(W - w, c * COARSE + COARSE) + 1):
                     s = correlation(self.full[y:y + h, x:x + w], clip)
                     if s > best:
                         best, where = s, (x, y)
-            if best >= MIN_SCORE:
-                break
+            found.append((best, where))
             score[max(0, r - 2):r + 3, max(0, c - 2):c + 3] = -1
-        return where, best
+        best, (x, y) = max(found)
+        apart = [s for s, (u, v) in found if max(abs(u - x), abs(v - y)) >= COARSE * 3]
+        return (x, y), best, max(apart, default=0.0)
 
 
 # ---------------------------------------------------------------- cut
 
-def new_key(row: dict) -> str:
-    """The widened picture's clip key. It is named after the task, since several words can share one line picture."""
+def new_key(row: dict, data: bytes) -> str:
+    """The clip key of the widened picture `data`. It is named after the task, since several words can share one line picture,
+    and after its content, so another cut never overwrites a picture that is already in use."""
     folder = row["line"].rpartition("/")[0]
     stem = row["id"].split("/", 2)[2].replace("~", "_w")
-    return line_clip.context_key(f"{folder}/{stem}.jpg")
+    return line_clip.context_key(f"{folder}/{stem}_{hashlib.sha256(data).hexdigest()[:12]}.jpg")
 
 
 def widen(page: Page, clip_img, row: dict):
@@ -111,9 +119,11 @@ def widen(page: Page, clip_img, row: dict):
     import numpy as np
     if clip_img.size[0] >= MAX_WIDTH:
         return None, "the loaded picture may have been scaled", 0.0
-    (ox, oy), score = page.find(np.asarray(clip_img, dtype=np.float32))
+    (ox, oy), score, other = page.find(np.asarray(clip_img, dtype=np.float32))
     if score < MIN_SCORE:
         return None, "not found on the scan", score
+    if other >= MIN_SCORE:
+        return None, "found in more than one place", score
     cw, ch = clip_img.size
     bx, by, bw, bh = row["box"]
     word = [ox + bx * cw, oy + by * ch, bw * cw, bh * ch]
@@ -131,6 +141,9 @@ def widen(page: Page, clip_img, row: dict):
 def cut(a) -> int:
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
+    for name in ("patches.jsonl", "report.json"):  # a cut that fails must not leave an earlier run's patches to load
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(a.out_dir, name))
     rows = [json.loads(l) for l in rm.read_text(a.rows).splitlines() if l.strip()]
     if len({r["id"] for r in rows}) != len(rows):
         raise rm.Refused("a task is listed twice")
@@ -155,17 +168,25 @@ def cut(a) -> int:
                     left.setdefault(r["id"], {"reason": f"scan can't be read ({type(e).__name__})", "retry": True})
                 continue
             for r in todo:
-                img, box, score = widen(page, Image.open(os.path.join(a.clips, r["line"])).convert("L"), r)
+                try:
+                    old = Image.open(os.path.join(a.clips, r["line"])).convert("L")
+                except OSError as e:
+                    left[r["id"]] = {"reason": f"line picture can't be read ({type(e).__name__})", "retry": False}
+                    continue
+                img, box, score = widen(page, old, r)
                 if img is None:
                     left[r["id"]] = {"reason": box, "score": round(score, 4), "retry": box == "not found on the scan"}
                     continue
                 left[r["id"]] = {"reason": "cut", "retry": False}
-                key = new_key(r)
+                jpeg = io.BytesIO()
+                img.save(jpeg, "JPEG", quality=a.quality)
+                key = new_key(r, jpeg.getvalue())
                 path = os.path.join(a.out_dir, "clips", key)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                img.save(path, quality=a.quality)
+                with open(path, "wb") as f:
+                    f.write(jpeg.getvalue())
                 patches.append({"id": r["id"], "old_line": r["line"], "old_box": r["box"], "line": key, "box": box,
-                                "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(), "score": round(score, 4)})
+                                "sha256": hashlib.sha256(jpeg.getvalue()).hexdigest(), "score": round(score, 4)})
     left = {i: {k: x for k, x in v.items() if k != "retry"} for i, v in left.items() if v["reason"] != "cut"}
     patches.sort(key=lambda p: p["id"])
     os.makedirs(a.out_dir, exist_ok=True)
@@ -187,6 +208,11 @@ def patched(record: dict, patch: dict) -> dict:
     return {k: patch[k] if k in FIELDS else v for k, v in record.items()}
 
 
+def applied(record: dict, patch: dict) -> bool:
+    """True when the record already has the patch's picture and box."""
+    return record.get("line") == patch["line"] and rm.js_numbers(record.get("box")) == rm.js_numbers(patch["box"])
+
+
 def load(a, site) -> int:
     patches = [json.loads(l) for l in rm.read_text(os.path.join(a.out_dir, "patches.jsonl")).splitlines() if l.strip()]
     clips = {}
@@ -202,14 +228,16 @@ def load(a, site) -> int:
     missing = [p["id"] for p in patches if p["id"] not in old]
     if missing:
         raise rm.Refused(f"{len(missing)} tasks are not on the site: " + ", ".join(missing[:5]))
-    new = {p["id"]: rm.js_numbers(patched(old[p["id"]], p)) for p in patches}
-    print(f"{len(new)} tasks match the site's bodies; {len(old) - len(new)} others stay as they are")
+    todo = [p for p in patches if not applied(old[p["id"]], p)]
+    new = {p["id"]: rm.js_numbers(patched(old[p["id"]], p)) for p in todo}
+    print(f"{len(new)} tasks match the site's bodies; {len(patches) - len(todo)} already have their new picture; "
+          f"{len(old) - len(patches)} others stay as they are")
     if not a.yes:
         print("nothing sent (no --yes)")
         return 0
-    for key, data in clips.items():
-        site.put_clip(key, data)
-    print(f"{len(clips)} clips sent")
+    for p in todo:
+        site.put_clip(p["line"], clips[p["line"]])
+    print(f"{len(todo)} clips sent")
     stale, ids = [], list(new)
     for i in range(0, len(ids), rm.CHUNK):
         res = site.post_tasks([json.dumps({**new[t], "if_body": texts[t]}, ensure_ascii=False, separators=(",", ":")) for t in ids[i:i + rm.CHUNK]])

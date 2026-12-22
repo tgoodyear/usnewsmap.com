@@ -114,3 +114,8 @@ def context_key(key: str) -> str:
     """The clip key of a widened line picture: `key` with CONTEXT_SUFFIX before its extension."""
     stem, dot, ext = key.rpartition(".")
     return f"{stem}{CONTEXT_SUFFIX}{dot}{ext}"
+
+
+def is_context_key(key: str) -> bool:
+    """True for a widened line picture's key: its height is not the line's."""
+    return str(key or "").rpartition(".")[0].endswith(CONTEXT_SUFFIX)

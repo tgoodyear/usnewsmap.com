@@ -40,14 +40,15 @@ class Cut(unittest.TestCase):
             box = [(word[0] - crop[0]) / 120, (word[1] - crop[1]) / 50, word[2] / 120, word[3] / 50]
             rows = [{"id": TASK, "line": key, "box": box, "scans": [os.path.join(d, "bad.jp2"), os.path.join(d, "page.png")]},
                     {"id": "cs/s/wide~1", "line": key, "box": [0, 0, 0.2, 1], "scans": []},
-                    {"id": "cs/s/none~1", "line": key, "box": box, "scans": []}]
+                    {"id": "cs/s/none~1", "line": key, "box": box, "scans": []},
+                    {"id": "cs/s/noclip~1", "line": "cs/s/lines/gone.jpg", "box": box, "scans": [os.path.join(d, "page.png")]}]
             with open(os.path.join(d, "rows.jsonl"), "w") as f:
                 f.writelines(json.dumps(r) + "\n" for r in rows)
             out = os.path.join(d, "out")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(wl.main(["cut", "--rows", os.path.join(d, "rows.jsonl"), "--clips", os.path.join(d, "old"), "--out-dir", out]), 0)
             [p] = [json.loads(l) for l in open(os.path.join(out, "patches.jsonl"))]
-            self.assertEqual(p["line"], "cs/s/lines/sn1_1883-04-25_ed-1_seq-6_w7_c.jpg")
+            self.assertEqual(p["line"], f"cs/s/lines/sn1_1883-04-25_ed-1_seq-6_w7_{p['sha256'][:12]}_c.jpg")
             with Image.open(os.path.join(out, "clips", p["line"])) as img:
                 w, h = img.size
             self.assertGreaterEqual(w, 598)  # 20 word heights
@@ -57,7 +58,27 @@ class Cut(unittest.TestCase):
             self.assertAlmostEqual(p["box"][1] * h + y0, 401, delta=2)
             self.assertAlmostEqual(p["box"][2] * w, 90, delta=1)
             left = json.load(open(os.path.join(out, "report.json")))["left_tasks"]
-            self.assertEqual({k: v["reason"] for k, v in left.items()}, {"cs/s/wide~1": "shows enough already", "cs/s/none~1": "no page scan"})
+            self.assertEqual({k: v["reason"] for k, v in left.items()}, {"cs/s/wide~1": "shows enough already", "cs/s/none~1": "no page scan",
+                                                                               "cs/s/noclip~1": "line picture can't be read (FileNotFoundError)"})
+            os.remove(os.path.join(d, "rows.jsonl"))  # a failed cut leaves no patches from the run before
+            with self.assertRaises(FileNotFoundError), contextlib.redirect_stdout(io.StringIO()):
+                wl.main(["cut", "--rows", os.path.join(d, "rows.jsonl"), "--clips", os.path.join(d, "old"), "--out-dir", out])
+            self.assertEqual(sorted(os.listdir(out)), ["clips"])
+
+    def test_the_best_match_wins_and_two_equal_ones_are_left_alone(self):
+        import numpy as np
+        from PIL import Image
+        rng = np.random.default_rng(3)
+        pixels = rng.integers(0, 255, (400, 600)).astype(np.uint8)
+        clip = pixels[250:300, 400:520].copy()
+        near = np.clip(clip + rng.normal(0, 12, clip.shape), 0, 255).astype(np.uint8)
+        pixels[40:90, 40:160] = near  # a close copy, above MIN_SCORE
+        (x, y), best, other = wl.Page(Image.fromarray(pixels)).find(clip.astype(np.float32))
+        self.assertEqual((x, y), (400, 250))
+        self.assertGreater(best, other)
+        self.assertGreaterEqual(other, wl.MIN_SCORE)
+        img, reason, _ = wl.widen(wl.Page(Image.fromarray(pixels)), Image.fromarray(clip), {"box": [0.1, 0.2, 0.8, 0.6]})
+        self.assertEqual((img, reason), (None, "found in more than one place"))
 
     def test_a_picture_from_another_page_is_not_found(self):
         import numpy as np
@@ -131,6 +152,12 @@ class Load(unittest.TestCase):
             with self.assertRaises(rm.Refused):
                 self.run_load(site)
             self.assertEqual((site.clips, site.posts), ({}, 0))
+
+    def test_a_load_that_stopped_part_way_can_be_run_again(self):
+        done = {**self.body, "line": "cs/s/lines/a_c.jpg", "box": [0.4, 0.4, 0.2, 0.2]}
+        site = FakeSite({TASK: dict(done)})
+        self.assertEqual(self.run_load(site), 0)
+        self.assertEqual((site.clips, site.posts, site.bodies), ({}, 0, {TASK: done}))
 
     def test_a_body_changed_meanwhile_is_reported(self):
         self.assertEqual(self.run_load(FakeSite({TASK: dict(self.body)}, stale=(TASK,))), 1)
