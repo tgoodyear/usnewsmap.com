@@ -137,6 +137,15 @@ class SpoolArchive(unittest.TestCase):
         self.assertEqual(self.tree(self.base), before)
         self.assertFalse(self.target.exists())
 
+    def test_a_dry_run_on_an_existing_archive_directory_writes_nothing(self):
+        self.quiet_spool()
+        self.target.mkdir(parents=True)
+        before = self.tree(self.base)
+        code, report = self.archive()
+        self.assertEqual((code, report["applied"]), (0, False))
+        self.assertEqual(self.tree(self.base), before)
+        self.assertFalse((self.target / ".lock").exists())
+
     def test_apply_moves_every_file_and_keeps_its_name_content_and_time(self):
         self.quiet_spool()
         before = self.tree(self.spool)

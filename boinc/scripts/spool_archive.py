@@ -97,8 +97,10 @@ def copy_file(source, path, mtime_ns):
 
 
 def take_lock(target):
-    """An exclusive, non-blocking lock on `<archive-dir>/.lock`. Held while the file is open."""
-    return flock(os.open(target / LOCK, os.O_RDWR | os.O_CREAT, 0o644), target / LOCK)
+    """An exclusive, non-blocking lock on `<archive-dir>/.lock`. Held while the file is open.
+    Only an --apply run creates the file."""
+    return flock(os.open(target / LOCK, os.O_RDONLY), target / LOCK) if (target / LOCK).exists() else \
+        flock(os.open(target / LOCK, os.O_RDWR | os.O_CREAT, 0o644), target / LOCK)
 
 
 def flock(fd, what):
@@ -154,8 +156,9 @@ def archive(args, now):
             "--archive-dir and --spool must not hold one another")
     if args.apply:
         target.mkdir(parents=True, exist_ok=True)
-    elif not target.is_dir():
-        # A dry run writes nothing. With no archive directory there is no intent or receipt to read.
+    elif not (target / LOCK).exists():
+        # A dry run writes nothing. An --apply run makes the lock file before it writes anything
+        # else, so with no lock file there is no intent or receipt to read.
         return plan(args, spool, target, now, None)
     lock = take_lock(target)
     try:
