@@ -186,7 +186,8 @@ impl ClusterWriter {
     }
 }
 
-/// The merge gauges of every node in `nodes`, added up.
+/// The merge gauges of every node in `nodes`, added up. An answer that isn't
+/// a Quickwit node's metrics is an error, not an idle node.
 async fn gauges(http: &reqwest::Client, nodes: &[String]) -> anyhow::Result<Gauges> {
     let mut sum = Gauges::default();
     let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
@@ -195,7 +196,7 @@ async fn gauges(http: &reqwest::Client, nodes: &[String]) -> anyhow::Result<Gaug
     };
     for base in nodes {
         let g = Node { http, base }
-            .gauges()
+            .checked_gauges()
             .await
             .with_context(|| format!("reading the merge gauges of {base}"))?;
         sum.running += g.running;
@@ -587,6 +588,8 @@ mod tests {
         splits: Mutex<Vec<Listing>>,
         /// `/metrics` answers 500 for this many polls.
         failing: AtomicU32,
+        /// Answer metrics with a 200 that isn't Quickwit's.
+        not_quickwit: std::sync::atomic::AtomicBool,
         /// Requests other than the two reads.
         others: AtomicU32,
     }
@@ -607,6 +610,9 @@ mod tests {
             let poll = f.polls.fetch_add(1, Ordering::SeqCst);
             if poll < f.failing.load(Ordering::SeqCst) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
+            }
+            if f.not_quickwit.load(Ordering::SeqCst) {
+                return (StatusCode::OK, "<html>Bad gateway</html>".to_owned());
             }
             (
                 StatusCode::OK,
@@ -833,6 +839,20 @@ mod tests {
         let err = format!("{err:#}");
         assert!(err.contains("the last poll failed"), "{err}");
         assert!(err.contains("merge gauges"), "{err}");
+    }
+
+    /// An error page answered with a 200 isn't an idle node: its split list
+    /// holds still, and the seal still doesn't pass.
+    #[tokio::test]
+    async fn an_answer_that_is_not_quickwits_never_counts_as_idle() {
+        let fake = Arc::new(Fake::default());
+        fake.not_quickwit.store(true, Ordering::SeqCst);
+        *fake.splits.lock().unwrap() = vec![vec![("a", 1000, 1)]];
+        let url = fake_node(Arc::clone(&fake)).await;
+        let c = cluster(&url, &[&url], SplitLimit::Report);
+        let err = seal(&url, &c, 1000, &quick(300)).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("no Quickwit metrics"), "{err}");
     }
 
     /// The exact count holds whatever the split limit is.

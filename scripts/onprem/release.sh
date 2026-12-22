@@ -131,7 +131,10 @@
 # separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
 # USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
 # report) are passed on as set. Unset, nothing changes. The prune step never
-# uses the cluster: it runs its own Quickwit on the index account.
+# uses the cluster: it runs its own Quickwit on the index account. Stop the
+# cluster before publish or restore, and keep it stopped until the copy and
+# any retry are done: a running node can still change DIR/qw. DIR/writer-cluster
+# records the nodes, and both steps refuse while one accepts connections.
 #
 # Settings come from the environment, with prod's defaults: USNM_LAKE
 # (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
@@ -145,7 +148,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,144s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,147s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -346,6 +349,23 @@ fi
 need_writer() {
   [ -n "$CLUSTER" ] || [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
 }
+# The nodes of a cluster that writes DIR/qw, kept for the publish step, which may run without the
+# settings. Added to, not replaced: a finish can be given other nodes than its release.
+record_cluster() {
+  [ -n "$CLUSTER" ] || return 0
+  tr -s ', ' '\n' <<< "$CLUSTER,${USNM_WRITER_CLUSTER_NODES:-}" | sed '/^$/d' >> "$RUN/writer-cluster"
+}
+# Publish copies DIR/qw file by file and compares it on a retry, so no node may still change it.
+# A node counts as running when its port accepts a connection, whatever it answers.
+cluster_stopped() {
+  [ -e "$RUN/writer-cluster" ] || return 0
+  local url connected
+  while read -r url; do
+    connected=$(curl -s --noproxy '*' --connect-timeout 5 --max-time 10 -o /dev/null -w '%{time_connect}' "$url/health/livez" || true)
+    [[ $connected =~ ^0([.,]0*)?$ ]] ||
+      die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until the copy is done, since a running node can change $RUN/qw"
+  done < <(sort -u "$RUN/writer-cluster")
+}
 
 case "$STEP" in
   mirror)
@@ -475,6 +495,7 @@ case "$STEP" in
     need_writer
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
     mkdir -p "$RUN/work" "$RUN/wal" "$RUN/qw"
+    record_cluster
     env "${WRITER_ENV[@]}" USNM_MERGE_TIMEOUT_SECS="$MERGE_TIMEOUT" \
       "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       release "${SETTINGS[@]}"
@@ -484,12 +505,14 @@ case "$STEP" in
     need_writer
     [ -s "$RUN/release.log" ] || die "no $RUN/release.log: the finish checks itself against the run's log"
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
+    record_cluster
     env "${WRITER_ENV[@]}" \
       "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       release-finish --run "$VERSION" --release-log "$RUN/release.log" \
       --merge-timeout-secs "$FINISH_TIMEOUT" "${SETTINGS[@]}"
     ;;
   publish|restore)
+    cluster_stopped
     mode=()
     if [ "$STEP" = restore ]; then
       [ -s "$RUN/reference/index-storage-pending.json" ] ||

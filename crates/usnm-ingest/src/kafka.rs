@@ -63,6 +63,10 @@ const DEFAULT_STALL_SECS: u64 = 900;
 /// How long reading a topic's ends may take ([`Kafka::ends`]): a handful of
 /// requests to brokers that answer.
 const ENDS_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long deleting a topic may take on a writer cluster
+/// ([`Kafka::delete_topic_bounded`]), looking it up included. The broker is
+/// asked to do it within 30 s.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Writer restarts for stalls in one release: each needs progress after the
 /// one before.
 const MAX_RESTARTS: u32 = 3;
@@ -196,6 +200,45 @@ impl Kafka {
         }
         self.delete_topic(index_id).await?;
         Ok(true)
+    }
+
+    /// [`Kafka::delete_topic`], or with `if_exists`
+    /// [`Kafka::delete_topic_if_exists`], within [`DELETE_TIMEOUT`]: the
+    /// client retries a broker that is down with no deadline of its own. A
+    /// finish deletes a topic that is left.
+    pub async fn delete_topic_bounded(
+        &self,
+        index_id: &str,
+        if_exists: bool,
+    ) -> anyhow::Result<()> {
+        self.delete_topic_within(index_id, if_exists, DELETE_TIMEOUT)
+            .await
+    }
+
+    async fn delete_topic_within(
+        &self,
+        index_id: &str,
+        if_exists: bool,
+        limit: Duration,
+    ) -> anyhow::Result<()> {
+        let delete = async {
+            if if_exists {
+                self.delete_topic_if_exists(index_id).await.map(|_| ())
+            } else {
+                self.delete_topic(index_id).await
+            }
+        };
+        match tokio::time::timeout(limit, delete).await {
+            Ok(result) => result,
+            Err(_) => bail!(
+                "deleting Kafka topic {} at {} took over {} s. Every record is in the index and \
+                 its Kafka source is gone: check the brokers, then finish the release \
+                 (release-finish), which deletes the topic if it is still there",
+                Self::topic(index_id),
+                self.bootstrap,
+                limit.as_secs()
+            ),
+        }
     }
 
     /// Each partition's oldest held record and its end in `index_id`'s
@@ -1326,6 +1369,27 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(err.contains("reading the ends of Kafka topic"), "{err}");
         assert!(err.contains(PARTITIONS_VAR), "{err}");
+    }
+
+    /// Nor does deleting the topic, whether or not it is looked up first.
+    #[tokio::test]
+    async fn deleting_a_topic_on_a_cluster_is_bounded() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Kafka {
+            bootstrap: silent.local_addr().unwrap().to_string(),
+            partitions: 2,
+        };
+        for if_exists in [false, true] {
+            let started = Instant::now();
+            let err = k
+                .delete_topic_within("idx", if_exists, Duration::from_millis(300))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(err.contains("deleting Kafka topic"), "{err}");
+            assert!(err.contains("release-finish"), "{err}");
+        }
     }
 
     #[test]

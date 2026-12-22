@@ -7,6 +7,7 @@ and the app the ready step polls is a server on the loopback interface."""
 import http.server
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -165,6 +166,32 @@ class WriterCluster(ReleaseScript):
         self.assertIn("release-finish", args)
         self.assertEqual(args[args.index("--writer-cluster-url") + 1], self.URL)
         self.assertNotIn("--quickwit-bin", args)
+
+    def test_publish_and_restore_wait_until_the_cluster_is_stopped(self):
+        # Two nodes that accept connections and never answer: the ports alone say they run.
+        first, second = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        urls = ["http://127.0.0.1:%d" % s.getsockname()[1] for s in (first, second)]
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=urls[0], USNM_WRITER_CLUSTER_NODES=", ".join(urls),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.stage()
+        os.remove(self.args_file)
+        # The setting isn't there any more: the run directory has the nodes.
+        for running in (first, second):
+            for step in ("publish", "restore"):
+                p = self.release("--step", step, "--dry-run")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn("stop the cluster", p.stderr)
+                self.assertFalse(os.path.exists(self.args_file))
+            running.close()
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("publish-staged", self.ingest_args())
 
 
 class PublishAndRestore(ReleaseScript):

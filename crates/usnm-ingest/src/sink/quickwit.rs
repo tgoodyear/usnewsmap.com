@@ -628,7 +628,10 @@ impl QuickwitSink {
         }
         self.kafka_index = None;
         if let Some(k) = &self.kafka {
-            if self.resumed {
+            if self.cluster.is_some() {
+                // Between two bounded merge waits, so bounded too.
+                k.delete_topic_bounded(id, self.resumed).await?;
+            } else if self.resumed {
                 k.delete_topic_if_exists(id).await?;
             } else {
                 k.delete_topic(id).await?;
@@ -819,12 +822,12 @@ impl IndexSink for QuickwitSink {
                         .reach(&ends, &earliest)
                         .await?;
                 }
-                None if self.resumed => tracing::info!(
-                    index = %id,
-                    "no Kafka topic: the stopped release deleted it, with every record indexed"
-                ),
+                // The source is still there, and a release deletes it
+                // before its topic: these aren't the brokers it reads from.
                 None => bail!(
-                    "the Kafka topic {} is gone before `{id}` was sealed",
+                    "`{id}` still has its Kafka source, but the brokers in USNM_WRITER_KAFKA \
+                     have no topic {}: a release deletes the source first, so check that the \
+                     setting is the one the release ran with. Nothing was deleted",
                     crate::kafka::Kafka::topic(&id)
                 ),
             }
@@ -1911,7 +1914,7 @@ mod tests {
             .route("/api/v1/{id}/ingest", post(ingest))
             .route("/api/v1/{id}/search", get(search).post(search))
             .route("/api/v1/indexes/{id}/splits", get(splits))
-            .route("/metrics", get(|| async { "" }))
+            .route("/metrics", get(|| async { "quickwit_build_info 1\n" }))
             .fallback(other)
             .with_state(cluster.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
