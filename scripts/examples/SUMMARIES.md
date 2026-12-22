@@ -18,8 +18,9 @@ example's query is the one its pages were sampled with.
    of 448 needed a correction. The usual mistake was giving one paper's or one
    speaker's words as what "papers" said; others were a date, place or detail
    the excerpts don't support.
-4. Store them: `python3 scripts/examples/collect_summaries.py --samples DIR
-   --summaries DIR`. It checks lengths, punctuation and queries, not facts.
+4. Store them:
+   `python3 scripts/examples/collect_summaries.py --samples DIR --summaries DIR`.
+   It checks lengths, punctuation and queries, not facts.
 
 ## Rules for a summary
 
