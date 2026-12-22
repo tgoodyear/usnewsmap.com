@@ -124,14 +124,20 @@ class WriterCluster(ReleaseScript):
         super().setUp()
         self.URL = self.node("a", ["a"])
 
-    def node(self, name, members):
-        """The URL of a node `name` that lists `members` as its cluster's."""
+    def node(self, name, members, dead=(), cluster="c"):
+        """The URL of a node `name` that lists `members` and `dead` as its cluster's."""
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 nodes = [{"node_id": n} for n in members]
                 body = json.dumps(
-                    {"self_node_id": name, "ready_nodes": nodes[:1], "live_nodes": nodes[1:]}
+                    {
+                        "cluster_id": cluster,
+                        "self_node_id": name,
+                        "ready_nodes": nodes[:1],
+                        "live_nodes": nodes[1:],
+                        "dead_nodes": [{"node_id": n} for n in dead],
+                    }
                 ).encode()
                 self.send_response(200 if self.path == "/api/v1/cluster" else 404)
                 self.end_headers()
@@ -164,8 +170,10 @@ class WriterCluster(ReleaseScript):
         alias = indexer.replace("127.0.0.1", "localhost")
         # The list is what usnm-ingest polls: the cluster URL doesn't add to it, and one node
         # under two names is one node.
+        other = self.node("metastore", ["metastore"], cluster="other")
         for nodes, missing in (
             ("", "metastore"),
+            ("%s,%s" % (indexer, other), "metastore"),
             (metastore, "indexer"),
             ("%s,%s" % (indexer, alias), "metastore"),
         ):
@@ -174,7 +182,7 @@ class WriterCluster(ReleaseScript):
                 USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES=nodes,
             )
             self.assertEqual(p.returncode, 1, p.stderr)
-            self.assertIn("nodes of the writer cluster: %s." % missing, p.stderr)
+            self.assertIn("nodes of the writer cluster: c/%s." % missing, p.stderr)
             self.assertFalse(os.path.exists(self.args_file))
         p = self.release(
             "--step", "release", "--no-db-holds",
@@ -183,6 +191,22 @@ class WriterCluster(ReleaseScript):
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(os.path.join(self.run_dir, "writer-cluster")) as f:
             self.assertEqual(f.read().split(), sorted([indexer, metastore]))
+
+    def test_a_member_counted_as_dead_must_be_listed(self):
+        url = self.node("a", ["a"], dead=["b"])
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("nodes of the writer cluster: c/b.", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def test_an_unreadable_node_record_is_not_an_empty_one(self):
+        self.stage()
+        os.mkdir(os.path.join(self.run_dir, "writer-cluster"))
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("can't read", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
 
     def test_a_cluster_that_lists_no_nodes_is_refused(self):
         p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node(None, []))
