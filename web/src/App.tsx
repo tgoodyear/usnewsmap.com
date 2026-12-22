@@ -6,6 +6,7 @@ import { indexSummary } from "./lib/indexSummary";
 import { alignCube, prefixSums, relative, windowQuantile, windowValues } from "./engine/cube";
 import { EXAMPLE_ORDER } from "./examples";
 import { Examples } from "./components/Examples";
+import { ExampleSummary } from "./components/ExampleSummary";
 import { BrowseExamples, BrowseExamplesByLanguage } from "./components/BrowseExamples";
 import { reportEdgeSearch } from "./edgeSearches";
 import { bucketIndex, bucketLabel, bucketStart, dayNumber } from "./lib/time";
@@ -818,6 +819,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
                 <ShareButton />
               </div>
 
+              <ExampleSummary />
               {mix && <p className="mix">{mix}</p>}
               {statesActive && data.total.places > data.places.id.length && (
                 <p className="notice" role="note">
