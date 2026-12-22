@@ -96,10 +96,11 @@ pub struct ClusterWriter {
 
 /// `value` as a node's REST URL (`http://indexer-1:7280`), without a
 /// trailing slash. No path, query or credentials: requests add their own
-/// paths, and the URL is logged.
+/// paths, and the URL is logged. A refused value may hold a password, so the
+/// error names the setting only.
 fn rest_url(var: &str, value: &str) -> anyhow::Result<String> {
     let value = value.trim();
-    let bad = || format!("{var} must be http://host:port, not `{value}`");
+    let bad = || format!("{var} must be http://host:port, with no path, query or credentials");
     let url = reqwest::Url::parse(value).with_context(bad)?;
     let plain = matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some_and(|h| !h.is_empty())

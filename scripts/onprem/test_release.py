@@ -124,9 +124,12 @@ class WriterCluster(ReleaseScript):
         super().setUp()
         self.URL = self.node("a", ["a"])
 
-    def node(self, name, members, dead=(), cluster="c", metastore=None):
+    def node(self, name, members, dead=(), cluster="c", metastore=None, services=None):
         """The URL of a node `name` that lists `members` and `dead` as its cluster's, and has
-        `metastore` (default: the run's, with an option Quickwit takes) as its metastore."""
+        `metastore` (default: the run's, with an option Quickwit takes) as its metastore.
+        It runs `services` (default: the metastore on the first member by name, else the indexer)."""
+        if services is None:
+            services = ["metastore", "indexer"] if name == min(members, default=None) else ["indexer"]
         if metastore is None:
             metastore = "file://%s/qw#polling_interval=30s" % self.run_dir
 
@@ -143,7 +146,9 @@ class WriterCluster(ReleaseScript):
                     }
                 ).encode()
                 if self.path == "/api/v1/config":
-                    body = json.dumps({"metastore_uri": metastore}).encode()
+                    body = json.dumps(
+                        {"node_id": name, "metastore_uri": metastore, "enabled_services": services}
+                    ).encode()
                 known = self.path in ("/api/v1/cluster", "/api/v1/config")
                 self.send_response(200 if known else 404)
                 self.end_headers()
@@ -238,7 +243,7 @@ class WriterCluster(ReleaseScript):
         for metastore in ("file:///data/other-run/qw", "file://%s/qw2" % self.run_dir):
             b = self.node("b", members, metastore=metastore)
             self.refused(
-                "node %s has %s as its metastore" % (b, metastore),
+                "node %s has another metastore than file://" % b,
                 USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
             )
         b = self.node("b", members)
@@ -251,6 +256,39 @@ class WriterCluster(ReleaseScript):
 
     def test_a_node_that_does_not_say_its_metastore_is_refused(self):
         self.refused("did not say what its metastore is", USNM_WRITER_CLUSTER_URL=self.node("a", ["a"], metastore=7))
+
+    def test_a_cluster_runs_one_metastore(self):
+        members = ["a", "b"]
+        for of_a, of_b, said in (
+            (["metastore"], ["indexer", "metastore"], "not a b"),
+            (["searcher"], ["indexer"], "not none"),
+        ):
+            a, b = self.node("a", members, services=of_a), self.node("b", members, services=of_b)
+            self.refused(
+                "exactly one node of the writer cluster may run the metastore service, " + said,
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+        # One node listed under two addresses is one metastore.
+        a = self.node("a", ["a"])
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a,
+            USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, a.replace("127.0.0.1", "localhost")),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_node_that_does_not_say_its_services_is_refused(self):
+        self.refused(
+            "did not say which services it runs",
+            USNM_WRITER_CLUSTER_URL=self.node("a", ["a"], services="metastore"),
+        )
+
+    def test_a_refused_url_or_metastore_is_not_printed(self):
+        a = self.node("a", ["a"], metastore="postgresql://user:hunter2@db/qw")
+        for url in ("http://user:hunter2@" + self.URL.removeprefix("http://"), a):
+            p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertNotIn("hunter2", p.stdout + p.stderr)
 
     def test_a_url_usnm_ingest_would_refuse_is_not_recorded(self):
         bare = self.URL.removeprefix("http://")

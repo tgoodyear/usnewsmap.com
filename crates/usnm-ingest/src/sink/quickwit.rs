@@ -619,14 +619,33 @@ impl QuickwitSink {
     }
 
     /// Delete `id`'s Kafka source and its topic, once the index holds every
-    /// record. A stopped release's may be gone already (`attach`).
+    /// record. A stopped release's may be gone already (`attach`): its topic
+    /// is then deleted only if that release noted these brokers, since
+    /// another Kafka cluster can hold a topic of the same name.
     async fn delete_kafka(&mut self, id: &str) -> anyhow::Result<()> {
-        if self.resumed {
-            self.delete_source_if_exists(id, "kafka").await?;
-        } else {
+        let left = !self.resumed || checkpoint_to_wait_for(&self.node().sources(id).await?);
+        let known = match (&self.kafka, &self.stats.work_dir) {
+            (Some(k), Some(dir)) if left => {
+                k.record_topic(dir, id)?;
+                true
+            }
+            (Some(k), Some(dir)) => k.recorded_topic(dir, id),
+            _ => left,
+        };
+        if left {
             self.delete_source(id, "kafka").await?;
         }
         self.kafka_index = None;
+        if !known {
+            tracing::warn!(
+                index = id,
+                topic = crate::kafka::Kafka::topic(id),
+                "the Kafka source is gone, and this work directory has no note that it read from \
+                 the brokers in USNM_WRITER_KAFKA: leaving its topic. Every record is in the \
+                 index, so delete the topic by hand if it is still there"
+            );
+            return Ok(());
+        }
         if let Some(k) = &self.kafka {
             if self.cluster.is_some() {
                 // Between two bounded merge waits, so bounded too.
@@ -638,22 +657,6 @@ impl QuickwitSink {
             }
         }
         Ok(())
-    }
-
-    /// [`QuickwitSink::delete_source`], for a source that may be gone.
-    async fn delete_source_if_exists(&self, index_id: &str, source_id: &str) -> anyhow::Result<()> {
-        if self
-            .node()
-            .sources(index_id)
-            .await?
-            .iter()
-            .any(|s| s == source_id)
-        {
-            self.delete_source(index_id, source_id).await
-        } else {
-            tracing::info!(index = index_id, source = source_id, "no source to delete");
-            Ok(())
-        }
     }
 
     async fn count(&self, id: &str) -> anyhow::Result<u64> {
@@ -993,7 +996,8 @@ impl IndexSink for QuickwitSink {
             );
             merges::explained(events, node.mark_for_deletion(index_id, &staged).await).await?;
         }
-        let sources = merges::explained(events, node.sources(index_id).await).await?;
+        let configs = merges::explained(events, node.source_configs(index_id).await).await?;
+        let sources = merges::source_ids(&configs);
         // Only a partitioned base sends through Kafka (`create`).
         let kafka = self.kafka.is_some() && layout.decades == Decades::Partitioned;
         if sources.iter().any(|s| s == "kafka") && !kafka {
@@ -1004,6 +1008,13 @@ impl IndexSink for QuickwitSink {
         }
         if kafka {
             self.ingest.check_kafka(true)?;
+            // Before anything is waited for or deleted.
+            if let (Some(k), Some(source)) = (
+                &self.kafka,
+                configs.iter().find(|s| s["source_id"] == "kafka"),
+            ) {
+                k.check_source(index_id, source)?;
+            }
             self.kafka_index = Some(index_id.to_owned());
         }
         self.index = Some(index_id.to_owned());
@@ -1943,5 +1954,111 @@ mod tests {
         s.buf = TWO.to_vec();
         s.finish(2).await.unwrap();
         assert_eq!(cluster.lock().unwrap().others, Vec::<String>::new());
+    }
+
+    /// A writer cluster's node whose index has `source` as its Kafka source,
+    /// or none, with the sink of a finish that took the index up, and the
+    /// changes the node was asked for.
+    async fn resumed_on_kafka(
+        source: Option<Value>,
+        dir: &std::path::Path,
+    ) -> (QuickwitSink, Arc<Mutex<Vec<String>>>) {
+        use axum::routing::{delete, get};
+        let changes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&changes);
+        let metadata = serde_json::json!({
+            "index_config": {"index_id": "i", "indexing_settings": {"merge_policy": {"merge_factor": 10}}},
+            "sources": source.into_iter().collect::<Vec<_>>(),
+        });
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/indexes/{id}",
+                get(move || async move { axum::Json(metadata) }),
+            )
+            .route(
+                "/api/v1/indexes/{id}/sources/{source}",
+                delete(move |req: axum::extract::Request| async move {
+                    seen.lock().unwrap().push(req.uri().to_string());
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = merges::ClusterWriter {
+            url: url.clone(),
+            nodes: vec![url.clone()],
+            quiet: Duration::from_millis(30),
+            limit: merges::SplitLimit::Policy,
+        };
+        let mut s = QuickwitSink::new(&url, "file:///tmp/x")
+            .unwrap()
+            .cluster(writer, dir)
+            .ingest(IngestApi::V1);
+        s.kafka = Some(crate::kafka::Kafka {
+            // Nothing listens there: deleting a topic can't succeed.
+            bootstrap: "127.0.0.1:1".into(),
+            partitions: 2,
+        });
+        s.resumed = true;
+        s.kafka_index = Some("i".into());
+        (s, changes)
+    }
+
+    fn kafka_source(brokers: &str) -> Value {
+        serde_json::json!({
+            "source_id": "kafka", "num_pipelines": 2, "source_type": "kafka",
+            "params": {"topic": "usnm-i", "client_params": {"bootstrap.servers": brokers}},
+        })
+    }
+
+    /// Another Kafka cluster can hold a topic of the same name: with the
+    /// source gone and no note of these brokers, a finish leaves the topic.
+    #[tokio::test]
+    async fn a_topic_with_no_note_of_its_brokers_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, changes) = resumed_on_kafka(None, dir.path()).await;
+        s.delete_kafka("i").await.unwrap();
+        assert_eq!(*changes.lock().unwrap(), Vec::<String>::new());
+        // With the note, it goes to the brokers, which don't answer here.
+        s.kafka
+            .as_ref()
+            .unwrap()
+            .record_topic(dir.path(), "i")
+            .unwrap();
+        let tried = tokio::time::timeout(Duration::from_millis(500), s.delete_kafka("i")).await;
+        assert!(!matches!(tried, Ok(Ok(()))));
+    }
+
+    /// The brokers are noted before the source goes, for the finish after a
+    /// topic that couldn't be deleted.
+    #[tokio::test]
+    async fn a_deleted_source_leaves_a_note_of_its_brokers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, changes) =
+            resumed_on_kafka(Some(kafka_source("127.0.0.1:1")), dir.path()).await;
+        let tried = tokio::time::timeout(Duration::from_secs(2), s.delete_kafka("i")).await;
+        assert!(!matches!(tried, Ok(Ok(()))));
+        assert_eq!(
+            *changes.lock().unwrap(),
+            ["/api/v1/indexes/i/sources/kafka"]
+        );
+        assert!(s.kafka.as_ref().unwrap().recorded_topic(dir.path(), "i"));
+    }
+
+    /// A finish set to other brokers than the source reads from is refused
+    /// as it takes the index up, with nothing deleted.
+    #[tokio::test]
+    async fn a_source_on_other_brokers_is_not_taken_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = MainLayout {
+            decades: Decades::Partitioned,
+            ..MainLayout::default()
+        };
+        let (mut s, changes) = resumed_on_kafka(Some(kafka_source("other:9092")), dir.path()).await;
+        let err = s.attach("i", layout).await.unwrap_err().to_string();
+        assert!(err.contains("other brokers"), "{err}");
+        assert_eq!(*changes.lock().unwrap(), Vec::<String>::new());
+        let (mut s, _) = resumed_on_kafka(Some(kafka_source("127.0.0.1:1")), dir.path()).await;
+        s.attach("i", layout).await.unwrap();
     }
 }

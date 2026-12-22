@@ -27,7 +27,8 @@
 //! `USNM_WRITER_KAFKA_STALL_SECS` how long its checkpoint may stand still
 //! with records waiting (default 900).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use rskafka::client::partition::{Compression, OffsetAt, PartitionClient, Unknown
 use rskafka::client::{Client, ClientBuilder};
 use rskafka::record::Record;
 use rskafka::BackoffConfig;
+use serde_json::Value;
 
 use crate::merges::Restart;
 use crate::sink::SinkStats;
@@ -272,15 +274,11 @@ impl Kafka {
     async fn ends_unbounded(&self, index_id: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
         let topic = Self::topic(index_id);
         let client = self.client().await?;
-        let exists = client
-            .list_topics()
-            .await
-            .context("listing Kafka topics")?
-            .iter()
-            .any(|t| t.name == topic);
-        if !exists {
+        let topics = client.list_topics().await.context("listing Kafka topics")?;
+        let Some(held) = topics.iter().find(|t| t.name == topic) else {
             return Ok(None);
-        }
+        };
+        self.check_partitions(&topic, &held.partitions)?;
         let (mut earliest, mut ends) = (Vec::new(), Vec::new());
         for p in 0..self.partitions {
             let pc = client
@@ -299,6 +297,69 @@ impl Kafka {
             }
         }
         Ok(Some((earliest, ends)))
+    }
+
+    /// Refuse a topic whose partitions, as the brokers list them, aren't the
+    /// ones this setting reads: records in the others would go unchecked,
+    /// and be deleted with the topic.
+    fn check_partitions(&self, topic: &str, held: &BTreeSet<i32>) -> anyhow::Result<()> {
+        if !held.iter().copied().eq(0..self.partitions) {
+            bail!(
+                "Kafka topic {topic} has {} partitions, but {PARTITIONS_VAR} is {}: set it as the \
+                 release had it. Nothing was deleted",
+                held.len(),
+                self.partitions
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse a Kafka `source` of `index_id` (as the index's metadata has
+    /// it) that these settings didn't make: a finish would wait for, and
+    /// delete, another topic than the one the source reads.
+    pub fn check_source(&self, index_id: &str, source: &Value) -> anyhow::Result<()> {
+        let params = &source["params"];
+        let topic = Self::topic(index_id);
+        if params["topic"].as_str() != Some(topic.as_str()) {
+            bail!(
+                "the Kafka source of `{index_id}` doesn't read topic {topic}. The source and its topic are untouched"
+            );
+        }
+        if params["client_params"]["bootstrap.servers"].as_str() != Some(self.bootstrap.as_str()) {
+            bail!(
+                "the Kafka source of `{index_id}` reads from other brokers than {VAR} names: set \
+                 it as the release had it. The source and its topic are untouched"
+            );
+        }
+        if source["num_pipelines"].as_i64() != Some(i64::from(self.partitions)) {
+            bail!(
+                "the Kafka source of `{index_id}` has {} pipelines, one for each partition, but \
+                 {PARTITIONS_VAR} is {}: set it as the release had it. The source and its topic are untouched",
+                source["num_pipelines"],
+                self.partitions
+            );
+        }
+        Ok(())
+    }
+
+    /// Note in `dir` that `index_id`'s source, which is about to be deleted,
+    /// read its topic from these brokers: afterwards nothing in the index
+    /// says so, and a finish may still have the topic to delete.
+    pub fn record_topic(&self, dir: &Path, index_id: &str) -> anyhow::Result<()> {
+        let path = Self::topic_record(dir, index_id);
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&path, &self.bootstrap))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Whether [`Kafka::record_topic`] noted these brokers for `index_id`.
+    pub fn recorded_topic(&self, dir: &Path, index_id: &str) -> bool {
+        std::fs::read_to_string(Self::topic_record(dir, index_id))
+            .is_ok_and(|brokers| brokers == self.bootstrap)
+    }
+
+    fn topic_record(dir: &Path, index_id: &str) -> PathBuf {
+        dir.join(format!("{}.kafka-brokers", Self::topic(index_id)))
     }
 
     /// The index's Kafka source, as Quickwit takes it: one pipeline per
@@ -1369,6 +1430,62 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         assert!(err.contains("reading the ends of Kafka topic"), "{err}");
         assert!(err.contains(PARTITIONS_VAR), "{err}");
+    }
+
+    #[test]
+    fn a_topic_with_other_partitions_is_refused() {
+        let k = Kafka {
+            bootstrap: "kafka-1:9092".into(),
+            partitions: 4,
+        };
+        k.check_partitions("t", &(0..4).collect()).unwrap();
+        for held in [0..8, 0..3, 1..5, 0..0] {
+            let err = k
+                .check_partitions("t", &held.clone().collect())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(PARTITIONS_VAR), "{held:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_source_other_settings_made_is_refused() {
+        let k = Kafka {
+            bootstrap: "kafka-1:9092".into(),
+            partitions: 4,
+        };
+        let source = |topic: &str, brokers: &str, pipelines: i32| {
+            serde_json::json!({
+                "source_id": "kafka", "num_pipelines": pipelines, "source_type": "kafka",
+                "params": {"topic": topic, "client_params": {"bootstrap.servers": brokers}},
+            })
+        };
+        k.check_source("i", &source("usnm-i", "kafka-1:9092", 4))
+            .unwrap();
+        for (bad, says) in [
+            (source("usnm-j", "kafka-1:9092", 4), "topic usnm-i"),
+            (source("usnm-i", "kafka-2:9092", 4), VAR),
+            (source("usnm-i", "kafka-1:9092", 8), PARTITIONS_VAR),
+            (serde_json::json!({"source_id": "kafka"}), "topic usnm-i"),
+        ] {
+            let err = k.check_source("i", &bad).unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_topic_is_known_by_its_brokers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let at = |bootstrap: &str| Kafka {
+            bootstrap: bootstrap.into(),
+            partitions: 4,
+        };
+        assert!(!at("kafka-1:9092").recorded_topic(&work, "i"));
+        at("kafka-1:9092").record_topic(&work, "i").unwrap();
+        assert!(at("kafka-1:9092").recorded_topic(&work, "i"));
+        assert!(!at("kafka-2:9092").recorded_topic(&work, "i"));
+        assert!(!at("kafka-1:9092").recorded_topic(&work, "j"));
     }
 
     /// Nor does deleting the topic, whether or not it is looked up first.

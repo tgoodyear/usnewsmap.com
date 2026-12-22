@@ -51,7 +51,7 @@ use crate::state::MergeProgress;
 pub use cluster::{seal_cluster, settle_cluster, ClusterWriter, SplitLimit};
 pub use events::{explained, FinalMerges, NodeEvents, EXIT_GRACE};
 pub use layout::{IndexLayout, Split};
-pub use node::{merge_gauges, Node};
+pub use node::{merge_gauges, source_ids, Node};
 pub use watch::{Burn, Burndown, MergeWatch};
 
 use events::excerpt;

@@ -77,6 +77,14 @@ pub struct Node<'a> {
     pub base: &'a str,
 }
 
+/// The ids of `sources` ([`Node::source_configs`]).
+pub fn source_ids(sources: &[Value]) -> Vec<String> {
+    sources
+        .iter()
+        .filter_map(|s| s["source_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 impl Node<'_> {
     /// Every published split of `index_id`, sorted by id.
     pub async fn splits(&self, index_id: &str) -> anyhow::Result<Vec<Split>> {
@@ -227,6 +235,12 @@ impl Node<'_> {
 
     /// The ids of `index_id`'s sources (`_ingest-api-source`, `kafka`, …).
     pub async fn sources(&self, index_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(source_ids(&self.source_configs(index_id).await?))
+    }
+
+    /// `index_id`'s sources, as Quickwit keeps them: each with its
+    /// `source_id`, `num_pipelines` and `params`.
+    pub async fn source_configs(&self, index_id: &str) -> anyhow::Result<Vec<Value>> {
         let v: Value = self
             .http
             .get(format!("{}/api/v1/indexes/{index_id}", self.base))
@@ -236,12 +250,7 @@ impl Node<'_> {
             .with_context(|| format!("reading the metadata of `{index_id}`"))?
             .json()
             .await?;
-        Ok(v["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["source_id"].as_str().map(str::to_owned))
-            .collect())
+        Ok(v["sources"].as_array().cloned().unwrap_or_default())
     }
 
     /// `index_id`'s staged splits created before `before` (seconds since

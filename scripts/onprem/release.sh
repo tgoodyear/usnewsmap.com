@@ -369,14 +369,15 @@ cluster_ids() {
 # metastore: an index created on another run's metastore builds to the end, and publish can't find it.
 record_cluster() {
   [ -n "$CLUSTER" ] || return 0
-  local url listed node id seen ids="" members="" missing recorded metastore
+  local url listed node id seen ids="" members="" missing recorded config metastore writers=""
   local -A views=()
   listed=$(tr -s ', ' '\n' <<< "${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
   url=$(sed 's,/*$,,' <<< "$CLUSTER")
   [ -n "$listed" ] || listed=$url
-  # Before any is recorded: publish and restore couldn't read a bad one back.
+  # Before any is recorded: publish and restore couldn't read a bad one back. A bad one may hold a
+  # password, so it isn't printed.
   while read -r node; do
-    node_url "$node" || die "the writer cluster's nodes must be http://host:port, not '$node'"
+    node_url "$node" || die "USNM_WRITER_CLUSTER_URL and each of USNM_WRITER_CLUSTER_NODES must be http://host:port, with no path or credentials"
   done <<< "$url"$'\n'"$listed"
   # Every node's view counts: one can know a member that another doesn't yet.
   while read -r node; do
@@ -401,13 +402,25 @@ record_cluster() {
       die "the writer cluster's node $node doesn't see these listed nodes: $(paste -s -d ' ' <<< "$missing"). Nodes that haven't joined one cluster (peer_seeds) can't write $RUN/qw together"
   done
   while read -r node; do
-    metastore=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$node/api/v1/config" |
-      jq -er '.metastore_uri | strings | sub("#.*$"; "") | sub("/+$"; "")') ||
+    config=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$node/api/v1/config") &&
+      metastore=$(jq -er '.metastore_uri | strings | sub("#.*$"; "") | sub("/+$"; "")' <<< "$config") ||
       die "the writer cluster's node $node did not say what its metastore is (/api/v1/config)"
     # A run directory given with a slash at its end is the same one.
+    # Not printed: a metastore's address can hold a password.
     [ "$(tr -s / <<< "$metastore")" = "$(tr -s / <<< "file://$RUN/qw")" ] ||
-      die "the writer cluster's node $node has $metastore as its metastore, not file://$RUN/qw: set the cluster up for this run directory first"
+      die "the writer cluster's node $node has another metastore than file://$RUN/qw: set the cluster up for this run directory first"
+    # The node's name if it runs the metastore, or nothing.
+    id=$(jq -er 'if (.enabled_services | type) == "array" and (.node_id | type) == "string"
+        then (if any(.enabled_services[]; . == "metastore") then .node_id else "" end)
+        else error("no services") end' <<< "$config") ||
+      die "the writer cluster's node $node did not say which services it runs (/api/v1/config)"
+    writers+=$id$'\n'
   done <<< "$listed"
+  # A file-backed metastore has one writer: two services on the same files lose each other's changes.
+  # Counted by name, since one node can be listed under two addresses.
+  writers=$(sed '/^$/d' <<< "$writers" | sort -u)
+  [ "$(grep -c . <<< "$writers")" -eq 1 ] ||
+    die "exactly one node of the writer cluster may run the metastore service, not $(paste -s -d ' ' <<< "${writers:-none}")"
   # A node an earlier step recorded is one of these, or stopped: two clusters never share DIR/qw.
   recorded=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
   while read -r node; do
