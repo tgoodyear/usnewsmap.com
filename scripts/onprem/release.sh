@@ -429,6 +429,9 @@ record_cluster() {
     node_stopped "$node"
   done <<< "$recorded"
   printf '%s\n' "$url" "$listed" | sort -u >> "$RUN/writer-cluster"
+  # usnm-ingest takes commas only, and polls the nodes checked here.
+  export USNM_WRITER_CLUSTER_NODES
+  USNM_WRITER_CLUSTER_NODES=$(paste -s -d , <<< "$listed")
 }
 # The recorded nodes, one a line; none without a record.
 recorded_nodes() {

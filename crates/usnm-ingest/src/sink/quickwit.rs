@@ -444,6 +444,21 @@ impl LineSender {
     }
 }
 
+/// The settings every sink's client has.
+fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().timeout(Duration::from_secs(300))
+}
+
+/// The error of a finish whose index still has a Kafka source, on brokers
+/// that don't have its topic.
+fn no_topic(index_id: &str, topic: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "`{index_id}` still has its Kafka source, but the brokers in USNM_WRITER_KAFKA have no \
+         topic {topic}: a release deletes the source first, so check that the setting is the one \
+         the release ran with. Nothing was deleted"
+    )
+}
+
 impl QuickwitSink {
     /// Search `index_id` with `body`; the answer, or why there is none.
     async fn search(&self, index_id: &str, body: &Value) -> anyhow::Result<Value> {
@@ -470,9 +485,7 @@ impl QuickwitSink {
         Ok(Self {
             base: base_url.trim_end_matches('/').to_owned(),
             index_root: index_root.trim_end_matches('/').to_owned(),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(300))
-                .build()?,
+            http: http_client().build()?,
             index: None,
             buf: Vec::new(),
             retry_initial: Duration::from_millis(500),
@@ -495,14 +508,24 @@ impl QuickwitSink {
     /// Write through `cluster`, a Quickwit cluster this release doesn't run
     /// (its URL is this sink's): nothing starts or restarts a node, and
     /// `finish` waits for the cluster instead. `work_dir` is this release's
-    /// own (its spill files), whose free disk progress reports.
-    pub fn cluster(mut self, cluster: merges::ClusterWriter, work_dir: &std::path::Path) -> Self {
+    /// own (its spill files), whose free disk progress reports. Requests go
+    /// to the nodes themselves: through no proxy the environment names, and
+    /// to no other address a node redirects to.
+    pub fn cluster(
+        mut self,
+        cluster: merges::ClusterWriter,
+        work_dir: &std::path::Path,
+    ) -> anyhow::Result<Self> {
+        self.http = http_client()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         self.stats = Arc::new(SinkStats {
             work_dir: Some(work_dir.to_owned()),
             ..SinkStats::default()
         });
         self.cluster = Some(cluster);
-        self
+        Ok(self)
     }
 
     /// Report the free disk of `node`'s work directory and its memory in
@@ -864,11 +887,7 @@ impl IndexSink for QuickwitSink {
                 }
                 // The source is still there, and a release deletes it
                 // before its topic: these aren't the brokers it reads from.
-                None => bail!(
-                    "`{id}` still has its Kafka source, but the brokers in USNM_WRITER_KAFKA \
-                     have no topic {topic}: a release deletes the source first, so check that \
-                     the setting is the one the release ran with. Nothing was deleted"
-                ),
+                None => return Err(no_topic(&id, topic)),
             }
         }
         // Kafka's backlog can take a while to index, and its pipelines' last
@@ -1030,6 +1049,11 @@ impl IndexSink for QuickwitSink {
                     .and_then(|s| s.iter().find(|s| s["source_id"] == "kafka"));
                 if let Some(source) = source {
                     k.check_source(index_id, &kafka_index.topic, source)?;
+                    // `finish` reads the ends again for its wait: the source
+                    // is still catching up until then.
+                    if self.cluster.is_some() && k.ends(&kafka_index.topic).await?.is_none() {
+                        return Err(no_topic(index_id, &kafka_index.topic));
+                    }
                 }
                 Some(kafka_index)
             }
@@ -1988,6 +2012,7 @@ mod tests {
         let mut s = QuickwitSink::new(&url, "file:///tmp/x")
             .unwrap()
             .cluster(writer, dir.path())
+            .unwrap()
             .ingest(IngestApi::V1)
             .merges(MergeWait {
                 poll: Duration::from_millis(10),
@@ -2052,6 +2077,7 @@ mod tests {
         let mut s = QuickwitSink::new(&url, "file:///tmp/x")
             .unwrap()
             .cluster(writer, dir)
+            .unwrap()
             .ingest(IngestApi::V1);
         s.kafka = Some(crate::kafka::Kafka {
             // Nothing listens there: deleting a topic can't succeed.
@@ -2159,13 +2185,55 @@ mod tests {
             assert_eq!(*changes.lock().unwrap(), Vec::<String>::new());
 
             let (mut s, changes) = sink("127.0.0.1:1").await;
+            if !own_writer {
+                // On a cluster the topic is looked up first too, and these
+                // brokers don't answer.
+                let tried =
+                    tokio::time::timeout(Duration::from_secs(1), s.attach("i", partitioned()))
+                        .await;
+                assert!(!matches!(tried, Ok(Ok(()))));
+                assert_eq!(*changes.lock().unwrap(), Vec::<String>::new());
+                continue;
+            }
             s.attach("i", partitioned()).await.unwrap();
             assert_eq!(s.kafka_index, Some(kafka_index()));
-            let mut expected = vec!["PUT /api/v1/indexes/i"];
-            if own_writer {
-                expected.push("PUT /api/v1/indexes/i/splits/mark-for-deletion");
-            }
-            assert_eq!(*changes.lock().unwrap(), expected);
+            assert_eq!(
+                *changes.lock().unwrap(),
+                [
+                    "PUT /api/v1/indexes/i",
+                    "PUT /api/v1/indexes/i/splits/mark-for-deletion"
+                ]
+            );
         }
+    }
+
+    /// A finish on a cluster whose source is gone has no topic to look up,
+    /// and leaves the staged splits.
+    #[tokio::test]
+    async fn a_cluster_finish_with_no_source_is_taken_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, changes) = resumed_on_kafka(None, dir.path()).await;
+        s.attach("i", partitioned()).await.unwrap();
+        assert_eq!(s.kafka_index, Some(kafka_index()));
+        assert_eq!(*changes.lock().unwrap(), ["PUT /api/v1/indexes/i"]);
+    }
+
+    /// A writer cluster's node that redirects is an error, not a way to
+    /// another address.
+    #[tokio::test]
+    async fn a_cluster_request_follows_no_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, changes) = resumed_on_kafka(None, dir.path()).await;
+        let to = format!("{}/elsewhere", s.base);
+        let app = axum::Router::new().fallback(move || {
+            let to = to.clone();
+            async move { axum::response::Redirect::temporary(&to) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let resp = s.http.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), 307);
+        assert_eq!(*changes.lock().unwrap(), Vec::<String>::new());
     }
 }

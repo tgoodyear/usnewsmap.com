@@ -465,7 +465,7 @@ fn cluster_sink(
     cluster.log();
     tracing::info!(api = ingest.name(), "writer ingest api");
     Ok(QuickwitSink::new(&cluster.url, root(t)?)?
-        .cluster(cluster, &dir)
+        .cluster(cluster, &dir)?
         .merges(wait)
         .ingest(ingest)
         .kafka(kafka))

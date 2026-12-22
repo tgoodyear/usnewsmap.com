@@ -211,6 +211,22 @@ class WriterCluster(ReleaseScript):
         with open(os.path.join(self.run_dir, "writer-cluster")) as f:
             self.assertEqual(f.read().split(), sorted([indexer, metastore]))
 
+    def test_nodes_separated_by_spaces_reach_the_ingest_with_commas(self):
+        a, b = self.node("a", ["a", "b"]), self.node("b", ["a", "b"])
+        with open(self.ingest, "a") as f:
+            f.write('\nprintf %s "$USNM_WRITER_CLUSTER_NODES" > "$STUB_ARGS.nodes"\n')
+        os.makedirs(self.run_dir)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("{}\n")
+        for step in (["release"], ["finish", "--index-version", VERSION]):
+            p = self.release(
+                "--step", *step, "--no-db-holds",
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s  %s/" % (a, b),
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(self.args_file + ".nodes") as f:
+                self.assertEqual(sorted(f.read().split(",")), sorted([a, b]))
+
     def test_a_member_only_one_node_knows_must_be_listed(self):
         a, b = self.node("a", ["a", "b"]), self.node("b", ["b", "a", "late"])
         p = self.release(

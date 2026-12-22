@@ -30,15 +30,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+use tokio::time::Instant;
 
 use crate::state::MergeProgress;
 
 use super::layout::check;
 use super::node::Gauges;
 use super::watch::{immature, log_wait};
-use super::{
-    max_partitioned_splits, Burndown, IndexLayout, MergeWait, Node, Settle, Split, LOG_EVERY,
-};
+use super::{max_partitioned_splits, Burndown, IndexLayout, MergeWait, Node, Split, LOG_EVERY};
 
 /// The cluster's REST URL; set, it turns the mode on.
 pub const URL_VAR: &str = "USNM_WRITER_CLUSTER_URL";
@@ -256,6 +255,8 @@ pub async fn settle_cluster(
     // line, and the run must still be one a finish can take up.
     log_entered(index_id, cluster);
     let settling = settled(node, cluster, index_id, wait, work_dir);
+    // One interval more than the wait, so that a poll under way at its end can
+    // still say what it saw; `settled` lets no answer that late settle.
     match tokio::time::timeout(wait.timeout + wait.poll, settling).await {
         Ok(result) => result,
         Err(_) => bail!(
@@ -278,17 +279,49 @@ fn log_entered(index_id: &str, cluster: &ClusterWriter) {
     );
 }
 
-/// One poll of the quiet wait; `true` once settled. A poll that sees a
-/// merge running or queued starts the wait over, split list included, so
-/// the quiet period begins at a poll that saw none: the first of those only
-/// records the splits, and each one after it that lists the same splits
-/// counts one poll interval.
-fn observe(settle: &mut Settle, needed: u32, idle: bool, split_ids: &[String]) -> bool {
-    if !idle {
-        *settle = Settle::new(needed);
-        return false;
+/// The quiet period, measured by the clock: it starts when a poll that saw
+/// no merge was answered, and is over at a poll asked at least the period
+/// later, if every poll between saw no merge and the same splits.
+struct Quiet {
+    period: Duration,
+    /// When the first idle poll was answered, and the splits it listed.
+    since: Option<(Instant, Vec<String>)>,
+}
+
+impl Quiet {
+    fn new(period: Duration) -> Self {
+        Self {
+            period,
+            since: None,
+        }
     }
-    settle.observe(true, split_ids)
+
+    /// Record a poll that was sent at `asked` and answered at `answered`;
+    /// `true` once settled. One that sees a merge running or queued starts
+    /// the wait over, split list included.
+    fn observe(&mut self, idle: bool, ids: Vec<String>, asked: Instant, answered: Instant) -> bool {
+        if !idle {
+            self.since = None;
+            return false;
+        }
+        match &self.since {
+            Some((since, last)) if *last == ids => asked.duration_since(*since) >= self.period,
+            _ => {
+                self.since = Some((answered, ids));
+                false
+            }
+        }
+    }
+
+    /// When to poll after `now`: one interval on, or when the quiet period
+    /// ends if that is sooner.
+    fn next_poll(&self, now: Instant, poll: Duration) -> Instant {
+        let next = now + poll;
+        match &self.since {
+            Some((since, _)) => next.min(*since + self.period).max(now),
+            None => next,
+        }
+    }
 }
 
 /// Poll until no listed node merges and `index_id`'s published splits have
@@ -300,15 +333,14 @@ async fn settled(
     wait: &MergeWait,
     work_dir: Option<&Path>,
 ) -> anyhow::Result<Vec<Split>> {
-    let start = tokio::time::Instant::now();
+    let start = Instant::now();
     let deadline = start + wait.timeout;
     let poll = wait.poll.max(Duration::from_millis(1));
-    let needed = cluster.quiet.as_millis().div_ceil(poll.as_millis());
-    let needed = u32::try_from(needed).unwrap_or(u32::MAX);
-    let mut settle = Settle::new(needed);
-    let mut last_log: Option<tokio::time::Instant> = None;
+    let mut quiet = Quiet::new(cluster.quiet);
+    let mut last_log: Option<Instant> = None;
     let mut burndown = Burndown::default();
     loop {
+        let asked = Instant::now();
         let read = async {
             let g = gauges(node.http, &cluster.nodes).await?;
             let splits = node.splits(index_id).await?;
@@ -317,14 +349,12 @@ async fn settled(
         // What this poll saw, for the error if the wait runs out.
         let seen = match read.await {
             Ok((g, splits)) => {
-                burndown.observe(
-                    tokio::time::Instant::now(),
-                    immature(&splits).1,
-                    g.merged_bytes,
-                );
+                let answered = Instant::now();
+                burndown.observe(answered, immature(&splits).1, g.merged_bytes);
                 let ids: Vec<String> = splits.iter().map(|s| s.id.clone()).collect();
                 let idle = g.running == 0 && g.queued == 0;
-                let done = observe(&mut settle, needed, idle, &ids);
+                // An answer that came after the time limit seals nothing.
+                let done = quiet.observe(idle, ids, asked, answered) && answered <= deadline;
                 wait.report.merges(MergeProgress {
                     step: "settle".to_owned(),
                     splits: splits.len() as u64,
@@ -332,7 +362,7 @@ async fn settled(
                     merges_queued: g.queued,
                 });
                 if last_log.is_none_or(|t| t.elapsed() >= LOG_EVERY) {
-                    last_log = Some(tokio::time::Instant::now());
+                    last_log = Some(Instant::now());
                     log_wait(
                         index_id,
                         "settle",
@@ -367,11 +397,12 @@ async fn settled(
                     error = %format!("{e:#}"),
                     "the writer cluster did not answer a merge poll; waiting"
                 );
-                settle = Settle::new(needed);
+                quiet = Quiet::new(cluster.quiet);
                 format!("the last poll failed: {e:#}")
             }
         };
-        if tokio::time::Instant::now() + poll > deadline {
+        let next = quiet.next_poll(Instant::now(), poll);
+        if next > deadline {
             bail!(
                 "merges into `{index_id}` did not settle on the writer cluster within {} s \
                  ({seen}); not publishing. The release restarts no cluster node: check the \
@@ -379,7 +410,7 @@ async fn settled(
                 wait.timeout.as_secs()
             );
         }
-        tokio::time::sleep(poll).await;
+        tokio::time::sleep_until(next).await;
     }
 }
 
@@ -623,6 +654,8 @@ mod tests {
         failing: AtomicU32,
         /// Answer metrics with a 200 that isn't Quickwit's.
         not_quickwit: std::sync::atomic::AtomicBool,
+        /// How long each `/metrics` answer after the first takes.
+        slow: Mutex<Duration>,
         /// Requests other than the two reads.
         others: AtomicU32,
     }
@@ -641,6 +674,10 @@ mod tests {
         use axum::routing::get;
         async fn metrics(State(f): State<Arc<Fake>>) -> (StatusCode, String) {
             let poll = f.polls.fetch_add(1, Ordering::SeqCst);
+            let slow = *f.slow.lock().unwrap();
+            if poll > 0 && !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
             if poll < f.failing.load(Ordering::SeqCst) {
                 return (StatusCode::INTERNAL_SERVER_ERROR, String::new());
             }
@@ -735,9 +772,11 @@ mod tests {
         let c = cluster(&url, &[&url, &other], SplitLimit::Policy);
         let layout = seal(&url, &c, 1000, &quick(5_000)).await.unwrap();
         assert_eq!((layout.splits, layout.docs), (1, 1000));
-        // Three polls merging, one that sees the new split, four quiet ones.
-        assert_eq!(first.polls.load(Ordering::SeqCst), 8);
-        assert_eq!(second.polls.load(Ordering::SeqCst), 8);
+        // Three polls merging, one that sees the new split, then one to four
+        // in the quiet period, by how late the timer wakes.
+        let polls = first.polls.load(Ordering::SeqCst);
+        assert!((5..=8).contains(&polls), "{polls}");
+        assert_eq!(second.polls.load(Ordering::SeqCst), polls);
         assert_eq!(first.others.load(Ordering::SeqCst), 0);
         assert_eq!(second.others.load(Ordering::SeqCst), 0);
     }
@@ -752,34 +791,79 @@ mod tests {
         *fake.splits.lock().unwrap() = vec![vec![("a", 1000, 1)]];
         let url = fake_node(Arc::clone(&fake)).await;
         let c = cluster(&url, &[&url], SplitLimit::Report);
+        let start = Instant::now();
         seal(&url, &c, 1000, &quick(5_000)).await.unwrap();
-        // Three polls merging, the first idle one, then the four intervals
-        // of the quiet period (40 ms at a poll every 10).
-        assert_eq!(fake.polls.load(Ordering::SeqCst), 8);
+        // Three intervals merging, 10 ms each, then the 40 ms quiet period.
+        assert!(start.elapsed() >= Duration::from_millis(70));
+        assert!(fake.polls.load(Ordering::SeqCst) >= 5);
     }
 
     #[test]
     fn a_busy_poll_starts_the_quiet_period_over() {
         let ids = |s: &[&str]| s.iter().map(|i| i.to_string()).collect::<Vec<_>>();
-        let a = ids(&["a"]);
-        // One interval asked for: the first idle poll only records the splits.
-        let mut s = Settle::new(1);
-        assert!(!observe(&mut s, 1, false, &a));
-        assert!(!observe(&mut s, 1, true, &a));
-        assert!(observe(&mut s, 1, true, &a));
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let mut q = Quiet::new(Duration::from_secs(20));
+        // Each poll is answered a second after it is asked.
+        let mut poll = |idle, split, secs| q.observe(idle, ids(&[split]), at(secs), at(secs + 1));
+        assert!(!poll(false, "a", 0));
+        assert!(!poll(true, "a", 10)); // the period starts at 11
+        assert!(!poll(true, "a", 30));
+        assert!(poll(true, "a", 31));
         // A merge between two idle polls, with the same splits, starts over.
-        let mut s = Settle::new(2);
-        assert!(!observe(&mut s, 2, true, &a));
-        assert!(!observe(&mut s, 2, true, &a));
-        assert!(!observe(&mut s, 2, false, &a));
-        assert!(!observe(&mut s, 2, true, &a));
-        assert!(!observe(&mut s, 2, true, &a));
-        assert!(observe(&mut s, 2, true, &a));
+        assert!(!poll(false, "a", 40));
+        assert!(!poll(true, "a", 50));
+        assert!(!poll(true, "a", 70));
         // So does a change to the split list.
-        let mut s = Settle::new(1);
-        assert!(!observe(&mut s, 1, true, &a));
-        assert!(!observe(&mut s, 1, true, &ids(&["b"])));
-        assert!(observe(&mut s, 1, true, &ids(&["b"])));
+        assert!(!poll(true, "b", 80));
+        assert!(!poll(true, "b", 100));
+        assert!(poll(true, "b", 101));
+    }
+
+    #[test]
+    fn the_next_poll_is_no_later_than_the_end_of_the_quiet_period() {
+        let start = Instant::now();
+        let secs = Duration::from_secs;
+        let mut q = Quiet::new(secs(55));
+        assert_eq!(q.next_poll(start, secs(10)), start + secs(10));
+        q.observe(true, Vec::new(), start, start);
+        assert_eq!(q.next_poll(start, secs(10)), start + secs(10));
+        assert_eq!(q.next_poll(start + secs(50), secs(10)), start + secs(55));
+    }
+
+    /// A quiet period that isn't a whole number of polls still ends within a
+    /// wait that is longer than it.
+    #[tokio::test]
+    async fn an_idle_cluster_settles_when_the_quiet_period_ends() {
+        let fake = Arc::new(Fake::default());
+        *fake.splits.lock().unwrap() = vec![vec![("a", 1000, 1)]];
+        let url = fake_node(Arc::clone(&fake)).await;
+        let mut c = cluster(&url, &[&url], SplitLimit::Report);
+        c.quiet = Duration::from_millis(500);
+        let wait = MergeWait {
+            poll: Duration::from_millis(400),
+            timeout: Duration::from_millis(790),
+            ..MergeWait::default()
+        };
+        seal(&url, &c, 1000, &wait).await.unwrap();
+    }
+
+    /// A poll sent within the time limit and answered after it seals nothing.
+    #[tokio::test]
+    async fn an_answer_after_the_time_limit_does_not_settle() {
+        let fake = Arc::new(Fake::default());
+        *fake.splits.lock().unwrap() = vec![vec![("a", 1000, 1)]];
+        *fake.slow.lock().unwrap() = Duration::from_millis(200);
+        let url = fake_node(Arc::clone(&fake)).await;
+        let mut c = cluster(&url, &[&url], SplitLimit::Report);
+        c.quiet = Duration::from_millis(100);
+        let wait = MergeWait {
+            poll: Duration::from_millis(200),
+            timeout: Duration::from_millis(250),
+            ..MergeWait::default()
+        };
+        let err = seal(&url, &c, 1000, &wait).await.unwrap_err().to_string();
+        assert!(err.contains("did not settle"), "{err}");
     }
 
     /// The run's log, as the release writes it (JSON lines).
@@ -861,7 +945,7 @@ mod tests {
         let c = cluster(&url, &[&url], SplitLimit::Report);
         let layout = seal(&url, &c, 1000, &quick(5_000)).await.unwrap();
         assert_eq!(layout.docs, 1000);
-        assert!(fake.polls.load(Ordering::SeqCst) >= 3 + 5);
+        assert!(fake.polls.load(Ordering::SeqCst) >= 3 + 2);
 
         // One that never answers fails the wait and says why.
         let down = Arc::new(Fake::default());
