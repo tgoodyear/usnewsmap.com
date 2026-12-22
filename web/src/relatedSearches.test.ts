@@ -75,6 +75,24 @@ test("fetches the parts of an example first loaded at an address without them", 
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+test("shows no parts while the address changes the example's filters", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(parts("Gold"))),
+  );
+  window.history.replaceState(null, "", "/examples/cross-of-gold?from=&to=");
+  document.body.innerHTML = '<div id="root"></div>';
+  stop = syncRelatedSearches();
+  expect(fetch).not.toHaveBeenCalled();
+  navigate("/examples/cross-of-gold");
+  await waitFor(() => expect(about()).not.toBeNull());
+  navigate("/examples/cross-of-gold?to=1900-12-31");
+  expect(about()).toBeNull();
+  navigate("/examples/cross-of-gold?tab=table");
+  expect(about()).not.toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 test("ignores an example's parts that arrive after leaving it", async () => {
   let answer: (response: Response) => void = () => {};
   vi.stubGlobal(

@@ -1,17 +1,21 @@
 import { useSyncExternalStore } from "react";
-import { exampleForPath } from "./examples";
+import { findsExamplePages } from "./state/url";
 
 /**
  * The API puts an example page's "About this search" section and its links
  * to other examples of its era at the end of <body> (`about_section` and
  * `related_links` in crates/usnm-api/src/site.rs), outside the app. They
- * describe one example, so they are on the page only while the address is
- * that example's path. For an example opened in the app they come from its
- * own page, fetched once.
+ * describe one example's pages, so they are on the page only while the
+ * address is that example's and its filters are unchanged. For an example
+ * opened in the app they come from its own page, fetched once.
  */
 const IDS = ["search-about", "related-searches"];
 
-const pathNow = () => window.location.pathname.replace(/\/$/, "");
+/** The path of the example whose pages the address finds, or "". */
+const exampleNow = () => {
+  const { pathname, search } = window.location;
+  return findsExamplePages(pathname + search) ? pathname.replace(/\/$/, "") : "";
+};
 
 const partsOf = (page: Document) =>
   IDS.map((id) => page.getElementById(id)).filter((el): el is HTMLElement => el !== null);
@@ -45,7 +49,7 @@ async function fetchParts(path: string): Promise<HTMLElement[]> {
 }
 
 export function syncRelatedSearches(): () => void {
-  let path = pathNow();
+  let path = exampleNow();
   let shown = partsOf(document);
   // The server leaves the parts out of an address with parameters, so none
   // here does not mean the example has none.
@@ -72,11 +76,11 @@ export function syncRelatedSearches(): () => void {
     }
   };
   const loadMissing = () => {
-    if (!known.has(path) && exampleForPath(path) && !loading.has(path)) void load(path);
+    if (path && !known.has(path) && !loading.has(path)) void load(path);
   };
   const sync = () => {
-    if (pathNow() === path) return;
-    path = pathNow();
+    if (exampleNow() === path) return;
+    path = exampleNow();
     show(known.get(path) ?? []);
     loadMissing();
   };

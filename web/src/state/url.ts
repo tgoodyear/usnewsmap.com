@@ -291,6 +291,14 @@ function exampleForView(view: ViewState) {
   );
 }
 
+/** Whether an address is an example's and still finds the example's own pages. */
+export function findsExamplePages(url: string): boolean {
+  const example = exampleForPath(url.split("?")[0]!);
+  if (!example) return false;
+  const view = parseViewUrl(url);
+  return FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
+}
+
 /** `text` in at most `limit` characters, cut at a space if its second half has one. */
 function shorten(text: string, limit: number): string {
   const chars = [...text];
