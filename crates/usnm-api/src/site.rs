@@ -853,7 +853,6 @@ async fn search_preview_data(
                 })
                 .unwrap_or_default();
             samples.push_str(&format!("<li><p>{citation}{full_text}</p>"));
-            samples.push_str(&preview_sources(&hit, rd));
             for snippet in hit.snippets {
                 // Backend snippets already escape text; only highlight tags are markup.
                 samples.push_str(&format!(
@@ -1093,39 +1092,6 @@ fn bucket_label(buckets: &usnm_core::time::BucketSpec, index: usize) -> String {
         BucketUnit::Week => format!("the week of {}", long_date(start)),
         BucketUnit::Day => long_date(start),
     }
-}
-
-fn preview_sources(hit: &usnm_search::Hit, rd: &crate::refdata::RefData) -> String {
-    let mut html = String::new();
-    if let Some(ocr) = crate::routes::ocr_for_hit(hit, rd) {
-        let href = ocr.engine.as_deref().map_or_else(
-            || "/credits".to_owned(),
-            |engine| {
-                let fragment: String = form_urlencoded::byte_serialize(engine.as_bytes()).collect();
-                format!("/credits#{}", fragment.replace('+', "%20"))
-            },
-        );
-        html.push_str(&format!("<p>Our OCR: machine-read text replacing missing or poorly read Library of Congress text. Expect some misread characters. <a href=\"{}\">Engine and model credits</a>.</p>", escape_html(&href)));
-    }
-    let matched = hit.matched_in.as_deref().unwrap_or_default();
-    if matched == [usnm_search::SNIPPETS_FROM_AMERICAN_STORIES] {
-        html.push_str("<p>The Library of Congress text does not contain the match. It was found in American Stories (Dell et al. 2023), a second machine reading of the scans. <a href=\"/credits\">OCR credits</a>.</p>");
-    }
-    if matched.contains(&usnm_search::SNIPPETS_FROM_LOC_ORIGINAL)
-        && !matched.contains(&usnm_search::MATCHED_IN_LOC)
-    {
-        html.push_str("<p>Our OCR text does not contain the match. It was found in the original Library of Congress OCR text retained beside ours.</p>");
-    }
-    match hit.snippet_source {
-        Some(usnm_search::SNIPPETS_FROM_AMERICAN_STORIES) => {
-            html.push_str("<p>These excerpts come from American Stories OCR.</p>");
-        }
-        Some(usnm_search::SNIPPETS_FROM_LOC_ORIGINAL) => {
-            html.push_str("<p>These excerpts come from the original Library of Congress OCR.</p>");
-        }
-        _ => {}
-    }
-    html
 }
 
 /// A path with no file behind it: `index.html` for app routes (404 unless
