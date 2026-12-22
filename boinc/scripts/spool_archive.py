@@ -99,8 +99,9 @@ def copy_file(source, path, mtime_ns):
 def take_lock(target):
     """An exclusive, non-blocking lock on `<archive-dir>/.lock`. Held while the file is open.
     Only an --apply run creates the file."""
-    return flock(os.open(target / LOCK, os.O_RDONLY), target / LOCK) if (target / LOCK).exists() else \
-        flock(os.open(target / LOCK, os.O_RDWR | os.O_CREAT, 0o644), target / LOCK)
+    # Read-write even when it exists: an exclusive flock over NFS needs a writable descriptor.
+    flags = os.O_RDWR if (target / LOCK).exists() else os.O_RDWR | os.O_CREAT
+    return flock(os.open(target / LOCK, flags, 0o644), target / LOCK)
 
 
 def flock(fd, what):
