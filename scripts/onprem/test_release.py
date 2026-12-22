@@ -122,15 +122,17 @@ class WriterCluster(ReleaseScript):
 
     def setUp(self):
         super().setUp()
-        self.URL = self.node(["a"])
+        self.URL = self.node("a", ["a"])
 
-    def node(self, members):
-        """A node that lists `members` as its cluster's, and its URL."""
+    def node(self, name, members):
+        """The URL of a node `name` that lists `members` as its cluster's."""
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 nodes = [{"node_id": n} for n in members]
-                body = json.dumps({"ready_nodes": nodes[:1], "live_nodes": nodes[1:]}).encode()
+                body = json.dumps(
+                    {"self_node_id": name, "ready_nodes": nodes[:1], "live_nodes": nodes[1:]}
+                ).encode()
                 self.send_response(200 if self.path == "/api/v1/cluster" else 404)
                 self.end_headers()
                 self.wfile.write(body)
@@ -157,22 +159,57 @@ class WriterCluster(ReleaseScript):
             f.write("".join(u + "\n" for u in urls))
 
     def test_a_release_needs_every_node_of_the_cluster_listed(self):
-        url = self.node(["indexer", "metastore"])
-        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
-        self.assertEqual(p.returncode, 1, p.stderr)
-        self.assertIn("more nodes (indexer metastore)", p.stderr)
-        self.assertFalse(os.path.exists(self.args_file))
+        members = ["indexer", "metastore"]
+        indexer, metastore = (self.node(n, members) for n in members)
+        alias = indexer.replace("127.0.0.1", "localhost")
+        # The list is what usnm-ingest polls: the cluster URL doesn't add to it, and one node
+        # under two names is one node.
+        for nodes, missing in (
+            ("", "metastore"),
+            (metastore, "indexer"),
+            ("%s,%s" % (indexer, alias), "metastore"),
+        ):
+            p = self.release(
+                "--step", "release", "--no-db-holds",
+                USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES=nodes,
+            )
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("nodes of the writer cluster: %s." % missing, p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
         p = self.release(
             "--step", "release", "--no-db-holds",
-            USNM_WRITER_CLUSTER_URL=url, USNM_WRITER_CLUSTER_NODES=url + "/,http://metastore:7280",
+            USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES="%s/, %s" % (indexer, metastore),
         )
         self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(self.run_dir, "writer-cluster")) as f:
+            self.assertEqual(f.read().split(), sorted([indexer, metastore]))
 
     def test_a_cluster_that_lists_no_nodes_is_refused(self):
-        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node([]))
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node(None, []))
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("did not list its nodes", p.stderr)
         self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_stopped_node_may_have_an_ipv6_address_or_no_port(self):
+        self.stage()
+        urls = ["http://127.0.0.1", "https://127.0.0.1"]
+        try:
+            with socket.create_server(("::1", 0), family=socket.AF_INET6) as s:
+                running = "http://[::1]:%d" % s.getsockname()[1]
+                self.record(running)
+                p = self.release("--step", "restore", "--dry-run")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn("still accepts connections", p.stderr)
+            urls.append(running)
+        except OSError:
+            pass  # no IPv6 on this host
+        for url, port in (("http://127.0.0.1", 80), ("https://127.0.0.1", 443)):
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    urls.remove(url)  # something else serves here
+        self.record(*urls)
+        p = self.release("--step", "restore", "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_a_writer_of_its_own_waits_until_the_cluster_is_stopped(self):
         self.record(self.URL)

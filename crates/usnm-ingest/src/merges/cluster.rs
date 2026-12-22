@@ -17,8 +17,8 @@
 //!
 //! A node's merge gauges cover only that node, so the release reads them
 //! from every node in `USNM_WRITER_CLUSTER_NODES` (the cluster URL alone
-//! when unset). `scripts/onprem/release.sh` refuses a list shorter than the
-//! cluster. A node the release isn't told about is covered only by the quiet
+//! when unset). `scripts/onprem/release.sh` refuses a list that lacks a
+//! member of the cluster. A node the release isn't told about is covered only by the quiet
 //! period, which must then be longer than the cluster's longest merge.
 //!
 //! No final merges are forced (ingest v1's take a writer restart), so an

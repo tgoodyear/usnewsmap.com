@@ -353,29 +353,48 @@ need_writer() {
   [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
   cluster_stopped
 }
+# cluster_ids URL FILTER prints the node ids FILTER takes from the node's view of its cluster.
+cluster_ids() {
+  curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$1/api/v1/cluster" |
+    jq -er "[$2] | unique | if length > 0 and all(type == \"string\") then .[] else error(\"no node ids\") end"
+}
 # The nodes of a cluster that writes DIR/qw, kept for the later steps, which may run without the
-# settings. Added to, not replaced: a finish can be given other nodes than its release. Every
-# member must be listed, whatever it runs: a metastore or janitor node changes DIR/qw too.
+# settings. Added to, not replaced: a finish can be given other nodes than its release. The nodes
+# usnm-ingest polls (the list, or the cluster URL without one) must be every member, whatever it
+# runs: a merge on another node goes unseen, and a metastore or janitor node changes DIR/qw too.
+# Compared by node id, since one node can be listed under two names.
 record_cluster() {
   [ -n "$CLUSTER" ] || return 0
-  local listed members
-  listed=$(tr -s ', ' '\n' <<< "$CLUSTER,${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
-  members=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "${CLUSTER%/}/api/v1/cluster" |
-    jq -er '[.ready_nodes[], .live_nodes[] | .node_id] | unique | if length > 0 then .[] else error("no nodes") end') ||
+  local url listed members node id ids="" missing
+  listed=$(tr -s ', ' '\n' <<< "${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
+  url=$(sed 's,/*$,,' <<< "$CLUSTER")
+  [ -n "$listed" ] || listed=$url
+  members=$(cluster_ids "$url" '(.ready_nodes[], .live_nodes[] | .node_id), .self_node_id') ||
     die "the writer cluster at $CLUSTER did not list its nodes (/api/v1/cluster)"
-  [ "$(wc -l <<< "$listed")" -ge "$(wc -l <<< "$members")" ] ||
-    die "the writer cluster has more nodes ($(paste -s -d ' ' <<< "$members")) than USNM_WRITER_CLUSTER_NODES lists ($(paste -s -d ' ' <<< "$listed")): list every node, those that only run the metastore or the janitor too"
-  printf '%s\n' "$listed" >> "$RUN/writer-cluster"
+  while read -r node; do
+    id=$(cluster_ids "$node" .self_node_id) ||
+      die "the writer cluster's node $node did not give its node id (/api/v1/cluster)"
+    ids+=$id$'\n'
+  done <<< "$listed"
+  missing=$(grep -vxFf <(printf '%s' "$ids") <<< "$members" || true)
+  [ -z "$missing" ] ||
+    die "USNM_WRITER_CLUSTER_NODES lacks these nodes of the writer cluster: $(paste -s -d ' ' <<< "$missing"). List every node, those that only run the metastore or the janitor too"
+  printf '%s\n' "$url" "$listed" | sort -u >> "$RUN/writer-cluster"
 }
 # Publish copies DIR/qw file by file and compares it on a retry, and a writer of the step's own
 # deletes the staged splits it finds, so no node may still run. Only a refused connection says a
 # node is stopped: after a timeout or a failed lookup it may be running out of reach.
 cluster_stopped() {
   [ -e "$RUN/writer-cluster" ] || return 0
-  local url address said
+  local url host port said
   while read -r url; do
-    address=${url#*://}
-    if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "${address%:*}" "${address##*:}" 2>&1); then
+    # http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them.
+    [[ $url =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[]+)(:([0-9]+))?$ ]] ||
+      die "$RUN/writer-cluster: not a node's URL: $url"
+    host=${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}
+    port=${BASH_REMATCH[5]}
+    [ -n "$port" ] || case "${BASH_REMATCH[1],,}" in https) port=443 ;; *) port=80 ;; esac
+    if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "$host" "$port" 2>&1); then
       die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until this step and any retry are done, since a running node can change $RUN/qw"
     fi
     [[ $said == *"Connection refused"* ]] ||
