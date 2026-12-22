@@ -3,6 +3,7 @@
 import importlib.util
 import pathlib
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location(
     "sample_pages", pathlib.Path(__file__).with_name("sample_pages.py"))
@@ -32,6 +33,30 @@ class Allocate(unittest.TestCase):
         share = sample_pages.allocate(places(5, 100, 20), n=12, cap=12)
         self.assertEqual(set(share), {"P00", "P01", "P02"})
         self.assertGreater(share["P01"], share["P02"])
+
+
+class Hits(unittest.TestCase):
+    def read(self, there_are, k):
+        """Ask for `k` pages of a place with `there_are`; returns the pages and the request sizes."""
+        asked = []
+
+        def get(base, path, params):
+            start = int(params.get("cursor", 0))
+            end = min(start + params["limit"], there_are)
+            asked.append(params["limit"])
+            return {"place": {"name": "Omaha"}, "items": list(range(start, end)),
+                    "next_cursor": str(end) if end < there_are else None}
+
+        with mock.patch.object(sample_pages, "get", get):
+            place, items = sample_pages.hits("", {"q": "comet"}, "P00", k)
+        self.assertEqual(place, {"name": "Omaha"})
+        return items, asked
+
+    def test_a_large_share_is_read_in_several_requests(self):
+        self.assertEqual(self.read(500, 120), (list(range(120)), [50, 50, 20]))
+
+    def test_reading_stops_when_the_place_has_no_more(self):
+        self.assertEqual(self.read(60, 120), (list(range(60)), [50, 50]))
 
 
 if __name__ == "__main__":

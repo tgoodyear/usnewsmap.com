@@ -6,7 +6,8 @@ public API, then up to SAMPLE pages spread over its places in proportion to
 their hits (at least one page from each of the top places, best matches
 first). Writes one JSON file per example with the pages' dates, titles,
 places and OCR snippets. A file that exists is skipped, so a run can stop and
-resume. SUMMARIES.md says how the summaries are written from them. Requests are spaced out to stay well inside the API's rate limit.
+resume. SUMMARIES.md says how the summaries are written from them. Requests
+are spaced out to stay well inside the API's rate limit.
 
     python3 scripts/examples/sample_pages.py --out-dir DIR [--base URL] [--only ID ...]
 """
@@ -20,8 +21,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-SAMPLE = 24
-MAX_PLACES = 12
+SAMPLE = 240
+MAX_PLACES = 60
+PAGE_LIMIT = 50  # the most /v1/hits returns at once
 PAUSE = 0.8
 COMPUTING_WAIT = 600
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -78,6 +80,22 @@ def allocate(places, n=SAMPLE, cap=MAX_PLACES):
     return share
 
 
+def hits(base, params, place_id, k):
+    """The place's best `k` matching pages, read in as many requests as it takes."""
+    items, place, cursor = [], {}, None
+    while len(items) < k:
+        page = {**params, "place": place_id, "limit": min(PAGE_LIMIT, k - len(items)), "sort": "relevant"}
+        if cursor:
+            page["cursor"] = cursor
+        res = get(base, "/v1/hits", page)
+        place = place or res.get("place") or {}
+        items += res.get("items", [])
+        cursor = res.get("next_cursor")
+        if not cursor or not res.get("items"):
+            break
+    return place, items
+
+
 def clean(snippet):
     text = re.sub(r"</?mark>", "", snippet)
     for a, b in (("&quot;", '"'), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")):
@@ -121,9 +139,8 @@ def main():
         cols = agg.get("places") or {}
         places = [{"place_id": i, "hits": h} for i, h in zip(cols.get("id", []), cols.get("hits", []))]
         for pid, k in allocate(places).items():
-            res = get(args.base, "/v1/hits", {**hits_params, "place": pid, "limit": k, "sort": "relevant"})
-            place = res.get("place") or {}
-            for item in res.get("items", []):
+            place, items = hits(args.base, hits_params, pid, k)
+            for item in items:
                 pages.append({
                     "doc_id": item["doc_id"],
                     "date": item["date"],
