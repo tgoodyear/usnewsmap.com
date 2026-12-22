@@ -188,8 +188,8 @@ class PlanScript(unittest.TestCase):
         return ["--config", str(self.etc / f"boinc-priority-controller.{plan}.json"),
                 "--state-dir", f"{main}.{plan}", *checks, *flags]
 
-    DEFAULTS = ["--skip-if-busy", "--skip-if-idle", "--pages", "1000", "--max-batches", "10", "--gap-mins", "10",
-                "--max-pause-mins", "10", "--max-minutes", "55", "--lock-wait-mins", "30"]
+    DEFAULTS = ["--skip-if-busy", "--skip-if-idle", "--pages", "2000", "--max-batches", "10", "--gap-mins", "10",
+                "--max-pause-mins", "30", "--max-minutes", "55", "--lock-wait-mins", "30"]
 
     def test_runs_the_archive_with_the_plans_paths_and_every_other_plans_state(self):
         done = self.run_script("native-feed-4", USNM_HELD_ARCHIVE_TICK_LOCK="/run/tick.lock")
