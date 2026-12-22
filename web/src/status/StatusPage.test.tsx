@@ -718,6 +718,24 @@ describe("DatasetsPage", () => {
     expect(screen.queryByText(/Penn State|Pennsylvania Newspaper Archive/)).toBeNull();
   });
 
+  it("credits no page to the Library of Congress when the version has none of its scans", async () => {
+    // With a row of zero pages, and with no row.
+    for (const loc of [[scanCounts("loc", 0, { titles: 0, first: null, last: null })], []]) {
+      serve(withScans([...loc, scanCounts("psu", 1872)]));
+      renderPage();
+      const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
+      expect(penn.textContent).toContain("1,872 pages from 6 newspapers");
+      expect(screen.queryByRole("region", { name: "Chronicling America" })).toBeNull();
+      expect(screen.getByRole("region", { name: "The datasets" }).textContent).toContain(
+        "Newspaper scans come from Penn State's Pennsylvania Newspaper Archive. Search combines Penn State's text, ",
+      );
+      expect(screen.getByRole("contentinfo").textContent).toContain(
+        "Newspaper pages from Penn State's Pennsylvania Newspaper Archive.",
+      );
+      cleanup();
+    }
+  });
+
   it("links Chronicling America at loc.gov and words the fixed text for the current index", async () => {
     serve(body);
     renderPage();

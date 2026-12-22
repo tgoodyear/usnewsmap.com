@@ -169,7 +169,7 @@ export default function CreditsPage() {
           <p>
             What of each source is in the index is on <a href="/datasets#datasets">Dataset details</a>.
           </p>
-          {servedSources(sources?.scans).map((s) => (
+          {servedSources(sources).map((s) => (
             <SourceCredit key={s.id} source={s} />
           ))}
         </section>

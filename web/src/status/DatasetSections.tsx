@@ -3,7 +3,7 @@ import type { Meta, OcrJa, ScanSource, Sources, Status, Versions, YearPages } fr
 import { languageName } from "../lib/languages";
 import { AMERICAN_STORIES_BADGE } from "../lib/matchSource";
 import { Rights } from "../sources/Rights";
-import { sourceById } from "../sources/registry";
+import { servedSources, sourceById } from "../sources/registry";
 import { count, when } from "./format";
 import { auditRate, japaneseOcr, lastUpdate, localDate, longDate, ocrAudit } from "./now";
 import { LanguagesSection, PageLanguagesSection, SortableTable, StatesSection, type Column } from "./PagesTables";
@@ -165,17 +165,19 @@ export function TheDatasets({ s, meta, now }: { s: Status; meta: Meta | undefine
   const loc = sourceById("loc");
   const psu = sourceById("psu");
   const penn = scansOf(s, "psu");
+  const hasLoc = servedSources(sources).includes(loc);
   return (
     <section aria-labelledby="datasets" className="status-section">
       <h2 id="datasets">The datasets</h2>
       <p>
-        Newspaper scans come from {loc.name}
-        {penn && <> and from Penn State&apos;s {psu.name}</>}. Search combines the Library of Congress text,{" "}
+        Newspaper scans come from {hasLoc && loc.name}
+        {hasLoc && penn && " and from "}
+        {penn && <>Penn State&apos;s {psu.name}</>}. Search combines {hasLoc && "the Library of Congress text, "}
         {penn && <>Penn State&apos;s text, </>}
         {as?.searched ? "American Stories' text" : "American Stories where enabled"}, and selected replacement OCR
         described below.
       </p>
-      <ChroniclingAmerica s={s} layout={meta?.text_layout} />
+      {hasLoc && <ChroniclingAmerica s={s} layout={meta?.text_layout} />}
       {penn && <PennState scans={penn} />}
       <AmericanStories as={as} known={sources !== undefined} layout={meta?.text_layout} />
       <JapanesePages s={s} now={now} />
@@ -211,7 +213,7 @@ function scansOf(s: Status, id: string): ScanSource | null {
 function ChroniclingAmerica({ s, layout }: { s: Status; layout: Meta["text_layout"] }) {
   const p = s.published;
   const loc = sourceById("loc");
-  // LoC's own pages. All of the version's are when it has no other source, or doesn't say.
+  // LoC's own pages, or all of the version's when it doesn't count pages by source.
   const scans = scansOf(s, "loc");
   const pages = scans?.pages ?? p.pages;
   // The pages with text aren't counted by source.

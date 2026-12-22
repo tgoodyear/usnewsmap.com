@@ -112,6 +112,19 @@ describe("OCR credits page", () => {
     expect(screen.getByText("page scans, text (issues before 1931)")).toBeTruthy();
     expect(screen.getByRole("link", { name: "https://panewsarchive.psu.edu/" })).toBeTruthy();
   });
+  it("credits American Stories only when the serving version has its text", async () => {
+    const heading = () => screen.queryByRole("heading", { level: 3, name: "American Stories" });
+    const stories = { searched: true, pages: null, only_pages: null, years: null };
+    for (const [american_stories, credited] of [
+      [null, false],
+      [stories, true],
+    ] as const) {
+      renderPage({ ja_latin: null, ocr_local: null, american_stories });
+      await screen.findByText("Serving version: serving-v1.");
+      expect(heading() !== null).toBe(credited);
+      cleanup();
+    }
+  });
   it("reports missing serving inventory on old servers", async () => {
     renderPage(undefined);
     expect((await screen.findByRole("alert")).textContent).toContain("does not provide");

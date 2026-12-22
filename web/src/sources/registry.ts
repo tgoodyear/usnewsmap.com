@@ -1,5 +1,5 @@
 import rawRegistry from "../../../catalog/sources.toml";
-import type { ScanSource } from "../api/types";
+import type { Sources } from "../api/types";
 
 /**
  * Where our pages, texts and data come from: `catalog/sources.toml`, built
@@ -31,12 +31,16 @@ export function sourceById(id: string): Source {
 }
 
 /**
- * The sources the served version uses. A source of scans is in it when the
- * version has pages of its scans (`scans`, from `/v1/status`). Without those
- * counts, and for the other sources, the entry's status decides.
+ * The sources the served version uses, from its `published.sources`
+ * (`/v1/status`): a source of scans when the version has pages of its scans,
+ * and American Stories when the version has its text. The entry's status
+ * decides for the other sources, and where the server doesn't say.
  */
-export function servedSources(scans: ScanSource[] | undefined): Source[] {
-  return SOURCES.filter((s) =>
-    scans && s.takes.includes("scans") ? scans.some((c) => c.id === s.id && c.pages > 0) : s.status === "released",
-  );
+export function servedSources(served: Partial<Sources> | undefined): Source[] {
+  const { scans, american_stories: stories } = served ?? {};
+  return SOURCES.filter((s) => {
+    if (scans && s.takes.includes("scans")) return scans.some((c) => c.id === s.id && c.pages > 0);
+    if (stories !== undefined && s.id === "american-stories") return stories !== null;
+    return s.status === "released";
+  });
 }

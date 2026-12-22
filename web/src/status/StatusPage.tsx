@@ -7,7 +7,7 @@ import { count, health, relative, span, when } from "./format";
 import { STATE_LABEL, headline, laterIndexRun, pipelineVersionNote, rightNow, steps, localDate } from "./now";
 import { TERMS } from "./terms";
 import { Brand } from "../components/Brand";
-import { servedSources, sourceById } from "../sources/registry";
+import { servedSources } from "../sources/registry";
 import { InTheIndex, Languages, OurOcr, Places, TheDatasets, VersionsSection, lastPublished } from "./DatasetSections";
 import { Bar, Ext, Stats, Table, Time, Unavailable } from "./parts";
 import { BoincSection } from "./BoincSection";
@@ -53,8 +53,9 @@ export default function DatasetsPage() {
   const s = status.data;
   // Only when it describes the same version, so the page never mixes two.
   const m = s && meta.data?.index_version === s.published.index_version ? meta.data : undefined;
-  const loc = sourceById("loc");
-  const penn = servedSources(s?.published.sources?.scans).find((x) => x.id === "psu");
+  const served = servedSources(s?.published.sources);
+  const loc = served.find((x) => x.id === "loc");
+  const penn = served.find((x) => x.id === "psu");
   return (
     <div className="app status-page">
       <header className="topbar">
@@ -88,15 +89,20 @@ export default function DatasetsPage() {
         {s && <Technical s={s} now={now} />}
       </main>
       <footer className="credits">
-        <a href="/">Search</a> · Newspaper pages from <Ext href={loc.home}>{loc.name}</Ext> (
-        <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
-          NEH and Library of Congress
-        </a>
-        )
+        <a href="/">Search</a> · Newspaper pages from{" "}
+        {loc && (
+          <>
+            <Ext href={loc.home}>{loc.name}</Ext> (
+            <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
+              NEH and Library of Congress
+            </a>
+            )
+          </>
+        )}
+        {loc && penn && " and "}
         {penn && (
           <>
-            {" "}
-            and Penn State&apos;s <Ext href={penn.home}>{penn.name}</Ext>
+            Penn State&apos;s <Ext href={penn.home}>{penn.name}</Ext>
           </>
         )}
         . <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>
