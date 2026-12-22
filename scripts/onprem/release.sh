@@ -365,19 +365,25 @@ cluster_ids() {
 # usnm-ingest polls (the list, or the cluster URL without one) must be every member, whatever it
 # runs: a merge on another node goes unseen, and a metastore or janitor node changes DIR/qw too.
 # Compared by node id, since one node can be listed under two names. A member the cluster counts as
-# dead must answer too: it may still run, cut off from the others.
+# dead must answer too: it may still run, cut off from the others. Each node must have DIR/qw as its
+# metastore: an index created on another run's metastore builds to the end, and publish can't find it.
 record_cluster() {
   [ -n "$CLUSTER" ] || return 0
-  local url listed node id seen ids="" members="" missing recorded
+  local url listed node id seen ids="" members="" missing recorded metastore
+  local -A views=()
   listed=$(tr -s ', ' '\n' <<< "${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
   url=$(sed 's,/*$,,' <<< "$CLUSTER")
   [ -n "$listed" ] || listed=$url
+  # Before any is recorded: publish and restore couldn't read a bad one back.
+  while read -r node; do
+    node_url "$node" || die "the writer cluster's nodes must be http://host:port, not '$node'"
+  done <<< "$url"$'\n'"$listed"
   # Every node's view counts: one can know a member that another doesn't yet.
   while read -r node; do
     seen=$(cluster_ids "$node" '(.ready_nodes[], .live_nodes[], .dead_nodes[] | .node_id), .self_node_id') &&
       id=$(cluster_ids "$node" .self_node_id) ||
       die "the writer cluster's node $node did not list its cluster's nodes (/api/v1/cluster)"
-    ids+=$id$'\n' members+=$seen$'\n'
+    ids+=$id$'\n' members+=$seen$'\n' views[$node]=$seen
   done <<< "$listed"
   # The cluster URL is where the writes go: it must be one of the nodes polled.
   id=$(cluster_ids "$url" .self_node_id) ||
@@ -388,6 +394,20 @@ record_cluster() {
     die "USNM_WRITER_CLUSTER_NODES lacks these nodes of the writer cluster: $(paste -s -d ' ' <<< "$missing"). List every node, those that only run the metastore or the janitor too. If the cluster counts one as dead, stop it and wait until /api/v1/cluster no longer has it"
   [ "$(cut -d / -f 1 <<< "$members" | sort -u | wc -l)" -eq 1 ] ||
     die "USNM_WRITER_CLUSTER_NODES has nodes of more than one cluster ($(paste -s -d ' ' <<< "$members")): only one may write $RUN/qw"
+  # Nodes that share a cluster id and never joined each other are clusters of their own.
+  for node in "${!views[@]}"; do
+    missing=$(grep -vxFf <(printf '%s\n' "${views[$node]}") <<< "$members" || true)
+    [ -z "$missing" ] ||
+      die "the writer cluster's node $node doesn't see these listed nodes: $(paste -s -d ' ' <<< "$missing"). Nodes that haven't joined one cluster (peer_seeds) can't write $RUN/qw together"
+  done
+  while read -r node; do
+    metastore=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$node/api/v1/config" |
+      jq -er '.metastore_uri | strings | sub("#.*$"; "") | sub("/+$"; "")') ||
+      die "the writer cluster's node $node did not say what its metastore is (/api/v1/config)"
+    # A run directory given with a slash at its end is the same one.
+    [ "$(tr -s / <<< "$metastore")" = "$(tr -s / <<< "file://$RUN/qw")" ] ||
+      die "the writer cluster's node $node has $metastore as its metastore, not file://$RUN/qw: set the cluster up for this run directory first"
+  done <<< "$listed"
   # A node an earlier step recorded is one of these, or stopped: two clusters never share DIR/qw.
   recorded=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
   while read -r node; do
@@ -412,11 +432,13 @@ cluster_stopped() {
     node_stopped "$url"
   done <<< "$urls"
 }
+# http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them; sets BASH_REMATCH.
+node_url() {
+  [[ $1 =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[@?#[:space:]]+)(:([0-9]+))?$ ]]
+}
 node_stopped() {
   local url=$1 host port said
-  # http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them.
-  [[ $url =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[]+)(:([0-9]+))?$ ]] ||
-    die "$RUN/writer-cluster: not a node's URL: $url"
+  node_url "$url" || die "$RUN/writer-cluster: not a node's URL: $url. Correct or remove that line"
   host=${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}
   port=${BASH_REMATCH[5]}
   [ -n "$port" ] || case "${BASH_REMATCH[1],,}" in https) port=443 ;; *) port=80 ;; esac

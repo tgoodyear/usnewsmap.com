@@ -175,6 +175,20 @@ impl ClusterWriter {
         }))
     }
 
+    /// Refuse, before anything is sent, a quiet period that a merge wait of
+    /// `timeout` can never see the end of.
+    pub fn check_quiet(&self, timeout: Duration) -> anyhow::Result<()> {
+        if self.quiet >= timeout {
+            bail!(
+                "{QUIET_VAR} ({} s) must be shorter than the merge wait ({} s), or no index \
+                 can count as merged",
+                self.quiet.as_secs(),
+                timeout.as_secs()
+            );
+        }
+        Ok(())
+    }
+
     /// One "writer cluster" line, before anything is sent.
     pub fn log(&self) {
         tracing::info!(
@@ -482,6 +496,23 @@ fn check_cluster(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_quiet_period_must_fit_in_the_merge_wait() {
+        let c = ClusterWriter::from_lookup(
+            Some("http://indexer-1:7280".into()),
+            None,
+            Some("600".into()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        c.check_quiet(Duration::from_secs(601)).unwrap();
+        for timeout in [600, 60] {
+            let err = c.check_quiet(Duration::from_secs(timeout)).unwrap_err();
+            assert!(err.to_string().contains(QUIET_VAR), "{err}");
+        }
+    }
+
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 

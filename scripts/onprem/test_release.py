@@ -124,8 +124,11 @@ class WriterCluster(ReleaseScript):
         super().setUp()
         self.URL = self.node("a", ["a"])
 
-    def node(self, name, members, dead=(), cluster="c"):
-        """The URL of a node `name` that lists `members` and `dead` as its cluster's."""
+    def node(self, name, members, dead=(), cluster="c", metastore=None):
+        """The URL of a node `name` that lists `members` and `dead` as its cluster's, and has
+        `metastore` (default: the run's, with an option Quickwit takes) as its metastore."""
+        if metastore is None:
+            metastore = "file://%s/qw#polling_interval=30s" % self.run_dir
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -139,7 +142,10 @@ class WriterCluster(ReleaseScript):
                         "dead_nodes": [{"node_id": n} for n in dead],
                     }
                 ).encode()
-                self.send_response(200 if self.path == "/api/v1/cluster" else 404)
+                if self.path == "/api/v1/config":
+                    body = json.dumps({"metastore_uri": metastore}).encode()
+                known = self.path in ("/api/v1/cluster", "/api/v1/config")
+                self.send_response(200 if known else 404)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -209,6 +215,51 @@ class WriterCluster(ReleaseScript):
         self.assertEqual(p.returncode, 1, p.stderr)
         self.assertIn("nodes of the writer cluster: c/late.", p.stderr)
         self.assertFalse(os.path.exists(self.args_file))
+
+    def refused(self, message, **env):
+        p = self.release("--step", "release", "--no-db-holds", **env)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn(message, p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "writer-cluster")))
+
+    def test_nodes_that_never_joined_each_other_are_refused(self):
+        # One cluster id, and each node alone in it; or only one of them sees the other.
+        for seen_by_b in (["b"], ["b", "a"]):
+            a, b = self.node("a", ["a"]), self.node("b", seen_by_b)
+            self.refused(
+                "doesn't see these listed nodes",
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+
+    def test_a_cluster_on_another_metastore_is_refused(self):
+        members = ["a", "b"]
+        a = self.node("a", members)
+        for metastore in ("file:///data/other-run/qw", "file://%s/qw2" % self.run_dir):
+            b = self.node("b", members, metastore=metastore)
+            self.refused(
+                "node %s has %s as its metastore" % (b, metastore),
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+        b = self.node("b", members)
+        self.run_dir += "/"
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_node_that_does_not_say_its_metastore_is_refused(self):
+        self.refused("did not say what its metastore is", USNM_WRITER_CLUSTER_URL=self.node("a", ["a"], metastore=7))
+
+    def test_a_url_usnm_ingest_would_refuse_is_not_recorded(self):
+        bare = self.URL.removeprefix("http://")
+        for url in (bare, "http://user@" + bare, self.URL + "/path"):
+            self.refused("must be http://host:port", USNM_WRITER_CLUSTER_URL=url)
+            self.refused(
+                "must be http://host:port",
+                USNM_WRITER_CLUSTER_URL=self.URL, USNM_WRITER_CLUSTER_NODES="%s,%s" % (self.URL, url),
+            )
 
     def test_another_cluster_waits_until_the_first_is_stopped(self):
         first = self.node("a", ["a"], cluster="first")

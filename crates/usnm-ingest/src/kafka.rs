@@ -689,8 +689,8 @@ impl Watch {
                      run the cluster's nodes and restarts none: check its indexers and the \
                      Kafka source. A release that stalls while it sends or drains has not \
                      reached its merge wait (no `release merges` line in its log), and \
-                     release-finish refuses it: release again in a new run directory. Only a \
-                     run that reached its merge wait can be finished (release-finish)"
+                     release-finish refuses it: release again in a new run directory, with the \
+                     cluster's metastore moved there first. Only a run that reached its merge wait can be finished (release-finish)"
                 ),
                 _ => bail!(
                     "indexing from Kafka stalled: partitions {stalled:?} haven't moved for \

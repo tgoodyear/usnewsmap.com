@@ -454,6 +454,7 @@ fn cluster_sink(
     wait: MergeWait,
     ingest: IngestApi,
 ) -> anyhow::Result<QuickwitSink> {
+    cluster.check_quiet(wait.timeout)?;
     let dir = cli.work_dir.join("quickwit");
     std::fs::create_dir_all(&dir)?;
     remove_stale_spill(&dir)?;
