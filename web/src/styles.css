@@ -1484,29 +1484,39 @@ body:has(#root:not([hidden]) .example-summary) #search-about .written-summary {
 }
 
 /* An example page's links to other examples of its era, which the API puts
-   at the end of <body>, below the app (site.rs related_links). */
+   at the end of <body>, below the app (site.rs related_links). They line up
+   with "About this search" above them. */
 #related-searches {
-  font-size: 0.8rem;
-  color: var(--muted);
-  padding: 6px 16px;
-  text-align: center;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 16px 16px 24px;
+  font-size: 0.9rem;
 }
 #related-searches h2 {
-  display: inline;
-  font-size: inherit;
-  margin: 0 0.5em 0 0;
+  font-size: 1.05rem;
+  margin: 0 0 0.25em;
 }
 #related-searches ul {
-  display: inline;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 20px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
-#related-searches li {
-  display: inline;
+/* 24px tall at least: the WCAG 2.2 minimum target size. */
+#related-searches a {
+  display: inline-block;
+  line-height: 32px;
 }
-#related-searches li + li::before {
-  content: " · ";
+
+/* The app's footer on an example's page, after those sections
+   (relatedSearches.ts). The static page shown when the app fails has none. */
+#page-footer {
+  border-top: 1px solid var(--line);
+}
+body:has(#root[hidden]) #page-footer {
+  display: none;
 }
 
 @media (max-width: 640px) {
@@ -1604,11 +1614,40 @@ body:has(#root:not([hidden]) .example-summary) #search-about .written-summary {
   }
   .panel--collapsed {
     position: static;
-    border: 0;
-    border-top: 1px solid var(--line);
+    border: solid var(--line);
+    border-width: 1px 0;
     border-radius: 0;
     box-shadow: none;
-    padding: 4px 8px;
+    background: none;
+  }
+  /* A closed section's heading, like "Browse examples by era": the page's
+     margins, and a chevron at the far end. */
+  .panel--collapsed .panel__toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    min-height: 48px;
+    padding: 8px 16px;
+    border: 0;
+    font-weight: 600;
+    text-align: left;
+    white-space: normal;
+  }
+  /* The button fills the screen's width, so its focus ring goes inside it. */
+  .panel--collapsed .panel__toggle:focus-visible {
+    outline-offset: -4px;
+  }
+  .panel--collapsed .panel__toggle::after {
+    content: "";
+    flex: none;
+    width: 0.5em;
+    height: 0.5em;
+    margin: 0 4px 0.25em 0;
+    border-right: 2px solid var(--muted);
+    border-bottom: 2px solid var(--muted);
+    transform: rotate(45deg);
   }
   .legend {
     position: static;

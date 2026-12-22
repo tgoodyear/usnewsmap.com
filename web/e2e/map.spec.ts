@@ -82,6 +82,12 @@ test("phones put the playback controls between the map and the legend, in readin
   // DOM order, which keyboard and screen-reader users follow, matches what each layout shows.
   await expect.poll(order).toBe(isMobile ? "map, controls, legend" : "map, legend, controls");
   await expect(page.locator(".timebar")).toHaveCount(1);
+  // The lines about the pages: under all three on phones, above the map elsewhere.
+  const top = async (sel: string) => (await page.locator(sel).boundingBox())!.y;
+  for (const line of [".mix", ".mentions"]) {
+    if (isMobile) expect(await top(line), line).toBeGreaterThan(await top(".legend"));
+    else expect(await top(line), line).toBeLessThan(await top(".map-wrap"));
+  }
   if (isMobile) return;
   // Crossing the breakpoint moves the legend and lists, never the controls, so playback keeps going.
   const play = page.getByRole("button", { name: /Play|Pause/ });

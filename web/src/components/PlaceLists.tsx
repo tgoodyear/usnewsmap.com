@@ -211,7 +211,7 @@ export function ListsPanel({
           aria-expanded={false}
           onClick={() => setOpen(true)}
         >
-          Show {title.toLowerCase()}
+          {narrow ? label : `Show ${title.toLowerCase()}`}
         </button>
       </aside>
     );

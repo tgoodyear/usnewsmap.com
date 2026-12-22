@@ -1,4 +1,5 @@
 import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { api, ApiError, sameSearch, VersionChangedError, type SearchParams } from "./api/client";
 import type { Problem } from "./api/types";
@@ -7,6 +8,7 @@ import { alignCube, prefixSums, relative, windowQuantile, windowValues } from ".
 import { EXAMPLE_ORDER } from "./examples";
 import { Examples } from "./components/Examples";
 import { ExampleSummary } from "./components/ExampleSummary";
+import { useFooterHost } from "./relatedSearches";
 import { BrowseExamples, BrowseExamplesByLanguage } from "./components/BrowseExamples";
 import { reportEdgeSearch } from "./edgeSearches";
 import { bucketIndex, bucketLabel, bucketStart, dayNumber } from "./lib/time";
@@ -662,10 +664,10 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
       onOpen={(hit, sort) => setView({ place: hit.place_id, sort })}
     />
   );
-  // On phones an example's summary, then these lines, follow the map, so its name and the map
-  // share the first screen. A table can be thousands of rows, so they go above one.
+  // On phones these lines follow the map, after an example's summary, so the map is on the first
+  // screen. A table can be thousands of rows, so they go above one.
   const tables = view.tab === "table" || !webgl;
-  const factsBelow = narrow && !!example && !tables;
+  const factsBelow = narrow && !tables;
   const facts = factsBelow && (
     <>
       <ExampleSummary />
@@ -734,6 +736,28 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
     />
   );
   const share = <ShareButton key="share" />;
+
+  // An example's page goes on below the app with the API's sections; the footer follows them.
+  const footerHost = useFooterHost();
+  const credits = (
+    <footer className="credits">
+      Newspaper pages from{" "}
+      <a href="https://chroniclingamerica.loc.gov/" target="_blank" rel="noopener noreferrer">
+        Chronicling America
+      </a>{" "}
+      (
+      <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
+        NEH and Library of Congress
+      </a>
+      ).
+      {meta.data && ` ${indexSummary(meta.data)}`}{" "}
+      <button type="button" className="link-button" aria-haspopup="dialog" onClick={openAbout}>
+        About
+      </button>{" "}
+      · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a> ·{" "}
+      <a href="/blog">Blog</a>
+    </footer>
+  );
 
   return (
     <div className={view.q ? "app" : "app app--empty"} data-search-error={meta.isError || placesFailed || !!problem}>
@@ -1048,23 +1072,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
           {!data && agg.isFetching && <Searching q={view.q} note={waitNote} />}
         </main>
       )}
-      <footer className="credits">
-        Newspaper pages from{" "}
-        <a href="https://chroniclingamerica.loc.gov/" target="_blank" rel="noopener noreferrer">
-          Chronicling America
-        </a>{" "}
-        (
-        <a href="https://www.loc.gov/ndnp/" target="_blank" rel="noopener noreferrer">
-          NEH and Library of Congress
-        </a>
-        ).
-        {meta.data && ` ${indexSummary(meta.data)}`}{" "}
-        <button type="button" className="link-button" aria-haspopup="dialog" onClick={openAbout}>
-          About
-        </button>{" "}
-        · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> · <a href="/credits">OCR credits</a>{" "}
-        · <a href="/blog">Blog</a>
-      </footer>
+      {footerHost ? createPortal(credits, footerHost) : credits}
     </div>
   );
 }

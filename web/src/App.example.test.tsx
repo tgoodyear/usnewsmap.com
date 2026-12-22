@@ -13,7 +13,10 @@ vi.mock("./components/MapView", () => ({
   MapView: () => <div data-testid="map" />,
   default: () => <div data-testid="map" />,
 }));
-vi.mock("./relatedSearches", () => ({ useExampleSummary: () => "Whig papers praised Clay." }));
+vi.mock("./relatedSearches", () => ({
+  useExampleSummary: () => "Whig papers praised Clay.",
+  useFooterHost: () => null,
+}));
 
 const { App } = await import("./App");
 
@@ -111,8 +114,20 @@ test("wide screens show the summary once, in the side panel", async () => {
 });
 
 test("a search whose filters differ from the example's keeps the ordinary layout", async () => {
-  const days = await show("/examples/whigs?to=1850-12-31", true);
+  await show("/examples/whigs?to=1850-12-31", true);
   expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
-  expect(follows(days, await screen.findByTestId("map"))).toBe(true);
   expect(optionsOpen()).toBe("true");
+});
+
+test("phones show an ordinary search's lines about its pages after the map, but above its tables", async () => {
+  const days = await show("/search/whig", true);
+  expect(follows(await screen.findByTestId("map"), days)).toBe(true);
+  cleanup();
+  const above = await show("/search/whig?tab=table", true);
+  expect(follows(above, screen.getAllByRole("table")[0]!)).toBe(true);
+});
+
+test("wide screens keep an ordinary search's lines above the map", async () => {
+  const days = await show("/search/whig", false);
+  expect(follows(days, await screen.findByTestId("map"))).toBe(true);
 });

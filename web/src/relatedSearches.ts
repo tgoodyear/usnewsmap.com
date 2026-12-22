@@ -24,24 +24,34 @@ const partsOf = (page: Document) =>
 let summary: string | null = "";
 const listeners = new Set<() => void>();
 
-function setSummary(next: string | null) {
-  if (next === summary) return;
+/** Where the app's footer goes on an example's page: after these parts, so it stays last. */
+const footerHost = document.createElement("div");
+footerHost.id = "page-footer";
+let hosting = false;
+
+/** `next` is the summary; `host` whether the footer follows the parts, which may still be loading. */
+function update(next: string | null, host: boolean) {
+  if (!host) footerHost.remove();
+  else if (!footerHost.isConnected) document.body.append(footerHost);
+  if (next === summary && host === hosting) return;
   summary = next;
+  hosting = host;
   for (const listener of listeners) listener();
 }
 
 const summaryIn = (parts: readonly HTMLElement[]) =>
   parts.map((el) => el.querySelector(".written-summary")?.textContent ?? "").join("");
 
-export function useExampleSummary(): string | null {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => summary,
-  );
-}
+const subscribe = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+
+export const useExampleSummary = (): string | null => useSyncExternalStore(subscribe, () => summary);
+
+/** The element after an example's parts for the app's footer, or null where the footer ends the app. */
+export const useFooterHost = (): HTMLElement | null =>
+  useSyncExternalStore(subscribe, () => (hosting ? footerHost : null));
 
 async function fetchParts(path: string): Promise<HTMLElement[]> {
   const response = await fetch(path, { headers: { accept: "text/html" } });
@@ -57,31 +67,33 @@ export function syncRelatedSearches(): () => void {
   // here does not mean the example has none.
   const known = new Map<string, HTMLElement[]>(shown.length ? [[path, shown]] : []);
   const loading = new Set<string>();
-  setSummary(summaryIn(shown));
+  update(summaryIn(shown), shown.length > 0);
 
   const show = (parts: HTMLElement[]) => {
     for (const el of shown) el.remove();
     shown = parts;
-    document.body.append(...shown);
-    setSummary(summaryIn(shown));
+    // Moving the footer would drop the keyboard focus from a link in it, so the parts go before it.
+    if (footerHost.isConnected) footerHost.before(...shown);
+    else document.body.append(...shown);
+    update(summaryIn(shown), shown.length > 0);
   };
   const load = async (wanted: string) => {
     loading.add(wanted);
-    setSummary(null);
+    update(null, true);
     try {
       const parts = await fetchParts(wanted);
       known.set(wanted, parts);
       if (path === wanted) show(parts);
     } catch {
       // The search itself still works; the next visit to the example tries again.
-      if (path === wanted) setSummary("");
+      if (path === wanted) update("", false);
     } finally {
       loading.delete(wanted);
     }
   };
   const loadMissing = () => {
     if (!path || known.has(path)) return;
-    if (loading.has(path)) setSummary(null);
+    if (loading.has(path)) update(null, true);
     else void load(path);
   };
   const sync = () => {

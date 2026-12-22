@@ -213,6 +213,11 @@ test("an example's results are headed by its name and show its summary once", as
   await expect(page.locator("#search-about .written-summary")).toBeHidden();
   const options = page.getByRole("button", { name: /^Options/ });
   await expect(options).toHaveAttribute("aria-expanded", "false");
+  // One footer, after everything else on the page.
+  const footer = page.locator("footer.credits");
+  await expect(footer).toHaveCount(1);
+  const [links, end] = [await page.locator("#related-searches").boundingBox(), await footer.boundingBox()];
+  expect(end!.y).toBeGreaterThanOrEqual(links!.y + links!.height);
   const accessibility = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
     .analyze();

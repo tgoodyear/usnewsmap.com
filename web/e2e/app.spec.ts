@@ -779,6 +779,10 @@ test("the table lists the newspapers with matches, and one can limit the search 
 });
 
 test("Pages and Median date list places beside the map, and the lists can be hidden", async ({ page }) => {
+  // Phones name the closed lists in full: there it is a section heading, not a button on the map.
+  const phone = page.viewportSize()!.width <= 640;
+  const showPages = phone ? "Places and states with the most pages" : "Show most pages";
+  const showDates = phone ? "Places with the earliest and latest median dates" : "Show earliest and latest";
   const errors = watchErrors(page);
   await page.goto("/?q=gold&from=1895-01-01&to=1897-12-31&bucket=month");
   const most = page.getByRole("complementary", { name: "Places and states with the most pages" });
@@ -796,11 +800,20 @@ test("Pages and Median date list places beside the map, and the lists can be hid
 
   // Hidden in one measure stays hidden in the others and after a reload.
   await when.getByRole("button", { name: "Hide" }).click();
-  await expect(page.getByRole("button", { name: "Show earliest and latest" })).toBeVisible();
+  await expect(page.getByRole("button", { name: showDates })).toBeVisible();
   await page.getByRole("group", { name: "Measure" }).getByRole("button", { name: "Pages" }).click();
-  await expect(page.getByRole("button", { name: "Show most pages" })).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("button", { name: showPages })).toHaveAttribute("aria-expanded", "false");
   await page.reload();
-  await page.getByRole("button", { name: "Show most pages" }).click();
+  await expectAccessible(page);
+  if (phone) {
+    // The heading fills the width, so its focus ring is drawn inside it, where nothing clips it.
+    const heading = page.getByRole("button", { name: showPages });
+    await page.keyboard.press("Tab");
+    await heading.focus();
+    await expect(heading).toHaveCSS("outline-style", "solid");
+    await expect(heading).toHaveCSS("outline-offset", "-4px");
+  }
+  await page.getByRole("button", { name: showPages }).click();
   // A place from the list opens its pages.
   const first = most.locator("ol").first().getByRole("button").first();
   await first.click();
