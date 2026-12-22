@@ -188,7 +188,7 @@ pub(crate) struct Ocr {
     pub(crate) engine: Option<String>,
 }
 
-pub(crate) fn ocr_for_hit(h: &Hit, rd: &RefData) -> Option<Ocr> {
+fn ocr_for_hit(h: &Hit, rd: &RefData) -> Option<Ocr> {
     match &h.ocr_source {
         Some(source) => Some(Ocr {
             source: source.clone(),

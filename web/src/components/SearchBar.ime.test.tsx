@@ -10,7 +10,7 @@ const meta = (ja: Meta["ja"]) =>
   ({ bounds: { from: "1736-01-01", to: "1963-12-31" }, limits: { max_query_chars: 256 }, ja }) as unknown as Meta;
 
 describe("SearchBar with Japanese", () => {
-  it("says what a Japanese query searches", () => {
+  it("adds no note to a Japanese query that can be searched", () => {
     render(
       <SearchBar
         view={{ ...DEFAULTS, q: "東京" }}
@@ -19,11 +19,8 @@ describe("SearchBar with Japanese", () => {
       />,
     );
     const box = screen.getByRole("searchbox");
-    const hint = screen.getByRole("note");
-    expect(hint.textContent).toBe(
-      "Japanese searches cover only the 11,058 Japanese-language pages we read ourselves. The Library of Congress has no searchable text for them.",
-    );
-    expect(box.getAttribute("aria-describedby")).toBe(hint.id);
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(box.hasAttribute("aria-describedby")).toBe(false);
   });
 
   it("says nothing before /v1/meta has loaded", () => {
@@ -53,10 +50,10 @@ describe("SearchBar with Japanese", () => {
     const hint = screen.getByRole("note");
     expect(hint.textContent).toBe("Japanese text can't be searched in Congress pages.");
     expect(screen.getByRole("searchbox").getAttribute("aria-describedby")).toBe(hint.id);
-    // Back to the newspapers, the newspaper hint as before.
+    // Back to the newspapers, no note.
     fireEvent.click(screen.getByRole("button", { name: /^Options/ }));
     fireEvent.change(screen.getByRole("combobox", { name: "Search" }), { target: { value: "news" } });
-    expect(screen.getByRole("note").textContent).toMatch(/^Japanese searches cover only the 11,058/);
+    expect(screen.queryByRole("note")).toBeNull();
   });
 
   it("doesn't search on the Enter that confirms an input method's word", () => {
