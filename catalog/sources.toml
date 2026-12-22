@@ -1,0 +1,84 @@
+# Where our pages, texts and data come from: one entry per source, in the
+# order pages show them. docs/design/04-data-sources-and-ingestion.md §4.13
+# says what reads this file and how to add a source.
+#
+# id              our short name for the source, in the release manifest and the API
+# name            what readers call it
+# holder          who holds it
+# takes           what we take: "scans", "text", "metadata"
+# rights          the licence, or what the holder says about rights
+# rights_url      where that is said
+# home            its home page
+# design          the section on how we fetch and curate it
+# dates           the dates of what we take
+# status          "planned", "fetching" (we take it, no release has it) or "released"
+# batch_prefixes  for a source of scans: the first words of its batches' names,
+#                 up to the first `_`. A release stops on a batch whose first
+#                 word is in no entry.
+
+[[source]]
+id = "loc"
+name = "Chronicling America"
+holder = "Library of Congress, with the National Digital Newspaper Program's partners"
+takes = ["scans", "text", "metadata"]
+rights = "The Library of Congress believes the newspapers are in the public domain or have no known copyright restrictions."
+rights_url = "https://www.loc.gov/collections/chronicling-america/about-this-collection/rights-and-access/"
+home = "https://www.loc.gov/collections/chronicling-america/"
+design = "04 §4.1"
+status = "released"
+# The awardees' codes in LoC's batch list, 22 December 2026 (3,018 batches).
+batch_prefixes = [
+  "ak", "arhi", "au", "az", "cohi", "ct", "curiv", "deu", "dlc", "fu", "gu",
+  "hihouml", "iahi", "idhi", "in", "iune", "khi", "kyu", "lu", "mb", "mdu",
+  "me", "mimtptc", "mnhi", "mohi", "msar", "mthi", "nbu", "ncu", "ndhi", "nhd",
+  "njr", "nmu", "nn", "nvln", "ohi", "okhi", "oru", "prru", "pst", "rp", "scu",
+  "sdhi", "tu", "txdn", "uuml", "vi", "vnstcsc", "vtu", "wa", "whi", "wvu",
+  "wyu",
+]
+
+[[source]]
+id = "psu"
+name = "Pennsylvania Newspaper Archive"
+holder = "Penn State University Libraries, with partner institutions"
+takes = ["scans", "text"]
+rights = "Penn State says newspapers published before 1923 are considered in the public domain, and later ones may be protected by copyright."
+rights_url = "https://libraries.psu.edu/about/collections/digital-newspapers/pennsylvania-newspaper-archive/use-and-copyright-content"
+home = "https://panewsarchive.psu.edu/"
+design = "04 §4.12"
+dates = "Issues before 1931"
+status = "fetching"
+batch_prefixes = ["psu"]
+
+[[source]]
+id = "american-stories"
+name = "American Stories"
+holder = "Dell Research Harvard"
+takes = ["text"]
+rights = "CC BY 4.0"
+rights_url = "https://creativecommons.org/licenses/by/4.0/"
+home = "https://huggingface.co/datasets/dell-research-harvard/AmericanStories"
+design = "04 §4.9"
+dates = "1774 to 1963"
+status = "released"
+
+[[source]]
+id = "newspaper-navigator"
+name = "Newspaper Navigator"
+holder = "Library of Congress Labs (Lee et al., 2020)"
+takes = ["metadata"]
+rights = "CC0 1.0"
+rights_url = "https://creativecommons.org/publicdomain/zero/1.0/"
+home = "https://huggingface.co/datasets/biglam/newspaper-navigator"
+design = "04 §4.11"
+status = "fetching"
+
+[[source]]
+id = "census-gazetteer"
+name = "US Gazetteer, places"
+holder = "US Census Bureau"
+takes = ["metadata"]
+rights = "A work of the US government, in the public domain"
+rights_url = "https://www.usa.gov/government-copyright"
+home = "https://www.census.gov/geographies/reference-files/time-series/geo/gazetteer-files.html"
+design = "04 §4.6"
+status = "released"

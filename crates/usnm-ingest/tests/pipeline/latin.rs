@@ -638,6 +638,142 @@ async fn a_copy_without_locs_text_does_not_hide_ours() {
     assert_eq!(v2.pages, early_pages as u64 + 1, "each page counts once");
 }
 
+/// When LoC ships an empty copy of a page whose document is our reading of
+/// Penn State's scan, the page still counts for Penn State (04 §4.13).
+#[tokio::test]
+async fn an_empty_copy_from_loc_does_not_take_our_pages_from_penn_state() {
+    let e = env().await;
+    let pages = fixture_pages();
+    let blank = pages
+        .iter()
+        .find(|p| p.text.is_empty())
+        .expect("an empty page");
+    let page = |seq, text: &str| Page {
+        lccn: blank.lccn.clone(),
+        date: blank.date,
+        seq,
+        text: text.to_owned(),
+    };
+    let archive = |name: &str, pages: &[&Page]| {
+        let path = e.root.join(format!("{name}.tar.gz"));
+        write_archive(&path, pages, false, true);
+        listed(name, &path, None)
+    };
+    // Penn State has an empty page 80, page 81 with text, and no text for 90.
+    let (p80, p81, p90) = (
+        page(80, ""),
+        page(81, "The council met on Monday evening"),
+        page(90, ""),
+    );
+    curate(&e, vec![archive("psu_pst_a_ver01", &[&p80, &p81])]).await;
+    let row = |seq, loc_text, text| JaRow {
+        lccn: &blank.lccn,
+        date: blank.date,
+        seq,
+        batch: "psu_pst_a",
+        loc_text,
+        text,
+        ocred_at: 1,
+    };
+    put_overlay_part(
+        &e,
+        "ocr-ja/pages/a.parquet",
+        &[
+            row(80, "empty", "The relocation center held a meeting"),
+            row(90, "missing", "Moritz Drug Co, 2001 Larimer Street"),
+        ],
+    )
+    .await;
+    let sources = |v: String| {
+        let e = &e;
+        async move {
+            let m = e.reference_json(&format!("{v}/manifest.json")).await;
+            m["built_from"]["sources"].clone()
+        }
+    };
+    let counts = |id: &str, batches: u64, pages: u64| {
+        let day = (pages > 0).then_some(blank.date);
+        serde_json::json!({
+            "id": id, "batches": batches, "pages": pages, "titles": u64::from(pages > 0),
+            "first": day, "last": day,
+        })
+    };
+    let v1 = e.release_latin(5, true, true).await.expect("base");
+    assert_eq!(v1.pages, 3);
+    assert_eq!(
+        sources(v1.index_version).await,
+        serde_json::json!([counts("psu", 1, 3)])
+    );
+
+    // LoC's batch sorts first and has both of our pages, empty.
+    curate(&e, vec![archive("pst_a_ver01", &[&p80, &p90])]).await;
+    let v2 = e.release_latin(6, false, true).await.expect("delta");
+    assert_eq!(v2.pages, 3, "each page counts once");
+    assert_eq!(
+        sources(v2.index_version).await,
+        serde_json::json!([counts("loc", 1, 0), counts("psu", 1, 3)])
+    );
+}
+
+/// A page no batch has text or counts for keeps its document, and so its
+/// source, when the overlay has a newer reading of another source's scan.
+#[tokio::test]
+async fn a_newer_reading_of_another_scan_does_not_change_a_pages_source() {
+    let e = env().await;
+    let blank = fixture_pages()
+        .into_iter()
+        .find(|p| p.text.is_empty())
+        .expect("an empty page");
+    let page = |seq| Page {
+        lccn: blank.lccn.clone(),
+        date: blank.date,
+        seq,
+        text: "The council met on Monday evening".to_owned(),
+    };
+    let archive = |name: &str, p: &Page| {
+        let path = e.root.join(format!("{name}.tar.gz"));
+        write_archive(&path, &[p], false, true);
+        listed(name, &path, None)
+    };
+    let row = |batch, ocred_at| JaRow {
+        lccn: &blank.lccn,
+        date: blank.date,
+        seq: 90,
+        batch,
+        loc_text: "missing",
+        text: "Moritz Drug Co, 2001 Larimer Street",
+        ocred_at,
+    };
+    let pages_of = |v: String| {
+        let e = &e;
+        async move {
+            let m = e.reference_json(&format!("{v}/manifest.json")).await;
+            let sources = m["built_from"]["sources"].as_array().unwrap().clone();
+            sources
+                .iter()
+                .map(|s| {
+                    (
+                        s["id"].as_str().unwrap().to_owned(),
+                        s["pages"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    curate(&e, vec![archive("pst_a_ver01", &page(80))]).await;
+    put_overlay_part(&e, "ocr-ja/pages/a.parquet", &[row("pst_a", 1)]).await;
+    let v1 = e.release_latin(5, true, true).await.expect("base");
+    assert_eq!(pages_of(v1.index_version).await, [("loc".to_owned(), 2)]);
+
+    curate(&e, vec![archive("psu_pst_a_ver01", &page(81))]).await;
+    put_overlay_part(&e, "ocr-ja/pages/b.parquet", &[row("psu_pst_a", 2)]).await;
+    let v2 = e.release_latin(6, false, true).await.expect("delta");
+    assert_eq!(
+        pages_of(v2.index_version).await,
+        [("loc".to_owned(), 2), ("psu".to_owned(), 1)]
+    );
+}
+
 /// Our OCR's Latin text in a version laid out by decade (#203 with #123):
 /// its documents carry the `decade` field like LoC's, in the partitioned
 /// base and in a tagged delta, so a date-limited search that skips the

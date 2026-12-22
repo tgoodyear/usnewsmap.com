@@ -349,3 +349,91 @@ async fn quickwit_searches_hide_the_copies_a_delta_could_not_drop() {
     assert_eq!(ids(&deduped).await, 1);
     node.stop().await.unwrap();
 }
+
+/// The manifest counts a version's pages by where the scans are from, each
+/// page once, for the source whose copy is kept (04 §4.13).
+#[tokio::test]
+async fn the_manifest_counts_pages_by_source() {
+    let e = env().await;
+    let pages = fixture_pages();
+    let split = NaiveDate::from_ymd_opt(1897, 7, 1).unwrap();
+    let (early, late): (Vec<&Page>, Vec<&Page>) = pages.iter().partition(|p| p.date < split);
+    let archive = |name: &str, pages: &[&Page]| {
+        let path = e.root.join(format!("{name}.tar.gz"));
+        write_archive(&path, pages, false, true);
+        listed(name, &path, Some(sha256_file(&path)))
+    };
+    let counts = |id: &str, batches: u64, pages: &[&Page]| {
+        let titles: std::collections::BTreeSet<_> = pages.iter().map(|p| &p.lccn).collect();
+        serde_json::json!({
+            "id": id, "batches": batches, "pages": pages.len(), "titles": titles.len(),
+            "first": pages.iter().map(|p| p.date).min(),
+            "last": pages.iter().map(|p| p.date).max(),
+        })
+    };
+    // Penn State has 25 of LoC's pages: its batch's name sorts after `pst_`
+    // and before `wa_`, so it keeps the 15 `wa_` has and loses the 10 of
+    // `pst_`. A batch of no source is in the version but in no count.
+    curate(
+        &e,
+        vec![
+            archive("pst_a_ver01", &early[..10]),
+            archive("psu_pst_b_ver01", &early[..25]),
+            archive("wa_c_ver01", &early[10..]),
+            archive("batch_fx_ver01", &early[..5]),
+        ],
+    )
+    .await;
+    let p1 = e.release(1, false).await.unwrap();
+    assert_eq!(p1.pages, early.len() as u64);
+    let sources = |v: String| {
+        let e = &e;
+        async move {
+            let m = e.reference_json(&format!("{v}/manifest.json")).await;
+            m["built_from"]["sources"].clone()
+        }
+    };
+    // `batch_fx` sorts first and wins the 5 pages it shares.
+    let mut loc: Vec<&Page> = early[5..10].to_vec();
+    loc.extend(&early[25..]);
+    assert_eq!(
+        sources(p1.index_version).await,
+        serde_json::json!([counts("loc", 2, &loc), counts("psu", 1, &early[10..25])])
+    );
+
+    // A delta counts the whole version, not just its own batches.
+    curate(&e, vec![archive("psu_pst_d_ver01", &late)]).await;
+    let p2 = e.release(8, false).await.unwrap();
+    assert!(!p2.full);
+    let mut psu: Vec<&Page> = early[10..25].to_vec();
+    psu.extend(&late);
+    assert_eq!(
+        sources(p2.index_version).await,
+        serde_json::json!([counts("loc", 2, &loc), counts("psu", 2, &psu)])
+    );
+}
+
+/// A release stops before it indexes anything on a batch that no source in
+/// `catalog/sources.toml` has.
+#[tokio::test]
+async fn a_release_stops_on_a_batch_of_no_source() {
+    let e = env().await;
+    let pages = fixture_pages();
+    let all: Vec<&Page> = pages.iter().collect();
+    let path = e.root.join("batch_fx_ver01.tar.gz");
+    write_archive(&path, &all, false, true);
+    let sha256 = Some(sha256_file(&path));
+    curate(&e, vec![listed("batch_fx_ver01", &path, sha256)]).await;
+
+    let mut r = e.releaser(1, false);
+    r.synthetic = false;
+    let indexes = e.root.join("reference/indexes");
+    let err = r
+        .run(&mut usnm_ingest::sink::JsonlSink::new(indexes.clone()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("catalog/sources.toml"), "{err}");
+    assert!(err.contains("(first: batch_fx)"), "{err}");
+    assert!(!indexes.exists(), "nothing is indexed");
+}
