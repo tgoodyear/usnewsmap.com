@@ -17,7 +17,8 @@
 //!
 //! A node's merge gauges cover only that node, so the release reads them
 //! from every node in `USNM_WRITER_CLUSTER_NODES` (the cluster URL alone
-//! when unset). An indexer it isn't told about is covered only by the quiet
+//! when unset). `scripts/onprem/release.sh` refuses a list shorter than the
+//! cluster. A node the release isn't told about is covered only by the quiet
 //! period, which must then be longer than the cluster's longest merge.
 //!
 //! No final merges are forced (ingest v1's take a writer restart), so an
@@ -41,7 +42,7 @@ use super::{
 
 /// The cluster's REST URL; set, it turns the mode on.
 pub const URL_VAR: &str = "USNM_WRITER_CLUSTER_URL";
-/// The REST URLs of the cluster's indexers, separated by commas.
+/// The REST URLs of the cluster's nodes, separated by commas.
 pub const NODES_VAR: &str = "USNM_WRITER_CLUSTER_NODES";
 /// How long nothing may merge or change before an index counts as merged.
 pub const QUIET_VAR: &str = "USNM_WRITER_CLUSTER_QUIET_SECS";

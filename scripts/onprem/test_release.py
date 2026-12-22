@@ -120,7 +120,78 @@ class WriterCluster(ReleaseScript):
     """With USNM_WRITER_CLUSTER_URL, release and finish write through a running cluster: no
     Quickwit binary is needed or named."""
 
-    URL = "http://indexer-1:7280"
+    def setUp(self):
+        super().setUp()
+        self.URL = self.node(["a"])
+
+    def node(self, members):
+        """A node that lists `members` as its cluster's, and its URL."""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                nodes = [{"node_id": n} for n in members]
+                body = json.dumps({"ready_nodes": nodes[:1], "live_nodes": nodes[1:]}).encode()
+                self.send_response(200 if self.path == "/api/v1/cluster" else 404)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d" % server.server_port
+
+    def own_writer(self):
+        path = os.path.join(self.dir, "quickwit")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def record(self, *urls):
+        os.makedirs(self.run_dir, exist_ok=True)
+        with open(os.path.join(self.run_dir, "writer-cluster"), "w") as f:
+            f.write("".join(u + "\n" for u in urls))
+
+    def test_a_release_needs_every_node_of_the_cluster_listed(self):
+        url = self.node(["indexer", "metastore"])
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("more nodes (indexer metastore)", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=url, USNM_WRITER_CLUSTER_NODES=url + "/,http://metastore:7280",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_cluster_that_lists_no_nodes_is_refused(self):
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node([]))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("did not list its nodes", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_writer_of_its_own_waits_until_the_cluster_is_stopped(self):
+        self.record(self.URL)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        for step in (["release"], ["finish", "--index-version", VERSION]):
+            p = self.release("--step", *step, "--no-db-holds", USNM_QUICKWIT_BIN=self.own_writer())
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("still accepts connections", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_node_that_cannot_be_looked_up_is_not_stopped(self):
+        self.stage()
+        self.record("http://node.invalid:7280")
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("can't tell whether", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
 
     def test_the_default_runs_its_own_writer(self):
         p = self.release("--step", "release", "--no-db-holds", USNM_QUICKWIT_BIN="/nonexistent/quickwit")
@@ -152,6 +223,8 @@ class WriterCluster(ReleaseScript):
         )
         self.assertNotIn("--quickwit-bin", args)
         self.assertNotIn("--quickwit-metastore", args)
+        with open(os.path.join(self.run_dir, "writer-cluster")) as f:
+            self.assertEqual(f.read(), self.URL + "\n")
 
     def test_a_finish_on_a_cluster_needs_no_binary_either(self):
         os.makedirs(self.run_dir)
@@ -172,14 +245,8 @@ class WriterCluster(ReleaseScript):
         first, second = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        urls = ["http://127.0.0.1:%d" % s.getsockname()[1] for s in (first, second)]
-        p = self.release(
-            "--step", "release", "--no-db-holds",
-            USNM_WRITER_CLUSTER_URL=urls[0], USNM_WRITER_CLUSTER_NODES=", ".join(urls),
-        )
-        self.assertEqual(p.returncode, 0, p.stderr)
         self.stage()
-        os.remove(self.args_file)
+        self.record(*("http://127.0.0.1:%d" % s.getsockname()[1] for s in (first, second)))
         # The setting isn't there any more: the run directory has the nodes.
         for running in (first, second):
             for step in ("publish", "restore"):

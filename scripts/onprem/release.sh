@@ -127,14 +127,15 @@
 # USNM_QUICKWIT_BIN, and wait for the cluster's merges before the exact
 # count. The cluster's nodes must have file://DIR/qw as their metastore and
 # index root, with DIR at the same path on each of them and here, since
-# publish reads DIR/qw. USNM_WRITER_CLUSTER_NODES (every indexer's REST URL,
+# publish reads DIR/qw. USNM_WRITER_CLUSTER_NODES (every node's REST URL,
 # separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
 # USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
 # report) are passed on as set. Unset, nothing changes. The prune step never
 # uses the cluster: it runs its own Quickwit on the index account. Stop the
 # cluster before publish or restore, and keep it stopped until the copy and
 # any retry are done: a running node can still change DIR/qw. DIR/writer-cluster
-# records the nodes, and both steps refuse while one accepts connections.
+# records the nodes, and both steps refuse until each refuses connections. So
+# does a finish without the URL, which runs its own writer.
 #
 # Settings come from the environment, with prod's defaults: USNM_LAKE
 # (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
@@ -148,7 +149,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,147s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,148s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -345,25 +346,40 @@ else
   SETTINGS+=(--quickwit-bin "$QUICKWIT"
     --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")
 fi
-# A release or a finish needs a writer: the binary, unless a cluster writes.
+# A release or a finish needs a writer: the binary, unless a cluster writes. A writer of its own
+# opens the metastore a cluster may have written before, so that cluster must be stopped.
 need_writer() {
-  [ -n "$CLUSTER" ] || [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+  [ -z "$CLUSTER" ] || return 0
+  [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+  cluster_stopped
 }
-# The nodes of a cluster that writes DIR/qw, kept for the publish step, which may run without the
-# settings. Added to, not replaced: a finish can be given other nodes than its release.
+# The nodes of a cluster that writes DIR/qw, kept for the later steps, which may run without the
+# settings. Added to, not replaced: a finish can be given other nodes than its release. Every
+# member must be listed, whatever it runs: a metastore or janitor node changes DIR/qw too.
 record_cluster() {
   [ -n "$CLUSTER" ] || return 0
-  tr -s ', ' '\n' <<< "$CLUSTER,${USNM_WRITER_CLUSTER_NODES:-}" | sed '/^$/d' >> "$RUN/writer-cluster"
+  local listed members
+  listed=$(tr -s ', ' '\n' <<< "$CLUSTER,${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
+  members=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "${CLUSTER%/}/api/v1/cluster" |
+    jq -er '[.ready_nodes[], .live_nodes[] | .node_id] | unique | if length > 0 then .[] else error("no nodes") end') ||
+    die "the writer cluster at $CLUSTER did not list its nodes (/api/v1/cluster)"
+  [ "$(wc -l <<< "$listed")" -ge "$(wc -l <<< "$members")" ] ||
+    die "the writer cluster has more nodes ($(paste -s -d ' ' <<< "$members")) than USNM_WRITER_CLUSTER_NODES lists ($(paste -s -d ' ' <<< "$listed")): list every node, those that only run the metastore or the janitor too"
+  printf '%s\n' "$listed" >> "$RUN/writer-cluster"
 }
-# Publish copies DIR/qw file by file and compares it on a retry, so no node may still change it.
-# A node counts as running when its port accepts a connection, whatever it answers.
+# Publish copies DIR/qw file by file and compares it on a retry, and a writer of the step's own
+# deletes the staged splits it finds, so no node may still run. Only a refused connection says a
+# node is stopped: after a timeout or a failed lookup it may be running out of reach.
 cluster_stopped() {
   [ -e "$RUN/writer-cluster" ] || return 0
-  local url connected
+  local url address said
   while read -r url; do
-    connected=$(curl -s --noproxy '*' --connect-timeout 5 --max-time 10 -o /dev/null -w '%{time_connect}' "$url/health/livez" || true)
-    [[ $connected =~ ^0([.,]0*)?$ ]] ||
-      die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until the copy is done, since a running node can change $RUN/qw"
+    address=${url#*://}
+    if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "${address%:*}" "${address##*:}" 2>&1); then
+      die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until this step and any retry are done, since a running node can change $RUN/qw"
+    fi
+    [[ $said == *"Connection refused"* ]] ||
+      die "can't tell whether the writer cluster's node $url is stopped (it didn't refuse a connection: ${said:-no answer in 10 s}). If you know it is stopped, remove its line from $RUN/writer-cluster"
   done < <(sort -u "$RUN/writer-cluster")
 }
 
