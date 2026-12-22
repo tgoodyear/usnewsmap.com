@@ -186,11 +186,45 @@ class WriterCluster(ReleaseScript):
             self.assertFalse(os.path.exists(self.args_file))
         p = self.release(
             "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=indexer,
+            USNM_WRITER_CLUSTER_NODES=",".join([indexer, metastore, other]),
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("more than one cluster", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        p = self.release(
+            "--step", "release", "--no-db-holds",
             USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES="%s/, %s" % (indexer, metastore),
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         with open(os.path.join(self.run_dir, "writer-cluster")) as f:
             self.assertEqual(f.read().split(), sorted([indexer, metastore]))
+
+    def test_a_member_only_one_node_knows_must_be_listed(self):
+        a, b = self.node("a", ["a", "b"]), self.node("b", ["b", "a", "late"])
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("nodes of the writer cluster: c/late.", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def test_another_cluster_waits_until_the_first_is_stopped(self):
+        first = self.node("a", ["a"], cluster="first")
+        alias = self.URL.replace("127.0.0.1", "localhost")
+        self.record(first, alias)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        finish = ["--step", "finish", "--index-version", VERSION, "--no-db-holds"]
+        p = self.release(*finish, USNM_WRITER_CLUSTER_URL=self.URL)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("node %s still accepts connections" % first, p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        # The same node under another name isn't another cluster.
+        self.record(alias)
+        p = self.release(*finish, USNM_WRITER_CLUSTER_URL=self.URL)
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_a_member_counted_as_dead_must_be_listed(self):
         url = self.node("a", ["a"], dead=["b"])
@@ -211,7 +245,7 @@ class WriterCluster(ReleaseScript):
     def test_a_cluster_that_lists_no_nodes_is_refused(self):
         p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node(None, []))
         self.assertEqual(p.returncode, 1, p.stderr)
-        self.assertIn("did not list its nodes", p.stderr)
+        self.assertIn("did not list its cluster's nodes", p.stderr)
         self.assertFalse(os.path.exists(self.args_file))
 
     def test_a_stopped_node_may_have_an_ipv6_address_or_no_port(self):

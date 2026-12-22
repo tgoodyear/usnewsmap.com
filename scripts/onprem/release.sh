@@ -368,43 +368,63 @@ cluster_ids() {
 # dead must answer too: it may still run, cut off from the others.
 record_cluster() {
   [ -n "$CLUSTER" ] || return 0
-  local url listed members node id ids="" missing
+  local url listed node id seen ids="" members="" missing recorded
   listed=$(tr -s ', ' '\n' <<< "${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
   url=$(sed 's,/*$,,' <<< "$CLUSTER")
   [ -n "$listed" ] || listed=$url
-  members=$(cluster_ids "$url" '(.ready_nodes[], .live_nodes[], .dead_nodes[] | .node_id), .self_node_id') ||
-    die "the writer cluster at $CLUSTER did not list its nodes (/api/v1/cluster)"
+  # Every node's view counts: one can know a member that another doesn't yet.
   while read -r node; do
-    id=$(cluster_ids "$node" .self_node_id) ||
-      die "the writer cluster's node $node did not give its node id (/api/v1/cluster)"
-    ids+=$id$'\n'
+    seen=$(cluster_ids "$node" '(.ready_nodes[], .live_nodes[], .dead_nodes[] | .node_id), .self_node_id') &&
+      id=$(cluster_ids "$node" .self_node_id) ||
+      die "the writer cluster's node $node did not list its cluster's nodes (/api/v1/cluster)"
+    ids+=$id$'\n' members+=$seen$'\n'
   done <<< "$listed"
+  # The cluster URL is where the writes go: it must be one of the nodes polled.
+  id=$(cluster_ids "$url" .self_node_id) ||
+    die "the writer cluster at $CLUSTER did not list its nodes (/api/v1/cluster)"
+  members=$(printf '%s' "$members$id"$'\n' | sort -u)
   missing=$(grep -vxFf <(printf '%s' "$ids") <<< "$members" || true)
   [ -z "$missing" ] ||
     die "USNM_WRITER_CLUSTER_NODES lacks these nodes of the writer cluster: $(paste -s -d ' ' <<< "$missing"). List every node, those that only run the metastore or the janitor too. If the cluster counts one as dead, stop it and wait until /api/v1/cluster no longer has it"
+  [ "$(cut -d / -f 1 <<< "$members" | sort -u | wc -l)" -eq 1 ] ||
+    die "USNM_WRITER_CLUSTER_NODES has nodes of more than one cluster ($(paste -s -d ' ' <<< "$members")): only one may write $RUN/qw"
+  # A node an earlier step recorded is one of these, or stopped: two clusters never share DIR/qw.
+  recorded=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
+  while read -r node; do
+    [ -n "$node" ] || continue
+    ! id=$(cluster_ids "$node" .self_node_id 2>/dev/null) || ! grep -qxF -- "$id" <<< "$ids" || continue
+    node_stopped "$node"
+  done <<< "$recorded"
   printf '%s\n' "$url" "$listed" | sort -u >> "$RUN/writer-cluster"
+}
+# The recorded nodes, one a line; none without a record.
+recorded_nodes() {
+  [ ! -e "$RUN/writer-cluster" ] || sort -u "$RUN/writer-cluster"
 }
 # Publish copies DIR/qw file by file and compares it on a retry, and a writer of the step's own
 # deletes the staged splits it finds, so no node may still run. Only a refused connection says a
 # node is stopped: after a timeout or a failed lookup it may be running out of reach.
 cluster_stopped() {
-  [ -e "$RUN/writer-cluster" ] || return 0
-  local urls url host port said
-  urls=$(sort -u "$RUN/writer-cluster") || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
+  local urls url
+  urls=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
   [ -n "$urls" ] || return 0
   while read -r url; do
-    # http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them.
-    [[ $url =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[]+)(:([0-9]+))?$ ]] ||
-      die "$RUN/writer-cluster: not a node's URL: $url"
-    host=${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}
-    port=${BASH_REMATCH[5]}
-    [ -n "$port" ] || case "${BASH_REMATCH[1],,}" in https) port=443 ;; *) port=80 ;; esac
-    if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "$host" "$port" 2>&1); then
-      die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until this step and any retry are done, since a running node can change $RUN/qw"
-    fi
-    [[ $said == *"Connection refused"* ]] ||
-      die "can't tell whether the writer cluster's node $url is stopped (it didn't refuse a connection: ${said:-no answer in 10 s}). If you know it is stopped, remove its line from $RUN/writer-cluster"
+    node_stopped "$url"
   done <<< "$urls"
+}
+node_stopped() {
+  local url=$1 host port said
+  # http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them.
+  [[ $url =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[]+)(:([0-9]+))?$ ]] ||
+    die "$RUN/writer-cluster: not a node's URL: $url"
+  host=${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}
+  port=${BASH_REMATCH[5]}
+  [ -n "$port" ] || case "${BASH_REMATCH[1],,}" in https) port=443 ;; *) port=80 ;; esac
+  if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "$host" "$port" 2>&1); then
+    die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until this step and any retry are done, since a running node can change $RUN/qw"
+  fi
+  [[ $said == *"Connection refused"* ]] ||
+    die "can't tell whether the writer cluster's node $url is stopped (it didn't refuse a connection: ${said:-no answer in 10 s}). If you know it is stopped, remove its line from $RUN/writer-cluster"
 }
 
 case "$STEP" in
