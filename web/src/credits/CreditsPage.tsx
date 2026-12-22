@@ -5,6 +5,9 @@ import { Brand } from "../components/Brand";
 import { TITLES } from "../route";
 import { languageName } from "../lib/languages";
 import { count } from "../status/format";
+import { Ext } from "../status/parts";
+import { Rights } from "../sources/Rights";
+import { servedSources, type Source } from "../sources/registry";
 import { catalog, licenseHref, servingCredits, type Attribution, type UsedCredit } from "./data";
 
 function Credit({ entry, name, required }: { entry: Attribution; name: string; required: string[] }) {
@@ -39,6 +42,33 @@ function Credit({ entry, name, required }: { entry: Attribution; name: string; r
         )}
       </dl>
       {entry.note && <p>{entry.note}</p>}
+    </div>
+  );
+}
+
+const TAKES = { scans: "page scans", text: "text", metadata: "data" };
+
+function SourceCredit({ source }: { source: Source }) {
+  return (
+    <div className="ocr-credit">
+      <h3>{source.name}</h3>
+      <dl>
+        <dt>From</dt>
+        <dd>{source.holder}</dd>
+        <dt>What we use</dt>
+        <dd>
+          {source.takes.map((t) => TAKES[t]).join(", ")}
+          {source.dates && ` (${source.dates[0]!.toLowerCase()}${source.dates.slice(1)})`}
+        </dd>
+        <dt>Rights</dt>
+        <dd>
+          <Rights source={source} />
+        </dd>
+        <dt>Home page</dt>
+        <dd>
+          <Ext href={source.home}>{source.home}</Ext>
+        </dd>
+      </dl>
     </div>
   );
 }
@@ -83,7 +113,8 @@ export default function CreditsPage() {
           revision; current worker image pins are not attributed to older readings.
         </p>
         <p>
-          For American Stories dataset credits, see <a href="/datasets#ds-american-stories">dataset details</a>.
+          The newspaper scans, other texts and place data are credited under{" "}
+          <a href="#sources">Sources of pages, text and data</a>.
         </p>
         {status.isPending && <p role="status">Loading credits…</p>}
         {status.isError && <p role="alert">OCR credits could not be loaded. Please try again.</p>}
@@ -133,6 +164,15 @@ export default function CreditsPage() {
             ))}
           </section>
         ))}
+        <section id="sources" className="status-section">
+          <h2>Sources of pages, text and data</h2>
+          <p>
+            What of each source is in the index is on <a href="/datasets#datasets">Dataset details</a>.
+          </p>
+          {servedSources(sources).map((s) => (
+            <SourceCredit key={s.id} source={s} />
+          ))}
+        </section>
       </main>
       <footer className="credits">
         <a href="/">Search</a> · <a href="/datasets">Dataset details</a> · <a href="/privacy">Privacy</a> ·{" "}

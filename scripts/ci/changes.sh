@@ -234,7 +234,7 @@ quickwit_parity="$quickwit_common|^crates/usnm-search/tests/quickwit_parity\.rs$
 # shellcheck disable=SC2034 # read by name through ${!part}
 quickwit_pipeline="$quickwit_common|^crates/usnm-ingest/tests/pipeline/"
 # The web job also checks the format, so Prettier's config counts.
-web='^(web/|ocr/engines/engines\.toml$|ocr/engines/tesseract/models\.lock$|fixtures/|scripts/ci/(web-e2e|start-api-fixtures)\.sh$|\.prettier(rc\.json|ignore)$)'
+web='^(web/|catalog/sources\.toml$|ocr/engines/engines\.toml$|ocr/engines/tesseract/models\.lock$|fixtures/|scripts/ci/(web-e2e|start-api-fixtures)\.sh$|\.prettier(rc\.json|ignore)$)'
 # The Quickwit pin is the ingest image's base, so a new one republishes it.
 # Crates count for these two below, by closure.
 # shellcheck disable=SC2034 # read by name through ${!part}

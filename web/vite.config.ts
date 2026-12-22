@@ -17,9 +17,9 @@ export default defineConfig({
     { enforce: "pre", ...mdx() },
     react(),
     {
-      name: "ocr-credit-catalog",
+      name: "toml-catalogs",
       transform(text, id) {
-        if (!id.endsWith("/ocr/engines/engines.toml")) return;
+        if (!/\/(ocr\/engines\/engines|catalog\/sources)\.toml$/.test(id)) return;
         return { code: `export default ${JSON.stringify(parse(text))}`, map: null };
       },
     },

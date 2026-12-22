@@ -66,6 +66,7 @@ a {
 p a,
 .credits a,
 .dataset-facts a,
+.ocr-credit a,
 a:not(.brand):hover,
 a:not(.brand):focus-visible,
 .link-button:hover,

@@ -444,7 +444,7 @@ is invented. A changed page is never backdated behind its previous date.
 
 Vite also emits `sitemap-pages.json` with source-content fingerprints for `/`,
 `/privacy`, `/credits` and `/datasets`, following their local imports (including
-shared visible components and the OCR credit catalog) and source HTML shell.
+shared visible components, the OCR credit catalog and the registry of sources) and source HTML shell.
 It also has `/blog` and each post (`blogFingerprints` in `sitemap.ts`): a post's
 fingerprint is its `src/blog/posts.json` entry, its `.mdx` text and the modules
 that text imports (the charts), so a new or edited post leaves the other posts'

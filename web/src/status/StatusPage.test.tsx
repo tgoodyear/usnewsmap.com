@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ScanSource } from "../api/types";
+import { SOURCES } from "../sources/registry";
+import { DESCRIBED_SCANS } from "./DatasetSections";
 import DatasetsPage, { ErrorText } from "./StatusPage";
 
 const unavailable = {
@@ -81,6 +84,17 @@ function indexRun(r: Record<string, unknown>) {
     error: null,
     ...r,
   };
+}
+
+/** One source's row in `published.sources.scans`. */
+function scanCounts(id: string, pages: number, more: Partial<ScanSource> = {}): ScanSource {
+  return { id, batches: 1, pages, titles: 6, first: "1895-01-01", last: "1897-12-31", ...more };
+}
+
+/** The status document of a version whose scans are from `scans`. */
+function withScans(scans: ScanSource[]) {
+  const sources = { scans, american_stories: null, ja_latin: null, ocr_local: null };
+  return { ...body, published: { ...body.published, sources } };
 }
 
 /** `/v1/meta` for the fixture version: one searched field per text, title languages. */
@@ -659,6 +673,68 @@ describe("DatasetsPage", () => {
     // The served version's own time, under Index builds, is labelled the same way.
     expect(screen.getByText("Build finished", { selector: "dt" })).toBeTruthy();
     expect(screen.queryByText("Published", { selector: "dt" })).toBeNull();
+  });
+
+  it("describes every source of scans in the registry", () => {
+    // A release takes batches of these sources only (04 §4.13).
+    const scans = SOURCES.filter((x) => x.batch_prefixes?.length).map((x) => x.id);
+    expect(scans.length).toBeGreaterThan(0);
+    expect([...scans].sort()).toEqual([...DESCRIBED_SCANS].sort());
+    // And each has its section when a version has its pages.
+    serve(withScans(scans.map((id) => scanCounts(id, 10))));
+    renderPage();
+    return Promise.all(
+      scans.map((id) => screen.findByRole("heading", { level: 3, name: SOURCES.find((x) => x.id === id)!.name })),
+    );
+  });
+
+  it("shows Penn State's pages apart from the Library of Congress's", async () => {
+    serve(
+      withScans([
+        scanCounts("loc", 1500, { titles: 5 }),
+        scanCounts("psu", 372, { batches: 2, titles: 3, first: "1896-02-03", last: "1897-04-05" }),
+      ]),
+    );
+    renderPage();
+    const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
+    expect(penn.textContent).toContain("372 pages from 3 newspapers, in 2 batches, dated Feb 3, 1896 to Apr 5, 1897");
+    expect(penn.textContent).toContain("Issues before 1931");
+    expect(penn.textContent).toContain("When both have text, we normally keep the Library of Congress's.");
+    expect(penn.textContent).toContain("except on the pages we read again ourselves (below)");
+    expect(within(penn).getByRole("link", { name: "Rights statement" }).getAttribute("href")).toContain(
+      "libraries.psu.edu",
+    );
+    const loc = screen.getByRole("region", { name: "Chronicling America" });
+    expect(loc.textContent).toContain("1,500 pages from 5 newspapers");
+    expect(screen.getByRole("region", { name: "The datasets" }).textContent).toContain(
+      "Newspaper scans come from Chronicling America and from Penn State's Pennsylvania Newspaper Archive. Search combines the Library of Congress text, Penn State's text, ",
+    );
+    expect(screen.getByRole("contentinfo").textContent).toContain("and Penn State's Pennsylvania Newspaper Archive.");
+  });
+
+  it("leaves Penn State out while the version has none of its pages", async () => {
+    serve(withScans([scanCounts("loc", 1872), scanCounts("psu", 0, { titles: 0, first: null, last: null })]));
+    renderPage();
+    await screen.findByRole("region", { name: "Chronicling America" });
+    expect(screen.queryByText(/Penn State|Pennsylvania Newspaper Archive/)).toBeNull();
+  });
+
+  it("credits no page to the Library of Congress when the version has none of its scans", async () => {
+    // With a row of zero pages, and with no row.
+    for (const loc of [[scanCounts("loc", 0, { titles: 0, first: null, last: null })], []]) {
+      serve(withScans([...loc, scanCounts("psu", 1872)]));
+      renderPage();
+      const penn = await screen.findByRole("region", { name: "Pennsylvania Newspaper Archive" });
+      expect(penn.textContent).toContain("1,872 pages from 6 newspapers");
+      expect(screen.queryByRole("region", { name: "Chronicling America" })).toBeNull();
+      expect(screen.getByRole("region", { name: "The datasets" }).textContent).toContain(
+        "Newspaper scans come from Penn State's Pennsylvania Newspaper Archive. Search combines Penn State's text, ",
+      );
+      expect(screen.getByRole("contentinfo").textContent).toContain(
+        "Newspaper pages from Penn State's Pennsylvania Newspaper Archive.",
+      );
+      cleanup();
+    }
   });
 
   it("links Chronicling America at loc.gov and words the fixed text for the current index", async () => {
