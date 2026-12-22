@@ -2505,6 +2505,50 @@ class BoincJournalTests(unittest.TestCase):
             ingest_retry(good, native={"previous_image": "sha256:" + "a" * 64,
                                        "previous_timeout_secs": 1800, "target_host": 13}, tag="both")
 
+    def test_a_platform_reroute_retry_carries_both_notes(self):
+        # #1919: a page another platform's build failed is re-read natively on the one host named,
+        # so its journal has the native note and a provenance naming the parent platform (#2490).
+        def ingest_reroute(provenance=None, native=None, tag="ok"):
+            shutil.rmtree(self.journal, ignore_errors=True)
+            failed = self.other_job("sn00000001/1900-01-01/ed-1/seq-3")
+            retry = copy.deepcopy(failed)
+            retry.update(v=2, attempt=1, retry_of=failed["id"], id="d" * 64)
+            parent_image = "sha256:" + "c" * 64
+            self.assertNotEqual(retry["engine"]["image"], parent_image)
+            native = {"previous_image": parent_image, "target_host": 13,
+                      "previous_timeout_secs": retry["engine"]["timeout_secs"], **(native or {})}
+            provenance = {"retry_of": failed["id"], "parent_image": parent_image,
+                          "reason": "platform-reroute", "target_hosts": [13],
+                          "parent_platform": "windows_x86_64", **(provenance or {})}
+            provenance = {k: v for k, v in provenance.items() if v is not None}
+            terminal = {"error_mask": 2, "no_output_files": False, "marker_sha256": "33" * 32}
+            self.write(self.record(failed, stage="failed", error="failed for good", terminal=terminal))
+            ledger = {"batch_version": 1, "reason": "bulk", "language": "eng", "plan": "plan-a", "attempt": 1,
+                      "request_day": None, "queued_at": "2026-10-10T12:00:00.000000Z"}
+            body = {"previous_job": failed["id"], "previous_attempt": 0,
+                    "previous_workunit": "usnm_" + failed["id"], "previous_ledger": ledger,
+                    "terminal": terminal, "previous_error": "failed", "app_version_num": 7,
+                    "reviewed_reason": "reviewed", "native": native, "provenance": provenance}
+            self.write(self.record(retry, stage="reserved", retry=body))
+            return self.ingest(tag)
+
+        self.assertEqual(ingest_reroute()["inserted"], 2)
+        bad = {
+            "platform is upper case": ({"parent_platform": "Windows"}, None),
+            "platform is empty": ({"parent_platform": ""}, None),
+            "platform is too long": ({"parent_platform": "x" * 33}, None),
+            "platform is not a string": ({"parent_platform": 7}, None),
+            "platform without the re-route reason": ({"reason": "slow-class"}, None),
+            "re-route reason without a platform": ({"parent_platform": None}, None),
+            "host is not the native host": ({"target_hosts": [14]}, None),
+            "parent image is not the native one": ({"parent_image": "sha256:" + "b" * 64}, None),
+            "deadline is not the parent's": (None, {"previous_timeout_secs": 1}),
+            "more than 64 hosts": ({"target_hosts": list(range(1, 66))}, None),
+        }
+        for name, (provenance, native) in bad.items():
+            with self.subTest(name), self.assertRaises(c.CatalogError):
+                ingest_reroute(provenance, native, tag="bad-" + name.replace(" ", "-"))
+
     def test_a_half_prepared_job_directory_is_skipped_and_counted(self):
         self.write(self.record())
         (self.journal / "jobs" / ("9" * 64)).mkdir()
