@@ -2,6 +2,8 @@ import { useId, useState, type ReactNode } from "react";
 import { dateFromDay, formatDate } from "../lib/time";
 import { LIST_LENGTH, MOST_SHOWN, ShownList, type ListLengths } from "./ListLength";
 import type { DaysResponse } from "../api/types";
+import { PHONE, useMediaQuery } from "../lib/useMediaQuery";
+import { ExampleSummary } from "./ExampleSummary";
 
 /** The Median date lists leave out places with fewer matching pages than this: one page has a date, not a median. */
 export const MIN_MEDIAN_PAGES = 5;
@@ -198,6 +200,7 @@ export function ListsPanel({
   children: ReactNode;
 }) {
   const [open, setOpen] = useListsOpen();
+  const narrow = useMediaQuery(PHONE);
   const body = useId();
   if (!open) {
     return (
@@ -215,6 +218,7 @@ export function ListsPanel({
   }
   return (
     <aside className={`panel lists ${className ?? ""}`.trim()} aria-label={label}>
+      {!narrow && <ExampleSummary />}
       <header className="panel__head">
         <h2>{title}</h2>
         <button

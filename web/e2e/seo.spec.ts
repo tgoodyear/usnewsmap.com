@@ -204,6 +204,21 @@ test("sitemap searches remain readable when an extension blocks scripts", async 
   await expect(landing.getByRole("region", { name: "Sample results" }).locator("ol > li")).toHaveCount(10);
 });
 
+test("an example's results are headed by its name and show its summary once", async ({ page }) => {
+  test.skip(!withApi, "the API renders the example's section");
+  await page.goto("/examples/cross-of-gold");
+  await expect(page.getByTestId("map")).toBeVisible({ timeout: 50_000 });
+  await expect(page.getByRole("heading", { level: 1 })).toHaveText("Cross of Gold, 1896");
+  await expect(page.locator(".example-summary")).toBeVisible();
+  await expect(page.locator("#search-about .written-summary")).toBeHidden();
+  const options = page.getByRole("button", { name: /^Options/ });
+  await expect(options).toHaveAttribute("aria-expanded", "false");
+  const accessibility = await new AxeBuilder({ page })
+    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+    .analyze();
+  expect(accessibility.violations).toEqual([]);
+});
+
 test("sitemap searches remain readable with JavaScript enabled and API access blocked", async ({ page }) => {
   test.skip(!withApi, "the API renders the search landing page");
   const apiRequests: string[] = [];

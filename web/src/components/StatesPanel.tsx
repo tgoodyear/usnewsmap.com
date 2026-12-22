@@ -7,6 +7,8 @@ import {
   STATE_COLORS,
   type StateTotal,
 } from "../engine/states";
+import { PHONE, useMediaQuery } from "../lib/useMediaQuery";
+import { ExampleSummary } from "./ExampleSummary";
 
 const css = (color: number[]) => `rgb(${color.slice(0, 3).join(",")})`;
 export function StatesLegend({ breaks }: { breaks: number[] }) {
@@ -70,6 +72,7 @@ export function StatesTable({
     key: "name",
     desc: false,
   });
+  const narrow = useMediaQuery(PHONE);
   const sorted = [...rows].sort((a, b) => {
     const av = a[sort.key],
       bv = b[sort.key];
@@ -86,6 +89,7 @@ export function StatesTable({
   ] as const;
   return (
     <section className="states-panel table-wrap" aria-label="States table">
+      {!narrow && <ExampleSummary />}
       <h2>States in this window</h2>
       <p>
         Modern borders, including DC and territories. Filter buttons add to the state filter; remove states in the

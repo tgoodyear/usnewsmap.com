@@ -291,12 +291,12 @@ function exampleForView(view: ViewState) {
   );
 }
 
-/** Whether an address is an example's and still finds the example's own pages. */
-export function findsExamplePages(url: string): boolean {
+/** The example an address opens, while it still finds the example's own pages. */
+export function exampleForUrl(url: string): Example | undefined {
   const example = exampleForPath(url.split("?")[0]!);
-  if (!example) return false;
+  if (!example) return undefined;
   const view = parseViewUrl(url);
-  return FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key]));
+  return FILTERS.every((key) => same(view[key], example.view[key] ?? DEFAULTS[key])) ? example : undefined;
 }
 
 /** `text` in at most `limit` characters, cut at a space if its second half has one. */
