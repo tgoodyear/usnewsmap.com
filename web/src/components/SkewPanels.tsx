@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { formatTimes } from "../lib/skewScale";
 import { formatExpected, formatRange, type SkewInfo } from "../lib/skewText";
+import { PHONE, useMediaQuery } from "../lib/useMediaQuery";
 import { dateFromDay } from "../lib/time";
 import { ShownList, type ListLengths } from "./ListLength";
 import { ListsPanel } from "./PlaceLists";
@@ -198,9 +199,11 @@ export function skewCsv(rows: SkewRow[]): string {
 }
 
 export function DownloadCsv({ rows, filename }: { rows: SkewRow[]; filename: string }) {
+  const narrow = useMediaQuery(PHONE);
   return (
     <button
       type="button"
+      aria-label="Download CSV"
       className="button"
       onClick={() => {
         const url = URL.createObjectURL(new Blob([skewCsv(rows)], { type: "text/csv" }));
@@ -211,7 +214,7 @@ export function DownloadCsv({ rows, filename }: { rows: SkewRow[]; filename: str
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }}
     >
-      Download CSV
+      {narrow ? "CSV" : "Download CSV"}
     </button>
   );
 }

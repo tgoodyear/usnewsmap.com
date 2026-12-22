@@ -791,6 +791,28 @@ select {
     margin-left: auto;
   }
 }
+/* Phones: the view, the measure's options and Share in one row, then the measures. */
+@media (max-width: 640px) {
+  .toolbar__options {
+    flex-basis: auto;
+  }
+  .toolbar__options:empty {
+    display: none;
+  }
+  .toolbar {
+    column-gap: 6px;
+  }
+  .toolbar .segmented button {
+    padding-inline: 8px;
+  }
+  /* Wide enough for "Copied". */
+  .toolbar__share {
+    min-width: 4.5em;
+  }
+  .measure {
+    flex-basis: 100%;
+  }
+}
 .mentions {
   margin: 0;
   padding: 0 16px 8px;

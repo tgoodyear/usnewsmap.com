@@ -674,6 +674,67 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
     </>
   );
 
+  // The toolbar's controls. Tab follows the rows they sit in, so phones have their own order: the
+  // view, the measure's options and Share in one row, then the measures. Elsewhere the options, which
+  // come and go with the measure, sit left of the controls every measure has. Either way those keep
+  // their place whichever measure is chosen.
+  const measureOptions = (
+    <div key="options" className="toolbar__options">
+      {/* The relative-rate view draws points only (doc 11, 11.6), and the layer means
+          nothing while the table is shown (the Table view, or no WebGL). */}
+      {view.norm === "raw" && view.tab === "map" && webgl && (
+        <label>
+          <span className="visually-hidden">Map layer</span>
+          <select
+            value={view.layer === "states" && !supportsStates ? "points" : view.layer}
+            onChange={(e) => setView({ layer: e.target.value as ViewState["layer"] })}
+          >
+            <option value="points">Points</option>
+            <option value="heat">Heat</option>
+            {supportsStates && <option value="states">States</option>}
+          </select>
+        </label>
+      )}
+      {norm === "skew" && data && (
+        <DownloadCsv
+          rows={skewListed}
+          filename={`usnewsmap-relative-rate-${version}-${bucketStart(data.bucket.unit, data.bucket.from, t)}.csv`}
+        />
+      )}
+    </div>
+  );
+  const viewToggle = (
+    <div key="view" className="segmented toolbar__view" role="group" aria-label="View">
+      {(["map", "table"] as const).map((tab) => (
+        <button key={tab} type="button" aria-pressed={view.tab === tab} onClick={() => setView({ tab })}>
+          {tab === "map" ? "Map" : "Table"}
+        </button>
+      ))}
+    </div>
+  );
+  const measures = (
+    <MeasureToggle
+      key="measures"
+      norm={view.norm}
+      onChange={(n) => setView({ norm: n })}
+      baseline={baselineNote(data?.baseline)}
+      unavailable={
+        // Both show Pages (supportedNorm); the button says why (#229).
+        view.source === "congress"
+          ? { skew: "Not for Congress pages yet: they have no pages-published counts." }
+          : view.lccn.length > 0
+            ? {
+                skew:
+                  view.lccn.length === 1
+                    ? "Not for one newspaper: pages published aren't counted per newspaper."
+                    : "Not for chosen newspapers: pages published aren't counted per newspaper.",
+              }
+            : undefined
+      }
+    />
+  );
+  const share = <ShareButton key="share" />;
+
   return (
     <div className={view.q ? "app" : "app app--empty"} data-search-error={meta.isError || placesFailed || !!problem}>
       <header className="topbar">
@@ -804,57 +865,7 @@ export function App({ searchLinks }: { searchLinks?: readonly { href: string; la
                 ) : (
                   counts
                 )}
-                {/* Options for one measure sit left of the controls every measure has, which keep
-                    their place against the right edge whichever measure is chosen. */}
-                <div className="toolbar__options">
-                  {/* The relative-rate view draws points only (doc 11, 11.6), and the layer means
-                      nothing while the table is shown (the Table view, or no WebGL). */}
-                  {view.norm === "raw" && view.tab === "map" && webgl && (
-                    <label>
-                      <span className="visually-hidden">Map layer</span>
-                      <select
-                        value={view.layer === "states" && !supportsStates ? "points" : view.layer}
-                        onChange={(e) => setView({ layer: e.target.value as ViewState["layer"] })}
-                      >
-                        <option value="points">Points</option>
-                        <option value="heat">Heat</option>
-                        {supportsStates && <option value="states">States</option>}
-                      </select>
-                    </label>
-                  )}
-                  {norm === "skew" && data && (
-                    <DownloadCsv
-                      rows={skewListed}
-                      filename={`usnewsmap-relative-rate-${version}-${bucketStart(data.bucket.unit, data.bucket.from, t)}.csv`}
-                    />
-                  )}
-                </div>
-                <div className="segmented toolbar__view" role="group" aria-label="View">
-                  {(["map", "table"] as const).map((tab) => (
-                    <button key={tab} type="button" aria-pressed={view.tab === tab} onClick={() => setView({ tab })}>
-                      {tab === "map" ? "Map" : "Table"}
-                    </button>
-                  ))}
-                </div>
-                <MeasureToggle
-                  norm={view.norm}
-                  onChange={(n) => setView({ norm: n })}
-                  baseline={baselineNote(data?.baseline)}
-                  unavailable={
-                    // Both show Pages (supportedNorm); the button says why (#229).
-                    view.source === "congress"
-                      ? { skew: "Not for Congress pages yet: they have no pages-published counts." }
-                      : view.lccn.length > 0
-                        ? {
-                            skew:
-                              view.lccn.length === 1
-                                ? "Not for one newspaper: pages published aren't counted per newspaper."
-                                : "Not for chosen newspapers: pages published aren't counted per newspaper.",
-                          }
-                        : undefined
-                  }
-                />
-                <ShareButton />
+                {narrow ? [viewToggle, measureOptions, share, measures] : [measureOptions, viewToggle, measures, share]}
               </div>
 
               {narrow && tables && <ExampleSummary />}

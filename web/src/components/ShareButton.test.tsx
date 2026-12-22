@@ -50,6 +50,19 @@ describe("Share preview preparation", () => {
     });
   });
 
+  it("reads Copied on phones, and keeps Link copied as its name", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(max-width: 640px)",
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(metadata()).mockResolvedValueOnce(png()));
+    render(<ShareButton />);
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    expect((await screen.findByRole("button", { name: "Link copied" })).textContent).toBe("Copied");
+  });
+
   it("waits past a static fallback and bounds preparation when rendering never completes", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
