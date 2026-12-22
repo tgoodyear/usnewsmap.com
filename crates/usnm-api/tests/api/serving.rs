@@ -930,6 +930,26 @@ async fn legacy_searches_redirect_and_curated_results_render_without_javascript(
         r#"<nav id="related-searches" aria-label="More newspaper searches"><h2>More searches from 1877–1900</h2><ul><li><a href="/examples/populists">"#
     ), "{body}");
     assert!(!body.contains(r#"<li><a href="/examples/cross-of-gold">"#));
+    // "About this search" stays below the app, before the related links.
+    let about = body
+        .split(r#"<section id="search-about""#)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        about.contains("About this search: Cross of Gold, 1896</h2>"),
+        "{about}"
+    );
+    assert!(about.contains(" matching pages in "), "{about}");
+    assert!(about.contains("<p>Places with the most matching pages:</p><ol><li>Fixture City B (New York area), NY: 43 pages</li>"), "{about}");
+    assert!(
+        about.contains("<details><summary>Sample pages: the "),
+        "{about}"
+    );
+    assert!(
+        about.find("</section>") < about.find(r#"<nav id="related-searches""#),
+        "{about}"
+    );
+    assert!(body.find(r#"<div id="search-landing">"#) < body.find(r#"<section id="search-about""#));
     assert!(body.contains("</ul></nav></body>"), "{body}");
     assert!(!body.contains(r#"id="site-fallback""#));
     assert!(!body.contains(r#"class="visually-hidden" inert"#));
