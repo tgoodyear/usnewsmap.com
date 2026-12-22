@@ -2165,6 +2165,84 @@ class BoincJournalTests(unittest.TestCase):
         job["id"] = c.boinc_job_identity(job)
         return job
 
+    def test_a_result_with_the_default_kind_written_out_matches_a_job_without_it(self):
+        # #2490: the bridge serializes the default kind away, so either spelling is the same engine.
+        self.assertNotIn("kind", self.job["engine"])
+        result = self.result()
+        result["engine"] = dict(result["engine"], kind="tesseract")
+        self.write(self.record(stage="published"), result)
+        self.assertEqual(self.ingest()["inserted"], 1)
+        self.assertEqual(self.runs()[0]["data"]["result"]["elapsed_ms"], 4200)
+
+    def test_another_kind_in_the_result_is_still_rejected(self):
+        result = self.result()
+        result["engine"] = dict(result["engine"], kind="ndlocr-lite")
+        self.write(self.record(stage="published"), result)
+        with self.assertRaisesRegex(c.CatalogError, "does not match its job"):
+            self.ingest()
+
+    def test_a_journal_over_one_batch_is_ingested_in_parts_and_reruns_cleanly(self):
+        # #2490: a journal over the batch limit used to fail whole. The limit is lowered here so
+        # five jobs stand in for more than 10,000.
+        for number in range(5):
+            self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-%d" % (number + 2))))
+        with mock.patch.object(c, "BOINC_PART_EVENTS", 2):
+            first = self.ingest("big")
+            self.assertEqual((first["inserted"], first["parts"], first["replayed"]), (5, 3, False))
+            self.assertEqual(len(self.runs()), 5)
+            parts = sorted(path.name for path in self.work.glob("big.p*.jsonl"))
+            self.assertEqual(parts, ["big.p0001.jsonl", "big.p0002.jsonl", "big.p0003.jsonl"])
+            self.assertFalse((self.work / "big.jsonl").exists())
+            # A run cut short after its first part: the same read again finishes the rest.
+            (self.work / "big.p0003.jsonl").unlink()
+            (self.work / "big.p0002.jsonl").unlink()
+            conn = sqlite3.connect(self.db)
+            with conn:
+                conn.execute("DELETE FROM latest WHERE event_id IN (SELECT event_id FROM events "
+                             "WHERE batch_id IN ('big.p0002','big.p0003'))")
+                conn.execute("DELETE FROM events WHERE batch_id IN ('big.p0002','big.p0003')")
+                conn.execute("DELETE FROM batches WHERE batch_id IN ('big.p0002','big.p0003')")
+            conn.close()
+            again = self.ingest("big")
+            self.assertEqual((again["inserted"], again["replayed_parts"]), (3, 1))
+            self.assertEqual(self.ingest("big")["replayed"], True)
+            self.assertEqual(len(self.runs()), 5)
+            # A part file that differs from this read is refused, not overwritten.
+            (self.work / "big.p0001.jsonl").write_text("{}\n")
+            with self.assertRaisesRegex(c.CatalogError, "exists with other content"):
+                self.ingest("big")
+
+    def test_a_part_is_also_cut_by_size(self):
+        for number in range(3):
+            self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-%d" % (number + 2))))
+        c.ingest_boinc_journal(self.work / "probe.sqlite", self.journal, self.work / "probe.jsonl", "probe",
+                               "bridge-test-fixture", "2026-10-11T00:00:00Z")
+        line = max(len(raw) + 1 for raw in (self.work / "probe.jsonl").read_bytes().splitlines())
+        with mock.patch.object(c, "MAX_BATCH", 2 * line + 4):  # Two lines fit, two with suffixes do not.
+            result = self.ingest("sized")
+        self.assertEqual((result["inserted"], result["parts"]), (3, 3))
+        # A read that fits one batch unsuffixed stays one batch, even at the edge.
+        with mock.patch.object(c, "MAX_BATCH", 3 * line + 4):
+            again = c.ingest_boinc_journal(self.work / "edge.sqlite", self.journal, self.work / "edge.jsonl",
+                                           "edge", "bridge-test-fixture", "2026-10-11T00:00:00Z")
+        self.assertEqual(again["parts"], 1)
+
+    def test_a_batch_id_keeps_its_layout(self):
+        self.write(self.record())
+        self.ingest("layout")
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-2")))
+        self.write(self.record(self.other_job("sn00000001/1900-01-01/ed-1/seq-3")))
+        with mock.patch.object(c, "BOINC_PART_EVENTS", 2), \
+                self.assertRaisesRegex(c.CatalogError, "another part layout"):
+            c.ingest_boinc_journal(self.db, self.journal, self.work / "layout2.jsonl", "layout",
+                                   "bridge-test-fixture", "2026-10-11T00:00:00Z")
+
+    def test_a_fifo_at_the_evidence_path_is_refused_without_waiting(self):
+        self.write(self.record())
+        os.mkfifo(self.work / "fifo.jsonl")
+        with self.assertRaisesRegex(c.CatalogError, "regular file"):
+            self.ingest("fifo")
+
     def test_the_fixture_job_id_is_the_contract_crates_real_hash(self):
         self.assertEqual(c.boinc_job_identity(self.job), self.job["id"])
 
