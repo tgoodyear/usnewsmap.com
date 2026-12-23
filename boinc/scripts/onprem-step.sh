@@ -573,6 +573,11 @@ print(f"received {count} files ({total} bytes), pruned {pruned}")
   exit 0
 fi
 
+# Where a step's container has its other mounts or its own system files. A kept-scans directory
+# there, or above it, would be a second mount at the same place or hide what the step needs.
+# archive_history.py has the same list as STEP_PATHS; a test compares them.
+STEP_PATHS='^/((project|handoff-state|retry-journal|scans|lake-state|bin|dev|etc|lib|lib64|proc|run|sbin|sys|usr|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)$'
+
 # The directories $CONF/kept-scans names, in KEPT_DIRS. The archive's bridge step and the steps
 # that mount them read the file by the same rules, so that the archive never relies on a copy in
 # a directory that a retry refuses.
@@ -588,6 +593,7 @@ read_kept_scans() {
     while [[ $dir == */ ]]; do dir=${dir%/}; done
     [[ -n $dir && $dir != *//* && ! $dir =~ (^|/)\.(/|$) ]] ||
       die "$CONF/kept-scans: a path has no empty or . part and is not /"
+    [[ ! $dir =~ $STEP_PATHS ]] || die "$CONF/kept-scans: $dir is a place the step's container uses itself"
     [[ $seen != *":$dir:"* ]] || continue
     seen+="$dir:"
     [ "${#KEPT_DIRS[@]}" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
@@ -942,6 +948,8 @@ if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = 
     if [ -d "$kept_dir" ]; then
       # Its real path as well when the name is a link, so the name works in the container.
       kept_real=$(readlink -f "$kept_dir")
+      [[ ! $kept_real =~ $STEP_PATHS ]] ||
+        die "$CONF/kept-scans: $kept_dir leads to $kept_real, a place the step's container uses itself"
       for kept_to in "$kept_real" "$kept_dir"; do
         [[ $kept_mounted != *":$kept_to:"* ]] || continue
         kept_mounted+="$kept_to:"

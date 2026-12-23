@@ -1356,6 +1356,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
+    def test_a_kept_directory_where_a_retry_has_another_mount_does_not_count(self):
+        script = (Path(archive.__file__).parent / "onprem-step.sh").read_text()
+        self.assertIn(f"\nSTEP_PATHS='{archive.STEP_PATHS.pattern}'\n", script)
+        # By name in the options, and by where a link leads when the copy is looked up.
+        link = Path(self.tmp.name) / "kept"
+        link.symlink_to("/usr")
+        self.assertIsNone(archive.mounted_path(link / "bin", [link]))
+        for clear in ("/tank/project", "/projects", "/var/kept", "/tmp/kept"):
+            self.assertEqual(archive.kept_root(clear), clear)
+
     def test_the_kept_directories_are_at_most_eight_different_ones(self):
         roots = [part for n in range(8) for part in ("--kept-root", f"/kept/{n}")]
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1497,6 +1507,9 @@ class BridgeTests(unittest.TestCase):
                       ("--leave-kept-pages", "--kept-root", "/kept/a b"),
                       ("--leave-kept-pages", "--kept-root", "/."),
                       ("--leave-kept-pages", "--kept-root", "/kept/./x"),
+                      ("--leave-kept-pages", "--kept-root", "/project"),
+                      ("--leave-kept-pages", "--kept-root", "/handoff-state/x/"),
+                      ("--leave-kept-pages", "--kept-root", "/var"),
                       ("--leave-kept-pages", "--kept-root", "/kept//x")):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
                 self.assertRaises(SystemExit, archive.main, self.argv(*extra))

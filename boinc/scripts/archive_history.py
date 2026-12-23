@@ -119,6 +119,11 @@ KEPT_BATCH = re.compile(r"[A-Za-z0-9_-]+")
 KEPT_SETS = ("keep", "buffer")
 KEPT_ROOT = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
 MAX_KEPT_ROOTS = 8
+# Where a step's container has its other mounts or its own system files (onprem-step.sh's
+# STEP_PATHS): no retry can be given a kept directory there.
+STEP_PATHS = re.compile(
+    r"^/((project|handoff-state|retry-journal|scans|lake-state|bin|dev|etc|lib|lib64|proc|run|sbin|sys|usr"
+    r"|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)$")
 # What stage_scans.py leaves at the top of the scan staging tree, which is pruned after four
 # days: a copy there is not a kept copy.
 STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
@@ -2024,7 +2029,8 @@ def mounted_path(path, roots):
     for root in roots:
         with contextlib.suppress(OSError):
             real = os.path.realpath(root, strict=True)
-            if ":" in real:  # podman's -v cannot name it, so no retry starts
+            # podman's -v cannot name it, or its place is taken: no retry starts
+            if ":" in real or STEP_PATHS.search(real):
                 return None
             seen.update({os.path.normpath(root): real, real: real})
     for _ in range(40):
@@ -2221,6 +2227,8 @@ def kept_root(text):
     if not KEPT_ROOT.fullmatch(text) or ".." in text or not path or {"", "."} & set(path.split("/")[1:]):
         raise argparse.ArgumentTypeError(
             "an absolute path of letters, digits, . _ - and /, with no empty, . or .. part, and not /")
+    if STEP_PATHS.search(path):
+        raise argparse.ArgumentTypeError("a place the container of a retry uses itself")
     return path
 
 

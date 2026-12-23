@@ -631,7 +631,7 @@ class OnpremStep(unittest.TestCase):
             self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
             self.assertTrue(log.read_text().endswith(" --kept-root /kept/one\n"))
             runs = log.read_text()
-            for bad in ("/kept/a b\n", "/kept/../x\n", "/\n", "".join(f"/kept/{n}\n" for n in range(9))):
+            for bad in ("/kept/a b\n", "/kept/../x\n", "/\n", "/project\n", "/handoff-state/\n", "".join(f"/kept/{n}\n" for n in range(9))):
                 with self.subTest(bad=bad):
                     kept.write_text(bad)
                     done = self.archive(root, self.batch_files())
@@ -955,7 +955,11 @@ class OnpremStep(unittest.TestCase):
         done = self.run_step(*base)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias} (2 mounted read-only", done.stdout)
-        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/."):
+        # A place the container uses itself is refused by name and when a link leads there.
+        taken = kept.parent / "kept-taken"
+        taken.symlink_to("/usr")
+        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/.", "/project", "/handoff-state/",
+                    "/retry-journal/x", "/var", "/tmp", str(taken)):
             with self.subTest(bad=bad):
                 kept_file.write_text(bad + "\n")
                 done = self.run_step(*base)
