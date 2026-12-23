@@ -1361,8 +1361,11 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(f"\nSTEP_PATHS='{archive.STEP_PATHS.pattern}'\n", script)
         # By name in the options, and by where a link leads when the copy is looked up.
         link = Path(self.tmp.name) / "kept"
-        link.symlink_to("/usr")
-        self.assertIsNone(archive.mounted_path(link / "bin", [link]))
+        for place, below in (("/usr", "bin"), ("/", "usr"), ("/var", "lib")):
+            with self.subTest(place=place):
+                link.symlink_to(place)
+                self.assertIsNone(archive.mounted_path(link / below, [link]))
+                link.unlink()
         for clear in ("/tank/project", "/projects", "/var/kept", "/tmp/kept"):
             self.assertEqual(archive.kept_root(clear), clear)
 

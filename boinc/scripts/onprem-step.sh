@@ -574,9 +574,9 @@ print(f"received {count} files ({total} bytes), pruned {pruned}")
 fi
 
 # Where a step's container has its other mounts or its own system files. A kept-scans directory
-# there, or above it, would be a second mount at the same place or hide what the step needs.
+# there, or above it (/ too), would be a second mount at the same place or hide what the step needs.
 # archive_history.py has the same list as STEP_PATHS; a test compares them.
-STEP_PATHS='^/((project|handoff-state|retry-journal|scans|lake-state|bin|dev|etc|lib|lib64|proc|run|sbin|sys|usr|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)$'
+STEP_PATHS='^/((project|handoff-state|retry-journal|scans|lake-state|bin|dev|etc|lib|lib64|proc|run|sbin|sys|usr|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)?$'
 
 # The directories $CONF/kept-scans names, in KEPT_DIRS. The archive's bridge step and the steps
 # that mount them read the file by the same rules, so that the archive never relies on a copy in

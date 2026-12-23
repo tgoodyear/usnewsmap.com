@@ -956,10 +956,11 @@ class OnpremStep(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias} (2 mounted read-only", done.stdout)
         # A place the container uses itself is refused by name and when a link leads there.
-        taken = kept.parent / "kept-taken"
+        taken, whole = kept.parent / "kept-taken", kept.parent / "kept-whole"
         taken.symlink_to("/usr")
+        whole.symlink_to("/")
         for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/.", "/project", "/handoff-state/",
-                    "/retry-journal/x", "/var", "/tmp", str(taken)):
+                    "/retry-journal/x", "/var", "/tmp", str(taken), str(whole)):
             with self.subTest(bad=bad):
                 kept_file.write_text(bad + "\n")
                 done = self.run_step(*base)

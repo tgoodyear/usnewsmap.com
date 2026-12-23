@@ -123,7 +123,7 @@ MAX_KEPT_ROOTS = 8
 # STEP_PATHS): no retry can be given a kept directory there.
 STEP_PATHS = re.compile(
     r"^/((project|handoff-state|retry-journal|scans|lake-state|bin|dev|etc|lib|lib64|proc|run|sbin|sys|usr"
-    r"|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)$")
+    r"|var/opt/azcmagent)(/.*)?|tmp|var|var/opt)?$")
 # What stage_scans.py leaves at the top of the scan staging tree, which is pruned after four
 # days: a copy there is not a kept copy.
 STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
