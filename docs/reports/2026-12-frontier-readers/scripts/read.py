@@ -14,7 +14,8 @@ PROMPT = ("Transcribe exactly the printed text in the image. Keep the original s
     "unreadable, write [?] for it. Output only the transcription.")
 PARTS = " The images are consecutive parts of one column, from top to bottom. Transcribe them as one text."
 MAX_TOKENS = 16000
-LONG_EDGE = 2576
+LONG_EDGE = 2576  # rows of a strip; pages/whole.py lowers it for wide images
+MAX_SIDE = 2576   # the size the API scales a larger picture down to; never changed
 PRICE = {"claude-haiku-5-5": (.10, .50), "claude-sonnet-5-6": (2, 10), "claude-opus-5-6": (4, 20), "claude-fable-5-2": (8, 40)}
 MAX_BYTES = 200 * 2**20
 
@@ -33,10 +34,10 @@ def strips(data):
     return out
 
 def fit(data):
-    """The API refuses a side over 8,000 px and scales any other picture down to LONG_EDGE. A wider piece is scaled to that size here."""
+    """The API refuses a side over 8,000 px and scales any other picture down to MAX_SIDE. A wider piece is scaled to that size here."""
     im = Image.open(io.BytesIO(data))
     if max(im.size) <= 8000: return data
-    k = LONG_EDGE / max(im.size); f = io.BytesIO(); im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS).save(f, "PNG"); return f.getvalue()
+    k = MAX_SIDE / max(im.size); f = io.BytesIO(); im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS).save(f, "PNG"); return f.getvalue()
 
 def params(model, effort, path):
     parts = [fit(d) for d in strips(open(path, "rb").read())]

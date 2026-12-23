@@ -226,3 +226,8 @@ About $30 at batch prices for parts 1 and 2. Development cost $2.68. About $45 f
   - The API's output filter blocked one block for Haiku at low effort, twice. It counts as a refusal and as an empty reading.
   - The 40 judged passages were compared with the pictures by the assistant that ran the study, which is a Claude model, and not by a person.
   - The tables marked post hoc in the report, and its estimate of sending only doubtful blocks to a dearer model, were made after the scores were known.
+- 23 December, after review of the report. Four errors in the scripts were corrected. No decision changed.
+  - The collecting script turned some answers on column-line tasks the wrong way round: 650 of the 1,303 column-line answers among the 13,237 live votes. The file was corrected, and #2509 has the old and new hashes. No vote had been scored. The gold tasks have no column-line task.
+  - The strip that was scaled down after its refusal had been made smaller than the API needs, 1,456 pixels wide and not 2,576. It was read again at the right size, as printed and with its hidden lines. The column-strip arm's word F1 went from 0.907 to 0.912. No other arm changed.
+  - The picture check had the same error with its wide pictures. The judge saw 30 of the 82 pages again, with the pictures at the right size. It got 143 of 163 true controls and 144 of 164 false ones right (139 and 142 before), which is still under 90%. The judge's development run had the same error and was not repeated.
+  - The table of edits that two readers share counted an edit once when it occurred twice at the same place. With repeats counted, the shared edits on `fr-new` go from 4.75% to 4.97% of the characters.

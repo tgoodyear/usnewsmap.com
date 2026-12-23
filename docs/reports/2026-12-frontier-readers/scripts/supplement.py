@@ -31,7 +31,7 @@ def infix(t, h):
     return int(d.min())
 
 def edits(t, h):
-    return {(o.tag, o.src_pos, h[o.dest_pos] if o.tag != "delete" else "") for o in Levenshtein.editops(t, h)}
+    return collections.Counter((o.tag, o.src_pos, h[o.dest_pos] if o.tag != "delete" else "") for o in Levenshtein.editops(t, h))
 
 out = {"infix_cer": collections.defaultdict(dict), "cer": collections.defaultdict(dict), "shared": {}}
 for n, H in hyp.items():
@@ -44,7 +44,7 @@ for n, H in hyp.items():
 for s in PRIMARY:
     c = out["cer"][s]; x = min(c, key=c.get); y = min((r for r in c if fam[r] != fam[x]), key=c.get); A = B = S = 0
     for i in (i for i in truth if src[i] == s):
-        p, q = edits(truth[i], hyp[x].get(i, "")), edits(truth[i], hyp[y].get(i, "")); A += len(p); B += len(q); S += len(p & q)
+        p, q = edits(truth[i], hyp[x].get(i, "")), edits(truth[i], hyp[y].get(i, "")); A += p.total(); B += q.total(); S += (p & q).total()
     N = sum(len(truth[i]) for i in truth if src[i] == s)
     out["shared"][s] = {"best": x, "other": y, "edits_best": A, "edits_other": B, "shared": S, "share_of_best": S / A, "shared_cer": S / N}
 json.dump(out, open(a.out, "w"), indent=1)

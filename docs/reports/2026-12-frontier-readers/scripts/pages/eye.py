@@ -6,7 +6,7 @@ import edlib
 from PIL import Image,ImageDraw,ImageFont
 from score_pages import words
 from invented import coder
-Image.MAX_IMAGE_PIXELS=None
+Image.MAX_IMAGE_PIXELS=None; os.makedirs("eye",exist_ok=True)
 h=lambda s:hashlib.sha256(("frontier-eye:"+s).encode()).hexdigest()
 ref={json.loads(l)["id"]:json.loads(l) for l in open("runs/scored-check/claude-opus-5-6.low.jsonl")}
 C=[r for r in map(json.loads,open("wpr/scored/checked.jsonl")) if r["arm"][0]!="_" and ref[r["id"]].get("stop")!="refusal"]

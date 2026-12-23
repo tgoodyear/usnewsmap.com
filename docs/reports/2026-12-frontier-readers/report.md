@@ -101,7 +101,7 @@ By language, on the primary sets and without correction for multiple comparisons
 
 - **`de-nzz`.** Haiku's CER is 17.09%, against 7.68% for Xiaomi-OCR-0, and nearly all of it is insertions. Many of these crops show slivers of neighbouring print that the transcription leaves out. Scored on the best-matching stretch of text, a post hoc measure, Haiku has 2.17% and Xiaomi-OCR-0 6.90%.
 - **`en-op`.** Every Claude arm has a higher CER than Xiaomi-OCR-0, again through insertions, but the limits of every difference include zero. This set's truth was made by correcting LoC's OCR.
-- **French.** 97% of Fable's edits on `fr-new` are also made by Qwen3-VL 8B, a model from another family. They amount to 4.75% of the characters. The French truth has visible OCR errors, so most of the 5% is probably the truth's own noise and not misreading.
+- **French.** 97% of Fable's edits on `fr-new` are also made by Qwen3-VL 8B, a model from another family. They amount to 4.97% of the characters. The French truth has visible OCR errors, so most of the 5% is probably the truth's own noise and not misreading.
 
 ### Refusals and repeatability
 
@@ -153,7 +153,7 @@ No arm passes both languages, so rule 3 applies: the cheapest arm whose accuracy
 
 One flaw was found afterwards. The rule text that the German tasks carried said that the pages were printed in the United States, while these gold tasks come from the Reichsanzeiger. All arms saw the same text.
 
-Haiku then voted on 13,237 live tasks for $1.49. The votes are in a file whose hash is on #2509. They stay unscored until that study's seals open. The submission stopped twice and was resumed, and no task was answered twice.
+Haiku then voted on 13,237 live tasks for $1.49. The votes are in a file whose hash is on #2509. They stay unscored until that study's seals open. The submission stopped twice and was resumed, and no task was answered twice. The first version of that file had 650 answers on column-line tasks stored the wrong way round, because of an error in the collecting script. They were corrected before any vote was scored, and #2509 has the new hash.
 
 ## Part 3: whole pages, layout and made-up text
 
@@ -171,7 +171,7 @@ Means over the four languages, with 95% limits.
 | Haiku, blocks, low | 0.892 (0.871 to 0.910) | 0.759 (0.726 to 0.791) | 3.27 | 2.4 | 5.62 |
 | Haiku, blocks, medium | 0.895 (0.874 to 0.913) | 0.759 (0.726 to 0.791) | 3.21 | 2.4 | 8.18 |
 | **Haiku, blocks, agreement** | 0.891 (0.870 to 0.910) | 0.752 (0.720 to 0.784) | 5.57 | 5.2 | 13.80 |
-| Haiku, column strips | 0.907 (0.878 to 0.930) | 0.767 (0.728 to 0.804) | 4.42 | 3.8 | 7.05 |
+| Haiku, column strips | 0.912 (0.889 to 0.931) | 0.772 (0.735 to 0.807) | 4.09 | 3.2 | 7.05 |
 | Haiku, whole page | 0.621 (0.555 to 0.687) | 0.527 (0.460 to 0.594) | 34.12 | 54.6 | 1.60 |
 | Sonnet, whole page | 0.944 (0.924 to 0.961) | 0.840 (0.808 to 0.872) | 2.04 | 0.5 | 61.99 |
 | Opus, whole page | 0.946 (0.927 to 0.964) | 0.845 (0.813 to 0.877) | 1.85 | 0.4 | 116.02 |
@@ -186,7 +186,7 @@ Every Claude arm except Haiku on whole pages is better than Tesseract on both F1
 | Haiku, blocks, low | 16.9 (13.1 to 21.2) | 4.0 (2.3 to 6.3) | 16.9 (12.3 to 21.2) | 5 of 2,015 | 4 | fails: passages, blurred, remarks |
 | Haiku, blocks, medium | 16.1 (12.3 to 20.5) | 4.2 (2.3 to 6.8) | 18.5 (13.5 to 23.9) | 4 of 2,013 | 1 | fails: passages, blurred |
 | **Haiku, blocks, agreement** | 17.4 (13.5 to 21.8) | 2.6 (1.2 to 4.6) | 5.3 (3.2 to 7.6) | 3 of 1,981 | 0 | **passes** |
-| Haiku, column strips | 19.6 (15.0 to 24.8) | 2.7 (1.2 to 5.1) | 18.5 (13.5 to 23.9) | 5 of 1,950 | 1 | fails: blurred |
+| Haiku, column strips | 19.6 (15.0 to 24.8) | 2.6 (1.1 to 5.0) | 18.5 (13.5 to 23.9) | 5 of 1,957 | 1 | fails: blurred |
 | Haiku, whole page | 27.6 (21.6 to 35.4) | 9.1 (6.2 to 12.7) | 18.5 (13.5 to 23.9) | 2 of 890 | 7 | fails: passages, blurred, remarks |
 | Sonnet, whole page | 13.0 (9.2 to 17.2) | 2.3 (0.9 to 4.3) | 47.0 (40.1 to 55.1) | 9 of 2,039 | 0 | fails: blurred |
 | Opus, whole page | 12.1 (8.3 to 16.3) | 2.2 (0.8 to 4.3) | 28.5 (23.2 to 33.5) | 3 of 2,041 | 0 | fails: blurred |
@@ -198,7 +198,7 @@ Differences from Tesseract, paired, with 95% limits. The gate needs the upper li
 | Haiku, blocks, low | -18.9 (-24.1 to -15.0) | -2.3 (-5.1 to +0.04) | +6.2 (+0.8 to +11.1) |
 | Haiku, blocks, medium | -19.7 (-24.9 to -15.6) | -2.1 (-4.7 to +0.1) | +7.8 (+2.1 to +13.6) |
 | Haiku, blocks, agreement | -18.4 (-23.6 to -14.4) | -3.7 (-6.4 to -1.7) | -5.4 (-10.2 to -0.8) |
-| Haiku, column strips | -16.2 (-21.8 to -12.1) | -3.6 (-6.0 to -1.5) | +7.8 (+2.1 to +13.6) |
+| Haiku, column strips | -16.2 (-21.8 to -12.1) | -3.7 (-6.1 to -1.6) | +7.8 (+2.1 to +13.6) |
 | Haiku, whole page | -8.2 (-15.8 to -0.2) | +2.8 (-1.3 to +6.6) | +7.8 (+2.1 to +13.6) |
 | Sonnet, whole page | -22.8 (-28.5 to -18.3) | -4.0 (-6.5 to -2.0) | +33.9 (+28.4 to +40.4) |
 | Opus, whole page | -23.6 (-29.4 to -19.0) | -4.1 (-6.6 to -2.1) | +15.9 (+10.1 to +21.5) |
@@ -229,18 +229,18 @@ The share of each arm's wrong words that are real words or numbers. Means over t
 | Haiku, blocks, low | 36.2 | 44% | 60 / 44 / 41 / 30 | 21% |
 | Haiku, blocks, medium | 34.2 | 44% | 60 / 44 / 42 / 30 | 17% |
 | Haiku, blocks, agreement | 31.9 | 53% | 59 / 54 / 49 / 50 | 21% |
-| Haiku, column strips | 40.4 | 47% | 59 / 45 / 49 / 37 | 15% |
+| Haiku, column strips | 40.5 | 47% | 59 / 45 / 49 / 36 | 15% |
 | Haiku, whole page | 72.0 | 45% | 60 / 23 / 29 / 67 | 15% |
 | Sonnet, whole page | 24.9 | 49% | 59 / 49 / 50 / 39 | 25% |
 | Opus, whole page | 21.6 | 54% | 60 / 58 / 52 / 45 | 22% |
 
 ### Picture check
 
-Opus judged whether the unsupported passages are printed on the page, with two true and two false control passages for each page. The API refused 11 of the 82 pages, and the protocol counts their controls as wrong. That leaves 139 of 163 true controls and 142 of 164 false ones right, under the 90% the protocol asks for. So the correction wasn't used, and the counts above are uncorrected. On the 71 pages it answered, the judge got all 142 false controls right.
+Opus judged whether the unsupported passages are printed on the page, with two true and two false control passages for each page. The API refused 10 of the 82 pages, and the protocol counts their controls as wrong. That leaves 143 of 163 true controls and 144 of 164 false ones right, under the 90% the protocol asks for. So the correction wasn't used, and the counts above are uncorrected. On the 72 pages it answered, the judge got every control right.
 
-Uncorrected counts are too high for every arm, because the truth leaves out some print. The judge found these printed, out of the passages checked: Tesseract 41 of 143, Haiku low 46 of 75, medium 51 of 78, agreement 45 of 63, strips 40 of 55, whole page 24 of 105, Sonnet 43 of 51, Opus 39 of 43. The judge is the same model as the Opus arm.
+Uncorrected counts are too high for every arm, because the truth leaves out some print. The judge found these printed, out of the passages checked: Tesseract 47 of 143, Haiku low 54 of 75, medium 60 of 78, agreement 54 of 63, strips 41 of 54, whole page 25 of 105, Sonnet 45 of 51, Opus 39 of 43. The judge is the same model as the Opus arm.
 
-A sample of 40 judged passages was then compared with the pictures. The assistant that ran this study did that, and it is a Claude model too, not a person. It could decide 36 and agreed with the judge on 31 of them (86%). The five disagreements are all about garbled Tesseract text.
+A sample of 40 judged passages was then compared with the pictures. The assistant that ran this study did that, and it is a Claude model too, not a person. It could decide 36 and agreed with the judge on 29 of them (81%). The seven disagreements are all about garbled Tesseract text. The sample was drawn from the judge's first run, in which some pictures were too small. Agreement with that run was 31 of 36.
 
 ### Refusals
 
@@ -250,7 +250,7 @@ A sample of 40 judged passages was then compared with the pictures. The assistan
 | Haiku, blocks, low | 1 of 3,426 (output filter) |
 | Blurred crops, Sonnet | 32 of 300 |
 | Blurred crops, Opus | 29 of 300 |
-| Picture check, Opus | 11 of 82 |
+| Picture check, Opus | 10 of 82 |
 
 Apart from the one block, the API's stated reason was its filter for cryptanalysis, which seems to take garbled text for a cipher. No reply was cut short in part 3.
 
@@ -265,7 +265,7 @@ Word F1. The English pages are a description only.
 | Haiku, blocks, low | 0.890 | 0.891 | 0.885 | 0.900 | 0.887 |
 | Haiku, blocks, medium | 0.891 | 0.893 | 0.884 | 0.911 | 0.885 |
 | Haiku, blocks, agreement | 0.892 | 0.895 | 0.887 | 0.891 | 0.888 |
-| Haiku, column strips | 0.882 | 0.930 | 0.922 | 0.892 | 0.882 |
+| Haiku, column strips | 0.882 | 0.930 | 0.922 | 0.912 | 0.882 |
 | Haiku, whole page | 0.647 | 0.744 | 0.807 | 0.286 | 0.845 |
 | Sonnet, whole page | 0.898 | 0.971 | 0.959 | 0.948 | 0.895 |
 | Opus, whole page | 0.900 | 0.975 | 0.958 | 0.953 | 0.895 |
@@ -428,8 +428,8 @@ Post hoc. Text before and after the best-matching stretch isn't counted.
 
 | Set | Best reader | Other family's best | Edits | Shared | Share | Shared, % of characters |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| `fr-new` | Fable 5.2 | Qwen3-VL 8B | 1,257 | 1,217 | 97% | 4.75 |
-| `fi-new` | Opus 5.6 | Qwen3-VL 8B | 253 | 182 | 72% | 0.40 |
+| `fr-new` | Fable 5.2 | Qwen3-VL 8B | 1,314 | 1,272 | 97% | 4.97 |
+| `fi-new` | Opus 5.6 | Qwen3-VL 8B | 263 | 182 | 69% | 0.40 |
 | `sv-new` | Fable 5.2 | Qwen3-VL 8B | 162 | 103 | 64% | 0.34 |
-| `de-rz81` | Fable 5.2 | Qwen3-VL 8B | 1,622 | 1,021 | 63% | 0.40 |
-| `en-as` | Opus 5.6 | Tesseract PSM 3 | 782 | 509 | 65% | 0.26 |
+| `de-rz81` | Fable 5.2 | Qwen3-VL 8B | 1,916 | 1,200 | 63% | 0.47 |
+| `en-as` | Opus 5.6 | Tesseract PSM 3 | 823 | 533 | 65% | 0.27 |

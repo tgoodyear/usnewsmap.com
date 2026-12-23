@@ -28,8 +28,8 @@ def small(C):
     """Pieces wider than the models' own limit, scaled down to it. With more than 20 images in a request the API refuses a side over 3,000 px."""
     for c in C:
         im = Image.open(io.BytesIO(base64.b64decode(c["source"]["data"])))
-        if max(im.size) > read.LONG_EDGE:
-            k = read.LONG_EDGE / max(im.size); f = io.BytesIO(); im.convert("L").resize((round(im.width * k), round(im.height * k)), Image.LANCZOS).save(f, "PNG")
+        if max(im.size) > read.MAX_SIDE:
+            k = read.MAX_SIDE / max(im.size); f = io.BytesIO(); im.convert("L").resize((round(im.width * k), round(im.height * k)), Image.LANCZOS).save(f, "PNG")
             c["source"] = dict(type="base64", media_type="image/png", data=base64.standard_b64encode(f.getvalue()).decode())
     return C
 def main():
