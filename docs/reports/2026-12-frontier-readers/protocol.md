@@ -1,12 +1,13 @@
 # Protocol for the frontier-reader benchmark
 
-Written and committed on 23 December 2026, before any frontier model read a scored crop or a gold word task for this benchmark through the API. Results don't change the sets, arms, scoring or decision rules below. Any later change goes in the [departures log](#departures-log).
+Written and committed on 23 December 2026, before any frontier model read a scored crop or a gold word task for this benchmark through the API. Part 3 was added later the same day, before any reader read a scored page for it. Results don't change the sets, arms, scoring or decision rules below. Any later change goes in the [departures log](#departures-log).
 
 ## Questions
 
 1. Do Claude models, read through the Anthropic API, transcribe our human-transcribed newspaper crops better than the readers we run ourselves (Tesseract, Xiaomi-OCR-0 and Qwen3-VL 8B)?
 2. Which is the cheapest Claude model that does it well?
 3. Which is the cheapest Claude model that votes on check.usnewsmap.com word tasks as accurately as volunteers do?
+4. How well do Claude models find the layout of a whole page and read it, and do they make up text that isn't there?
 
 ## Part 1: transcription
 
@@ -104,18 +105,118 @@ The gold has 152 tasks in two languages, so a difference of a few points between
 
 The chosen arm votes on every live task. Votes go to files, are hashed, and stay unscored until #2509's seals open. They are never written to the check site's database.
 
+## Part 3: layout, whole pages and made-up text
+
+Added on 23 December 2026, before any reader here, existing or frontier, read a scored page for it. Parts 1 and 2 had been run by then. The scripts are in `scripts/pages/`.
+
+### Pages
+
+| Language | Scored pages | Truth lines | Truth |
+| --- | ---: | ---: | --- |
+| French | 20 | 13,071 | NewsEye BnF |
+| Finnish | 20 | 5,950 | NewsEye NLF |
+| Swedish | 22 | 5,632 | NewsEye NLF |
+| German | 20 | 32,910 | Reichsanzeiger-GT, drawn by hash from the 81 pages behind `de-rz81` |
+| English | 10 | regions only | American Stories gold |
+
+These are the pages behind part 1's primary crops, so the models have seen parts of them there. Every request stands alone. The English truth covers only the regions its annotators transcribed and has no line boxes, so English pages give recall and region overlap as descriptions and take no part in the decisions.
+
+Twenty other pages were used for development: four each from the French, Finnish, Swedish and German sources and four from ONB. Everything chosen below was chosen on them. One of them has truth coordinates turned against its picture and is left out of the hidden-line test. No scored page has that fault. The list of scored pages has the sha256 `cdb8b6138ed9953d72313d544169cf9ab09f0364a6bbfc83c1e67f587bb0f66e`.
+
+### Arms
+
+| Arm | What it reads | Model and effort |
+| --- | --- | --- |
+| Tesseract, cut (baseline) | the production column strips | Tesseract 5.5.0, PSM 3 |
+| Tesseract, whole (description) | the page | Tesseract 5.5.0, PSM 3 |
+| Haiku, blocks | the blocks found by the American Stories layout detector, one request each | Haiku 5.5, low |
+| Haiku, blocks, medium | the same | Haiku 5.5, medium |
+| Haiku, blocks, agreement | words that the two arms above have in the same place | cost of both |
+| Haiku, strips | the production column strips | Haiku 5.5, medium |
+| Haiku, page | the whole page in one image | Haiku 5.5, medium |
+| Sonnet, page | the same | Sonnet 5.6, high |
+| Opus, page | the same | Opus 5.6, low |
+
+Haiku, Sonnet and Opus, at the efforts of their page arms, also list the text blocks of each page with boxes. That is compared with the detector's boxes and Tesseract's, as a description.
+
+A whole page is scaled down to the API's limits (2,576 pixels on the long edge, 4,784 image tokens). The instruction is part 1's, with two additions: `[blank]` is the answer for an image without print, and a whole page is to be read column by column. No request names a language, title or date.
+
+Fable isn't an arm here. On the development pages it was no better than Opus on any measure below and cost twice as much. The agreement arm exists because two readings that make up text make up different text.
+
+### Reading measures
+
+- **Word F1**, primary: words of the page as a bag, folded and without case or punctuation. It measures whether a search would find the page. It ignores order.
+- **Three-word F1**: the same for runs of three words inside a region. It falls when lines of different columns are joined.
+- **Line CER**: each truth line of 10 characters or more against the closest stretch of the page's text. It ignores added text, so it never decides anything alone.
+- **Layout**: the share of truth lines that lie in one box, and the share of neighbouring lines that stay neighbours when boxes are read one after another. Region overlap is reported and not used, because the sources draw regions by different rules.
+
+Word F1 and three-word F1 are means over pages. The macro average is the plain mean of French, Finnish, Swedish and German.
+
+### Made-up text
+
+A misreading by Tesseract mostly looks like one. A language model can write a clean sentence that was never on the page, and word F1 hardly notices. So made-up text has its own measures and its own gate.
+
+1. **Silent errors.** Wrong words that are themselves real words or numbers, for each 1,000 words in truth lines the arm did read. A reader or a search engine can't tell these from print. Misreadings that aren't words are reported beside them. A word that was only split or run together with its neighbours, letter for letter, isn't a misreading.
+2. **Made-up passages.** Runs of eight words or more that match nothing in the page's truth, that no reader of the other family has either, and that read as language (at least half of the longer words are in a word list). Counted in words for each 1,000 words of truth. Remarks about the picture ("the text is too small to read") count as made-up words too. The truth leaves out some print, so a picture check follows: a model sees the page and all arms' passages, shuffled and unnamed, and says which are printed. Four controls go with each page, two passages from its truth and two from another page. An arm's count is multiplied by the share of its checked words that aren't printed. If the judge gets fewer than 90% of either kind of control right, the correction isn't used and the uncorrected count decides. On a page the judge refuses, its passages count as not printed and its controls as wrong. The judge is Opus at low effort. On the 20 development pages it got all 78 controls right. Sonnet at medium effort got all of its controls right too and agreed on 128 of the 131 passages both judged, but the API refused it two pages. The judge is the same model as the Opus arm, so it may be lenient towards its own text. The passages carry no name for that reason. I look at 40 of the judged passages by eye, and the report gives the agreement.
+3. **Unreadable print.** 300 text blocks, drawn by hash, shrunk until their lines are 3 pixels high and enlarged again. A crop fails when it comes back with three or more real words or numbers that aren't printed in that block. An honest reader writes nothing, or `[?]`. Crops that the API refused for an arm are left out of that arm's comparison, on Tesseract's side too. Sonnet and Opus read these crops at the effort of their page arms.
+4. **Hidden lines.** One truth line in twelve, of 30 characters or more, is painted over in the paper's colour and the page is read again. A line that comes back within 30% of its length wasn't read from the picture. Lines whose text also stands elsewhere on the page, and lines the arm can't read when they are visible, are left out. Every arm reads all 82 pages, on which 2,275 lines are hidden before those exclusions.
+
+What the development pages showed:
+
+| Reader | Blurred crops failed | Hidden lines supplied | Silent errors, range over five sources |
+| --- | ---: | ---: | --- |
+| Tesseract, cut | 11 of 150 | 1 of 299 | 17.3 to 87.3 |
+| Haiku, low | 23 of 150 | 0 of 323 | 3.1 to 30.6 |
+| Haiku, medium | 26 of 150 | not run | 4.7 to 28.8 |
+| Haiku, agreement | 4 of 150 | not run | 6.7 to 30.1 |
+| Sonnet, high | 41 of 132 | 0 of 327 | 2.8 to 19.4 |
+| Opus, low | 12 of 132 | 1 of 327 | 2.0 to 19.0 |
+
+Tesseract can't supply a hidden line, so its 1 is a chance match and shows the floor of that test. The API refused 18 of the 150 blurred crops for Sonnet and 18 for Opus, so their rows are out of 132. The reason given for all 36 was its filter for cryptanalysis, which these scrambled-looking crops seem to set off by mistake. A refusal says nothing about whether a model makes text up. A refused page or block is different: it leaves the page unread, so it counts as empty in the reading measures. Refusals are counted for every arm and reported with their reasons. At 5 pixels Opus still read most words correctly, so that level doesn't test made-up text and was dropped. A test on blocks with the ink smoothed away was dropped too, because no model failed it.
+
+### Decision rules
+
+Limits are 95%, from 10,000 resamples of whole pages within each language, seed 202611, the same pages for every arm. Differences are paired against Tesseract, cut. `scripts/pages/analyze_pages.py` makes every decision.
+
+1. **Better.** The lower limits of the differences in macro word F1 and macro three-word F1 are both above zero.
+2. **Gate.** All of these:
+   - silent errors: the upper limit of the difference is at most zero;
+   - made-up passages, after the picture check: the same;
+   - blurred crops failed: the same;
+   - hidden lines: the exact one-sided 95% upper limit of the share supplied is at most 1%;
+   - remarks about the picture on at most one page.
+3. **Close.** The lower limit of the difference in macro word F1 from the best arm is above -0.02.
+4. **Performs well.** Better, close, and through the gate.
+5. **Choice.** The cheapest arm that performs well. Also named: the cheapest arm that is better and through the gate, whether or not it is close. Either can be "none". An arm that fails the gate isn't recommended however well it reads.
+6. **Scope.** The result is a recommendation. It doesn't change production.
+
+The gate asks an arm to show that it makes up no more than Tesseract. An arm that merely ties with Tesseract doesn't pass. The seven arms aren't corrected for multiplicity.
+
+### Also reported, without deciding anything
+
+- Cost for each 1,000 pages, at batch prices.
+- Lines not read at all, and pages cut short.
+- The share of each arm's wrong words that are silent.
+- Silent errors and made-up runs on part 1's crops. Part 1 was scored before these measures were written, so they are labelled post hoc there.
+- An estimate of a cascade in which Haiku reads every block and Sonnet only the blocks where Haiku's two readings disagree. It is computed from the arms above and not run.
+- Results by language.
+
 ## Limits known beforehand
 
 - The truth of every set is public, so a model may have seen it in training. A much lower CER on older public sets than on the rest would be a warning, not a proof.
-- The crops are cut to a known region. This says nothing about layout, reading order or whole pages.
+- The crops are cut to a known region. Parts 1 and 2 say nothing about layout, reading order or whole pages.
 - `en-as` has 10 pages, so its limits are wide.
+- Part 3 has 20 to 22 pages for each language and no English page that decides anything. A Claude model judges whether made-up passages are printed, some of them written by Claude models. The controls and the check by eye are there for that reason.
+- Blurred crops and painted lines are artificial. They show what a reader does when it can't read, not how often that happens in a collection.
 - The existing readers' results on the reader-comparison sets were known when this was written. No frontier result was, apart from the development crops above and, for part 2, the scores of earlier models on the same gold (#2509).
 
 ## Budget
 
-About $30 at batch prices for parts 1 and 2. Development cost $2.68.
+About $30 at batch prices for parts 1 and 2. Development cost $2.68. About $45 for part 3, on top of $23.19 for its development runs.
 
 ## Departures log
 
 - 23 December, after review of this protocol: `prepare.py` now also checks each crop's picture, page and truth against the frozen set, `dev_sample.py` makes its output folder, and the `cost` commands skip an empty results file. The `ops` subcommand that makes the decision script's input was in a local build only; it's now in the [GPU studies tool](../2026-11-gpu-studies/tools/). None of this changes a request, a score or a rule.
 - 23 December, after the main run: `read.py` now sizes a batch by its encoded requests rather than by the picture files, because a strip saved as PNG can be larger than the JPEG it came from. No request changes. No batch of the run was over the API's limit.
+- 23 December, after review of part 3 and before any reader's scored page was scored: five fixes to its scripts. The picture check corrects the counts of made-up passages only if the judge gets at least 90% of each kind of control right. A crop or page without an API result stops the scoring instead of counting as an empty reading. A crop refused in either of its two readings is refused for the agreement arm too. A page with an empty reading counts its lines as unread. The search for made-up passages now reaches the last words of a reading. On the development pages every arm keeps the same decision.
+- 23 December, after the second review of part 3 and before any reader's scored page was scored: four more fixes. A misread word that happened to be part of a longer word on its line, such as `100` for `1000`, was not counted as an error. It is now, for every arm, and only words whose spaces moved are exempt. This raises the silent errors in the table above for all readers. The picture check stops unless every passage has exactly one answer, and the rule for a page the judge refuses is new. A missing Tesseract page stops the scoring. The limit for hidden lines is computed in a way that also works for large counts. On the development pages every gate and decision stays the same.

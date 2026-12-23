@@ -64,7 +64,7 @@ def main():
                     g = r.result.message; raw = "".join(b.text for b in g.content if b.type == "text")
                     try: v = json.loads(raw) if g.stop_reason == "end_turn" else None
                     except json.JSONDecodeError: v = None
-                    choice, text = (v["choice"], v["text"]) if v else ("unsure", "")
+                    choice, text = (v["choice"], v.get("text", "")) if v else ("unsure", "")
                     if choice in "ab" and swapped(i): choice = "ba"["ab".index(choice)]
                     f.write(json.dumps(dict(task=i, choice=choice, text=text, parsed=bool(v), stop=g.stop_reason, served=g.model,
                         tin=g.usage.input_tokens, tout=g.usage.output_tokens, batch=m["batch"]), ensure_ascii=False) + "\n")
