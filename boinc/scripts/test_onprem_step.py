@@ -621,10 +621,23 @@ class OnpremStep(unittest.TestCase):
             self.assertNotIn("kept", log.read_text())
             switch.touch()
             self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
-            options = " --leave-kept-pages --kept-root /kept/one --kept-root /kept/two"
             dry, apply = log.read_text().splitlines()[-2:]
-            self.assertTrue(dry.endswith(options), dry)
-            self.assertTrue(apply.endswith(options + " --apply --confirm-controller-paused"), apply)
+            # The controller is paused: only the apply looks at the kept store.
+            self.assertNotIn("kept", dry)
+            self.assertRegex(apply, r" --apply --confirm-controller-paused --leave-kept-pages "
+                                    r"--time-limit-mins \d+ --kept-root /kept/one --kept-root /kept/two$")
+            # The rules are those of the steps that mount the directories.
+            kept.write_text("/kept/one/\n/kept/one\n")
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            self.assertTrue(log.read_text().endswith(" --kept-root /kept/one\n"))
+            runs = log.read_text()
+            for bad in ("/kept/a b\n", "/kept/../x\n", "/\n", "".join(f"/kept/{n}\n" for n in range(9))):
+                with self.subTest(bad=bad):
+                    kept.write_text(bad)
+                    done = self.archive(root, self.batch_files())
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(b"kept-scans", done.stderr)
+                    self.assertEqual(log.read_text(), runs)
             kept.unlink()
             done = self.archive(root, self.batch_files())
             self.assertEqual(done.returncode, 0, done.stderr)

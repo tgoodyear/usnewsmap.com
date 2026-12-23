@@ -73,9 +73,10 @@
 # holds the bridge step locks itself, so this step takes none of them. A batch whose bridge
 # receipt already names the same manifest is done: the step prints that receipt and changes
 # nothing. The db step stays an operator's, as root on the host (#1587).
-# When $CONF/archive-leave-kept-pages exists (#2508; it does not by default), both runs also get
+# When $CONF/archive-leave-kept-pages exists (#2508; it does not by default), the apply also gets
 # --leave-kept-pages and each directory of $CONF/kept-scans as --kept-root: a job's copy of its
-# scan is then removed and not archived when the kept store holds the same bytes.
+# scan is then removed and not archived when the kept store holds the same bytes. The dry run
+# does not look at the kept store. --time-limit-mins tells the tool about --wait-mins.
 # A second --var ARCHIVE_LOCK_WAIT_MINS=<N> is how long the apply waits for those locks (the
 # tool's --lock-wait-mins; its default, 30 minutes, without it).
 #
@@ -572,6 +573,28 @@ print(f"received {count} files ({total} bytes), pruned {pruned}")
   exit 0
 fi
 
+# The directories $CONF/kept-scans names, in KEPT_DIRS. The archive's bridge step and the steps
+# that mount them read the file by the same rules, so that the archive never relies on a copy in
+# a directory that a retry refuses.
+read_kept_scans() {
+  local dir seen=:
+  KEPT_DIRS=()
+  while IFS= read -r dir || [ -n "$dir" ]; do
+    [ -n "$dir" ] || continue
+    [[ $dir =~ ^/[A-Za-z0-9._/-]{1,200}$ && $dir != *..* ]] ||
+      die "$CONF/kept-scans: each line is an absolute path of letters, digits, . _ - and /, with no .."
+    # One spelling of each path, so no two mounts have the same destination (podman refuses
+    # that): no trailing slash, no empty or . part, and each directory once.
+    while [[ $dir == */ ]]; do dir=${dir%/}; done
+    [[ -n $dir && $dir != *//* && ! $dir =~ (^|/)\.(/|$) ]] ||
+      die "$CONF/kept-scans: a path has no empty or . part and is not /"
+    [[ $seen != *":$dir:"* ]] || continue
+    seen+="$dir:"
+    [ "${#KEPT_DIRS[@]}" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
+    KEPT_DIRS+=("$dir")
+  done < "$CONF/kept-scans"
+}
+
 ARCHIVE_ROOT=${USNM_BOINC_ARCHIVE_ROOT:-/srv/usnm-boinc/project/archive}
 if [ "$TARGET" = archive ]; then
   handoff_dir=${USNM_BOINC_ARCHIVE_HANDOFF_DIR:-/srv/usnm-boinc/project/handoff}
@@ -689,22 +712,20 @@ print(json.dumps({"event": "boinc_archive_bridge", "apply": True, "already": Tru
     exit 0
   fi
   bridge=(python3 "$tool" bridge --batch-dir "$dir" --handoff-dir "$handoff_dir" --results "$results")
+  leave_kept=()
   if [ -e "$CONF/archive-leave-kept-pages" ]; then
-    kept_args=()
-    if [ -f "$CONF/kept-scans" ]; then
-      while IFS= read -r kept_dir || [ -n "$kept_dir" ]; do
-        [ -z "$kept_dir" ] || kept_args+=(--kept-root "$kept_dir")
-      done < "$CONF/kept-scans"
-    fi
-    if [ "${#kept_args[@]}" -gt 0 ]; then
-      bridge+=(--leave-kept-pages "${kept_args[@]}")
+    KEPT_DIRS=()
+    [ ! -f "$CONF/kept-scans" ] || read_kept_scans
+    if [ "${#KEPT_DIRS[@]}" -gt 0 ]; then
+      leave_kept=(--leave-kept-pages --time-limit-mins "$WAIT_MINS")
+      for kept_dir in "${KEPT_DIRS[@]}"; do leave_kept+=(--kept-root "$kept_dir"); done
     else
       echo "warning: $CONF/archive-leave-kept-pages is there but $CONF/kept-scans names no directory; every page is archived" >&2
     fi
   fi
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" || die "batch $batch's bridge dry run failed"
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" --apply --confirm-controller-paused \
-    ${lock_wait[@]+"${lock_wait[@]}"} ||
+    ${lock_wait[@]+"${lock_wait[@]}"} ${leave_kept[@]+"${leave_kept[@]}"} ||
     die "batch $batch's bridge step failed; it resumes when run again"
   exit 0
 fi
@@ -915,21 +936,9 @@ fi
 KEPT_MOUNTS=()
 KEPT_SCANS=""
 if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = handoff:retry ]; }; then
-  kept_n=0
-  kept_seen=:
   kept_mounted=:
-  while IFS= read -r kept_dir || [ -n "$kept_dir" ]; do
-    [ -n "$kept_dir" ] || continue
-    [[ $kept_dir =~ ^/[A-Za-z0-9._/-]{1,200}$ && $kept_dir != *..* ]] ||
-      die "$CONF/kept-scans: each line is an absolute path of letters, digits, . _ - and /, with no .."
-    # One spelling of each path, so no two mounts have the same destination (podman refuses
-    # that): no trailing slash, no empty or . part, and each directory once.
-    while [[ $kept_dir == */ ]]; do kept_dir=${kept_dir%/}; done
-    [[ -n $kept_dir && $kept_dir != *//* && ! $kept_dir =~ (^|/)\.(/|$) ]] ||
-      die "$CONF/kept-scans: a path has no empty or . part and is not /"
-    [[ $kept_seen != *":$kept_dir:"* ]] || continue
-    kept_seen+="$kept_dir:"
-    [ "$kept_n" -lt 8 ] || die "$CONF/kept-scans names more than 8 directories"
+  read_kept_scans
+  for kept_dir in ${KEPT_DIRS[@]+"${KEPT_DIRS[@]}"}; do
     if [ -d "$kept_dir" ]; then
       # Its real path as well when the name is a link, so the name works in the container.
       kept_real=$(readlink -f "$kept_dir")
@@ -942,8 +951,7 @@ if [ -f "$CONF/kept-scans" ] && { [ "$TARGET" = bridge ] || [ "$TARGET:$STEP" = 
       echo "warning: kept-scans directory $kept_dir is not there; not mounted" >&2
     fi
     KEPT_SCANS+="${KEPT_SCANS:+:}$kept_dir"
-    kept_n=$((kept_n + 1))
-  done < "$CONF/kept-scans"
+  done
 fi
 
 name="usnm-boinc-step-$(date -u +%Y%m%dT%H%M%SZ)-$STEP"

@@ -1311,8 +1311,39 @@ class BridgeTests(unittest.TestCase):
         link = self.keep(1)
         link.unlink()
         link.symlink_to(cold)
+        self.assertEqual(run(self.leave("--kept-root", str(Path(self.tmp.name) / "cold"), *self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [2, 3, 5])
+
+    def test_a_link_out_of_the_listed_directories_does_not_count(self):
+        # A retry's container has only the listed directories. Page 2's link ends in one, by way
+        # of a link that is in none.
+        cold = self.keep(1, root="cold")
+        link = self.keep(1)
+        link.unlink()
+        link.symlink_to(cold)
+        other = self.keep(3)
+        between = Path(self.tmp.name).resolve() / "between"
+        between.symlink_to(other)
+        link = self.keep(2)
+        link.unlink()
+        link.symlink_to(between)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 5])
+
+    def test_a_kept_directory_named_by_a_link_counts(self):
+        self.keep(1, root="real")
+        (Path(self.tmp.name) / "kept").symlink_to("real")
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [2, 3, 5])
+
+    def test_a_bundle_behind_a_link_is_not_a_kept_copy(self):
+        kept = self.keep(1)
+        bundles = self.handoff / "bundles"
+        if bundles.exists():
+            bundles.rename(self.handoff / "bundles-before")
+        bundles.symlink_to(kept.parent)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_a_kept_store_that_does_not_answer_archives_every_page(self):
         for number in (1, 2, 3, 5):
@@ -1329,6 +1360,40 @@ class BridgeTests(unittest.TestCase):
             code, receipt, _ = run(self.leave(*self.APPLY))
         self.assertEqual((code, self.archived_pages()), (0, [1, 2, 3, 5]))
         self.assertIn("is spent", receipt["left_out_pages"]["stopped"])
+
+    def test_the_callers_time_limit_bounds_the_kept_store(self):
+        self.keep(1)
+        code, receipt, _ = run(self.leave("--time-limit-mins", "0", *self.APPLY))
+        self.assertEqual((code, self.archived_pages()), (0, [1, 2, 3, 5]))
+        self.assertIn("is spent", receipt["left_out_pages"]["stopped"])
+
+    def test_one_answer_gets_no_more_than_the_time_that_is_left(self):
+        waits = []
+
+        def no_answer(_read, _write, _error, wait):
+            waits.append(wait)
+            return [], [], []
+
+        with archive.KeptStore(["/kept"], [], 5) as store, mock.patch.object(archive.select, "select", no_answer):
+            store.spent = 3
+            self.assertRaises(TimeoutError, store.ask, {})
+        self.assertLessEqual(waits[0], 2)
+
+    def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        # It now names page 2's scan, whose kept file has the same bytes.
+        self.keep(2)
+        path = self.handoff / "jobs" / job_id(1) / "record.json"
+        record = json.loads(path.read_text())
+        record["job"]["message"] = json.loads(
+            (self.handoff / "jobs" / job_id(2) / "record.json").read_text())["job"]["message"]
+        path.write_text(json.dumps(record))
+        code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("changed since the batch was planned", errors[-1]["error"])
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+        self.assertFalse((self.batch / "bridge-left-out.jsonl").exists())
 
     def test_a_step_stopped_after_leaving_pages_out_resumes(self):
         for number in (1, 2, 3, 5):
