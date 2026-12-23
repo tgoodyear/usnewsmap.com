@@ -623,6 +623,26 @@ pub async fn fetch_batch(
     Ok(Some((listed(name, to, &path, sha256, lccns)?, run.done)))
 }
 
+/// A file the site sent doesn't have the MD5 the batch's own bag lists for it.
+/// Trying again won't help until the site mends the bag, unlike a failed
+/// request; a stored file that fails its MD5 is our own fault and isn't one.
+#[derive(Debug)]
+struct BadBag(String);
+
+impl std::fmt::Display for BadBag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadBag {}
+
+/// Whether `fetch_batch` failed on a file from the site that its own bag's
+/// checksums rule out, so the batches after it can still be fetched.
+pub fn is_bad_bag(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<BadBag>())
+}
+
 /// One batch being fetched.
 struct Run<'a> {
     fetch: &'a dyn Fetch,
@@ -680,7 +700,7 @@ impl Run<'_> {
             .await?
             .with_context(|| format!("{url}: not found"))?;
         if let Some(want) = md5 {
-            verify_bag_md5(&url, &body, want)?;
+            verify_bag_md5(&url, &body, want).map_err(|e| BadBag(format!("{e:#}")))?;
         }
         self.done.fetched += 1;
         self.done.fetched_bytes += body.len() as u64;
@@ -1550,6 +1570,8 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{error:#}").contains("MD5"));
+        // The stored copy is at fault, not the site's bag.
+        assert!(!is_bad_bag(&error));
     }
 
     #[tokio::test]
@@ -1792,6 +1814,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{e:#}").contains("MD5"), "{e:#}");
+        assert!(is_bad_bag(&e.context("fetching batch_pst_test_ver01")));
         let path = "psu_pst_test_ver01/bag/data/sn84035968/000002003/1861100801/1024.jp2";
         assert!(!store.exists(path).await.unwrap());
         assert!(raw::find(store.as_ref(), "psu_pst_test_ver01", None)
