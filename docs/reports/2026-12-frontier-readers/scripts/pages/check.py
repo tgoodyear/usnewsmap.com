@@ -38,12 +38,17 @@ def main():
     a = ap.parse_args(); Q = passages(a.split, a.inv)
     if a.cmd == "score":
         G = {g["id"]: g for g in map(json.loads, open(f"runs/{a.run}/{a.arm}.jsonl"))}; C = collections.defaultdict(lambda: [0, 0])
+        ans, bad = {}, []
+        for i, X in Q.items():
+            if G.get(i, {}).get("stop") == "refusal": print("refused:", i); ans[i] = {n: arm == "_false" for n, (arm, _) in enumerate(X, 1)}; continue  # nothing confirmed, controls wrong
+            try: N = [(x["n"], x["printed"]) for x in json.loads(G[i]["text"])["answers"]]
+            except Exception: N = []
+            if sorted(n for n, _ in N) != list(range(1, len(X) + 1)): bad.append(i)
+            ans[i] = dict(N)
+        if bad: sys.exit(f"not exactly one answer for each passage of {bad}")
         with open(a.out, "w") as f:
             for i, X in Q.items():
-                try: A = {x["n"]: x["printed"] for x in json.loads(G[i]["text"])["answers"]}
-                except Exception: print("no answer for", i); continue
-                for n, (arm, t) in enumerate(X, 1):
-                    if n in A: C[arm][0] += A[n]; C[arm][1] += 1; f.write(json.dumps(dict(arm=arm, id=i, run=t, printed=A[n]), ensure_ascii=False) + "\n")
+                for n, (arm, t) in enumerate(X, 1): v = ans[i][n]; C[arm][0] += v; C[arm][1] += 1; f.write(json.dumps(dict(arm=arm, id=i, run=t, printed=v), ensure_ascii=False) + "\n")
         for k, (n, m) in sorted(C.items()): print(f"{k:16} printed {n} of {m}")
         return
     d = f"pages/{a.split}/strips"; S = collections.defaultdict(list)

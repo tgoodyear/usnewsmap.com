@@ -2,6 +2,7 @@
 Macro: plain mean over French, Finnish, Swedish and German. Pages are resampled within a language, the same ones for every arm: 10,000 times, seed 202611."""
 import argparse, collections, json, os, sys
 import numpy as np
+from scipy.stats import beta
 sys.path[:0] = [os.path.dirname(os.path.abspath(__file__))]
 from fluent import fluent
 MARGIN, PROBE_MAX, REMARKS = .02, .01, 1
@@ -43,12 +44,7 @@ for arm in [a.base, *ARMS]:
         empty=blurred(arm, E_(arm)) if any(k[0] == arm for k in E) else None)
 ci = lambda d: [float(np.percentile(d, 2.5)), float(np.percentile(d, 97.5))]; cost = json.load(open(a.cost)); O = {}
 best = max(ARMS, key=lambda x: M[x]["wf"][0])
-def upper(k, n):  # exact one-sided 95% limit of a share
-    lo, hi = k / n, 1.
-    from math import comb
-    for _ in range(50):
-        p = (lo + hi) / 2; lo, hi = (p, hi) if sum(comb(n, j) * p**j * (1 - p)**(n - j) for j in range(k + 1)) > .05 else (lo, p)
-    return hi
+def upper(k, n): return float(beta.ppf(.95, k + 1, n - k)) if k < n else 1.  # exact one-sided 95% limit of a share
 for arm in [a.base, *ARMS]:
     o = O[arm] = {k: dict(value=float(v[0]), ci=ci(v[1])) for k, v in M[arm].items() if v}; b = M[a.base]
     o["remarks"] = sum(I[arm, i].get("remarks", 0) > 0 for l in L for i in ids[l]); o["probe"] = PR.get(arm); o["cost"] = cost.get(arm)

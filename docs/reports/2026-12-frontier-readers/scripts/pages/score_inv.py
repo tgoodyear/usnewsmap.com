@@ -7,11 +7,14 @@ from invented import silent, passages, comment
 ap = argparse.ArgumentParser(); ap.add_argument("--split", required=True); ap.add_argument("--other-claude", action="append", required=True); ap.add_argument("--tess", action="append", required=True)
 ap.add_argument("--arm", action="append", required=True); ap.add_argument("--out", required=True); a = ap.parse_args()
 P = whole.pages(a.split); O = {"claude": [load("blocks", d, None, a.split) for d in a.tess], "tess": [load("page", f, None, a.split) for f in a.other_claude]}
+for fam, X in O.items():
+    for p, D in zip(a.tess if fam == "claude" else a.other_claude, X):
+        if any(r["id"] not in D for r in P): sys.exit(f"{p}: no result for {[r['id'] for r in P if r['id'] not in D]}")
 LEX = {l: set(json.load(open(f"lex/{l}.json"))) for l in ("fr", "fi", "sv", "de", "en")}
 with open(a.out, "w") as f:
     for s in a.arm:
         name, v = s.split("=", 1); v, fam = v.rsplit("@", 1); kind, path, *refs = v.split(":"); D = load(kind, path, refs[0] if refs else None, a.split); A = collections.defaultdict(collections.Counter)
-        if kind == "page" and any(r["id"] not in D for r in P): sys.exit(f"{name}: no result for {[r['id'] for r in P if r['id'] not in D]}")
+        if any(r["id"] not in D for r in P): sys.exit(f"{name}: no result for {[r['id'] for r in P if r['id'] not in D]}")
         for r in P:
             R = [g.get("text") or g.get("rtext") or "" for g in r["regions"]] if r["lang"] == "en" else [l["text"] for g in r["regions"] for l in g["lines"]]
             L = [l for t in R for l in t.split("\n")]; text = D.get(r["id"], ("",))[0]; rem = [x for x in text.split("\n") if r["lang"] != "en" and comment(x, LEX[r["lang"][:2]], LEX["en"])]

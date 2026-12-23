@@ -1,6 +1,8 @@
 """What a reader wrote that the page doesn't say. Two counts per page, both per 1,000 words of truth.
 silent:  misread words that are themselves real words or numbers, inside truth lines the reader did read (line error <= 30%).
          Such an error can't be seen in the text and gives a false search hit. visible: misreadings that are not words.
+         Truth words that were only split or run together aren't misreadings: up to 4 neighbouring words on one side that are, letter for
+         letter, 1 to 4 neighbouring words on the other.
 passage: words in runs of 8 or more that match nothing in the page's truth (closest stretch more than half wrong), split into those that a
          reader of another family also has (print that the truth leaves out) and those nobody else has (candidates for invention)."""
 import collections, re
@@ -8,6 +10,12 @@ import edlib
 from score_pages import norm, words
 def coder():
     tab = {}; return lambda s: "".join(tab.setdefault(c, chr(len(tab) + 1)) for c in s)
+def respaced(G, W, m=4):
+    """places in G whose words are words of W with only the spaces moved"""
+    J = collections.defaultdict(set)
+    for i in range(len(W)):
+        for k in range(1, m + 1): J["".join(W[i:i + k])].add(tuple(W[i:i + k]))
+    return {j for i in range(len(G)) for k in range(1, m + 1) if J.get("".join(G[i:i + k]), set()) - {tuple(G[i:i + k])} for j in range(i, min(i + k, len(G)))}
 def silent(lines, text, lex):
     H = " ".join(words(text)); c = coder(); Hc = c(H); o = collections.Counter()
     for l in lines:
@@ -18,11 +26,10 @@ def silent(lines, text, lex):
         a = edlib.align(c(q), Hc, mode="HW", task="path")
         if a["editDistance"] > .3 * len(q): o["unread"] += 1; continue
         s, e = a["locations"][0]; s = H.rfind(" ", 0, s + 1) + 1; e = H.find(" ", e); G = H[s:e if e >= 0 else len(H)].split()
-        o["words"] += len(W) - 2; T = collections.Counter(W); whole_line = q.replace(" ", "")
-        for g in G[1:-1]:                      # the ends can be parts of words
+        o["words"] += len(W) - 2; T = collections.Counter(W); same = respaced(G, W)
+        for i, g in enumerate(G[1:-1], 1):     # the ends can be parts of words
             if T[g] > 0: T[g] -= 1; continue
-            if g in whole_line: continue       # a word split or a hyphen, not a misreading
-            if any(w in g for w in W if len(w) > 3): continue  # words run together
+            if i in same: continue
             real = g.isdigit() or (len(g) >= 3 and g in lex); o["silent" if real else "visible"] += 1; o["number"] += g.isdigit()
     return o
 def passages(text, truth, others, win=8):

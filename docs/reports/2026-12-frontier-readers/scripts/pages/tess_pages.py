@@ -1,6 +1,6 @@
 """Tesseract 5.5.0 --psm 3 --dpi 300 on whole pages and on the production column strips. One JSON per page and mode: blocks with lines.
   python tess_pages.py --pages pages.jsonl --lake-from A --lake-to B --tessdata DIR --out DIR --jobs 8"""
-import argparse, concurrent.futures as cf, csv, io, json, os, subprocess, tempfile
+import argparse, concurrent.futures as cf, csv, io, json, os, subprocess, sys, tempfile
 from PIL import Image
 import colcut
 LANG = {"fr": "fra", "fi": "fin", "sv": "swe", "de": "frak2021", "de-onb": "frak2021", "en": "eng"}
@@ -37,3 +37,4 @@ if __name__ == "__main__":
     with cf.ThreadPoolExecutor(a.jobs) as ex:
         F = {ex.submit(one, json.loads(l), a): 0 for l in open(a.pages)}
         for f in cf.as_completed(F): print(f.exception() or f.result(), flush=True)
+    if bad := sum(f.exception() is not None for f in F): sys.exit(f"{bad} pages failed")

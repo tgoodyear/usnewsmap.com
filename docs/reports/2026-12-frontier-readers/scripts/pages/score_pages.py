@@ -58,14 +58,17 @@ def layout(r, B):
     if ptruth.page(r["xml"])["ordered"] > 1 and len(f) > 1:
         c = sum(int(np.sign(f[i + 1:] - f[i]).sum()) for i in range(len(f) - 1)); tau = c / (len(f) * (len(f) - 1) / 2)
     return dict(out, cover=cov, lines=tot, succ=good, pairs=n, tau=tau)
-def load(kind, path, refs, split):
+def load(kind, path, refs, split, english=True):
     """page id -> (text or None, boxes or None)"""
     P = whole.pages(split); out = {}
     if kind == "page": return {g["id"]: (g["text"].replace("[blank]", ""), None) for g in map(json.loads, open(path))}
     if kind == "blocks":
         for r in P:
             f = f"{path}/{r['id'].replace('/', '__')}.json"
-            if os.path.exists(f): B = json.load(open(f))["blocks"]; out[r["id"]] = ("\n\n".join(b["text"] for b in B), [b["box"] for b in B])
+            if not os.path.exists(f):  # probe pages have no English
+                if r["lang"] == "en" and english is False: continue
+                sys.exit(f"no Tesseract result {f}. A failed page isn't an empty reading")
+            B = json.load(open(f))["blocks"]; out[r["id"]] = ("\n\n".join(b["text"] for b in B), [b["box"] for b in B])
         return out
     if kind == "crops":
         T = {g["id"]: g["text"].replace("[blank]", "") for g in map(json.loads, open(path))}; D = collections.defaultdict(list); miss = 0
@@ -91,8 +94,7 @@ def main():
         for s in a.arm:
             name, v = s.split("=", 1); kind, path, *refs = v.split(":"); D = load(kind, path, refs[0] if refs else None, a.split); rows = []
             for r in P:
-                if r["id"] not in D and kind == "page": sys.exit(f"{name}: no result for {r['id']}")
-                if r["id"] not in D: print(name, "has no", r["id"]); D[r["id"]] = ("" if kind != "boxes" else None, [] if kind != "page" else None)
+                if r["id"] not in D: sys.exit(f"{name}: no result for {r['id']}")
                 rows.append(dict(arm=name, **score(r, *D[r["id"]])))
             f.writelines(json.dumps(x) + "\n" for x in rows); f.flush()
             for l in dict.fromkeys(x["lang"] for x in rows):
