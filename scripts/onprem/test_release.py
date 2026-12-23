@@ -7,6 +7,7 @@ and the app the ready step polls is a server on the loopback interface."""
 import http.server
 import json
 import os
+import socket
 import subprocess
 import tempfile
 import threading
@@ -113,6 +114,351 @@ class DbHolds(ReleaseScript):
         p = self.build("release", "--expect-revoked", "lots")
         self.assertEqual(p.returncode, 1)
         self.assertIn("--expect-revoked: a number", p.stderr)
+
+
+class WriterCluster(ReleaseScript):
+    """With USNM_WRITER_CLUSTER_URL, release and finish write through a running cluster: no
+    Quickwit binary is needed or named."""
+
+    def setUp(self):
+        super().setUp()
+        self.URL = self.node("a", ["a"])
+
+    def node(self, name, members, dead=(), cluster="c", metastore=None, services=None):
+        """The URL of a node `name` that lists `members` and `dead` as its cluster's, and has
+        `metastore` (default: the run's, with an option Quickwit takes) as its metastore.
+        It runs `services` (default: the metastore on the first member by name, else the indexer)."""
+        if services is None:
+            services = ["metastore", "indexer"] if name == min(members, default=None) else ["indexer"]
+        if metastore is None:
+            metastore = "file://%s/qw#polling_interval=30s" % self.run_dir
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                nodes = [{"node_id": n} for n in members]
+                body = json.dumps(
+                    {
+                        "cluster_id": cluster,
+                        "self_node_id": name,
+                        "ready_nodes": nodes[:1],
+                        "live_nodes": nodes[1:],
+                        "dead_nodes": [{"node_id": n} for n in dead],
+                    }
+                ).encode()
+                if self.path == "/api/v1/config":
+                    body = json.dumps(
+                        {"node_id": name, "metastore_uri": metastore, "enabled_services": services}
+                    ).encode()
+                known = self.path in ("/api/v1/cluster", "/api/v1/config")
+                self.send_response(200 if known else 404)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d" % server.server_port
+
+    def own_writer(self):
+        path = os.path.join(self.dir, "quickwit")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def record(self, *urls):
+        os.makedirs(self.run_dir, exist_ok=True)
+        with open(os.path.join(self.run_dir, "writer-cluster"), "w") as f:
+            f.write("".join(u + "\n" for u in urls))
+
+    def test_a_release_needs_every_node_of_the_cluster_listed(self):
+        members = ["indexer", "metastore"]
+        indexer, metastore = (self.node(n, members) for n in members)
+        alias = indexer.replace("127.0.0.1", "localhost")
+        # The list is what usnm-ingest polls: the cluster URL doesn't add to it, and one node
+        # under two names is one node.
+        other = self.node("metastore", ["metastore"], cluster="other")
+        for nodes, missing in (
+            ("", "metastore"),
+            ("%s,%s" % (indexer, other), "metastore"),
+            (metastore, "indexer"),
+            ("%s,%s" % (indexer, alias), "metastore"),
+        ):
+            p = self.release(
+                "--step", "release", "--no-db-holds",
+                USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES=nodes,
+            )
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("nodes of the writer cluster: c/%s." % missing, p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=indexer,
+            USNM_WRITER_CLUSTER_NODES=",".join([indexer, metastore, other]),
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("more than one cluster", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=indexer, USNM_WRITER_CLUSTER_NODES="%s/, %s" % (indexer, metastore),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        with open(os.path.join(self.run_dir, "writer-cluster")) as f:
+            self.assertEqual(f.read().split(), sorted([indexer, metastore]))
+
+    def test_nodes_separated_by_spaces_reach_the_ingest_with_commas(self):
+        a, b = self.node("a", ["a", "b"]), self.node("b", ["a", "b"])
+        with open(self.ingest, "a") as f:
+            f.write('\nprintf %s "$USNM_WRITER_CLUSTER_NODES" > "$STUB_ARGS.nodes"\n')
+        os.makedirs(self.run_dir)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("{}\n")
+        for step in (["release"], ["finish", "--index-version", VERSION]):
+            p = self.release(
+                "--step", *step, "--no-db-holds",
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s  %s/" % (a, b),
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            with open(self.args_file + ".nodes") as f:
+                self.assertEqual(sorted(f.read().split(",")), sorted([a, b]))
+
+    def test_a_member_only_one_node_knows_must_be_listed(self):
+        a, b = self.node("a", ["a", "b"]), self.node("b", ["b", "a", "late"])
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+        )
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("nodes of the writer cluster: c/late.", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def refused(self, message, **env):
+        p = self.release("--step", "release", "--no-db-holds", **env)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn(message, p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "writer-cluster")))
+
+    def test_nodes_that_never_joined_each_other_are_refused(self):
+        # One cluster id, and each node alone in it; or only one of them sees the other.
+        for seen_by_b in (["b"], ["b", "a"]):
+            a, b = self.node("a", ["a"]), self.node("b", seen_by_b)
+            self.refused(
+                "doesn't see these listed nodes",
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+
+    def test_a_cluster_on_another_metastore_is_refused(self):
+        members = ["a", "b"]
+        a = self.node("a", members)
+        for metastore in ("file:///data/other-run/qw", "file://%s/qw2" % self.run_dir):
+            b = self.node("b", members, metastore=metastore)
+            self.refused(
+                "node %s has another metastore than file://" % b,
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+        b = self.node("b", members)
+        self.run_dir += "/"
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_node_that_does_not_say_its_metastore_is_refused(self):
+        self.refused("did not say what its metastore is", USNM_WRITER_CLUSTER_URL=self.node("a", ["a"], metastore=7))
+
+    def test_a_cluster_runs_one_metastore(self):
+        members = ["a", "b"]
+        for of_a, of_b, said in (
+            (["metastore"], ["indexer", "metastore"], "not a b"),
+            (["searcher"], ["indexer"], "not none"),
+        ):
+            a, b = self.node("a", members, services=of_a), self.node("b", members, services=of_b)
+            self.refused(
+                "exactly one node of the writer cluster may run the metastore service, " + said,
+                USNM_WRITER_CLUSTER_URL=a, USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, b),
+            )
+        # One node listed under two addresses is one metastore.
+        a = self.node("a", ["a"])
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=a,
+            USNM_WRITER_CLUSTER_NODES="%s,%s" % (a, a.replace("127.0.0.1", "localhost")),
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_node_that_does_not_say_its_services_is_refused(self):
+        self.refused(
+            "did not say which services it runs",
+            USNM_WRITER_CLUSTER_URL=self.node("a", ["a"], services="metastore"),
+        )
+
+    def test_a_refused_url_or_metastore_is_not_printed(self):
+        a = self.node("a", ["a"], metastore="postgresql://user:hunter2@db/qw")
+        for url in ("http://user:hunter2@" + self.URL.removeprefix("http://"), a):
+            p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertNotIn("hunter2", p.stdout + p.stderr)
+
+    def test_a_url_usnm_ingest_would_refuse_is_not_recorded(self):
+        bare = self.URL.removeprefix("http://")
+        for url in (bare, "http://user@" + bare, self.URL + "/path"):
+            self.refused("must be http://host:port", USNM_WRITER_CLUSTER_URL=url)
+            self.refused(
+                "must be http://host:port",
+                USNM_WRITER_CLUSTER_URL=self.URL, USNM_WRITER_CLUSTER_NODES="%s,%s" % (self.URL, url),
+            )
+
+    def test_another_cluster_waits_until_the_first_is_stopped(self):
+        first = self.node("a", ["a"], cluster="first")
+        alias = self.URL.replace("127.0.0.1", "localhost")
+        self.record(first, alias)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        finish = ["--step", "finish", "--index-version", VERSION, "--no-db-holds"]
+        p = self.release(*finish, USNM_WRITER_CLUSTER_URL=self.URL)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("node %s still accepts connections" % first, p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+        # The same node under another name isn't another cluster.
+        self.record(alias)
+        p = self.release(*finish, USNM_WRITER_CLUSTER_URL=self.URL)
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_member_counted_as_dead_must_be_listed(self):
+        url = self.node("a", ["a"], dead=["b"])
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=url)
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("nodes of the writer cluster: c/b.", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def test_an_unreadable_node_record_is_not_an_empty_one(self):
+        self.stage()
+        os.mkdir(os.path.join(self.run_dir, "writer-cluster"))
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("can't read", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_cluster_that_lists_no_nodes_is_refused(self):
+        p = self.release("--step", "release", "--no-db-holds", USNM_WRITER_CLUSTER_URL=self.node(None, []))
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("did not list its cluster's nodes", p.stderr)
+        self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_stopped_node_may_have_an_ipv6_address_or_no_port(self):
+        self.stage()
+        urls = ["http://127.0.0.1", "https://127.0.0.1"]
+        try:
+            with socket.create_server(("::1", 0), family=socket.AF_INET6) as s:
+                running = "http://[::1]:%d" % s.getsockname()[1]
+                self.record(running)
+                p = self.release("--step", "restore", "--dry-run")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn("still accepts connections", p.stderr)
+            urls.append(running)
+        except OSError:
+            pass  # no IPv6 on this host
+        for url, port in (("http://127.0.0.1", 80), ("https://127.0.0.1", 443)):
+            with socket.socket() as s:
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    urls.remove(url)  # something else serves here
+        self.record(*urls)
+        p = self.release("--step", "restore", "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_a_writer_of_its_own_waits_until_the_cluster_is_stopped(self):
+        self.record(self.URL)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        for step in (["release"], ["finish", "--index-version", VERSION]):
+            p = self.release("--step", *step, "--no-db-holds", USNM_QUICKWIT_BIN=self.own_writer())
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("still accepts connections", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
+
+    def test_a_node_that_cannot_be_looked_up_is_not_stopped(self):
+        self.stage()
+        self.record("http://node.invalid:7280")
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn("can't tell whether", p.stderr)
+            self.assertFalse(os.path.exists(self.args_file))
+
+    def test_the_default_runs_its_own_writer(self):
+        p = self.release("--step", "release", "--no-db-holds", USNM_QUICKWIT_BIN="/nonexistent/quickwit")
+        self.assertEqual((p.returncode, "no quickwit at" in p.stderr), (1, True), p.stderr)
+        quickwit = os.path.join(self.dir, "quickwit")
+        with open(quickwit, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(quickwit, 0o755)
+        p = self.release("--step", "release", "--no-db-holds", USNM_QUICKWIT_BIN=quickwit)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        root = "file://%s/qw" % self.run_dir
+        self.assertEqual(
+            args[args.index("--quickwit-bin"):],
+            ["--quickwit-bin", quickwit, "--quickwit-metastore", root, "--quickwit-index-root", root],
+        )
+        self.assertNotIn("--writer-cluster-url", args)
+
+    def test_a_release_on_a_cluster_names_no_writer_of_its_own(self):
+        p = self.release(
+            "--step", "release", "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=self.URL, USNM_QUICKWIT_BIN="/nonexistent/quickwit",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        self.assertEqual(
+            args[args.index("--writer-cluster-url"):],
+            ["--writer-cluster-url", self.URL, "--quickwit-index-root", "file://%s/qw" % self.run_dir],
+        )
+        self.assertNotIn("--quickwit-bin", args)
+        self.assertNotIn("--quickwit-metastore", args)
+        with open(os.path.join(self.run_dir, "writer-cluster")) as f:
+            self.assertEqual(f.read(), self.URL + "\n")
+
+    def test_a_finish_on_a_cluster_needs_no_binary_either(self):
+        os.makedirs(self.run_dir)
+        with open(os.path.join(self.run_dir, "release.log"), "w") as f:
+            f.write("a line\n")
+        p = self.release(
+            "--step", "finish", "--index-version", VERSION, "--no-db-holds",
+            USNM_WRITER_CLUSTER_URL=self.URL, USNM_QUICKWIT_BIN="/nonexistent/quickwit",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = self.ingest_args()
+        self.assertIn("release-finish", args)
+        self.assertEqual(args[args.index("--writer-cluster-url") + 1], self.URL)
+        self.assertNotIn("--quickwit-bin", args)
+
+    def test_publish_and_restore_wait_until_the_cluster_is_stopped(self):
+        # Two nodes that accept connections and never answer: the ports alone say they run.
+        first, second = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        self.stage()
+        self.record(*("http://127.0.0.1:%d" % s.getsockname()[1] for s in (first, second)))
+        # The setting isn't there any more: the run directory has the nodes.
+        for running in (first, second):
+            for step in ("publish", "restore"):
+                p = self.release("--step", step, "--dry-run")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn("stop the cluster", p.stderr)
+                self.assertFalse(os.path.exists(self.args_file))
+            running.close()
+        for step in ("publish", "restore"):
+            p = self.release("--step", step, "--dry-run")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("publish-staged", self.ingest_args())
 
 
 class PublishAndRestore(ReleaseScript):
@@ -301,10 +647,11 @@ class Ready(ReleaseScript):
 
 # A stand-in for `usnm-ingest prune`: logs one JSON line, as the real one does, then prints the
 # report in $STUB_REPORT; every call's arguments are appended to "$STUB_ARGS", one call per line,
-# and $QW_AZURE_STORAGE_ACCOUNT is recorded.
+# and $QW_AZURE_STORAGE_ACCOUNT and any writer cluster URL are recorded.
 STUB_PRUNE = """#!/bin/sh
 printf '%s\\n' "$*" >> "$STUB_ARGS"
 printf '%s\\n' "$QW_AZURE_STORAGE_ACCOUNT" >> "$STUB_ARGS.account"
+printf '%s\\n' "${USNM_WRITER_CLUSTER_URL-unset}" >> "$STUB_ARGS.cluster"
 # Start "Quickwit" as the real one does, through --quickwit-bin.
 while [ $# -gt 0 ]; do
   if [ "$1" = --quickwit-bin ]; then "$2" run --config x; break; fi
@@ -427,6 +774,17 @@ class Prune(Ready):
         with open(self.args_file + ".account") as f:
             self.assertEqual(f.read(), "accountexample\n")
         self.assertTrue(os.path.exists(os.path.join(self.run_dir, "prune-dry-run.log")))
+
+    def test_a_writer_cluster_in_the_environment_is_kept_from_prune(self):
+        # usnm-ingest prune refuses a writer cluster; the step runs its own Quickwit.
+        p = self.prune("--delete", USNM_WRITER_CLUSTER_URL="http://indexer-1:7280")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assertNotIn("--writer-cluster-url", call)
+        with open(self.args_file + ".cluster") as f:
+            self.assertEqual(f.read(), "unset\nunset\n")
 
     def test_quickwit_gets_blob_tokens_from_the_arc_identity(self):
         p = self.prune()

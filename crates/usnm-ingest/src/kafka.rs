@@ -27,7 +27,8 @@
 //! `USNM_WRITER_KAFKA_STALL_SECS` how long its checkpoint may stand still
 //! with records waiting (default 900).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ use rskafka::client::partition::{Compression, OffsetAt, PartitionClient, Unknown
 use rskafka::client::{Client, ClientBuilder};
 use rskafka::record::Record;
 use rskafka::BackoffConfig;
+use serde_json::Value;
 
 use crate::merges::Restart;
 use crate::sink::SinkStats;
@@ -60,6 +62,13 @@ const DEFAULT_MAX_LAG: i64 = 1_000_000;
 /// pipelines commit every `commit_timeout_secs` (30 s), so a quarter of an
 /// hour without one is a stall.
 const DEFAULT_STALL_SECS: u64 = 900;
+/// How long reading a topic's ends may take ([`Kafka::ends`]): a handful of
+/// requests to brokers that answer.
+const ENDS_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long deleting a topic may take on a writer cluster
+/// ([`Kafka::delete_topic_bounded`]), looking it up included. The broker is
+/// asked to do it within 30 s.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Writer restarts for stalls in one release: each needs progress after the
 /// one before.
 const MAX_RESTARTS: u32 = 3;
@@ -104,9 +113,12 @@ impl Kafka {
         }))
     }
 
-    /// The topic for `index_id`.
-    pub fn topic(index_id: &str) -> String {
-        format!("usnm-{index_id}")
+    /// The topic for the index with this uid (`<index id>:<ulid>`, which
+    /// Quickwit gives each index it creates). Two runs can give their
+    /// indexes the same id (each release host has its own state), and a
+    /// finish of one must not delete the topic of the other.
+    pub fn topic(index_uid: &str) -> String {
+        format!("usnm-{}", index_uid.replace(':', "-"))
     }
 
     /// The indexer's CPU capacity the pipelines need (4 cores' worth each,
@@ -135,10 +147,9 @@ impl Kafka {
             .with_context(|| format!("connecting to Kafka at {}", self.bootstrap))
     }
 
-    /// Create `index_id`'s topic, empty: one that exists already is an
-    /// earlier attempt's, whose records would be indexed again.
-    pub async fn create_topic(&self, index_id: &str) -> anyhow::Result<()> {
-        let topic = Self::topic(index_id);
+    /// Create `topic`, empty: one that exists already holds records this
+    /// index would take as its own.
+    pub async fn create_topic(&self, topic: &str) -> anyhow::Result<()> {
         let client = self.client().await?;
         if client
             .list_topics()
@@ -147,27 +158,24 @@ impl Kafka {
             .iter()
             .any(|t| t.name == topic)
         {
-            bail!("Kafka topic {topic} exists already: delete it, or build a new version");
+            bail!("Kafka topic {topic} exists already: delete it");
         }
         client
             .controller_client()?
-            .create_topic(&topic, self.partitions, 1, 30_000)
+            .create_topic(topic, self.partitions, 1, 30_000)
             .await
             .with_context(|| format!("creating Kafka topic {topic}"))?;
         tracing::info!(topic, partitions = self.partitions, "Kafka topic");
         Ok(())
     }
 
-    /// Delete `index_id`'s topic once the index holds every record and the
-    /// source is gone: the next build of a version of the same name (a
-    /// rehearsal, a retry the same day) needs the name, and the records
-    /// are in the index.
-    pub async fn delete_topic(&self, index_id: &str) -> anyhow::Result<()> {
-        let topic = Self::topic(index_id);
+    /// Delete `topic` once the index holds every record and the source is
+    /// gone: the records are in the index.
+    pub async fn delete_topic(&self, topic: &str) -> anyhow::Result<()> {
         self.client()
             .await?
             .controller_client()?
-            .delete_topic(&topic, 30_000)
+            .delete_topic(topic, 30_000)
             .await
             .with_context(|| format!("deleting Kafka topic {topic}"))?;
         tracing::info!(topic, "Kafka topic deleted");
@@ -177,8 +185,7 @@ impl Kafka {
     /// [`Kafka::delete_topic`], for a release finished after it stopped
     /// (`crate::finish`): a topic that is gone already is no error. Returns
     /// whether there was one to delete.
-    pub async fn delete_topic_if_exists(&self, index_id: &str) -> anyhow::Result<bool> {
-        let topic = Self::topic(index_id);
+    pub async fn delete_topic_if_exists(&self, topic: &str) -> anyhow::Result<bool> {
         let exists = self
             .client()
             .await?
@@ -191,8 +198,160 @@ impl Kafka {
             tracing::info!(topic, "no Kafka topic to delete");
             return Ok(false);
         }
-        self.delete_topic(index_id).await?;
+        self.delete_topic(topic).await?;
         Ok(true)
+    }
+
+    /// [`Kafka::delete_topic`], or with `if_exists`
+    /// [`Kafka::delete_topic_if_exists`], within [`DELETE_TIMEOUT`]: the
+    /// client retries a broker that is down with no deadline of its own. A
+    /// finish deletes a topic that is left.
+    pub async fn delete_topic_bounded(&self, topic: &str, if_exists: bool) -> anyhow::Result<()> {
+        self.delete_topic_within(topic, if_exists, DELETE_TIMEOUT)
+            .await
+    }
+
+    async fn delete_topic_within(
+        &self,
+        topic: &str,
+        if_exists: bool,
+        limit: Duration,
+    ) -> anyhow::Result<()> {
+        let delete = async {
+            if if_exists {
+                self.delete_topic_if_exists(topic).await.map(|_| ())
+            } else {
+                self.delete_topic(topic).await
+            }
+        };
+        match tokio::time::timeout(limit, delete).await {
+            Ok(result) => result,
+            Err(_) => bail!(
+                "deleting Kafka topic {} at {} took over {} s. Every record is in the index and \
+                 its Kafka source is gone: check the brokers, then finish the release \
+                 (release-finish), which deletes the topic if it is still there",
+                topic,
+                self.bootstrap,
+                limit.as_secs()
+            ),
+        }
+    }
+
+    /// Each partition's oldest held record and its end in `topic`,
+    /// for a wait that sends nothing ([`Watch::reach`]). `None` when
+    /// the topic is gone. The whole lookup (connecting, the topic list and
+    /// every partition's offsets) has [`ENDS_TIMEOUT`]: the client retries
+    /// a broker that is down, or a partition the topic doesn't have, with
+    /// no deadline of its own, and nothing else times this wait.
+    pub async fn ends(&self, topic: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        self.ends_within(topic, ENDS_TIMEOUT).await
+    }
+
+    async fn ends_within(
+        &self,
+        topic: &str,
+        limit: Duration,
+    ) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        match tokio::time::timeout(limit, self.ends_unbounded(topic)).await {
+            Ok(ends) => ends,
+            Err(_) => bail!(
+                "reading the ends of Kafka topic {} from {} took over {} s: check the brokers, \
+                 and that {PARTITIONS_VAR} ({}) is the topic's partition count",
+                topic,
+                self.bootstrap,
+                limit.as_secs(),
+                self.partitions
+            ),
+        }
+    }
+
+    async fn ends_unbounded(&self, topic: &str) -> anyhow::Result<Option<(Vec<i64>, Vec<i64>)>> {
+        let client = self.client().await?;
+        let topics = client.list_topics().await.context("listing Kafka topics")?;
+        let Some(held) = topics.iter().find(|t| t.name == topic) else {
+            return Ok(None);
+        };
+        self.check_partitions(topic, &held.partitions)?;
+        let (mut earliest, mut ends) = (Vec::new(), Vec::new());
+        for p in 0..self.partitions {
+            let pc = client
+                .partition_client(topic, p, UnknownTopicHandling::Retry)
+                .await
+                .with_context(|| format!("Kafka partition {p} of {topic}"))?;
+            for (at, out) in [
+                (OffsetAt::Earliest, &mut earliest),
+                (OffsetAt::Latest, &mut ends),
+            ] {
+                out.push(
+                    pc.get_offset(at)
+                        .await
+                        .with_context(|| format!("Kafka partition {p} of {topic}: its offsets"))?,
+                );
+            }
+        }
+        Ok(Some((earliest, ends)))
+    }
+
+    /// Refuse a topic whose partitions, as the brokers list them, aren't the
+    /// ones this setting reads: records in the others would go unchecked,
+    /// and be deleted with the topic.
+    fn check_partitions(&self, topic: &str, held: &BTreeSet<i32>) -> anyhow::Result<()> {
+        if !held.iter().copied().eq(0..self.partitions) {
+            bail!(
+                "Kafka topic {topic} has {} partitions, but {PARTITIONS_VAR} is {}: set it as the \
+                 release had it. Nothing was deleted",
+                held.len(),
+                self.partitions
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuse a Kafka `source` of `index_id` (as the index's metadata has
+    /// it) that these settings didn't make: a finish would wait for, and
+    /// delete, another topic than the one the source reads.
+    pub fn check_source(&self, index_id: &str, topic: &str, source: &Value) -> anyhow::Result<()> {
+        let params = &source["params"];
+        if params["topic"].as_str() != Some(topic) {
+            bail!(
+                "the Kafka source of `{index_id}` doesn't read topic {topic}. The source and its topic are untouched"
+            );
+        }
+        if params["client_params"]["bootstrap.servers"].as_str() != Some(self.bootstrap.as_str()) {
+            bail!(
+                "the Kafka source of `{index_id}` reads from other brokers than {VAR} names: set \
+                 it as the release had it. The source and its topic are untouched"
+            );
+        }
+        if source["num_pipelines"].as_i64() != Some(i64::from(self.partitions)) {
+            bail!(
+                "the Kafka source of `{index_id}` has {} pipelines, one for each partition, but \
+                 {PARTITIONS_VAR} is {}: set it as the release had it. The source and its topic are untouched",
+                source["num_pipelines"],
+                self.partitions
+            );
+        }
+        Ok(())
+    }
+
+    /// Note in `dir` that the source of `topic`, which is about to be
+    /// deleted, read it from these brokers: afterwards nothing in the index
+    /// says so, and a finish may still have the topic to delete.
+    pub fn record_topic(&self, dir: &Path, topic: &str) -> anyhow::Result<()> {
+        let path = Self::topic_record(dir, topic);
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&path, &self.bootstrap))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Whether [`Kafka::record_topic`] noted these brokers for `topic`.
+    pub fn recorded_topic(&self, dir: &Path, topic: &str) -> bool {
+        std::fs::read_to_string(Self::topic_record(dir, topic))
+            .is_ok_and(|brokers| brokers == self.bootstrap)
+    }
+
+    fn topic_record(dir: &Path, topic: &str) -> PathBuf {
+        dir.join(format!("{}.kafka-brokers", topic))
     }
 
     /// The index's Kafka source, as Quickwit takes it: one pipeline per
@@ -200,7 +359,7 @@ impl Kafka {
     /// enough to outlast a broker stalled on a busy disk (45 s in run e,
     /// #283), after which librdkafka's consumers left the group and never
     /// came back.
-    pub fn source_yaml(&self, index_id: &str) -> String {
+    pub fn source_yaml(&self, topic: &str) -> String {
         format!(
             "version: 0.8\nsource_id: kafka\nsource_type: kafka\nnum_pipelines: {}\nparams:\n  \
              topic: {}\n  client_params:\n    bootstrap.servers: {}\n    \
@@ -209,27 +368,24 @@ impl Kafka {
              session.timeout.ms: {CONSUMER_SESSION_MS}\n    \
              heartbeat.interval.ms: {CONSUMER_HEARTBEAT_MS}\n    \
              max.poll.interval.ms: {CONSUMER_MAX_POLL_MS}\n",
-            self.partitions,
-            Self::topic(index_id),
-            self.bootstrap
+            self.partitions, topic, self.bootstrap
         )
     }
 
-    /// A producer to `index_id`'s topic, kept within reach of the index by
+    /// A producer to `topic`, kept within reach of the index by
     /// `watch` when given.
     pub async fn producer(
         &self,
-        index_id: &str,
+        topic: &str,
         stats: Arc<SinkStats>,
         watch: Option<Watch>,
     ) -> anyhow::Result<Producer> {
-        let topic = Self::topic(index_id);
         let client = self.producer_client().await?;
         let mut partitions = Vec::new();
         let mut offsets = Vec::new();
         for p in 0..self.partitions {
             let pc = client
-                .partition_client(topic.clone(), p, UnknownTopicHandling::Retry)
+                .partition_client(topic, p, UnknownTopicHandling::Retry)
                 .await
                 .with_context(|| format!("Kafka partition {p} of {topic}"))?;
             offsets.push(
@@ -241,7 +397,7 @@ impl Kafka {
         }
         Ok(Producer {
             kafka: self.clone(),
-            topic,
+            topic: topic.to_owned(),
             partitions,
             offsets,
             next: 0,
@@ -315,6 +471,9 @@ pub struct Watch {
     /// The index's metadata on the writer node.
     url: String,
     restart: Option<Arc<dyn Restart>>,
+    /// The writer is a cluster the release doesn't run (and can't restart):
+    /// a stall's error says so.
+    external: bool,
     max_lag: i64,
     stall: Duration,
     /// After a restart, how long the new writer gets to show progress: it
@@ -399,6 +558,7 @@ impl Watch {
             http,
             url: format!("{}/api/v1/indexes/{index}", base.trim_end_matches('/')),
             restart,
+            external: false,
             max_lag,
             stall,
             restart_grace,
@@ -412,6 +572,26 @@ impl Watch {
             awaiting: std::collections::BTreeSet::new(),
             waiting: false,
         }
+    }
+
+    /// The writer is a cluster this release doesn't run
+    /// (`USNM_WRITER_CLUSTER_URL`): a stalled source is never restarted, and
+    /// its error says where to look.
+    pub fn external(mut self) -> Self {
+        self.restart = None;
+        self.external = true;
+        self
+    }
+
+    /// Wait until the index holds every record up to `ends` (each
+    /// partition's end), under the same rules as a producer's wait: for a
+    /// finish that sends nothing more. `earliest` is each partition's oldest
+    /// held record.
+    pub async fn reach(&mut self, ends: &[i64], earliest: &[i64]) -> anyhow::Result<()> {
+        while !self.check(ends, earliest, 0, None).await? {
+            tokio::time::sleep(self.poll).await;
+        }
+        Ok(())
     }
 
     fn due(&self) -> bool {
@@ -553,6 +733,15 @@ impl Watch {
                     let now = Instant::now();
                     self.moved.iter_mut().for_each(|m| *m = now);
                 }
+                _ if self.external => bail!(
+                    "indexing from Kafka stalled on the writer cluster: partitions {stalled:?} \
+                     haven't moved for {secs} s with {lag} records waiting. The release doesn't \
+                     run the cluster's nodes and restarts none: check its indexers and the \
+                     Kafka source. A release that stalls while it sends or drains has not \
+                     reached its merge wait (no `release merges` line in its log), and \
+                     release-finish refuses it: release again in a new run directory, with the \
+                     cluster's metastore moved there first. Only a run that reached its merge wait can be finished (release-finish)"
+                ),
                 _ => bail!(
                     "indexing from Kafka stalled: partitions {stalled:?} haven't moved for \
                      {secs} s with {lag} records waiting (writer restarts: {})",
@@ -843,8 +1032,8 @@ mod tests {
             bootstrap: "kafka.local:9092".into(),
             partitions: 6,
         };
-        assert_eq!(Kafka::topic("pages-v7"), "usnm-pages-v7");
-        let yaml = k.source_yaml("pages-v7");
+        assert_eq!(Kafka::topic("pages-v7:01JABC"), "usnm-pages-v7-01JABC");
+        let yaml = k.source_yaml("usnm-pages-v7-01JABC");
         let line = |key: &str| {
             yaml.lines()
                 .find_map(|l| l.trim().strip_prefix(key))
@@ -853,7 +1042,7 @@ mod tests {
                 .to_owned()
         };
         assert_eq!(line("num_pipelines:"), "6");
-        assert_eq!(line("topic:"), "usnm-pages-v7");
+        assert_eq!(line("topic:"), "usnm-pages-v7-01JABC");
         assert_eq!(line("bootstrap.servers:"), "kafka.local:9092");
         // Records are read from the start of the topic, and the consumers outlast a stalled broker.
         assert_eq!(line("auto.offset.reset:"), "earliest");
@@ -1032,6 +1221,52 @@ mod tests {
         assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    /// A writer cluster's stalled source fails the release without a
+    /// restart, whatever restart the watch was given.
+    #[tokio::test]
+    async fn a_stalled_cluster_fails_without_a_restart() {
+        let cp = Arc::new(std::sync::Mutex::new(vec![99, -1]));
+        let base = checkpoint_node(Arc::clone(&cp)).await;
+        let restarts = Arc::new(Counted::default());
+        let mut w = watch(&base, Arc::clone(&restarts), 50).external();
+        let err = keep_up(&mut w, &[1_000, 1_000], &[0, 0])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("stalled on the writer cluster"), "{err}");
+        assert!(err.contains("restarts none"), "{err}");
+        // A stall before the merge wait can't be finished: the error says so.
+        assert!(
+            err.contains("release again in a new run directory"),
+            "{err}"
+        );
+        assert_eq!(restarts.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A finish waits until the checkpoint is at the last record of every
+    /// partition, not merely close.
+    #[tokio::test]
+    async fn reach_waits_for_the_last_record_of_every_partition() {
+        let cp = Arc::new(std::sync::Mutex::new(vec![999, 989]));
+        let base = checkpoint_node(Arc::clone(&cp)).await;
+        let restarts = Arc::new(Counted::default());
+        let mut w = watch(&base, Arc::clone(&restarts), 50).external();
+        let mover = {
+            let cp = Arc::clone(&cp);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                cp.lock().unwrap()[1] = 999;
+            })
+        };
+        let started = Instant::now();
+        w.reach(&[1_000, 1_000], &[0, 0]).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        mover.await.unwrap();
+        // An empty partition has nothing to wait for.
+        let mut w = watch(&base, restarts, 50).external();
+        w.reach(&[1_000, 1_000, 0], &[0, 0, 0]).await.unwrap();
+    }
+
     #[tokio::test]
     async fn progress_after_a_restart_allows_another() {
         let cp = Arc::new(std::sync::Mutex::new(vec![99]));
@@ -1165,6 +1400,104 @@ mod tests {
         );
     }
 
+    /// A broker that accepts and never answers doesn't hold a finish (and
+    /// its writer lease) forever: the lookup of a topic's ends is bounded.
+    #[tokio::test]
+    async fn reading_a_topics_ends_is_bounded() {
+        // Accepts connections (the listen queue) and never reads.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Kafka {
+            bootstrap: silent.local_addr().unwrap().to_string(),
+            partitions: 2,
+        };
+        let started = Instant::now();
+        let err = k
+            .ends_within("idx", Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(err.contains("reading the ends of Kafka topic"), "{err}");
+        assert!(err.contains(PARTITIONS_VAR), "{err}");
+    }
+
+    #[test]
+    fn a_topic_with_other_partitions_is_refused() {
+        let k = Kafka {
+            bootstrap: "kafka-1:9092".into(),
+            partitions: 4,
+        };
+        k.check_partitions("t", &(0..4).collect()).unwrap();
+        for held in [0..8, 0..3, 1..5, 0..0] {
+            let err = k
+                .check_partitions("t", &held.clone().collect())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(PARTITIONS_VAR), "{held:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_source_other_settings_made_is_refused() {
+        let k = Kafka {
+            bootstrap: "kafka-1:9092".into(),
+            partitions: 4,
+        };
+        let source = |topic: &str, brokers: &str, pipelines: i32| {
+            serde_json::json!({
+                "source_id": "kafka", "num_pipelines": pipelines, "source_type": "kafka",
+                "params": {"topic": topic, "client_params": {"bootstrap.servers": brokers}},
+            })
+        };
+        k.check_source("i", "usnm-i", &source("usnm-i", "kafka-1:9092", 4))
+            .unwrap();
+        for (bad, says) in [
+            (source("usnm-j", "kafka-1:9092", 4), "topic usnm-i"),
+            (source("usnm-i", "kafka-2:9092", 4), VAR),
+            (source("usnm-i", "kafka-1:9092", 8), PARTITIONS_VAR),
+            (serde_json::json!({"source_id": "kafka"}), "topic usnm-i"),
+        ] {
+            let err = k.check_source("i", "usnm-i", &bad).unwrap_err().to_string();
+            assert!(err.contains(says), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_recorded_topic_is_known_by_its_brokers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let at = |bootstrap: &str| Kafka {
+            bootstrap: bootstrap.into(),
+            partitions: 4,
+        };
+        assert!(!at("kafka-1:9092").recorded_topic(&work, "i"));
+        at("kafka-1:9092").record_topic(&work, "i").unwrap();
+        assert!(at("kafka-1:9092").recorded_topic(&work, "i"));
+        assert!(!at("kafka-2:9092").recorded_topic(&work, "i"));
+        assert!(!at("kafka-1:9092").recorded_topic(&work, "j"));
+    }
+
+    /// Nor does deleting the topic, whether or not it is looked up first.
+    #[tokio::test]
+    async fn deleting_a_topic_on_a_cluster_is_bounded() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k = Kafka {
+            bootstrap: silent.local_addr().unwrap().to_string(),
+            partitions: 2,
+        };
+        for if_exists in [false, true] {
+            let started = Instant::now();
+            let err = k
+                .delete_topic_within("idx", if_exists, Duration::from_millis(300))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(started.elapsed() < Duration::from_secs(30));
+            assert!(err.contains("deleting Kafka topic"), "{err}");
+            assert!(err.contains("release-finish"), "{err}");
+        }
+    }
+
     #[test]
     fn the_producer_never_retries() {
         assert_eq!(no_retries().deadline, Some(std::time::Duration::ZERO));
@@ -1175,10 +1508,10 @@ mod tests {
         let k = Kafka::from_lookup(Some("127.0.0.1:9092".into()), Some("4".into()))
             .unwrap()
             .unwrap();
-        let y = k.source_yaml("pages-base-20261020-1");
+        let y = k.source_yaml("usnm-pages-base-20261020-1-01J");
         assert!(y.contains("source_type: kafka"));
         assert!(y.contains("num_pipelines: 4"));
-        assert!(y.contains("topic: usnm-pages-base-20261020-1"));
+        assert!(y.contains("topic: usnm-pages-base-20261020-1-01J"));
         assert!(y.contains("bootstrap.servers: 127.0.0.1:9092"));
         assert!(y.contains("auto.offset.reset: earliest"));
     }

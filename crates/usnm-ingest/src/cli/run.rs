@@ -1,6 +1,8 @@
 //! `run`: enqueue (if a list is given), curate everything queued, then release.
+use anyhow::bail;
 use clap::Args;
 use usnm_ingest::activity::Reporter;
+use usnm_ingest::merges;
 use usnm_ingest::release::Published;
 use usnm_ingest::source;
 use usnm_ingest::state::{State, Step};
@@ -103,6 +105,7 @@ pub(crate) async fn run_command(
         titles_max_runtime_secs,
         target,
     } = args;
+    run_target(target)?;
     // Before hours of curation and titles-sync: the release would refuse.
     let db_holds = usnm_ocr_local::quality_db::DbHolds::from_flags(*no_db_holds, *expect_revoked)?;
     if *american_stories {
@@ -158,8 +161,48 @@ pub(crate) async fn run_command(
     .await
 }
 
+/// `run` doesn't write through a writer cluster: that is an on-prem release's
+/// target, which `scripts/onprem/release.sh` checks first. Refused, as are the
+/// cluster's other settings without its URL, before anything is enqueued.
+fn run_target(t: &IndexTarget) -> anyhow::Result<()> {
+    if merges::ClusterWriter::from_env(t.writer_cluster_url.as_deref())?.is_some() {
+        bail!(
+            "run doesn't work through a writer cluster: unset --writer-cluster-url \
+             (USNM_WRITER_CLUSTER_URL), or use release, which takes it"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_refuses_a_writer_cluster() {
+        let target = |url: &str| {
+            let args = [
+                "usnm-ingest",
+                "--curated",
+                "c",
+                "--reference",
+                "r",
+                "run",
+                "--writer-cluster-url",
+                url,
+            ];
+            match Cli::try_parse_from(args).unwrap().command {
+                Command::Run(RunArgs { target, .. }) => target,
+                _ => panic!("not a run"),
+            }
+        };
+        let err = run_target(&target("http://indexer-1:7280")).unwrap_err();
+        assert!(
+            err.to_string().contains("unset --writer-cluster-url"),
+            "{err:#}"
+        );
+        // An empty value is the option unset.
+        assert!(run_target(&target("")).is_ok());
+    }
+
     use super::*;
     use crate::Command;
     use clap::Parser;

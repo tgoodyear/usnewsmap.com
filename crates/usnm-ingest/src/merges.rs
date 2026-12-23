@@ -31,6 +31,7 @@
 //! leaves. The writer's output is watched for a full disk and for failed
 //! merges; either stops the release, so nothing is published half merged.
 
+pub mod cluster;
 mod events;
 mod layout;
 mod node;
@@ -47,9 +48,10 @@ use crate::activity::Reporter;
 use crate::sink::INDEX_TEMPLATE;
 use crate::state::MergeProgress;
 
+pub use cluster::{seal_cluster, settle_cluster, ClusterWriter, SplitLimit};
 pub use events::{explained, FinalMerges, NodeEvents, EXIT_GRACE};
 pub use layout::{IndexLayout, Split};
-pub use node::{merge_gauges, Node};
+pub use node::{merge_gauges, source_ids, Node};
 pub use watch::{Burn, Burndown, MergeWatch};
 
 use events::excerpt;

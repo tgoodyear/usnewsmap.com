@@ -120,6 +120,23 @@
 #          Blob tokens from the Arc identity through arc-token-shim.py on
 #          loopback, started for the step (it needs python3).
 #
+# Writer cluster (optional; docs/operations/rebuild-and-index-storage.md,
+# "Writer cluster"). With USNM_WRITER_CLUSTER_URL set to the REST URL of a
+# Quickwit cluster that is already running (http://indexer-1:7280), release
+# and finish write through it: they start and restart no Quickwit, need no
+# USNM_QUICKWIT_BIN, and wait for the cluster's merges before the exact
+# count. The cluster's nodes must have file://DIR/qw as their metastore and
+# index root, with DIR at the same path on each of them and here, since
+# publish reads DIR/qw. USNM_WRITER_CLUSTER_NODES (every node's REST URL,
+# separated by commas), USNM_WRITER_CLUSTER_QUIET_SECS (default 600) and
+# USNM_WRITER_CLUSTER_MAX_SPLITS (report, policy or a number; default
+# report) are passed on as set. Unset, nothing changes. The prune step never
+# uses the cluster: it runs its own Quickwit on the index account. Stop the
+# cluster before publish or restore, and keep it stopped until the copy and
+# any retry are done: a running node can still change DIR/qw. DIR/writer-cluster
+# records the nodes, and both steps refuse until each refuses connections. So
+# does a finish without the URL, which runs its own writer.
+#
 # Settings come from the environment, with prod's defaults: USNM_LAKE
 # (stusnmdffapzy), USNM_INDEX_ACCOUNT (usnmqwstprodffapzy), USNM_INGEST
 # (the usnm-ingest binary), USNM_QUICKWIT_BIN. USNM_CURATED (required for
@@ -132,7 +149,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,131s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,148s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
 RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
@@ -314,9 +331,139 @@ esac
 SETTINGS=(--full --stage-index-storage
   --american-stories --ja-latin --ocr-local
   --partition-decade --single-text-field --page-language --split-docs "$SPLIT_DOCS"
-  ${HOLDS[@]+"${HOLDS[@]}"}
-  --quickwit-bin "$QUICKWIT"
-  --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")
+  ${HOLDS[@]+"${HOLDS[@]}"})
+# The writer: a Quickwit the step runs on DIR/qw, or a cluster that is
+# running already (USNM_WRITER_CLUSTER_URL), whose nodes have DIR/qw as
+# their metastore and index root. usnm-ingest reads the cluster's other
+# settings from the environment; the settings of a writer it would run are
+# kept from it then.
+CLUSTER=${USNM_WRITER_CLUSTER_URL:-}
+if [ -n "$CLUSTER" ]; then
+  SETTINGS+=(--writer-cluster-url "$CLUSTER" --quickwit-index-root "file://$RUN/qw")
+  WRITER_ENV=(-u USNM_QUICKWIT_BIN -u USNM_QUICKWIT_URL -u USNM_QUICKWIT_METASTORE -u USNM_INDEX_DIR
+    "${WRITER_ENV[@]}")
+else
+  SETTINGS+=(--quickwit-bin "$QUICKWIT"
+    --quickwit-metastore "file://$RUN/qw" --quickwit-index-root "file://$RUN/qw")
+fi
+# A release or a finish needs a writer: the binary, unless a cluster writes. A writer of its own
+# opens the metastore a cluster may have written before, so that cluster must be stopped.
+need_writer() {
+  [ -z "$CLUSTER" ] || return 0
+  [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+  cluster_stopped
+}
+# cluster_ids URL FILTER prints the node ids FILTER takes from the node's view of its cluster, as
+# "cluster id/node id": another cluster can have a node of the same name.
+cluster_ids() {
+  curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$1/api/v1/cluster" |
+    jq -er ".cluster_id as \$c | [$2] | unique
+      | if length > 0 and all(.[], \$c; type == \"string\") then .[] | \"\(\$c)/\(.)\" else error(\"no node ids\") end"
+}
+# The nodes of a cluster that writes DIR/qw, kept for the later steps, which may run without the
+# settings. Added to, not replaced: a finish can be given other nodes than its release. The nodes
+# usnm-ingest polls (the list, or the cluster URL without one) must be every member, whatever it
+# runs: a merge on another node goes unseen, and a metastore or janitor node changes DIR/qw too.
+# Compared by node id, since one node can be listed under two names. A member the cluster counts as
+# dead must answer too: it may still run, cut off from the others. Each node must have DIR/qw as its
+# metastore: an index created on another run's metastore builds to the end, and publish can't find it.
+record_cluster() {
+  [ -n "$CLUSTER" ] || return 0
+  local url listed node id seen ids="" members="" missing recorded config metastore writers=""
+  local -A views=()
+  listed=$(tr -s ', ' '\n' <<< "${USNM_WRITER_CLUSTER_NODES:-}" | sed 's,/*$,,; /^$/d' | sort -u)
+  url=$(sed 's,/*$,,' <<< "$CLUSTER")
+  [ -n "$listed" ] || listed=$url
+  # Before any is recorded: publish and restore couldn't read a bad one back. A bad one may hold a
+  # password, so it isn't printed.
+  while read -r node; do
+    node_url "$node" || die "USNM_WRITER_CLUSTER_URL and each of USNM_WRITER_CLUSTER_NODES must be http://host:port, with no path or credentials"
+  done <<< "$url"$'\n'"$listed"
+  # Every node's view counts: one can know a member that another doesn't yet.
+  while read -r node; do
+    seen=$(cluster_ids "$node" '(.ready_nodes[], .live_nodes[], .dead_nodes[] | .node_id), .self_node_id') &&
+      id=$(cluster_ids "$node" .self_node_id) ||
+      die "the writer cluster's node $node did not list its cluster's nodes (/api/v1/cluster)"
+    ids+=$id$'\n' members+=$seen$'\n' views[$node]=$seen
+  done <<< "$listed"
+  # The cluster URL is where the writes go: it must be one of the nodes polled.
+  id=$(cluster_ids "$url" .self_node_id) ||
+    die "the writer cluster at $CLUSTER did not list its nodes (/api/v1/cluster)"
+  members=$(printf '%s' "$members$id"$'\n' | sort -u)
+  missing=$(grep -vxFf <(printf '%s' "$ids") <<< "$members" || true)
+  [ -z "$missing" ] ||
+    die "USNM_WRITER_CLUSTER_NODES lacks these nodes of the writer cluster: $(paste -s -d ' ' <<< "$missing"). List every node, those that only run the metastore or the janitor too. If the cluster counts one as dead, stop it and wait until /api/v1/cluster no longer has it"
+  [ "$(cut -d / -f 1 <<< "$members" | sort -u | wc -l)" -eq 1 ] ||
+    die "USNM_WRITER_CLUSTER_NODES has nodes of more than one cluster ($(paste -s -d ' ' <<< "$members")): only one may write $RUN/qw"
+  # Nodes that share a cluster id and never joined each other are clusters of their own.
+  for node in "${!views[@]}"; do
+    missing=$(grep -vxFf <(printf '%s\n' "${views[$node]}") <<< "$members" || true)
+    [ -z "$missing" ] ||
+      die "the writer cluster's node $node doesn't see these listed nodes: $(paste -s -d ' ' <<< "$missing"). Nodes that haven't joined one cluster (peer_seeds) can't write $RUN/qw together"
+  done
+  while read -r node; do
+    config=$(curl -sf --noproxy '*' --connect-timeout 5 --max-time 10 "$node/api/v1/config") &&
+      metastore=$(jq -er '.metastore_uri | strings | sub("#.*$"; "") | sub("/+$"; "")' <<< "$config") ||
+      die "the writer cluster's node $node did not say what its metastore is (/api/v1/config)"
+    # A run directory given with a slash at its end is the same one.
+    # Not printed: a metastore's address can hold a password.
+    [ "$(tr -s / <<< "$metastore")" = "$(tr -s / <<< "file://$RUN/qw")" ] ||
+      die "the writer cluster's node $node has another metastore than file://$RUN/qw: set the cluster up for this run directory first"
+    # The node's name if it runs the metastore, or nothing.
+    id=$(jq -er 'if (.enabled_services | type) == "array" and (.node_id | type) == "string"
+        then (if any(.enabled_services[]; . == "metastore") then .node_id else "" end)
+        else error("no services") end' <<< "$config") ||
+      die "the writer cluster's node $node did not say which services it runs (/api/v1/config)"
+    writers+=$id$'\n'
+  done <<< "$listed"
+  # A file-backed metastore has one writer: two services on the same files lose each other's changes.
+  # Counted by name, since one node can be listed under two addresses.
+  writers=$(sed '/^$/d' <<< "$writers" | sort -u)
+  [ "$(grep -c . <<< "$writers")" -eq 1 ] ||
+    die "exactly one node of the writer cluster may run the metastore service, not $(paste -s -d ' ' <<< "${writers:-none}")"
+  # A node an earlier step recorded is one of these, or stopped: two clusters never share DIR/qw.
+  recorded=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
+  while read -r node; do
+    [ -n "$node" ] || continue
+    ! id=$(cluster_ids "$node" .self_node_id 2>/dev/null) || ! grep -qxF -- "$id" <<< "$ids" || continue
+    node_stopped "$node"
+  done <<< "$recorded"
+  printf '%s\n' "$url" "$listed" | sort -u >> "$RUN/writer-cluster"
+  # usnm-ingest takes commas only, and polls the nodes checked here.
+  export USNM_WRITER_CLUSTER_NODES
+  USNM_WRITER_CLUSTER_NODES=$(paste -s -d , <<< "$listed")
+}
+# The recorded nodes, one a line; none without a record.
+recorded_nodes() {
+  [ ! -e "$RUN/writer-cluster" ] || sort -u "$RUN/writer-cluster"
+}
+# Publish copies DIR/qw file by file and compares it on a retry, and a writer of the step's own
+# deletes the staged splits it finds, so no node may still run. Only a refused connection says a
+# node is stopped: after a timeout or a failed lookup it may be running out of reach.
+cluster_stopped() {
+  local urls url
+  urls=$(recorded_nodes) || die "can't read $RUN/writer-cluster, the nodes of the cluster that wrote $RUN/qw"
+  [ -n "$urls" ] || return 0
+  while read -r url; do
+    node_stopped "$url"
+  done <<< "$urls"
+}
+# http://host, http://host:port or http://[::1]:port, as usnm-ingest takes them; sets BASH_REMATCH.
+node_url() {
+  [[ $1 =~ ^([Hh][Tt][Tt][Pp][Ss]?)://(\[([^]]+)\]|[^]:/[@?#[:space:]]+)(:([0-9]+))?$ ]]
+}
+node_stopped() {
+  local url=$1 host port said
+  node_url "$url" || die "$RUN/writer-cluster: not a node's URL: $url. Correct or remove that line"
+  host=${BASH_REMATCH[3]:-${BASH_REMATCH[2]}}
+  port=${BASH_REMATCH[5]}
+  [ -n "$port" ] || case "${BASH_REMATCH[1],,}" in https) port=443 ;; *) port=80 ;; esac
+  if said=$(LC_ALL=C timeout 10 bash -c 'exec 3<> "/dev/tcp/$1/$2"' _ "$host" "$port" 2>&1); then
+    die "the writer cluster's node $url still accepts connections: stop the cluster and keep it stopped until this step and any retry are done, since a running node can change $RUN/qw"
+  fi
+  [[ $said == *"Connection refused"* ]] ||
+    die "can't tell whether the writer cluster's node $url is stopped (it didn't refuse a connection: ${said:-no answer in 10 s}). If you know it is stopped, remove its line from $RUN/writer-cluster"
+}
 
 case "$STEP" in
   mirror)
@@ -443,24 +590,27 @@ case "$STEP" in
       held=$(held_served "$RUN/state.json" "$(serving)")
       [ -z "$held" ] || die "$RUN/state.json holds a curation the release would leave out for served batches ($(cut -f2 <<< "$held" | paste -s -d ' ')): run --step seed first, which puts back the curation they are served from"
     fi
-    [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+    need_writer
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
     mkdir -p "$RUN/work" "$RUN/wal" "$RUN/qw"
+    record_cluster
     env "${WRITER_ENV[@]}" USNM_MERGE_TIMEOUT_SECS="$MERGE_TIMEOUT" \
       "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       release "${SETTINGS[@]}"
     ;;
   finish)
     [ -n "$VERSION" ] || die "--step finish needs --index-version (the stopped run's)"
-    [ -x "$QUICKWIT" ] || die "no quickwit at $QUICKWIT"
+    need_writer
     [ -s "$RUN/release.log" ] || die "no $RUN/release.log: the finish checks itself against the run's log"
     [ ! -e "$RUN/reference/index-storage-pending.json" ] || die "$RUN has a staged version already"
+    record_cluster
     env "${WRITER_ENV[@]}" \
       "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       release-finish --run "$VERSION" --release-log "$RUN/release.log" \
       --merge-timeout-secs "$FINISH_TIMEOUT" "${SETTINGS[@]}"
     ;;
   publish|restore)
+    cluster_stopped
     mode=()
     if [ "$STEP" = restore ]; then
       [ -s "$RUN/reference/index-storage-pending.json" ] ||
@@ -551,8 +701,11 @@ case "$STEP" in
     done
     shim_port=$(cat "$shim_port_file" 2> /dev/null || true)
     [[ $shim_port =~ ^[0-9]+$ ]] || die "arc-token-shim.py didn't start"
+    # Prune runs its own Quickwit on the index account and refuses a writer cluster, so a
+    # cluster URL left in the environment from a release is kept from it.
     prune_ingest() {
-      QW_AZURE_STORAGE_ACCOUNT="$INDEX_ACCOUNT" USNM_ARC_QUICKWIT="$QUICKWIT" \
+      env -u USNM_WRITER_CLUSTER_URL \
+        QW_AZURE_STORAGE_ACCOUNT="$INDEX_ACCOUNT" USNM_ARC_QUICKWIT="$QUICKWIT" \
         USNM_ARC_SHIM_ENDPOINT="http://127.0.0.1:$shim_port/token" USNM_ARC_SHIM_HEADER="$shim_header" \
         "$INGEST" --state-file "$RUN/prune-state.json" \
         --curated "$CURATED" --reference "$LAKE_URL/reference" \

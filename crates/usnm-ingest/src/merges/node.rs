@@ -36,6 +36,30 @@ fn series(metrics: &str, name: &str) -> Option<u64> {
     })
 }
 
+/// `metrics` as a Quickwit node's, for a node this release doesn't run:
+/// an error page answered with a 200 would otherwise read as a node with no
+/// merges. Any `quickwit_` series says it is one (a node that hasn't merged
+/// yet has others), and a merge gauge that is there must be readable.
+fn check_metrics(metrics: &str) -> anyhow::Result<()> {
+    if !metrics.lines().any(|l| l.starts_with("quickwit_")) {
+        bail!("the answer has no Quickwit metrics: is this a Quickwit node's REST URL?");
+    }
+    for name in [
+        "quickwit_indexing_ongoing_merge_operations",
+        "quickwit_indexing_pending_merge_operations",
+    ] {
+        let listed = metrics.lines().any(|l| {
+            l.strip_prefix(name).is_some_and(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            })
+        });
+        if listed && series(metrics, name).is_none() {
+            bail!("the merge gauge {name} can't be read");
+        }
+    }
+    Ok(())
+}
+
 /// What the node's metrics say about its merges.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Gauges {
@@ -51,6 +75,17 @@ pub(super) struct Gauges {
 pub struct Node<'a> {
     pub http: &'a reqwest::Client,
     pub base: &'a str,
+}
+
+/// The ids of an index's sources, given its metadata
+/// ([`Node::index_metadata`]).
+pub fn source_ids(metadata: &Value) -> Vec<String> {
+    metadata["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["source_id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 impl Node<'_> {
@@ -84,21 +119,36 @@ impl Node<'_> {
     }
 
     pub(super) async fn gauges(&self) -> anyhow::Result<Gauges> {
-        let text = self
+        Ok(Self::read_gauges(&self.metrics().await?))
+    }
+
+    /// [`Node::gauges`], refusing an answer that isn't a Quickwit node's
+    /// metrics ([`check_metrics`]).
+    pub(super) async fn checked_gauges(&self) -> anyhow::Result<Gauges> {
+        let text = self.metrics().await?;
+        check_metrics(&text)?;
+        Ok(Self::read_gauges(&text))
+    }
+
+    async fn metrics(&self) -> anyhow::Result<String> {
+        Ok(self
             .http
             .get(format!("{}/metrics", self.base))
             .send()
             .await?
             .error_for_status()?
             .text()
-            .await?;
-        let (running, queued) = merge_gauges(&text);
-        Ok(Gauges {
+            .await?)
+    }
+
+    fn read_gauges(text: &str) -> Gauges {
+        let (running, queued) = merge_gauges(text);
+        Gauges {
             running,
             queued,
-            pending_bytes: series(&text, "quickwit_indexing_pending_merge_bytes"),
-            merged_bytes: series(&text, MERGER_WRITE_SERIES),
-        })
+            pending_bytes: series(text, "quickwit_indexing_pending_merge_bytes"),
+            merged_bytes: series(text, MERGER_WRITE_SERIES),
+        }
     }
 
     /// Stop ingesting into `index_id`, which runs its final merges.
@@ -135,19 +185,25 @@ impl Node<'_> {
 
     /// `index_id`'s config, as Quickwit has it.
     pub async fn index_config(&self, index_id: &str) -> anyhow::Result<Value> {
-        let v: Value = self
+        let v = self.index_metadata(index_id).await?;
+        match &v["index_config"] {
+            Value::Object(_) => Ok(v["index_config"].clone()),
+            _ => bail!("the metadata of `{index_id}` has no index_config"),
+        }
+    }
+
+    /// `index_id`'s metadata, as Quickwit keeps it: its `index_uid`,
+    /// `index_config` and `sources`.
+    pub async fn index_metadata(&self, index_id: &str) -> anyhow::Result<Value> {
+        Ok(self
             .http
             .get(format!("{}/api/v1/indexes/{index_id}", self.base))
             .send()
             .await?
             .error_for_status()
-            .with_context(|| format!("reading the config of `{index_id}`"))?
+            .with_context(|| format!("reading the metadata of `{index_id}`"))?
             .json()
-            .await?;
-        match &v["index_config"] {
-            Value::Object(_) => Ok(v["index_config"].clone()),
-            _ => bail!("the metadata of `{index_id}` has no index_config"),
-        }
+            .await?)
     }
 
     /// Replace `index_id`'s config. Quickwit restarts its indexing pipelines
@@ -188,21 +244,7 @@ impl Node<'_> {
 
     /// The ids of `index_id`'s sources (`_ingest-api-source`, `kafka`, …).
     pub async fn sources(&self, index_id: &str) -> anyhow::Result<Vec<String>> {
-        let v: Value = self
-            .http
-            .get(format!("{}/api/v1/indexes/{index_id}", self.base))
-            .send()
-            .await?
-            .error_for_status()
-            .with_context(|| format!("reading the metadata of `{index_id}`"))?
-            .json()
-            .await?;
-        Ok(v["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["source_id"].as_str().map(str::to_owned))
-            .collect())
+        Ok(source_ids(&self.index_metadata(index_id).await?))
     }
 
     /// `index_id`'s staged splits created before `before` (seconds since
@@ -312,6 +354,27 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    /// A node with no merge gauges yet is idle; a page that isn't
+    /// Quickwit's, or a gauge that can't be read, is an error.
+    #[test]
+    fn only_a_quickwit_nodes_metrics_are_taken() {
+        check_metrics("quickwit_build_info{version=\"x\"} 1\n").unwrap();
+        check_metrics(
+            "quickwit_indexing_ongoing_merge_operations 1\n\
+             quickwit_indexing_pending_merge_operations 0\n",
+        )
+        .unwrap();
+        for bad in ["", "<html><body>Bad gateway</body></html>", "up 1\n"] {
+            let err = check_metrics(bad).unwrap_err().to_string();
+            assert!(err.contains("no Quickwit metrics"), "{err}");
+        }
+        for bad in [" ?", " NaN", "{node=\"a\"} 2", ""] {
+            let text = format!("quickwit_indexing_ongoing_merge_operations{bad}\n");
+            let err = check_metrics(&text).unwrap_err().to_string();
+            assert!(err.contains("can't be read"), "{err}");
+        }
+    }
 
     #[test]
     fn reads_the_merge_gauges() {

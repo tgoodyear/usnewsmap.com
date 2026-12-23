@@ -35,6 +35,7 @@ async fn prune(
     delete: bool,
     t: &IndexTarget,
 ) -> anyhow::Result<usnm_ingest::prune::Report> {
+    // Before the stores, the lock and any node.
     prune_target(delete, t)?;
     let reference = usnm_store::open(&cli.reference)?;
     // Before the lock and the node: refuse at once without a published version.
@@ -75,8 +76,21 @@ async fn prune(
 /// (`--quickwit-bin`): when the writer lock can't be renewed it stops that
 /// node, which ends a delete under way. A node at `--quickwit-url` isn't
 /// its to stop, and Quickwit carries on with a delete whose caller went
-/// away, so that one is for dry runs.
+/// away, so that one is for dry runs. A writer cluster
+/// (`--writer-cluster-url`) is a release's target only: prune would start
+/// its own node beside the cluster's, on the metastore it is given.
 fn prune_target(delete: bool, t: &IndexTarget) -> anyhow::Result<()> {
+    if t.writer_cluster_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+    {
+        bail!(
+            "prune doesn't work through a writer cluster: unset --writer-cluster-url \
+             (USNM_WRITER_CLUSTER_URL). It runs its own node (--quickwit-bin), or lists through \
+             --quickwit-url for a dry run, and must not start one on a metastore the cluster \
+             writes"
+        );
+    }
     if t.index_dir.is_some() {
         bail!("prune needs a Quickwit node: --quickwit-bin, or --quickwit-url for a dry run");
     }
@@ -160,5 +174,48 @@ mod tests {
         let bin = target(&["--quickwit-bin", "/usr/local/bin/quickwit"]);
         assert!(prune_target(true, &bin).is_ok());
         assert!(prune_target(false, &target(&["--index-dir", "x"])).is_err());
+    }
+
+    /// A writer cluster is a release's target: prune refuses it before it
+    /// starts a node, with a node of its own named or not.
+    #[test]
+    fn prune_refuses_a_writer_cluster() {
+        let target = |args: &[&str]| {
+            let mut all = vec!["usnm-ingest", "--curated", "c", "--reference", "r", "prune"];
+            all.extend_from_slice(args);
+            match Cli::try_parse_from(all).unwrap().command {
+                Command::Prune(PruneArgs { target, .. }) => target,
+                _ => panic!("not a prune"),
+            }
+        };
+        let cluster = ["--writer-cluster-url", "http://indexer-1:7280"];
+        let bin = [
+            "--quickwit-bin",
+            "/usr/local/bin/quickwit",
+            "--quickwit-metastore",
+            "file:///data/release/qw",
+            "--quickwit-index-root",
+            "file:///data/release/qw",
+        ];
+        for delete in [false, true] {
+            for extra in [
+                &[][..],
+                &bin[..],
+                &["--quickwit-url", "http://127.0.0.1:7280"],
+            ] {
+                let args = [&cluster[..], extra].concat();
+                let err = prune_target(delete, &target(&args)).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("unset --writer-cluster-url"),
+                    "{err:#}"
+                );
+            }
+        }
+        // An empty value is the option unset.
+        assert!(prune_target(
+            true,
+            &target(&[&["--writer-cluster-url", ""], &bin[..]].concat())
+        )
+        .is_ok());
     }
 }
