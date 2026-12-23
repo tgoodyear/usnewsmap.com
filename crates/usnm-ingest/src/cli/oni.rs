@@ -20,9 +20,10 @@ use crate::Cli;
 /// and a source-specific catalog, not into a duplicate copy in the raw store.
 /// Writes the batches' list for `enqueue --list`; with USNM_RAW_URL at the
 /// same store, `curate` reads the archives from there. Batches LoC lists (any
-/// version) are left out, and so are issues from --issued-before on. Stops
-/// at the first batch that fails; running it again resumes, and a batch
-/// fetched before is only listed.
+/// version) are left out, and so are issues from --issued-before on. A batch
+/// with a file that fails its own bag's MD5 is logged as an error and left out,
+/// and the rest go on. Any other failure stops the run; running it again
+/// resumes, and a batch fetched before is only listed.
 #[derive(Args)]
 pub(crate) struct OniFetchArgs {
     /// The site's batches, as its /batches/ page names them
@@ -82,15 +83,23 @@ pub(crate) async fn oni_fetch_command(
     };
     let tmp = cli.stores.work_dir.join("oni");
     let mut list = Vec::new();
+    let mut bad = Vec::new();
     for batch in &args.batches {
         if loc.contains(&oni::base_name(batch)) {
             tracing::warn!(batch, "LoC lists this batch; left out");
             continue;
         }
-        match oni::fetch_batch(&fetch, store.as_ref(), &args.to, &opts, batch, &tmp)
+        let fetched = match oni::fetch_batch(&fetch, store.as_ref(), &args.to, &opts, batch, &tmp)
             .await
-            .with_context(|| format!("fetching {batch}"))?
         {
+            Err(e) if oni::is_bad_bag(&e) => {
+                tracing::error!(batch, error = %format!("{e:#}"), "the site's bag is faulty; left out");
+                bad.push(batch.as_str());
+                continue;
+            }
+            fetched => fetched.with_context(|| format!("fetching {batch}"))?,
+        };
+        match fetched {
             Some((listed, fetched)) => {
                 tracing::info!(batch = %listed.name, ?fetched, "batch fetched");
                 list.push(listed);
@@ -104,6 +113,9 @@ pub(crate) async fn oni_fetch_command(
     }
     std::fs::write(&args.list_out, serde_json::to_vec_pretty(&list)?)
         .with_context(|| args.list_out.display().to_string())?;
+    if !bad.is_empty() {
+        tracing::warn!(batches = %bad.join(","), "batches left out: files fail their own bag's MD5");
+    }
     tracing::info!(batches = list.len(), list_out = %args.list_out.display(), "batch list written");
     Ok(None)
 }
