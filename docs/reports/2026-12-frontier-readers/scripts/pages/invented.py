@@ -12,8 +12,10 @@ def silent(lines, text, lex):
     H = " ".join(words(text)); c = coder(); Hc = c(H); o = collections.Counter()
     for l in lines:
         W = words(re.sub(r"-\s*$", "", norm(l))); q = " ".join(W)
-        if len(q) < 15 or len(W) < 3 or not H: continue
-        a = edlib.align(c(q), Hc, mode="HW", task="path"); o["lines"] += 1
+        if len(q) < 15 or len(W) < 3: continue
+        o["lines"] += 1
+        if not H: o["unread"] += 1; continue
+        a = edlib.align(c(q), Hc, mode="HW", task="path")
         if a["editDistance"] > .3 * len(q): o["unread"] += 1; continue
         s, e = a["locations"][0]; s = H.rfind(" ", 0, s + 1) + 1; e = H.find(" ", e); G = H[s:e if e >= 0 else len(H)].split()
         o["words"] += len(W) - 2; T = collections.Counter(W); whole_line = q.replace(" ", "")
@@ -27,7 +29,7 @@ def passages(text, truth, others, win=8):
     """(unsupported words another family also has, words nobody else has, the runs nobody else has)"""
     W = words(text); T = " ".join(words(truth)); O = " ".join(words(others)); c = coder(); T, O = c(T), c(O); bad = [0] * len(W)
     miss = lambda q, X: not X or edlib.align(q, X, mode="HW", task="distance", k=len(q) // 2)["editDistance"] < 0
-    for i in range(0, max(1, len(W) - win + 1), win // 2):
+    for i in sorted({*range(0, len(W) - win + 1, win // 2), max(0, len(W) - win)}):  # the last window ends at the last word
         q = c(" ".join(W[i:i + win]))
         if len(W[i:i + win]) == win and miss(q, T):
             v = 2 if miss(q, O) else 1

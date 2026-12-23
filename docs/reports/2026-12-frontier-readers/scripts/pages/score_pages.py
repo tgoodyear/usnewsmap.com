@@ -70,7 +70,7 @@ def load(kind, path, refs, split):
     if kind == "crops":
         T = {g["id"]: g["text"].replace("[blank]", "") for g in map(json.loads, open(path))}; D = collections.defaultdict(list); miss = 0
         for c in map(json.loads, open(refs)): miss += c["id"] not in T; D[c["id"].split("#")[0]].append(c)
-        if miss: print("no reading for", miss, "crops of", path)
+        if miss: sys.exit(f"no result for {miss} crops of {path}. A failed request isn't an empty reading: submit and collect them first")
         return {r["id"]: ("\n\n".join(T.get(c["id"], "") for c in D[r["id"]]), [c["box"] for c in D[r["id"]]]) for r in P}
     B = json.load(open(path)) if path.endswith(".json") else whole.layout_boxes(split, path)
     return {i: (None, [b["box"] for b in v]) for i, v in B.items()}
@@ -91,6 +91,7 @@ def main():
         for s in a.arm:
             name, v = s.split("=", 1); kind, path, *refs = v.split(":"); D = load(kind, path, refs[0] if refs else None, a.split); rows = []
             for r in P:
+                if r["id"] not in D and kind == "page": sys.exit(f"{name}: no result for {r['id']}")
                 if r["id"] not in D: print(name, "has no", r["id"]); D[r["id"]] = ("" if kind != "boxes" else None, [] if kind != "page" else None)
                 rows.append(dict(arm=name, **score(r, *D[r["id"]])))
             f.writelines(json.dumps(x) + "\n" for x in rows); f.flush()

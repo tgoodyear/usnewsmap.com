@@ -11,6 +11,7 @@ LEX = {l: set(json.load(open(f"lex/{l}.json"))) for l in ("fr", "fi", "sv", "de"
 with open(a.out, "w") as f:
     for s in a.arm:
         name, v = s.split("=", 1); v, fam = v.rsplit("@", 1); kind, path, *refs = v.split(":"); D = load(kind, path, refs[0] if refs else None, a.split); A = collections.defaultdict(collections.Counter)
+        if kind == "page" and any(r["id"] not in D for r in P): sys.exit(f"{name}: no result for {[r['id'] for r in P if r['id'] not in D]}")
         for r in P:
             R = [g.get("text") or g.get("rtext") or "" for g in r["regions"]] if r["lang"] == "en" else [l["text"] for g in r["regions"] for l in g["lines"]]
             L = [l for t in R for l in t.split("\n")]; text = D.get(r["id"], ("",))[0]; rem = [x for x in text.split("\n") if r["lang"] != "en" and comment(x, LEX[r["lang"][:2]], LEX["en"])]

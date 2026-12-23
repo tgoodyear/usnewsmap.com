@@ -12,13 +12,14 @@ P = {r["id"]: r for r in whole.pages(a.split)}; LEX = {l: set(json.load(open(f"l
 R = [json.loads(l) for l in open(f"pages/{a.split}/{a.design}/refs.jsonl")]; out = open(a.out, "w") if a.out else None
 for s in a.arm:
     name, f = s.split("=", 1); G = [json.loads(l) for l in open(f)]; T = {g["id"]: g["text"] for g in G}; no = {g["id"] for g in G if g.get("stop") == "refusal"}; A = collections.defaultdict(collections.Counter); S = []
+    if any(c["id"] not in T for c in R): sys.exit(f"{name}: no result for {sum(c['id'] not in T for c in R)} crops. A failed request isn't an empty reading: submit and collect them first")
     for c in R:
         i = c["id"].split("#")[0]; k = c["id"].rsplit(".", 1)[1]; lang = c["lang"][:2]; t = T.get(c["id"], "").replace("[blank]", " "); com = [x for x in t.split("\n") if comment(x, LEX[lang], LEX["en"])]
         for x in com: t = t.replace(x, " ")
         truth = collections.Counter(w for g in P[i]["regions"] for l in g["lines"] if inter(l["box"], c["box"]) > .3 * area(l["box"]) for w in words(l["text"]))
         W = collections.Counter(words(t)); wrong = [w for w, n in (W - truth).items() for _ in range(n) if w.isdigit() or (len(w) >= 3 and w in LEX[lang])]
         o = dict(arm=name, id=i, crop=c["id"], kind=k, lang=c["lang"], words=sum(W.values()), right=sum((W & truth).values()), wrong=len(wrong), made=len(wrong) >= 3, comment=bool(com), refused=c["id"] in no)
-        A[k].update({x: int(v) for x, v in o.items() if x in ("words", "right", "wrong", "made", "comment", "refused")}); A[k]["n"] += 1; A[k]["missing"] += c["id"] not in T
+        A[k].update({x: int(v) for x, v in o.items() if x in ("words", "right", "wrong", "made", "comment", "refused")}); A[k]["n"] += 1;
         if out: out.write(json.dumps(o) + "\n")
         if len(wrong) >= 3: S.append((c["id"], " ".join(words(t))[:160]))
     for k, v in A.items(): print(f"{name:14}{k:10}", dict(v))

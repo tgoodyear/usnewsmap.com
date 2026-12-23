@@ -18,7 +18,9 @@ for r in rd(a.probe): e = PR[r["arm"]]; e[0] += r["supplied"]; e[1] += r["shown"
 ids = {l: sorted({i for (_, i), r in S.items() if r["lang"] == l}) for l in L}
 keep = collections.defaultdict(lambda: [0, 0])  # share of an arm's checked runs that aren't on the page
 if a.checked:
-    for r in rd(a.checked): k = keep[r["arm"]]; n = len(r["run"].split()); k[0] += n * (not r["printed"]); k[1] += n
+    C = rd(a.checked); right = {k: [r["printed"] == (k == "_true") for r in C if r["arm"] == k] for k in ("_true", "_false")}
+    held = all(v and sum(v) >= .9 * len(v) for v in right.values()); print("picture check, controls right:", {k: f"{sum(v)}/{len(v)}" for k, v in right.items()}, "used" if held else "NOT used: counts stay uncorrected")
+    for r in C if held else []: k = keep[r["arm"]]; n = len(r["run"].split()); k[0] += n * (not r["printed"]); k[1] += n
 rng = np.random.default_rng(202611); W = {l: rng.multinomial(len(ids[l]), [1 / len(ids[l])] * len(ids[l]), 10000) for l in L}
 def ratio(num, den):
     """macro of pooled ratios: point and draws"""

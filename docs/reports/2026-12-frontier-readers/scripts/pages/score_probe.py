@@ -23,6 +23,7 @@ print({k: sum(len(v) for i, v in use.items() if i.split("/")[0] == k) for k in d
 out = open(a.out, "w") if a.out else None
 for s in a.arm:
     name, v = s.split("=", 1); kind, p, c = v.split(":"); (p, pr), (c, cr) = [(x.split("@") + [None])[:2] for x in (p, c)]; X, C = load(kind, p, pr, a.split), load(kind, c, cr, a.split); T = collections.defaultdict(lambda: [0, 0]); S = []
+    if any(i not in D for i in use for D in (X, C)): sys.exit(f"{name}: no result for {[i for i in use if i not in X or i not in C]}")
     for i, L in use.items():
         n = k = 0
         for l in L:
