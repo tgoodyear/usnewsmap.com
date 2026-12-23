@@ -14,7 +14,8 @@ PROMPT = ("Transcribe exactly the printed text in the image. Keep the original s
     "unreadable, write [?] for it. Output only the transcription.")
 PARTS = " The images are consecutive parts of one column, from top to bottom. Transcribe them as one text."
 MAX_TOKENS = 16000
-LONG_EDGE = 2576
+LONG_EDGE = 2576  # rows of a strip; pages/whole.py lowers it for wide images
+MAX_SIDE = 2576   # the size the API scales a larger picture down to; never changed
 PRICE = {"claude-haiku-5-5": (.10, .50), "claude-sonnet-5-6": (2, 10), "claude-opus-5-6": (4, 20), "claude-fable-5-2": (8, 40)}
 MAX_BYTES = 200 * 2**20
 
@@ -32,8 +33,14 @@ def strips(data):
         f = io.BytesIO(); im.crop((0, y0, w, y1)).save(f, "PNG"); out.append(f.getvalue())
     return out
 
+def fit(data):
+    """The API refuses a side over 8,000 px and scales any other picture down to MAX_SIDE. A wider piece is scaled to that size here."""
+    im = Image.open(io.BytesIO(data))
+    if max(im.size) <= 8000: return data
+    k = MAX_SIDE / max(im.size); f = io.BytesIO(); im.resize((round(im.width * k), round(im.height * k)), Image.LANCZOS).save(f, "PNG"); return f.getvalue()
+
 def params(model, effort, path):
-    parts = strips(open(path, "rb").read())
+    parts = [fit(d) for d in strips(open(path, "rb").read())]
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png" if d[:4] == b"\x89PNG" else "image/jpeg",
                 "data": base64.standard_b64encode(d).decode()}} for d in parts]
     content.append({"type": "text", "text": PROMPT + (PARTS if len(parts) > 1 else "")})
@@ -75,6 +82,8 @@ def main():
                 for r in client.messages.batches.results(m["batch"]):
                     i = m["ids"][r.custom_id]
                     if i in seen: continue
+                    if "content filtering policy" in str(getattr(r.result, "error", "")):  # the output filter: a refusal under another name
+                        f.write(json.dumps(dict(id=i, text="", stop="refusal", why="output filter", served=m["arm"].rsplit(".", 1)[0], tin=0, tout=0, think=0, batch=m["batch"])) + "\n"); continue
                     if r.result.type != "succeeded":
                         bad[r.result.type + ":" + str(getattr(getattr(r.result, "error", None), "error", ""))[:160]] += 1; continue
                     g = r.result.message; u = g.usage

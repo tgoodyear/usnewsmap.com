@@ -3,7 +3,8 @@
   python votes.py collect --run gold
   python votes.py cost    --run gold
 Each request is one task: the line picture with the word outlined, the word's own picture, and two readings. Which reading is
-called a is set per task by sha256("frontier-votes:"+id). The side key and every other private field stay out of the request."""
+called a is set per task by sha256("frontier-votes:"+id); collect turns the answer back. Only the word schema has a text field, and
+the yes/no request for a column line is never swapped, so its answer is kept as given. The side key and every other private field stay out of the request."""
 import argparse, base64, collections, hashlib, io, json, os, sys
 import anthropic
 from PIL import Image, ImageDraw
@@ -65,7 +66,7 @@ def main():
                     try: v = json.loads(raw) if g.stop_reason == "end_turn" else None
                     except json.JSONDecodeError: v = None
                     choice, text = (v["choice"], v.get("text", "")) if v else ("unsure", "")
-                    if choice in "ab" and swapped(i): choice = "ba"["ab".index(choice)]
+                    if v and "text" in v and choice in "ab" and swapped(i): choice = "ba"["ab".index(choice)]
                     f.write(json.dumps(dict(task=i, choice=choice, text=text, parsed=bool(v), stop=g.stop_reason, served=g.model,
                         tin=g.usage.input_tokens, tout=g.usage.output_tokens, batch=m["batch"]), ensure_ascii=False) + "\n")
             m["collected"] = True
