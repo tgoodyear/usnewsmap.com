@@ -79,6 +79,7 @@ def main():
                         bad[r.result.type + ":" + str(getattr(getattr(r.result, "error", None), "error", ""))[:160]] += 1; continue
                     g = r.result.message; u = g.usage
                     f.write(json.dumps(dict(id=i, text="".join(b.text for b in g.content if b.type == "text"), stop=g.stop_reason,
+                        why=getattr(getattr(g, "stop_details", None), "category", None),
                         served=g.model, tin=u.input_tokens, tout=u.output_tokens,
                         think=getattr(getattr(u, "output_tokens_details", None), "thinking_tokens", None), batch=m["batch"]), ensure_ascii=False) + "\n")
             m["collected"] = True
