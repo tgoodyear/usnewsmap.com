@@ -11,18 +11,26 @@ FROZEN = {  # manifest.jsonl, crops.jsonl: docs/reports/2026-11-reader-compariso
     "new-newseye-bnf": "35b28f76 48be1ee6", "new-newseye-nlf-fi": "147a5a6e 9acd2413", "new-newseye-nlf-sv": "14cdd584 5bba97e0",
     "de-rz81": "3424d29a 1b832551", "de-nzz": "0a3ebeb3 b36c876b", "en-as": "eafddeb4 37f188de"}
 rows = lambda p: [json.loads(l) for l in open(p)]
-image = {}
+image, truth = {}, {}
 for s, want in FROZEN.items():
     d = a.en_as if s == "en-as" else f"{R}/sets/{s}"
     got = " ".join(hashlib.sha256(open(f"{d}/{f}.jsonl", "rb").read()).hexdigest()[:8] for f in ("manifest", "crops"))
     if got != want: raise SystemExit(f"{s}: {got}, frozen as {want}")
-    for r in rows(f"{d}/manifest.jsonl"): image[f"{s}/{r['crop_id']}"] = f"{d}/{r['image']}"
+    text = {r["crop_id"]: r["transcription"] for r in rows(f"{d}/crops.jsonl")}
+    for r in rows(f"{d}/manifest.jsonl"):
+        i, p = f"{s}/{r['crop_id']}", f"{d}/{r['image']}"
+        if hashlib.sha256(open(p, "rb").read()).hexdigest() != r["crop_sha256"]: raise SystemExit(f"{i}: the picture isn't the frozen one")
+        image[i], truth[i] = p, (r["page_id"], text[r["crop_id"]])
+def check(i, page, r):
+    """The joined refs.jsonl files have no freeze record of their own, so page and truth must equal the frozen manifest and crops."""
+    if (page, r["ref"]) != truth[i]: raise SystemExit(f"{i}: page or truth differs from the frozen set")
+    return r
 def short(i, en_as=False):
     s, c = ("en-as", i) if en_as else i.split("/", 1)
     return f"{NAME.get(s, s)}/{c}"
 refs = []
-for r in rows(f"{R}/refs.jsonl"): refs.append(r | {"id": short(r["id"]), "source": NAME.get(r["source"], r["source"]), "image": image[r["id"]]})
-for r in rows(f"{a.en_as}/results/refs.jsonl"): refs.append(r | {"id": short(r["id"], True), "source": "en-as", "image": image["en-as/" + r["id"]]})
+for r in rows(f"{R}/refs.jsonl"): refs.append(check(r["id"], r["page"].split("/", 1)[1], r) | {"id": short(r["id"]), "source": NAME.get(r["source"], r["source"]), "image": image[r["id"]]})
+for r in rows(f"{a.en_as}/results/refs.jsonl"): refs.append(check("en-as/" + r["id"], r["page"], r) | {"id": short(r["id"], True), "source": "en-as", "image": image["en-as/" + r["id"]]})
 os.makedirs(a.out, exist_ok=True); ids = {r["id"] for r in refs}; assert len(ids) == len(refs) == 1766, len(ids)
 def write(name, out):
     with open(f"{a.out}/{name}.jsonl", "w") as f: f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in out)

@@ -174,6 +174,9 @@ pub fn units(pages: &Path, list: &Path, engine: &Path, prompt_version: u32, grou
             max_tokens_per_1000px2: 4,
             pages: bpages,
             prompt_version,
+            model: None,
+            page_mode: None,
+            precut: None,
         };
         job.id = job.identity()?;
         job.validate()?;
@@ -267,6 +270,9 @@ pub fn silver_units(selection: &Path, src: &Path, engine: &Path, prompt_version:
             max_tokens_per_1000px2: per.unwrap_or(4),
             pages: bpages,
             prompt_version,
+            model: None,
+            page_mode: None,
+            precut: None,
         };
         job.id = job.identity()?;
         job.validate()?;

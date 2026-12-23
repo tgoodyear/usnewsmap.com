@@ -3,7 +3,7 @@
 import argparse, glob, hashlib, json, os, xml.etree.ElementTree as ET
 from PIL import Image
 ap = argparse.ArgumentParser(); ap.add_argument("--root", required=True); ap.add_argument("--out", required=True)
-a = ap.parse_args(); R = a.root
+a = ap.parse_args(); R = a.root; os.makedirs(f"{a.out}/images", exist_ok=True)
 used = set()
 for m in glob.glob(f"{R}/sets/*/manifest.jsonl"):
     if "/bln-all/" in m: continue

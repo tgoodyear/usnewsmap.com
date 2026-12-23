@@ -2,6 +2,7 @@
 //!
 //! cut     crops from `usnm-boinc qwen local-unit` directories, as PNGs
 //! score   pooled CER and WER by group, with page-clustered bootstrap limits and paired differences
+//! ops     insertions, substitutions and deletions per crop, one row per reader and crop
 //! agree   pairwise symmetric edit rate and word-bag Dice between readers; never accuracy
 //! invent  the invented-text check of protocol.md
 //! columns geometric column order from ALTO
@@ -57,6 +58,19 @@ enum Cmd {
         #[arg(long, default_value_t = 202611)]
         seed: u64,
         /// Post-hoc secondary score: fold long s, the double hyphen and superscript e on both sides
+        #[arg(long)]
+        fold: bool,
+    },
+    /// Insertions, substitutions and deletions of one Levenshtein alignment per crop and reader, normalized as `score` does
+    Ops {
+        #[arg(long)]
+        refs: PathBuf,
+        /// NAME=FILE; repeatable
+        #[arg(long = "hyp")]
+        hyps: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+        /// The same folding as `score --fold`
         #[arg(long)]
         fold: bool,
     },
@@ -370,6 +384,62 @@ fn score(refs: &Path, hyps: &[String], baseline: Option<String>, out: &Path, n: 
                 row["cer_diff_hi"] = json!(dh);
             }
             rows.push(row);
+        }
+    }
+    write_rows(out, &rows)
+}
+
+/// Insertions, substitutions and deletions that turn `truth` into `hyp` along one shortest alignment. Among equally short ones
+/// the traceback from the end takes a match or substitution first, then a deletion.
+fn edit_ops(truth: &[char], hyp: &[char]) -> (usize, usize, usize) {
+    let w = hyp.len() + 1;
+    let mut d = vec![0u32; (truth.len() + 1) * w];
+    for (j, x) in d[..w].iter_mut().enumerate() {
+        *x = j as u32;
+    }
+    for i in 1..=truth.len() {
+        d[i * w] = i as u32;
+        for j in 1..w {
+            let same = u32::from(truth[i - 1] != hyp[j - 1]);
+            d[i * w + j] = (d[(i - 1) * w + j - 1] + same).min(d[(i - 1) * w + j] + 1).min(d[i * w + j - 1] + 1);
+        }
+    }
+    let (mut i, mut j, mut ins, mut sub, mut del) = (truth.len(), hyp.len(), 0, 0, 0);
+    while i > 0 || j > 0 {
+        let here = d[i * w + j];
+        if i > 0 && j > 0 && here == d[(i - 1) * w + j - 1] + u32::from(truth[i - 1] != hyp[j - 1]) {
+            sub += usize::from(truth[i - 1] != hyp[j - 1]);
+            i -= 1;
+            j -= 1;
+        } else if i > 0 && here == d[(i - 1) * w + j] + 1 {
+            del += 1;
+            i -= 1;
+        } else {
+            ins += 1;
+            j -= 1;
+        }
+    }
+    (ins, sub, del)
+}
+
+fn ops(refs: &Path, hyps: &[String], out: &Path, fold: bool) -> Result<()> {
+    let refs = read_jsonl(refs)?;
+    let f = |x: &str| if fold { folded(x) } else { x.to_string() };
+    let mut rows = vec![];
+    for (reader, texts) in specs(hyps)? {
+        for r in &refs {
+            let id = r["id"].as_str().context("reference without id")?;
+            let (truth, hyp) = (f(r["ref"].as_str().unwrap_or("")), texts.get(id).map(|t| f(t)));
+            let c = cer_wer(&truth, hyp.as_deref().unwrap_or(""));
+            let chars = |s: &str, truth| text::normalize(s, truth).chars().collect::<Vec<_>>();
+            let (ins, sub, del) = edit_ops(&chars(&truth, true), &chars(hyp.as_deref().unwrap_or(""), false));
+            if ins + sub + del != c.char_edits {
+                bail!("{reader} {id}: {ins}+{sub}+{del} operations, {} edits", c.char_edits);
+            }
+            rows.push(json!({
+                "id": id, "reader": reader, "source": r["source"], "missing": hyp.is_none(), "folded": fold,
+                "ref_chars": c.ref_chars, "char_edits": c.char_edits, "ins": ins, "sub": sub, "del": del,
+            }));
         }
     }
     write_rows(out, &rows)
@@ -849,6 +919,7 @@ fn main() -> Result<()> {
         Cmd::JaScore { items, hyps, out } => ja_score(&items, &hyps, &out),
         Cmd::Cut { units, out } => cut(&units, &out),
         Cmd::Score { refs, hyps, baseline, out, resamples, seed, fold } => score(&refs, &hyps, baseline, &out, resamples, seed, fold),
+        Cmd::Ops { refs, hyps, out, fold } => ops(&refs, &hyps, &out, fold),
         Cmd::Agree { items, hyps, out, resamples, seed } => agree(&items, &hyps, &out, resamples, seed),
         Cmd::Invent { refs, hyps, out } => invent(&refs, &hyps, &out),
         Cmd::Order { reference, hyps, out } => order(&reference, &hyps, &out),

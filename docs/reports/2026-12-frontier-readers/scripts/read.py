@@ -89,7 +89,9 @@ def main():
         for arm in sorted({m["arm"] for m in metas}):
             p = f"{d}/{arm}.jsonl"
             if not os.path.exists(p): continue
-            R = [json.loads(l) for l in open(p)]; pi, po = PRICE[arm.rsplit(".", 1)[0]]
+            R = [json.loads(l) for l in open(p)]
+            if not R: continue
+            pi, po = PRICE[arm.rsplit(".", 1)[0]]
             i, o = sum(r["tin"] for r in R), sum(r["tout"] for r in R); usd = (i * pi + o * po) / 2e6; total += usd
             print(f"{arm:26} n={len(R):5} in={i/len(R):7.0f} out={o/len(R):7.0f} think={sum(r['think'] or 0 for r in R)/len(R):6.0f} "
                   f"${usd:.3f}  ${usd/len(R)*1000:.2f}/1000", dict(collections.Counter(r["stop"] for r in R)), {r["served"] for r in R})

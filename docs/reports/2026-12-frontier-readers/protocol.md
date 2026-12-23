@@ -117,4 +117,4 @@ About $30 at batch prices for parts 1 and 2. Development cost $2.68.
 
 ## Departures log
 
-None yet.
+- 23 December, after review of this protocol: `prepare.py` now also checks each crop's picture, page and truth against the frozen set, `dev_sample.py` makes its output folder, and the `cost` commands skip an empty results file. The `ops` subcommand that makes the decision script's input was in a local build only; it's now in the [GPU studies tool](../2026-11-gpu-studies/tools/). None of this changes a request, a score or a rule.

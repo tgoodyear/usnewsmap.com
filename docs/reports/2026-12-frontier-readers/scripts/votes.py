@@ -75,7 +75,9 @@ def main():
     else:  # tokens and money only, never the choices
         for arm in sorted({m["arm"] for m in metas}):
             if not os.path.exists(f"{d}/{arm}.jsonl"): continue
-            R = [json.loads(l) for l in open(f"{d}/{arm}.jsonl")]; pi, po = PRICE[arm.rsplit(".", 1)[0]]
+            R = [json.loads(l) for l in open(f"{d}/{arm}.jsonl")]
+            if not R: continue
+            pi, po = PRICE[arm.rsplit(".", 1)[0]]
             usd = sum(r["tin"] * pi + r["tout"] * po for r in R) / 2e6
             print(f"{arm:26} n={len(R)} in={sum(r['tin'] for r in R)/len(R):.0f} out={sum(r['tout'] for r in R)/len(R):.0f} "
                   f"${usd:.3f} ${usd/len(R)*1000:.3f}/1000 unparsed={sum(not r['parsed'] for r in R)} {dict(collections.Counter(r['stop'] for r in R))}")
