@@ -42,7 +42,7 @@ On the French set, Qwen3-VL 8B, Haiku and Opus are within 0.1 points of each oth
 | Opus 5.6 | 1.55 | 0.74 to 2.47 | -1.58 (-2.13 to -1.23) | +0.04 (-0.04 to +0.13) | 3.33 | yes |
 | Fable 5.2 | 1.51 | 0.70 to 2.45 | -1.62 (-2.16 to -1.28) | +0.00 (+0.00 to +0.00) | 6.63 | yes |
 
-"Performs well" needs all three of the protocol's conditions: better than the best existing readers, within 0.5 points of the best Claude arm at the upper limit, and not worse than the best existing reader on any primary set. Haiku at high effort misses the second, and Sonnet the second and the third. The best existing reader of each set was picked after seeing the scores, which favours the existing readers. Costs are at batch prices.
+"Performs well" needs all three of the protocol's conditions: better than the best existing readers, within 0.5 points of the best Claude arm at the upper limit, and not worse than the best existing reader on any primary set. Haiku at high effort misses only the second, and Sonnet only the third. The best existing reader of each set was picked after seeing the scores, which favours the existing readers. Costs are at batch prices.
 
 ### Folded CER
 
