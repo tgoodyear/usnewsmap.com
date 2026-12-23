@@ -76,7 +76,8 @@
 # When $CONF/archive-leave-kept-pages exists (#2508; it does not by default), the apply also gets
 # --leave-kept-pages and each directory of $CONF/kept-scans as --kept-root: a job's copy of its
 # scan is then removed and not archived when the kept store holds the same bytes. The dry run
-# does not look at the kept store. --time-limit-mins tells the tool about --wait-mins.
+# does not look at the kept store. --time-limit-mins tells the tool about --wait-mins, and
+# --scan-stage names the staging tree: a file on its filesystem never counts as a kept copy.
 # A second --var ARCHIVE_LOCK_WAIT_MINS=<N> is how long the apply waits for those locks (the
 # tool's --lock-wait-mins; its default, 30 minutes, without it).
 #
@@ -723,7 +724,7 @@ print(json.dumps({"event": "boinc_archive_bridge", "apply": True, "already": Tru
     KEPT_DIRS=()
     [ ! -f "$CONF/kept-scans" ] || read_kept_scans
     if [ "${#KEPT_DIRS[@]}" -gt 0 ]; then
-      leave_kept=(--leave-kept-pages --time-limit-mins "$WAIT_MINS")
+      leave_kept=(--leave-kept-pages --time-limit-mins "$WAIT_MINS" --scan-stage "$STAGE")
       for kept_dir in "${KEPT_DIRS[@]}"; do leave_kept+=(--kept-root "$kept_dir"); done
     else
       echo "warning: $CONF/archive-leave-kept-pages is there but $CONF/kept-scans names no directory; every page is archived" >&2

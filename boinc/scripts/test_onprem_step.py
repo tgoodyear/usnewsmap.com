@@ -625,7 +625,7 @@ class OnpremStep(unittest.TestCase):
             # The controller is paused: only the apply looks at the kept store.
             self.assertNotIn("kept", dry)
             self.assertRegex(apply, r" --apply --confirm-controller-paused --leave-kept-pages "
-                                    r"--time-limit-mins \d+ --kept-root /kept/one --kept-root /kept/two$")
+                                    r"--time-limit-mins \d+ --scan-stage \S+ --kept-root /kept/one --kept-root /kept/two$")
             # The rules are those of the steps that mount the directories.
             kept.write_text("/kept/one/\n/kept/one\n")
             self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)

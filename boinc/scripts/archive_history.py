@@ -2061,6 +2061,10 @@ def find_kept(question):
     if page is None or page["sha256"] != question.get("sha256"):
         return None
     own = [Path(os.path.realpath(path, strict=True)) for path in question["own"]]
+    # A mount can show part of the staging tree elsewhere, without its marks, but always as the
+    # same filesystem. A staging tree that is not there stops the lookup: no copy counts.
+    stage = question.get("stage")
+    stage_dev = os.stat(stage).st_dev if stage else None
     for candidate in question["candidates"]:
         try:
             # strict: a link that cannot be read is not taken for a plain name.
@@ -2075,6 +2079,8 @@ def find_kept(question):
         except OSError:
             continue
         copy = file_facts(real, question["size"], read)
+        if copy and copy["dev"] == stage_dev:
+            continue
         # The same inode as the page is not a second copy, whatever path led to it.
         if copy and copy["sha256"] == page["sha256"] and (copy["dev"], copy["ino"]) != (page["dev"], page["ino"]):
             return {"path": str(real), "page_dev": page["dev"], "page_ino": page["ino"]}
@@ -2098,8 +2104,8 @@ class KeptStore:
     The child does not inherit the locks. Once it has not answered in time, or the run's total
     is spent, every later answer is None and those pages are archived."""
 
-    def __init__(self, roots, own, total_secs=None):
-        self.roots, self.own = roots, [str(path) for path in own]
+    def __init__(self, roots, own, total_secs=None, stage=None):
+        self.roots, self.own, self.stage = roots, [str(path) for path in own], stage and str(stage)
         self.total = KEPT_TOTAL_SECS if total_secs is None else min(KEPT_TOTAL_SECS, total_secs)
         self.child, self.stopped, self.spent = None, None, 0.0
 
@@ -2139,7 +2145,7 @@ class KeptStore:
         if self.spent >= self.total:
             return self.stop("the time for reading the kept store is spent")
         question = {"page": str(page), "size": entry["size"], "sha256": entry["sha256"] if read else None,
-                    "own": self.own, "roots": self.roots, "candidates": candidates}
+                    "own": self.own, "roots": self.roots, "stage": self.stage, "candidates": candidates}
         started = time.monotonic()
         try:
             return self.ask(question)
@@ -2298,7 +2304,7 @@ def bridge(args):
         kept = {}
         if roots:
             # Place and size only: the apply reads and compares the bytes.
-            with KeptStore(roots, own, kept_secs()) as store:
+            with KeptStore(roots, own, kept_secs(), args.scan_stage) as store:
                 sizes = [entry["size"] for job, files in plan["jobs"].items() for entry in files
                          if is_page(job, entry) and store.find(handoff_dir / "jobs" / entry["path"], entry,
                                                                record_of(job, files), read=False)]
@@ -2342,7 +2348,7 @@ def bridge(args):
                     "receipts/bridge.json is not the receipt of this batch's bridge plan")
         else:
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
-            with KeptStore(roots, own, kept_secs()) as store:
+            with KeptStore(roots, own, kept_secs(), args.scan_stage) as store:
                 for job, files in plan["jobs"].items():
                     record = record_of(job, files)
                     # The page first: where its kept copy is comes from the record beside it.
@@ -2731,6 +2737,8 @@ def main(argv=None):
                           "read and compared just before (#2508); any other page is archived")
     two.add_argument("--kept-root", type=kept_root, action="append", default=[],
                      help="a directory of the kept store, which holds keep/ and buffer/ (repeatable)")
+    two.add_argument("--scan-stage", type=Path,
+                     help="the scan staging tree: with it, a file on the same filesystem is not a kept copy")
     two.add_argument("--time-limit-mins", type=minutes,
                      help="when the caller stops this run: reading the kept store takes at most half of what "
                           "is left of it after the wait for the locks")

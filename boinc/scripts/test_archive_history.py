@@ -1308,6 +1308,22 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
+    def test_a_copy_on_the_staging_trees_filesystem_is_not_a_kept_copy(self):
+        # A bind mount of part of the staging tree has none of its marks, but has its device.
+        page = Path(self.tmp.name) / "page"
+        page.write_bytes(b"synthetic page")
+        kept, stage = self.keep(1), Path(self.tmp.name) / "stage"
+        stage.mkdir()
+        question = {"page": str(page), "size": 14, "sha256": hashlib.sha256(b"synthetic page").hexdigest(),
+                    "own": [], "roots": [str(Path(self.tmp.name) / "kept")], "candidates": [str(kept)]}
+        self.assertEqual(archive.find_kept({**question, "stage": None})["path"], str(kept))
+        self.assertEqual(archive.find_kept({**question, "stage": "/proc"})["path"], str(kept))
+        self.assertIsNone(archive.find_kept({**question, "stage": str(stage)}))
+        self.assertRaises(OSError, archive.find_kept, {**question, "stage": str(stage / "gone")})
+        # The option reaches the child process.
+        self.assertEqual(run(self.leave("--scan-stage", str(stage), *self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
     def test_a_link_to_another_kept_directory_counts(self):
         cold = self.keep(1, root="cold")
         link = self.keep(1)
