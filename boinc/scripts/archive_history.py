@@ -19,7 +19,9 @@ Three steps, each on the host that holds its stores, in this order for every bat
             dead_lettered) and then all of their hand-off blobs (dispatch/jobs/<id>/,
             dispatch/quarantine/<id>/ and spool/<id>/).
   bridge    On the BOINC host. Archives the batch's bridge journals ($HANDOFF_DIR/jobs/<id>)
-            and their spool outputs under the project's results/.
+            and their spool outputs under the project's results/. With --leave-kept-pages, a
+            job's `page` (its copy of the scan) is removed and not archived when the kept store
+            holds the same bytes, compared at that moment (#2508).
             `bridge-locks`, also there, only waits until the locks this step's apply takes
             are free, so the controller host can wait for them before it pauses (#2118).
   db        Where the mysql client reaches the BOINC database. Exports, then deletes, the
@@ -63,7 +65,9 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -107,6 +111,19 @@ DEFAULT_BRIDGE_LOCKS = ("/run/usnm-boinc-step.lock", "/run/usnm-boinc-handoff.lo
 # for minutes; the bridge step waits this long for them (#835), well inside its 60-minute step.
 DEFAULT_BRIDGE_LOCK_WAIT_MINS = 30
 LOCK_RETRY_SECS = 5
+# bridge --leave-kept-pages (#2508). The kept store's layout is scan_confirm.py's, and the rules
+# for a kept copy are handoff_retention.py's (kept_paths, kept_digest, primary_confirmed).
+PAGE = "page"
+PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(?P<ed>\d+)/seq-(?P<seq>\d+)")
+KEPT_BATCH = re.compile(r"[A-Za-z0-9_-]+")
+KEPT_SETS = ("keep", "buffer")
+# What stage_scans.py leaves at the top of the scan staging tree, which is pruned after four
+# days: a copy there is not a kept copy.
+STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
+# One answer from the kept store, and all of a run's answers together: past either, the rest of
+# the batch's pages are archived, so a slow store does not hold the step's locks.
+KEPT_READ_SECS = 60
+KEPT_TOTAL_SECS = 900
 SPOOL_FILE = re.compile(
     r"usnm_([0-9a-f]{64})(__file_(result\.json|text\.txt|layout\.xml)|_error|_no_output_files)")
 BUNDLE_SPOOL_FILE = re.compile(
@@ -1951,6 +1968,210 @@ def remove_empty(directory):
     directory.rmdir()
 
 
+def kept_paths(record, roots):
+    """Where the kept store can hold the job's scan, as scan_confirm.py lays it out."""
+    message = record["job"].get("message")
+    if not isinstance(message, dict):
+        return []
+    match, batch = PAGE_SLUG.fullmatch(str(message.get("page"))), message.get("batch")
+    if not match or not isinstance(batch, str) or not KEPT_BATCH.fullmatch(batch):
+        return []
+    return [os.path.join(root, kept, batch, match["lccn"], match["date"], match["ed"], f"{match['seq']}.{ext}")
+            for root in roots for kept in KEPT_SETS for ext in ("jp2", "jpg")]
+
+
+def file_facts(path, size, read):
+    """The device, inode, size and (with `read`) sha256 of a regular file of `size` bytes, or None."""
+    try:
+        # Non-blocking: a named pipe here must not hold the open.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with open(fd, "rb") as f:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode) or found.st_size != size:
+                return None
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: f.read(1 << 20) if read else b"", b""):
+                digest.update(chunk)
+            return {"dev": found.st_dev, "ino": found.st_ino, "sha256": digest.hexdigest() if read else None}
+    except OSError:
+        return None
+
+
+def staged(path):
+    """Whether the resolved path is inside the scan staging tree. A mark that cannot be looked
+    up, for a reason other than not being there, raises."""
+    for directory in Path(path).parents:
+        for mark in STAGE_MARKS:
+            try:
+                os.lstat(directory / mark)
+                return True
+            except FileNotFoundError:
+                pass
+    return False
+
+
+def find_kept(question):
+    """The kept copy of the page, as {"path", "dev", "ino", ...}, or None. With `sha256` in the
+    question the page and the copy are both read now and both must have that hash; without it
+    only the file's place and size are looked at."""
+    read = question.get("sha256") is not None
+    page = file_facts(question["page"], question["size"], read)
+    if page is None or page["sha256"] != question.get("sha256"):
+        return None
+    own = [Path(os.path.realpath(path, strict=True)) for path in question["own"]]
+    for candidate in question["candidates"]:
+        try:
+            # strict: a link that cannot be read is not taken for a plain name.
+            real = Path(os.path.realpath(candidate, strict=True))
+            # Under the hand-off root, the results or the archive it is the page, or a link this
+            # tool could move: not a second copy.
+            if any(real.is_relative_to(mine) for mine in own) or staged(real):
+                continue
+        except OSError:
+            continue
+        copy = file_facts(real, question["size"], read)
+        # The same inode as the page is not a second copy, whatever path led to it.
+        if copy and copy["sha256"] == page["sha256"] and (copy["dev"], copy["ino"]) != (page["dev"], page["ino"]):
+            return {"path": str(real), "page_dev": page["dev"], "page_ino": page["ino"]}
+    return None
+
+
+def kept_reader():
+    """The child of KeptStore: one JSON question a line on stdin, one JSON answer a line."""
+    for line in sys.stdin:
+        try:
+            answer = find_kept(json.loads(line))
+        except (OSError, ValueError, KeyError, TypeError):
+            answer = None
+        print(json.dumps(answer), flush=True)
+    return 0
+
+
+class KeptStore:
+    """Asks a child process about kept copies. Every look at the kept store is made there, with a
+    time limit, since a network mount that stops answering must not hold this run and its locks.
+    The child does not inherit the locks. Once it has not answered in time, or the run's total
+    is spent, every later answer is None and those pages are archived."""
+
+    def __init__(self, roots, own):
+        self.roots, self.own = roots, [str(path) for path in own]
+        self.child, self.stopped, self.spent = None, None, 0.0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.child:
+            self.child.kill()
+            self.child.stdin.close()
+            self.child.stdout.close()
+            # A child stuck in the kernel may not die: give it a moment, then leave it.
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.child.wait(timeout=1)
+
+    def find(self, page, entry, read=True):
+        """The kept copy of the page at `page`, or None."""
+        if not self.roots or self.stopped:
+            return None
+        try:
+            candidates = kept_paths(server_record(page.parent / "record.json"), self.roots)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, Refused):
+            return None
+        if not candidates:
+            return None
+        if self.spent >= KEPT_TOTAL_SECS:
+            return self.stop("the time for reading the kept store is spent")
+        question = {"page": str(page), "size": entry["size"], "sha256": entry["sha256"] if read else None,
+                    "own": self.own, "candidates": candidates}
+        started = time.monotonic()
+        try:
+            return self.ask(question)
+        except (OSError, ValueError) as error:
+            return self.stop(f"the kept store did not answer ({type(error).__name__})")
+        finally:
+            self.spent += time.monotonic() - started
+
+    def ask(self, question):
+        if self.child is None:
+            self.child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "kept-reader"],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, bufsize=0)
+        self.child.stdin.write((json.dumps(question) + "\n").encode())
+        deadline, line = time.monotonic() + KEPT_READ_SECS, b""
+        while not line.endswith(b"\n"):
+            ready, _, _ = select.select([self.child.stdout], [], [], max(0, deadline - time.monotonic()))
+            if not ready:
+                raise TimeoutError
+            chunk = os.read(self.child.stdout.fileno(), 1 << 16)
+            if not chunk:
+                raise ConnectionError
+            line += chunk
+        return json.loads(line)
+
+    def stop(self, why):
+        self.stopped = why
+        progress(f"{why}: the batch's other pages are archived")
+
+
+class LeftOut:
+    """The batch's pages removed without an archived copy, one JSON line each, written and synced
+    before the page goes: a resumed step accepts a missing page only when it is here."""
+
+    def __init__(self, path):
+        self.path, self.entries = path, {}
+        if path.exists():
+            require(path.is_file() and not path.is_symlink(), f"{path} is not a regular file")
+            lines = path.read_bytes().splitlines(keepends=True)
+            # A line cut short by a crash was never synced, so its page was not removed.
+            whole = [line for line in lines if line.endswith(b"\n")]
+            if whole != lines:
+                write_atomic(path, b"".join(whole))
+            for line in whole:
+                entry = json.loads(line)
+                self.entries[entry["path"]] = entry
+
+    def has(self, entry):
+        return self.entries.get(entry["path"], {}).get("sha256") == entry["sha256"]
+
+    def add(self, entry, kept):
+        line = {**entry, "kept": kept}
+        with open(self.path, "ab") as out:
+            out.write((json.dumps(line, sort_keys=True) + "\n").encode())
+            out.flush()
+            os.fsync(out.fileno())
+        fsync_dir(self.path.parent)
+        self.entries[entry["path"]] = line
+
+
+def leave_kept(source, target, entry, store, left_out):
+    """Removes a job's `page` without archiving it when the kept store has the same bytes. True
+    when that is done, now or before a stop; False when the page has to be archived."""
+    if not source.exists():
+        return left_out.has(entry) and not target.exists()
+    if target.exists():
+        return False
+    kept = store.find(source, entry)
+    if not kept:
+        return False
+    now = source.lstat()
+    if (now.st_dev, now.st_ino, now.st_size) != (kept["page_dev"], kept["page_ino"], entry["size"]):
+        return False
+    # A .partial left by a crash can be a link to the page (move).
+    target.with_name(target.name + ".partial").unlink(missing_ok=True)
+    left_out.add(entry, kept["path"])
+    source.unlink()
+    return True
+
+
+def kept_root(text):
+    if not text.startswith("/") or not text.strip("/") or ".." in text.split("/"):
+        raise argparse.ArgumentTypeError("an absolute path with no .., and not /")
+    return text
+
+
 def bridge_lock_paths(args, handoff_dir):
     """The locks the bridge step's apply holds: the host's step locks, then the bridge's own."""
     return [Path(path) for path in (args.lock_file or DEFAULT_BRIDGE_LOCKS)] + [handoff_dir / ".lock"]
@@ -1984,6 +2205,13 @@ def bridge(args):
     manifest_sha256 = sha256_file(batch / "manifest.json")
     plan_path = batch / "bridge-plan.json"
     receipt_path = batch / "receipts/bridge.json"
+    roots = args.kept_root if args.leave_kept_pages else []
+    # The archive is the directory of the batches, and what holds it when that is `batches`.
+    archive = batch.parent.parent if batch.parent.name == "batches" else batch.parent
+    own = [handoff_dir, results, archive]
+
+    def is_page(job, entry):
+        return entry["path"] == f"{job}/{PAGE}"
 
     def planned():
         plan = read_json(plan_path)
@@ -1995,7 +2223,14 @@ def bridge(args):
         left = [entry["path"] for files in plan["jobs"].values() for entry in files
                 if (handoff_dir / "jobs" / entry["path"]).exists()]
         left += [entry["path"] for entry in plan["spool"] if (results / entry["path"]).exists()]
-        emit({"event": "boinc_archive_bridge", "schema_version": SCHEMA_VERSION, "apply": False,
+        kept = {}
+        if roots:
+            # Place and size only: the apply reads and compares the bytes.
+            with KeptStore(roots, own) as store:
+                sizes = [entry["size"] for job, files in plan["jobs"].items() for entry in files
+                         if is_page(job, entry) and store.find(handoff_dir / "jobs" / entry["path"], entry, read=False)]
+            kept = {"kept_pages_by_size": {"files": len(sizes), "bytes": sum(sizes), "stopped": store.stopped}}
+        emit({"event": "boinc_archive_bridge", "schema_version": SCHEMA_VERSION, "apply": False, **kept,
               "batch": batch.name, "complete": receipt_path.is_file(), "resume": plan_path.is_file(),
               "jobs": len(plan["jobs"]), "absent_jobs": len(plan["absent_jobs"]),
               "journal_files": sum(len(files) for files in plan["jobs"].values()),
@@ -2033,16 +2268,24 @@ def bridge(args):
                     and receipt.get("plan_sha256") == sha256_file(plan_path),
                     "receipts/bridge.json is not the receipt of this batch's bridge plan")
         else:
-            for job, files in plan["jobs"].items():
-                for entry in files:
-                    move(handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"], entry)
-                remove_empty(handoff_dir / "jobs" / job)
+            left_out = LeftOut(batch / "bridge-left-out.jsonl")
+            with KeptStore(roots, own) as store:
+                for job, files in plan["jobs"].items():
+                    # The page first: where its kept copy is comes from the record beside it.
+                    for entry in sorted(files, key=lambda entry: not is_page(job, entry)):
+                        source, target = handoff_dir / "jobs" / entry["path"], batch / "bridge/jobs" / entry["path"]
+                        if not (is_page(job, entry) and leave_kept(source, target, entry, store, left_out)):
+                            move(source, target, entry)
+                    remove_empty(handoff_dir / "jobs" / job)
             for entry in plan["spool"]:
                 move(results / entry["path"], batch / "spool" / entry["path"], entry)
             left = [job for job in plan["jobs"] if (handoff_dir / "jobs" / job).exists()]
             require(not left, f"{len(left)} of the batch's bridge journals are still in place")
             journals = archived_entries(batch / "bridge/jobs")
             spool = archived_entries(batch / "spool")
+            # A page recorded as left out before a stop can have been archived by the resumed run.
+            archived = {entry["path"] for entry in journals}
+            absent = [entry for path, entry in left_out.entries.items() if path not in archived]
             after_jobs = sum(1 for _ in (handoff_dir / "jobs").glob("*/record.json"))
             after_entries = sum(1 for _ in walk(results))
             receipt = {
@@ -2055,6 +2298,9 @@ def bridge(args):
                 "spool": {"files": len(spool), "archive_digest": tree_digest(spool)},
                 "drained_bundles": plan["drained_bundles"], "workunits": plan["workunits"],
             }
+            if roots or left_out.entries:
+                receipt["left_out_pages"] = {"files": len(absent), "bytes": sum(entry["size"] for entry in absent),
+                                             "digest": tree_digest(absent), "stopped": store.stopped}
             write_json(receipt_path, receipt)
     emit({"event": "boinc_archive_bridge", "apply": True,
           **{key: value for key, value in receipt.items() if key != "workunits"},
@@ -2406,6 +2652,11 @@ def main(argv=None):
     two.add_argument("--lock-wait-mins", type=minutes, default=DEFAULT_BRIDGE_LOCK_WAIT_MINS,
                      help="how long to wait for a held bridge lock before refusing "
                           f"(default: {DEFAULT_BRIDGE_LOCK_WAIT_MINS})")
+    two.add_argument("--leave-kept-pages", action="store_true",
+                     help="remove a job's `page` without archiving it when a --kept-root holds the same bytes, "
+                          "read and compared just before (#2508); any other page is archived")
+    two.add_argument("--kept-root", type=kept_root, action="append", default=[],
+                     help="a directory of the kept store, which holds keep/ and buffer/ (repeatable)")
     common(two)
     locks = steps.add_parser("bridge-locks", help="waits until the bridge step's locks are free, and holds "
                                                   "none of them afterwards (BOINC host; read-only)")
@@ -2469,7 +2720,12 @@ def main(argv=None):
                       help="the controller's systemd service and timer name, without the suffix")
     handoff_options(five)
     common(five)
+    steps.add_parser("kept-reader", help="internal: the child of bridge --leave-kept-pages")
     args = parser.parse_args(argv)
+    if args.step == "kept-reader":
+        return kept_reader()
+    if args.step == "bridge" and args.leave_kept_pages != bool(args.kept_root):
+        parser.error("--leave-kept-pages and --kept-root go together")
     if args.step == "dispatch" and not 1 <= args.pages <= MAX_PAGES:
         parser.error(f"--pages is 1 to {MAX_PAGES}")
     if args.step == "dispatch" and args.min_age_hours < 0:

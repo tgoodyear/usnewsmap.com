@@ -609,6 +609,28 @@ class OnpremStep(unittest.TestCase):
             common = f"bridge --batch-dir {batch} --handoff-dir {root / 'handoff'} --results {root / 'results'}"
             self.assertEqual(calls, [common, common + " --apply --confirm-controller-paused --lock-wait-mins 5"])
 
+    def test_archive_bridge_leaves_kept_pages_out_only_when_the_host_says_so(self):
+        # #2508: kept-scans alone, which other steps use, changes nothing here.
+        conf = Path(self.conf.name)
+        with tempfile.TemporaryDirectory() as d:
+            root = self.archive_root(d)
+            log = root / "archive/archive_history.py.log"
+            switch, kept = conf / "archive-leave-kept-pages", conf / "kept-scans"
+            kept.write_text("/kept/one\n\n/kept/two")
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            self.assertNotIn("kept", log.read_text())
+            switch.touch()
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            options = " --leave-kept-pages --kept-root /kept/one --kept-root /kept/two"
+            dry, apply = log.read_text().splitlines()[-2:]
+            self.assertTrue(dry.endswith(options), dry)
+            self.assertTrue(apply.endswith(options + " --apply --confirm-controller-paused"), apply)
+            kept.unlink()
+            done = self.archive(root, self.batch_files())
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"names no directory", done.stderr)
+            self.assertNotIn("kept", log.read_text().splitlines()[-1])
+
     def test_archive_lock_wait_runs_the_tools_bridge_locks_step(self):
         with tempfile.TemporaryDirectory() as d:
             root = self.archive_root(d)

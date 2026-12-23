@@ -73,6 +73,9 @@
 # holds the bridge step locks itself, so this step takes none of them. A batch whose bridge
 # receipt already names the same manifest is done: the step prints that receipt and changes
 # nothing. The db step stays an operator's, as root on the host (#1587).
+# When $CONF/archive-leave-kept-pages exists (#2508; it does not by default), both runs also get
+# --leave-kept-pages and each directory of $CONF/kept-scans as --kept-root: a job's copy of its
+# scan is then removed and not archived when the kept store holds the same bytes.
 # A second --var ARCHIVE_LOCK_WAIT_MINS=<N> is how long the apply waits for those locks (the
 # tool's --lock-wait-mins; its default, 30 minutes, without it).
 #
@@ -686,6 +689,19 @@ print(json.dumps({"event": "boinc_archive_bridge", "apply": True, "already": Tru
     exit 0
   fi
   bridge=(python3 "$tool" bridge --batch-dir "$dir" --handoff-dir "$handoff_dir" --results "$results")
+  if [ -e "$CONF/archive-leave-kept-pages" ]; then
+    kept_args=()
+    if [ -f "$CONF/kept-scans" ]; then
+      while IFS= read -r kept_dir || [ -n "$kept_dir" ]; do
+        [ -z "$kept_dir" ] || kept_args+=(--kept-root "$kept_dir")
+      done < "$CONF/kept-scans"
+    fi
+    if [ "${#kept_args[@]}" -gt 0 ]; then
+      bridge+=(--leave-kept-pages "${kept_args[@]}")
+    else
+      echo "warning: $CONF/archive-leave-kept-pages is there but $CONF/kept-scans names no directory; every page is archived" >&2
+    fi
+  fi
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" || die "batch $batch's bridge dry run failed"
   timeout --signal=TERM "${WAIT_MINS}m" "${bridge[@]}" --apply --confirm-controller-paused \
     ${lock_wait[@]+"${lock_wait[@]}"} ||
