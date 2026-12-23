@@ -57,7 +57,8 @@ def config():
 
 def journal(number, page, stage, *, plan="batch-test", parent=None):
     job = {"id": job_id(number), "message": {"page": page, "batch": "test_batch", "language": "deu",
-                                            "reason": "bulk"}, "engine": {"image": IMAGE}}
+                                            "reason": "bulk"}, "engine": {"image": IMAGE},
+           "scan": {"sha256": hashlib.sha256(b"synthetic page").hexdigest(), "bytes": 14}}
     record = {"stage": stage, "plan": plan, "stamp": f"20261020T0000{number:02d}000000Z", "job": job}
     if parent is not None:
         job.update(v=2, retry_of=job_id(parent), attempt=1)
@@ -1360,6 +1361,22 @@ class BridgeTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertRaises(SystemExit, archive.main, self.leave(*roots))
         self.assertEqual(run(self.argv("--leave-kept-pages", *roots, "--kept-root", "/kept/7/"))[0], 0)
+
+    def test_a_page_that_is_not_the_scan_its_record_names_is_archived(self):
+        # A retry reads the kept copy only as the scan its job names.
+        for number, scan in ((1, None), (2, {"sha256": "d" * 64, "bytes": 14}),
+                             (3, {"sha256": hashlib.sha256(b"synthetic page").hexdigest(), "bytes": 15})):
+            self.keep(number)
+            path = self.handoff / "jobs" / job_id(number) / "record.json"
+            record = json.loads(path.read_text())
+            if scan is None:
+                del record["job"]["scan"]
+            else:
+                record["job"]["scan"] = scan
+            path.write_text(json.dumps(record))
+        self.keep(5)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3])
 
     def test_a_bundle_behind_a_link_is_not_a_kept_copy(self):
         kept = self.keep(1)

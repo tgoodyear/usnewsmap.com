@@ -114,7 +114,7 @@ LOCK_RETRY_SECS = 5
 # bridge --leave-kept-pages (#2508). The kept store's layout is scan_confirm.py's, and the rules
 # for a kept copy are handoff_retention.py's (kept_paths, kept_digest, primary_confirmed).
 PAGE = "page"
-PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(?P<ed>\d+)/seq-(?P<seq>\d+)")
+PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(?P<ed>\d+)/seq-(?P<seq>\d+)", re.ASCII)
 KEPT_BATCH = re.compile(r"[A-Za-z0-9_-]+")
 KEPT_SETS = ("keep", "buffer")
 KEPT_ROOT = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
@@ -2111,7 +2111,8 @@ class KeptStore:
 
     def find(self, page, entry, record, read=True):
         """The kept copy of the page at `page`, or None. `record` is the planned entry of the
-        record beside it, which says which scan the page is: a changed one says nothing."""
+        record beside it, which says which scan the page is: a changed one says nothing, and one
+        that names no scan or another scan than these bytes leaves the page to be archived."""
         if not self.roots or self.stopped or record is None:
             return None
         try:
@@ -2119,7 +2120,12 @@ class KeptStore:
             # As move() requires: a named pipe here would hold the open, and the locks.
             if not stat.S_ISREG(path.lstat().st_mode) or sha256_file(path) != record["sha256"]:
                 return None
-            candidates = kept_paths(server_record(path), self.roots)
+            job = server_record(path)
+            # The scan a retry will ask for: it refuses any other bytes (kept_scan in kept.rs).
+            scan = job["job"]["scan"]
+            if (scan["sha256"], scan["bytes"]) != (entry["sha256"], entry["size"]):
+                return None
+            candidates = kept_paths(job, self.roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, Refused):
             return None
         if not candidates:
