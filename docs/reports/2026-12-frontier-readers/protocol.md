@@ -118,3 +118,4 @@ About $30 at batch prices for parts 1 and 2. Development cost $2.68.
 ## Departures log
 
 - 23 December, after review of this protocol: `prepare.py` now also checks each crop's picture, page and truth against the frozen set, `dev_sample.py` makes its output folder, and the `cost` commands skip an empty results file. The `ops` subcommand that makes the decision script's input was in a local build only; it's now in the [GPU studies tool](../2026-11-gpu-studies/tools/). None of this changes a request, a score or a rule.
+- 23 December, after the main run: `read.py` now sizes a batch by its encoded requests rather than by the picture files, because a strip saved as PNG can be larger than the JPEG it came from. No request changes. No batch of the run was over the API's limit.

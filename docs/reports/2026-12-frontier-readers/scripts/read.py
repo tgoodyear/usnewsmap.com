@@ -52,14 +52,15 @@ def main():
         client = anthropic.Anthropic(); arm = f"{a.model}.{a.effort}"
         done = have(f"{d}/{arm}.jsonl") | {i for m in metas if m["arm"] == arm and not m.get("collected") for i in m["ids"].values()}
         todo = [r for r in map(json.loads, open(a.refs)) if r["id"] not in done]
-        chunks, size = [[]], 0
-        for r in todo:
-            p = os.path.join(a.images, r["image"]); s = os.path.getsize(p) * 4 // 3 + 1000
-            if size + s > MAX_BYTES: chunks.append([]); size = 0
-            chunks[-1].append((r["id"], p)); size += s
-        for c in chunks:
-            if not c: continue
-            b = client.messages.batches.create(requests=[{"custom_id": f"c{n}", "params": params(a.model, a.effort, p)} for n, (_, p) in enumerate(c)])
+        def chunks():  # sized by the encoded request: a strip saved as PNG can be larger than the JPEG it came from
+            c, size = [], 0
+            for r in todo:
+                q = params(a.model, a.effort, os.path.join(a.images, r["image"])); s = len(json.dumps(q)) + 100
+                if c and size + s > MAX_BYTES: yield c; c, size = [], 0
+                c.append((r["id"], q)); size += s
+            if c: yield c
+        for c in chunks():
+            b = client.messages.batches.create(requests=[{"custom_id": f"c{n}", "params": q} for n, (_, q) in enumerate(c)])
             with open(log, "a") as f:
                 f.write(json.dumps({"batch": b.id, "arm": arm, "prompt_sha256": hashlib.sha256(PROMPT.encode()).hexdigest(),
                                     "ids": {f"c{n}": i for n, (i, _) in enumerate(c)}}) + "\n")
