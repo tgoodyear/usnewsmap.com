@@ -2052,6 +2052,12 @@ def mounted_path(path, roots):
     return None
 
 
+def mount_points():
+    """Where this host has a mount now, read without a look at any of them (one may not answer).
+    A path with a space is escaped here, so it is not found: its pages are archived."""
+    return {line.split(" ")[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+
+
 def find_kept(question):
     """The kept copy of the page, as {"path", "dev", "ino", ...}, or None. With `sha256` in the
     question the page and the copy are both read now and both must have that hash; without it
@@ -2151,6 +2157,9 @@ class KeptStore:
                     "own": self.own, "roots": self.roots, "stage": self.stage, "candidates": candidates}
         started = time.monotonic()
         try:
+            # Its mount point can hold a mark too, written while the staging tree was not mounted.
+            if self.stage not in mount_points():
+                return self.stop("the scan staging tree is not a mount here")
             return self.ask(question)
         except (OSError, ValueError) as error:
             return self.stop(f"the kept store did not answer ({type(error).__name__})")
@@ -2741,8 +2750,8 @@ def main(argv=None):
     two.add_argument("--kept-root", type=kept_root, action="append", default=[],
                      help="a directory of the kept store, which holds keep/ and buffer/ (repeatable)")
     two.add_argument("--scan-stage", type=Path,
-                     help="the scan staging tree, required with --leave-kept-pages: a file on its filesystem is "
-                          "not a kept copy")
+                     help="the scan staging tree, required with --leave-kept-pages and a mount of its own: a file "
+                          "on its filesystem is not a kept copy")
     two.add_argument("--time-limit-mins", type=minutes,
                      help="when the caller stops this run: reading the kept store takes at most half of what "
                           "is left of it after the wait for the locks")

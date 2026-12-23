@@ -1243,10 +1243,16 @@ class BridgeTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def stage(self, where="/dev/shm", mark=".stage-scans.lock"):
+    def stage(self, where="/dev/shm", mark=".stage-scans.lock", mounted=True):
         """A staging tree, on another filesystem than the kept store unless `where` says so."""
+        if where == "/dev/shm" and (not os.path.isdir(where)
+                                    or os.stat(where).st_dev == os.stat(self.tmp.name).st_dev):
+            self.skipTest("needs /dev/shm on another filesystem than the temporary directory")
         made = tempfile.TemporaryDirectory(dir=where)
         self.addCleanup(made.cleanup)
+        patch = mock.patch.object(archive, "mount_points", lambda: {"/", made.name} if mounted else {"/"})
+        patch.start()
+        self.addCleanup(patch.stop)
         if mark:
             (Path(made.name) / mark).touch()
         return made.name
@@ -1317,6 +1323,12 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
+    def test_the_mount_points_are_read_from_the_kernel(self):
+        if not os.path.exists("/proc/self/mountinfo"):
+            self.skipTest("needs Linux")
+        self.assertIn("/proc", archive.mount_points())
+        self.assertNotIn(self.tmp.name, archive.mount_points())
+
     def test_a_copy_on_the_staging_trees_filesystem_is_not_a_kept_copy(self):
         # A bind mount of part of the staging tree has none of its marks, but has its device.
         page = Path(self.tmp.name) / "page"
@@ -1329,6 +1341,11 @@ class BridgeTests(unittest.TestCase):
         # A directory with no mark, as an empty mountpoint is, says nothing about the tree.
         for stage in (here, self.stage(mark=None), f"{here}/gone"):
             self.assertIsNone(archive.find_kept({**question, "stage": stage}))
+        # Not mounted: a mark can have been written at the mount point meanwhile.
+        code, receipt, _ = run(self.leave(stage=self.stage(mounted=False)))
+        self.assertEqual((code, receipt["kept_pages_by_size"]["files"]), (0, 0))
+        self.assertIn("not a mount", receipt["kept_pages_by_size"]["stopped"])
+        here = self.stage(self.tmp.name)
         # The option reaches the child process.
         self.assertEqual(run(self.leave(*self.APPLY, stage=here))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
@@ -1398,7 +1415,7 @@ class BridgeTests(unittest.TestCase):
         roots = [part for n in range(8) for part in ("--kept-root", f"/kept/{n}")]
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertRaises(SystemExit, archive.main, self.leave(*roots))
-        self.assertEqual(run(self.argv("--leave-kept-pages", *roots, "--kept-root", "/kept/7/", "--scan-stage", self.stage()))[0], 0)
+        self.assertEqual(run(self.leave(*roots[2:], "--kept-root", "/kept/7/", root="/kept/0"))[0], 0)
 
     def test_a_page_that_is_not_the_scan_its_record_names_is_archived(self):
         # A retry reads the kept copy only as the scan its job names.
