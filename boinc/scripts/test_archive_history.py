@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1407,6 +1408,19 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
         self.assertFalse((self.batch / "bridge-left-out.jsonl").exists())
 
+    def test_a_record_that_became_a_pipe_does_not_hold_the_step(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        self.keep(1)
+        path = self.handoff / "jobs" / job_id(1) / "record.json"
+        path.unlink()
+        os.mkfifo(path)
+        # In a process of its own, so that a hang fails the test.
+        done = subprocess.run([sys.executable, "-B", archive.__file__, *self.leave(*self.APPLY)],
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+
     def test_a_step_stopped_after_leaving_pages_out_resumes(self):
         for number in (1, 2, 3, 5):
             self.keep(number)
@@ -1451,7 +1465,10 @@ class BridgeTests(unittest.TestCase):
         for extra in (("--leave-kept-pages",), ("--kept-root", "/kept"),
                       ("--leave-kept-pages", "--kept-root", "kept"), ("--leave-kept-pages", "--kept-root", "/"),
                       ("--leave-kept-pages", "--kept-root", "/kept:cold"),
-                      ("--leave-kept-pages", "--kept-root", "/kept/a b")):
+                      ("--leave-kept-pages", "--kept-root", "/kept/a b"),
+                      ("--leave-kept-pages", "--kept-root", "/."),
+                      ("--leave-kept-pages", "--kept-root", "/kept/./x"),
+                      ("--leave-kept-pages", "--kept-root", "/kept//x")):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
                 self.assertRaises(SystemExit, archive.main, self.argv(*extra))
 

@@ -2113,7 +2113,8 @@ class KeptStore:
             return None
         try:
             path = page.parent / "record.json"
-            if sha256_file(path) != record["sha256"]:
+            # As move() requires: a named pipe here would hold the open, and the locks.
+            if not stat.S_ISREG(path.lstat().st_mode) or sha256_file(path) != record["sha256"]:
                 return None
             candidates = kept_paths(server_record(path), self.roots)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, Refused):
@@ -2207,9 +2208,11 @@ def leave_kept(source, target, entry, record, store, left_out):
 def kept_root(text):
     """argparse type: a directory a retry can be given too. These are onprem-step.sh's rules for
     kept-scans, and USNM_KEPT_SCANS separates directories with a colon."""
-    if not KEPT_ROOT.fullmatch(text) or ".." in text or not text.strip("/"):
-        raise argparse.ArgumentTypeError("an absolute path of letters, digits, . _ - and /, with no .., and not /")
-    return text
+    path = text.rstrip("/")
+    if not KEPT_ROOT.fullmatch(text) or ".." in text or not path or {"", "."} & set(path.split("/")[1:]):
+        raise argparse.ArgumentTypeError(
+            "an absolute path of letters, digits, . _ - and /, with no empty, . or .. part, and not /")
+    return path
 
 
 def bridge_lock_paths(args, handoff_dir):
