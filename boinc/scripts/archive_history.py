@@ -118,6 +118,7 @@ PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(
 KEPT_BATCH = re.compile(r"[A-Za-z0-9_-]+")
 KEPT_SETS = ("keep", "buffer")
 KEPT_ROOT = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
+MAX_KEPT_ROOTS = 8
 # What stage_scans.py leaves at the top of the scan staging tree, which is pruned after four
 # days: a copy there is not a kept copy.
 STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
@@ -2023,6 +2024,8 @@ def mounted_path(path, roots):
     for root in roots:
         with contextlib.suppress(OSError):
             real = os.path.realpath(root, strict=True)
+            if ":" in real:  # podman's -v cannot name it, so no retry starts
+                return None
             seen.update({os.path.normpath(root): real, real: real})
     for _ in range(40):
         inside = [name for name in seen if Path(path).is_relative_to(name)]
@@ -2786,6 +2789,10 @@ def main(argv=None):
         return kept_reader()
     if args.step == "bridge" and args.leave_kept_pages != bool(args.kept_root):
         parser.error("--leave-kept-pages and --kept-root go together")
+    if args.step == "bridge":
+        args.kept_root = list(dict.fromkeys(args.kept_root))
+        if len(args.kept_root) > MAX_KEPT_ROOTS:
+            parser.error(f"--kept-root is given for more than {MAX_KEPT_ROOTS} directories")
     if args.step == "dispatch" and not 1 <= args.pages <= MAX_PAGES:
         parser.error(f"--pages is 1 to {MAX_PAGES}")
     if args.step == "dispatch" and args.min_age_hours < 0:

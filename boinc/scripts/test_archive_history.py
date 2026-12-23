@@ -1349,6 +1349,18 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [2, 3, 5])
 
+    def test_a_kept_directory_that_cannot_be_mounted_does_not_count(self):
+        self.keep(1, root="re:al")
+        (Path(self.tmp.name) / "kept").symlink_to("re:al")
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_the_kept_directories_are_at_most_eight_different_ones(self):
+        roots = [part for n in range(8) for part in ("--kept-root", f"/kept/{n}")]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertRaises(SystemExit, archive.main, self.leave(*roots))
+        self.assertEqual(run(self.argv("--leave-kept-pages", *roots, "--kept-root", "/kept/7/"))[0], 0)
+
     def test_a_bundle_behind_a_link_is_not_a_kept_copy(self):
         kept = self.keep(1)
         bundles = self.handoff / "bundles"
