@@ -157,18 +157,11 @@ fn for_example_search(example: &Example, path: &str, query: &str, q: &str) -> He
 }
 
 /// An example's name without the papers it was limited to, which other
-/// filters may not keep: "Krieg in German papers, 1870" is "Krieg", and
-/// "Armistice, 1918, French papers" is "Armistice, 1918".
+/// filters may not keep: "Krieg in German papers, 1870" is "Krieg".
 /// `exampleTopic` in web/src/state/url.ts does the same.
 fn example_topic(example: &Example) -> &str {
     let name = example.title.as_str();
-    if let Some((topic, _, _)) = language_papers(name) {
-        return topic;
-    }
-    match name.rsplit_once(", ") {
-        Some((topic, tail)) if !topic.is_empty() && tail.ends_with(" papers") => topic,
-        _ => name,
-    }
+    language_papers(name).map_or(name, |(topic, _, _)| topic)
 }
 
 fn param(query: &str, name: &str) -> Option<String> {
@@ -250,8 +243,9 @@ fn for_example(example: &Example) -> Head {
 /// first form that fits `TITLE_LIMIT` wins:
 ///
 /// - a name about papers in a language says they are US papers in that
-///   language: "Sucre in French-language papers, 1840–1860", else without
-///   the years;
+///   language: "Sucre in French-language papers, 1840–1860", else "… in
+///   French papers, 1840–1860", else the same two without the years. A name
+///   that says "English-language papers" keeps "-language";
 /// - a name with a year in it: "Fort Sumter, 1861, in American newspapers",
 ///   else "… in newspapers";
 /// - any other: "Cholera in American newspapers, 1830–1856", else
@@ -272,13 +266,21 @@ pub(super) fn example_title(example: &Example) -> String {
     };
     let mut forms = Vec::new();
     if let Some((topic, language, rest)) = language_papers(name) {
-        let papers = format!("{topic} in {language}-language papers");
-        match (rest, &years) {
-            (Some(rest), _) => forms.push(format!("{papers}{rest}")),
-            (None, Some(years)) => forms.push(format!("{papers}, {years}")),
-            (None, None) => {}
+        let bare = language.strip_suffix("-language");
+        let mut papers = vec![format!(
+            "{topic} in {}-language papers",
+            bare.unwrap_or(language)
+        )];
+        if bare.is_none() {
+            papers.push(format!("{topic} in {language} papers"));
         }
-        forms.push(papers);
+        let rest = rest
+            .map(str::to_owned)
+            .or_else(|| years.map(|years| format!(", {years}")));
+        if let Some(rest) = rest {
+            forms.extend(papers.iter().map(|papers| format!("{papers}{rest}")));
+        }
+        forms.extend(papers);
     } else if has_year(name) {
         // "Fort Sumter, 1861, in …", but "Panic of 1873 in …".
         let comma = if ends_with_comma_year(name) { "," } else { "" };
@@ -297,7 +299,8 @@ pub(super) fn example_title(example: &Example) -> String {
 }
 
 /// "Krieg in German papers, 1870" → ("Krieg", "German", Some(", 1870")).
-fn language_papers(name: &str) -> Option<(&str, &str, Option<&str>)> {
+/// The language keeps the "-language" of "Hiroshima in English-language papers".
+pub(super) fn language_papers(name: &str) -> Option<(&str, &str, Option<&str>)> {
     let at = name.find(" papers")?;
     let (head, rest) = (&name[..at], &name[at + " papers".len()..]);
     let rest = match rest {
@@ -306,7 +309,8 @@ fn language_papers(name: &str) -> Option<(&str, &str, Option<&str>)> {
         _ => return None,
     };
     let (topic, language) = head.rsplit_once(" in ")?;
-    (!topic.is_empty() && !language.is_empty() && language.chars().all(char::is_alphanumeric))
+    let word = language.strip_suffix("-language").unwrap_or(language);
+    (!topic.is_empty() && !word.is_empty() && word.chars().all(char::is_alphanumeric))
         .then_some((topic, language, rest))
 }
 
@@ -647,8 +651,8 @@ mod tests {
             "Krieg"
         );
         assert_eq!(
-            example_topic(&named("Armistice, 1918, French papers")),
-            "Armistice, 1918"
+            example_topic(&named("Hiroshima in English-language papers, 1945")),
+            "Hiroshima"
         );
         assert_eq!(
             example_topic(&named("Fort Sumter, 1861")),

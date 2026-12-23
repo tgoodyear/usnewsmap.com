@@ -273,6 +273,9 @@ const TITLE_SUFFIX = " · US News Map";
 /** The longest title, in characters, suffix included. */
 const TITLE_LIMIT = 60;
 
+/** "Krieg in German papers, 1870" or "Hiroshima in English-language papers, 1945": topic, language, "-language", years. */
+const LANGUAGE_PAPERS = /^(.+) in ([\p{L}\p{N}]+)(-language)? papers(, .+)?$/u;
+
 /** The view's fields that change which pages a search finds. */
 const FILTERS = ["source", "mode", "near", "from", "to", "state", "lang", "lccn", "series"] as const;
 
@@ -323,12 +326,14 @@ export function exampleTitle(example: Example): string {
   const to = year(example.view.to);
   const years = from && to ? (from === to ? from : `${from}–${to}`) : undefined;
   const forms: string[] = [];
-  const language = /^(.+) in ([\p{L}\p{N}]+) papers(, .+)?$/u.exec(name);
+  const language = LANGUAGE_PAPERS.exec(name);
   if (language) {
-    const papers = `${language[1]} in ${language[2]}-language papers`;
-    if (language[3]) forms.push(`${papers}${language[3]}`);
-    else if (years) forms.push(`${papers}, ${years}`);
-    forms.push(papers);
+    const [, topic, word, suffix, dates] = language;
+    const papers = [`${topic} in ${word}-language papers`];
+    if (!suffix) papers.push(`${topic} in ${word} papers`);
+    const rest = dates ?? (years && `, ${years}`);
+    if (rest) forms.push(...papers.map((p) => `${p}${rest}`));
+    forms.push(...papers);
   } else if (/[0-9]{4}/.test(name)) {
     // "Fort Sumter, 1861, in …", but "Panic of 1873 in …".
     const comma = /, [0-9]{4}(-[0-9]{4})?$/.test(name) ? "," : "";
@@ -373,16 +378,11 @@ export function searchTitle(view: ViewState, path = ""): string {
 
 /**
  * An example's name without the papers it was limited to, which other
- * filters may not keep: "Krieg in German papers, 1870" is "Krieg", and
- * "Armistice, 1918, French papers" is "Armistice, 1918". example_topic in
+ * filters may not keep: "Krieg in German papers, 1870" is "Krieg". example_topic in
  * crates/usnm-api/src/site/head.rs does the same.
  */
 export function exampleTopic(example: Example): string {
-  const name = example.title;
-  const language = /^(.+) in ([\p{L}\p{N}]+) papers(, .+)?$/u.exec(name);
-  if (language) return language[1]!;
-  const comma = name.lastIndexOf(", ");
-  return comma > 0 && name.slice(comma + 2).endsWith(" papers") ? name.slice(0, comma) : name;
+  return LANGUAGE_PAPERS.exec(example.title)?.[1] ?? example.title;
 }
 
 function subscribe(cb: () => void): () => void {

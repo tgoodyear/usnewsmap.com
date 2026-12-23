@@ -13,6 +13,7 @@ import {
   setsOf,
   shuffle,
 } from "./examples";
+import { languageName } from "./lib/languages";
 import raw from "./examples.json";
 import { searchPath } from "./route";
 import { DEFAULTS, isIsoDate, parseView, parseViewUrl, searchParams, serializeView, viewUrl } from "./state/url";
@@ -205,7 +206,7 @@ const LIMITS = { maxQueryChars: 256, maxTerms: 12, maxOrBranches: 4 };
 // 1751-05-09 to 1963-12-31 (/v1/meta), and LoC digitizes nothing later.
 const CORPUS = { from: "1751-05-09", to: "1963-12-31" };
 const OPERATORS = new Set(["AND", "OR", "NOT"]);
-const MAX_TITLE = 32;
+const MAX_TITLE = 52;
 const MAX_BLURB = 90;
 
 describe("example queries and copy", () => {
@@ -249,6 +250,17 @@ describe("example queries and copy", () => {
       expect(ex.blurb.length, ex.id).toBeLessThanOrEqual(MAX_BLURB);
       expect(ex.blurb, ex.id).toMatch(/\.$/);
       expect(`${ex.title} ${ex.blurb}`, ex.id).not.toMatch(/\u2014/);
+    }
+  });
+});
+
+describe("an example limited to one language", () => {
+  it("names the language in its title, and no other example names one", () => {
+    for (const ex of EXAMPLES) {
+      const named = / in (\S+?)(?:-language)? papers(?:, \d{4}(?:-\d{2,4})?)?$/.exec(ex.title)?.[1];
+      expect(named ? [named] : [], `${ex.id}: ${ex.title}`).toEqual(
+        (ex.view.lang ?? []).map((code) => languageName(code)),
+      );
     }
   });
 });

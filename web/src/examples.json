@@ -388,7 +388,7 @@
     "era": "1865-1877",
     "id": "krieg-1870",
     "legacyQ": "Krieg",
-    "title": "Krieg in German papers, 1870",
+    "title": "Krieg in German papers, 1870-71",
     "view": { "bucket": "week", "from": "1870-01-01", "lang": ["ger"], "q": "Krieg OR krleg OR krteg", "to": "1871-12-31" }
   },
   {
@@ -2195,7 +2195,7 @@
     "blurb": "The battleship Maine exploded in Havana harbor on 15 February 1898.",
     "era": "1877-1900",
     "id": "maine-cuba-1898-choctaw",
-    "title": "USS Maine and Cuba, 1898",
+    "title": "USS Maine and Cuba in Choctaw papers, 1898",
     "view": {
       "bucket": "week",
       "from": "1898-02-01",
@@ -2209,7 +2209,7 @@
     "blurb": "The Dawes Commission, set up in 1893, negotiated an end to tribal land holdings.",
     "era": "1877-1900",
     "id": "dawes-commission-choctaw",
-    "title": "Dawes Commission, 1897-1902",
+    "title": "Dawes Commission in Choctaw papers, 1897-1902",
     "view": {
       "bucket": "month",
       "from": "1897-01-01",
@@ -2223,7 +2223,7 @@
     "blurb": "Oklahoma and Indian Territory became the 46th state on 16 November 1907.",
     "era": "1900-1929",
     "id": "oklahoma-statehood-choctaw",
-    "title": "Oklahoma statehood, 1906-1907",
+    "title": "Oklahoma statehood in Choctaw papers, 1906-07",
     "view": {
       "bucket": "month",
       "from": "1906-01-01",
@@ -2237,7 +2237,7 @@
     "blurb": "The liner Titanic struck an iceberg and sank on 15 April 1912, with about 1,500 deaths.",
     "era": "1900-1929",
     "id": "titanic-choctaw",
-    "title": "Titanic sinking, April 1912",
+    "title": "Titanic sinking in Choctaw papers, 1912",
     "view": {
       "bucket": "week",
       "from": "1912-04-01",
@@ -2251,7 +2251,7 @@
     "blurb": "The Five Civilized Tribes were the Cherokee, Chickasaw, Choctaw, Creek and Seminole.",
     "era": "1900-1929",
     "id": "five-civilized-tribes-choctaw",
-    "title": "Five Civilized Tribes, 1912-1913",
+    "title": "Five Civilized Tribes in Choctaw papers, 1912-13",
     "view": {
       "bucket": "month",
       "from": "1912-01-01",
@@ -2265,7 +2265,7 @@
     "blurb": "The Panama Canal opened to ships in August 1914, ten years after US work began.",
     "era": "1900-1929",
     "id": "panama-canal-opening-choctaw",
-    "title": "Panama Canal opening, 1913-1914",
+    "title": "Panama Canal opening in Choctaw papers, 1913-14",
     "view": {
       "bucket": "month",
       "from": "1913-01-01",
@@ -2279,7 +2279,7 @@
     "blurb": "The American Red Cross raised funds and ran relief programs during World War I.",
     "era": "1900-1929",
     "id": "red-cross-wwi-choctaw",
-    "title": "Red Cross in World War I",
+    "title": "Red Cross in Choctaw papers, 1917-19",
     "view": { "bucket": "month", "from": "1917-04-01", "lang": ["cho"], "q": "\"Red Cross\"", "to": "1919-12-31" }
   },
   {
@@ -2287,7 +2287,7 @@
     "blurb": "The US financed much of World War I through Liberty Loan bond drives sold to the public.",
     "era": "1900-1929",
     "id": "liberty-loans-choctaw",
-    "title": "Liberty Loan drives, 1917-1919",
+    "title": "Liberty Loan drives in Choctaw papers, 1917-19",
     "view": {
       "bucket": "month",
       "from": "1917-04-01",
@@ -2301,7 +2301,7 @@
     "blurb": "The armistice that ended World War I fighting took effect on 11 November 1918.",
     "era": "1900-1929",
     "id": "armistice-1918-choctaw",
-    "title": "Armistice, November 1918",
+    "title": "Armistice in Choctaw papers, 1918",
     "view": {
       "bucket": "week",
       "from": "1918-11-01",
@@ -2315,7 +2315,7 @@
     "blurb": "The 1918-19 influenza pandemic killed about 675,000 people in the United States.",
     "era": "1900-1929",
     "id": "influenza-1918-choctaw",
-    "title": "Influenza epidemic, 1918-1919",
+    "title": "Influenza epidemic in Choctaw papers, 1918-19",
     "view": {
       "bucket": "week",
       "from": "1918-09-01",
@@ -2329,7 +2329,7 @@
     "blurb": "The 19th Amendment, ratified in August 1920, barred denying the vote on account of sex.",
     "era": "1900-1929",
     "id": "woman-suffrage-1920-choctaw",
-    "title": "Votes for women, 1919-1920",
+    "title": "Votes for women in Choctaw papers, 1919-20",
     "view": { "bucket": "month", "from": "1919-01-01", "lang": ["cho"], "q": "suffrage", "to": "1920-12-31" }
   },
   {
@@ -2337,7 +2337,7 @@
     "blurb": "Sequoyah devised the syllabary around 1821; the Phoenix printed English and Cherokee.",
     "era": "1828-1860",
     "id": "cherokee-syllabary-cherokee",
-    "title": "Cherokee syllabary, 1828-1833",
+    "title": "Cherokee syllabary in Cherokee papers, 1828-33",
     "view": {
       "bucket": "year",
       "from": "1828-01-01",
@@ -2351,7 +2351,7 @@
     "blurb": "The Cherokee Nation adopted a written constitution in 1827, with New Echota as capital.",
     "era": "1828-1860",
     "id": "cherokee-constitution-cherokee",
-    "title": "Cherokee constitution, 1828",
+    "title": "Constitution in Cherokee papers, 1828",
     "view": {
       "bucket": "week",
       "from": "1828-01-01",
@@ -2365,7 +2365,7 @@
     "blurb": "Elias Boudinot edited the Cherokee Phoenix from 1828 until he resigned in 1832.",
     "era": "1828-1860",
     "id": "elias-boudinot-cherokee",
-    "title": "Elias Boudinot, editor",
+    "title": "Elias Boudinot in Cherokee papers",
     "view": {
       "bucket": "year",
       "from": "1828-01-01",
@@ -2379,7 +2379,7 @@
     "blurb": "John Ross was Principal Chief of the Cherokee Nation from 1828 to 1866; opposed removal.",
     "era": "1828-1860",
     "id": "john-ross-cherokee",
-    "title": "John Ross",
+    "title": "John Ross in Cherokee papers, 1828-33",
     "view": { "bucket": "year", "from": "1828-01-01", "lang": ["chr"], "q": "\"John Ross\"", "to": "1833-12-31" }
   },
   {
@@ -2387,7 +2387,7 @@
     "blurb": "Georgia created a state guard in 1830 to enforce its laws in Cherokee territory.",
     "era": "1828-1860",
     "id": "georgia-guard-cherokee",
-    "title": "Georgia Guard, 1830-1832",
+    "title": "Georgia Guard in Cherokee papers, 1830-32",
     "view": { "bucket": "month", "from": "1830-01-01", "lang": ["chr"], "q": "\"Georgia guard\"", "to": "1832-12-31" }
   },
   {
@@ -2395,7 +2395,7 @@
     "blurb": "Missionaries Worcester and Butler were jailed in Georgia; Worcester won his case in 1832.",
     "era": "1828-1860",
     "id": "worcester-butler-cherokee",
-    "title": "Worcester and Butler, 1831-1832",
+    "title": "Worcester and Butler in Cherokee papers, 1831-32",
     "view": {
       "bucket": "month",
       "from": "1831-01-01",
@@ -2410,7 +2410,7 @@
     "era": "1828-1860",
     "id": "cherokee-nation-v-georgia-cherokee",
     "legacyQ": "\"Supreme Court\" AND Georgia AND Cherokee",
-    "title": "Cherokee Nation v. Georgia, 1831",
+    "title": "Cherokee v. Georgia in Cherokee papers, 1831",
     "view": {
       "bucket": "month",
       "from": "1831-01-01",
@@ -2424,7 +2424,7 @@
     "blurb": "The 1830 Indian Removal Act authorized moving southeastern tribes west of the Mississippi.",
     "era": "1828-1860",
     "id": "removal-act-cherokee",
-    "title": "Indian Removal, 1828-1833",
+    "title": "Indian Removal in Cherokee papers, 1828-33",
     "view": {
       "bucket": "year",
       "from": "1828-01-01",
@@ -2439,7 +2439,7 @@
     "era": "1828-1860",
     "id": "georgia-gold-cherokee",
     "legacyQ": "\"gold region\" OR \"gold mines\" OR \"gold mine\"",
-    "title": "Gold in Georgia",
+    "title": "Gold in Georgia in Cherokee papers, 1829-33",
     "view": {
       "bucket": "year",
       "from": "1829-01-01",
@@ -2453,7 +2453,7 @@
     "blurb": "An 1828 treaty traded Western Cherokee lands in Arkansas for land in present Oklahoma.",
     "era": "1828-1860",
     "id": "western-cherokees-cherokee",
-    "title": "Western Cherokees, 1828",
+    "title": "Western Cherokees in Cherokee papers, 1828-33",
     "view": {
       "bucket": "year",
       "from": "1828-01-01",
@@ -2467,7 +2467,7 @@
     "blurb": "The World's Columbian Exposition opened in Chicago in 1893 with a large Bohemian presence.",
     "era": "1877-1900",
     "id": "columbian-exposition-czech",
-    "title": "Chicago World's Fair, 1893",
+    "title": "Chicago World's Fair in Czech papers, 1893",
     "view": {
       "bucket": "month",
       "from": "1893-01-01",
@@ -2481,7 +2481,7 @@
     "blurb": "Antonin Dvorak directed the National Conservatory in New York from 1892 to 1895.",
     "era": "1877-1900",
     "id": "dvorak-america-czech",
-    "title": "Dvorak in America, 1892-95",
+    "title": "Dvorak in America in Czech papers, 1892-95",
     "view": {
       "bucket": "month",
       "from": "1892-09-01",
@@ -2509,7 +2509,7 @@
     "blurb": "Czech communities marked the 500th anniversary of the burning of Jan Hus in 1415.",
     "era": "1900-1929",
     "id": "jan-hus-1915-czech",
-    "title": "Jan Hus anniversary, 1915",
+    "title": "Jan Hus anniversary in Czech papers, 1915",
     "view": {
       "bucket": "week",
       "from": "1915-06-01",
@@ -2523,7 +2523,7 @@
     "blurb": "A German submarine sank the liner Lusitania on 7 May 1915, killing about 1,200 people.",
     "era": "1900-1929",
     "id": "lusitania-czech",
-    "title": "Lusitania sinking, 1915",
+    "title": "Lusitania sinking in Czech papers, 1915",
     "view": {
       "bucket": "week",
       "from": "1915-05-01",
@@ -2538,7 +2538,7 @@
     "era": "1900-1929",
     "id": "czechoslovak-legions-czech",
     "legacyQ": "legie OR legií OR legionáři",
-    "title": "Czechoslovak Legions, 1917-20",
+    "title": "Czechoslovak Legions in Czech papers, 1917-20",
     "view": {
       "bucket": "month",
       "from": "1917-01-01",
@@ -2552,7 +2552,7 @@
     "blurb": "Czechoslovak independence was declared on 28 October 1918 with Masaryk as first president.",
     "era": "1900-1929",
     "id": "czechoslovak-republic-1918-czech",
-    "title": "Czechoslovak Republic, 1918",
+    "title": "Czechoslovak Republic in Czech papers, 1918",
     "view": {
       "bucket": "week",
       "from": "1918-10-01",
@@ -2567,7 +2567,7 @@
     "era": "1900-1929",
     "id": "stefanik-1919-czech",
     "legacyQ": "Štefánik OR Štefánika",
-    "title": "Milan Stefanik, 1919",
+    "title": "Milan Stefanik in Czech papers, 1919",
     "view": {
       "bucket": "week",
       "from": "1919-04-01",
@@ -2596,7 +2596,7 @@
     "blurb": "Britain, France, Italy and Germany agreed in September 1938 to cede the Sudetenland.",
     "era": "1929-1945",
     "id": "munich-agreement-czech",
-    "title": "Munich Agreement, 1938",
+    "title": "Munich Agreement in Czech papers, 1938",
     "view": {
       "bucket": "week",
       "from": "1938-09-15",
@@ -2610,7 +2610,7 @@
     "blurb": "The Nazis razed the Czech village of Lidice in June 1942 after Heydrich's assassination.",
     "era": "1929-1945",
     "id": "lidice-czech",
-    "title": "Lidice destroyed, 1942",
+    "title": "Lidice destroyed in Czech papers, 1942",
     "view": { "bucket": "week", "from": "1942-06-01", "lang": ["cze"], "q": "Lidice OR Lidic", "to": "1942-12-31" }
   },
   {
@@ -2618,7 +2618,7 @@
     "blurb": "Czech resistance fighters attacked Reinhard Heydrich in Prague in May 1942; he died.",
     "era": "1929-1945",
     "id": "heydrich-1942-czech",
-    "title": "Heydrich assassination, 1942",
+    "title": "Heydrich assassination in Czech papers, 1942",
     "view": {
       "bucket": "week",
       "from": "1942-05-01",
@@ -2632,7 +2632,7 @@
     "blurb": "Minnesota Territory was organized in 1849 with St. Paul as its capital.",
     "era": "1828-1860",
     "id": "minnesota-territory-dakota",
-    "title": "Minnesota Territory, 1850-1852",
+    "title": "Minnesota Territory in Dakota-language papers",
     "view": {
       "bucket": "month",
       "from": "1850-01-01",
@@ -2647,7 +2647,7 @@
     "era": "1900-1929",
     "id": "red-cloud-dakota",
     "legacyQ": "\"Red Cloud\"",
-    "title": "Red Cloud",
+    "title": "Red Cloud in Dakota-language papers, 1905-20",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"Red Cloud\" OR \"Red oloud\"", "to": "1920-12-31" }
   },
   {
@@ -2656,7 +2656,7 @@
     "era": "1900-1929",
     "id": "wounded-knee-dakota",
     "legacyQ": "\"Wounded Knee\"",
-    "title": "Wounded Knee in the Oglala Light",
+    "title": "Wounded Knee in Dakota-language papers, 1905-20",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"Wounded Knee\" OR \"wouuded Knee\"", "to": "1920-12-31" }
   },
   {
@@ -2664,7 +2664,7 @@
     "blurb": "Carlisle Indian Industrial School in Pennsylvania ran 1879-1918 and enrolled Lakota.",
     "era": "1900-1929",
     "id": "carlisle-school-dakota",
-    "title": "Carlisle Indian School",
+    "title": "Carlisle school in Dakota-language papers, 1905-20",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "Carlisle", "to": "1920-12-31" }
   },
   {
@@ -2672,7 +2672,7 @@
     "blurb": "The 1918 influenza epidemic reached Indian reservations in autumn 1918.",
     "era": "1900-1929",
     "id": "influenza-1918-dakota",
-    "title": "Influenza at Pine Ridge, 1918",
+    "title": "Influenza in Dakota-language papers, 1918-19",
     "view": {
       "bucket": "month",
       "from": "1918-09-01",
@@ -2686,7 +2686,7 @@
     "blurb": "Reservations backed the Red Cross and Liberty Loans during World War I.",
     "era": "1900-1929",
     "id": "red-cross-wwi-dakota",
-    "title": "Red Cross and war bonds, 1917",
+    "title": "War relief in Dakota-language papers, 1917-19",
     "view": {
       "bucket": "month",
       "from": "1917-04-01",
@@ -2700,7 +2700,7 @@
     "blurb": "The 1887 Dawes Act divided reservation land into individual allotments.",
     "era": "1900-1929",
     "id": "allotment-dakota",
-    "title": "Allotment of Pine Ridge land",
+    "title": "Land allotment in Dakota-language papers, 1905-20",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "allotment", "to": "1920-12-31" }
   },
   {
@@ -2708,7 +2708,7 @@
     "blurb": "The Sun Dance was the main Lakota summer ceremony; federal policy restricted it from 1883.",
     "era": "1900-1929",
     "id": "sun-dance-dakota",
-    "title": "Sun Dance",
+    "title": "Sun Dance in Dakota-language papers, 1905-20",
     "view": { "bucket": "year", "from": "1905-01-01", "lang": ["dak"], "q": "\"sun dance\"", "to": "1920-12-31" }
   },
   {
@@ -2716,7 +2716,7 @@
     "blurb": "Theodore Roosevelt was president 1901-1909; Francis Leupp was commissioner from 1905.",
     "era": "1900-1929",
     "id": "roosevelt-indian-policy-dakota",
-    "title": "Roosevelt administration",
+    "title": "T. Roosevelt in Dakota-language papers, 1905-09",
     "view": { "bucket": "month", "from": "1905-01-01", "lang": ["dak"], "q": "Roosevelt", "to": "1909-03-31" }
   },
   {
@@ -2724,7 +2724,7 @@
     "blurb": "Denmark sold the Danish West Indies, now the US Virgin Islands, to the US in 1917.",
     "era": "1900-1929",
     "id": "danish-west-indies-sale-danish",
-    "title": "Danish West Indies sale, 1916-17",
+    "title": "Danish West Indies sale in Danish papers, 1916-17",
     "view": { "bucket": "month", "from": "1916-01-01", "lang": ["dan"], "q": "Vestindien", "to": "1917-12-31" }
   },
   {
@@ -2732,7 +2732,7 @@
     "blurb": "Danish-born Jacob Riis exposed New York tenements in How the Other Half Lives (1890).",
     "era": "1877-1900",
     "id": "jacob-riis-danish",
-    "title": "Jacob Riis, 1890-1914",
+    "title": "Jacob Riis in Danish papers, 1890-1914",
     "view": { "bucket": "month", "from": "1890-01-01", "lang": ["dan"], "q": "\"Jacob Riis\"", "to": "1914-12-31" }
   },
   {
@@ -2741,7 +2741,7 @@
     "era": "1900-1929",
     "id": "schleswig-reunification-1920-danish",
     "legacyQ": "Genforeningen OR Sønderjylland",
-    "title": "Northern Schleswig, 1920",
+    "title": "Northern Schleswig in Danish papers, 1920",
     "view": {
       "bucket": "week",
       "from": "1920-01-01",
@@ -2755,7 +2755,7 @@
     "blurb": "King Christian IX of Denmark died on 29 January 1906, after a 42-year reign.",
     "era": "1900-1929",
     "id": "christian-ix-death-1906-danish",
-    "title": "Death of Christian IX, 1906",
+    "title": "Death of Christian IX in Danish papers, 1906",
     "view": {
       "bucket": "week",
       "from": "1906-01-01",
@@ -2783,7 +2783,7 @@
     "blurb": "Danish immigrants founded US folk high schools modeled on Grundtvig's Danish schools.",
     "era": "1877-1900",
     "id": "folk-high-schools-danish",
-    "title": "Danish folk high schools",
+    "title": "Folk high schools in Danish papers",
     "view": {
       "bucket": "year",
       "from": "1880-01-01",
@@ -2797,7 +2797,7 @@
     "blurb": "The 8 May 1902 eruption of Mont Pelee on Martinique destroyed the town of Saint-Pierre.",
     "era": "1900-1929",
     "id": "mont-pelee-eruption-danish",
-    "title": "Mont Pelee eruption, 1902",
+    "title": "Mont Pelee eruption in Danish papers, 1902",
     "view": {
       "bucket": "week",
       "from": "1902-05-01",
@@ -2811,7 +2811,7 @@
     "blurb": "Frederick Cook claimed the North Pole in 1908 and reached Copenhagen in September 1909.",
     "era": "1900-1929",
     "id": "cook-north-pole-claim-danish",
-    "title": "Cook's North Pole claim, 1909",
+    "title": "Cook's North Pole claim in Danish papers, 1909",
     "view": { "bucket": "week", "from": "1909-09-01", "lang": ["dan"], "q": "Cook AND Nordpolen", "to": "1909-12-31" }
   },
   {
@@ -2820,7 +2820,7 @@
     "era": "1900-1929",
     "id": "hc-andersen-centennial-danish",
     "legacyQ": "\"H. C. Andersen\"",
-    "title": "Andersen centennial, 1905",
+    "title": "Andersen centennial in Danish papers, 1905",
     "view": { "bucket": "week", "from": "1905-03-01", "lang": ["dan"], "q": "\"H. C. Andersen\" OR \"H. C. anderfen\"", "to": "1905-06-30" }
   },
   {
@@ -2829,7 +2829,7 @@
     "era": "1900-1929",
     "id": "panama-canal-danish",
     "legacyQ": "Panamakanalen",
-    "title": "Panama Canal, 1904-1914",
+    "title": "Panama Canal in Danish papers, 1904-14",
     "view": { "bucket": "month", "from": "1904-01-01", "lang": ["dan"], "q": "Panamakanalen OR panamakaualen", "to": "1914-12-31" }
   },
   {
@@ -2838,7 +2838,7 @@
     "era": "1860-1865",
     "id": "fort-sumter-1861",
     "legacyQ": "Sumter AND (Anderson OR Beauregard OR bombardment)",
-    "title": "Fort Sumter in English papers",
+    "title": "Fort Sumter in English-language papers, 1861",
     "view": {
       "bucket": "week",
       "from": "1861-04-10",
@@ -2853,7 +2853,7 @@
     "era": "1828-1860",
     "id": "dred-scott-decision-1857",
     "legacyQ": "\"Dred Scott\"",
-    "title": "Dred Scott decision, 1857",
+    "title": "Dred Scott decision in English-language papers, 1857",
     "view": { "bucket": "week", "from": "1857-03-01", "lang": ["eng"], "q": "\"Dred Scott\" OR \"drcd Scott\"", "to": "1857-05-31" }
   },
   {
@@ -2861,7 +2861,7 @@
     "blurb": "Lincoln announced emancipation in September 1862 and made it final on 1 January 1863.",
     "era": "1860-1865",
     "id": "emancipation-proclamation-1862",
-    "title": "Emancipation, 1862-1863",
+    "title": "Emancipation in English-language papers, 1862-63",
     "view": {
       "bucket": "week",
       "from": "1862-09-20",
@@ -2876,7 +2876,7 @@
     "era": "1860-1865",
     "id": "lincoln-assassination-1865",
     "legacyQ": "Lincoln AND assassination",
-    "title": "Lincoln assassination, 1865",
+    "title": "Lincoln's death in English-language papers, 1865",
     "view": {
       "bucket": "week",
       "from": "1865-04-15",
@@ -2891,7 +2891,7 @@
     "era": "1865-1877",
     "id": "little-bighorn-1876",
     "legacyQ": "\"Little Bighorn\" OR \"Custer massacre\" OR \"Custer's last\"",
-    "title": "Little Bighorn in English papers",
+    "title": "Little Bighorn in English-language papers, 1876",
     "view": {
       "bucket": "week",
       "from": "1876-06-25",
@@ -2905,7 +2905,7 @@
     "blurb": "Orville and Wilbur Wright flew the first powered airplane at Kitty Hawk, 17 December 1903.",
     "era": "1900-1929",
     "id": "wright-brothers-kitty-hawk-1903",
-    "title": "Wright brothers, 1903",
+    "title": "Wright brothers in English-language papers, 1903",
     "view": {
       "bucket": "week",
       "from": "1903-12-10",
@@ -2920,7 +2920,7 @@
     "era": "1900-1929",
     "id": "lindbergh-paris-flight-1927",
     "legacyQ": "Lindbergh AND (Paris OR Atlantic)",
-    "title": "Lindbergh's Paris flight, 1927",
+    "title": "Lindbergh's flight in English-language papers, 1927",
     "view": {
       "bucket": "week",
       "from": "1927-05-19",
@@ -2934,7 +2934,7 @@
     "blurb": "Germany signed an armistice with the Allies on November 11, 1918, ending the fighting.",
     "era": "1900-1929",
     "id": "armistice-1918",
-    "title": "Armistice with Germany, 1918",
+    "title": "Armistice in English-language papers, 1918",
     "view": {
       "bucket": "week",
       "from": "1918-11-08",
@@ -2949,7 +2949,7 @@
     "era": "1929-1945",
     "id": "hindenburg-disaster-1937",
     "legacyQ": "Hindenburg AND (Lakehurst OR zeppelin OR airship)",
-    "title": "Hindenburg disaster, 1937",
+    "title": "Hindenburg disaster in English-language papers, 1937",
     "view": {
       "bucket": "week",
       "from": "1937-05-06",
@@ -2963,7 +2963,7 @@
     "blurb": "The US bombed Hiroshima on August 6, 1945; Japan surrendered days after Nagasaki.",
     "era": "1945-1963",
     "id": "hiroshima-atomic-bomb-1945",
-    "title": "Hiroshima, 1945",
+    "title": "Hiroshima in English-language papers, 1945",
     "view": {
       "bucket": "week",
       "from": "1945-08-06",
@@ -2977,7 +2977,7 @@
     "blurb": "In 1918 a civil war between Reds and Whites ended in a White victory in Finland.",
     "era": "1900-1929",
     "id": "finnish-civil-war-finnish",
-    "title": "Finnish Civil War, 1918",
+    "title": "Finnish Civil War in Finnish papers, 1918",
     "view": {
       "bucket": "month",
       "from": "1918-01-01",
@@ -2991,7 +2991,7 @@
     "blurb": "The 1952 Summer Olympics were held in Helsinki in July and August.",
     "era": "1945-1963",
     "id": "helsinki-olympics-1952-finnish",
-    "title": "Helsinki Olympic Games, 1952",
+    "title": "Helsinki Olympic Games in Finnish papers, 1952",
     "view": {
       "bucket": "week",
       "from": "1952-06-01",
@@ -3005,7 +3005,7 @@
     "blurb": "The Finnish composer Jean Sibelius died on 20 September 1957.",
     "era": "1945-1963",
     "id": "sibelius-death-1957-finnish",
-    "title": "Death of Jean Sibelius, 1957",
+    "title": "Death of Jean Sibelius in Finnish papers, 1957",
     "view": { "bucket": "week", "from": "1957-09-01", "lang": ["fin"], "q": "Sibelius", "to": "1957-12-31" }
   },
   {
@@ -3013,7 +3013,7 @@
     "blurb": "Urho Kekkonen was elected President of Finland in February 1956.",
     "era": "1945-1963",
     "id": "kekkonen-elected-1956-finnish",
-    "title": "Kekkonen elected president, 1956",
+    "title": "Kekkonen elected in Finnish papers, 1956",
     "view": { "bucket": "week", "from": "1956-01-01", "lang": ["fin"], "q": "Kekkonen", "to": "1956-04-30" }
   },
   {
@@ -3022,7 +3022,7 @@
     "era": "1900-1929",
     "id": "copper-country-strike-1913-finnish",
     "legacyQ": "Calumet AND lakko",
-    "title": "Copper Country strike, 1913-14",
+    "title": "Copper Country strike in Finnish papers, 1913-14",
     "view": { "bucket": "week", "from": "1913-07-01", "lang": ["fin"], "q": "(Calumet OR ealumet) AND lakko", "to": "1914-03-31" }
   },
   {
@@ -3030,7 +3030,7 @@
     "blurb": "Finnish runner Paavo Nurmi won nine Olympic gold medals between 1920 and 1928.",
     "era": "1900-1929",
     "id": "paavo-nurmi-finnish",
-    "title": "Paavo Nurmi, 1920-1932",
+    "title": "Paavo Nurmi in Finnish papers, 1920-32",
     "view": { "bucket": "year", "from": "1920-01-01", "lang": ["fin"], "q": "\"Paavo Nurmi\"", "to": "1932-12-31" }
   },
   {
@@ -3038,7 +3038,7 @@
     "blurb": "The IWW was a radical labor union with many Finnish members, especially on the Iron Range.",
     "era": "1900-1929",
     "id": "iww-finnish",
-    "title": "IWW, 1916-1920",
+    "title": "IWW in Finnish papers, 1916-20",
     "view": {
       "bucket": "month",
       "from": "1916-01-01",
@@ -3053,7 +3053,7 @@
     "era": "1900-1929",
     "id": "prohibition-amendment-finnish",
     "legacyQ": "Kieltolaki",
-    "title": "US Prohibition, 1919-1932",
+    "title": "US Prohibition in Finnish papers, 1919-32",
     "view": { "bucket": "year", "from": "1919-01-01", "lang": ["fin"], "q": "Kieltolaki OR kioltolaki", "to": "1932-12-31" }
   },
   {
@@ -3062,7 +3062,7 @@
     "era": "1860-1865",
     "id": "maximilian-mexico-french",
     "legacyQ": "Maximilien AND Mexique",
-    "title": "Maximilian and Mexico, 1862-1867",
+    "title": "Maximilian in Mexico in French papers, 1862-67",
     "view": {
       "bucket": "month",
       "from": "1862-01-01",
@@ -3077,7 +3077,7 @@
     "era": "1877-1900",
     "id": "dreyfus-affair-french",
     "legacyQ": "Dreyfus",
-    "title": "Dreyfus Affair, 1898",
+    "title": "Dreyfus Affair in French papers, 1898",
     "view": { "bucket": "month", "from": "1898-02-01", "lang": ["fre"], "q": "Dreyfus OR dreyfu", "to": "1898-12-31" }
   },
   {
@@ -3086,7 +3086,7 @@
     "era": "1900-1929",
     "id": "verdun-french",
     "legacyQ": "Verdun",
-    "title": "Battle of Verdun, 1916",
+    "title": "Battle of Verdun in French papers, 1916",
     "view": { "bucket": "month", "from": "1916-02-01", "lang": ["fre"], "q": "Verdun OR vordun", "to": "1916-12-31" }
   },
   {
@@ -3095,7 +3095,7 @@
     "era": "1865-1877",
     "id": "franco-prussian-war-french",
     "legacyQ": "Prussiens OR prussienne OR prussiennes",
-    "title": "Franco-Prussian War, 1870-1871",
+    "title": "Franco-Prussian War in French papers, 1870-71",
     "view": {
       "bucket": "month",
       "from": "1870-07-01",
@@ -3109,7 +3109,7 @@
     "blurb": "President Lincoln was shot on 14 April 1865 and died the next morning.",
     "era": "1860-1865",
     "id": "lincoln-assassination-french",
-    "title": "Lincoln's assassination, 1865",
+    "title": "Lincoln's assassination in French papers, 1865",
     "view": { "bucket": "week", "from": "1865-04-01", "lang": ["fre"], "q": "Lincoln", "to": "1865-05-31" }
   },
   {
@@ -3117,7 +3117,7 @@
     "blurb": "The armistice of 11 November 1918 ended fighting between the Allies and Germany.",
     "era": "1900-1929",
     "id": "armistice-1918-french",
-    "title": "Armistice, 1918, French papers",
+    "title": "Armistice in French papers, 1918",
     "view": {
       "bucket": "week",
       "from": "1918-10-01",
@@ -3132,7 +3132,7 @@
     "era": "1929-1945",
     "id": "petain-1940-french",
     "legacyQ": "Pétain",
-    "title": "Pétain in 1940",
+    "title": "Pétain in French papers, 1940",
     "view": { "bucket": "week", "from": "1940-05-01", "lang": ["fre"], "q": "Pétain OR petaln", "to": "1940-12-31" }
   },
   {
@@ -3141,7 +3141,7 @@
     "era": "1900-1929",
     "id": "franco-americains-french",
     "legacyQ": "Franco-Américains OR franco-américain OR \"Franco-Américain\"",
-    "title": "Franco-Américains, 1900-1940",
+    "title": "Franco-Américains in French papers, 1900-40",
     "view": {
       "bucket": "year",
       "from": "1900-01-01",
@@ -3156,7 +3156,7 @@
     "era": "1860-1865",
     "id": "general-sigel-german",
     "legacyQ": "\"General Sigel\"",
-    "title": "General Sigel, 1861",
+    "title": "General Sigel in German papers, 1861-65",
     "view": { "bucket": "month", "from": "1861-06-01", "lang": ["ger"], "q": "\"General Sigel\" OR \"General sigei\" OR \"geueral Sigel\"", "to": "1865-12-31" }
   },
   {
@@ -3165,7 +3165,7 @@
     "era": "1877-1900",
     "id": "bismarck-german",
     "legacyQ": "Bismarck",
-    "title": "Bismarck, 1862-1890",
+    "title": "Bismarck in German papers, 1862-1898",
     "view": { "bucket": "year", "from": "1862-01-01", "lang": ["ger"], "q": "Bismarck OR bismarek OR biemarck OR bisrnarck", "to": "1898-12-31" }
   },
   {
@@ -3174,7 +3174,7 @@
     "era": "1877-1900",
     "id": "turnverein-german",
     "legacyQ": "Turnverein",
-    "title": "Turnverein societies, 1850",
+    "title": "Turnverein societies in German papers, 1850-1900",
     "view": { "bucket": "year", "from": "1850-01-01", "lang": ["ger"], "q": "Turnverein OR turnvereiu OR turuverein OR tnrnverein", "to": "1900-12-31" }
   },
   {
@@ -3183,7 +3183,7 @@
     "era": "1877-1900",
     "id": "achtundvierziger-german",
     "legacyQ": "Achtundvierziger~ocr",
-    "title": "Forty-Eighters, 1848-49",
+    "title": "Forty-Eighters in German papers, 1848-1900",
     "view": { "bucket": "year", "from": "1848-01-01", "lang": ["ger"], "q": "Achtundvierziger~ocr OR achtuudvierziger OR achtundvicrziger OR achtnndvierziger", "to": "1900-12-31" }
   },
   {
@@ -3206,7 +3206,7 @@
     "blurb": "Prince Jonah Kuhio Kalanianaole was Hawaii's delegate to Congress from 1903 to 1922.",
     "era": "1900-1929",
     "id": "kuhio-delegate-hawaiian",
-    "title": "Prince Kuhio, 1904-1918",
+    "title": "Prince Kuhio in Hawaiian papers, 1904-18",
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kuhio", "to": "1918-12-31" }
   },
   {
@@ -3215,7 +3215,7 @@
     "era": "1900-1929",
     "id": "kalaupapa-leprosy-hawaiian",
     "legacyQ": "Kalaupapa OR lepera",
-    "title": "Kalaupapa settlement, 1904-1922",
+    "title": "Kalaupapa settlement in Hawaiian papers, 1904-22",
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalaupapa OR lepera OR lepern", "to": "1922-12-31" }
   },
   {
@@ -3224,7 +3224,7 @@
     "era": "1900-1929",
     "id": "territory-of-hawaii-hawaiian",
     "legacyQ": "Teritori AND Hawaii",
-    "title": "Territory of Hawaii, 1904-1922",
+    "title": "Territory of Hawaii in Hawaiian papers, 1904-22",
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "(Teritori OR teritorl OR tcritori) AND Hawaii", "to": "1922-12-31" }
   },
   {
@@ -3232,7 +3232,7 @@
     "blurb": "The Kingdom of Hawaii signed treaties with Britain, France, the US and others.",
     "era": "1828-1860",
     "id": "kingdom-treaties-hawaiian",
-    "title": "Hawaiian treaties, 1840s-1860",
+    "title": "Kingdom treaties in Hawaiian papers, 1844-60",
     "view": { "bucket": "month", "from": "1844-01-01", "lang": ["haw"], "q": "kuikahi", "to": "1860-12-31" }
   },
   {
@@ -3240,7 +3240,7 @@
     "blurb": "David Kalakaua reigned as King of Hawaii from 1874 to 1891.",
     "era": "1900-1929",
     "id": "kalakaua-hawaiian",
-    "title": "King Kalakaua, 1904-1921",
+    "title": "King Kalakaua in Hawaiian papers, 1904-21",
     "view": { "bucket": "year", "from": "1904-01-01", "lang": ["haw"], "q": "Kalakaua", "to": "1921-12-31" }
   },
   {
@@ -3248,7 +3248,7 @@
     "blurb": "Rhode Island Israelite served Providence and nearby New England Jewish communities.",
     "era": "1877-1900",
     "id": "providence-community-1895-hebrew",
-    "title": "Providence Jewish community",
+    "title": "Providence Jews in Hebrew papers, 1895",
     "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "פראווידענס", "to": "1895-12-31" }
   },
   {
@@ -3256,7 +3256,7 @@
     "blurb": "American Jewish communities observed Passover and Purim with services, plays and socials.",
     "era": "1877-1900",
     "id": "jewish-holidays-1895-hebrew",
-    "title": "Passover and Purim, 1895",
+    "title": "Passover and Purim in Hebrew papers, 1895",
     "view": { "bucket": "month", "from": "1895-01-01", "lang": ["heb"], "q": "פורים OR פסח", "to": "1895-12-31" }
   },
   {
@@ -3264,7 +3264,7 @@
     "blurb": "Japan attacked the US naval base at Pearl Harbor on 7 December 1941; Croatian coverage.",
     "era": "1929-1945",
     "id": "pearl-harbor-croatian",
-    "title": "Pearl Harbor, 1941-1942",
+    "title": "Pearl Harbor in Croatian papers, 1941-42",
     "view": {
       "bucket": "week",
       "from": "1941-12-01",
@@ -3278,7 +3278,7 @@
     "blurb": "Tito's Partisans fought German and Axis forces in occupied Yugoslavia.",
     "era": "1929-1945",
     "id": "partisans-croatian",
-    "title": "Yugoslav Partisans, 1943-1945",
+    "title": "Yugoslav Partisans in Croatian papers, 1943-45",
     "view": { "bucket": "month", "from": "1943-01-01", "lang": ["hrv"], "q": "partizani", "to": "1945-12-31" }
   },
   {
@@ -3286,7 +3286,7 @@
     "blurb": "Josip Broz Tito led Yugoslavia as president from 1953 to 1980.",
     "era": "1945-1963",
     "id": "tito-croatian",
-    "title": "Tito, 1954-1959",
+    "title": "Tito in Croatian papers, 1954-59",
     "view": { "bucket": "year", "from": "1954-01-01", "lang": ["hrv"], "q": "Tito", "to": "1959-12-31" }
   },
   {
@@ -3294,7 +3294,7 @@
     "blurb": "Egypt nationalized the Suez Canal in July 1956 and Britain, France and Israel attacked.",
     "era": "1945-1963",
     "id": "suez-crisis-croatian",
-    "title": "Suez Crisis, 1956",
+    "title": "Suez Crisis in Croatian papers, 1956",
     "view": {
       "bucket": "week",
       "from": "1956-07-01",
@@ -3308,7 +3308,7 @@
     "blurb": "Sculptor Ivan Meštrović taught at Syracuse and Notre Dame after emigrating to the US.",
     "era": "1945-1963",
     "id": "mestrovic-croatian",
-    "title": "Ivan Meštrović, 1954-1959",
+    "title": "Ivan Meštrović in Croatian papers, 1954-59",
     "view": { "bucket": "year", "from": "1954-01-01", "lang": ["hrv"], "q": "Meštrović", "to": "1959-12-31" }
   },
   {
@@ -3316,7 +3316,7 @@
     "blurb": "The Treaty of Trianon in 1920 stripped Hungary of about two thirds of its territory.",
     "era": "1900-1929",
     "id": "trianon-hungarian",
-    "title": "Treaty of Trianon, 1920",
+    "title": "Treaty of Trianon in Hungarian papers, 1920-23",
     "view": { "bucket": "month", "from": "1920-01-01", "lang": ["hun"], "q": "Trianon OR trianoni", "to": "1923-12-31" }
   },
   {
@@ -3324,7 +3324,7 @@
     "blurb": "Admiral Miklos Horthy became Regent of Hungary in March 1920.",
     "era": "1900-1929",
     "id": "horthy-regent-hungarian",
-    "title": "Regent Horthy, 1920-22",
+    "title": "Regent Horthy in Hungarian papers, 1920-22",
     "view": { "bucket": "month", "from": "1920-01-01", "lang": ["hun"], "q": "Horthy", "to": "1922-12-31" }
   },
   {
@@ -3332,7 +3332,7 @@
     "blurb": "Lord Rothermere's papers campaigned in 1927 to revise the Treaty of Trianon for Hungary.",
     "era": "1900-1929",
     "id": "rothermere-hungarian",
-    "title": "Rothermere's campaign, 1927-28",
+    "title": "Rothermere's campaign in Hungarian papers, 1927-28",
     "view": {
       "bucket": "month",
       "from": "1927-06-01",
@@ -3346,7 +3346,7 @@
     "blurb": "Gyula Gombos was Prime Minister of Hungary from 1932 until his death in 1936.",
     "era": "1929-1945",
     "id": "gombos-hungarian",
-    "title": "Gyula Gombos, 1932-36",
+    "title": "Gyula Gombos in Hungarian papers, 1932-36",
     "view": { "bucket": "month", "from": "1932-01-01", "lang": ["hun"], "q": "Gömbös OR Gömböst", "to": "1936-12-31" }
   },
   {
@@ -3354,7 +3354,7 @@
     "blurb": "Hitler became German Chancellor in January 1933 and made Germany a one-party state.",
     "era": "1929-1945",
     "id": "hitler-1933-hungarian",
-    "title": "Hitler takes power, 1933-34",
+    "title": "Hitler takes power in Hungarian papers, 1933-34",
     "view": { "bucket": "month", "from": "1933-01-01", "lang": ["hun"], "q": "Hitler", "to": "1934-12-31" }
   },
   {
@@ -3362,7 +3362,7 @@
     "blurb": "Budapest hosted the 34th International Eucharistic Congress in May 1938.",
     "era": "1929-1945",
     "id": "eucharistic-congress-hungarian",
-    "title": "Eucharistic Congress, 1938",
+    "title": "Eucharistic Congress in Hungarian papers, 1938",
     "view": {
       "bucket": "week",
       "from": "1938-04-01",
@@ -3376,7 +3376,7 @@
     "blurb": "Eisenhower commanded Allied forces in Europe; Germany surrendered at Reims on 7 May 1945.",
     "era": "1929-1945",
     "id": "eisenhower-1944-45-hungarian",
-    "title": "Eisenhower, 1944-45",
+    "title": "Eisenhower in Hungarian papers, 1944-45",
     "view": {
       "bucket": "month",
       "from": "1944-01-01",
@@ -3390,7 +3390,7 @@
     "blurb": "Harry Truman became US president on 12 April 1945 after Roosevelt's death.",
     "era": "1929-1945",
     "id": "truman-1945-hungarian",
-    "title": "Truman becomes president, 1945",
+    "title": "Truman takes office in Hungarian papers, 1945",
     "view": { "bucket": "week", "from": "1945-04-01", "lang": ["hun"], "q": "Truman OR Trumant", "to": "1945-07-31" }
   },
   {
@@ -3398,7 +3398,7 @@
     "blurb": "The American Hungarian Federation spoke for Hungarian-American opinion on Hungary's fate.",
     "era": "1945-1963",
     "id": "american-hungarian-federation-hungarian",
-    "title": "American Hungarian Federation",
+    "title": "Hungarian Federation in Hungarian papers",
     "view": {
       "bucket": "month",
       "from": "1944-01-01",
@@ -3412,7 +3412,7 @@
     "blurb": "Hungary's communist government arrested Cardinal Mindszenty in December 1948; tried 1949.",
     "era": "1945-1963",
     "id": "mindszenty-hungarian",
-    "title": "Cardinal Mindszenty, 1948-49",
+    "title": "Cardinal Mindszenty in Hungarian papers, 1948-49",
     "view": {
       "bucket": "month",
       "from": "1948-12-01",
@@ -3426,7 +3426,7 @@
     "blurb": "Lajos Kossuth toured the US in 1851-52 seeking support for Hungarian independence.",
     "era": "1945-1963",
     "id": "kossuth-centennial-hungarian",
-    "title": "Kossuth's US tour, 1952",
+    "title": "Kossuth centennial in Hungarian papers, 1952",
     "view": { "bucket": "month", "from": "1952-01-01", "lang": ["hun"], "q": "Kossuth", "to": "1952-12-31" }
   },
   {
@@ -3434,7 +3434,7 @@
     "blurb": "Theodore Roosevelt mediated the Russia-Japan peace signed at Portsmouth in September 1905.",
     "era": "1900-1929",
     "id": "russo-japanese-peace-icelandic",
-    "title": "Russo-Japanese peace, 1905",
+    "title": "Russo-Japanese peace in Icelandic papers, 1905",
     "view": { "bucket": "month", "from": "1905-05-01", "lang": ["ice"], "q": "Roosevelt AND Japan", "to": "1905-10-31" }
   },
   {
@@ -3443,7 +3443,7 @@
     "era": "1900-1929",
     "id": "western-icelanders-icelandic",
     "legacyQ": "Vestur-Íslendingar OR Vestur-Islendingar",
-    "title": "Western Icelanders, 1902-1908",
+    "title": "Western Icelanders in Icelandic papers, 1902-08",
     "view": {
       "bucket": "year",
       "from": "1902-01-01",
@@ -3457,7 +3457,7 @@
     "blurb": "Strikes and uprisings in Russia in 1905 led Tsar Nicholas II to promise a constitution.",
     "era": "1900-1929",
     "id": "russia-unrest-1905-icelandic",
-    "title": "Unrest in Russia, 1905",
+    "title": "Unrest in Russia in Icelandic papers, 1905",
     "view": { "bucket": "month", "from": "1905-01-01", "lang": ["ice"], "q": "Rússlandi", "to": "1905-12-31" }
   },
   {
@@ -3465,7 +3465,7 @@
     "blurb": "The US debated a Panama or Nicaragua route and took over Panama canal rights in 1903-04.",
     "era": "1900-1929",
     "id": "panama-canal-icelandic",
-    "title": "Panama canal debate, 1902-04",
+    "title": "Panama canal debate in Icelandic papers, 1902-04",
     "view": { "bucket": "month", "from": "1902-01-01", "lang": ["ice"], "q": "Panama", "to": "1904-12-31" }
   },
   {
@@ -3474,7 +3474,7 @@
     "era": "1900-1929",
     "id": "italo-turkish-war-italian",
     "legacyQ": "Tripoli",
-    "title": "Italo-Turkish War, 1911-1912",
+    "title": "Italo-Turkish War in Italian papers, 1911-12",
     "view": { "bucket": "month", "from": "1911-09-01", "lang": ["ita"], "q": "Tripoli OR trlpoli", "to": "1912-12-31" }
   },
   {
@@ -3483,7 +3483,7 @@
     "era": "1929-1945",
     "id": "ethiopia-invasion-italian",
     "legacyQ": "Etiopia OR Abissinia",
-    "title": "Invasion of Ethiopia, 1935-36",
+    "title": "Invasion of Ethiopia in Italian papers, 1935-36",
     "view": {
       "bucket": "month",
       "from": "1935-09-01",
@@ -3498,7 +3498,7 @@
     "era": "1900-1929",
     "id": "sacco-vanzetti-italian",
     "legacyQ": "\"Sacco e Vanzetti\" OR \"Sacco-Vanzetti\"",
-    "title": "Sacco and Vanzetti, 1927",
+    "title": "Sacco and Vanzetti in Italian papers, 1927",
     "view": {
       "bucket": "week",
       "from": "1927-04-01",
@@ -3512,7 +3512,7 @@
     "blurb": "The earthquake and tsunami of 28 December 1908 destroyed Messina and Reggio Calabria.",
     "era": "1900-1929",
     "id": "messina-earthquake-italian",
-    "title": "Messina earthquake, 1908",
+    "title": "Messina earthquake in Italian papers, 1908",
     "view": {
       "bucket": "week",
       "from": "1908-12-01",
@@ -3526,7 +3526,7 @@
     "blurb": "Socialist deputy Giacomo Matteotti was killed by fascists in June 1924.",
     "era": "1900-1929",
     "id": "matteotti-italian",
-    "title": "Matteotti murder, 1924",
+    "title": "Matteotti murder in Italian papers, 1924",
     "view": { "bucket": "month", "from": "1924-06-01", "lang": ["ita"], "q": "Matteotti", "to": "1924-12-31" }
   },
   {
@@ -3534,7 +3534,7 @@
     "blurb": "In 1933 Italo Balbo led seaplanes from Italy to Chicago for the Century of Progress fair.",
     "era": "1929-1945",
     "id": "balbo-flight-italian",
-    "title": "Balbo's flight, 1933",
+    "title": "Balbo's flight in Italian papers, 1933",
     "view": { "bucket": "week", "from": "1933-06-01", "lang": ["ita"], "q": "Balbo", "to": "1933-09-30" }
   },
   {
@@ -3542,7 +3542,7 @@
     "blurb": "Marshal Badoglio replaced Mussolini in July 1943 and signed the armistice in September.",
     "era": "1929-1945",
     "id": "badoglio-armistice-italian",
-    "title": "Badoglio and the armistice, 1943",
+    "title": "Badoglio's armistice in Italian papers, 1943",
     "view": { "bucket": "week", "from": "1943-07-01", "lang": ["ita"], "q": "Badoglio", "to": "1943-10-31" }
   },
   {
@@ -3550,7 +3550,7 @@
     "blurb": "In 1921 Italians and Italian Americans marked 600 years since Dante Alighieri's death.",
     "era": "1900-1929",
     "id": "dante-600-italian",
-    "title": "Dante anniversary, 1921",
+    "title": "Dante anniversary in Italian papers, 1921",
     "view": { "bucket": "month", "from": "1921-01-01", "lang": ["ita"], "q": "Dante", "to": "1921-12-31" }
   },
   {
@@ -3558,7 +3558,7 @@
     "blurb": "Italy declared neutrality in August 1914 and entered the First World War in May 1915.",
     "era": "1900-1929",
     "id": "italian-neutrality-italian",
-    "title": "Italian neutrality, 1914-1915",
+    "title": "Italian neutrality in Italian papers, 1914-15",
     "view": {
       "bucket": "month",
       "from": "1914-08-01",
@@ -3572,7 +3572,7 @@
     "blurb": "The US dropped the first atomic bomb on Hiroshima on 6 August 1945.",
     "era": "1929-1945",
     "id": "hiroshima-atomic-bomb-japanese",
-    "title": "Hiroshima, August 1945",
+    "title": "Hiroshima in Japanese papers, 1945",
     "view": { "bucket": "week", "from": "1945-08-01", "lang": ["jpn"], "q": "原子爆弾", "to": "1945-09-30" }
   },
   {
@@ -3580,7 +3580,7 @@
     "blurb": "The Allied Potsdam Declaration of 26 July 1945 set terms for Japan's surrender.",
     "era": "1929-1945",
     "id": "potsdam-declaration-japanese",
-    "title": "Potsdam Declaration, summer 1945",
+    "title": "Potsdam Declaration in Japanese papers, 1945",
     "view": { "bucket": "week", "from": "1945-07-20", "lang": ["jpn"], "q": "ポツダム AND 宣言", "to": "1945-10-31" }
   },
   {
@@ -3588,7 +3588,7 @@
     "blurb": "Executive Order 9066 (February 1942) led to removing about 120,000 Japanese Americans.",
     "era": "1929-1945",
     "id": "evacuation-order-japanese",
-    "title": "Evacuation of Japanese Americans",
+    "title": "Forced removal in Japanese papers, 1942-45",
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "強制立退", "to": "1945-12-31" }
   },
   {
@@ -3596,7 +3596,7 @@
     "blurb": "In January 1943 the War Department opened voluntary enlistment for a Nisei combat team.",
     "era": "1929-1945",
     "id": "nisei-volunteers-1943-japanese",
-    "title": "Nisei volunteers, January 1943",
+    "title": "Nisei volunteers in Japanese papers, 1943",
     "view": { "bucket": "week", "from": "1943-01-01", "lang": ["jpn"], "q": "二世 AND 志願", "to": "1943-06-30" }
   },
   {
@@ -3604,7 +3604,7 @@
     "blurb": "The 442nd, made up of Japanese Americans, fought in Italy and France in 1944-45.",
     "era": "1929-1945",
     "id": "442nd-combat-team-japanese",
-    "title": "442nd Regimental Combat Team",
+    "title": "442nd Regimental Team in Japanese papers, 1943-45",
     "view": { "bucket": "month", "from": "1943-08-01", "lang": ["jpn"], "q": "第四四二", "to": "1945-12-31" }
   },
   {
@@ -3612,7 +3612,7 @@
     "blurb": "Tule Lake in California became the segregation center for those classed as disloyal.",
     "era": "1929-1945",
     "id": "tule-lake-japanese",
-    "title": "Tule Lake center, 1943-1944",
+    "title": "Tule Lake in Japanese papers, 1943-44",
     "view": { "bucket": "month", "from": "1943-10-01", "lang": ["jpn"], "q": "ツールレーキ", "to": "1944-03-31" }
   },
   {
@@ -3620,7 +3620,7 @@
     "blurb": "In January 1944 the Selective Service resumed drafting Japanese Americans, even in camps.",
     "era": "1929-1945",
     "id": "draft-reinstated-japanese",
-    "title": "Draft reinstated for Nisei, 1944",
+    "title": "Nisei draft in Japanese papers, 1944",
     "view": { "bucket": "week", "from": "1944-01-01", "lang": ["jpn"], "q": "徴兵", "to": "1944-06-30" }
   },
   {
@@ -3628,7 +3628,7 @@
     "blurb": "Japan's attack on Pearl Harbor on 7 December 1941 brought the US into World War II.",
     "era": "1929-1945",
     "id": "pearl-harbor-japanese",
-    "title": "Pearl Harbor, camp papers",
+    "title": "Pearl Harbor in Japanese papers, 1942-43",
     "view": { "bucket": "week", "from": "1942-12-01", "lang": ["jpn"], "q": "真珠湾", "to": "1943-02-28" }
   },
   {
@@ -3636,7 +3636,7 @@
     "blurb": "Prime Minister Hideki Tojo resigned in July 1944 after the loss of Saipan.",
     "era": "1929-1945",
     "id": "tojo-resigns-japanese",
-    "title": "Tojo cabinet falls, July 1944",
+    "title": "Fall of Tojo's cabinet in Japanese papers, 1944",
     "view": { "bucket": "week", "from": "1944-07-01", "lang": ["jpn"], "q": "東條 AND 內閣", "to": "1944-08-31" }
   },
   {
@@ -3644,7 +3644,7 @@
     "blurb": "General MacArthur led the Allied occupation of Japan from August 1945.",
     "era": "1945-1963",
     "id": "macarthur-occupation-japanese",
-    "title": "MacArthur and occupation, 1945",
+    "title": "MacArthur's occupation in Japanese papers, 1945",
     "view": { "bucket": "week", "from": "1945-08-15", "lang": ["jpn"], "q": "マッカーサー", "to": "1945-12-31" }
   },
   {
@@ -3652,7 +3652,7 @@
     "blurb": "Manzanar in California's Owens Valley was one of ten War Relocation Authority camps.",
     "era": "1929-1945",
     "id": "manzanar-japanese",
-    "title": "Manzanar camp",
+    "title": "Manzanar camp in Japanese papers, 1942-45",
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "マンザナ", "to": "1945-12-31" }
   },
   {
@@ -3660,7 +3660,7 @@
     "blurb": "Poston in Arizona was a War Relocation Authority camp for about 17,000 Japanese Americans.",
     "era": "1929-1945",
     "id": "poston-japanese",
-    "title": "Poston camp",
+    "title": "Poston camp in Japanese papers, 1942-45",
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "ポストン", "to": "1945-12-31" }
   },
   {
@@ -3668,7 +3668,7 @@
     "blurb": "Granada, also called Amache, in Colorado held about 7,300 Japanese Americans.",
     "era": "1929-1945",
     "id": "granada-amache-japanese",
-    "title": "Granada (Amache) camp",
+    "title": "Granada camp in Japanese papers, 1942-45",
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "グラナダ", "to": "1945-12-31" }
   },
   {
@@ -3676,7 +3676,7 @@
     "blurb": "Kibei were US-born Japanese Americans educated in Japan; many faced loyalty reviews.",
     "era": "1929-1945",
     "id": "kibei-japanese",
-    "title": "Kibei in the camps",
+    "title": "Kibei in Japanese papers, 1942-45",
     "view": { "bucket": "month", "from": "1942-06-01", "lang": ["jpn"], "q": "帰米", "to": "1945-12-31" }
   },
   {
@@ -3685,7 +3685,7 @@
     "era": "1900-1929",
     "id": "outbreak-wwi-lithuanian",
     "legacyQ": "karas OR karą OR karo",
-    "title": "Outbreak of World War I, 1914",
+    "title": "Outbreak of World War I in Lithuanian papers, 1914",
     "view": {
       "bucket": "week",
       "from": "1914-07-25",
@@ -3700,7 +3700,7 @@
     "era": "1900-1929",
     "id": "russian-revolution-lithuanian",
     "legacyQ": "\"Rusijos revoliucija\" OR \"Rusijos revoliuciją\" OR \"Rusijos revoliucijos\"",
-    "title": "Russian Revolution, 1917",
+    "title": "Russian Revolution in Lithuanian papers, 1917",
     "view": {
       "bucket": "week",
       "from": "1917-03-01",
@@ -3714,7 +3714,7 @@
     "blurb": "The Council of Lithuania declared independence on 16 February 1918.",
     "era": "1900-1929",
     "id": "independence-1918-lithuanian",
-    "title": "Lithuanian independence, 1918",
+    "title": "Lithuanian independence in Lithuanian papers, 1918",
     "view": {
       "bucket": "week",
       "from": "1918-02-01",
@@ -3728,7 +3728,7 @@
     "blurb": "General Lucjan Żeligowski's Polish troops seized Vilnius in October 1920.",
     "era": "1900-1929",
     "id": "zeligowski-vilnius-lithuanian",
-    "title": "Vilnius seized, 1920",
+    "title": "Vilnius seized in Lithuanian papers, 1920",
     "view": {
       "bucket": "week",
       "from": "1920-10-01",
@@ -3742,7 +3742,7 @@
     "blurb": "The United States recognized Lithuania, Latvia and Estonia on 28 July 1922.",
     "era": "1900-1929",
     "id": "us-recognition-lithuanian",
-    "title": "US recognizes Lithuania, 1922",
+    "title": "US recognition in Lithuanian papers, 1922",
     "view": {
       "bucket": "week",
       "from": "1922-07-20",
@@ -3756,7 +3756,7 @@
     "blurb": "Soviet forces encircled the German Sixth Army at Stalingrad, which fell in February 1943.",
     "era": "1929-1945",
     "id": "stalingrad-lithuanian",
-    "title": "Battle of Stalingrad, 1943",
+    "title": "Battle of Stalingrad in Lithuanian papers, 1943",
     "view": {
       "bucket": "month",
       "from": "1943-01-01",
@@ -3767,10 +3767,10 @@
   },
   {
     "aggregate": "q=invazija+OR+Normandijoje+OR+Normandija&from=1944-06-01&to=1944-07-31&bucket=week&lang=lit",
-    "blurb": "Allied forces landed in Normandy on 6 June 1944; Lithuanian-American coverage.",
+    "blurb": "Allied forces landed on five beaches in Normandy, France, on 6 June 1944.",
     "era": "1929-1945",
     "id": "normandy-invasion-lithuanian",
-    "title": "Normandy in Lithuanian papers",
+    "title": "Normandy landings in Lithuanian papers, 1944",
     "view": {
       "bucket": "week",
       "from": "1944-06-01",
@@ -3784,7 +3784,7 @@
     "blurb": "Lithuanian Americans petitioned President Roosevelt in 1945 to help restore independence.",
     "era": "1929-1945",
     "id": "roosevelt-petition-lithuanian",
-    "title": "Roosevelt and Lithuania, 1945",
+    "title": "Roosevelt in Lithuanian papers, 1945",
     "view": {
       "bucket": "week",
       "from": "1945-04-10",
@@ -3798,7 +3798,7 @@
     "blurb": "An international tribunal tried leading Nazi officials at Nuremberg from November 1945.",
     "era": "1945-1963",
     "id": "nuremberg-trials-lithuanian",
-    "title": "Nuremberg trials, 1946-1948",
+    "title": "Nuremberg trials in Lithuanian papers, 1946-48",
     "view": {
       "bucket": "month",
       "from": "1946-01-01",
@@ -3812,7 +3812,7 @@
     "blurb": "The 1948 Displaced Persons Act admitted European refugees, many Lithuanians, to the US.",
     "era": "1945-1963",
     "id": "displaced-persons-lithuanian",
-    "title": "Displaced persons, 1948-1949",
+    "title": "Displaced persons in Lithuanian papers, 1948-49",
     "view": {
       "bucket": "month",
       "from": "1948-06-01",
@@ -3826,7 +3826,7 @@
     "blurb": "North Korea invaded South Korea on 25 June 1950 and US forces intervened; Lithuanian view.",
     "era": "1945-1963",
     "id": "korean-war-lithuanian",
-    "title": "Korean War in Lithuanian papers",
+    "title": "Korean War in Lithuanian papers, 1950",
     "view": {
       "bucket": "week",
       "from": "1950-06-20",
@@ -3840,7 +3840,7 @@
     "blurb": "The 1950 Navajo-Hopi Rehabilitation Act funded a ten-year development program.",
     "era": "1945-1963",
     "id": "navajo-hopi-act-navajo",
-    "title": "Navajo-Hopi Act, 1950",
+    "title": "Navajo-Hopi Act in Navajo papers, 1950",
     "view": {
       "bucket": "month",
       "from": "1950-01-01",
@@ -3855,7 +3855,7 @@
     "era": "1945-1963",
     "id": "long-walk-navajo",
     "legacyQ": "\"Long Walk\" OR Bosque",
-    "title": "Long Walk, Bosque Redondo",
+    "title": "The Long Walk in Navajo papers, 1953",
     "view": {
       "bucket": "month",
       "from": "1953-01-01",
@@ -3869,7 +3869,7 @@
     "blurb": "Uranium mining on the Navajo Nation began in the 1940s and left lasting contamination.",
     "era": "1945-1963",
     "id": "uranium-navajo",
-    "title": "Uranium on Navajo land",
+    "title": "Uranium in Navajo papers, 1947-57",
     "view": { "bucket": "year", "from": "1947-01-01", "lang": ["nav"], "q": "uranium", "to": "1957-12-31" }
   },
   {
@@ -3877,7 +3877,7 @@
     "blurb": "Tuberculosis was a leading cause of illness among Navajos in the 1940s and 1950s.",
     "era": "1945-1963",
     "id": "tuberculosis-navajo",
-    "title": "Navajo tuberculosis and polio",
+    "title": "TB and polio in Navajo papers, 1947-57",
     "view": {
       "bucket": "year",
       "from": "1947-01-01",
@@ -3891,7 +3891,7 @@
     "blurb": "The Korean War ran from June 1950 to July 1953 and included many Native American soldiers.",
     "era": "1945-1963",
     "id": "korean-war-navajo",
-    "title": "Korean War, 1950-1953",
+    "title": "Korean War in Navajo papers, 1950-53",
     "view": {
       "bucket": "month",
       "from": "1950-06-01",
@@ -3905,7 +3905,7 @@
     "blurb": "The Navajo Tribal Council, formed in 1923, is the governing body of the Navajo Nation.",
     "era": "1945-1963",
     "id": "tribal-council-navajo",
-    "title": "Navajo Tribal Council",
+    "title": "Navajo Tribal Council in Navajo papers, 1943-57",
     "view": { "bucket": "year", "from": "1943-01-01", "lang": ["nav"], "q": "\"Tribal Council\"", "to": "1957-12-31" }
   },
   {
@@ -3913,7 +3913,7 @@
     "blurb": "After World War II veterans could use GI Bill education and other benefits.",
     "era": "1945-1963",
     "id": "veterans-navajo",
-    "title": "Navajo veterans, 1946-1948",
+    "title": "Navajo veterans in Navajo papers, 1946-48",
     "view": { "bucket": "month", "from": "1946-01-01", "lang": ["nav"], "q": "veterans", "to": "1948-12-31" }
   },
   {
@@ -3922,7 +3922,7 @@
     "era": "1945-1963",
     "id": "window-rock-navajo",
     "legacyQ": "\"Window Rock\"",
-    "title": "Window Rock, Arizona",
+    "title": "Window Rock in Navajo papers, 1943-57",
     "view": { "bucket": "year", "from": "1943-01-01", "lang": ["nav"], "q": "\"Window Rock\" OR \"Window reck\"", "to": "1957-12-31" }
   },
   {
@@ -3931,7 +3931,7 @@
     "era": "1900-1929",
     "id": "norway-union-dissolution-1905-norwegian",
     "legacyQ": "Folkeafstemningen OR Karlstad",
-    "title": "Norway leaves the union, 1905",
+    "title": "Norway leaves the union in Norwegian papers, 1905",
     "view": {
       "bucket": "week",
       "from": "1905-06-01",
@@ -3945,7 +3945,7 @@
     "blurb": "Roald Amundsen's expedition reached the South Pole on 14 December 1911, ahead of Scott.",
     "era": "1900-1929",
     "id": "amundsen-south-pole-norwegian",
-    "title": "Amundsen at the South Pole",
+    "title": "Amundsen at the Pole in Norwegian papers",
     "view": { "bucket": "week", "from": "1911-12-01", "lang": ["nor"], "q": "Sydpolen", "to": "1912-06-30" }
   },
   {
@@ -3954,7 +3954,7 @@
     "era": "1900-1929",
     "id": "titanic-norwegian",
     "legacyQ": "Titanic AND (dampskib* OR isfjell* OR forlis*)",
-    "title": "Titanic in Norwegian papers",
+    "title": "Titanic in Norwegian papers, 1912",
     "view": {
       "bucket": "week",
       "from": "1912-04-01",
@@ -3969,7 +3969,7 @@
     "era": "1900-1929",
     "id": "syttende-mai-norwegian",
     "legacyQ": "\"Syttende Mai\"",
-    "title": "Syttende Mai, 1890-1920",
+    "title": "Syttende Mai in Norwegian papers, 1890-1920",
     "view": { "bucket": "year", "from": "1890-01-01", "lang": ["nor"], "q": "\"Syttende Mai\" OR \"eyttende Mai\" OR \"yttende Mai\"", "to": "1920-12-31" }
   },
   {
@@ -3977,7 +3977,7 @@
     "blurb": "A runic stone found near Kensington, Minnesota in 1898 was claimed to record a 1362 trip.",
     "era": "1877-1900",
     "id": "kensington-runestone-norwegian",
-    "title": "Kensington Runestone, 1898-99",
+    "title": "Kensington Runestone in Norwegian papers, 1898-99",
     "view": {
       "bucket": "week",
       "from": "1898-10-01",
@@ -3991,7 +3991,7 @@
     "blurb": "The Norwegian playwright Henrik Ibsen died in Kristiania on 23 May 1906.",
     "era": "1900-1929",
     "id": "ibsen-death-1906-norwegian",
-    "title": "Death of Henrik Ibsen, 1906",
+    "title": "Death of Henrik Ibsen in Norwegian papers, 1906",
     "view": { "bucket": "week", "from": "1906-05-20", "lang": ["nor"], "q": "Ibsen", "to": "1906-07-31" }
   },
   {
@@ -3999,7 +3999,7 @@
     "blurb": "The writer and Nobel laureate Bjornstjerne Bjornson died in Paris on 26 April 1910.",
     "era": "1900-1929",
     "id": "bjornson-death-1910-norwegian",
-    "title": "Bjornson's death, 1910",
+    "title": "Bjornson's death in Norwegian papers, 1910",
     "view": { "bucket": "week", "from": "1910-04-01", "lang": ["nor"], "q": "Bjørnson", "to": "1910-07-31" }
   },
   {
@@ -4008,7 +4008,7 @@
     "era": "1877-1900",
     "id": "knute-nelson-senate-1895-norwegian",
     "legacyQ": "\"Knute Nelson\" OR \"Knud Nelson\"",
-    "title": "Knute Nelson in the Senate, 1895",
+    "title": "Knute Nelson in Norwegian papers, 1895",
     "view": {
       "bucket": "week",
       "from": "1895-01-01",
@@ -4023,7 +4023,7 @@
     "era": "1900-1929",
     "id": "norway-centennial-1914-norwegian",
     "legacyQ": "Hundredaarsfesten OR Grundlovsjubilæet",
-    "title": "Constitution centennial, 1914",
+    "title": "Constitution centennial in Norwegian papers, 1914",
     "view": {
       "bucket": "week",
       "from": "1914-04-01",
@@ -4038,7 +4038,7 @@
     "era": "1900-1929",
     "id": "san-francisco-earthquake-norwegian",
     "legacyQ": "\"San Francisco\" OR Jordskjælv",
-    "title": "San Francisco quake, Norwegian",
+    "title": "San Francisco quake in Norwegian papers",
     "view": {
       "bucket": "week",
       "from": "1906-04-15",
@@ -4053,7 +4053,7 @@
     "era": "1900-1929",
     "id": "paderewski-polish",
     "legacyQ": "Paderewski",
-    "title": "Paderewski, 1917-1919",
+    "title": "Paderewski in Polish papers, 1917-19",
     "view": { "bucket": "month", "from": "1917-01-01", "lang": ["pol"], "q": "Paderewski OR paderowski", "to": "1919-12-31" }
   },
   {
@@ -4061,7 +4061,7 @@
     "blurb": "Józef Piłsudski led the legions, was jailed in 1917, and became Chief of State in 1918.",
     "era": "1900-1929",
     "id": "pilsudski-polish",
-    "title": "Piłsudski, 1918-1921",
+    "title": "Piłsudski in Polish papers, 1918-21",
     "view": { "bucket": "month", "from": "1918-01-01", "lang": ["pol"], "q": "Piłsudski", "to": "1921-12-31" }
   },
   {
@@ -4070,7 +4070,7 @@
     "era": "1877-1900",
     "id": "lattimer-massacre-polish",
     "legacyQ": "Lattimer",
-    "title": "Lattimer Massacre, 1897",
+    "title": "Lattimer Massacre in Polish papers, 1897",
     "view": { "bucket": "week", "from": "1897-08-01", "lang": ["pol"], "q": "Lattimer OR lattimcr", "to": "1898-03-31" }
   },
   {
@@ -4078,7 +4078,7 @@
     "blurb": "In 1910 Poles worldwide marked 500 years since the 1410 victory at Grunwald.",
     "era": "1900-1929",
     "id": "grunwald-500-polish",
-    "title": "Grunwald 500th anniversary, 1910",
+    "title": "Grunwald anniversary in Polish papers, 1910",
     "view": { "bucket": "week", "from": "1910-05-01", "lang": ["pol"], "q": "Grunwald", "to": "1910-09-30" }
   },
   {
@@ -4086,7 +4086,7 @@
     "blurb": "Haller's army, formed in France partly of American Poles, fought in Poland in 1919.",
     "era": "1900-1929",
     "id": "haller-army-polish",
-    "title": "Haller's Army, 1918-1919",
+    "title": "Haller's Army in Polish papers, 1918-19",
     "view": {
       "bucket": "month",
       "from": "1918-10-01",
@@ -4101,7 +4101,7 @@
     "era": "1900-1929",
     "id": "upper-silesia-plebiscite-polish",
     "legacyQ": "plebiscyt AND Śląsk*",
-    "title": "Upper Silesia plebiscite, 1921",
+    "title": "Upper Silesia plebiscite in Polish papers, 1921",
     "view": { "bucket": "week", "from": "1921-01-01", "lang": ["pol"], "q": "(plebiscyt OR piebiscyt OR plebiacyt OR plobiscyt) AND Śląsk*", "to": "1921-06-30" }
   },
   {
@@ -4109,7 +4109,7 @@
     "blurb": "The 1919 Treaty of Versailles ended the war with Germany and gave Poland Baltic access.",
     "era": "1900-1929",
     "id": "versailles-treaty-polish",
-    "title": "Versailles peace treaty, 1919",
+    "title": "Versailles treaty in Polish papers, 1919",
     "view": {
       "bucket": "week",
       "from": "1919-04-01",
@@ -4124,7 +4124,7 @@
     "era": "1877-1900",
     "id": "polish-national-alliance-polish",
     "legacyQ": "\"Związek Narodowy Polski\"",
-    "title": "Polish National Alliance",
+    "title": "Polish National Alliance in Polish papers",
     "view": {
       "bucket": "month",
       "from": "1880-01-01",
@@ -4139,7 +4139,7 @@
     "era": "1900-1929",
     "id": "polish-soviet-war-polish",
     "legacyQ": "bolszewicy AND (Warszawa OR Warszawy)",
-    "title": "Polish-Soviet War, 1920",
+    "title": "Polish-Soviet War in Polish papers, 1920",
     "view": {
       "bucket": "week",
       "from": "1920-05-01",
@@ -4153,7 +4153,7 @@
     "blurb": "Bessarabia joined Romania in 1918; the Paris powers recognized the union in October 1920.",
     "era": "1900-1929",
     "id": "bessarabia-romanian",
-    "title": "Bessarabia and Romania, 1920",
+    "title": "Bessarabia in Romanian papers, 1920",
     "view": { "bucket": "month", "from": "1920-04-01", "lang": ["rum"], "q": "Basarabia", "to": "1920-12-31" }
   },
   {
@@ -4161,7 +4161,7 @@
     "blurb": "Ferdinand I and Marie of Romania were crowned at Alba Iulia on 15 October 1922.",
     "era": "1900-1929",
     "id": "coronation-alba-iulia-romanian",
-    "title": "Coronation of Ferdinand, 1922",
+    "title": "Ferdinand's coronation in Romanian papers, 1922",
     "view": {
       "bucket": "week",
       "from": "1922-09-01",
@@ -4176,7 +4176,7 @@
     "era": "1929-1945",
     "id": "antonescu-romanian",
     "legacyQ": "Antonescu",
-    "title": "Ion Antonescu, 1942-1944",
+    "title": "Ion Antonescu in Romanian papers, 1942-44",
     "view": { "bucket": "year", "from": "1942-01-01", "lang": ["rum"], "q": "Antonescu OR antoncscu OR antoneacu", "to": "1944-12-31" }
   },
   {
@@ -4184,7 +4184,7 @@
     "blurb": "Japan attacked Pearl Harbor on 7 December 1941; Romania declared war on the US.",
     "era": "1929-1945",
     "id": "pearl-harbor-romanian",
-    "title": "Pearl Harbor remembered, 1942",
+    "title": "Pearl Harbor remembered in Romanian papers, 1942",
     "view": {
       "bucket": "month",
       "from": "1942-01-01",
@@ -4198,7 +4198,7 @@
     "blurb": "North Korea invaded South Korea on 25 June 1950 and US forces intervened.",
     "era": "1945-1963",
     "id": "korean-war-romanian",
-    "title": "Korean War in Romanian papers",
+    "title": "Korean War in Romanian papers, 1950",
     "view": { "bucket": "month", "from": "1950-06-20", "lang": ["rum"], "q": "Coreea", "to": "1950-12-31" }
   },
   {
@@ -4206,15 +4206,15 @@
     "blurb": "Dwight Eisenhower won the November 1952 US presidential election.",
     "era": "1945-1963",
     "id": "eisenhower-election-romanian",
-    "title": "Eisenhower elected, 1952",
+    "title": "Eisenhower elected in Romanian papers, 1952",
     "view": { "bucket": "week", "from": "1952-09-01", "lang": ["rum"], "q": "Eisenhower", "to": "1952-11-30" }
   },
   {
     "aggregate": "q=Ungaria+OR+Budapesta&from=1956-10-15&to=1957-01-31&bucket=week&lang=rum",
-    "blurb": "Soviet forces crushed the Hungarian uprising in November 1956; Romanian-American coverage.",
+    "blurb": "Soviet forces crushed the Hungarian uprising in November 1956.",
     "era": "1945-1963",
     "id": "hungarian-revolution-romanian",
-    "title": "Hungarian uprising, Romanian",
+    "title": "Hungarian uprising in Romanian papers, 1956",
     "view": { "bucket": "week", "from": "1956-10-15", "lang": ["rum"], "q": "Ungaria OR Budapesta", "to": "1957-01-31" }
   },
   {
@@ -4222,7 +4222,7 @@
     "blurb": "The US and USSR confronted each other over Soviet missiles in Cuba in October 1962.",
     "era": "1945-1963",
     "id": "cuban-missile-crisis-romanian",
-    "title": "Cuban Missile Crisis, 1962",
+    "title": "Cuban Missile Crisis in Romanian papers, 1962",
     "view": { "bucket": "week", "from": "1962-10-15", "lang": ["rum"], "q": "Cuba", "to": "1962-11-15" }
   },
   {
@@ -4230,7 +4230,7 @@
     "blurb": "President John F. Kennedy was assassinated in Dallas on 22 November 1963.",
     "era": "1945-1963",
     "id": "kennedy-assassination-romanian",
-    "title": "Kennedy assassinated, 1963",
+    "title": "Kennedy assassinated in Romanian papers, 1963",
     "view": { "bucket": "week", "from": "1963-11-15", "lang": ["rum"], "q": "Kennedy", "to": "1963-12-31" }
   },
   {
@@ -4238,7 +4238,7 @@
     "blurb": "Charles Lindbergh flew solo from New York to Paris on 20-21 May 1927.",
     "era": "1900-1929",
     "id": "lindbergh-russian",
-    "title": "Lindbergh's flight, 1927",
+    "title": "Lindbergh's flight in Russian papers, 1927",
     "view": { "bucket": "week", "from": "1927-05-15", "lang": ["rus"], "q": "Линдберг", "to": "1927-06-30" }
   },
   {
@@ -4246,7 +4246,7 @@
     "blurb": "The Games of the X Olympiad opened in Los Angeles on 30 July 1932.",
     "era": "1929-1945",
     "id": "la-olympics-russian",
-    "title": "Los Angeles Olympics, 1932",
+    "title": "Los Angeles Olympics in Russian papers, 1932",
     "view": {
       "bucket": "week",
       "from": "1932-07-15",
@@ -4260,7 +4260,7 @@
     "blurb": "Franklin Roosevelt won the November 1932 presidential election.",
     "era": "1929-1945",
     "id": "roosevelt-election-russian",
-    "title": "Roosevelt elected, 1932",
+    "title": "Roosevelt elected in Russian papers, 1932",
     "view": { "bucket": "month", "from": "1932-06-01", "lang": ["rus"], "q": "Рузвельт", "to": "1932-11-15" }
   },
   {
@@ -4268,7 +4268,7 @@
     "blurb": "The first Soviet Five-Year Plan began in 1928 to industrialize the USSR.",
     "era": "1929-1945",
     "id": "five-year-plan-russian",
-    "title": "Soviet Five-Year Plan, 1930-1931",
+    "title": "Soviet Five-Year Plan in Russian papers, 1930-31",
     "view": {
       "bucket": "month",
       "from": "1930-09-01",
@@ -4282,7 +4282,7 @@
     "blurb": "Adolf Hitler was appointed German chancellor on 30 January 1933.",
     "era": "1929-1945",
     "id": "hitler-chancellor-russian",
-    "title": "Hitler becomes chancellor, 1933",
+    "title": "Hitler as chancellor in Russian papers, 1933",
     "view": { "bucket": "week", "from": "1933-01-20", "lang": ["rus"], "q": "Гитлер", "to": "1933-04-30" }
   },
   {
@@ -4290,7 +4290,7 @@
     "blurb": "The United States established diplomatic relations with the USSR in November 1933.",
     "era": "1929-1945",
     "id": "us-recognizes-ussr-russian",
-    "title": "US recognizes the USSR, 1933",
+    "title": "US recognition of USSR in Russian papers, 1933",
     "view": {
       "bucket": "week",
       "from": "1933-11-01",
@@ -4304,7 +4304,7 @@
     "blurb": "The steamer Chelyuskin was crushed by Arctic ice in February 1934; its crew was flown out.",
     "era": "1929-1945",
     "id": "chelyuskin-russian",
-    "title": "Chelyuskin expedition, 1934",
+    "title": "Chelyuskin expedition in Russian papers, 1934",
     "view": {
       "bucket": "week",
       "from": "1934-02-01",
@@ -4318,7 +4318,7 @@
     "blurb": "Leningrad party chief Sergei Kirov was shot on 1 December 1934.",
     "era": "1929-1945",
     "id": "kirov-murder-russian",
-    "title": "Kirov assassinated, 1934",
+    "title": "Kirov murder in Russian papers, 1934",
     "view": { "bucket": "week", "from": "1934-11-25", "lang": ["rus"], "q": "Киров", "to": "1934-12-31" }
   },
   {
@@ -4326,7 +4326,7 @@
     "blurb": "The Spanish Civil War began in July 1936 and ran to April 1939.",
     "era": "1929-1945",
     "id": "spanish-civil-war-russian",
-    "title": "Spanish Civil War, 1937",
+    "title": "Spanish Civil War in Russian papers, 1937",
     "view": {
       "bucket": "month",
       "from": "1937-01-01",
@@ -4340,7 +4340,7 @@
     "blurb": "Soviet show trials in 1936-38 accused Leon Trotsky of directing a conspiracy.",
     "era": "1929-1945",
     "id": "moscow-trials-trotsky-russian",
-    "title": "Moscow trials, 1937-1938",
+    "title": "Moscow trials in Russian papers, 1937-38",
     "view": { "bucket": "month", "from": "1937-01-01", "lang": ["rus"], "q": "Троцкий", "to": "1938-03-31" }
   },
   {
@@ -4348,7 +4348,7 @@
     "blurb": "Germany demanded the Sudetenland from Czechoslovakia in the summer of 1938.",
     "era": "1929-1945",
     "id": "sudetenland-russian",
-    "title": "Sudeten crisis, 1938",
+    "title": "Sudeten crisis in Russian papers, 1938",
     "view": {
       "bucket": "week",
       "from": "1938-08-15",
@@ -4362,7 +4362,7 @@
     "blurb": "Andrej Hlinka led the Slovak People's Party, which demanded autonomy in Czechoslovakia.",
     "era": "1900-1929",
     "id": "hlinka-slovak-autonomy-slovak",
-    "title": "Hlinka and autonomy, 1920-24",
+    "title": "Andrej Hlinka in Slovak papers, 1920-24",
     "view": {
       "bucket": "month",
       "from": "1920-01-01",
@@ -4376,7 +4376,7 @@
     "blurb": "Tomas Masaryk was Czechoslovakia's first president from 1918 to 1935.",
     "era": "1900-1929",
     "id": "masaryk-slovak",
-    "title": "Masaryk as president, 1920-36",
+    "title": "President Masaryk in Slovak papers, 1920-36",
     "view": {
       "bucket": "month",
       "from": "1920-01-01",
@@ -4390,7 +4390,7 @@
     "blurb": "Slovak-born General Milan Stefanik, killed in 1919, was honoured by Slovak Americans.",
     "era": "1900-1929",
     "id": "stefanik-slovak",
-    "title": "Stefanik remembered, 1920-36",
+    "title": "Stefanik remembered in Slovak papers, 1920-36",
     "view": {
       "bucket": "month",
       "from": "1920-01-01",
@@ -4404,7 +4404,7 @@
     "blurb": "About 350,000 steelworkers struck in 1919; Youngstown was a major steel centre.",
     "era": "1900-1929",
     "id": "steel-strike-slovak",
-    "title": "Steel strike, 1919-20",
+    "title": "Steel strike in Slovak papers, 1919-20",
     "view": {
       "bucket": "week",
       "from": "1919-09-01",
@@ -4418,7 +4418,7 @@
     "blurb": "Warren Harding was US president from March 1921 until his death in August 1923.",
     "era": "1900-1929",
     "id": "harding-slovak",
-    "title": "Harding presidency, 1921-23",
+    "title": "President Harding in Slovak papers, 1921-23",
     "view": { "bucket": "month", "from": "1921-01-01", "lang": ["slo"], "q": "Harding OR Hardinga", "to": "1923-12-31" }
   },
   {
@@ -4440,7 +4440,7 @@
     "blurb": "Calvin Coolidge became president on Harding's death in 1923 and served until 1929.",
     "era": "1900-1929",
     "id": "coolidge-slovak",
-    "title": "Coolidge presidency, 1923-29",
+    "title": "President Coolidge in Slovak papers, 1923-29",
     "view": {
       "bucket": "month",
       "from": "1923-01-01",
@@ -4451,7 +4451,7 @@
   },
   {
     "aggregate": "q=prohib%C3%ADcia+OR+prohib%C3%ADciu+OR+prohibicia+OR+prohibieia&from=1920-01-01&to=1933-12-31&bucket=month&lang=slo",
-    "blurb": "The Eighteenth Amendment banned alcohol from 1920 until repeal in 1933; Slovak coverage.",
+    "blurb": "The Eighteenth Amendment banned alcohol from 1920 until repeal in 1933.",
     "era": "1900-1929",
     "id": "prohibition-slovak",
     "legacyQ": "prohibícia OR prohibíciu OR prohibicia",
@@ -4470,7 +4470,7 @@
     "era": "1900-1929",
     "id": "mussolini-slovak",
     "legacyQ": "Mussolini OR Mussoliniho",
-    "title": "Mussolini, 1922-36",
+    "title": "Mussolini in Slovak papers, 1922-36",
     "view": {
       "bucket": "month",
       "from": "1922-01-01",
@@ -4484,7 +4484,7 @@
     "blurb": "Herbert Hoover was US president 1929-1933 as the Great Depression began.",
     "era": "1900-1929",
     "id": "hoover-slovak",
-    "title": "Hoover and the Depression",
+    "title": "President Hoover in Slovak papers, 1928-33",
     "view": { "bucket": "month", "from": "1928-01-01", "lang": ["slo"], "q": "Hoover OR Hoovera", "to": "1933-12-31" }
   },
   {
@@ -4492,7 +4492,7 @@
     "blurb": "Franklin Roosevelt won the 1932 presidential election and took office in March 1933.",
     "era": "1929-1945",
     "id": "roosevelt-election-slovak",
-    "title": "Roosevelt elected, 1932-33",
+    "title": "Roosevelt elected in Slovak papers, 1932-33",
     "view": {
       "bucket": "week",
       "from": "1932-10-01",
@@ -4506,7 +4506,7 @@
     "blurb": "The Nazi Party won large Reichstag gains in 1930 and Hitler became chancellor in 1933.",
     "era": "1929-1945",
     "id": "hitler-slovak",
-    "title": "Hitler's rise, 1930-36",
+    "title": "Hitler's rise in Slovak papers, 1930-36",
     "view": { "bucket": "month", "from": "1930-01-01", "lang": ["slo"], "q": "Hitler OR Hitlera", "to": "1936-12-31" }
   },
   {
@@ -4515,7 +4515,7 @@
     "era": "1900-1929",
     "id": "calumet-strike-slovenian",
     "legacyQ": "Calumet OR Calumetu",
-    "title": "Calumet copper strike, 1913-14",
+    "title": "Calumet copper strike in Slovenian papers, 1913-14",
     "view": { "bucket": "month", "from": "1913-07-15", "lang": ["slv"], "q": "Calumet OR calumot OR Calumetu OR calumctu", "to": "1914-05-01" }
   },
   {
@@ -4524,7 +4524,7 @@
     "era": "1900-1929",
     "id": "colorado-coal-strike-slovenian",
     "legacyQ": "Ludlow OR Colorado",
-    "title": "Colorado coal strike, 1913-1914",
+    "title": "Colorado coal strike in Slovenian papers, 1913-14",
     "view": { "bucket": "month", "from": "1913-09-01", "lang": ["slv"], "q": "Ludlow OR lndlow OR Colorado OR colorade", "to": "1914-06-30" }
   },
   {
@@ -4532,7 +4532,7 @@
     "blurb": "Archduke Franz Ferdinand was assassinated in Sarajevo on 28 June 1914.",
     "era": "1900-1929",
     "id": "sarajevo-1914-slovenian",
-    "title": "Sarajevo in Slovenian papers",
+    "title": "Sarajevo in Slovenian papers, 1914",
     "view": { "bucket": "week", "from": "1914-06-20", "lang": ["slv"], "q": "Sarajevo", "to": "1914-08-31" }
   },
   {
@@ -4540,7 +4540,7 @@
     "blurb": "Serb and South Slav leaders agreed on a common state in the July 1917 Corfu Declaration.",
     "era": "1900-1929",
     "id": "corfu-declaration-slovenian",
-    "title": "Corfu Declaration, 1917",
+    "title": "Corfu Declaration in Slovenian papers, 1917",
     "view": { "bucket": "week", "from": "1917-05-01", "lang": ["slv"], "q": "Krfska OR Krf", "to": "1917-08-31" }
   },
   {
@@ -4549,7 +4549,7 @@
     "era": "1900-1929",
     "id": "spanish-influenza-slovenian",
     "legacyQ": "influenca",
-    "title": "Spanish influenza, 1918",
+    "title": "Spanish influenza in Slovenian papers, 1918",
     "view": { "bucket": "week", "from": "1918-09-01", "lang": ["slv"], "q": "influenca OR influenea", "to": "1918-12-31" }
   },
   {
@@ -4557,7 +4557,7 @@
     "blurb": "President Franklin Roosevelt died on 12 April 1945, weeks before the war in Europe ended.",
     "era": "1929-1945",
     "id": "roosevelt-1945-slovenian",
-    "title": "Roosevelt, April 1945",
+    "title": "Roosevelt in Slovenian papers, 1945",
     "view": {
       "bucket": "week",
       "from": "1945-04-12",
@@ -4571,7 +4571,7 @@
     "blurb": "The United States dropped an atomic bomb on Hiroshima on 6 August 1945.",
     "era": "1929-1945",
     "id": "hiroshima-slovenian",
-    "title": "Atomic bomb, August 1945",
+    "title": "Atomic bomb in Slovenian papers, 1945",
     "view": {
       "bucket": "week",
       "from": "1945-08-01",
@@ -4585,7 +4585,7 @@
     "blurb": "The US and Spain fought in 1898; Spain lost Cuba, Puerto Rico, Guam and the Philippines.",
     "era": "1877-1900",
     "id": "guerra-con-espana-1898",
-    "title": "Spanish-American War, 1898",
+    "title": "Spanish-American War in Spanish papers, 1898-99",
     "view": {
       "bucket": "month",
       "from": "1898-01-01",
@@ -4599,7 +4599,7 @@
     "blurb": "Cuban independence leader José Martí was killed in May 1895 in the war against Spain.",
     "era": "1877-1900",
     "id": "jose-marti-spanish",
-    "title": "José Martí, 1895-98",
+    "title": "José Martí in Spanish papers, 1895-98",
     "view": { "bucket": "month", "from": "1895-01-01", "lang": ["spa"], "q": "\"José Martí\"", "to": "1898-12-31" }
   },
   {
@@ -4608,7 +4608,7 @@
     "era": "1900-1929",
     "id": "canal-de-panama-spanish",
     "legacyQ": "\"Canal de Panamá\"",
-    "title": "Canal de Panamá",
+    "title": "Canal de Panamá in Spanish papers",
     "view": { "bucket": "month", "from": "1903-01-01", "lang": ["spa"], "q": "\"Canal de Panamá\" OR \"caual de Panamá\"", "to": "1914-12-31" }
   },
   {
@@ -4617,7 +4617,7 @@
     "era": "1900-1929",
     "id": "porfirio-diaz-1910-spanish",
     "legacyQ": "\"Porfirio Díaz\"",
-    "title": "Porfirio Díaz, 1910-11",
+    "title": "Porfirio Díaz in Spanish papers, 1910-11",
     "view": { "bucket": "month", "from": "1910-01-01", "lang": ["spa"], "q": "\"Porfirio Díaz\" OR \"prfirio Díaz\"", "to": "1911-12-31" }
   },
   {
@@ -4625,7 +4625,7 @@
     "blurb": "Madero led the 1910 revolt against Díaz, became president in 1911 and was killed in 1913.",
     "era": "1900-1929",
     "id": "francisco-madero-spanish",
-    "title": "Francisco Madero, 1910-1913",
+    "title": "Francisco Madero in Spanish papers, 1910-13",
     "view": {
       "bucket": "month",
       "from": "1910-01-01",
@@ -4640,7 +4640,7 @@
     "era": "1900-1929",
     "id": "zapata-morelos-spanish",
     "legacyQ": "Zapata AND Morelos",
-    "title": "Zapata in Morelos, 1911-1919",
+    "title": "Zapata in Morelos in Spanish papers, 1911-19",
     "view": { "bucket": "year", "from": "1911-01-01", "lang": ["spa"], "q": "Zapata AND (Morelos OR morolos OR moreios OR morelo)", "to": "1919-12-31" }
   },
   {
@@ -4648,7 +4648,7 @@
     "blurb": "After Villa raided Columbus, New Mexico, in March 1916, Pershing's troops entered Mexico.",
     "era": "1900-1929",
     "id": "pancho-villa-1916-spanish",
-    "title": "Pancho Villa, 1916",
+    "title": "Pancho Villa in Spanish papers, 1916",
     "view": { "bucket": "week", "from": "1916-03-01", "lang": ["spa"], "q": "\"Pancho Villa\"", "to": "1916-07-31" }
   },
   {
@@ -4657,7 +4657,7 @@
     "era": "1929-1945",
     "id": "segunda-guerra-mundial-spanish",
     "legacyQ": "\"Segunda Guerra Mundial\"",
-    "title": "Segunda Guerra Mundial",
+    "title": "Segunda Guerra Mundial in Spanish papers, 1939-45",
     "view": {
       "bucket": "month",
       "from": "1939-01-01",
@@ -4671,7 +4671,7 @@
     "blurb": "Serbia and its allies fought the Ottoman Empire in the First Balkan War from October 1912.",
     "era": "1900-1929",
     "id": "balkan-wars-serbian",
-    "title": "Balkan Wars, Serbian press, 1912",
+    "title": "First Balkan War in Serbian papers, 1912",
     "view": {
       "bucket": "week",
       "from": "1912-10-01",
@@ -4686,7 +4686,7 @@
     "era": "1900-1929",
     "id": "salonika-front-serbian",
     "legacyQ": "Солунски фронт OR Солун",
-    "title": "Salonika front, 1916-1918",
+    "title": "Salonika front in Serbian papers, 1916-18",
     "view": {
       "bucket": "month",
       "from": "1916-01-01",
@@ -4701,7 +4701,7 @@
     "era": "1900-1929",
     "id": "kingdom-sch-1918-serbian",
     "legacyQ": "\"Срба, Хрвата и Словенаца\"",
-    "title": "Kingdom of Serbs, Croats, Sloven",
+    "title": "Serbs, Croats, Slovenes in Serbian papers, 1918",
     "view": {
       "bucket": "month",
       "from": "1918-09-01",
@@ -4716,7 +4716,7 @@
     "era": "1900-1929",
     "id": "radic-shooting-serbian",
     "legacyQ": "Радић",
-    "title": "Stjepan Radić shot, 1928",
+    "title": "Shooting of Radić in Serbian papers, 1928",
     "view": { "bucket": "week", "from": "1928-06-01", "lang": ["srp"], "q": "Радић OR раднћ", "to": "1928-09-30" }
   },
   {
@@ -4724,7 +4724,7 @@
     "blurb": "King Alexander I of Yugoslavia was assassinated in Marseille on 9 October 1934.",
     "era": "1929-1945",
     "id": "king-alexander-marseille-serbian",
-    "title": "King Alexander killed, 1934",
+    "title": "King Alexander killed in Serbian papers, 1934",
     "view": { "bucket": "week", "from": "1934-09-01", "lang": ["srp"], "q": "Марсеј", "to": "1935-03-31" }
   },
   {
@@ -4733,7 +4733,7 @@
     "era": "1929-1945",
     "id": "simovic-coup-serbian",
     "legacyQ": "Симовић",
-    "title": "Yugoslav coup, March 1941",
+    "title": "Yugoslav coup in Serbian papers, 1941",
     "view": { "bucket": "week", "from": "1941-03-01", "lang": ["srp"], "q": "Симовић OR симовнћ OR снмовић", "to": "1941-05-31" }
   },
   {
@@ -4742,7 +4742,7 @@
     "era": "1929-1945",
     "id": "pearl-harbor-serbian",
     "legacyQ": "Перл Харбор",
-    "title": "Pearl Harbor, 1941",
+    "title": "Pearl Harbor in Serbian papers, 1941",
     "view": { "bucket": "week", "from": "1941-12-01", "lang": ["srp"], "q": "\"Перл Харбор\" OR \"псрл Харбор\"", "to": "1942-02-28" }
   },
   {
@@ -4751,7 +4751,7 @@
     "era": "1929-1945",
     "id": "mihailovic-chetniks-1941-serbian",
     "legacyQ": "Дража Михаиловић",
-    "title": "Draža Mihailović, 1941-1942",
+    "title": "Mihailović in Serbian papers, 1941-42",
     "view": { "bucket": "month", "from": "1941-01-01", "lang": ["srp"], "q": "\"Дража Михаиловић\" OR \"Дража миханловић\" OR \"Дража мнхаиловић\"", "to": "1942-12-31" }
   },
   {
@@ -4760,7 +4760,7 @@
     "era": "1929-1945",
     "id": "tito-partisans-serbian",
     "legacyQ": "Тито",
-    "title": "Tito and the Partisans, 1943-46",
+    "title": "Tito's Partisans in Serbian papers, 1943-46",
     "view": { "bucket": "month", "from": "1943-01-01", "lang": ["srp"], "q": "Тито OR тнто OR тпто", "to": "1946-12-31" }
   },
   {
@@ -4769,7 +4769,7 @@
     "era": "1945-1963",
     "id": "mihailovic-trial-serbian",
     "legacyQ": "Михаиловић",
-    "title": "Mihailović trial, 1946",
+    "title": "Mihailović trial in Serbian papers, 1946",
     "view": { "bucket": "week", "from": "1946-03-01", "lang": ["srp"], "q": "Михаиловић OR миханловић OR мнхаиловић OR михаиловнћ", "to": "1946-08-31" }
   },
   {
@@ -4778,7 +4778,7 @@
     "era": "1945-1963",
     "id": "trieste-dispute-serbian",
     "legacyQ": "Трст",
-    "title": "Trieste dispute, 1953-1954",
+    "title": "Trieste dispute in Serbian papers, 1953-54",
     "view": { "bucket": "month", "from": "1953-01-01", "lang": ["srp"], "q": "Трст OR трсг", "to": "1954-12-31" }
   },
   {
@@ -4787,7 +4787,7 @@
     "era": "1929-1945",
     "id": "tesla-death-serbian",
     "legacyQ": "Тесла",
-    "title": "Nikola Tesla dies, 1943",
+    "title": "Death of Nikola Tesla in Serbian papers, 1943",
     "view": { "bucket": "week", "from": "1943-01-01", "lang": ["srp"], "q": "Тесла OR тесли OR тссла", "to": "1943-03-31" }
   },
   {
@@ -4796,7 +4796,7 @@
     "era": "1929-1945",
     "id": "pupin-death-serbian",
     "legacyQ": "Пупин",
-    "title": "Mihajlo Pupin dies, 1935",
+    "title": "Death of Michael Pupin in Serbian papers, 1935",
     "view": { "bucket": "week", "from": "1935-03-01", "lang": ["srp"], "q": "Пупин OR пупии", "to": "1935-06-30" }
   },
   {
@@ -4804,7 +4804,7 @@
     "blurb": "Swedish-born John Ericsson, who built the ironclad Monitor, died in New York 8 March 1889.",
     "era": "1877-1900",
     "id": "john-ericsson-death-1889-swedish",
-    "title": "Death of John Ericsson, 1889",
+    "title": "Death of John Ericsson in Swedish papers, 1889",
     "view": { "bucket": "week", "from": "1889-03-01", "lang": ["swe"], "q": "\"John Ericsson\"", "to": "1889-06-30" }
   },
   {
@@ -4812,7 +4812,7 @@
     "blurb": "The Sweden-Norway union ended in 1905; the Karlstad agreement was signed 23 September.",
     "era": "1900-1929",
     "id": "sweden-norway-union-1905-swedish",
-    "title": "Sweden-Norway union ends, 1905",
+    "title": "Sweden-Norway union ends in Swedish papers, 1905",
     "view": {
       "bucket": "week",
       "from": "1905-06-01",
@@ -4826,7 +4826,7 @@
     "blurb": "The first Nobel Prizes were awarded in Stockholm in December 1901.",
     "era": "1900-1929",
     "id": "first-nobel-prizes-swedish",
-    "title": "First Nobel Prizes, 1901-02",
+    "title": "First Nobel Prizes in Swedish papers, 1901",
     "view": { "bucket": "week", "from": "1901-12-01", "lang": ["swe"], "q": "Nobel", "to": "1902-02-28" }
   },
   {
@@ -4834,7 +4834,7 @@
     "blurb": "A national general strike in Sweden in August 1909 ended in defeat for the unions.",
     "era": "1900-1929",
     "id": "swedish-general-strike-1909-swedish",
-    "title": "Swedish general strike, 1909",
+    "title": "Swedish general strike in Swedish papers, 1909",
     "view": {
       "bucket": "week",
       "from": "1909-07-01",
@@ -4848,7 +4848,7 @@
     "blurb": "The Augustana Synod was the Swedish-American Lutheran church body founded in 1860.",
     "era": "1877-1900",
     "id": "augustana-synod-swedish",
-    "title": "Augustana Synod, 1880-1924",
+    "title": "Augustana Synod in Swedish papers, 1880-1924",
     "view": {
       "bucket": "year",
       "from": "1880-01-01",
@@ -4862,7 +4862,7 @@
     "blurb": "Large numbers of Swedes emigrated to the United States between the 1840s and the 1920s.",
     "era": "1877-1900",
     "id": "swedish-emigration-swedish",
-    "title": "Swedish emigration, 1880-1924",
+    "title": "Swedish emigration in Swedish papers, 1880-1924",
     "view": {
       "bucket": "year",
       "from": "1880-01-01",
@@ -4876,7 +4876,7 @@
     "blurb": "Mendel Beilis, a Kyiv Jew, was tried in 1913 on a false ritual-murder charge; acquitted.",
     "era": "1900-1929",
     "id": "beilis-trial-yiddish",
-    "title": "Beilis ritual-murder trial, 1913",
+    "title": "Beilis trial in Yiddish papers, 1913",
     "view": { "bucket": "month", "from": "1913-01-01", "lang": ["yid"], "q": "בייליס", "to": "1913-12-31" }
   },
   {
@@ -4892,7 +4892,7 @@
     "blurb": "Britain declared support in November 1917 for a Jewish national home in Palestine.",
     "era": "1900-1929",
     "id": "balfour-declaration-yiddish",
-    "title": "Balfour Declaration, 1917",
+    "title": "Balfour Declaration in Yiddish papers, 1917",
     "view": { "bucket": "week", "from": "1917-11-01", "lang": ["yid"], "q": "דעקלאראציע OR באלפור", "to": "1918-01-31" }
   },
   {
@@ -4900,7 +4900,7 @@
     "blurb": "Alexander Kerensky led the Provisional Government until the Bolsheviks took power in 1917.",
     "era": "1900-1929",
     "id": "kerensky-1917-yiddish",
-    "title": "Kerensky, 1917",
+    "title": "Kerensky in Yiddish papers, 1917",
     "view": { "bucket": "month", "from": "1917-03-01", "lang": ["yid"], "q": "קערענסקי", "to": "1917-11-30" }
   },
   {
@@ -4908,7 +4908,7 @@
     "blurb": "Nicola Sacco and Bartolomeo Vanzetti were sentenced to death and executed in 1927.",
     "era": "1900-1929",
     "id": "sacco-vanzetti-yiddish",
-    "title": "Sacco and Vanzetti, Yiddish",
+    "title": "Sacco and Vanzetti in Yiddish papers, 1927",
     "view": { "bucket": "month", "from": "1927-04-01", "lang": ["yid"], "q": "סאקא", "to": "1927-09-30" }
   },
   {
@@ -4916,7 +4916,7 @@
     "blurb": "Disputes over the Western Wall in August 1929 preceded deadly riots across Palestine.",
     "era": "1929-1945",
     "id": "western-wall-1929-yiddish",
-    "title": "Western Wall dispute, 1929",
+    "title": "Western Wall dispute in Yiddish papers, 1929",
     "view": { "bucket": "week", "from": "1929-08-15", "lang": ["yid"], "q": "כותל", "to": "1929-09-30" }
   },
   {
@@ -4924,7 +4924,7 @@
     "blurb": "Adolf Hitler became German Chancellor in January 1933; the Nazis began persecuting Jews.",
     "era": "1929-1945",
     "id": "hitler-1933-yiddish",
-    "title": "Hitler takes power, 1933",
+    "title": "Hitler takes power in Yiddish papers, 1933",
     "view": { "bucket": "month", "from": "1933-01-01", "lang": ["yid"], "q": "היטלער", "to": "1933-12-31" }
   },
   {
@@ -4932,7 +4932,7 @@
     "blurb": "Jews in the Warsaw Ghetto rose against deportations in April 1943; it fell in May.",
     "era": "1929-1945",
     "id": "warsaw-ghetto-1943-yiddish",
-    "title": "Warsaw Ghetto, 1943",
+    "title": "Warsaw Ghetto in Yiddish papers, 1943",
     "view": {
       "bucket": "week",
       "from": "1943-04-01",
@@ -4946,7 +4946,7 @@
     "blurb": "The US Marshall Plan offered large-scale aid to rebuild Western Europe from 1947.",
     "era": "1945-1963",
     "id": "marshall-plan-yiddish",
-    "title": "Marshall Plan, 1947-48",
+    "title": "Marshall Plan in Yiddish papers, 1947-48",
     "view": { "bucket": "month", "from": "1947-06-01", "lang": ["yid"], "q": "מארשאל פלאן", "to": "1948-12-31" }
   },
   {
@@ -4954,7 +4954,7 @@
     "blurb": "Israel proclaimed independence on 14 May 1948 and was immediately attacked by Arab states.",
     "era": "1945-1963",
     "id": "israel-statehood-yiddish",
-    "title": "State of Israel, May-June 1948",
+    "title": "State of Israel in Yiddish papers, 1948",
     "view": { "bucket": "week", "from": "1948-05-01", "lang": ["yid"], "q": "מדינת ישראל", "to": "1948-06-30" }
   }
 ]
