@@ -653,10 +653,9 @@ pub(super) fn related_links(
         .take(RELATED_LIMIT)
         .map(|(other, path)| {
             format!(
-                r#"<li><a href="{}">{}</a>{}</li>"#,
+                r#"<li><a href="{}">{}</a></li>"#,
                 escape_html(&path),
-                escape_html(&other.title),
-                language_note(other)
+                escape_html(&other.title)
             )
         })
         .collect();
@@ -667,34 +666,6 @@ pub(super) fn related_links(
         "<nav id=\"related-searches\" aria-label=\"More newspaper searches\"><h2>More searches from {}</h2><ul>{links}</ul></nav>",
         escape_html(&example.era.replace('-', "–"))
     )
-}
-
-/// " (Slovenian papers)" after a related link whose search is limited to
-/// languages, so a list that mixes languages says which each one searches.
-/// Empty for a search of every language, or when the title names them.
-fn language_note(example: &crate::prewarm::Example) -> String {
-    let mut names: Vec<String> = example
-        .view
-        .get("lang")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|code| code.as_str())
-        .map(usnm_core::names::language_name)
-        .collect();
-    names.dedup();
-    // "Sarajevo in Slovenian papers" already says so. "Danish West Indies
-    // sale" names the islands, not the papers, so it still gets the note.
-    if names.is_empty()
-        || names.iter().all(|name| {
-            ["papers", "press"]
-                .iter()
-                .any(|noun| example.title.contains(&format!("{name} {noun}")))
-        })
-    {
-        return String::new();
-    }
-    format!(" ({} papers)", escape_html(&names.join(" and ")))
 }
 
 fn search_links(sitemap: &sitemap::Service) -> String {
@@ -1546,40 +1517,30 @@ mod tests {
         assert_eq!(about_section(&example(&written.aggregate), ""), "");
     }
 
+    /// A title names the language its search is limited to, wherever it shows:
+    /// the page's heading, a related link, a home page card.
     #[test]
-    fn related_links_name_a_limited_language() {
-        let sarajevo = crate::prewarm::examples()
-            .iter()
-            .find(|e| e.id == "sarajevo-1914-slovenian")
-            .unwrap();
-        let links = related_links(sarajevo, |_| true);
-        assert!(
-            links.contains(r#"<li><a href="/examples/corfu-declaration-slovenian">Corfu Declaration, 1917</a> (Slovenian papers)</li>"#),
-            "{links}"
-        );
-        assert!(
-            links.contains(r#"<li><a href="/examples/canal-de-panama-spanish">Canal de Panamá</a> (Spanish papers)</li>"#),
-            "{links}"
-        );
-        let calumet = crate::prewarm::examples()
-            .iter()
-            .find(|e| e.id == "calumet-strike-slovenian")
-            .unwrap();
-        let links = related_links(calumet, |_| true);
-        assert!(
-            links.contains(r#">Sarajevo in Slovenian papers</a></li>"#),
-            "{links}"
-        );
-        let note = |id: &str| {
-            language_note(
-                crate::prewarm::examples()
-                    .iter()
-                    .find(|e| e.id == id)
-                    .unwrap(),
-            )
-        };
-        assert_eq!(note("danish-west-indies-sale-danish"), " (Danish papers)");
-        assert_eq!(note("sarajevo-1914-slovenian"), "");
+    fn example_titles_name_a_limited_language() {
+        for example in crate::prewarm::examples() {
+            let named = head::language_papers(&example.title)
+                .map(|(_, language, _)| language.strip_suffix("-language").unwrap_or(language));
+            let limits: Vec<_> = example
+                .view
+                .get("lang")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|code| code.as_str())
+                .map(usnm_core::names::language_name)
+                .collect();
+            assert_eq!(
+                named.into_iter().collect::<Vec<_>>(),
+                limits,
+                "{}: {}",
+                example.id,
+                example.title
+            );
+        }
     }
 
     #[test]
