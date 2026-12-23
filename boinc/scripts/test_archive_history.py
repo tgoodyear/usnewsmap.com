@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -56,7 +57,8 @@ def config():
 
 def journal(number, page, stage, *, plan="batch-test", parent=None):
     job = {"id": job_id(number), "message": {"page": page, "batch": "test_batch", "language": "deu",
-                                            "reason": "bulk"}, "engine": {"image": IMAGE}}
+                                            "reason": "bulk"}, "engine": {"image": IMAGE},
+           "scan": {"sha256": hashlib.sha256(b"synthetic page").hexdigest(), "bytes": 14}}
     record = {"stage": stage, "plan": plan, "stamp": f"20261020T0000{number:02d}000000Z", "job": job}
     if parent is not None:
         job.update(v=2, retry_of=job_id(parent), attempt=1)
@@ -1234,6 +1236,323 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in archived.iterdir()), ["record.json", "request.json"])
         self.assertTrue((self.batch / "bridge/jobs" / job_id(2) / "page").exists())
         self.assertFalse((self.handoff / "jobs" / job_id(1)).exists())
+
+    def keep(self, number, data=b"synthetic page", root="kept", kind="buffer"):
+        path = Path(self.tmp.name).resolve() / root / kind / f"test_batch/sn12345678/1900-01-01/1/{number}.jp2"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def stage(self, where="/dev/shm", mark=".stage-scans.lock", mounted=True):
+        """A staging tree, on another filesystem than the kept store unless `where` says so."""
+        if where == "/dev/shm" and (not os.path.isdir(where)
+                                    or os.stat(where).st_dev == os.stat(self.tmp.name).st_dev):
+            self.skipTest("needs /dev/shm on another filesystem than the temporary directory")
+        made = tempfile.TemporaryDirectory(dir=where)
+        self.addCleanup(made.cleanup)
+        patch = mock.patch.object(archive, "mount_points", lambda: {"/", made.name} if mounted else {"/"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        if mark:
+            (Path(made.name) / mark).touch()
+        return made.name
+
+    def leave(self, *extra, root="kept", stage=None):
+        return self.argv("--leave-kept-pages", "--kept-root", str(Path(self.tmp.name) / root),
+                         "--scan-stage", stage or self.stage(), *extra)
+
+    def archived_pages(self):
+        return sorted(int(path.parent.name) for path in (self.batch / "bridge/jobs").glob("*/page"))
+
+    APPLY = ("--apply", "--confirm-controller-paused")
+
+    def test_pages_the_kept_store_holds_are_left_out_only_when_asked(self):
+        kept = self.keep(1)
+        self.keep(2, b"synthetic pagX")  # the same size, other bytes
+        self.keep(3, b"short")
+        before = self.snapshot()
+        code, dry, _ = run(self.leave())
+        self.assertEqual((code, before), (0, self.snapshot()))
+        self.assertEqual((dry["kept_pages_by_size"]["files"], dry["kept_pages_by_size"]["bytes"]), (2, 28))
+        code, receipt, _ = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.archived_pages(), [2, 3, 5])
+        self.assertEqual((receipt["left_out_pages"]["files"], receipt["left_out_pages"]["bytes"]), (1, 14))
+        self.assertEqual(receipt["journals"]["files"], 11)
+        self.assertEqual(kept.read_bytes(), b"synthetic page")
+        line, = (self.batch / "bridge-left-out.jsonl").read_text().splitlines()
+        self.assertEqual(json.loads(line), {
+            "path": f"{job_id(1)}/page", "size": 14, "kept": str(kept),
+            "sha256": hashlib.sha256(b"synthetic page").hexdigest()})
+        self.assertFalse((self.handoff / "jobs" / job_id(1)).exists())
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "record.json").is_file())
+        # A retry gives the same receipt.
+        code, again, _ = run(self.leave(*self.APPLY))
+        self.assertEqual((code, again), (0, receipt))
+
+    def test_without_the_option_every_page_is_archived(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        code, receipt, _ = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+        self.assertNotIn("left_out_pages", receipt)
+        self.assertFalse((self.batch / "bridge-left-out.jsonl").exists())
+
+    def test_a_file_that_is_not_a_second_kept_copy_does_not_count(self):
+        page = lambda number: self.handoff / "jobs" / job_id(number) / "page"
+        path = self.keep(1)
+        path.unlink()
+        path.hardlink_to(page(1))
+        path = self.keep(2)
+        path.unlink()
+        path.symlink_to(page(2))
+        path = self.keep(3)  # a link into the archive
+        path.unlink()
+        inside = self.batch.parent / "elsewhere"
+        inside.write_bytes(b"synthetic page")
+        path.symlink_to(inside)
+        code, receipt, _ = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+        self.assertEqual(receipt["left_out_pages"]["files"], 0)
+
+    def test_a_copy_in_the_staging_tree_is_not_a_kept_copy(self):
+        self.keep(1)
+        (Path(self.tmp.name) / "kept/.stage-scans.lock").touch()
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_the_mount_points_are_read_from_the_kernel(self):
+        if not os.path.exists("/proc/self/mountinfo"):
+            self.skipTest("needs Linux")
+        self.assertIn("/proc", archive.mount_points())
+        self.assertNotIn(self.tmp.name, archive.mount_points())
+
+    def test_a_copy_on_the_staging_trees_filesystem_is_not_a_kept_copy(self):
+        # A bind mount of part of the staging tree has none of its marks, but has its device.
+        page = Path(self.tmp.name) / "page"
+        page.write_bytes(b"synthetic page")
+        kept, here = self.keep(1), self.stage(self.tmp.name)
+        question = {"page": str(page), "size": 14, "sha256": hashlib.sha256(b"synthetic page").hexdigest(),
+                    "own": [], "roots": [str(Path(self.tmp.name) / "kept")], "candidates": [str(kept)]}
+        for stage in (self.stage(), self.stage(mark=".stage-scans.pruned")):
+            self.assertEqual(archive.find_kept({**question, "stage": stage})["path"], str(kept))
+        # A directory with no mark, as an empty mountpoint is, says nothing about the tree.
+        for stage in (here, self.stage(mark=None), f"{here}/gone"):
+            self.assertIsNone(archive.find_kept({**question, "stage": stage}))
+        # Not mounted: a mark can have been written at the mount point meanwhile.
+        code, receipt, _ = run(self.leave(stage=self.stage(mounted=False)))
+        self.assertEqual((code, receipt["kept_pages_by_size"]["files"]), (0, 0))
+        self.assertIn("not a mount", receipt["kept_pages_by_size"]["stopped"])
+        here = self.stage(self.tmp.name)
+        # The option reaches the child process.
+        self.assertEqual(run(self.leave(*self.APPLY, stage=here))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_link_to_another_kept_directory_counts(self):
+        cold = self.keep(1, root="cold")
+        link = self.keep(1)
+        link.unlink()
+        link.symlink_to(cold)
+        self.assertEqual(run(self.leave("--kept-root", str(Path(self.tmp.name) / "cold"), *self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [2, 3, 5])
+
+    def test_a_link_out_of_the_listed_directories_does_not_count(self):
+        # A retry's container has only the listed directories. Page 2's link ends in one, by way
+        # of a link that is in none.
+        cold = self.keep(1, root="cold")
+        link = self.keep(1)
+        link.unlink()
+        link.symlink_to(cold)
+        other = self.keep(3)
+        between = Path(self.tmp.name).resolve() / "between"
+        between.symlink_to(other)
+        link = self.keep(2)
+        link.unlink()
+        link.symlink_to(between)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 5])
+
+    def test_a_link_with_a_parent_part_does_not_count(self):
+        # The way through `unlisted` exists here and not in a retry's container.
+        root = Path(self.tmp.name).resolve()
+        (root / "unlisted").mkdir()
+        moved = self.keep(9)
+        link = self.keep(1)
+        link.unlink()
+        link.symlink_to(f"{root}/unlisted/../{moved.relative_to(root)}")
+        self.assertEqual(link.read_bytes(), b"synthetic page")
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_kept_directory_named_by_a_link_counts(self):
+        self.keep(1, root="real")
+        (Path(self.tmp.name) / "kept").symlink_to("real")
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [2, 3, 5])
+
+    def test_a_kept_directory_that_cannot_be_mounted_does_not_count(self):
+        self.keep(1, root="re:al")
+        (Path(self.tmp.name) / "kept").symlink_to("re:al")
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_kept_directory_where_a_retry_has_another_mount_does_not_count(self):
+        script = (Path(archive.__file__).parent / "onprem-step.sh").read_text()
+        self.assertIn(f"\nSTEP_PATHS='{archive.STEP_PATHS.pattern}'\n", script)
+        # By name in the options, and by where a link leads when the copy is looked up.
+        link = Path(self.tmp.name) / "kept"
+        for place, below in (("/usr", "bin"), ("/", "usr"), ("/var", "lib")):
+            with self.subTest(place=place):
+                link.symlink_to(place)
+                self.assertIsNone(archive.mounted_path(link / below, [link]))
+                link.unlink()
+        for clear in ("/tank/project", "/projects", "/var/kept", "/tmp/kept"):
+            self.assertEqual(archive.kept_root(clear), clear)
+
+    def test_the_kept_directories_are_at_most_eight_different_ones(self):
+        roots = [part for n in range(8) for part in ("--kept-root", f"/kept/{n}")]
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertRaises(SystemExit, archive.main, self.leave(*roots))
+        self.assertEqual(run(self.leave(*roots[2:], "--kept-root", "/kept/7/", root="/kept/0"))[0], 0)
+
+    def test_a_page_that_is_not_the_scan_its_record_names_is_archived(self):
+        # A retry reads the kept copy only as the scan its job names.
+        for number, scan in ((1, None), (2, {"sha256": "d" * 64, "bytes": 14}),
+                             (3, {"sha256": hashlib.sha256(b"synthetic page").hexdigest(), "bytes": 15})):
+            self.keep(number)
+            path = self.handoff / "jobs" / job_id(number) / "record.json"
+            record = json.loads(path.read_text())
+            if scan is None:
+                del record["job"]["scan"]
+            else:
+                record["job"]["scan"] = scan
+            path.write_text(json.dumps(record))
+        self.keep(5)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3])
+
+    def test_a_bundle_behind_a_link_is_not_a_kept_copy(self):
+        kept = self.keep(1)
+        bundles = self.handoff / "bundles"
+        if bundles.exists():
+            bundles.rename(self.handoff / "bundles-before")
+        bundles.symlink_to(kept.parent)
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
+    def test_a_kept_store_that_does_not_answer_archives_every_page(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        with mock.patch.object(archive, "KEPT_READ_SECS", 0):
+            code, receipt, _ = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+        self.assertIn("did not answer", receipt["left_out_pages"]["stopped"])
+
+    def test_the_time_for_the_kept_store_is_bounded(self):
+        self.keep(1)
+        with mock.patch.object(archive, "KEPT_TOTAL_SECS", 0):
+            code, receipt, _ = run(self.leave(*self.APPLY))
+        self.assertEqual((code, self.archived_pages()), (0, [1, 2, 3, 5]))
+        self.assertIn("is spent", receipt["left_out_pages"]["stopped"])
+
+    def test_the_callers_time_limit_bounds_the_kept_store(self):
+        self.keep(1)
+        code, receipt, _ = run(self.leave("--time-limit-mins", "0", *self.APPLY))
+        self.assertEqual((code, self.archived_pages()), (0, [1, 2, 3, 5]))
+        self.assertIn("is spent", receipt["left_out_pages"]["stopped"])
+
+    def test_one_answer_gets_no_more_than_the_time_that_is_left(self):
+        waits = []
+
+        def no_answer(_read, _write, _error, wait):
+            waits.append(wait)
+            return [], [], []
+
+        with archive.KeptStore(["/kept"], [], "/stage", 5) as store, mock.patch.object(archive.select, "select", no_answer):
+            store.spent = 3
+            self.assertRaises(TimeoutError, store.ask, {})
+        self.assertLessEqual(waits[0], 2)
+
+    def test_a_record_changed_since_the_plan_leaves_no_page_out(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        # It now names page 2's scan, whose kept file has the same bytes.
+        self.keep(2)
+        path = self.handoff / "jobs" / job_id(1) / "record.json"
+        record = json.loads(path.read_text())
+        record["job"]["message"] = json.loads(
+            (self.handoff / "jobs" / job_id(2) / "record.json").read_text())["job"]["message"]
+        path.write_text(json.dumps(record))
+        code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("changed since the batch was planned", errors[-1]["error"])
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+        self.assertFalse((self.batch / "bridge-left-out.jsonl").exists())
+
+    def test_a_record_that_became_a_pipe_does_not_hold_the_step(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        self.keep(1)
+        path = self.handoff / "jobs" / job_id(1) / "record.json"
+        path.unlink()
+        os.mkfifo(path)
+        # In a process of its own, so that a hang fails the test.
+        done = subprocess.run([sys.executable, "-B", archive.__file__, *self.leave(*self.APPLY)],
+                              capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertTrue((self.batch / "bridge/jobs" / job_id(1) / "page").exists())
+
+    def test_a_step_stopped_after_leaving_pages_out_resumes(self):
+        for number in (1, 2, 3, 5):
+            self.keep(number)
+        real_unlink = Path.unlink
+
+        def failing_unlink(path, *args, **kwargs):
+            if path == self.handoff.resolve() / "jobs" / job_id(3) / "page":
+                raise OSError("injected")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", failing_unlink):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        # Job 3 is recorded and its page is still there; a crash also cut the next line short.
+        record = self.batch / "bridge-left-out.jsonl"
+        self.assertEqual(len(record.read_text().splitlines()), 3)
+        with open(record, "a") as out:
+            out.write('{"path": "')
+        # Resumed without the option: what is gone is accepted, and what is there is archived.
+        code, receipt, _ = run(self.argv(*self.APPLY))
+        self.assertEqual(code, 0, receipt)
+        self.assertEqual(self.archived_pages(), [3, 5])
+        self.assertEqual(receipt["left_out_pages"]["files"], 2)
+
+    def test_a_missing_page_that_was_not_recorded_stops_the_step(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        (self.handoff / "jobs" / job_id(1) / "page").unlink()
+        code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("archived copy is missing", errors[-1]["error"])
+
+    def test_a_page_changed_since_the_plan_is_not_left_out(self):
+        with mock.patch.object(archive, "leave_kept", side_effect=archive.Refused("injected")):
+            self.assertEqual(run(self.leave(*self.APPLY))[0], 1)
+        (self.handoff / "jobs" / job_id(1) / "page").write_bytes(b"synthetic pagX")
+        self.keep(1, b"synthetic pagX")
+        code, _, errors = run(self.leave(*self.APPLY))
+        self.assertEqual(code, 1)
+        self.assertIn("changed since the batch was planned", errors[-1]["error"])
+
+    def test_the_options_for_the_kept_store_go_together(self):
+        leave, kept, stage = ("--leave-kept-pages",), ("--kept-root", "/kept"), ("--scan-stage", "/stage")
+        for extra in (leave, kept, stage, leave + kept, leave + stage, kept + stage,
+                      *(leave + stage + ("--kept-root", bad)
+                        for bad in ("kept", "/", "/kept:cold", "/kept/a b", "/.", "/kept/./x", "/kept//x",
+                                    "/project", "/handoff-state/x/", "/var"))):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
+                self.assertRaises(SystemExit, archive.main, self.argv(*extra))
 
     def test_a_retry_of_a_finished_step_gives_its_receipt_though_archived_pages_were_freed(self):
         argv = self.argv("--apply", "--confirm-controller-paused")

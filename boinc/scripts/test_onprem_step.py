@@ -609,6 +609,41 @@ class OnpremStep(unittest.TestCase):
             common = f"bridge --batch-dir {batch} --handoff-dir {root / 'handoff'} --results {root / 'results'}"
             self.assertEqual(calls, [common, common + " --apply --confirm-controller-paused --lock-wait-mins 5"])
 
+    def test_archive_bridge_leaves_kept_pages_out_only_when_the_host_says_so(self):
+        # #2508: kept-scans alone, which other steps use, changes nothing here.
+        conf = Path(self.conf.name)
+        with tempfile.TemporaryDirectory() as d:
+            root = self.archive_root(d)
+            log = root / "archive/archive_history.py.log"
+            switch, kept = conf / "archive-leave-kept-pages", conf / "kept-scans"
+            kept.write_text("/kept/one\n\n/kept/two")
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            self.assertNotIn("kept", log.read_text())
+            switch.touch()
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            dry, apply = log.read_text().splitlines()[-2:]
+            # The controller is paused: only the apply looks at the kept store.
+            self.assertNotIn("kept", dry)
+            self.assertRegex(apply, r" --apply --confirm-controller-paused --leave-kept-pages "
+                                    r"--time-limit-mins \d+ --scan-stage \S+ --kept-root /kept/one --kept-root /kept/two$")
+            # The rules are those of the steps that mount the directories.
+            kept.write_text("/kept/one/\n/kept/one\n")
+            self.assertEqual(self.archive(root, self.batch_files()).returncode, 0)
+            self.assertTrue(log.read_text().endswith(" --kept-root /kept/one\n"))
+            runs = log.read_text()
+            for bad in ("/kept/a b\n", "/kept/../x\n", "/\n", "/project\n", "/handoff-state/\n", "".join(f"/kept/{n}\n" for n in range(9))):
+                with self.subTest(bad=bad):
+                    kept.write_text(bad)
+                    done = self.archive(root, self.batch_files())
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(b"kept-scans", done.stderr)
+                    self.assertEqual(log.read_text(), runs)
+            kept.unlink()
+            done = self.archive(root, self.batch_files())
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"names no directory", done.stderr)
+            self.assertNotIn("kept", log.read_text().splitlines()[-1])
+
     def test_archive_lock_wait_runs_the_tools_bridge_locks_step(self):
         with tempfile.TemporaryDirectory() as d:
             root = self.archive_root(d)
@@ -920,7 +955,12 @@ class OnpremStep(unittest.TestCase):
         done = self.run_step(*base)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(f"USNM_KEPT_SCANS={kept}:{alias} (2 mounted read-only", done.stdout)
-        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/."):
+        # A place the container uses itself is refused by name and when a link leads there.
+        taken, whole = kept.parent / "kept-taken", kept.parent / "kept-whole"
+        taken.symlink_to("/usr")
+        whole.symlink_to("/")
+        for bad in (f"{kept}//keep", f"{kept}/./keep", "/", f"{kept}/.", "/project", "/handoff-state/",
+                    "/retry-journal/x", "/var", "/tmp", str(taken), str(whole)):
             with self.subTest(bad=bad):
                 kept_file.write_text(bad + "\n")
                 done = self.run_step(*base)
