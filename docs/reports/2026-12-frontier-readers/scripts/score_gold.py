@@ -4,7 +4,8 @@
 Same statistics as Amendment 4's script: accuracy on the tasks an arm answered,
 its difference from the volunteers' on the tasks both answered with a 95%
 bootstrap (10,000 draws, seed 2509), and coverage. Adds each arm's accuracy over
-all 152 tasks with an unanswered task counted as wrong.
+all 152 tasks with an unanswered task counted as wrong. A statistic with no
+tasks to take it on is null, and an arm without a difference doesn't pass.
 """
 import argparse, json, math, random, re
 from pathlib import Path
@@ -14,7 +15,7 @@ M = {'a': 'a', 'b': 'b', 'neither': 'n', 'unsure': 'u', 'badcrop': 'x', 'notext'
 
 def wilson(k, n, z=1.96):
     if n == 0:
-        return [float('nan')] * 2
+        return [None, None]
     p = k / n
     d = 1 + z * z / n
     c = (p + z * z / (2 * n)) / d
@@ -34,16 +35,18 @@ def score(gold, tasks, votes, vol):
         return sum(c == gold[i] for c in x) / len(x)
 
     d = [(votes[i] == gold[i]) - vs(i) for i in both]
-    diff = sum(d) / len(d)
-    rng = random.Random(2509)
-    bs = sorted(sum(d[rng.randrange(len(d))] for _ in d) / len(d) for _ in range(10000))
-    lo, hi = bs[249], bs[9750]
+    diff = lo = hi = None
+    if d:
+        diff = sum(d) / len(d)
+        rng = random.Random(2509)
+        bs = sorted(sum(d[rng.randrange(len(d))] for _ in d) / len(d) for _ in range(10000))
+        lo, hi = bs[249], bs[9750]
     return {'n': len(tasks), 'answered': len(answered), 'right': right,
-            'coverage': cov, 'volunteer_coverage': vcov, 'accuracy': right / len(answered),
+            'coverage': cov, 'volunteer_coverage': vcov, 'accuracy': right / len(answered) if answered else None,
             'accuracy_95': wilson(right, len(answered)), 'right_of_all': right / len(tasks),
-            'volunteer_accuracy': sum(map(vs, both)) / len(both), 'both': len(both),
+            'volunteer_accuracy': sum(map(vs, both)) / len(both) if both else None, 'both': len(both),
             'difference': diff, 'difference_95': [lo, hi],
-            'passes': diff >= 0 and lo > -0.05 and cov >= vcov - 0.10}
+            'passes': diff is not None and diff >= 0 and lo > -0.05 and cov >= vcov - 0.10}
 
 
 def side(body, truth, word):
@@ -55,6 +58,10 @@ def side(body, truth, word):
     if len(hits) != 1:
         raise SystemExit(f'{word!r} is not one of {body["a"]!r}, {body["b"]!r}')
     return hits[0]
+
+
+def f3(x, sign=''):
+    return 'none' if x is None else f'{x:{sign}.3f}'
 
 
 def main():
@@ -97,8 +104,8 @@ def main():
         for g in ('en', 'de', 'pooled'):
             t = [i for i in kept if g == 'pooled' or i.startswith('en-') == (g == 'en')]
             r = out[arm][g] = score(gold, t, votes, vol)
-            print(f"{arm:22} {g:6} {r['right']}/{r['answered']}/{r['n']} acc {r['accuracy']:.3f} vol {r['volunteer_accuracy']:.3f} "
-                  f"diff {r['difference']:+.3f} [{r['difference_95'][0]:+.3f}, {r['difference_95'][1]:+.3f}] "
+            print(f"{arm:22} {g:6} {r['right']}/{r['answered']}/{r['n']} acc {f3(r['accuracy'])} vol {f3(r['volunteer_accuracy'])} "
+                  f"diff {f3(r['difference'], '+')} [{f3(r['difference_95'][0], '+')}, {f3(r['difference_95'][1], '+')}] "
                   f"cov {r['coverage']:.3f}/{r['volunteer_coverage']:.3f} of-all {r['right_of_all']:.3f} "
                   f"{'' if g == 'pooled' else 'PASS' if r['passes'] else 'no'}")
     if a.out:
