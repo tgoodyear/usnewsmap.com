@@ -1243,8 +1243,17 @@ class BridgeTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def leave(self, *extra, root="kept"):
-        return self.argv("--leave-kept-pages", "--kept-root", str(Path(self.tmp.name) / root), *extra)
+    def stage(self, where="/dev/shm", mark=".stage-scans.lock"):
+        """A staging tree, on another filesystem than the kept store unless `where` says so."""
+        made = tempfile.TemporaryDirectory(dir=where)
+        self.addCleanup(made.cleanup)
+        if mark:
+            (Path(made.name) / mark).touch()
+        return made.name
+
+    def leave(self, *extra, root="kept", stage=None):
+        return self.argv("--leave-kept-pages", "--kept-root", str(Path(self.tmp.name) / root),
+                         "--scan-stage", stage or self.stage(), *extra)
 
     def archived_pages(self):
         return sorted(int(path.parent.name) for path in (self.batch / "bridge/jobs").glob("*/page"))
@@ -1312,16 +1321,16 @@ class BridgeTests(unittest.TestCase):
         # A bind mount of part of the staging tree has none of its marks, but has its device.
         page = Path(self.tmp.name) / "page"
         page.write_bytes(b"synthetic page")
-        kept, stage = self.keep(1), Path(self.tmp.name) / "stage"
-        stage.mkdir()
+        kept, here = self.keep(1), self.stage(self.tmp.name)
         question = {"page": str(page), "size": 14, "sha256": hashlib.sha256(b"synthetic page").hexdigest(),
                     "own": [], "roots": [str(Path(self.tmp.name) / "kept")], "candidates": [str(kept)]}
-        self.assertEqual(archive.find_kept({**question, "stage": None})["path"], str(kept))
-        self.assertEqual(archive.find_kept({**question, "stage": "/proc"})["path"], str(kept))
-        self.assertIsNone(archive.find_kept({**question, "stage": str(stage)}))
-        self.assertRaises(OSError, archive.find_kept, {**question, "stage": str(stage / "gone")})
+        for stage in (self.stage(), self.stage(mark=".stage-scans.pruned")):
+            self.assertEqual(archive.find_kept({**question, "stage": stage})["path"], str(kept))
+        # A directory with no mark, as an empty mountpoint is, says nothing about the tree.
+        for stage in (here, self.stage(mark=None), f"{here}/gone"):
+            self.assertIsNone(archive.find_kept({**question, "stage": stage}))
         # The option reaches the child process.
-        self.assertEqual(run(self.leave("--scan-stage", str(stage), *self.APPLY))[0], 0)
+        self.assertEqual(run(self.leave(*self.APPLY, stage=here))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
 
     def test_a_link_to_another_kept_directory_counts(self):
@@ -1389,7 +1398,7 @@ class BridgeTests(unittest.TestCase):
         roots = [part for n in range(8) for part in ("--kept-root", f"/kept/{n}")]
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertRaises(SystemExit, archive.main, self.leave(*roots))
-        self.assertEqual(run(self.argv("--leave-kept-pages", *roots, "--kept-root", "/kept/7/"))[0], 0)
+        self.assertEqual(run(self.argv("--leave-kept-pages", *roots, "--kept-root", "/kept/7/", "--scan-stage", self.stage()))[0], 0)
 
     def test_a_page_that_is_not_the_scan_its_record_names_is_archived(self):
         # A retry reads the kept copy only as the scan its job names.
@@ -1445,7 +1454,7 @@ class BridgeTests(unittest.TestCase):
             waits.append(wait)
             return [], [], []
 
-        with archive.KeptStore(["/kept"], [], 5) as store, mock.patch.object(archive.select, "select", no_answer):
+        with archive.KeptStore(["/kept"], [], "/stage", 5) as store, mock.patch.object(archive.select, "select", no_answer):
             store.spent = 3
             self.assertRaises(TimeoutError, store.ask, {})
         self.assertLessEqual(waits[0], 2)
@@ -1519,17 +1528,12 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("changed since the batch was planned", errors[-1]["error"])
 
-    def test_the_option_and_the_kept_store_go_together(self):
-        for extra in (("--leave-kept-pages",), ("--kept-root", "/kept"),
-                      ("--leave-kept-pages", "--kept-root", "kept"), ("--leave-kept-pages", "--kept-root", "/"),
-                      ("--leave-kept-pages", "--kept-root", "/kept:cold"),
-                      ("--leave-kept-pages", "--kept-root", "/kept/a b"),
-                      ("--leave-kept-pages", "--kept-root", "/."),
-                      ("--leave-kept-pages", "--kept-root", "/kept/./x"),
-                      ("--leave-kept-pages", "--kept-root", "/project"),
-                      ("--leave-kept-pages", "--kept-root", "/handoff-state/x/"),
-                      ("--leave-kept-pages", "--kept-root", "/var"),
-                      ("--leave-kept-pages", "--kept-root", "/kept//x")):
+    def test_the_options_for_the_kept_store_go_together(self):
+        leave, kept, stage = ("--leave-kept-pages",), ("--kept-root", "/kept"), ("--scan-stage", "/stage")
+        for extra in (leave, kept, stage, leave + kept, leave + stage, kept + stage,
+                      *(leave + stage + ("--kept-root", bad)
+                        for bad in ("kept", "/", "/kept:cold", "/kept/a b", "/.", "/kept/./x", "/kept//x",
+                                    "/project", "/handoff-state/x/", "/var"))):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
                 self.assertRaises(SystemExit, archive.main, self.argv(*extra))
 

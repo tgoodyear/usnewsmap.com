@@ -2062,9 +2062,12 @@ def find_kept(question):
         return None
     own = [Path(os.path.realpath(path, strict=True)) for path in question["own"]]
     # A mount can show part of the staging tree elsewhere, without its marks, but always as the
-    # same filesystem. A staging tree that is not there stops the lookup: no copy counts.
-    stage = question.get("stage")
-    stage_dev = os.stat(stage).st_dev if stage else None
+    # same filesystem. Without a mark the directory named is not the staging tree (an empty
+    # mountpoint has none), its filesystem says nothing, and no copy counts.
+    stage = Path(question["stage"])
+    if not any(os.path.lexists(stage / mark) for mark in STAGE_MARKS):
+        return None
+    stage_dev = os.stat(stage).st_dev
     for candidate in question["candidates"]:
         try:
             # strict: a link that cannot be read is not taken for a plain name.
@@ -2104,8 +2107,8 @@ class KeptStore:
     The child does not inherit the locks. Once it has not answered in time, or the run's total
     is spent, every later answer is None and those pages are archived."""
 
-    def __init__(self, roots, own, total_secs=None, stage=None):
-        self.roots, self.own, self.stage = roots, [str(path) for path in own], stage and str(stage)
+    def __init__(self, roots, own, stage, total_secs=None):
+        self.roots, self.own, self.stage = roots, [str(path) for path in own], str(stage)
         self.total = KEPT_TOTAL_SECS if total_secs is None else min(KEPT_TOTAL_SECS, total_secs)
         self.child, self.stopped, self.spent = None, None, 0.0
 
@@ -2304,7 +2307,7 @@ def bridge(args):
         kept = {}
         if roots:
             # Place and size only: the apply reads and compares the bytes.
-            with KeptStore(roots, own, kept_secs(), args.scan_stage) as store:
+            with KeptStore(roots, own, args.scan_stage, kept_secs()) as store:
                 sizes = [entry["size"] for job, files in plan["jobs"].items() for entry in files
                          if is_page(job, entry) and store.find(handoff_dir / "jobs" / entry["path"], entry,
                                                                record_of(job, files), read=False)]
@@ -2348,7 +2351,7 @@ def bridge(args):
                     "receipts/bridge.json is not the receipt of this batch's bridge plan")
         else:
             left_out = LeftOut(batch / "bridge-left-out.jsonl")
-            with KeptStore(roots, own, kept_secs(), args.scan_stage) as store:
+            with KeptStore(roots, own, args.scan_stage, kept_secs()) as store:
                 for job, files in plan["jobs"].items():
                     record = record_of(job, files)
                     # The page first: where its kept copy is comes from the record beside it.
@@ -2738,7 +2741,8 @@ def main(argv=None):
     two.add_argument("--kept-root", type=kept_root, action="append", default=[],
                      help="a directory of the kept store, which holds keep/ and buffer/ (repeatable)")
     two.add_argument("--scan-stage", type=Path,
-                     help="the scan staging tree: with it, a file on the same filesystem is not a kept copy")
+                     help="the scan staging tree, required with --leave-kept-pages: a file on its filesystem is "
+                          "not a kept copy")
     two.add_argument("--time-limit-mins", type=minutes,
                      help="when the caller stops this run: reading the kept store takes at most half of what "
                           "is left of it after the wait for the locks")
@@ -2809,8 +2813,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.step == "kept-reader":
         return kept_reader()
-    if args.step == "bridge" and args.leave_kept_pages != bool(args.kept_root):
-        parser.error("--leave-kept-pages and --kept-root go together")
+    if args.step == "bridge" and not args.leave_kept_pages == bool(args.kept_root) == bool(args.scan_stage):
+        parser.error("--leave-kept-pages, --kept-root and --scan-stage go together")
     if args.step == "bridge":
         args.kept_root = list(dict.fromkeys(args.kept_root))
         if len(args.kept_root) > MAX_KEPT_ROOTS:
