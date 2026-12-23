@@ -117,6 +117,7 @@ PAGE = "page"
 PAGE_SLUG = re.compile(r"(?P<lccn>[A-Za-z0-9]+)/(?P<date>\d{4}-\d{2}-\d{2})/ed-(?P<ed>\d+)/seq-(?P<seq>\d+)")
 KEPT_BATCH = re.compile(r"[A-Za-z0-9_-]+")
 KEPT_SETS = ("keep", "buffer")
+KEPT_ROOT = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
 # What stage_scans.py leaves at the top of the scan staging tree, which is pruned after four
 # days: a copy there is not a kept copy.
 STAGE_MARKS = (".stage-scans.lock", ".stage-scans.pruned")
@@ -2016,7 +2017,8 @@ def staged(path):
 def mounted_path(path, roots):
     """The file `path` leads to when only `roots` can be seen, as a step's container sees them:
     onprem-step.sh mounts each directory at its real path and at its own name. None when a link
-    on the way leads out of them."""
+    on the way leads out of them, or has a `..`, which can pass through a directory that is
+    not there in the container."""
     seen = {}
     for root in roots:
         with contextlib.suppress(OSError):
@@ -2031,7 +2033,10 @@ def mounted_path(path, roots):
         for at, part in enumerate(parts):
             real = os.path.join(real, part)
             if os.path.islink(real):
-                path = os.path.normpath(os.path.join(name, *parts[:at], os.readlink(real), *parts[at + 1:]))
+                link = os.readlink(real)
+                if ".." in link.split("/"):
+                    return None
+                path = os.path.normpath(os.path.join(name, *parts[:at], link, *parts[at + 1:]))
                 break
         else:
             return real
@@ -2200,8 +2205,10 @@ def leave_kept(source, target, entry, record, store, left_out):
 
 
 def kept_root(text):
-    if not text.startswith("/") or not text.strip("/") or ".." in text.split("/"):
-        raise argparse.ArgumentTypeError("an absolute path with no .., and not /")
+    """argparse type: a directory a retry can be given too. These are onprem-step.sh's rules for
+    kept-scans, and USNM_KEPT_SCANS separates directories with a colon."""
+    if not KEPT_ROOT.fullmatch(text) or ".." in text or not text.strip("/"):
+        raise argparse.ArgumentTypeError("an absolute path of letters, digits, . _ - and /, with no .., and not /")
     return text
 
 

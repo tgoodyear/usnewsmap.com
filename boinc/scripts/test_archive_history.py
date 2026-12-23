@@ -1330,6 +1330,18 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
         self.assertEqual(self.archived_pages(), [1, 2, 5])
 
+    def test_a_link_with_a_parent_part_does_not_count(self):
+        # The way through `unlisted` exists here and not in a retry's container.
+        root = Path(self.tmp.name).resolve()
+        (root / "unlisted").mkdir()
+        moved = self.keep(9)
+        link = self.keep(1)
+        link.unlink()
+        link.symlink_to(f"{root}/unlisted/../{moved.relative_to(root)}")
+        self.assertEqual(link.read_bytes(), b"synthetic page")
+        self.assertEqual(run(self.leave(*self.APPLY))[0], 0)
+        self.assertEqual(self.archived_pages(), [1, 2, 3, 5])
+
     def test_a_kept_directory_named_by_a_link_counts(self):
         self.keep(1, root="real")
         (Path(self.tmp.name) / "kept").symlink_to("real")
@@ -1437,7 +1449,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_the_option_and_the_kept_store_go_together(self):
         for extra in (("--leave-kept-pages",), ("--kept-root", "/kept"),
-                      ("--leave-kept-pages", "--kept-root", "kept"), ("--leave-kept-pages", "--kept-root", "/")):
+                      ("--leave-kept-pages", "--kept-root", "kept"), ("--leave-kept-pages", "--kept-root", "/"),
+                      ("--leave-kept-pages", "--kept-root", "/kept:cold"),
+                      ("--leave-kept-pages", "--kept-root", "/kept/a b")):
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()):
                 self.assertRaises(SystemExit, archive.main, self.argv(*extra))
 
