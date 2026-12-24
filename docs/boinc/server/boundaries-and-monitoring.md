@@ -108,7 +108,7 @@ The fail-closed behaviour of the controller, the archive and the feeder is uncha
 
 The 7-day p50 is 62 s and the p90 552 s, but both mostly describe the days before the 16 Nov change to 150-page refills and a dispatch-journal count near 9,000, which made every tick list and push far more; they are not what a tick takes now. The baseline is therefore the 18 Nov median, 660 s, not the 7-day one. Over the 36 hours to 02:20 UTC on 19 Nov, the p50 of the trailing hour exceeded 1,320 s in 15% of evaluations, never for more than 40 minutes at a stretch with two ticks or more, so it would not have fired: the old p90 rule (630 s) was over its limit in 52 of the 140 hours with ticks in the last seven days. Ticks lengthened as the journals grew (4,279 dispatch journals at 4:46 UTC on 17 Nov, 9,231 at 00:35 UTC on 19 Nov, while the daily p50 went from 309 s to 998 s), so when the held-page archive keeps `dispatch_journals` low the p50 should fall back well under the baseline; re-derive the constant from the same journal read then, and lower it. `controller_tick`'s slow limit (15 minutes) no longer makes a finished tick a failure: a tick that takes 40 minutes and succeeds is `tick_trend`'s concern only.
 
-**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`, `server_root_disk`), `source:controller` (`controller_tick`, `main_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
+**One alert per cause (#1698).** An unknown check carries `cause`, the source it waits on that is down: `source:server` (the refill window, both no-work and both shortage checks, `feeder_allocation`, `general_admission`, `handoff_r2_copy`, `main_timer_stopped`, `server_root_disk`), `source:controller` (`controller_tick`, `main_timer_stopped`, `archive_timer_stopped` and the controller signal checks), `source:backlog` (both no-work checks, except `usnm_qwen_no_work` under `qwen_admission`) or `source:clients` (both shortage checks, also with no own clients configured or none proven). An own host excluded as unproven makes no cause and no `collection` count. The alert raises one row per cause instead of one per check. `collection` carries `uncovered`, what it counts that no cause names (a model error such as `gpu_memory_packing`, a reset), and alerts only while that is above 0. After a healthy evaluation its 180-second hold runs down at half the rate it builds instead of clearing, so a source down two minutes in three still fires and a single failed read never does.
 
 **Rotation window (#1687).** A planned plan rotation onto a new app version stops the controller and leaves the queue empty for a while. `feed_status.py --rotation-start --state-dir DIR --minutes N --reason TEXT` (N at most 240) writes `rotation.json` in the evaluator's state directory. Until it ends, `cpu_shortage`, `usnm_ocr_no_work` and, when it is on, `main_timer_stopped` stay pending (the check carries `rotation_until`) and fire at its end if still true, and a missing controller tick doesn't count towards `collection`. The controller's checks stay unknown but carry `excused`, and the alert sends no row for them, even while another source's outage fires `collection`. Every other check, and a controller tick that fails, fires as usual. `--rotation-end --state-dir DIR` closes it early; an expired or malformed file is ignored. The order a rotation follows is in [boinc-ocr-bundles.md](../apps/ocr-bundles.md#rotating-a-plan-onto-a-new-worker-version).
 
@@ -225,6 +225,27 @@ To turn it on, in this order:
 3. Add `--timer-state` to the controller source's `SOURCE_ARGS` and check that `controller.json` has `timer_active`.
 4. Set `"main_timer_stopped": true` in the evaluator config. That resets the durations once.
 
+#### Archive timer left stopped
+
+On 19 Nov 2026 a cutover stopped the controller and archive timers and started only the controller timers again (#2052). With no archive running, the dispatch journals grew toward their cap. `pause-timers.sh` now restores every timer it stopped, and this check covers a pause that was never resumed or was made by hand.
+
+With `--archive-timer-state`, the controller source adds `archive_timers`: how many held-page archive timers are enabled, how many of those are not active, and when the one stopped longest was stopped. It finds the enabled timers from the links in `/etc/systemd/system/timers.target.wants`, because `systemctl list-unit-files` leaves out the enabled instances of a template, and reads each one's state with `systemctl show`. No unit name leaves the host. Like `timer_active`, the field travels in the `no_recent_controller_tick` document, and it is left out when it can't be read.
+
+With `"archive_timer_stopped": true` in the evaluator config it becomes a check:
+
+- It is healthy while no enabled archive timer has been stopped for six hours (`ARCHIVE_TIMER_STOPPED_S` in `feed_status.py`). A disabled timer is not counted.
+- After six hours it is pending for 10 minutes, then fires with reason `archive_timer_stopped`. `seconds` says how long the timer has been stopped, and `stopped` and `enabled` are the counts. A timer that has not been active since boot counts from boot, and the 10 minutes cover one that is enabled a moment before it is started.
+- It is unknown with `timer_state_not_reported` when the controller source has no such field or is down for another reason than a missing tick.
+
+An archive run stops controller timers, never archive timers, so a run does not count toward the six hours. A maintenance pause does. The longest of the pauses made with `pause-timers.sh` on 23 Dec 2026 took 3 hours 50 minutes. A pause of over six hours fires the check, and a rotation window does not defer it. The time comes from systemd, so a gap in evaluations or a config change does not start it again.
+
+To turn it on, in this order:
+
+1. Deploy a dashboard that accepts the check (`OPTIONAL_CHECKS` in `crates/usnm-ocr-dash/src/feed.rs`).
+2. Update the feed monitor's scripts on the controller host and on the evaluator's host.
+3. Add `--archive-timer-state` to the controller source's `SOURCE_ARGS` and check that `controller.json` has `archive_timers` with the number of enabled archive timers you expect.
+4. Set `"archive_timer_stopped": true` in the evaluator config. That resets the other checks' durations once.
+
 #### Server root disk
 
 On 16 Dec 2026 a controller tick failed in submit because the BOINC server's root filesystem was full (#2508). No check watched its free space.
@@ -278,6 +299,7 @@ PUSH_URL="http://[existing-dashboard]/api/feed-source/server"
 # (--maintenance-unit, #835: the daily held-page archive pauses the controller; its failures fire `controller_tick` only when the controller then has no good tick for 30 minutes.)
 # (--archive-runs, #835: every archive unit's latest run, so `usnm_ocr_no_work` waits for the pause; see "Held-page archive runs".)
 # Add --timer-state (#2118) to report whether --unit's timer is active, for the optional `main_timer_stopped` check; see "Main timer left stopped".
+# Add --archive-timer-state (#2052) to report the enabled archive timers that are not active, for the optional `archive_timer_stopped` check (see "Archive timer left stopped").
 # Add --discover-plans (#1690) to also check every other plan's tick. Before the per-plan template, --unit is usnm-boinc-priority-controller.service.
 # backlog: SOURCE_ARGS="backlog --dashboard https://[dashboard-name]/api/view.json --requests [qwen-state]/requests --outbox [outbox]/[qwen-campaign] --selection [read-only-selected.jsonl]"
 # each own client: SOURCE_ARGS="client --data-dir [existing-boinc-data-dir]"

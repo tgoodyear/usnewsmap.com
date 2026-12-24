@@ -1432,6 +1432,83 @@ class MaintenanceTests(unittest.TestCase):
                         if argv:
                             read.assert_called_once_with(main)
 
+    def test_archive_timers_counts_the_enabled_ones_and_when_the_first_stopped(self):
+        # #2052: on 19 Nov 2026 a cutover left the archive timers stopped, and nothing said so.
+        states = {"usnm-boinc-held-archive.timer": ("active", 0),
+                  "usnm-boinc-held-archive@native-feed-4.timer": ("inactive", 4000),
+                  "usnm-boinc-held-archive@native-feed-7.timer": ("failed", 3000),
+                  "usnm-boinc-held-archive-native-feed-8.timer": ("active", 2000)}
+
+        def show(argv, **_):
+            state, left = states[argv[2]]
+            return f"ActiveState={state}\nInactiveEnterTimestampMonotonic={left * 1000000}\n".encode()
+
+        with fixture() as root, patch.object(C, "TIMER_WANTS", root), patch.object(C, "run", side_effect=show), \
+                patch.object(C.time, "time", return_value=NOW), \
+                patch.object(C.time, "clock_gettime", return_value=5000):
+            self.assertEqual(C.archive_timers(), {"enabled": 0, "stopped": 0, "stopped_since": None})
+            (root / "usnm-boinc-priority-controller@main.timer").touch()
+            for name in states:
+                (root / name).symlink_to("/nonexistent/" + name)  # a link to a missing unit still counts
+            self.assertEqual(C.archive_timers(), {"enabled": 4, "stopped": 2, "stopped_since": NOW - 2000})
+            # Never active since boot: stopped since boot.
+            states["usnm-boinc-held-archive.timer"] = ("inactive", 0)
+            self.assertEqual(C.archive_timers(), {"enabled": 4, "stopped": 3, "stopped_since": NOW - 5000})
+            with patch.object(C, "run", return_value=b""), self.assertRaises(ValueError):
+                C.archive_timers()
+        with fixture() as root, patch.object(C, "TIMER_WANTS", root / "missing"), self.assertRaises(OSError):
+            C.archive_timers()
+
+    def test_archive_timer_stopped_is_opt_in_and_rides_along_with_a_stale_tick(self):
+        record = {"enabled": 5, "stopped": 1, "stopped_since": NOW - 100}
+        tick = {"ok": True, "seconds": 5, "finished_at": NOW}
+        with fixture() as root:
+            output = root / "controller.json"
+            for argv, read, expected in ((["--archive-timer-state"], record, record),
+                                         (["--archive-timer-state"], OSError("x"), None), ([], record, None)):
+                for ticked in (True, False):
+                    with self.subTest(argv=argv, read=read, ticked=ticked), \
+                            patch.object(C, "controller", return_value=tick,
+                                         side_effect=None if ticked else C.NoRecentTick()), \
+                            patch.object(C, "reported_tick_age", return_value=1234), \
+                            patch.object(C, "archive_timers", side_effect=[read]) as reader, \
+                            patch.object(C.time, "time", return_value=NOW):
+                        C.main(["controller", *argv, "--output", str(output)])
+                        document = json.loads(output.read_text())
+                        self.assertEqual((document.get("tick"), document.get("archive_timers")),
+                                         (tick if ticked else None, expected))
+                        self.assertEqual(reader.called, bool(argv))
+        config = {"server": "/server", "controller": "/controller"}
+        watched = config | {"archive_timer_stopped": True}
+        docs = CollectionTests.documents(self)
+        with patch.object(C, "read_source", side_effect=lambda path: deepcopy(docs[path])), \
+                patch.object(C.time, "time", return_value=NOW):
+            self.assertNotIn("archive_timer_stopped", C.collect(config))
+            self.assertEqual(C.collect(watched)["archive_timer_stopped"], {"timers": None})
+            docs["/controller"]["archive_timers"] = record
+            self.assertEqual(C.collect(watched)["archive_timer_stopped"], {"timers": record})
+            self.assertNotIn("archive_timer_stopped", C.collect(config))
+            bad = (None, [], {"enabled": 5}, record | {"stopped": 6}, record | {"stopped": 0},
+                   record | {"stopped_since": None}, record | {"stopped_since": NOW + 1},
+                   record | {"enabled": C.MAX_ARCHIVE_TIMERS + 1}, record | {"name": "x"})
+            for value in bad:
+                with self.subTest(value=value):
+                    docs["/controller"]["archive_timers"] = value
+                    facts = C.collect(watched)
+                    self.assertEqual(facts["sources"]["controller"]["reason"], "unavailable_or_invalid")
+                    self.assertEqual(facts["archive_timer_stopped"], {"timers": None})
+            envelope = {"schema_version": 1, "source": "controller", "observed_at": NOW, "error": C.NO_RECENT_TICK}
+            for fields, expected in (({"archive_timers": record}, record), ({}, None),
+                                     *(({"archive_timers": value}, None) for value in bad),
+                                     ({"archive_timers": record, "observed_at": NOW - C.MAX_AGE - 1}, None),
+                                     ({"archive_timers": record, "error": "source unavailable"}, None)):
+                with self.subTest(fields=fields):
+                    docs["/controller"] = envelope | fields
+                    self.assertEqual(C.collect(watched)["archive_timer_stopped"], {"timers": expected})
+            for value in ("yes", 1, None):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    C.collect(config | {"archive_timer_stopped": value})
+
     def test_main_timer_stopped_is_opt_in_and_reads_the_timer_and_the_unsent_ocr_work(self):
         config = {"server": "/server", "controller": "/controller"}
         watched = config | {"main_timer_stopped": True}
