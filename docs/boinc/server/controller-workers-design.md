@@ -2,7 +2,7 @@
 
 Status: design only, 24 Dec 2026. No code or production change goes with this document.
 
-Today a timer starts one process per plan, and that process does everything in order: read the inventory, collect, claim, export, submit, report. This document proposes separate long-running workers that take work from a queue in PostgreSQL. It builds on [host-locking-design.md](host-locking-design.md), which covers how to shorten the locks. Of that design, only stage 0 (lock telemetry) is built.
+Today a timer starts one process per plan, and that process does everything in order: read the inventory, collect, claim, export, submit, report. This document proposes separate long-running workers that take work from a queue in PostgreSQL, and checks that keep a job no worker can complete from ever being sent. It builds on [host-locking-design.md](host-locking-design.md), which covers how to shorten the locks. Of that design, only stage 0 (lock telemetry) is built.
 
 ## 1. What goes wrong today
 
@@ -25,6 +25,10 @@ Three causes:
 - **The refill waits for everything before it.** Collection comes first in a tick, so a slow collect delays the claim that keeps volunteers supplied. The main plan reached its claim step 8 times in the day.
 - **A plan waits for other plans.** The admission lock is held from a plan's claim to its last submit.
 - **Maintenance stops the plan.** The held archive stops the main plan's timer while it runs. On the evening of 24 Dec the main plan had gaps of 61 and 39 minutes between ticks.
+
+A fourth fault is separate from the order of steps, and splitting the tick would not fix it:
+
+- **Jobs that cannot succeed reach volunteers (#2600).** A change on 21 Dec made the exporter compute some job ids in a way the released worker does not. The worker rejects such a job on every computer. Of the single-page jobs created from 21 to 24 Dec, 2,601 had such an id. None succeeded, and by the evening of 24 Dec 2,331 had failed at least once. Over the same days 12,241 other single-page jobs succeeded and none failed this way. Each bad job may use up to three volunteers' attempts before BOINC gives up. Until the server check of 24 Dec (#2626), nothing stopped more of them being sent. Section 4 is about this.
 
 ## 2. Is there a queue already?
 
@@ -53,6 +57,8 @@ No new broker (NATS, RabbitMQ or Kafka). The Kafka client in this repository ser
 - A room reservation and the job that uses it can commit in one transaction. A separate broker cannot do that.
 - The volume is small: thousands of pages an hour.
 
+The controller-job table is only a list of hints. The tables for reservations, page ownership and open pairings (sections 4 and 5) are different: they are safety state, and section 5 says how they are restored.
+
 `NOTIFY` wakes an idle worker. Notifications are lost while a worker is disconnected, so every worker also polls, about every 30 s. A lost notification then costs seconds, never work.
 
 ### A job says where to look, not what to do
@@ -60,20 +66,24 @@ No new broker (NATS, RabbitMQ or Kafka). The Kafka client in this repository ser
 The journals and the bridge's job records stay the record of truth. A queue row means "plan P may need a refill" or "job J has a result to collect". The worker reads the current state and decides. So:
 
 - A row delivered twice is harmless: the second worker finds nothing to do.
-- A lost or deleted table can be rebuilt from the journals.
+- A lost or deleted job table can be rebuilt, from the journals, the claim records, the configured plans and the current inventory. Journals alone are not enough: a claim can need renewing before it has a journal, and an empty plan waiting for its first refill has none.
 - An uncertain submission is still settled by reconciling its record, as today. The queue never retries a submit by itself.
 
 ### The workers
 
 | Worker  | Does                                 | Woken by                             | Must not wait for                             |
 | ------- | ------------------------------------ | ------------------------------------ | --------------------------------------------- |
-| Refill  | Claim, export, submit                | Unsent work below the low mark       | Collect, archive, reports                     |
+| Refill  | Claim, export, submit                | Unsent work at or below the low mark | Collect, archive, reports                     |
 | Collect | Spool out results, collect, settle   | Results returned                     | Refill of any plan                            |
 | Renew   | Extend claim leases                  | Its own clock, well inside the lease | Anything that takes longer than a few seconds |
-| Archive | Move settled journals out, in slices | Journal count above a mark           | It never stops another worker                 |
+| Archive | Move settled journals out, in slices | Journal count above a mark           | Another plan's work                           |
 | Observe | Inventory, reports, health line      | Its own clock                        | Any lock                                      |
 
-Rows carry a priority. Refill for an empty queue comes first.
+Rows carry a priority. Refill for an empty queue comes first. The low mark is inclusive, as in the scheduler today (`pending <= low_target`), because a one-slot plan's low mark can be zero.
+
+The archive's dispatch step removes controller state and hand-off journals, so it still pauses the plan being archived: the tick and every worker of that plan stop and drain first. Other plans go on.
+
+Gold onboarding and promotion, and the native and container spot checks, stay in the tick until a worker is given their schedule, state and reservations. The tick is not retired before that.
 
 ### Limits that remain
 
@@ -81,37 +91,74 @@ Rows carry a priority. Refill for an empty queue comes first.
 - **One plan's hand-off steps stay serial at first.** The per-plan hand-off lock is exclusive for a whole step. Until it is narrowed, a plan's refill can wait for one collect step, though not for a whole collect phase.
 - **PostgreSQL becomes needed for collection too,** not just for claims. If it is down, workers finish the step they hold and wait.
 
-## 4. What has to change first
+## 4. Jobs that cannot succeed
 
-- **`state.json`.** One process owns it for a whole tick and rewrites it whole. Two workers would overwrite each other. Each field needs one owning worker, or has to move to a table row updated under the plan's lease generation.
-- **Room checks.** Admission makes two plans' room checks safe. The reservation ledger (L1 in the locking design) replaces it. This design puts the ledger in PostgreSQL, not in a JSON file, so a reservation is one transaction. The rules for when a charge is released do not change.
+**The rule: no job goes to volunteers unless the released worker is known to accept it.** If that cannot be shown, the job is not sent. An empty queue is better than a queue of jobs that waste volunteers' time.
+
+The fault in #2600 passed our tests because the tests compared the new exporter with the new worker code. Volunteers were running the older, released worker. So every check here uses the released worker, not the code beside the exporter.
+
+### Before a job is sent
+
+1. **A check on every change.** The build keeps a fixed set of job files covering each kind of job: single page, bundle, line job, retry, native, and scores that round differently. CI builds them with the new exporter and gives them to every worker version BOINC may still send. A rejection fails the build. This would have stopped the 21 Dec change before release.
+2. **A check on every job.** Just before a workunit is created, the server runs the released worker's own acceptance check on the exact bytes to be sent: id, contract version, limits, and that each input exists with the stated digest. It does this for every worker version the job could go to. A worker release therefore ships its acceptance check as a small program that the server keeps beside that version. Version 106 has none. Until it is retired, the id check the server has had since 24 Dec (`exact_only`, #2626) covers the one mismatch we know of, and the CI set covers the rest.
+3. **A small first batch.** A new pairing of exporter build, worker version and kind of job starts closed. It may send a few jobs, and opens when enough of them have succeeded on at least two computers. Until then the previous exporter build keeps feeding the queue. This catches what a check cannot see, such as a job that runs out of memory.
+
+A job that fails check 2 gets no workunit. It is set aside with its reason, its page keeps its place for a corrected job, and an alert is raised on the first one.
+
+### If one gets through
+
+4. **Stop on a pattern.** The worker reports a refusal with its own exit code, separate from a crash or a computer's fault. When three different jobs of one pairing are refused on two or more computers, that pairing closes at once and submits stop. Failures are counted by pairing and reason as well as by computer, so the health line can tell bad jobs from a failing computer.
+5. **Do not try a refused job again.** A second refusal of the same job, from another computer, ends it. Today it goes on to the third.
+6. **Recall.** Every job records its exporter build. One command lists the open jobs of a pairing and cancels them, with a dry run first. On 24 Dec finding and cancelling them was done by hand.
+
+### Remaking the pages
+
+A cancelled or refused job's page goes back through export and gets a new job, with a new id, that passes check 2. The old job is never sent again.
+
+### What this does and does not promise
+
+Checks 1 and 2 stop any job that the released worker would refuse on reading it. They cannot foresee every failure while a job runs. For those, the first batch and the stop limit how many jobs are lost.
+
+## 5. What has to change first
+
+- **`state.json`.** One process owns it for a whole tick and rewrites it whole. Giving each field one owner is not enough, because each writer would still save its old copy of the others' fields. Each writer, the tick included, needs its own file or table row, or has to lock, read again, change its own fields and write. This comes before stage 4.
+- **Room checks.** Admission makes two plans' room checks safe. The reservation ledger (L1 in the locking design) replaces it, in PostgreSQL. A transaction alone does not stop two plans reserving the same room, so the read, the check and the reservation run under one lock (one row that every plan locks first). Charges cover the global cap and, for native plans, each computer's slots, for submits and spot replays alike. A charge stays until the inventory counts the work.
 - **Page ownership.** The ownership check in L1 is still needed before two plans may export side by side. It becomes a unique row per page.
+- **Restoring safety state.** Reservations and page owners must not come back from an old backup as they were: a missing row could let two plans use the same room or export the same page. After a restore every worker stays stopped, the lease generation is raised so that older steps are refused, steps in flight are drained, and the rows are rebuilt from the journals, the bridge's records and the inventory. Only then do workers start.
+- **Lease ownership.** Today one tick holds the plan's lease and the local `controller.lock`. A worker cannot take the same lease, and if it shared the tick's, the tick could release it while the worker still ran. The lease moves to a holder that outlives both, which renews it and hands each worker its generation. The lease is released only when no worker holds it. The local run lock narrows to one per worker.
 - **Fencing.** Every worker's writes carry the plan's lease generation, and the host refuses an old one, as it does today.
 
-## 5. Stages
+## 6. Stages
 
 Each stage has a flag, a rollback and 24 hours of measurement before the next.
 
-1. **Refill first, inside today's tick.** When unsent work is under the low mark, run the refill before collection, and give collection a time budget. No new process, table or lock. The backlog is still counted against the cap. Rollback: drop the flag.
+0. **Bad-job checks.** Section 4, starting with the CI set (1), then the pattern stop (4) and the exporter build on each job (6), then the worker's acceptance program with the next worker release (2, 5) and the first batch (3). These work with today's tick and wait for none of the stages below. No worker takes over submitting (stage 4) before checks 1 to 4 are live.
+1. **Refill first, inside today's tick.** When BOINC has fewer unsent jobs than a set number, run the refill before collection, and give collection a time budget. No new process, table or lock. The backlog is still counted against the cap. Container plans only: a native plan's collect can find a result that must pause the plan, so its refill stays after it, in the later refill worker too, until an equal check runs before the refill. Rollback: drop the flag.
 2. **Job table in shadow.** The tick writes rows and a worker logs what it would have done. Nothing acts on them. Rollback: stop the worker.
 3. **Reservation ledger.** Stages 1 and 2 of the locking design, with the ledger in PostgreSQL.
-4. **Refill worker,** for one native plan and then the main plan. The tick stops refilling a plan that has the flag. Rollback: clear the flag once the worker's reservations are settled.
-5. **Archive in slices.** Section 4 of the locking design. The main timer is no longer stopped for it.
-6. **Collect and renew workers.** The timer then runs only a periodic check that rebuilds missing rows from the journals.
+4. **Refill worker,** for the main plan first, then a native plan once it has the pause check from stage 1. Needs separate state, the lease holder and the ledger from section 5. The tick stops refilling a plan that has the flag. Rollback: clear the flag once the worker's reservations are settled.
+5. **Archive in slices.** Section 4 of the locking design, after its split of the host locks (L2). Only the plan being archived pauses.
+6. **Observe, collect and renew workers.** Observe comes first, since it writes the rows that wake the others. Renew needs the short claim-shard locks (L3), or it would wait behind whole hand-off steps. The timer then runs the periodic check that rebuilds missing rows, and gold and spot work until those have a worker.
 
-Stage 1 is worth doing alone: it needs none of the rest.
+Stages 0 and 1 are worth doing alone: they need none of the rest.
 
-## 6. How we will know it works
+## 7. How we will know it works
 
 - Time from "unsent below the low mark" to the next submit: p50 and p90. This is the main measure.
 - Unsent jobs, and hours a day at zero.
 - Failed claims and failed renewals, as a share of those run.
 - Lock wait per lock, from the stage 0 telemetry.
+- Jobs refused by a worker, by exporter build and worker version. The target is zero.
+- For any that get through: jobs sent before the pairing closed.
 - Must stay at zero: duplicate workunit names, pages exported by two plans, and uncertain submissions older than one reconcile.
 
-Tests: the concurrency harness in the locking design, with workers killed between the reservation, the write-ahead record, the submit and the row's completion.
+For section 4, a test replays the 21 Dec change against worker version 106. CI must reject it, the server check must refuse it, and with both turned off the pattern stop must close it within its limit.
 
-## 7. Open questions
+For the workers: the concurrency harness in the locking design, with workers killed between the reservation, the write-ahead record, the submit and the row's completion.
+
+## 8. Open questions
 
 - One controller process with several workers inside it, or one service per worker? Separate services restart and deploy on their own. One process is simpler to fence. This document leans to separate services.
 - What time budget should collection have in stage 1? It should come from a replay of recent ticks, not a guess.
+- How many jobs in a first batch, and how many successes open it? It should be small enough to waste little and large enough to include each kind of job.
+- May the pattern stop also cancel the unsent jobs of a pairing by itself? This document has it stop new submits, and leaves the cancel to an operator.
