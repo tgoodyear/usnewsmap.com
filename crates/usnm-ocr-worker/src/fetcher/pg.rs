@@ -96,7 +96,7 @@ impl Db {
         })
     }
 
-    pub(super) async fn client(&self) -> anyhow::Result<Arc<Client>> {
+    pub(crate) async fn client(&self) -> anyhow::Result<Arc<Client>> {
         let mut session = self.session.lock().await;
         if let Some(s) = session.as_ref() {
             if !s.client.is_closed() {
@@ -119,6 +119,12 @@ impl Db {
             task,
         });
         Ok(client)
+    }
+
+    /// Drop the session, so the next call connects anew: for one that stopped
+    /// answering without closing.
+    pub(crate) async fn discard(&self) {
+        *self.session.lock().await = None;
     }
 }
 

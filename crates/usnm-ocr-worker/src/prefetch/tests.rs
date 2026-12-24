@@ -7,6 +7,8 @@ use chrono::NaiveDate;
 use std::sync::atomic::AtomicUsize;
 use usnm_core::ids::PageKey;
 
+mod inventory_tests;
+
 fn row(lccn: &str, y: i32, seq: u16, lang: &str) -> ManifestRow {
     let key = PageKey::new(lccn, NaiveDate::from_ymd_opt(y, 5, 3).unwrap(), 1, seq).unwrap();
     ManifestRow::new(&key, "batch_x", 1, Some(lang.into()), "detected", 0.5)
