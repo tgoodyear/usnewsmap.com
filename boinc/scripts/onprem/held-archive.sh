@@ -507,12 +507,17 @@ pause_controller() {
   if $OWN_TICK_LETS_GO; then
     : > "$GAP_FILE"
     flock -u 9
+  else
+    # After a gap or a tick before the batch the lock is free: take it back before the wait, so
+    # other plans skip through a tick that outlasts the gap.
+    flock -w 60 9 || die "the archive lock is held by another process after the gap"
+    rm -f "$GAP_FILE"
   fi
   until state=$(systemctl is-active "$UNIT.service" || true); [ "$state" = inactive ] || [ "$state" = failed ]; do
     [ $SECONDS -lt $deadline ] || die "a controller tick is still running after $allowed seconds"
     sleep $((deadline - SECONDS < 5 ? deadline - SECONDS : 5))
   done
-  # Taken back here, or, without OWN_TICK_LETS_GO, after a gap or a tick before the batch.
+  # Already held without OWN_TICK_LETS_GO; taking it again is a no-op then.
   flock -w 60 9 || die "the archive lock is held by another process after the plan's tick"
   rm -f "$GAP_FILE"
   if [ -n "$TICK_LOCK" ]; then

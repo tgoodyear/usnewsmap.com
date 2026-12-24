@@ -135,7 +135,9 @@ case "$1" in
       # the timer stopped, while it waits for the plan's own tick).
       *.service)
         if [ -n "$FAKE_OWN_TICK" ] && [ "$(cat "$FAKE_TIMER")" = inactive ] &&
+          { [ -z "$FAKE_OWN_TICK_AFTER_APPLY" ] || grep -q -- '--apply' "$FAKE_LOG"; } &&
           [ "$(cat "$FAKE_OWN_TICK_N" 2> /dev/null || echo 0)" -lt "$FAKE_OWN_TICK" ]; then
+          # (With FAKE_OWN_TICK_AFTER_APPLY only after a batch: the tick a gap started, outlasting it.)
           # The plan's own tick, still running after its timer was stopped for a pause: what
           # another plan's tick would see meanwhile.
           n=$(cat "$FAKE_OWN_TICK_N" 2> /dev/null || echo 0); echo $((n + 1)) > "$FAKE_OWN_TICK_N"
@@ -671,6 +673,23 @@ class HeldArchive(unittest.TestCase):
                                         **env)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertIn("own tick running: archive lock held, gap file absent", self.log())
+
+    def test_a_tick_that_outlasts_the_gap_is_waited_out_with_the_archive_lock_held(self):
+        # The gap lets the lock go; without OWN_TICK_LETS_GO the pause after it takes the lock
+        # back before waiting for a tick still running, so other plans skip through that wait.
+        (self.root / "left").write_text("5")
+        done = self.run_archive("--max-batches", "2", "--gap-mins", "1", "--tick-lock", "", FAKE_OWN_TICK="2",
+                                FAKE_OWN_TICK_N=str(self.root / "own"), FAKE_OWN_TICK_AFTER_APPLY="1",
+                                USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
+        log = self.log()
+        own = [line for line in log if line.startswith("own tick running")]
+        self.assertEqual(own, ["own tick running: archive lock held, gap file absent"] * 2, log)
+        # Both are in the pause after the gap, before the second batch.
+        applies = [i for i, line in enumerate(log) if line.startswith("tool dispatch") and "--apply" in line]
+        ticks = [i for i, line in enumerate(log) if line.startswith("own tick running")]
+        self.assertTrue(applies[0] < ticks[0] and ticks[-1] < applies[1], log)
 
     def test_the_closing_dry_run_lets_the_locks_go_and_the_batches_do_not(self):
         # The closing dry run only reads: other plans tick while it does. A batch never runs so.
