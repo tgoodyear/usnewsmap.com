@@ -261,8 +261,8 @@ fn child_timeout(
         ),
         (Reason::ExactIdentity, None) => {
             ensure!(
-                parent.attempt == 0 && parent.exact_only()?,
-                "an exact-identity retry (#2600) is for a first attempt whose id hashes the exact score and not the legacy one"
+                parent.exact_only()?,
+                "an exact-identity retry (#2600) is for a job whose id hashes the exact score and not the legacy one"
             );
             Ok(None)
         }
@@ -297,6 +297,10 @@ fn check_request(request: &Request<'_>) -> anyhow::Result<()> {
         ensure!(
             request.nonce.is_empty(),
             "an exact-identity retry reads no wu-terminal proof; --nonce is for the other reasons"
+        );
+        ensure!(
+            request.target_hosts.is_empty(),
+            "an exact-identity retry keeps the parent's placement; --target-host is for the other reasons"
         );
     } else {
         ensure!(
@@ -345,6 +349,37 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     if let Some(bytes) = stores.handoff.get(&index).await? {
         let saved: Index = serde_json::from_slice(&bytes)?;
         ensure!(boinc::is_sha256(&saved.child), "the retry index is damaged");
+        if request.reason == Reason::ExactIdentity {
+            // A repeat still proves itself (#2600): the parent is exact-only and its child was
+            // made by an exact-identity retry, not one for another reason.
+            let (record_bytes, _) = parent_files(request, stores.handoff).await?;
+            let parent: Record = serde_json::from_slice(&record_bytes)?;
+            ensure!(
+                parent.job.id == id && parent.job.exact_only()?,
+                "{id} is not exact-only: an exact-identity retry is for a job whose id hashes the exact score and not the legacy one"
+            );
+            let child = stores
+                .handoff
+                .get(&format!("dispatch/jobs/{}/record.json", saved.child))
+                .await?
+                .with_context(|| {
+                    format!(
+                        "{id} was retried, but its child {} has no journal in the hand-off",
+                        saved.child
+                    )
+                })?;
+            let child: Record = serde_json::from_slice(&child)?;
+            let reason = child
+                .retry
+                .as_ref()
+                .and_then(|r| r.provenance.as_ref())
+                .map(|p| (p.retry_of.as_str(), p.reason));
+            ensure!(
+                reason == Some((id, Reason::ExactIdentity)),
+                "{id} was retried for another reason (child {}); an exact-identity retry does not take it over",
+                saved.child
+            );
+        }
         return Ok(Outcome::Prepared {
             child: saved.child,
             exported: false,

@@ -1616,11 +1616,66 @@ async fn an_exact_only_parent_gets_a_legacy_id_child_from_its_journal_and_marker
         assert_eq!(
             fx.run(&request).await.unwrap(),
             Outcome::Prepared {
-                child,
+                child: child.clone(),
                 exported: false
             }
         );
+        // A repeat still proves itself: a child made for another reason is not taken over.
+        let path = format!("dispatch/jobs/{child}/record.json");
+        let mut other: Record =
+            serde_json::from_slice(&fx.handoff.get(&path).await.unwrap().unwrap()).unwrap();
+        other
+            .retry
+            .as_mut()
+            .unwrap()
+            .provenance
+            .as_mut()
+            .unwrap()
+            .reason = Reason::SegfaultOnce;
+        fx.handoff
+            .put(
+                &path,
+                serde_json::to_vec_pretty(&other).unwrap(),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        let error = format!("{:#}", fx.run(&request).await.unwrap_err());
+        assert!(error.contains("retried for another reason"), "{error}");
     }
+}
+
+#[tokio::test]
+async fn an_exact_identity_repeat_refuses_a_parent_that_is_not_exact_only() {
+    // A job retried for another reason has an index too; the exact-identity reason refuses it.
+    let mut fx = Fx::queue_fed().await;
+    fx.put_live().await;
+    fx.handoff
+        .put(
+            &format!("dispatch/retries/{}.json", fx.id()),
+            serde_json::to_vec(&serde_json::json!({ "child": "c".repeat(64) })).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    fx.parent.stage = Stage::Failed;
+    let error = format!("{:#}", fx.run(&exact_request(&fx)).await.unwrap_err());
+    assert!(error.contains("is not exact-only"), "{error}");
+}
+
+#[tokio::test]
+async fn an_exact_only_retry_is_retried_like_a_first_attempt() {
+    // #2600: a retry prepared between #2574 and #2601 hashed the score too.
+    let mut job = Fx::new().await.parent.job.clone();
+    job.attempt = 1;
+    job.retry_of = Some("d".repeat(64));
+    job.message.score = Some(0.235_294_117_647_058_82);
+    job.id = job.exact_identity().unwrap();
+    assert!(job.exact_only().unwrap());
+    assert_eq!(
+        super::child_timeout(Reason::ExactIdentity, &job, None).unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
@@ -1653,6 +1708,13 @@ async fn an_exact_identity_retry_refuses_a_job_that_does_not_prove_itself() {
                 ..exact_request(&fx)
             },
             "keeps the parent's settings",
+        ),
+        (
+            Request {
+                target_hosts: &[7],
+                ..exact_request(&fx)
+            },
+            "keeps the parent's placement",
         ),
     ] {
         fx.refused(&request, why).await;

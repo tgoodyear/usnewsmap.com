@@ -133,9 +133,10 @@ pub const EXACT_ONLY_NOTE: &str =
     "written by usnm-boinc on the server: the job id hashes the exact score, which workers built before #2574 read another way, so no worker can run it; settled as failed for an exact-identity retry (#2600)\n";
 
 /// Settles reserved exact-only job `id` (#2600) without a workunit, for a caller that holds
-/// the root's lock: writes `usnm_<id>_no_output_files` in the project's `results` directory,
-/// the marker BOINC leaves for a unit that returned no files. The inventory then reports that
-/// directory as the job's failed spool, and `spool-out` and the hand-off `collect` mark the
+/// the root's lock: writes `usnm_<id>_no_output_files` in the project's `results/0` spool
+/// directory (made if missing; the scheduler and `spool-out` take only a spool under
+/// `results/`), the marker BOINC leaves for a unit that returned no files. The inventory then
+/// reports that directory as the job's failed spool, and `spool-out` and the hand-off `collect` mark the
 /// job `failed`, as for a single-page unit that failed for good; `--dead-letter-failed` then
 /// dead-letters it and `controller-retry --reason exact-identity` can retry it under an id
 /// workers accept. The record stays `reserved`, so a later submit finds the marker and does
@@ -143,8 +144,8 @@ pub const EXACT_ONLY_NOTE: &str =
 pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyhow::Result<bool> {
     let id = &record.job.id;
     ensure!(
-        record.job.exact_only()?,
-        "job {id} is not exact-only; submit it"
+        record.settles_exact_only()?,
+        "job {id} is not an exact-only job off the work queues; it is not settled"
     );
     ensure!(
         record.stage == Stage::Reserved && record.bundle.is_none(),
@@ -156,7 +157,9 @@ pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyho
         "no results directory in {}",
         project.display()
     );
-    let marker = results.join(format!("usnm_{id}_no_output_files"));
+    let spool = results.join("0");
+    std::fs::create_dir_all(&spool)?;
+    let marker = spool.join(format!("usnm_{id}_no_output_files"));
     if marker.try_exists()? {
         return Ok(false);
     }
@@ -566,7 +569,7 @@ mod tests {
     #[tokio::test]
     async fn a_reserved_exact_only_page_is_settled_without_a_workunit() {
         // #2600: reserved, alone or requeued out of a bundle before this change, it is never
-        // given to BOINC. The marker in `results` is what the inventory reports as its spool.
+        // given to BOINC. The marker in `results/0` is what the inventory reports as its spool.
         let (s, ids) = Server::new(&[1]);
         let (alone, requeued) = (s.exact(2), s.exact(3));
         let mut r = load(&s.root, &requeued).unwrap();
@@ -581,12 +584,13 @@ mod tests {
         assert!(s.calls().is_empty());
         let results = s.project.join("results");
         std::fs::create_dir_all(&results).unwrap();
+        let spool = results.join("0");
         for id in [&alone, &requeued] {
             let out = submit(&s.root, &s.project, std::slice::from_ref(id), Some(106))
                 .await
                 .unwrap();
             assert_eq!(out.alone, vec![id.clone()]);
-            let marker = results.join(format!("usnm_{id}_no_output_files"));
+            let marker = spool.join(format!("usnm_{id}_no_output_files"));
             assert_eq!(std::fs::read(&marker).unwrap(), EXACT_ONLY_NOTE.as_bytes());
             assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
             // Again: the marker is there and nothing changes.
@@ -612,7 +616,34 @@ mod tests {
         assert!(!calls[0].contains(&more));
         // The hand-off collect then fails it for good, as a unit with no output files.
         for id in [&alone, &requeued, &more] {
-            collected_as_no_output(&s, &results, id).await;
+            collected_as_no_output(&s, &spool, id).await;
         }
+    }
+
+    #[tokio::test]
+    async fn an_exact_only_page_of_an_explicit_cohort_is_refused_not_settled() {
+        // #2600: no work queue, so its plan could not dead-letter it; a failed record would stop
+        // the plan's tick. Its submit fails instead and it is neither settled nor submitted.
+        let (s, _) = Server::new(&[1]);
+        let id = s.exact(2);
+        let mut r = load(&s.root, &id).unwrap();
+        r.ledger = None;
+        save(&s.root, &r).unwrap();
+        let results = s.project.join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let error = crate::submit::submit(&s.root, &s.project, &id)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("came off no work queue"),
+            "{error:#}"
+        );
+        assert!(!results.join("0").exists());
+        assert!(s.calls().is_empty());
+        assert_eq!(load(&s.root, &id).unwrap().stage, Stage::Reserved);
+        assert!(
+            crate::bundle::spool::settle_exact_only(&s.project.canonicalize().unwrap(), &r)
+                .is_err()
+        );
     }
 }

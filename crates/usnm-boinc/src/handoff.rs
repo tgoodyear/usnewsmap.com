@@ -433,7 +433,7 @@ pub async fn put_spool(
             }
             // An exact-only page (#2600) would fail alone as it did in the bundle: it is
             // settled as failed with no output files, for an exact-identity retry, instead.
-            PageOutput::Failed(why) if load(root, id)?.job.exact_only()? => {
+            PageOutput::Failed(why) if load(root, id)?.settles_exact_only()? => {
                 let note = format!(
                     "{}failed in its bundle: {}\n",
                     crate::bundle::spool::EXACT_ONLY_NOTE,

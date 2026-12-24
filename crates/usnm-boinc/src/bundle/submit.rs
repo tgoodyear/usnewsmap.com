@@ -550,7 +550,12 @@ pub(crate) mod tests {
             job.message.score = Some(0.235_294_117_647_058_82);
             job.id = job.exact_identity().unwrap();
             assert!(job.exact_only().unwrap());
-            self.put(n, job)
+            let id = self.put(n, job);
+            // Off the work queues, as every exact-only job the server settles is.
+            let mut r = load(&self.root, &id).unwrap();
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+            save(&self.root, &r).unwrap();
+            id
         }
         /// Reserves page `n` as an ordinary job.
         pub(crate) fn plain(&self, n: u8) -> String {

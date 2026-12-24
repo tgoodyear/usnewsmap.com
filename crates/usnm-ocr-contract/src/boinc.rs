@@ -255,8 +255,8 @@ impl Job {
     }
     /// Whether the job's id is [`Self::exact_identity`] and not [`Self::identity`] (#2600):
     /// a workunit of it fails on every worker built before #2574, which hashes the score the
-    /// old way and finds the id wrong. Only a first attempt can be such a job: a retry's id is
-    /// always [`Self::identity`].
+    /// old way and finds the id wrong. A first attempt or a retry prepared between #2574 and
+    /// #2601 can be such a job, as both hash the score.
     pub fn exact_only(&self) -> anyhow::Result<bool> {
         Ok(self.id == self.exact_identity()? && self.id != self.identity()?)
     }
