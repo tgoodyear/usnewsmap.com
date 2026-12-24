@@ -102,7 +102,7 @@ fn no_reading(id: &usnm_core::page_id::PageId) -> ApiError {
 }
 
 fn no_release_reading(id: &PageId, release: &str) -> ApiError {
-    ApiError::NotFound(format!(
+    ApiError::ReadingMissing(format!(
         "the stored reading that release `{release}` took the text of page `{id}` from isn't \
          there; `source=ours` gives our newest stored reading, if there is one"
     ))
@@ -192,8 +192,9 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         }
         (Want::Current, Some(_), _) => Text::Ours(
             layout::stored(state, raw_id, read, |id| match read {
-                Some(_) => no_release_reading(id, &release),
-                None => no_reading(id),
+                // A replica with no curated store never has the file.
+                Some(_) if state.alto.is_some() => no_release_reading(id, &release),
+                _ => no_reading(id),
             })
             .await?,
         ),
