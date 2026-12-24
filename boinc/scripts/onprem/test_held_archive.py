@@ -638,9 +638,11 @@ class HeldArchive(unittest.TestCase):
         # file written (controller-tick.sh ticks then); every dispatch still has the lock alone.
         (self.root / "left").write_text("5")
         tick = self.root / "tick.lock"
+        side = self.root / "side-by-side"
+        side.write_text("")
         done = self.run_archive("--max-batches", "2", "--gap-mins", "1", "--tick-lock", str(tick),
                                 FAKE_OWN_TICK="1", FAKE_OWN_TICK_N=str(self.root / "own"), FAKE_LOCK_PROBE="1",
-                                USNM_HELD_ARCHIVE_TICK_START_SECS="1")
+                                USNM_HELD_ARCHIVE_TICK_START_SECS="1", USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE=str(side))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         log = self.log()
@@ -652,6 +654,23 @@ class HeldArchive(unittest.TestCase):
         own = log.index("own tick running: archive lock free, gap file present")
         self.assertLess(own, next(i for i, line in enumerate(log) if line.startswith("tool ")), log)
         self.assertFalse(Path(f"{self.root / 'lock'}.gap").exists())
+
+    def test_the_own_tick_wait_keeps_the_archive_lock_without_a_shared_tick_lock(self):
+        # Without a tick lock nothing would drain a tick that started in the wait; with plans not
+        # side by side they take the tick lock exclusively and would only queue behind this one.
+        tick = self.root / "tick.lock"
+        side = self.root / "side-by-side"
+        for args, env in ((["--tick-lock", ""], {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side)}),
+                          (["--tick-lock", str(tick)], {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side) + ".absent"})):
+            with self.subTest(args=args):
+                side.write_text("")
+                (self.root / "log").write_text("")
+                (self.root / "own").unlink(missing_ok=True)
+                done = self.run_archive("--max-batches", "1", *args, FAKE_OWN_TICK="1",
+                                        FAKE_OWN_TICK_N=str(self.root / "own"), USNM_HELD_ARCHIVE_TICK_START_SECS="1",
+                                        **env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("own tick running: archive lock held, gap file absent", self.log())
 
     def test_the_closing_dry_run_lets_the_locks_go_and_the_batches_do_not(self):
         # The closing dry run only reads: other plans tick while it does. A batch never runs so.
@@ -670,9 +689,16 @@ class HeldArchive(unittest.TestCase):
         self.assertFalse(Path(f"{self.root / 'lock'}.gap").exists())
 
     def test_a_failed_closing_dry_run_still_clears_the_gap_file_and_resumes(self):
+        # A tick can change a journal while the dry run reads it: the batches stand, only the
+        # closing counts are left out.
         done = self.run_archive(FAKE_DRY_ONCE="1")
-        self.assertEqual(done.returncode, 1, done.stdout)
-        self.assertIn("the closing dry run failed", done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning: the closing dry run failed", done.stderr)
+        summary = self.summary(done)
+        self.assertEqual(summary["closing_dry_run"], "failed")
+        self.assertIsNone(summary["journals"])
+        self.assertIsNone(summary["eligible_left"])
+        self.assertTrue(summary["batches"])
         self.assertFalse(Path(f"{self.root / 'lock'}.gap").exists())
         self.assertEqual((self.root / "timer").read_text().strip(), "active")
 

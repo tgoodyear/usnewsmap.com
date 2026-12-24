@@ -100,12 +100,14 @@
 # archive's unit being active. Pair it with a small --pages, so a batch is short (a batch of
 # 1,000 pages was 35 minutes on native-feed-4, 15 Nov 2026).
 #
-# With or without --gap-mins, the archive lock is held, and other plans' ticks skip, only while a
-# batch is dispatched or bridged and for the moment it takes to wait out ticks already running.
-# Two waits let it go with the gap file written: the wait for this plan's own tick to end before
-# each pause, and the closing dry run, which only reads (#2012). On 24 Dec 2026 the native-feed
-# plans skipped much of each run of the main plan's archive while that wait and the dry run held
-# the lock, and the native app had no unsent work for hours.
+# Two waits that pause no other plan let the archive lock go with the gap file written, so other
+# plans' ticks run (#2012): the closing dry run, which only reads, and, with --tick-lock and plans
+# side by side (the side-by-side file beside --config, #1836), the wait for this plan's own tick
+# to end before each pause. That wait keeps the lock otherwise: without a tick lock nothing would
+# drain a tick started meanwhile, and ticks that take the tick lock exclusively would only queue.
+# On 24 Dec 2026 the native-feed plans skipped much of each run of the main plan's archive while
+# that wait and the dry run held the lock, and the native app had no unsent work for hours. A
+# failed closing dry run (a tick changed a journal it read) only leaves the summary's counts out.
 #
 # --max-pause-mins N (#2156; default 0, off; needs --gap-mins) bounds how long the controller stays
 # paused for one batch. The gap ticks the controller only between batches, and a batch runs in the
@@ -229,6 +231,14 @@ BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 # The run lock keeps two archives from overlapping for the whole run; the archive lock (fd 9)
 # is what other plans' ticks skip on, and --gap-mins lets it go between batches.
 GAP_FILE=$LOCK.gap
+# Whether the wait for this plan's own tick lets the archive lock go (pause_controller). Only with
+# a tick lock that plans take shared (side by side, #1836, the same file controller-tick.sh reads
+# beside the configs): the tick lock then drains any tick that started meanwhile before a batch.
+# Without a tick lock nothing would; with plans taking it exclusively, they would only queue
+# behind this plan's tick (and fail as lock_busy after a long one) instead of skipping.
+SIDE_BY_SIDE_FILE=${USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE:-$(dirname "$CONFIG")/boinc-priority-controller.side-by-side}
+OWN_TICK_LETS_GO=false
+if [ -n "$TICK_LOCK" ] && [ -f "$SIDE_BY_SIDE_FILE" ] && [ ! -L "$SIDE_BY_SIDE_FILE" ]; then OWN_TICK_LETS_GO=true; fi
 # Takes the lock open on fd $1, waiting up to what is left of --lock-wait-mins (#2052). flock
 # runs as a waited-for child, so a stop during the wait is not deferred.
 LOCK_WAIT_START=$SECONDS
@@ -483,8 +493,9 @@ trap on_stop TERM INT
 # child exits.
 #
 # While this plan's own tick ends, which can take many minutes (a slow collect), nothing of the
-# other plans is paused yet, so the archive lock is let go and the gap file says so: their ticks
-# run (controller-tick.sh's skip_reason). They skip from the moment the lock is taken back, before
+# other plans is paused yet, so with plans side by side and a tick lock (OWN_TICK_LETS_GO) the
+# archive lock is let go and the gap file says so: their ticks run (controller-tick.sh's
+# skip_reason). They skip from the moment the lock is taken back, before
 # the tick lock is waited for, so a batch still starts with no tick of any plan running (#2012).
 # Without this, every plan other than main skipped for the whole wait, at each pause of each of
 # the archive units, which all share the archive lock.
@@ -493,12 +504,15 @@ pause_controller() {
   local allowed
   allowed=$(wait_secs)
   deadline=$((SECONDS + allowed))
-  : > "$GAP_FILE"
-  flock -u 9
+  if $OWN_TICK_LETS_GO; then
+    : > "$GAP_FILE"
+    flock -u 9
+  fi
   until state=$(systemctl is-active "$UNIT.service" || true); [ "$state" = inactive ] || [ "$state" = failed ]; do
     [ $SECONDS -lt $deadline ] || die "a controller tick is still running after $allowed seconds"
     sleep $((deadline - SECONDS < 5 ? deadline - SECONDS : 5))
   done
+  # Taken back here, or, without OWN_TICK_LETS_GO, after a gap or a tick before the batch.
   flock -w 60 9 || die "the archive lock is held by another process after the plan's tick"
   rm -f "$GAP_FILE"
   if [ -n "$TICK_LOCK" ]; then
@@ -780,7 +794,9 @@ fi
 # In the background as well, so a stop doesn't wait for it. It only reads, like the --skip-if-idle
 # dry run, which runs with nothing paused: the archive lock and the tick lock are let go first, so
 # the other plans tick while it reads (it can take minutes). This plan's timer stays stopped until
-# the run ends, and the run lock stays held, so no other archive starts.
+# the run ends, and the run lock stays held, so no other archive starts. As a tick can change a
+# journal while the dry run reads it (which the tool refuses), a failed dry run only leaves the
+# counts out: every batch is already dispatched and bridged.
 : > "$GAP_FILE"
 flock -u 9
 if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
@@ -791,15 +807,21 @@ child=$!
 status=0
 wait "$child" || status=$?
 child=""
-[ "$status" -eq 0 ] || die "the closing dry run failed"
+if [ "$status" -ne 0 ]; then
+  echo "warning: the closing dry run failed (status $status); the summary has no counts" >&2
+  : > "$out"
+fi
 python3 -c '
 import json, sys
-d = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")][-1]
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+d = lines[-1] if lines else {}
 state = json.load(open(sys.argv[2]))
 batches = sys.argv[3].split()
-print(json.dumps({"event": "boinc_held_archive", "batches": batches, "pages": int(sys.argv[4]),
-                  "held": int(sys.argv[5]), "journals": d.get("journals"), "journal_cap": d.get("journal_cap"),
-                  "eligible_left": (d.get("pages") or {}).get("eligible"),
-                  "state": {k: len(state.get(k) or {}) for k in ("claims", "selected", "held_since", "archived_held")}},
-                 sort_keys=True))
+summary = {"event": "boinc_held_archive", "batches": batches, "pages": int(sys.argv[4]),
+           "held": int(sys.argv[5]), "journals": d.get("journals"), "journal_cap": d.get("journal_cap"),
+           "eligible_left": (d.get("pages") or {}).get("eligible"),
+           "state": {k: len(state.get(k) or {}) for k in ("claims", "selected", "held_since", "archived_held")}}
+if not lines:
+    summary["closing_dry_run"] = "failed"
+print(json.dumps(summary, sort_keys=True))
 ' "$out" "$STATE_DIR/state.json" "${batches[*]:-}" "$pages" "$held"
