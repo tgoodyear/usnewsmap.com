@@ -942,6 +942,16 @@ async fn each_reject_goes_to_quarantine_with_its_reason() {
             }),
         ),
         (
+            "engine_tag",
+            Box::new(|r, _, _| {
+                r.ocr_engine = "claude-haiku/5.5 profile=blocks route=readings/1".into()
+            }),
+        ),
+        (
+            "engine_tag",
+            Box::new(|r, _, _| r.ocr_source = crate::readings::SOURCE.into()),
+        ),
+        (
             "reason",
             Box::new(|r, _, q| {
                 r.loc_text = "search".into();

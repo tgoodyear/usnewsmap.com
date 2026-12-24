@@ -336,6 +336,13 @@ fn engine_tag_ok(tag: &str) -> bool {
         && !tag.split(' ').any(|f| f == "image=local")
 }
 
+/// Whether the tag's family is a Claude one.
+fn claude_tag(tag: &str) -> bool {
+    tag.split(['/', ' '])
+        .next()
+        .is_some_and(|family| family.to_ascii_lowercase().starts_with("claude"))
+}
+
 /// Checks 2 to 5 on a part's bytes (its name and size passed check 1).
 /// The ALTO's existence and checks 6 and 7 are the caller's.
 pub fn check_part(name: &PartName, bytes: Vec<u8>, ctx: &Context) -> Result<NodeRow, Reject> {
@@ -387,6 +394,10 @@ pub fn check_part(name: &PartName, bytes: Vec<u8>, ctx: &Context) -> Result<Node
         return Err(Reject::Engine);
     }
     if !engine_tag_ok(&row.ocr_engine) {
+        return Err(Reject::EngineTag);
+    }
+    // The language checks below go by the source, so the tag must agree.
+    if claude_tag(&row.ocr_engine) != (row.ocr_source == crate::readings::SOURCE) {
         return Err(Reject::EngineTag);
     }
     if !matches!(row.loc_text.as_str(), "bulk" | "user") {
