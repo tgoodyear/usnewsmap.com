@@ -1114,7 +1114,13 @@ async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
             .lines()
             .find(|l| l.starts_with(&format!("boinc_collect_timing job={id} status={status} ")))
             .unwrap_or_else(|| panic!("no timing line for {id}: {stderr}"));
-        for field in ["ledger_secs=", "put_secs=", "total_secs="] {
+        for field in [
+            "ledger_secs=",
+            "ledger_listed=",
+            "ledger_shared=",
+            "put_secs=",
+            "total_secs=",
+        ] {
             assert!(line.contains(field), "{line}");
         }
     }
