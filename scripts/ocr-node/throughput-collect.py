@@ -305,6 +305,9 @@ def counted_already(lines, baseline):
     # line no longer matches. The newest line says how many pages before its own no summary
     # holds yet, and the earlier lines account for up to that many. A line from below the
     # baseline is already in it: only its summary was lost.
+    # Known limit: after archiving, a tick that saved its state but lost its summary leaves the
+    # same lines as a failed one, and is read as failed. If a collect that logged nothing falls
+    # in the same gap, its pages are left out, up to the size of the saved tick's collect.
     if baseline is not None and lines and type(lines[-1][2]) is int and past(lines[-1]) \
             and type(lines[-1][1]) is int:
         carried = lines[-1][1] - lines[-1][2] - lines[-1][0]
