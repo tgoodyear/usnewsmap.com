@@ -4470,13 +4470,15 @@ def native_pause_from_collect(paused):
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
 
 
-def native_submit_pause_gone(paused, records, existing_jobs, pending_jobs, server, existing_limit):
+def native_submit_pause_gone(paused, records, existing_jobs, existing_workunits, pending_jobs, server,
+                             existing_limit):
     """Whether a failed submission's pause names only jobs that no longer exist anywhere: no
     hand-off journal in `records`, no BOINC workunit, no pending result and no bridge journal.
     Such a pause has nothing left to reconcile, and --resume-native would only lift it. A pause
-    with no jobs named, or a workunit inventory cut at its limit, is never proof."""
+    with no jobs named, or a workunit inventory at its limit (counting archived bundles that have
+    no journal), is never proof."""
     jobs = paused.get("jobs")
-    if not isinstance(jobs, list) or not jobs or len(existing_jobs) >= existing_limit:
+    if not isinstance(jobs, list) or not jobs or max(len(existing_jobs), existing_workunits) >= existing_limit:
         return False
     named = {record["job"]["id"] for record in records}
     return not set(jobs) & (named | set(existing_jobs) | set(pending_jobs) | set(server))
@@ -6732,8 +6734,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             del paused["collect"]
             persist()
         elif paused and not native_pause_from_collect(paused) and native_submit_pause_gone(
-                paused, records if count else read_records(), existing_jobs, pending_jobs, server,
-                existing_limit):
+                paused, records if count else read_records(), existing_jobs, existing_workunits,
+                pending_jobs, server, existing_limit):
             # A failed submission's jobs have since left the hand-off container and the server
             # holds nothing for them: they can never be submitted, and no workunit is there to
             # reconcile. The pause clears by itself, alerted and kept on record like a collect

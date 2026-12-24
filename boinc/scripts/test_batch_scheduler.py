@@ -3148,6 +3148,23 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(cleared["paused_at"], paused["at"])
         self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
 
+    def test_a_submit_pause_stays_while_the_workunit_inventory_is_at_its_limit(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_paused"]["jobs"])
+        self.fake.refuse = set()
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        # Archived bundles with no journal fill the inventory: their ids are not listed, so the
+        # named jobs could be among them.
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {**inventory(), "existing_jobs_limit": 10, "existing_workunits": 10}
+        event = self.tick()
+        self.assertIn("native_paused", self.state)
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        self.fake.inventory = inventory
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
         says what the failed step nevertheless left on the server."""
