@@ -36,6 +36,8 @@
 //! inventory with no held scan, fails the publish rather than writing an
 //! empty or partial list. `--scans-root` still filters the result when set.
 
+pub mod behind;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -543,13 +545,13 @@ pub async fn every(
 mod tests {
     use super::*;
 
-    fn line(doc: &str, batch: &str, res: &str) -> String {
+    pub(super) fn line(doc: &str, batch: &str, res: &str) -> String {
         format!(
             "{{\"doc_id\":\"{doc}\",\"batch\":\"{batch}\",\"batch_version\":1,\"loc_url\":\"u\",\"iiif_base\":\"b\",\"resolution\":\"{res}\",\"fetched_at\":\"2026-10-11T23:00:00Z\",\"bytes\":1,\"sha256\":\"x\",\"download_ms\":1,\"user_agent\":\"a\"}}\n"
         )
     }
 
-    async fn server(body: String) -> String {
+    pub(super) async fn server(body: String) -> String {
         use axum::routing::get;
         let app = axum::Router::new().route("/index/full.jsonl", get(move || async move { body }));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -752,7 +754,7 @@ mod tests {
         assert!(f.chunk(&long).is_err());
     }
 
-    fn touch(root: &Path, rel: &str) {
+    pub(super) fn touch(root: &Path, rel: &str) {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();

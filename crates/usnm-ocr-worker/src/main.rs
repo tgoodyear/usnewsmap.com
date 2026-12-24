@@ -382,6 +382,27 @@ enum Command {
         #[arg(long, env = "USNM_OCR_SCANS_ROOT")]
         scans_root: Option<std::path::PathBuf>,
     },
+    /// Check that the scan inventory has the scans on disk (#2351): compare
+    /// `<scan server>/index/full.jsonl`, less the scans no longer on disk,
+    /// with the inventory's held scans. Prints one JSON object. Exits 2 when
+    /// more than --max-behind scans are missing from the inventory, and 1 if
+    /// the check itself failed. Only reads.
+    CheckScansDb {
+        /// The scan server, `http://<host>:8380`.
+        #[arg(long, env = "USNM_OCR_SCAN_CACHE_URL")]
+        scan_cache_url: String,
+        /// The scan inventory's database, as publish-fetched takes it. Its
+        /// own variable: USNM_OCR_SCANS_DB also switches the published list.
+        #[arg(long, env = "USNM_OCR_CHECK_SCANS_DB")]
+        scans_db: String,
+        /// The scan server's directory (holding keep/ and buffer/).
+        #[arg(long, env = "USNM_OCR_SCANS_ROOT")]
+        scans_root: PathBuf,
+        /// How many scans may be missing. A few always can be: a scan is
+        /// recorded just after it is written.
+        #[arg(long, env = "USNM_OCR_MAX_BEHIND", default_value_t = 100)]
+        max_behind: usize,
+    },
     /// Fetch the scans a prefetch manifest lists onto local disk (#368),
     /// with the worker's LoC client and pacing: each page's original JP2
     /// through its batch directory (bag manifest and issue METS, kept on
@@ -1637,8 +1658,11 @@ async fn main() -> std::process::ExitCode {
         Command::Run { node_id, .. } if check_node_id(node_id).is_ok() => Some(node_id.as_str()),
         _ => None,
     };
-    // A `fetch` command's stdout is one JSON value, its result: its log goes to stderr.
-    let log_to_stderr = matches!(&cli.command, Command::Fetch { .. });
+    // These commands' stdout is one JSON value, their result: the log goes to stderr.
+    let log_to_stderr = matches!(
+        &cli.command,
+        Command::Fetch { .. } | Command::CheckScansDb { .. }
+    );
     let telemetry = telemetry::init(node, log_to_stderr);
     let not_started = not_started_code(&cli.command);
     let result = command(cli).await;
@@ -1654,6 +1678,10 @@ async fn main() -> std::process::ExitCode {
             tracing::info!("{e}");
             std::process::ExitCode::from(2)
         }
+        Err(e) if e.downcast_ref::<InventoryBehind>().is_some() => {
+            tracing::error!("{e}");
+            std::process::ExitCode::from(2)
+        }
         Err(e) => {
             tracing::info_span!("ocr_worker_exit")
                 .in_scope(|| tracing::error!(error = format!("{e:#}"), "usnm-ocr-worker failed"));
@@ -1664,6 +1692,11 @@ async fn main() -> std::process::ExitCode {
     telemetry.shutdown().await;
     code
 }
+
+/// `check-scans-db` found more scans missing from the inventory than allowed.
+#[derive(Debug, thiserror::Error)]
+#[error("the scan inventory lacks {0} scans that are on disk (allowed: {1})")]
+struct InventoryBehind(usize, usize);
 
 /// How a LoC job that didn't start while the global pacer is slowed exits.
 /// `bulk-ocr`: 0, so its timer starts the next run as usual. `prefetch`: 75
@@ -2038,6 +2071,19 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
                 "{}",
                 serde_json::json!({"path": p.path, "source": p.source, "lines": p.lines, "pages": p.pages, "skipped": p.skipped, "missing": p.missing})
             );
+            Ok(())
+        }
+        Command::CheckScansDb {
+            scan_cache_url,
+            scans_db,
+            scans_root,
+            max_behind,
+        } => {
+            let b = publish::behind::check(&scan_cache_url, &scans_root, &scans_db).await?;
+            println!("{}", serde_json::to_string(&b)?);
+            if b.behind > max_behind {
+                return Err(InventoryBehind(b.behind, max_behind).into());
+            }
             Ok(())
         }
         Command::Prefetch {
