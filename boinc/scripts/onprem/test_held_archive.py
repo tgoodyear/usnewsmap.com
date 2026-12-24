@@ -705,8 +705,12 @@ class HeldArchive(unittest.TestCase):
         # side by side they take the tick lock exclusively and would only queue behind this one.
         tick = self.root / "tick.lock"
         side = self.root / "side-by-side"
+        # Nor with a fixed --check-state-dir list, which a plan new in the wait would be missing from.
+        (self.root / "other").mkdir(exist_ok=True)
         for args, env in ((["--tick-lock", ""], {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side)}),
-                          (["--tick-lock", str(tick)], {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side) + ".absent"})):
+                          (["--tick-lock", str(tick)], {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side) + ".absent"}),
+                          (["--tick-lock", str(tick), "--check-state-dir", str(self.root / "other")],
+                           {"USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE": str(side)})):
             with self.subTest(args=args):
                 side.write_text("")
                 (self.root / "log").write_text("")

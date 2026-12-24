@@ -264,7 +264,11 @@ GAP_FILE=$LOCK.gap
 # behind this plan's tick (and fail as lock_busy after a long one) instead of skipping.
 SIDE_BY_SIDE_FILE=${USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE:-$(dirname "$CONFIG")/boinc-priority-controller.side-by-side}
 OWN_TICK_LETS_GO=false
-if [ -n "$TICK_LOCK" ] && [ -f "$SIDE_BY_SIDE_FILE" ] && [ ! -L "$SIDE_BY_SIDE_FILE" ]; then OWN_TICK_LETS_GO=true; fi
+# And only when the checks are looked for again (refresh_checks): with a fixed --check-state-dir
+# list and no --check-state-family, a plan that writes its first state.json in the wait would not
+# be checked.
+if [ -n "$TICK_LOCK" ] && [ -f "$SIDE_BY_SIDE_FILE" ] && [ ! -L "$SIDE_BY_SIDE_FILE" ] &&
+  { $DISCOVER_CHECKS || [ -n "$CHECK_FAMILY" ]; }; then OWN_TICK_LETS_GO=true; fi
 # Takes the lock open on fd $1, waiting up to what is left of --lock-wait-mins (#2052). flock
 # runs as a waited-for child, so a stop during the wait is not deferred.
 LOCK_WAIT_START=$SECONDS
