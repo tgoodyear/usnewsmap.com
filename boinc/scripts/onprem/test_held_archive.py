@@ -480,7 +480,10 @@ class HeldArchive(unittest.TestCase):
         (root / "main" / "state.json").write_text("{}")
         for args, new in (([], root / "state.queue-feed-12"),
                           (["--check-state-dir", str(root / "main"), "--check-state-family", str(root / "main")],
-                           root / "main.native-feed-11")):
+                           root / "main.native-feed-11"),
+                          # A trailing slash still names the siblings (DIR.*, not DIR/.*).
+                          (["--check-state-dir", str(root / "main"), "--check-state-family", f"{root / 'main'}//"],
+                           root / "main.native-feed-12")):
             with self.subTest(args=args):
                 (root / "log").write_text("")
                 (root / "left").write_text("5")

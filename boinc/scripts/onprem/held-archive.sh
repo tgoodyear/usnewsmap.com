@@ -214,6 +214,7 @@ while [ $# -gt 0 ]; do
 done
 # Without trailing slashes, so "$STATE_DIR".* names siblings, not entries inside it.
 while [ "${STATE_DIR%/}" != "$STATE_DIR" ] && [ "$STATE_DIR" != / ]; do STATE_DIR=${STATE_DIR%/}; done
+while [ "${CHECK_FAMILY%/}" != "$CHECK_FAMILY" ] && [ "$CHECK_FAMILY" != / ]; do CHECK_FAMILY=${CHECK_FAMILY%/}; done
 # Discovered again before each dispatch (refresh_checks), as the lock is let go between batches
 # and a plan can write its first state.json meanwhile: the siblings when no --check-state-dir is
 # given, and the --check-state-family directories in any case.
