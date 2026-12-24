@@ -39,6 +39,11 @@ if os.environ.get("FAKE_LOCK_PROBE"):
     log.open("a").write("%s sees: archive lock %s, gap file %s\n" % (
         "dispatch" if "--apply" in args else "dry run", "free" if free else "held",
         "present" if os.path.exists(lock + ".gap") else "absent"))
+if os.environ.get("FAKE_NEW_PLAN") and "--apply" in args:
+    # A plan that writes its first state.json while the lock is let go after this batch.
+    new = Path(os.environ["FAKE_NEW_PLAN"])
+    new.mkdir(exist_ok=True)
+    (new / "state.json").write_text("{}")
 archive = Path(args[args.index("--archive-dir") + 1])
 left = Path(os.environ["FAKE_LEFT"])
 n = int(left.read_text())
@@ -144,6 +149,14 @@ case "$1" in
           if flock -n "$USNM_HELD_ARCHIVE_LOCK" true; then a=free; else a=held; fi
           if [ -e "$USNM_HELD_ARCHIVE_LOCK.gap" ]; then g=present; else g=absent; fi
           echo "own tick running: archive lock $a, gap file $g" >> "$FAKE_LOG"
+          if [ -n "$FAKE_SHARED_TICK" ] && [ "$n" -eq 0 ]; then
+            # Another plan's side-by-side tick starts in the wait, holding the tick lock shared,
+            # and outlasts this plan's tick.
+            (flock -s -n "$FAKE_SHARED_TICK" sh -c \
+              'echo "other tick holds the tick lock shared" >> "$FAKE_LOG"; sleep 8; echo "other tick ends" >> "$FAKE_LOG"' \
+              || echo "other tick could not take the tick lock" >> "$FAKE_LOG") > /dev/null 2>&1 &
+            for _ in $(seq 50); do grep -q '^other tick' "$FAKE_LOG" && break; sleep 0.1; done
+          fi
           echo active
         elif [ -n "$FAKE_GAP_TICK" ] && [ -e "$USNM_HELD_ARCHIVE_LOCK.gap" ] && [ "$(cat "$FAKE_TIMER")" = active ]; then
           n=$(cat "$FAKE_GAP_TICK_N" 2> /dev/null || echo 0); echo $((n + 1)) > "$FAKE_GAP_TICK_N"
@@ -459,6 +472,27 @@ class HeldArchive(unittest.TestCase):
         self.assertTrue(all(f"--check-state-dir {root / 'state.queue-feed-11'}" in line
                             and "queue-feed-10" not in line for line in tool), tool)
 
+    def test_a_plan_that_appears_during_the_run_is_checked_from_the_next_batch(self):
+        # The lock is let go between batches, so the state directories are looked for again
+        # before each dispatch: the default siblings, and --check-state-family's.
+        root = self.root
+        (root / "main").mkdir()
+        (root / "main" / "state.json").write_text("{}")
+        for args, new in (([], root / "state.queue-feed-12"),
+                          (["--check-state-dir", str(root / "main"), "--check-state-family", str(root / "main")],
+                           root / "main.native-feed-11")):
+            with self.subTest(args=args):
+                (root / "log").write_text("")
+                (root / "left").write_text("5")
+                done = self.run_archive("--max-batches", "2", *args, FAKE_NEW_PLAN=str(new))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                tool = [line for line in self.log() if line.startswith("tool dispatch") and "--apply" in line]
+                self.assertEqual(len(tool), 2, tool)
+                self.assertNotIn(f"--check-state-dir {new}", tool[0])
+                self.assertIn(f"--check-state-dir {new}", tool[1])
+                # Named once, though both the given list and the family find main's.
+                self.assertLessEqual(tool[1].count(f"--check-state-dir {root / 'main'} "), 1)
+
     def test_a_stop_interrupts_the_tool_waits_for_it_and_resumes(self):
         import signal
         import time
@@ -644,10 +678,16 @@ class HeldArchive(unittest.TestCase):
         side.write_text("")
         done = self.run_archive("--max-batches", "2", "--gap-mins", "1", "--tick-lock", str(tick),
                                 FAKE_OWN_TICK="1", FAKE_OWN_TICK_N=str(self.root / "own"), FAKE_LOCK_PROBE="1",
-                                USNM_HELD_ARCHIVE_TICK_START_SECS="1", USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE=str(side))
+                                USNM_HELD_ARCHIVE_TICK_START_SECS="1", USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE=str(side),
+                                FAKE_SHARED_TICK=str(tick))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.summary(done)["batches"], ["0001", "0002"])
         log = self.log()
+        # The other plan's tick took the tick lock shared in the wait, and the first dispatch
+        # only started once the exclusive tick lock had drained it.
+        self.assertIn("other tick holds the tick lock shared", log)
+        self.assertLess(log.index("other tick ends"),
+                        next(i for i, line in enumerate(log) if line.startswith("tool dispatch")), log)
         self.assertEqual([line for line in log if line.startswith("own tick running")],
                          ["own tick running: archive lock free, gap file present"], log)
         self.assertEqual([line for line in log if line.startswith("dispatch sees: ")],

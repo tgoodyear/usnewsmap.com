@@ -31,7 +31,7 @@
 #
 #   held-archive.sh [--config FILE] [--state-dir DIR] [--archive-dir DIR] [--pages N]
 #                   [--min-age-hours N] [--max-batches N] [--wait-mins N] [--tool FILE]
-#                   [--check-state-dir DIR]... [--tick-lock FILE] [--gap-mins N]
+#                   [--check-state-dir DIR]... [--check-state-family DIR] [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
 #                   [--skip-if-busy] [--skip-if-idle]
@@ -150,7 +150,10 @@
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page
 # another plan has claimed or selected is never archived (#1713). Without --check-state-dir, every
 # sibling `<state dir>.*` with a state.json is used (the drain plans, e.g.
-# /var/lib/usnm-priority-controller.queue-feed-11).
+# /var/lib/usnm-priority-controller.queue-feed-11). --check-state-family DIR adds DIR and every
+# DIR.* with a state.json, other than --state-dir (held-archive-plan.sh passes main's). Both are
+# looked for again before each dispatch, so a plan that writes its first state.json while the
+# lock is let go is checked from the next batch on.
 #
 # --tool is the archive_history.py to run (default: the one beside this script's parent, which
 # imports the controller's own batch_scheduler.py beside it).
@@ -182,6 +185,7 @@ LEGACY_UNIT=usnm-boinc-priority-controller
 LOCK=${USNM_HELD_ARCHIVE_LOCK:-/run/usnm-boinc-held-archive.lock}
 TICK_LOCK=${USNM_HELD_ARCHIVE_TICK_LOCK:-}
 CHECK_DIRS=()
+CHECK_FAMILY=
 while [ $# -gt 0 ]; do
   case $1 in
     --config) [ $# -ge 2 ] || usage; CONFIG=$2; shift 2 ;;
@@ -193,6 +197,7 @@ while [ $# -gt 0 ]; do
     --wait-mins) [ $# -ge 2 ] || usage; WAIT_MINS=$2; shift 2 ;;
     --tool) [ $# -ge 2 ] || usage; TOOL=$2; shift 2 ;;
     --check-state-dir) [ $# -ge 2 ] || usage; CHECK_DIRS+=("$2"); shift 2 ;;
+    --check-state-family) [ $# -ge 2 ] || usage; CHECK_FAMILY=$2; shift 2 ;;
     --tick-lock) [ $# -ge 2 ] || usage; TICK_LOCK=$2; shift 2 ;;
     --gap-mins) [ $# -ge 2 ] || usage; GAP_MINS=$2; shift 2 ;;
     --max-minutes) [ $# -ge 2 ] || usage; MAX_MINUTES=$2; shift 2 ;;
@@ -209,13 +214,33 @@ while [ $# -gt 0 ]; do
 done
 # Without trailing slashes, so "$STATE_DIR".* names siblings, not entries inside it.
 while [ "${STATE_DIR%/}" != "$STATE_DIR" ] && [ "$STATE_DIR" != / ]; do STATE_DIR=${STATE_DIR%/}; done
-if [ ${#CHECK_DIRS[@]} -eq 0 ]; then
-  for dir in "$STATE_DIR".*; do
-    [ -f "$dir/state.json" ] && CHECK_DIRS+=("$dir")
+# Discovered again before each dispatch (refresh_checks), as the lock is let go between batches
+# and a plan can write its first state.json meanwhile: the siblings when no --check-state-dir is
+# given, and the --check-state-family directories in any case.
+DISCOVER_CHECKS=false
+[ ${#CHECK_DIRS[@]} -ne 0 ] || DISCOVER_CHECKS=true
+GIVEN_DIRS=(${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"})
+refresh_checks() {
+  local dir seen found=()
+  if $DISCOVER_CHECKS; then
+    for dir in "$STATE_DIR".*; do
+      [ -f "$dir/state.json" ] && found+=("$dir")
+    done
+  fi
+  if [ -n "$CHECK_FAMILY" ]; then
+    for dir in "$CHECK_FAMILY" "$CHECK_FAMILY".*; do
+      [ "$dir" != "$STATE_DIR" ] && [ -f "$dir/state.json" ] && found+=("$dir")
+    done
+  fi
+  CHECK_DIRS=(${GIVEN_DIRS[@]+"${GIVEN_DIRS[@]}"})
+  for dir in ${found[@]+"${found[@]}"}; do
+    for seen in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do [ "$seen" != "$dir" ] || continue 2; done
+    CHECK_DIRS+=("$dir")
   done
-fi
-CHECKS=()
-for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
+  CHECKS=()
+  for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
+}
+refresh_checks
 for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
   [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
 done
@@ -752,6 +777,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   if [ -n "$newest" ] && [ -f "$newest/manifest.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]; then
     resumed=true
   fi
+  refresh_checks
   # In the background, so a stop can reach it. A background job starts with SIGINT ignored,
   # so the wrapper turns SIGTERM into KeyboardInterrupt: the tool's finally blocks then run.
   python3 -c '
