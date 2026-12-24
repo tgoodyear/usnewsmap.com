@@ -642,6 +642,22 @@ class DocumentTests(unittest.TestCase):
             entries = list(collector.journal(["x.service"], 1))
         self.assertEqual([entry[1] for entry in entries], ["x.service", "y.service"])
 
+    def test_a_long_tick_summary_is_read_whole(self):
+        # journalctl's JSON gives null for a field over 4096 bytes unless it is asked for all of it.
+        message = json.dumps({"event": "boinc_batch_tick", "at": THIS_HOUR, "plan": "p", "published": 5,
+                              "newly_published": 5, "selected": 10, "note": "x" * 5000})
+
+        def journalctl(command, stdin=None):
+            whole = "--all" in command or len(message) <= 4096
+            return json.dumps({"__REALTIME_TIMESTAMP": str(THIS_HOUR * 1_000_000), "_SYSTEMD_UNIT": "a.service",
+                               "MESSAGE": message if whole else None})
+
+        w = window()
+        with patch.object(collector, "run", side_effect=journalctl):
+            collector.collect_controller(w, collector.journal(["a.service"], THIS_HOUR))
+        self.assertEqual(sum(w.series["ticks_ok"]), 1)
+        self.assertEqual(sum(w.series["ocr_collect_pages"]), 5)
+
     def test_an_event_outside_the_window_is_ignored(self):
         w = window()
         w.add("a", THIS_HOUR - 3 * HOUR)
