@@ -864,7 +864,7 @@ case "${HANDOFF_STEP:-}" in
     [[ ${RETRY_APP_VERSION:-} =~ ^[1-9][0-9]{0,8}$ ]] || fail "RETRY_APP_VERSION is the released usnm_ocr version_num"
     [ -n "${RETRY_REVIEWED:-}" ] || fail "RETRY_REVIEWED says what was reviewed"
     if [ "${RETRY_REASON:-}" = exact-identity ]; then
-      # #2600: exact-only first attempts, each proved by its own journal, marker and claim; no
+      # #2600: exact-only jobs, each proved by its own journal, marker and claim; no
       # nonce, deadline or target hosts. Each job is checked on its own; one refusal stops none.
       [ -z "${RETRY_JOB:-}${RETRY_NONCE:-}${RETRY_TIMEOUT_SECS:-}${RETRY_TARGET_HOSTS:-}" ] ||
         fail "an exact-identity retry takes RETRY_JOBS, not RETRY_JOB, RETRY_NONCE, RETRY_TIMEOUT_SECS or RETRY_TARGET_HOSTS"

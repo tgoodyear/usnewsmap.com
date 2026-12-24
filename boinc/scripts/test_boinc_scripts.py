@@ -1927,6 +1927,46 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertNotEqual(self.handoff("dead-letter", QUEUE_URL=queue, **bad).returncode, 0)
 
+    def test_handoff_exact_identity_retry_checks_each_listed_job_on_its_own(self):
+        # #2600: one controller-retry per id, the dry run forwarded to each; a refusal stops none
+        # of the others but fails the step after the count line.
+        a, b, c = "a" * 64, "b" * 64, "c" * 64
+        self.stub(f'case "$*" in *"--job {b}"*) echo "refused: not exact-only" >&2; exit 1;; esac\necho "{"d" * 64}"')
+        base = {"RETRY_REASON": "exact-identity", "RETRY_IMAGE": "sha256:" + "e" * 64,
+                "RETRY_APP_VERSION": "106", "RETRY_REVIEWED": "reviewed"}
+        r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{c}", RETRY_DRY_RUN="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        for call, job in zip(calls, (a, c)):
+            self.assertTrue(call.startswith("controller-retry "), call)
+            self.assertIn(f"--job {job} ", call)
+            self.assertIn("--reason exact-identity", call)
+            self.assertTrue(call.endswith("--dry-run"), call)
+            self.assertNotIn("--nonce", call)
+        self.assertEqual(r.stdout.splitlines(),
+                         [f"checked {a}", f"checked {c}", "exact-identity: 2 jobs, 2 checked, 0 refused"])
+        os.remove(self.log)
+        r = self.handoff("retry", **base, RETRY_JOBS=f"{a},{b},{c}")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(len(self.calls()), 3)
+        self.assertNotIn("--dry-run", "".join(self.calls()))
+        self.assertEqual(r.stdout.splitlines(),
+                         [f"retried {a} {'d' * 64}", f"refused {b}", f"retried {c} {'d' * 64}",
+                          "exact-identity: 3 jobs, 2 retried, 1 refused"])
+        self.assertIn("1 of 3 exact-identity jobs refused", r.stderr)
+        # It takes only its own settings, and the other reasons don't take its list.
+        for extra in ({"RETRY_JOB": a}, {"RETRY_NONCE": "f" * 32}, {"RETRY_TIMEOUT_SECS": "600"},
+                      {"RETRY_TARGET_HOSTS": "9"}, {"RETRY_JOBS": "x"}, {"RETRY_JOBS": ""}):
+            with self.subTest(extra=extra):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                r = self.handoff("retry", **{**base, "RETRY_JOBS": a, **extra})
+                self.assertNotEqual(r.returncode, 0)
+                self.assertFalse(os.path.exists(self.log) and self.calls())
+        r = self.handoff("retry", **{**base, "RETRY_REASON": "slow-class", "RETRY_JOBS": a})
+        self.assertIn("RETRY_JOBS is for RETRY_REASON=exact-identity", r.stderr)
+
     def test_handoff_deadline_retry_is_a_dry_run_unless_confirmed(self):
         # #1417: an operator retries a dead-lettered job's page with another page deadline.
         r = self.handoff("deadline-retry", SUPERSEDES_FAILED_JOB="a" * 64, TIMEOUT_SECS="3600")
