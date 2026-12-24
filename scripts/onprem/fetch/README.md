@@ -14,12 +14,12 @@ database owner in the database the fetch service uses. It's safe to run again.
 psql -v ON_ERROR_STOP=1 -d <database> -f setup.sql
 ```
 
-| Role              | May                                                                             |
-| ----------------- | ------------------------------------------------------------------------------- |
-| `fetch_service`   | Claim and settle jobs; keep budgets, byte counts, held-back files, run status   |
-| `fetch_producer`  | Add jobs, read their state, put an exhausted job back with `requeue`            |
-| `dash_reader`     | Read everything                                                                 |
-| `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` |
+| Role              | May                                                                                                  |
+| ----------------- | ---------------------------------------------------------------------------------------------------- |
+| `fetch_service`   | Claim and settle jobs; keep budgets, byte counts, held-back files, run status                        |
+| `fetch_producer`  | Add jobs, read their state, put an exhausted job back with `requeue`                                 |
+| `dash_reader`     | Read everything                                                                                      |
+| `fetch_publisher` | Read `scans` and nothing else, for `usnm-ocr-worker publish-fetched --scans-db` and `check-scans-db` |
 
 Each role logs in only with a client certificate whose CN is the role, as the
 [queue database's](../queue/README.md) roles do, and none has a password.
@@ -289,6 +289,15 @@ psql -v ON_ERROR_STOP=1 -v dir=/tmp/backfill -d <database> -f backfill-load.sql
 ```
 
 The load is safe to run again and keeps any scan already recorded.
+
+`usnm-ocr-worker check-scans-db` tells whether the inventory has fallen behind.
+It reads the scan server's index (`USNM_OCR_SCAN_CACHE_URL`), leaves out scans
+no longer under `USNM_OCR_SCANS_ROOT`, and counts the pages the inventory can't
+list (`USNM_OCR_CHECK_SCANS_DB`, a location for `fetch_publisher`). It prints
+one JSON object and exits 2 when more than `--max-behind` (100) are missing, so
+a timer's unit fails. It exits 1 if the check itself failed. Run it before
+`publish-fetched` is switched to `--scans-db`, and on a timer afterwards: a list
+read from an inventory that nobody adds to stops growing without an error.
 
 ## Tests
 
