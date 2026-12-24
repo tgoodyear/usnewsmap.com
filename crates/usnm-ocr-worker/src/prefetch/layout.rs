@@ -188,11 +188,17 @@ async fn verified(
     matches_sidecar(&b, &side).then_some(side.bytes)
 }
 
-/// The size of the page's scan, if one is there in any format and checks out.
-pub(super) async fn there(out: &Path, row: &ManifestRow, size: ImageSize) -> Option<u64> {
+/// The size and path of the page's scan, if one is there in any format and
+/// checks out.
+pub(super) async fn there(
+    out: &Path,
+    row: &ManifestRow,
+    size: ImageSize,
+) -> Option<(u64, PathBuf)> {
     for f in formats(size) {
-        if let Some(n) = verified(&scan_path(out, row, size, *f), row, size, *f).await {
-            return Some(n);
+        let scan = scan_path(out, row, size, *f);
+        if let Some(n) = verified(&scan, row, size, *f).await {
+            return Some((n, scan));
         }
     }
     None

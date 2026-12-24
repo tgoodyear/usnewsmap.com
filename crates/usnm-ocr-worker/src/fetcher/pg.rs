@@ -96,7 +96,7 @@ impl Db {
         })
     }
 
-    pub(super) async fn client(&self) -> anyhow::Result<Arc<Client>> {
+    pub(crate) async fn client(&self) -> anyhow::Result<Arc<Client>> {
         let mut session = self.session.lock().await;
         if let Some(s) = session.as_ref() {
             if !s.client.is_closed() {

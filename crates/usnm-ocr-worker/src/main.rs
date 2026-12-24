@@ -568,6 +568,20 @@ enum Command {
             requires = "queue_stage_dir"
         )]
         queue_jobs_file: Option<PathBuf>,
+        /// The scan inventory's database (#2351), a `postgres://` location as
+        /// `USNM_FETCH_DB` takes it, for the `fetch_service` role. When set, a
+        /// page is asked for only if the inventory says so, and each scan is
+        /// recorded in it; a database that can't be reached stops the run.
+        /// Full-size scans only. Unset: off (the default).
+        #[arg(long, env = "USNM_PREFETCH_INVENTORY_DB")]
+        inventory_db: Option<String>,
+        /// The inventory's name for the store whose root is `--out`.
+        #[arg(
+            long,
+            env = "USNM_PREFETCH_INVENTORY_STORE",
+            default_value = "ocr-scans"
+        )]
+        inventory_store: String,
     },
     /// Chronicling America's bulk OCR archives (ALTO with word confidence),
     /// one at a time, inside the host's global LoC budget (#962).
@@ -2061,6 +2075,8 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
             no_loc_prefixes,
             queue_stage_dir,
             queue_jobs_file,
+            inventory_db,
+            inventory_store,
         } => {
             let mirrors = {
                 let cfg = usnm_ocr_worker::loc::mirror::MirrorConfig {
@@ -2130,6 +2146,11 @@ async fn command(cli: Cli) -> anyhow::Result<()> {
                 queue: queue_stage_dir
                     .zip(queue_jobs_file)
                     .map(|(stage, jobs)| prefetch::QueueHandoff { stage, jobs }),
+                inventory: inventory_db
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| prefetch::Inventory::new(l.trim(), &inventory_store))
+                    .transpose()?
+                    .map(Arc::new),
             };
             let status = prefetch::run(opts, loc, stop_signal()).await?;
             println!("{}", serde_json::to_string(&status)?);

@@ -1,0 +1,257 @@
+//! The scan inventory (#2351) as `prefetch` uses it: a page is asked for once
+//! and its scan recorded once, through the functions of
+//! `scripts/onprem/fetch/setup.sql`.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio_postgres::types::ToSql;
+use tokio_postgres::Row;
+
+use super::layout::Sidecar;
+use crate::fetcher::Db;
+use crate::loc::ScanFormat;
+
+/// Who asks, and who records, in the inventory's rows.
+const WHO: &str = "prefetch";
+/// The source of a request. The bucket, a mirror, the fetch queue and LoC are
+/// all tried under one request, so it names what they all serve: LoC's file.
+const SOURCE: &str = "loc";
+/// How long a request is this run's: longer than the hour a push-back can
+/// hold it. A page whose run was killed waits this long at most.
+const LEASE: &str = "2 hours";
+/// Waits between tries when the database can't be reached.
+const RETRY_WAITS: [Duration; 3] = if cfg!(test) {
+    [Duration::from_millis(1); 3]
+} else {
+    [
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(20),
+    ]
+};
+
+/// The inventory's database, and the store this run's scans are in.
+#[derive(Debug)]
+pub struct Inventory {
+    db: Db,
+    store: String,
+}
+
+/// What the inventory said about asking for a page.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Asked {
+    /// Ask: the request is this attempt's to settle.
+    Go(String),
+    /// Don't ask, and why: `held`, `in_flight`, `fetched`, `lost` or `exhausted`.
+    No(String),
+}
+
+/// Why a call failed.
+#[derive(Debug)]
+enum CallError {
+    /// The database answered and refused: asking again changes nothing.
+    Refused(anyhow::Error),
+    Unreachable(anyhow::Error),
+}
+
+impl From<CallError> for anyhow::Error {
+    fn from(e: CallError) -> Self {
+        match e {
+            CallError::Refused(e) | CallError::Unreachable(e) => e,
+        }
+    }
+}
+
+impl Inventory {
+    /// `location` is the fetch database as `USNM_FETCH_DB` takes it, for the
+    /// `fetch_service` role; `store` is the inventory's name for the store
+    /// whose root is the run's output directory.
+    pub fn new(location: &str, store: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            db: Db::new(location)?,
+            store: store.to_owned(),
+        })
+    }
+
+    /// Fails unless the database answers and knows the store, so a wrong
+    /// setting stops the run before it asks anyone for a page.
+    pub(super) async fn check(&self) -> anyhow::Result<()> {
+        let known: bool = self
+            .row(
+                "SELECT EXISTS (SELECT FROM usnm_fetch.scan_stores WHERE name = $1)",
+                &[&self.store],
+            )
+            .await?
+            .get(0);
+        anyhow::ensure!(known, "the scan inventory has no store {:?}", self.store);
+        Ok(())
+    }
+
+    /// Take the page's request. There is no limit on attempts: a page only LoC
+    /// has fails in every no-LoC run, and `prefetch` has its own rules for
+    /// when a page is asked for again.
+    pub(super) async fn begin(&self, doc_id: &str, batch: &str) -> anyhow::Result<Asked> {
+        let row = self
+            .row(
+                "SELECT status, attempt::text FROM usnm_fetch.begin_request($1, $2, $3, $4, \
+                 $5::text::interval, 2147483647)",
+                &[&doc_id, &batch, &SOURCE, &WHO, &LEASE],
+            )
+            .await?;
+        Ok(match row.get::<_, Option<String>>(1) {
+            Some(attempt) => Asked::Go(attempt),
+            None => Asked::No(row.get(0)),
+        })
+    }
+
+    /// Record the scan at `path`, under the store's root `out`.
+    async fn try_record(&self, out: &Path, path: &Path, side: &Sidecar) -> Result<(), CallError> {
+        let rel = path
+            .strip_prefix(out)
+            .ok()
+            .and_then(Path::to_str)
+            .with_context(|| format!("{} isn't a path in the store", path.display()))
+            .map_err(CallError::Refused)?;
+        let size = i64::try_from(side.bytes).unwrap_or(i64::MAX);
+        // The inventory names formats by extension.
+        let format = if side.format == ScanFormat::Jp2.name() {
+            "jp2"
+        } else {
+            "jpg"
+        };
+        self.call(
+            "SELECT usnm_fetch.record_scan($1, $2, $3, $4, $5, $6, $7, $8, \
+             $9::text::timestamptz, $10)",
+            &[
+                &side.doc_id,
+                &side.batch,
+                &self.store,
+                &rel,
+                &size,
+                &side.sha256,
+                &format,
+                &side.loc_url,
+                &side.fetched_at.to_rfc3339(),
+                &WHO,
+            ],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Record a scan just written.
+    pub(super) async fn record(
+        &self,
+        out: &Path,
+        path: &Path,
+        side: &Sidecar,
+    ) -> anyhow::Result<()> {
+        Ok(self.try_record(out, path, side).await?)
+    }
+
+    /// Record a scan found on disk that the inventory doesn't hold: one from
+    /// before the inventory was used, or written just before a run stopped.
+    /// A page held at any path is left as it is. Returns whether it recorded
+    /// one. A scan the inventory refuses is only logged: nothing is asked of
+    /// anyone for it.
+    pub(super) async fn record_found(
+        &self,
+        out: &Path,
+        path: PathBuf,
+        doc_id: &str,
+    ) -> anyhow::Result<bool> {
+        let held: bool = self
+            .row(
+                "SELECT EXISTS (SELECT FROM usnm_fetch.scans WHERE doc_id = $1 AND state = 'held')",
+                &[&doc_id],
+            )
+            .await?
+            .get(0);
+        if held {
+            return Ok(false);
+        }
+        let side = tokio::fs::read(super::sidecar_path(&path))
+            .await
+            .with_context(|| format!("reading the sidecar of {}", path.display()))?;
+        let side: Sidecar = serde_json::from_slice(&side)
+            .with_context(|| format!("the sidecar of {}", path.display()))?;
+        match self.try_record(out, &path, &side).await {
+            Ok(()) => Ok(true),
+            Err(CallError::Refused(e)) => {
+                tracing::error!(
+                    doc_id,
+                    path = %path.display(),
+                    error = format!("{e:#}"),
+                    "the scan inventory refused a scan on disk"
+                );
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Settle the request: `error` is why there is no scan, `None` when one
+    /// was recorded. An attempt that was taken over is only logged.
+    pub(super) async fn finish(
+        &self,
+        doc_id: &str,
+        attempt: &str,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let settled: bool = self
+            .row(
+                "SELECT usnm_fetch.finish_request($1, $2::text::uuid, $3, $4)",
+                &[&doc_id, &attempt, &error.is_none(), &error],
+            )
+            .await?
+            .get(0);
+        if !settled {
+            tracing::warn!(doc_id, "the page's request was no longer this attempt's");
+        }
+        Ok(())
+    }
+
+    async fn row(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> anyhow::Result<Row> {
+        Ok(self.call(sql, params).await?)
+    }
+
+    /// One statement returning one row, tried again while the database can't
+    /// be reached.
+    async fn call(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, CallError> {
+        let mut waits = RETRY_WAITS.iter();
+        loop {
+            let error = match self.once(sql, params).await {
+                Err(CallError::Unreachable(e)) => e,
+                other => return other,
+            };
+            let Some(wait) = waits.next() else {
+                return Err(CallError::Unreachable(error));
+            };
+            tracing::warn!(
+                error = format!("{error:#}"),
+                wait_secs = wait.as_secs(),
+                "the scan inventory can't be reached; trying again"
+            );
+            tokio::time::sleep(*wait).await;
+        }
+    }
+
+    async fn once(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, CallError> {
+        let client = self.db.client().await.map_err(CallError::Unreachable)?;
+        client.query_one(sql, params).await.map_err(|e| {
+            // An error with an SQLSTATE is the database's answer, unless it says
+            // the connection is going away (classes 08 and 57P).
+            let refused = e
+                .code()
+                .is_some_and(|c| !c.code().starts_with("08") && !c.code().starts_with("57P"));
+            let e = anyhow::Error::new(e).context("the scan inventory");
+            if refused {
+                CallError::Refused(e)
+            } else {
+                CallError::Unreachable(e)
+            }
+        })
+    }
+}
