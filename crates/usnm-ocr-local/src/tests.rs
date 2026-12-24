@@ -240,6 +240,11 @@ async fn fixture(with_tables: bool) -> Fx {
 }
 
 async fn fixture_with_batch(with_tables: bool, batch: &str) -> Fx {
+    fixture_with(with_tables, batch, &["ger"]).await
+}
+
+/// `languages`: those of the title LCCN.
+async fn fixture_with(with_tables: bool, batch: &str, languages: &[&str]) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let curated = open(dir.path(), "curated");
     let reference = open(dir.path(), "reference");
@@ -312,7 +317,7 @@ async fn fixture_with_batch(with_tables: bool, batch: &str) -> Fx {
         .put_new(
             "v1/titles.json",
             serde_json::to_vec(&serde_json::json!([
-                {"lccn": LCCN, "languages": ["ger"]},
+                {"lccn": LCCN, "languages": languages},
                 {"lccn": JA_LCCN, "languages": ["jpn", "eng"]},
             ]))
             .unwrap(),
@@ -5073,4 +5078,176 @@ fn a_marked_manifest_reservation_is_settled_only_by_its_own_message() {
     };
     assert!(!lists(&older).holds(&row));
     assert!(lists(&own).holds(&row));
+}
+
+/// A package of block readings of `seqs` of the fixture's issue, all read in
+/// the same second.
+fn readings_package(seqs: &[u32]) -> String {
+    seqs.iter()
+        .map(|seq| {
+            serde_json::json!({
+                "doc_id": format!("{LCCN}_1890-05-03_ed-1_seq-{seq}"),
+                "batch": BATCH,
+                "batch_version": 1,
+                "language": "fra",
+                "image_url": format!("https://tile.loc.gov/image-services/iiif/p{seq}"),
+                "image_sha256": "a".repeat(64),
+                "width": 5000,
+                "height": 7000,
+                "read_at": "2026-12-23T18:00:00Z",
+                "effort": "low",
+                "prompt_sha256": crate::readings::PROMPT_SHA256,
+                "blocks": [
+                    {"box": [10, 20, 900, 400], "text": "Le conseil a décidé\nque l'école", "source": "haiku"},
+                    {"box": [10, 420, 900, 800], "text": "sera bâtie", "source": "loc"},
+                ],
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect()
+}
+
+async fn import_readings(
+    fx: &Fx,
+    seqs: &[u32],
+    apply: bool,
+) -> anyhow::Result<crate::readings::Report> {
+    crate::readings::import(
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+        fx.out.as_ref(),
+        &crate::readings::parse(&readings_package(seqs))?,
+        &crate::readings::Options {
+            plan: "readings-test".into(),
+            apply,
+        },
+        Utc::now(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn block_readings_are_imported_by_the_next_sync() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let dry = import_readings(&fx, &[1, 2], false).await.unwrap();
+    assert_eq!((dry.fresh, dry.written, dry.applied), (2, 0, false));
+    assert!(dry.refused.is_empty(), "{dry:?}");
+    assert!(fx.out_paths().await.is_empty());
+    let ledger = crate::ledger::load(fx.stores.curated.as_ref())
+        .await
+        .unwrap();
+    assert!(ledger.queued.is_empty());
+
+    let first = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((first.fresh, first.written), (2, 2));
+    let paths = fx.out_paths().await;
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    // A repeat before the sync finds its own rows and the same bytes.
+    let again = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((again.fresh, again.waiting, again.written), (0, 2, 2));
+    assert_eq!(fx.out_paths().await, paths);
+
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 2, "{:?}", fx.records().await);
+    assert!(status.last_run.rejected.is_empty());
+    let done = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((done.imported, done.written), (2, 0));
+    assert!(fx.out_paths().await.is_empty());
+}
+
+#[tokio::test]
+async fn block_readings_answer_waiting_pages_and_leave_settled_ones() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let curated = fx.stores.curated.as_ref();
+    let row = |seq: u32, reason: &str| Queued {
+        doc_id: format!("{LCCN}_1890-05-03_ed-1_seq-{seq}"),
+        batch: BATCH.into(),
+        batch_version: 1,
+        reason: reason.into(),
+        language: "fra".into(),
+        plan: "another-plan".into(),
+        attempt: 1,
+        request_day: None,
+        queued_at: DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+        retry_message_at: None,
+        retry_run: None,
+        column_cut_reread: None,
+        message_score: None,
+    };
+    let rows = [row(1, "bulk"), row(2, "user"), row(3, "bulk")];
+    ledger::write_queued(curated, &rows, rows[0].queued_at, "earlier")
+        .await
+        .unwrap();
+    // Page 3 waits for a deliberate retry's own result.
+    let mut retry = row(3, "bulk");
+    retry.queued_at += chrono::Duration::days(1);
+    retry.attempt = 2;
+    retry.retry_message_at = Some(retry.queued_at);
+    retry.retry_run = Some("run".into());
+    ledger::write_queued(curated, &[retry.clone()], retry.queued_at, "retry")
+        .await
+        .unwrap();
+
+    let r = import_readings(&fx, &[1, 2, 3], true).await.unwrap();
+    assert_eq!(
+        (r.fresh, r.waiting, r.prior_work, r.written),
+        (0, 2, 1, 2),
+        "{r:?}"
+    );
+    let ledger = ledger::load(curated).await.unwrap();
+    assert_eq!(ledger.queued[&rows[0].doc_id], rows[0]);
+    assert_eq!(
+        fx.sync().await.last_run.imported,
+        2,
+        "{:?}",
+        fx.records().await
+    );
+    let done = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((done.imported, done.written), (2, 0));
+}
+
+#[tokio::test]
+async fn block_readings_are_refused_for_a_title_in_an_unchecked_language() {
+    let german = fixture(false).await;
+    let refused = import_readings(&german, &[1], true).await.unwrap();
+    assert_eq!(
+        refused.refused.get("engine_language"),
+        Some(&1),
+        "{refused:?}"
+    );
+    assert_eq!(refused.written, 0);
+    assert!(german.out_paths().await.is_empty());
+}
+
+#[tokio::test]
+async fn block_readings_never_replace_other_bytes() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    let part = fx.out.list("pages").await.unwrap().remove(0);
+    fx.out.put(&part, b"other".to_vec(), "x").await.unwrap();
+    let e = import_readings(&fx, &[1], true).await.unwrap_err();
+    assert!(e.to_string().contains("other bytes"), "{e:#}");
+}
+
+#[test]
+fn a_bad_readings_package_is_refused_without_quoting_it() {
+    let good = readings_package(&[1]);
+    assert_eq!(crate::readings::parse(&good).unwrap().len(), 1);
+    for (from, to) in [
+        ("[10,20,900,400]", "[10,20,9000,400]"),
+        ("[10,20,900,400]", "[900,20,10,400]"),
+        ("\"low\"", "\"high\""),
+        (crate::readings::PROMPT_SHA256, &*"b".repeat(64)),
+        ("\"haiku\"", "\"loc\""),
+        ("\"width\"", "\"wide\""),
+    ] {
+        let bad = good.replace(from, to);
+        assert_ne!(bad, good, "{from}");
+        let e = format!("{:#}", crate::readings::parse(&bad).unwrap_err());
+        assert!(e.contains("line 1") && !e.contains("conseil"), "{e}");
+    }
+    assert!(crate::readings::parse(&(good.clone() + &good)).is_err());
+    assert!(crate::readings::parse("").is_err());
 }

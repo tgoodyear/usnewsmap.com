@@ -25,12 +25,24 @@ pub const MAX_ENGINE_CHARS: usize = 512;
 /// `usnm-xiaomi` (Xiaomi-OCR-0 page mode, #1998) is accepted by this check but its engine is
 /// `production = false` in `engines.toml`, so no page is published with it until the language
 /// list in `ocr/engines/xiaomi-languages.toml` names the page's language.
-pub const ENGINE_SOURCES: [&str; 4] =
-    ["usnm-tesseract", "usnm-kraken", "usnm-doctr", "usnm-xiaomi"];
+///
+/// `usnm-claude-haiku` rows come only from [`crate::readings`], for titles whose languages are
+/// all in `ocr/engines/claude-languages.toml`.
+pub const ENGINE_SOURCES: [&str; 5] = [
+    "usnm-tesseract",
+    "usnm-kraken",
+    "usnm-doctr",
+    "usnm-xiaomi",
+    crate::readings::SOURCE,
+];
 
 /// `ocr/engines/xiaomi-languages.toml`: the languages Xiaomi-OCR-0 may replace LoC's text in
 /// (#1997). Empty until the Science Coordinator adds `eng`.
 pub const XIAOMI_LANGUAGES: &str = include_str!("../../../ocr/engines/xiaomi-languages.toml");
+
+/// `ocr/engines/claude-languages.toml`: the title languages a Claude Haiku reading may replace
+/// LoC's text in.
+pub const CLAUDE_LANGUAGES: &str = include_str!("../../../ocr/engines/claude-languages.toml");
 
 /// The languages in [`XIAOMI_LANGUAGES`] (or in `text`, a file of the same shape): the array
 /// `languages` of ISO 639-3 codes.
@@ -59,7 +71,16 @@ pub fn xiaomi_languages_in(text: &str) -> Result<Vec<String>, String> {
 /// title has is on the list, so with the list empty none is. The release does not take a
 /// Xiaomi-OCR-0 page for a title it was not cleared for, whoever wrote the part.
 fn xiaomi_may_read(languages: &[String]) -> bool {
-    let allowed = xiaomi_languages_in(XIAOMI_LANGUAGES).unwrap_or_default();
+    may_read(XIAOMI_LANGUAGES, languages)
+}
+
+/// The same test for a `usnm-claude-haiku` row, on [`CLAUDE_LANGUAGES`].
+fn claude_may_read(languages: &[String]) -> bool {
+    may_read(CLAUDE_LANGUAGES, languages)
+}
+
+fn may_read(list: &str, languages: &[String]) -> bool {
+    let allowed = xiaomi_languages_in(list).unwrap_or_default();
     !languages.is_empty() && languages.iter().all(|l| allowed.contains(l))
 }
 
@@ -106,8 +127,8 @@ pub enum Reject {
     TitleUnknown,
     TitleJapanese,
     ImageUrl,
-    /// Check 5, for `usnm-xiaomi` rows: a language of the page's title is not on the engine's
-    /// language list ([`XIAOMI_LANGUAGES`]).
+    /// Check 5, for `usnm-xiaomi` and `usnm-claude-haiku` rows: a language of the page's title is
+    /// not on the engine's language list ([`XIAOMI_LANGUAGES`], [`CLAUDE_LANGUAGES`]).
     EngineLanguage,
     /// Check 6.
     Alto(usnm_alto::AltoError),
@@ -381,6 +402,9 @@ pub fn check_part(name: &PartName, bytes: Vec<u8>, ctx: &Context) -> Result<Node
     if row.ocr_source == "usnm-xiaomi" && !xiaomi_may_read(languages) {
         return Err(Reject::EngineLanguage);
     }
+    if row.ocr_source == crate::readings::SOURCE && !claude_may_read(languages) {
+        return Err(Reject::EngineLanguage);
+    }
     if !image_url_ok(&row.image_url) {
         return Err(Reject::ImageUrl);
     }
@@ -526,6 +550,19 @@ mod tests {
         assert!(xiaomi_languages_in("schema = 2\nlanguages = []\n").is_err());
         assert!(xiaomi_languages_in("schema = 1\nlanguages = []\nx = 1\n").is_err());
         assert_eq!(Reject::EngineLanguage.code(), "engine_language");
+    }
+
+    #[test]
+    fn claude_reads_only_titles_whose_languages_were_all_checked() {
+        let of =
+            |l: &[&str]| claude_may_read(&l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(of(&["fin"]));
+        assert!(of(&["spa", "eng"]));
+        assert!(!of(&[]));
+        for held in ["ger", "jpn", "yid", "srp", "chr", "nor"] {
+            assert!(!of(&[held]), "{held}");
+            assert!(!of(&["eng", held]), "eng+{held}");
+        }
     }
 
     #[test]

@@ -565,7 +565,7 @@ min_word_overlap = 0.6           # share of the first reading's dictionary words
 
 ### 13.8.1 ocr_source and ocr_engine
 
-`ocr_source` is `usnm-<family>` (`usnm-tesseract` as on main, `usnm-kraken`, `usnm-doctr`; the Japanese job's `usnm-ndlocr-lite` already fits). `ocr_engine` is a tag `usnm-core` formats and parses (`OcrEngineTag`):
+`ocr_source` is `usnm-<family>` (`usnm-tesseract` as on main, `usnm-kraken`, `usnm-doctr`; `usnm-claude-haiku` for readings imported with `ocr-readings-import`; the Japanese job's `usnm-ndlocr-lite` already fits). `ocr_engine` is a tag `usnm-core` formats and parses (`OcrEngineTag`):
 
 ```text
 <family>/<engine version> profile=<profile> image=sha256:<12 hex> models=sha256:<12 hex> route=<route id>@r<N> contract=<n>[ select=cascade:min_damage]
