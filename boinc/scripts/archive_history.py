@@ -1897,7 +1897,8 @@ def bridge_plan(manifest, handoff_dir, results):
         total += 1
         job = record_path.parent.name
         record = server_record(record_path)
-        refs = {value for value in (record.get("bundle"), record.get("unbundled")) if isinstance(value, str)}
+        refs = {value for value in (record.get(key) for key in ("bundle", "unbundled", "left_bundle"))
+                if isinstance(value, str)}
         if job not in jobs:
             live_bundles |= refs
             continue

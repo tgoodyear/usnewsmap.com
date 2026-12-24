@@ -1142,6 +1142,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((summary["drained_bundles"], summary["kept_bundles"]), (1, 1))
         self.assertEqual(summary["before"]["server_jobs"], 6)
 
+    def test_a_staying_page_that_left_a_bundle_keeps_that_bundle(self):
+        # Job 6 stays and was taken out of bundle X when X failed as a whole (left_bundle), so
+        # X's spool is not drained with jobs 1 and 2.
+        path = self.handoff / "jobs" / job_id(6) / "record.json"
+        record = json.loads(path.read_text())
+        record["left_bundle"] = self.bundle_x
+        path.write_text(json.dumps(record))
+        code, summary, _ = run(self.argv())
+        self.assertEqual(code, 0)
+        self.assertEqual((summary["drained_bundles"], summary["kept_bundles"]), (0, 2))
+
     def test_apply_moves_journals_and_spool_and_resumes_after_a_crash(self):
         originals = {**{("jobs", k): v for k, v in tree(self.handoff / "jobs").items()},
                      **{("spool", k): v for k, v in tree(self.results).items()}}

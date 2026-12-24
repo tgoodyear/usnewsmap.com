@@ -149,7 +149,9 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
             lines.insert(id.clone());
         }
         // An exact-only page (#2600) fails in any bundle a worker built before #2574 reads,
-        // and its single-page submit settles it without a workunit: it goes alone.
+        // and its single-page submit settles it without a workunit: it goes alone. So does a
+        // page that failed by itself in a bundle (`unbundled`); one that only left a bundle
+        // that failed as a whole (`left_bundle`) may join another.
         if record.unbundled.is_some() || record.job.lines.is_some() || record.job.exact_only()? {
             alone.push(id.clone());
         } else {
@@ -581,6 +583,7 @@ pub(crate) mod tests {
                         ledger: None,
                         bundle: None,
                         unbundled: None,
+                        left_bundle: None,
                         held: None,
                         origin: None,
                         engine_failure: None,

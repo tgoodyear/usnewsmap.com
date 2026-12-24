@@ -92,8 +92,9 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   with `--app_version_num` set to the version whose worker reads bundles, so an older worker
   never gets one. Delay bound and priority come from the queue as for a single page;
   `rsc_fpops_est`, `rsc_fpops_bound` and `rsc_disk_bound` scale with the bundle. A group whose
-  scans pass 512 MiB is cut into more bundles. A group of one, and a page taken out of an
-  earlier bundle (`unbundled`), go as single-page units.
+  scans pass 512 MiB is cut into more bundles. A group of one, and a page that failed by
+  itself in an earlier bundle (`unbundled`), go as single-page units. A page taken out of a
+  bundle that failed as a whole (`left_bundle`) can join another bundle.
 - **Inventory.** `batch-inventory` also reads `usnm_ocrb_` workunits and spools and reports
   them as their pages. A bundle workunit's pending and existing state, and its spool once it
   is assimilated, go to each page whose server record names it. So the controller's counts,
@@ -106,11 +107,16 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   publication don't change.
 - **Partial failure.** The page is requeued if its entry is `error`, if its bytes don't match
   its manifest, or if the whole bundle failed on BOINC (`_error` or `_no_output_files`).
-  `spool-out` puts it back to `reserved` on the server, marks it `unbundled`, and writes
-  `spool/<id>/requeued`. The hand-off `collect` sees only that marker, changes nothing and
-  succeeds. The dispatch record stays `reserved`, so the next tick submits the page again as a
-  single-page unit. If that unit fails too, the page ends as a terminal failure, as it would
-  have before. A single-page unit that runs past the Tesseract limit gets one attempt and is
+  `spool-out` puts it back to `reserved` on the server and writes `spool/<id>/requeued`. A
+  page that failed by itself (its own entry is `error` or its bytes don't match) is the
+  suspect: it is marked `unbundled` and goes alone from then on. When the whole bundle failed
+  (its workunit failed or returned nothing, or its result is unreadable or for another
+  bundle), no page is a suspect: each is marked `left_bundle` and may join one more bundle.
+  A page whose bundle fails as a whole a second time is marked `unbundled` too, so one bad
+  page can't keep breaking bundles. The hand-off `collect` sees only the marker, changes
+  nothing and succeeds. The dispatch record stays `reserved`, so the next tick submits the
+  page again. If its single-page unit fails too, the page ends as a terminal failure, as it
+  would have before. A single-page unit that runs past the Tesseract limit gets one attempt and is
   then set aside
   ([A single page that runs past the Tesseract limit](../server/batch-scheduler.md#a-single-page-that-runs-past-the-tesseract-limit-2518)).
 - **Reconciliation.** An uncertain bundle submission leaves every member `submitting`, and
@@ -205,7 +211,7 @@ production. Times are US Eastern.
    page. Then resume the timer.
 
 6. **Watch.** Pages per hour, `collection_held`, and requeued pages (the server's records with
-   `unbundled`, and `requeued` markers under `spool/`). To roll back, start a plan without
+   `unbundled` or `left_bundle`, and `requeued` markers under `spool/`). To roll back, start a plan without
    `pages_per_unit`. Bundles already in flight finish and collect under the new images.
    Rolling back the images too would strand them, so let them drain first.
 

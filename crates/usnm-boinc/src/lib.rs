@@ -357,9 +357,17 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<String>,
     /// The bundle this page failed in and was taken out of, to be submitted alone. Such a page
-    /// never goes into another bundle.
+    /// never goes into another bundle. It is set when the page failed by itself in a bundle
+    /// whose result was otherwise readable (the page is the suspect), or when a bundle failed
+    /// as a whole for a page that had already left one that way (`left_bundle`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unbundled: Option<String>,
+    /// The bundle this page was taken out of when that bundle failed as a whole (its workunit
+    /// failed or returned nothing, or its result was unreadable or rejected), so the page is
+    /// not a suspect: it may join one more bundle. If a bundle fails as a whole for it again,
+    /// it is marked `unbundled` and goes alone from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_bundle: Option<String>,
     /// Why the result was kept but not published: its trust scope is held (#835). The feed
     /// treats such a job as settled; collecting it again once the hold is lifted publishes it
     /// and clears this.
@@ -1406,6 +1414,7 @@ pub async fn export(
                 ledger: ledger_row,
                 bundle: None,
                 unbundled: None,
+                left_bundle: None,
                 held: None,
                 origin: None,
                 engine_failure: None,
