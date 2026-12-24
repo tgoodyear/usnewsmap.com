@@ -557,7 +557,7 @@ ocr-bulk (and ocr-priority) --claim--> claims/<doc_id>.json in boinc-handoff
 
 ### The claim
 
-`claim` (`usnm-boinc claim pull`) receives up to `CLAIM_MAX` messages hidden for `lease_hours` (default 96; Azure allows seven days), holding the `ocr-sync` lock across ledger read and receive (producers write the row first). A message is used only if:
+`claim` (`usnm-boinc claim pull`) receives up to `CLAIM_MAX` messages hidden for `lease_hours` (default 96; Azure allows seven days), holding the `ocr-sync` lock across ledger read and receive (producers write the row first). It waits at most 30 seconds for that lock, because the step holds the shared hand-off lock meanwhile. If the lock is still held then, the step takes nothing and succeeds with `sync_lock_busy` in its summary, and the tick goes on without a refill or an export, which needs the same lock. Pages already claimed wait for the next tick. One step still waits up to 15 minutes in such a tick: settling a newer message for a published page that an earlier claim step of the same tick received (`retire_settled` `confirm`, below). A message is used only if:
 
 - the ledger has the page outstanding with the same batch, reason and language;
 - the batch is published at that version, the title isn't Japanese and an installed Tesseract model covers the language;

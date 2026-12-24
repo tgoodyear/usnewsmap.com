@@ -5439,6 +5439,25 @@ class QueueModeTests(unittest.TestCase):
         self.assertEqual(list(self.state["claims"]), ["sn12345678/1900-01-01/ed-1/seq-1"])
         self.assertEqual(self.saved[-1]["claims"], self.state["claims"])
 
+    def test_a_claim_that_found_the_sync_lock_held_leaves_the_export_to_the_next_tick(self):
+        # #2640: the export waits for the same lock, so its pages keep their claims for a tick.
+        claim = self.fake.claim
+
+        def busy(count):
+            self.fake.sync_lock_busy = True
+            return claim(1)
+
+        self.fake.claim = busy
+        self.tick()
+        self.assertNotIn("export", [action[0] for action in self.fake.actions])
+        page = "sn12345678/1900-01-01/ed-1/seq-1"
+        self.assertEqual(list(self.state["claims"]), [page])
+        self.assertNotIn(page, self.state["selected"])
+        self.fake.claim, self.fake.sync_lock_busy = claim, False
+        self.tick()
+        exported = [name for action in self.fake.actions if action[0] == "export" for name in action[2]]
+        self.assertIn(page, exported)
+
     def test_more_claims_than_asked_for_is_refused(self):
         self.fake.claim = lambda count: [message(n) for n in range(1, 10)]
         with self.assertRaisesRegex(ValueError, "more pages than asked"):
@@ -7374,6 +7393,32 @@ class QueueTransportTests(unittest.TestCase):
                 patch.object(self.transport, "blob", return_value={**summary, "nonce": "other"}), \
                 self.assertRaisesRegex(ValueError, "stale/concurrent"):
             self.transport.claim(1)
+
+    def test_a_claim_step_that_found_the_sync_lock_held_ends_the_claim(self):
+        # claim pull gives up on the ocr-sync lock with an empty summary: not a failure, the
+        # claims of the steps before it stay, no further step is asked for, and the event says why.
+        sent, steps = {}, []
+        full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
+
+        def step(target, name, **variables):
+            sent.update(variables)
+            steps.append(variables["CLAIM_MAX"])
+
+        def blob(name):
+            busy = len(steps) > 1
+            return {"schema_version": 1, "nonce": sent["CLAIM_NONCE"], "received": 0 if busy else 500,
+                    "budget_spent": False, "sync_lock_busy": busy, "claims": [] if busy else full}
+
+        err = io.StringIO()
+        with patch.object(self.transport, "step", side_effect=step), \
+                patch.object(self.transport, "blob", side_effect=blob), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self.transport.claim(batch.WIDE_STEP_IDS * 3), full)
+        self.assertEqual(len(steps), 2)
+        self.assertTrue(self.transport.sync_lock_busy)
+        events = [json.loads(line) for line in err.getvalue().splitlines()
+                  if '"boinc_batch_claim_step"' in line]
+        self.assertEqual([event["sync_lock_busy"] for event in events], [False, True])
 
     def test_claim_recovery_preserves_later_receipt_write_warning(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
