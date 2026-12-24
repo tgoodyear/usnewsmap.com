@@ -266,10 +266,11 @@ No role writes these tables directly. `fetch_service` uses three functions:
 (`USNM_PREFETCH_INVENTORY_DB`, a location for `fetch_service`, off when empty)
 and `--inventory-store <name>` (`USNM_PREFETCH_INVENTORY_STORE`, by default
 `ocr-scans`), the store whose root is its output directory. One request, under
-the source `loc`, covers the bucket, the mirrors, the fetch queue and LoC. It
-sets no limit on attempts: a page only LoC has fails in every no-LoC run. A page
-the inventory holds in another store isn't fetched. A scan already in the output
-directory is recorded if the inventory has none for its page.
+the source `loc`, covers the bucket, the mirrors and LoC. It can't be used with
+the fetch queue options yet. It sets no limit on attempts: a page only LoC has
+fails in every no-LoC run. A page the inventory holds in another store isn't
+fetched. A scan already in the output directory is recorded if the inventory has
+none for its page.
 
 `allow_refetch(doc, operator, reason)` is the owner's alone: it grants one more
 request for a page recorded as `lost`. The next `begin_request` spends the grant

@@ -122,7 +122,8 @@ async fn pg_fetch_prefetch_stops_before_any_request_when_the_inventory_cant_serv
             ImageSize::Full,
             "no store",
         ),
-        ("scaled", inventory, ImageSize::Pct(50), "full-size"),
+        ("scaled", inventory.clone(), ImageSize::Pct(50), "full-size"),
+        ("queue", inventory, ImageSize::Full, "fetch queue"),
     ];
     for (case, inventory, buffer_size, says) in cases {
         let dir = tempfile::tempdir().unwrap();
@@ -132,6 +133,12 @@ async fn pg_fetch_prefetch_stops_before_any_request_when_the_inventory_cant_serv
             buffer_size,
             ..options(dir.path(), &rows, Some(inventory))
         };
+        // The queue's page would outlive the run's request for it.
+        let queue = (case == "queue").then(|| QueueHandoff {
+            stage: dir.path().join("stage"),
+            jobs: dir.path().join("jobs.jsonl"),
+        });
+        let opts = Options { queue, ..opts };
         let err = go(&s, dir.path(), opts).await.unwrap_err();
         assert!(format!("{err:#}").contains(says), "{case}: {err:#}");
         assert_eq!(s.hits(""), 0, "{case}: nothing was asked for");

@@ -120,6 +120,12 @@ impl Db {
         });
         Ok(client)
     }
+
+    /// Drop the session, so the next call connects anew: for one that stopped
+    /// answering without closing.
+    pub(crate) async fn discard(&self) {
+        *self.session.lock().await = None;
+    }
 }
 
 /// One policy's request budget for one egress address, in the database.

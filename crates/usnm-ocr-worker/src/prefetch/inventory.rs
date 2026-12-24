@@ -13,14 +13,18 @@ use super::layout::Sidecar;
 use crate::fetcher::Db;
 use crate::loc::ScanFormat;
 
-/// Who asks, and who records, in the inventory's rows.
+/// Who records, in the inventory's rows; who asks adds the run.
 const WHO: &str = "prefetch";
-/// The source of a request. The bucket, a mirror, the fetch queue and LoC are
-/// all tried under one request, so it names what they all serve: LoC's file.
+/// The source of a request. The bucket, a mirror and LoC are all tried under
+/// one request, so it names what they all serve: LoC's file.
 const SOURCE: &str = "loc";
-/// How long a request is this run's: longer than the hour a push-back can
-/// hold it. A page whose run was killed waits this long at most.
-const LEASE: &str = "2 hours";
+/// How long a request is this run's. A fetch can wait out several push-backs
+/// of up to an hour each, so this is far longer than any fetch takes. A page
+/// whose run was killed waits this long at most.
+const LEASE: &str = "1 day";
+/// How long one call may take, connecting included. The server gives up on a
+/// statement after 30 s, so a longer silence is a dead connection.
+const CALL_LIMIT: Duration = Duration::from_secs(60);
 /// Waits between tries when the database can't be reached.
 const RETRY_WAITS: [Duration; 3] = if cfg!(test) {
     [Duration::from_millis(1); 3]
@@ -37,6 +41,8 @@ const RETRY_WAITS: [Duration; 3] = if cfg!(test) {
 pub struct Inventory {
     db: Db,
     store: String,
+    /// Who asks, one name a run, so a run knows its own requests.
+    asker: String,
 }
 
 /// What the inventory said about asking for a page.
@@ -72,6 +78,11 @@ impl Inventory {
         Ok(Self {
             db: Db::new(location)?,
             store: store.to_owned(),
+            asker: format!(
+                "{WHO}-{}-{}",
+                chrono::Utc::now().timestamp_millis(),
+                std::process::id()
+            ),
         })
     }
 
@@ -93,21 +104,58 @@ impl Inventory {
     /// has fails in every no-LoC run, and `prefetch` has its own rules for
     /// when a page is asked for again.
     pub(super) async fn begin(&self, doc_id: &str, batch: &str) -> anyhow::Result<Asked> {
-        let row = self
-            .row(
+        let (row, tries) = self
+            .call(
                 "SELECT status, attempt::text FROM usnm_fetch.begin_request($1, $2, $3, $4, \
                  $5::text::interval, 2147483647)",
-                &[&doc_id, &batch, &SOURCE, &WHO, &LEASE],
+                &[&doc_id, &batch, &SOURCE, &self.asker, &LEASE],
             )
             .await?;
-        Ok(match row.get::<_, Option<String>>(1) {
-            Some(attempt) => Asked::Go(attempt),
-            None => Asked::No(row.get(0)),
-        })
+        if let Some(attempt) = row.get::<_, Option<String>>(1) {
+            return Ok(Asked::Go(attempt));
+        }
+        let why: String = row.get(0);
+        if tries > 1 && why == "in_flight" {
+            // An earlier try may have taken the request and lost the answer.
+            let mine: Option<String> = self
+                .row(
+                    "SELECT (SELECT attempt::text FROM usnm_fetch.page_requests \
+                     WHERE doc_id = $1 AND requested_by = $2 AND state = 'requested')",
+                    &[&doc_id, &self.asker],
+                )
+                .await?
+                .get(0);
+            if let Some(attempt) = mine {
+                return Ok(Asked::Go(attempt));
+            }
+        }
+        Ok(Asked::No(why))
     }
 
-    /// Record the scan at `path`, under the store's root `out`.
-    async fn try_record(&self, out: &Path, path: &Path, side: &Sidecar) -> Result<(), CallError> {
+    /// Whether the page is held or being asked for, without taking its
+    /// request: a page to leave alone needn't wait for room on disk first.
+    pub(super) async fn taken(&self, doc_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .row(
+                "SELECT EXISTS (SELECT FROM usnm_fetch.scans \
+                   WHERE doc_id = $1 AND state = 'held') \
+                 OR EXISTS (SELECT FROM usnm_fetch.page_requests \
+                   WHERE doc_id = $1 AND state = 'requested' AND lease_until > now())",
+                &[&doc_id],
+            )
+            .await?
+            .get(0))
+    }
+
+    /// Record the scan at `path`, under the store's root `out`; `source` is
+    /// the URL its bytes came from.
+    async fn try_record(
+        &self,
+        out: &Path,
+        path: &Path,
+        side: &Sidecar,
+        source: &str,
+    ) -> Result<(), CallError> {
         let rel = path
             .strip_prefix(out)
             .ok()
@@ -132,7 +180,7 @@ impl Inventory {
                 &size,
                 &side.sha256,
                 &format,
-                &side.loc_url,
+                &source,
                 &side.fetched_at.to_rfc3339(),
                 &WHO,
             ],
@@ -147,15 +195,16 @@ impl Inventory {
         out: &Path,
         path: &Path,
         side: &Sidecar,
+        source: &str,
     ) -> anyhow::Result<()> {
-        Ok(self.try_record(out, path, side).await?)
+        Ok(self.try_record(out, path, side, source).await?)
     }
 
     /// Record a scan found on disk that the inventory doesn't hold: one from
     /// before the inventory was used, or written just before a run stopped.
     /// A page held at any path is left as it is. Returns whether it recorded
-    /// one. A scan the inventory refuses is only logged: nothing is asked of
-    /// anyone for it.
+    /// one. A scan whose row breaks the inventory's rules is only logged:
+    /// nothing is asked of anyone for it. Any other refusal is an error.
     pub(super) async fn record_found(
         &self,
         out: &Path,
@@ -177,9 +226,9 @@ impl Inventory {
             .with_context(|| format!("reading the sidecar of {}", path.display()))?;
         let side: Sidecar = serde_json::from_slice(&side)
             .with_context(|| format!("the sidecar of {}", path.display()))?;
-        match self.try_record(out, &path, &side).await {
+        match self.try_record(out, &path, &side, &side.loc_url).await {
             Ok(()) => Ok(true),
-            Err(CallError::Refused(e)) => {
+            Err(CallError::Refused(e)) if breaks_a_rule(&e) => {
                 tracing::error!(
                     doc_id,
                     path = %path.display(),
@@ -214,17 +263,29 @@ impl Inventory {
     }
 
     async fn row(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> anyhow::Result<Row> {
-        Ok(self.call(sql, params).await?)
+        Ok(self.call(sql, params).await?.0)
     }
 
     /// One statement returning one row, tried again while the database can't
-    /// be reached.
-    async fn call(&self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, CallError> {
+    /// be reached, and how many tries it took. A try that failed may still have
+    /// been carried out.
+    async fn call(
+        &self,
+        sql: &str,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<(Row, u32), CallError> {
         let mut waits = RETRY_WAITS.iter();
+        let mut tries = 0;
         loop {
-            let error = match self.once(sql, params).await {
-                Err(CallError::Unreachable(e)) => e,
-                other => return other,
+            tries += 1;
+            let error = match tokio::time::timeout(CALL_LIMIT, self.once(sql, params)).await {
+                Ok(Ok(row)) => return Ok((row, tries)),
+                Ok(Err(CallError::Unreachable(e))) => e,
+                Ok(Err(refused)) => return Err(refused),
+                Err(_) => {
+                    self.db.discard().await;
+                    anyhow::anyhow!("no answer in {} s", CALL_LIMIT.as_secs())
+                }
             };
             let Some(wait) = waits.next() else {
                 return Err(CallError::Unreachable(error));
@@ -254,4 +315,13 @@ impl Inventory {
             }
         })
     }
+}
+
+/// Whether the database refused a row for what it says (classes 22 and 23, and
+/// the functions' own exceptions), not for a missing privilege or function.
+fn breaks_a_rule(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+        .filter_map(tokio_postgres::Error::code)
+        .any(|c| c.code().starts_with("22") || c.code().starts_with("23") || c.code() == "P0001")
 }

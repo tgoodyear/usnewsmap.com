@@ -1156,6 +1156,13 @@ impl Run {
             );
             return Ok(Outcome::Done);
         }
+        // Nor does a page the inventory has or is waiting for need any room.
+        // Its request is taken only after the wait.
+        if let (Set::Buffer, Some(i)) = (set, &self.opts.inventory) {
+            if i.taken(&row.doc_id).await? {
+                return Ok(self.refused(&row.doc_id, "held or in_flight"));
+            }
+        }
         // Only a page that needs fetching waits for room in the buffer.
         if set == Set::Buffer && !self.wait_for_buffer().await {
             return Ok(Outcome::Left);
@@ -1165,31 +1172,33 @@ impl Run {
         };
         let attempt = match inventory.begin(&row.doc_id, &row.batch).await? {
             Asked::Go(attempt) => attempt,
-            Asked::No(why) => {
-                c.inventory_refused.fetch_add(1, Ordering::SeqCst);
-                tracing::info!(
-                    doc_id = row.doc_id,
-                    why,
-                    "not asked for: the scan inventory"
-                );
-                return Ok(Outcome::Done);
-            }
+            Asked::No(why) => return Ok(self.refused(&row.doc_id, &why)),
         };
         let doc_id = row.doc_id.clone();
-        let (outcome, taken) = match self.take(row, &key, size).await {
+        let (outcome, taken) = match self.take(row.clone(), &key, size).await {
             Ok(t) => t,
             Err(e) => {
-                // The run stops on this error; the request is only freed early.
-                let why = short(&format!("{e:#}"));
-                if let Err(e) = inventory.finish(&doc_id, &attempt, Some(&why)).await {
+                // The run stops on this error. The scan may be written already
+                // (a full disk can fail the lines after it): then it is recorded.
+                let settled = async {
+                    if let Some((_, scan)) = there(&self.opts.out, &row, size).await {
+                        self.record_found(&row, scan).await?;
+                        return inventory.finish(&doc_id, &attempt, None).await;
+                    }
+                    let why = short(&format!("{e:#}"));
+                    inventory.finish(&doc_id, &attempt, Some(&why)).await
+                };
+                if let Err(e) = settled.await {
                     tracing::warn!(doc_id, error = format!("{e:#}"), "request not settled");
                 }
                 return Err(e);
             }
         };
         match taken {
-            Taken::Scan(path, side) => {
-                inventory.record(&self.opts.out, &path, &side).await?;
+            Taken::Scan(path, side, source) => {
+                inventory
+                    .record(&self.opts.out, &path, &side, &source)
+                    .await?;
                 inventory.finish(&doc_id, &attempt, None).await?;
             }
             Taken::Nothing(why) => {
@@ -1199,6 +1208,13 @@ impl Run {
             }
         }
         Ok(outcome)
+    }
+
+    /// A page left alone because the inventory said so.
+    fn refused(&self, doc_id: &str, why: &str) -> Outcome {
+        self.counts.inventory_refused.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(doc_id, why, "not asked for: the scan inventory");
+        Outcome::Done
     }
 
     /// Have the inventory hold a scan found on disk, when there is one.
@@ -1335,7 +1351,11 @@ impl Run {
                     self.streak_ok();
                     self.cooling.clear(&route)?;
                 }
-                Ok((Outcome::Done, Taken::Scan(path, Box::new(side))))
+                let source = match via {
+                    Via::Mirror(hit) => hit.url,
+                    Via::Storage | Via::ItemApi => side.loc_url.clone(),
+                };
+                Ok((Outcome::Done, Taken::Scan(path, Box::new(side), source)))
             }
             // A no-LoC run asks LoC for nothing while the budget is slowed:
             // the page is left for a later run, as one only LoC has.
@@ -1384,8 +1404,8 @@ impl Run {
 
 /// What [`Run::take`] left on disk for a page.
 enum Taken {
-    /// Its scan and sidecar.
-    Scan(PathBuf, Box<Sidecar>),
+    /// Its scan and sidecar, and the URL its bytes came from.
+    Scan(PathBuf, Box<Sidecar>, String),
     /// Nothing, and why.
     Nothing(String),
 }
@@ -1580,6 +1600,12 @@ pub async fn run(
         anyhow::ensure!(
             opts.size == ImageSize::Full && opts.buffer_size == ImageSize::Full,
             "the scan inventory takes full-size scans only"
+        );
+        // A page handed to the fetch queue is still being fetched when the run
+        // is done with it, and nothing keeps its request until it lands.
+        anyhow::ensure!(
+            opts.queue.is_none(),
+            "the scan inventory can't be used with the fetch queue yet"
         );
         i.check().await?;
     }
