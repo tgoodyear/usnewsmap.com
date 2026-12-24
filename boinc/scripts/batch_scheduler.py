@@ -4470,6 +4470,18 @@ def native_pause_from_collect(paused):
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
 
 
+def native_submit_pause_gone(paused, records, existing_jobs, pending_jobs, server, existing_limit):
+    """Whether a failed submission's pause names only jobs that no longer exist anywhere: no
+    hand-off journal in `records`, no BOINC workunit, no pending result and no bridge journal.
+    Such a pause has nothing left to reconcile, and --resume-native would only lift it. A pause
+    with no jobs named, or a workunit inventory cut at its limit, is never proof."""
+    jobs = paused.get("jobs")
+    if not isinstance(jobs, list) or not jobs or len(existing_jobs) >= existing_limit:
+        return False
+    named = {record["job"]["id"] for record in records}
+    return not set(jobs) & (named | set(existing_jobs) | set(pending_jobs) | set(server))
+
+
 def owed_native_pause_clears(state):
     """The automatic pause clears whose alert no flushed summary has carried yet (#1961), oldest
     first. A queue: a second clear before the first was alerted is added, never written over the
@@ -6718,6 +6730,22 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         elif paused and not native_pause_from_collect(paused) and "collect" in paused:
             # Nothing unpublished or kept any more: the submission pause goes on without it.
             del paused["collect"]
+            persist()
+        elif paused and not native_pause_from_collect(paused) and native_submit_pause_gone(
+                paused, records if count else read_records(), existing_jobs, pending_jobs, server,
+                existing_limit):
+            # A failed submission's jobs have since left the hand-off container and the server
+            # holds nothing for them: they can never be submitted, and no workunit is there to
+            # reconcile. The pause clears by itself, alerted and kept on record like a collect
+            # pause's (#1961). Reserved jobs it didn't name are submitted as after --resume-native.
+            native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
+                                    "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
+                                    "count": paused.get("count"), "collected": count, "gone": True}
+            del state["native_paused"]
+            state.pop("native_lock_retry", None)
+            state["native_pause_clears"] = (state.get("native_pause_clears", [])
+                                            + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
+            state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
             persist()
         elif paused and native_pause_from_collect(paused) and collect_error is None and not collect_truncated:
             # The collect pause clears by itself (#1961), and fails closed: only in a tick whose

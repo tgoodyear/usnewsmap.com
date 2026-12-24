@@ -3124,6 +3124,30 @@ class NativePlanTests(unittest.TestCase):
         self.assertEqual(self.native_submissions(), [])
         self.assertEqual(event["backpressure_reason"], "native_paused")
 
+    def test_a_submit_pause_clears_once_every_job_it_names_is_gone(self):
+        self.fake.refuse = {13}
+        self.tick()
+        paused = dict(self.state["native_paused"])
+        named = set(paused["jobs"])
+        self.assertTrue(named)
+        self.assertEqual(self.fake.jobs, {})
+        self.fake.refuse = set()
+        # One named job still has its hand-off journal: the pause stays.
+        rows = self.fake.rows
+        kept = [row for row in rows if row["job"]["id"] in named][:1]
+        self.assertTrue(kept)
+        rows[:] = [row for row in rows if row["job"]["id"] not in named] + kept
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.assertFalse([a for a in event["alerts"] if a["code"] == "native_pause_cleared"])
+        # The last one leaves too: nothing is left to reconcile, so the pause clears itself.
+        rows[:] = [row for row in rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
+        self.assertEqual(cleared["paused_at"], paused["at"])
+        self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
+
     def lock_timeout_on_submit(self, created=()):
         """The next submission fails as onprem-step.sh does when the lock stays held; `created`
         says what the failed step nevertheless left on the server."""
