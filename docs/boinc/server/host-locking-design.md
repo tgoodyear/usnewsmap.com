@@ -2,6 +2,8 @@
 
 Status: design only, 29 Nov 2026. No code or production change goes with this document.
 
+See also [controller-workers-design.md](controller-workers-design.md) (24 Dec 2026), which splits the tick into workers and moves the reservation ledger (L1) to PostgreSQL.
+
 The aim is about three times the pages an hour of the hand-off pipeline (claim, export, submit, collect, archive) without loosening any guarantee it gives today. Those guarantees are:
 
 - A job is never submitted twice.
