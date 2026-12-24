@@ -5,7 +5,7 @@
 //! already holds. A package is JSONL, one page per line ([`Reading`]). Each
 //! page needs a ledger row, then its ALTO, then its one-row part, so every check
 //! of [`checks`] and rule v1 apply to it as to any other read. A page the ledger
-//! doesn't know gets a row ([`boinc::reserve`]). A page already waiting for OCR
+//! doesn't know gets a row, as [`crate::boinc::reserve`] writes one. A page already waiting for OCR
 //! keeps the row it has and is answered with the reading: a queue message or a
 //! BOINC job for it then ends as one a node imported first does. A page whose
 //! OCR is settled is left out.
@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{ensure, Context as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use usnm_alto::{write_v4, BlockNote, Processing, Software, Step};
+use usnm_alto::{write_v4, BlockNote, Processing, Software, Step, PROC_LOC};
 use usnm_alto::{Block, BlockKind, Granularity, Line, Page, Rect, Word};
 use usnm_core::ids::PageKey;
 use usnm_core::ocr_engine::{Digest, Fields, OcrEngineTag};
@@ -33,9 +33,9 @@ use usnm_state::state::State;
 use usnm_store::retry::{retryable, retrying, Retry};
 use usnm_store::ObjectStore;
 
-use crate::boinc::{self, Snapshot, MAX_COHORT_PAGES};
+use crate::boinc::{Held, Snapshot, MAX_COHORT_PAGES};
 use crate::checks::{self, Context, PartName};
-use crate::ledger::{self, Ledger, Queued};
+use crate::ledger::{self, Ledger, Queued, Tracked};
 
 pub const SOURCE: &str = "usnm-claude-haiku";
 pub const NODE: &str = "haiku-readings";
@@ -43,7 +43,6 @@ pub const NODE: &str = "haiku-readings";
 pub const PROMPT_SHA256: &str = "309b7d2b4e0e3d67a5b5236f3ad0050831b1a016313309eba5984bdad1bbf13c";
 
 const READER: &str = "PROC_READER";
-const LOC: &str = "PROC_LOC";
 
 /// Whose words a block holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -137,6 +136,10 @@ fn validate(r: &Reading) -> anyhow::Result<()> {
         "language is not an ISO 639-3 code"
     );
     ensure!(
+        is_own_scan(r, &key),
+        "image_url is not a scan of the page in its batch"
+    );
+    ensure!(
         r.image_sha256.len() == 64
             && r.image_sha256
                 .bytes()
@@ -167,6 +170,49 @@ fn validate(r: &Reading) -> anyhow::Result<()> {
         "no block was read"
     );
     Ok(())
+}
+
+const IIIF_ROOT: &str = "https://tile.loc.gov/image-services/iiif/service:";
+const STORAGE_ROOT: &str = "https://tile.loc.gov/storage-services/service/";
+
+/// Whether `path` is a part this module wrote (an imported outcome's source).
+pub fn is_part(path: &str) -> bool {
+    checks::parse_part_name(path).is_some_and(|name| name.node == NODE)
+}
+
+/// Whether `r.image_url` is the IIIF base of a scan of its own page: its path is
+/// `ndnp:<awardee>:batch_<batch>_ver<NN>:data:<lccn>:<reel>:<YYYYMMDDEE>:<NNNN>`.
+fn is_own_scan(r: &Reading, key: &PageKey) -> bool {
+    let Some(path) = r.image_url.strip_prefix(IIIF_ROOT) else {
+        return false;
+    };
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let parts: Vec<&str> = path.split(':').collect();
+    let [ndnp, awardee, batch, data, lccn, reel, issue, file] = parts[..] else {
+        return false;
+    };
+    ndnp == "ndnp"
+        && plain(awardee)
+        && batch == format!("batch_{}_ver{:02}", r.batch, r.batch_version)
+        && data == "data"
+        && lccn == key.lccn
+        && plain(reel)
+        && issue == format!("{}{:02}", key.date.format("%Y%m%d"), key.edition)
+        && plain(file)
+}
+
+/// The JP2 the page was read from, which the ALTO names; the row keeps the
+/// IIIF base. Both are one path, which [`is_own_scan`] has checked.
+fn jp2_url(r: &Reading) -> anyhow::Result<String> {
+    let path = r
+        .image_url
+        .strip_prefix(IIIF_ROOT)
+        .context("image_url is not an IIIF base")?;
+    Ok(format!("{STORAGE_ROOT}{}.jp2", path.replace(':', "/")))
 }
 
 fn engine() -> anyhow::Result<OcrEngineTag> {
@@ -232,7 +278,7 @@ fn output(r: &Reading, reason: &str) -> anyhow::Result<Output> {
         .map(|(i, (b, source))| {
             let processing = match source {
                 BlockSource::Haiku => READER,
-                BlockSource::Loc => LOC,
+                BlockSource::Loc => PROC_LOC,
             };
             let note = BlockNote {
                 id: format!("RB{}", i + 1),
@@ -266,9 +312,9 @@ fn output(r: &Reading, reason: &str) -> anyhow::Result<Output> {
             },
         },
     }];
-    if notes.iter().flatten().any(|n| n.processing == LOC) {
+    if notes.iter().flatten().any(|n| n.processing == PROC_LOC) {
         steps.push(Processing {
-            id: LOC.into(),
+            id: PROC_LOC.into(),
             category: "contentGeneration".into(),
             step: Step {
                 date_time: None,
@@ -286,7 +332,7 @@ fn output(r: &Reading, reason: &str) -> anyhow::Result<Output> {
     }
     let alto = write_v4(
         &page,
-        &r.image_url,
+        &jp2_url(r)?,
         &[("sha256".into(), r.image_sha256.clone())],
         &steps,
         &notes,
@@ -370,8 +416,69 @@ async fn put_same(
     Ok(())
 }
 
-/// Checks every page of `readings`, then, with `apply`, reserves and writes
-/// the ones that pass.
+/// What to do with one reading, against a ledger.
+enum Verdict {
+    /// Publish against `row`, which the ledger lacks if `fresh`.
+    Take {
+        row: Box<Queued>,
+        output: Output,
+        fresh: bool,
+    },
+    Imported,
+    PriorWork,
+    Refused(String),
+}
+
+/// `fresh`: the row a page gets that the ledger doesn't know.
+fn classify(
+    r: &Reading,
+    ledger: &Ledger,
+    snapshot: &Snapshot,
+    in_batch: &HashSet<String>,
+    fresh: impl FnOnce() -> Queued,
+) -> anyhow::Result<Verdict> {
+    let held = ledger.queued.get(&r.doc_id);
+    let reason = held.map_or("bulk", |q| q.reason.as_str());
+    let output = output(r, reason).with_context(|| r.doc_id.clone())?;
+    if ledger
+        .outcomes
+        .get(&r.doc_id)
+        .is_some_and(|o| o.outcome == ledger::IMPORTED && o.source == output.part_path)
+    {
+        return Ok(Verdict::Imported);
+    }
+    let row = match held {
+        None => fresh(),
+        Some(q)
+            if ledger.outstanding(&r.doc_id).is_some()
+                && q.retry_run.is_none()
+                && q.column_cut_reread.is_none() =>
+        {
+            q.clone()
+        }
+        Some(_) => return Ok(Verdict::PriorWork),
+    };
+    if snapshot.batch_version(&r.batch) != Some(r.batch_version) {
+        return Ok(Verdict::Refused("batch_version".into()));
+    }
+    if !in_batch.contains(&r.doc_id) {
+        return Ok(Verdict::Refused("not_in_batch".into()));
+    }
+    Ok(match check(&output, &row, snapshot) {
+        Err(code) => Verdict::Refused(code),
+        Ok(()) => Verdict::Take {
+            row: Box::new(row),
+            output,
+            fresh: held.is_none(),
+        },
+    })
+}
+
+/// Checks every page of `readings` and, with `apply`, reserves and writes the
+/// ones that pass, up to [`MAX_COHORT_PAGES`] at a time. Each cohort is
+/// checked, reserved and written under the `ocr-sync` lock, against the ledger
+/// as it is then: no page is settled, requeued or reserved by another job in
+/// between.
 pub async fn import(
     state: &State,
     curated: &dyn ObjectStore,
@@ -386,93 +493,136 @@ pub async fn import(
         "the plan name is not a plain name"
     );
     let snapshot = Snapshot::load(state, reference).await?;
-    let ledger = ledger::load(curated).await?;
-    // The ledger keeps microseconds.
-    let queued_at = DateTime::from_timestamp_micros(now.timestamp_micros())
-        .context("the time is out of range")?;
+    let mut by_batch: HashMap<String, HashSet<String>> = HashMap::new();
+    for r in readings {
+        by_batch
+            .entry(r.batch.clone())
+            .or_default()
+            .insert(r.doc_id.clone());
+    }
+    let in_batch = snapshot.pages_in_batches(curated, &by_batch).await?;
+    // Read before the first lock, so that a refresh under it is short.
+    let mut ledger = Tracked::default();
+    ledger.refresh(curated).await?;
     let mut report = Report {
         applied: opts.apply,
         pages: readings.len(),
         ..Report::default()
     };
-    let mut todo = Vec::new();
-    for r in readings {
-        let held = ledger.queued.get(&r.doc_id);
-        let reason = held.map_or("bulk", |q| q.reason.as_str());
-        let output = output(r, reason).with_context(|| r.doc_id.clone())?;
-        if ledger
-            .outcomes
-            .get(&r.doc_id)
-            .is_some_and(|o| o.outcome == ledger::IMPORTED && o.source == output.part_path)
-        {
-            report.imported += 1;
+    // The ledger keeps microseconds.
+    let queued_at = DateTime::from_timestamp_micros(now.timestamp_micros())
+        .context("the time is out of range")?;
+    let run = Run {
+        curated,
+        out,
+        snapshot: &snapshot,
+        in_batch: &in_batch,
+        plan: &opts.plan,
+        queued_at,
+    };
+    for cohort in readings.chunks(MAX_COHORT_PAGES) {
+        if !opts.apply {
+            run.classify(cohort, &ledger.ledger, &mut report)?;
             continue;
         }
-        let row = match held {
-            None => Queued {
+        let held = Held::take(state).await?;
+        let result = async {
+            snapshot.ensure_current(state).await?;
+            ledger.refresh(curated).await?;
+            run.cohort(cohort, &held, &ledger.ledger, &mut report).await
+        }
+        .await;
+        let released = held.release(state).await;
+        result?;
+        released?;
+    }
+    Ok(report)
+}
+
+/// What every cohort of one import shares.
+struct Run<'a> {
+    curated: &'a dyn ObjectStore,
+    out: &'a dyn ObjectStore,
+    snapshot: &'a Snapshot,
+    in_batch: &'a HashSet<String>,
+    plan: &'a str,
+    queued_at: DateTime<Utc>,
+}
+
+impl Run<'_> {
+    /// Counts each reading in `report` and returns the pages to publish: the
+    /// rows to reserve first, and every page's output.
+    fn classify(
+        &self,
+        cohort: &[Reading],
+        ledger: &Ledger,
+        report: &mut Report,
+    ) -> anyhow::Result<(Vec<Queued>, Vec<Output>)> {
+        let (mut rows, mut outputs) = (Vec::new(), Vec::new());
+        for r in cohort {
+            let fresh = || Queued {
                 doc_id: r.doc_id.clone(),
                 batch: r.batch.clone(),
                 batch_version: r.batch_version,
                 reason: "bulk".into(),
                 language: r.language.clone(),
-                plan: opts.plan.clone(),
+                plan: self.plan.to_owned(),
                 attempt: 1,
                 request_day: None,
-                queued_at,
+                queued_at: self.queued_at,
                 retry_message_at: None,
                 retry_run: None,
                 column_cut_reread: None,
                 message_score: None,
-            },
-            Some(q)
-                if ledger.outstanding(&r.doc_id).is_some()
-                    && q.retry_run.is_none()
-                    && q.column_cut_reread.is_none() =>
-            {
-                q.clone()
+            };
+            match classify(r, ledger, self.snapshot, self.in_batch, fresh)? {
+                Verdict::Imported => report.imported += 1,
+                Verdict::PriorWork => report.prior_work += 1,
+                Verdict::Refused(code) => {
+                    tracing::warn!(doc_id = %r.doc_id, code, "reading refused");
+                    *report.refused.entry(code).or_default() += 1;
+                }
+                Verdict::Take { row, output, fresh } => {
+                    if fresh {
+                        report.fresh += 1;
+                        rows.push(*row);
+                    } else {
+                        report.waiting += 1;
+                    }
+                    outputs.push(output);
+                }
             }
-            Some(_) => {
-                report.prior_work += 1;
-                continue;
-            }
-        };
-        if snapshot.batch_version(&r.batch) != Some(r.batch_version) {
-            *report.refused.entry("batch_version".into()).or_default() += 1;
-            continue;
         }
-        if let Err(code) = check(&output, &row, &snapshot) {
-            tracing::warn!(doc_id = %r.doc_id, code, "reading refused");
-            *report.refused.entry(code).or_default() += 1;
-            continue;
-        }
-        let fresh = held.is_none();
-        if fresh {
-            report.fresh += 1;
-        } else {
-            report.waiting += 1;
-        }
-        todo.push((r, row, fresh));
+        Ok((rows, outputs))
     }
-    if !opts.apply {
-        return Ok(report);
-    }
-    for cohort in todo.chunks(MAX_COHORT_PAGES) {
-        let fresh: Vec<Queued> = cohort
-            .iter()
-            .filter(|(_, _, fresh)| *fresh)
-            .map(|(_, row, _)| row.clone())
-            .collect();
-        if !fresh.is_empty() {
+
+    /// Reserves and writes a cohort under `held`; `ledger` was read under it.
+    async fn cohort(
+        &self,
+        cohort: &[Reading],
+        held: &Held,
+        ledger: &Ledger,
+        report: &mut Report,
+    ) -> anyhow::Result<()> {
+        let (rows, outputs) = self.classify(cohort, ledger, report)?;
+        if !rows.is_empty() {
             let run = crate::run_id(Utc::now());
-            boinc::reserve(state, curated, &snapshot, &fresh, &run).await?;
+            held.reserve(self.curated, self.snapshot, ledger, &rows, &run)
+                .await?;
         }
-        for (r, row, _) in cohort {
-            let o = output(r, &row.reason)?;
+        for o in outputs {
+            held.check()?;
             // The ALTO first: a part without one is refused.
-            put_same(out, &o.alto_path, &o.alto, "application/xml").await?;
-            put_same(out, &o.part_path, &o.part, "application/vnd.apache.parquet").await?;
+            put_same(self.out, &o.alto_path, &o.alto, "application/xml").await?;
+            put_same(
+                self.out,
+                &o.part_path,
+                &o.part,
+                "application/vnd.apache.parquet",
+            )
+            .await?;
             report.written += 1;
         }
+        Ok(())
     }
-    Ok(report)
 }

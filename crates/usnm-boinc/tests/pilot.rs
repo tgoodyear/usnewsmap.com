@@ -1282,6 +1282,76 @@ async fn a_page_requeued_after_the_groups_ledger_load_is_not_published_by_the_ol
     );
 }
 
+/// An explicit cohort's page that `ocr-readings-import` answered while the job ran: that answer
+/// stands, and the job ends without a part instead of failing at every collect.
+#[tokio::test]
+async fn a_cohort_page_answered_by_a_readings_import_ends_the_job_without_a_part() {
+    use usnm_boinc::collect_group::{collect_job, GroupJob};
+    let fx = Fixture::new("eng").await;
+    fx.cohort(1, 0);
+    let curated = fx.stores.curated.as_ref();
+    let out = fx.stores.out.as_ref();
+    let id = usnm_boinc::export(
+        &fx.options,
+        &fx.state,
+        curated,
+        fx.stores.reference.as_ref(),
+    )
+    .await
+    .unwrap()
+    .remove(0);
+    let root = &fx.options.root;
+    let record = usnm_boinc::load(root, &id).unwrap();
+    let row = record.queued().unwrap();
+    let spool = fx.tmp.path().join("spool").join(&id);
+    std::fs::create_dir_all(&spool).unwrap();
+    let files = fx.result(&id);
+    for (source, logical) in [
+        (&files.0, "result.json"),
+        (&files.1, "text.txt"),
+        (&files.2, "layout.xml"),
+    ] {
+        let name = format!("{}__file_{logical}", record.job.workunit());
+        std::fs::copy(source, spool.join(name)).unwrap();
+    }
+    let imported = ledger::Outcome {
+        doc_id: row.doc_id.clone(),
+        outcome: ledger::IMPORTED.into(),
+        cause: None,
+        kind: None,
+        source: format!(
+            "pages/{}.haiku-readings.20261224T120000000000Z.parquet",
+            row.doc_id.rsplit_once("_seq-").unwrap().0
+        ),
+        at: row.queued_at + chrono::Duration::seconds(1),
+        run: "sync".into(),
+        message_sha256: None,
+    };
+    ledger::write_outcomes(curated, &[imported], Utc::now(), "sync")
+        .await
+        .unwrap();
+    let job = GroupJob {
+        job: id.clone(),
+        root: root.clone(),
+        spool,
+        trust: None,
+        host_id: None,
+        host_os_name: None,
+        host_p_vendor: None,
+        status: None,
+    };
+    collect_job(&job, curated, out, &usnm_boinc::CollectLedger::default())
+        .await
+        .unwrap();
+    let after = usnm_boinc::load(root, &id).unwrap();
+    assert_eq!(after.stage, Stage::Published);
+    assert_eq!(
+        after.error.as_deref(),
+        Some("superseded: another producer imported this page")
+    );
+    assert!(out.list("pages").await.unwrap().is_empty());
+}
+
 /// The failed result the server read (#1869) goes into the record with the first terminal
 /// proof. With none, the record has neither field, as before; one that can't be read is left
 /// out and the page is marked failed all the same.

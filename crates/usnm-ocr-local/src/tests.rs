@@ -1028,6 +1028,31 @@ async fn each_reject_goes_to_quarantine_with_its_reason() {
     }
 }
 
+/// Two issues' parts can share a node and a stamp: a rejected one takes its
+/// own ALTO to quarantine, not the other's.
+#[tokio::test]
+async fn a_reject_leaves_the_alto_of_another_issue_with_its_stamp() {
+    let fx = fixture(false).await;
+    let text = GERMAN.repeat(4);
+    fx.ask(&[queued(&key(3).doc_id(), BATCH, "bulk")]).await;
+    let (good_alto, _) = fx.node_writes(&row(3, &text), ALTO, &stamp(1)).await;
+    // Nobody asked for these pages, of issues before and after the good one.
+    let mut bad = Vec::new();
+    for days in [-1, 1] {
+        let mut r = row(3, &text);
+        r.key = PageKey::new(LCCN, day() + chrono::Duration::days(days), 1, 3).unwrap();
+        let (alto, part) = fx.node_writes(&r, ALTO, &stamp(1)).await;
+        bad.extend([alto, part]);
+    }
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 1, "{:?}", fx.records().await);
+    let mut sources: Vec<String> = fx.records().await.into_iter().map(|r| r.source).collect();
+    sources.sort();
+    bad.sort();
+    assert_eq!(sources, bad);
+    assert!(!sources.contains(&good_alto));
+}
+
 #[tokio::test]
 async fn rejects_bad_names_sizes_and_parts() {
     let fx = fixture(false).await;
@@ -5090,7 +5115,9 @@ fn readings_package(seqs: &[u32]) -> String {
                 "batch": BATCH,
                 "batch_version": 1,
                 "language": "fra",
-                "image_url": format!("https://tile.loc.gov/image-services/iiif/p{seq}"),
+                "image_url": format!(
+                    "https://tile.loc.gov/image-services/iiif/service:ndnp:xx:batch_{BATCH}_ver01:data:{LCCN}:reel:1890050301:{seq:04}"
+                ),
                 "image_sha256": "a".repeat(64),
                 "width": 5000,
                 "height": 7000,
@@ -5222,6 +5249,50 @@ async fn block_readings_are_refused_for_a_title_in_an_unchecked_language() {
 }
 
 #[tokio::test]
+async fn block_readings_are_refused_for_a_page_the_batch_lacks() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    for apply in [false, true] {
+        let r = import_readings(&fx, &[1, 99], apply).await.unwrap();
+        assert_eq!(r.refused.get("not_in_batch"), Some(&1), "{r:?}");
+        assert_eq!((r.fresh, r.written), (1, usize::from(apply)));
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(ledger.queued.len(), 1);
+}
+
+/// Each cohort is reserved and written under the `ocr-sync` lock, which is
+/// free again afterwards, also when the import fails.
+#[tokio::test]
+async fn block_readings_leave_the_lock_free() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    fx.state
+        .lock(crate::LOCK, "after", chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+    fx.state.unlock(crate::LOCK, "after").await.unwrap();
+    let part = fx.out.list("pages").await.unwrap().remove(0);
+    fx.out.put(&part, b"other".to_vec(), "x").await.unwrap();
+    import_readings(&fx, &[1], true).await.unwrap_err();
+    fx.state
+        .lock(crate::LOCK, "after", chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn block_readings_name_the_scans_jp2_in_the_alto() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    let path = fx.out.list("alto").await.unwrap().remove(0);
+    let alto = String::from_utf8(fx.out.get(&path).await.unwrap().unwrap()).unwrap();
+    let jp2 = format!(
+        "https://tile.loc.gov/storage-services/service/ndnp/xx/batch_{BATCH}_ver01/data/{LCCN}/reel/1890050301/0001.jp2"
+    );
+    assert!(alto.contains(&jp2), "{alto}");
+}
+
+#[tokio::test]
 async fn block_readings_never_replace_other_bytes() {
     let fx = fixture_with(false, BATCH, &["fre"]).await;
     import_readings(&fx, &[1], true).await.unwrap();
@@ -5242,6 +5313,15 @@ fn a_bad_readings_package_is_refused_without_quoting_it() {
         (crate::readings::PROMPT_SHA256, &*"b".repeat(64)),
         ("\"haiku\"", "\"loc\""),
         ("\"width\"", "\"wide\""),
+        // Another scan's URL: its batch, version, title, issue or host.
+        (&*format!("batch_{BATCH}_ver01"), "batch_nbu_other_ver01"),
+        ("_ver01", "_ver02"),
+        (&*format!(":{LCCN}:"), ":sn99999999:"),
+        ("1890050301", "1890050302"),
+        ("1890050301", "1890050401"),
+        ("https://tile.loc.gov/", "https://evil.example/"),
+        ("reel:", "reel:x:"),
+        ("reel:", "../:"),
     ] {
         let bad = good.replace(from, to);
         assert_ne!(bad, good, "{from}");

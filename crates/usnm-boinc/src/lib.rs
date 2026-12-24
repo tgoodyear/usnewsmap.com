@@ -1931,12 +1931,19 @@ pub(crate) async fn import_with(
         save(root, &record)?;
         return Ok(());
     }
-    if record.ledger.is_some()
+    // `ocr-readings-import` answers any waiting page, an explicit cohort's too.
+    let answered_by_readings = ledger
+        .outcomes
+        .get(&key.doc_id())
+        .is_some_and(|o| usnm_ocr_local::readings::is_part(&o.source));
+    if (record.ledger.is_some() || answered_by_readings)
         && ledger.outstanding(&key.doc_id()).is_none()
         && ledger.imported_for(&expected)
     {
-        // A queue-fed job shares its reservation with the nodes: its claim lapsed, and a
-        // node imported the page first. That answer stands; this one is not published.
+        // Another producer imported the page first: that command, or a node, as a queue-fed
+        // job shares its reservation with the nodes and its claim lapsed. That answer stands;
+        // this one is not published. No node shares an explicit cohort's reservation, so a
+        // node's import of its page is an error below.
         record.stage = Stage::Published;
         record.error = Some("superseded: another producer imported this page".into());
         record.held = None;

@@ -98,6 +98,25 @@ impl Snapshot {
             .map(|b| b.curated.version)
     }
 
+    /// Fails if another index version was published since this one was read.
+    pub(crate) async fn ensure_current(&self, state: &State) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            state.current_version().await?.as_deref() == Some(&self.version),
+            "published snapshot changed during export; repeat export"
+        );
+        Ok(())
+    }
+
+    /// Which of `pages` (doc ids by batch) are published in the batch named.
+    pub(crate) async fn pages_in_batches(
+        &self,
+        curated: &dyn ObjectStore,
+        pages: &HashMap<String, HashSet<String>>,
+    ) -> anyhow::Result<HashSet<String>> {
+        super::sync::pages_in_batches(curated, &self.version, &self.batches, &self.titles, pages)
+            .await
+    }
+
     /// Whether the title lists Japanese, which has its own OCR pipeline.
     pub fn is_japanese(&self, lccn: &str) -> bool {
         self.titles
@@ -166,53 +185,60 @@ pub async fn reserve(
     let owner = usnm_state::owner_id();
     let lease = take_waiting(state, &owner).await?;
     let result = async {
-        anyhow::ensure!(
-            state.current_version().await?.as_deref() == Some(&snapshot.version),
-            "published snapshot changed during export; repeat export"
-        );
-        let mut seen = HashSet::new();
-        for row in rows {
-            anyhow::ensure!(seen.insert(&row.doc_id), "duplicate cohort page");
-            anyhow::ensure!(
-                snapshot
-                    .batches
-                    .iter()
-                    .any(|b| { b.batch == row.batch && b.curated.version == row.batch_version }),
-                "selected batch version is not published"
-            );
-            let key = usnm_core::ids::PageKey::from_doc_id(&row.doc_id)?;
-            let langs = snapshot
-                .titles
-                .get(&key.lccn)
-                .ok_or_else(|| anyhow::anyhow!("selected title is not published"))?;
-            anyhow::ensure!(
-                !langs.iter().any(|l| l == "jpn"),
-                "Japanese titles use the existing Japanese OCR pipeline"
-            );
-        }
+        snapshot.ensure_current(state).await?;
         let ledger = ledger::load(curated).await?;
-        let mut fresh = Vec::new();
-        for row in rows {
-            if let Some(old) = ledger.queued.get(&row.doc_id) {
-                anyhow::ensure!(
-                    old == row,
-                    "page has prior OCR work; allocate a fresh pilot cohort"
-                );
-            } else {
-                fresh.push(row.clone());
-            }
-        }
-        if let Some(first) = fresh.first() {
-            lease.check()?;
-            ledger::write_queued(curated, &fresh, first.queued_at, run).await?;
-        }
-        Ok(())
+        reserve_under(&lease, curated, snapshot, &ledger, rows, run).await
     }
     .await;
     drop(lease);
     let unlock = state.unlock(LOCK, &owner).await;
     result?;
     unlock
+}
+
+/// [`reserve`]'s checks and write, under a lease already held and against a
+/// ledger read under it.
+async fn reserve_under(
+    lease: &Lease,
+    curated: &dyn ObjectStore,
+    snapshot: &Snapshot,
+    ledger: &ledger::Ledger,
+    rows: &[ledger::Queued],
+    run: &str,
+) -> anyhow::Result<()> {
+    let mut seen = HashSet::new();
+    for row in rows {
+        anyhow::ensure!(seen.insert(&row.doc_id), "duplicate cohort page");
+        anyhow::ensure!(
+            snapshot.batch_version(&row.batch) == Some(row.batch_version),
+            "selected batch version is not published"
+        );
+        let key = usnm_core::ids::PageKey::from_doc_id(&row.doc_id)?;
+        let langs = snapshot
+            .titles
+            .get(&key.lccn)
+            .ok_or_else(|| anyhow::anyhow!("selected title is not published"))?;
+        anyhow::ensure!(
+            !langs.iter().any(|l| l == "jpn"),
+            "Japanese titles use the existing Japanese OCR pipeline"
+        );
+    }
+    let mut fresh = Vec::new();
+    for row in rows {
+        if let Some(old) = ledger.queued.get(&row.doc_id) {
+            anyhow::ensure!(
+                old == row,
+                "page has prior OCR work; allocate a fresh pilot cohort"
+            );
+        } else {
+            fresh.push(row.clone());
+        }
+    }
+    if let Some(first) = fresh.first() {
+        lease.check()?;
+        ledger::write_queued(curated, &fresh, first.queued_at, run).await?;
+    }
+    Ok(())
 }
 
 pub fn next_attempt(
@@ -442,7 +468,7 @@ pub async fn adopt(
     unlock
 }
 
-/// The `ocr-sync` lock held across a read-only pass. Every producer writes a
+/// The `ocr-sync` lock held across a pass. Every producer writes a
 /// page's ledger row before it sends the page's message and holds this lock
 /// while it does, so a ledger read under it has the row of every message
 /// that is already on a queue, and no row changes until it is released.
@@ -462,6 +488,18 @@ impl Held {
     /// Fails if the lock could not be renewed.
     pub fn check(&self) -> anyhow::Result<()> {
         self.lease.check()
+    }
+
+    /// [`reserve`] under this lock. `ledger` was read since the lock was taken.
+    pub(crate) async fn reserve(
+        &self,
+        curated: &dyn ObjectStore,
+        snapshot: &Snapshot,
+        ledger: &ledger::Ledger,
+        rows: &[ledger::Queued],
+        run: &str,
+    ) -> anyhow::Result<()> {
+        reserve_under(&self.lease, curated, snapshot, ledger, rows, run).await
     }
 
     pub async fn release(self, state: &State) -> anyhow::Result<()> {
