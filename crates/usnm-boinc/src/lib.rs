@@ -1526,71 +1526,224 @@ pub(crate) fn checked_result(
 /// it takes the part), but other producers do: a page can be dead-lettered and queued again
 /// while a group runs, and the copy loaded for the group's first job would still show the old
 /// reservation as the page's latest. So every import brings the shared copy up to date before
-/// it reads its page ([`ledger::Tracked`]): it lists the ledger again and reads only the files
-/// that are new, which is what a full load at that moment would answer, without the load. An
-/// import is then as current as one in a process of its own, which was stale only for as long
-/// as its puts took, and `ocr-sync` checks every part against the ledger again before it
+/// it reads its page ([`ledger::Tracked`]): the ledger is listed again and only the files that
+/// are new are read, which is what a full load at that moment would answer, without the load.
+/// An import is then as current as one in a process of its own, which was stale only for as
+/// long as its puts took, and `ocr-sync` checks every part against the ledger again before it
 /// imports it.
 ///
-/// The shared copy is locked only to pick the files it has not merged, to merge one file and to
-/// take the page: the listing and the reads run outside the lock, so one slow listing doesn't
-/// hold up the other jobs' lookups, and each file is merged as soon as it is read. Each import
-/// merges every file its own listing found before it takes its page. Two imports at once may
-/// both read a file written while they ran; it is merged once. The first load is made by one
-/// import while the others wait for it, so a group starting several imports at once reads the
-/// whole ledger once, not once per import. Every lookup lists the ledger again after its reads
-/// until a listing finds nothing new, so files written while it read are merged too.
+/// Bringing the copy up to date is done in rounds: a round lists the ledger, then reads and
+/// merges the files the copy has not merged. A lookup is answered from a round that began after
+/// the lookup did and found nothing new, so its listing is at least as late as one the lookup
+/// would have made itself.
+///
+/// Up to [`OVERLAP`] rounds list at once. A lookup that finds a round running that began after
+/// it did waits for that round and shares it. Otherwise it begins a round of its own if fewer
+/// than `OVERLAP` are running, or waits for one to end and looks again: the first lookup to look
+/// begins the next round and the others share it. So two jobs collected at once list side by
+/// side, as they did when each job listed for itself, and further jobs share listings instead
+/// of adding their own. A lookup with nobody to share with (a group of one, or jobs collected one
+/// at a time) runs its own rounds, as a process of its own would.
+///
+/// Listings run unlocked. Reading and merging the files a listing found new, and taking a page,
+/// are done one at a time under `merging`, so a page never shows part of a round's files.
 #[derive(Default)]
 pub struct CollectLedger {
     loaded: std::sync::Mutex<ledger::Tracked>,
-    /// Whether the first load is done; held while it is made.
-    first: futures::lock::Mutex<bool>,
+    /// Held while a round reads and merges what its listing found new, and while a page is taken.
+    merging: futures::lock::Mutex<()>,
+    rounds: std::sync::Mutex<Rounds>,
+}
+
+/// How many rounds of one [`CollectLedger`] may list at once.
+const OVERLAP: usize = 2;
+
+/// The rounds of a [`CollectLedger`]. A round takes the next number when it begins, before it
+/// lists, so a round numbered above `begun` at some moment began its listing after it.
+#[derive(Default)]
+struct Rounds {
+    /// How many rounds have begun.
+    begun: u64,
+    /// The rounds that began and have not ended.
+    running: std::collections::BTreeSet<u64>,
+    /// The newest round that ended having found nothing new.
+    clean: u64,
+    /// `begun` when a round last ended having read files, or failed after its listing. A round
+    /// numbered at or below it listed before those reads ended, so a file written while they ran
+    /// (a dead letter's requeue, say) may be missing from its listing, and it is not used.
+    stale: u64,
+    /// Lookups waiting for a running round to end, each told which round ended and how.
+    waiting: Vec<futures::channel::oneshot::Sender<Ended>>,
+}
+
+/// A round that ended, as told to the lookups waiting.
+#[derive(Clone, Copy)]
+struct Ended {
+    number: u64,
+    /// It listed, then read and merged all it found new.
+    whole: bool,
+}
+
+/// What a lookup does next.
+enum Step {
+    /// Answer from the copy as it is.
+    Answer,
+    /// Wait for a running round to end, then look again.
+    Wait(futures::channel::oneshot::Receiver<Ended>),
+    /// Run this round.
+    Run(u64),
+}
+
+/// Ends a round in [`Rounds`] however its future ends, a failure or cancellation included, so
+/// waiting lookups are never left waiting for it.
+struct Running<'a> {
+    ledger: &'a CollectLedger,
+    number: u64,
+    /// Set once the listing is in hand: a round dropped after it may have merged some files.
+    listed: bool,
+    /// Set when it merged all it found, with whether that was nothing.
+    clean: Option<bool>,
+    /// `merging`, once the round holds it. A field is dropped after `drop` runs, so the round is
+    /// ended before another lookup can take a page.
+    merging: Option<futures::lock::MutexGuard<'a, ()>>,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut rounds = self.ledger.rounds();
+        rounds.running.remove(&self.number);
+        match self.clean {
+            Some(true) => rounds.clean = rounds.clean.max(self.number),
+            Some(false) => rounds.stale = rounds.begun,
+            None if self.listed => rounds.stale = rounds.begun,
+            None => {}
+        }
+        let ended = Ended {
+            number: self.number,
+            whole: self.clean.is_some(),
+        };
+        for waiting in rounds.waiting.drain(..) {
+            let _ = waiting.send(ended);
+        }
+    }
 }
 
 impl CollectLedger {
-    /// What the ledger says of one page now ([`ledger::Ledger::for_page`]).
+    /// What the ledger says of one page now ([`ledger::Ledger::for_page`]), counting in
+    /// `timing` the rounds this lookup ran and the ones it shared.
     async fn page(
         &self,
         curated: &dyn ObjectStore,
         doc_id: &str,
+        timing: &mut CollectTiming,
     ) -> anyhow::Result<ledger::Ledger> {
-        let mut first = self.first.lock().await;
-        if !*first {
-            let page = self.refresh_page(curated, doc_id).await?;
-            *first = true;
-            return Ok(page);
-        }
-        drop(first);
-        self.refresh_page(curated, doc_id).await
+        // Taken before anything is awaited: a round numbered above this one began its listing
+        // after this lookup began.
+        let after = self.rounds().begun;
+        self.page_after(curated, doc_id, after, timing).await
     }
 
-    async fn refresh_page(
+    /// [`CollectLedger::page`] for a lookup that began when `after` rounds had begun.
+    async fn page_after(
         &self,
         curated: &dyn ObjectStore,
         doc_id: &str,
+        after: u64,
+        timing: &mut CollectTiming,
     ) -> anyhow::Result<ledger::Ledger> {
-        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
         // A listing names the queued files, then the outcomes, before any is read, so a file
-        // written while the new ones are read (a dead letter and its requeue, say) is not in
-        // it. The ledger is listed again until a listing finds nothing new: the page is then
-        // answered from a listing made after every read. A ledger still changing after
-        // `LISTINGS` listings is answered as the last one left it; `ocr-sync` checks each part
-        // against the ledger again before it imports it.
-        const LISTINGS: usize = 5;
-        for _ in 0..LISTINGS {
-            let listed = ledger::list_files(curated).await?;
-            let new = self.tracked().unseen(listed);
-            if new.is_empty() {
-                break;
-            }
-            // Each file is merged as soon as it is read, under a short lock, so the decoded
-            // rows of the whole history are never held at once.
-            for listed in new {
-                let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
-                self.tracked().merge(file);
+        // written while new ones are read (a dead letter and its requeue, say) is not in it.
+        // So a round is used only if it found nothing new and began after every round that
+        // read files had ended (`stale`): the page is then answered from a listing made after
+        // this lookup began and after every read. A lookup still without one after `LISTINGS`
+        // whole rounds begun after it began is answered from the copy as it is; `ocr-sync`
+        // checks each part against the ledger again before it imports it. Only whole rounds
+        // count, each once as it ends: a wait, or a round that failed, is not a listing the
+        // copy was brought up to date from, so another job's failure is retried, not counted.
+        const LISTINGS: u32 = 5;
+        let mut used = 0;
+        let mut mine = None;
+        loop {
+            let merging = self.merging.lock().await;
+            let step = {
+                let mut rounds = self.rounds();
+                let floor = after.max(rounds.stale);
+                if rounds.clean > floor {
+                    if mine != Some(rounds.clean) {
+                        // Another lookup's round, begun after this lookup needed one: its
+                        // listing is as late as this lookup's own would have been.
+                        timing.ledger_shared += 1;
+                    }
+                    Step::Answer
+                } else if used >= LISTINGS {
+                    Step::Answer
+                } else if rounds.running.range(floor + 1..).next().is_some()
+                    || rounds.running.len() >= OVERLAP
+                {
+                    // A round new enough to use is running, or no more may run: wait for one.
+                    let (send, wait) = futures::channel::oneshot::channel();
+                    rounds.waiting.push(send);
+                    Step::Wait(wait)
+                } else {
+                    rounds.begun += 1;
+                    let number = rounds.begun;
+                    rounds.running.insert(number);
+                    Step::Run(number)
+                }
+            };
+            match step {
+                // Under `merging`, so no round is part way through its files.
+                Step::Answer => return Ok(self.tracked().ledger.for_page(doc_id)),
+                Step::Wait(wait) => {
+                    drop(merging);
+                    // Sent, or dropped, as a round ends; look again either way.
+                    if let Ok(ended) = wait.await {
+                        if ended.whole && ended.number > after {
+                            used += 1;
+                        }
+                    }
+                }
+                Step::Run(number) => {
+                    drop(merging);
+                    mine = Some(number);
+                    // Counted as it begins, so a job whose round fails still shows its listing.
+                    timing.ledger_listed += 1;
+                    self.run(curated, number).await?;
+                    used += 1;
+                }
             }
         }
-        Ok(self.tracked().ledger.for_page(doc_id))
+    }
+
+    /// One round: list unlocked, then read and merge what is new under `merging`.
+    async fn run(&self, curated: &dyn ObjectStore, number: u64) -> anyhow::Result<()> {
+        let mut round = Running {
+            ledger: self,
+            number,
+            listed: false,
+            clean: None,
+            merging: None,
+        };
+        let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
+        let listed = ledger::list_files(curated).await?;
+        round.merging = Some(self.merging.lock().await);
+        round.listed = true;
+        let new = self.tracked().unseen(listed);
+        let clean = new.is_empty();
+        // Each file is merged as soon as it is read, under a short lock, so the decoded rows of
+        // the whole history are never held at once.
+        for listed in new {
+            let file = ledger::read_file(curated, listed, cache.as_deref()).await?;
+            self.tracked().merge(file);
+        }
+        round.clean = Some(clean);
+        Ok(())
+    }
+
+    fn rounds(&self) -> std::sync::MutexGuard<'_, Rounds> {
+        self.rounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The shared copy. A file is marked merged only once its rows are in, and a row merged
@@ -1606,8 +1759,12 @@ impl CollectLedger {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CollectTiming {
     /// Getting the ledger: the load or, for the shared one, listing it again and reading the
-    /// files that are new, and any wait for another job doing the same.
+    /// files that are new, and any wait for another job's round.
     pub ledger: std::time::Duration,
+    /// Rounds of the shared ledger (a listing, and reading what it found new) this job ran.
+    pub ledger_listed: u32,
+    /// 1 if this job's page came from a round another job ran, else 0.
+    pub ledger_shared: u32,
     /// The two publishing puts (ALTO, then the part), with their retries.
     pub put: std::time::Duration,
 }
@@ -1754,8 +1911,10 @@ pub(crate) async fn import_with(
     let (alto_name, part_name) = record.paths()?;
     let parsed = checks::parse_part_name(&part_name).context("invalid output name")?;
     let started = std::time::Instant::now();
-    let ledger = ledgers.page(curated, &key.doc_id()).await?;
+    let ledger = ledgers.page(curated, &key.doc_id(), timing).await;
+    // Recorded before a failure returns, so the timing line shows a failed lookup's wait too.
     timing.ledger += started.elapsed();
+    let ledger = ledger?;
     let expected = record.queued()?;
     ensure!(
         record.reread == expected.column_cut_reread,
@@ -2350,18 +2509,63 @@ mod collect_ledger_tests {
     use std::sync::Arc;
     use usnm_store::{local::LocalStore, StoreError};
 
-    /// A store whose listing of the queued rows waits, once armed, until two listings are
-    /// under way together. The gate opens once: later listings (a lookup lists again after
-    /// its reads) don't wait.
+    /// A store that counts its listings of the queued rows. Once armed, the next such listing
+    /// is made, then says it is made (`listed`) and waits for `release`, so a file written
+    /// meanwhile is not in it. Once armed with `fail`, the next such listing fails. Once armed
+    /// with `on_read`, the next read of a file writes those rows first, as a dead letter and
+    /// its requeue landing while a lookup reads.
     #[derive(Debug)]
     struct Gated {
         inner: LocalStore,
-        gate: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        lists: std::sync::atomic::AtomicUsize,
+        hold: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        fail: std::sync::atomic::AtomicBool,
+        on_read: std::sync::Mutex<Option<ledger::Queued>>,
+        /// Once set, reads of files whose path holds it fail.
+        fail_read: std::sync::Mutex<Option<String>>,
+        /// How many held listings still fail once released.
+        fail_held: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gated {
+        fn new(dir: &Path) -> Self {
+            Self {
+                inner: LocalStore::new(dir),
+                lists: Default::default(),
+                hold: Default::default(),
+                fail: Default::default(),
+                on_read: Default::default(),
+                fail_read: Default::default(),
+                fail_held: Default::default(),
+            }
+        }
+
+        fn lists(&self) -> usize {
+            self.lists.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Arms the hold; returns the `listed` and `release` signals.
+        fn hold(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let pair: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) =
+                (Arc::default(), Arc::default());
+            *self.hold.lock().unwrap() = Some((pair.0.clone(), pair.1.clone()));
+            pair
+        }
     }
 
     #[async_trait::async_trait]
     impl ObjectStore for Gated {
         async fn get(&self, path: &str) -> Result<Option<Vec<u8>>, StoreError> {
+            let write = self.on_read.lock().unwrap().take();
+            if let Some(q) = write {
+                ledger::write_queued(&self.inner, std::slice::from_ref(&q), q.queued_at, "late")
+                    .await
+                    .unwrap();
+            }
+            let fail = self.fail_read.lock().unwrap().clone();
+            if fail.is_some_and(|f| path.contains(&f)) {
+                return Err(StoreError::Credential("read refused".into()));
+            }
             self.inner.get(path).await
         }
         async fn put_new(&self, path: &str, body: Vec<u8>, ct: &str) -> Result<bool, StoreError> {
@@ -2371,12 +2575,28 @@ mod collect_ledger_tests {
             self.inner.put(path, body, ct).await
         }
         async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
-            let gate = self.gate.lock().unwrap().clone();
-            if let (Some(gate), true) = (gate, prefix.ends_with("/queued")) {
-                gate.wait().await;
-                *self.gate.lock().unwrap() = None;
+            if !prefix.ends_with("/queued") {
+                return self.inner.list(prefix).await;
             }
-            self.inner.list(prefix).await
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::Credential("listing refused".into()));
+            }
+            let listed = self.inner.list(prefix).await;
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((made, release)) = hold {
+                made.notify_one();
+                release.notified().await;
+                let fail = self.fail_held.try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                );
+                if fail.is_ok() {
+                    return Err(StoreError::Credential("listing refused".into()));
+                }
+            }
+            listed
         }
     }
 
@@ -2398,38 +2618,467 @@ mod collect_ledger_tests {
         }
     }
 
-    /// Two lookups list the ledger at the same time: neither holds the shared copy while it
-    /// lists, and each sees every file written before its own listing.
+    fn t0() -> DateTime<Utc> {
+        DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
+    }
+
+    async fn write(store: &Gated, q: &ledger::Queued, run: &str) {
+        ledger::write_queued(store, std::slice::from_ref(q), q.queued_at, run)
+            .await
+            .unwrap();
+    }
+
+    /// One job alone lists for itself, as a process of its own: the first lookup loads the
+    /// ledger and lists once more to find nothing new, and each later lookup lists again and
+    /// sees a file written since the last.
     #[tokio::test]
-    async fn lookups_list_the_ledger_without_holding_the_shared_copy() {
+    async fn a_lookup_alone_lists_for_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Gated {
-            inner: LocalStore::new(dir.path()),
-            gate: std::sync::Mutex::new(None),
-        };
-        let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
-        let a = queued("a", t0);
-        ledger::write_queued(&store, std::slice::from_ref(&a), t0, "first")
-            .await
-            .unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
         let ledgers = CollectLedger::default();
-        let page = ledgers.page(&store, "a").await.unwrap();
+        let mut timing = CollectTiming::default();
+        let page = ledgers.page(&store, "a", &mut timing).await.unwrap();
         assert_eq!(page.outstanding("a"), Some(&a));
-        // Written after the first load.
-        let b = queued("b", t0 + chrono::Duration::seconds(1));
-        ledger::write_queued(&store, std::slice::from_ref(&b), t0, "second")
+        assert_eq!((timing.ledger_listed, timing.ledger_shared), (2, 0));
+        assert_eq!(store.lists(), 2);
+        let mut timing = CollectTiming::default();
+        ledgers.page(&store, "a", &mut timing).await.unwrap();
+        assert_eq!((timing.ledger_listed, timing.ledger_shared), (1, 0));
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        let page = ledgers
+            .page(&store, "b", &mut CollectTiming::default())
             .await
             .unwrap();
-        *store.gate.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
-        // With the copy held across a listing, the second lookup would wait for the first,
-        // which waits at the gate for the second.
-        let (pa, pb) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            futures::join!(ledgers.page(&store, "a"), ledgers.page(&store, "b"))
+        assert_eq!(page.outstanding("b"), Some(&b));
+    }
+
+    /// Lookups that need a round while an older one lists run one of their own at once, and
+    /// share it: a file written while the older round listed is in their answer, though not in
+    /// that round's listing, and the two lookups list twice between them (a round that reads
+    /// `b`, then one that finds nothing new), not twice each.
+    #[tokio::test]
+    async fn lookups_begun_during_a_listing_share_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let before = store.lists();
+        let (listed, release) = store.hold();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        let mut first = CollectTiming::default();
+        let (mut tb, mut tc) = (CollectTiming::default(), CollectTiming::default());
+        let (pa, (pb, pc)) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a", &mut first), async {
+                // The first round has listed, without `b`.
+                listed.notified().await;
+                write(&store, &b, "second").await;
+                // Both began before either runs a round.
+                let after = ledgers.rounds().begun;
+                let (pb, pc, ()) = futures::join!(
+                    ledgers.page_after(&store, "b", after, &mut tb),
+                    ledgers.page_after(&store, "b", after, &mut tc),
+                    async { release.notify_one() }
+                );
+                (pb, pc)
+            })
         })
         .await
-        .expect("the two lookups listed together");
+        .expect("the lookups ended");
         assert_eq!(pa.unwrap().outstanding("a"), Some(&a));
         assert_eq!(pb.unwrap().outstanding("b"), Some(&b));
+        assert_eq!(pc.unwrap().outstanding("b"), Some(&b));
+        // Three rounds: the first lookup's, one that reads `b` and one that finds nothing new.
+        // Which lookup runs the last two depends on which listing ends first, but the two later
+        // lookups share at least one between them.
+        let listed = first.ledger_listed + tb.ledger_listed + tc.ledger_listed;
+        assert_eq!(listed, 3);
+        assert_eq!(store.lists() - before, 3);
+        assert!(tb.ledger_shared + tc.ledger_shared >= 1, "{tb:?} {tc:?}");
+    }
+
+    /// A lookup that needs a round while an older one lists does not wait for it: its own
+    /// round lists and answers while the older listing is still held.
+    #[tokio::test]
+    async fn a_lookup_does_not_wait_for_an_older_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let (listed, release) = store.hold();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        let (mut timing, mut older) = (CollectTiming::default(), CollectTiming::default());
+        let (pa, pb) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a", &mut older), async {
+                listed.notified().await;
+                write(&store, &b, "second").await;
+                // Answered with the older listing still held.
+                let pb = ledgers.page(&store, "b", &mut timing).await;
+                release.notify_one();
+                pb
+            })
+        })
+        .await
+        .expect("the lookup did not wait for the held listing");
+        pa.unwrap();
+        assert_eq!(pb.unwrap().outstanding("b"), Some(&b));
+        assert_eq!((timing.ledger_listed, timing.ledger_shared), (2, 0));
+    }
+
+    /// Staggered lookups on a warm ledger, through `page`: two lists side by side, a third
+    /// waits for one to end and begins the next round, and a fourth shares it.
+    #[tokio::test]
+    async fn lookups_past_the_overlap_share_the_next_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let before = store.lists();
+        let mut t: [CollectTiming; 4] = Default::default();
+        let [t1, t2, t3, t4] = &mut t;
+        let (one, release_one) = store.hold();
+        let pages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a", t1), async {
+                one.notified().await;
+                let (two, release_two) = store.hold();
+                futures::join!(ledgers.page(&store, "a", t2), async {
+                    two.notified().await;
+                    // Two rounds are listing: these two wait, then share one round.
+                    futures::join!(
+                        ledgers.page(&store, "a", t3),
+                        ledgers.page(&store, "a", t4),
+                        async {
+                            release_one.notify_one();
+                            release_two.notify_one();
+                        }
+                    )
+                })
+            })
+        })
+        .await
+        .expect("the lookups ended");
+        let (p1, (p2, (p3, p4, ()))) = pages;
+        for page in [p1, p2, p3, p4] {
+            assert_eq!(page.unwrap().outstanding("a"), Some(&a));
+        }
+        assert_eq!(store.lists() - before, 3, "{t:?}");
+        assert_eq!((t[0].ledger_listed, t[1].ledger_listed), (1, 1), "{t:?}");
+        assert_eq!(t[2].ledger_listed + t[3].ledger_listed, 1, "{t:?}");
+        assert_eq!(t[2].ledger_shared + t[3].ledger_shared, 1, "{t:?}");
+    }
+
+    /// Two rounds overlap; the older reads a new file while a requeue lands, and the newer,
+    /// which listed before the requeue, then finds nothing new. The newer round is not used:
+    /// its lookup lists again and answers with the requeue.
+    #[tokio::test]
+    async fn a_round_that_listed_before_another_rounds_reads_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        write(
+            &store,
+            &queued("z", a.queued_at + chrono::Duration::seconds(1)),
+            "between",
+        )
+        .await;
+        let again = queued("a", a.queued_at + chrono::Duration::seconds(2));
+        let (mut older, mut newer) = (CollectTiming::default(), CollectTiming::default());
+        let (one, release_one) = store.hold();
+        let (po, pn) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a", &mut older), async {
+                one.notified().await;
+                let (two, release_two) = store.hold();
+                let after = ledgers.rounds().begun;
+                futures::join!(ledgers.page_after(&store, "a", after, &mut newer), async {
+                    two.notified().await;
+                    // The older round reads `z` now, and the requeue lands as it does.
+                    *store.on_read.lock().unwrap() = Some(again.clone());
+                    release_one.notify_one();
+                    // Let the older round end before the newer one finds nothing new.
+                    while ledgers.rounds().running.len() > 1 {
+                        tokio::task::yield_now().await;
+                    }
+                    release_two.notify_one();
+                })
+                .0
+            })
+        })
+        .await
+        .expect("the lookups ended");
+        assert_eq!(po.unwrap().outstanding("a"), Some(&again));
+        assert_eq!(pn.unwrap().outstanding("a"), Some(&again));
+        assert!(newer.ledger_listed + newer.ledger_shared >= 2, "{newer:?}");
+    }
+
+    /// The other order: the newer round reads a new file while a requeue lands, then the older
+    /// round, which listed before it, finds nothing new. The older round is not used either.
+    #[tokio::test]
+    async fn an_older_round_ending_after_a_newer_ones_reads_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        write(
+            &store,
+            &queued("z", a.queued_at + chrono::Duration::seconds(1)),
+            "between",
+        )
+        .await;
+        let again = queued("a", a.queued_at + chrono::Duration::seconds(2));
+        let (mut older, mut newer) = (CollectTiming::default(), CollectTiming::default());
+        let (one, release_one) = store.hold();
+        let (po, pn) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(ledgers.page(&store, "a", &mut older), async {
+                one.notified().await;
+                // The newer round lists unheld, reads `z`, and the requeue lands as it does.
+                *store.on_read.lock().unwrap() = Some(again.clone());
+                let pn = ledgers.page(&store, "a", &mut newer).await;
+                release_one.notify_one();
+                pn
+            })
+        })
+        .await
+        .expect("the lookups ended");
+        assert_eq!(po.unwrap().outstanding("a"), Some(&again));
+        assert_eq!(pn.unwrap().outstanding("a"), Some(&again));
+        assert!(older.ledger_listed + older.ledger_shared >= 2, "{older:?}");
+    }
+
+    /// A file written while a round reads the files it found new is not in that round's
+    /// listing, so the lookup lists again and answers with it.
+    #[tokio::test]
+    async fn a_file_written_while_a_round_reads_is_found_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        // A dead letter and a requeue of `a`: the requeue lands while the dead letter is read.
+        let again = queued("a", a.queued_at + chrono::Duration::seconds(2));
+        let between = queued("z", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &between, "between").await;
+        *store.on_read.lock().unwrap() = Some(again.clone());
+        let mut timing = CollectTiming::default();
+        let page = ledgers.page(&store, "a", &mut timing).await.unwrap();
+        assert_eq!(page.outstanding("a"), Some(&again));
+        assert_eq!((timing.ledger_listed, timing.ledger_shared), (3, 0));
+    }
+
+    /// A round that fails after merging some of its new files leaves the last clean round
+    /// behind it unshared: a lookup that began before that clean round, and waited past the
+    /// failed one, lists again rather than answer from reads no listing came after.
+    #[tokio::test]
+    async fn a_round_that_fails_part_way_stops_the_last_one_from_being_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let rounds = ledgers.rounds().begun;
+        // Two new files; the round merges one and fails reading the other.
+        write(
+            &store,
+            &queued("b", a.queued_at + chrono::Duration::seconds(1)),
+            "ok",
+        )
+        .await;
+        let c = queued("c", a.queued_at + chrono::Duration::seconds(2));
+        write(&store, &c, "refused").await;
+        *store.fail_read.lock().unwrap() = Some("refused".into());
+        let mut failed = CollectTiming::default();
+        ledgers.page(&store, "b", &mut failed).await.unwrap_err();
+        assert_eq!(
+            failed.ledger_listed, 1,
+            "a failed round still counts its listing"
+        );
+        *store.fail_read.lock().unwrap() = None;
+        // A lookup that began before the last clean round ended.
+        let mut timing = CollectTiming::default();
+        let page = ledgers
+            .page_after(&store, "c", rounds - 1, &mut timing)
+            .await
+            .unwrap();
+        assert_eq!(page.outstanding("c"), Some(&c));
+        assert_eq!(timing.ledger_shared, 0);
+        assert_eq!(timing.ledger_listed, 2);
+    }
+
+    /// Yields until `ready` holds of the rounds.
+    async fn until(ledgers: &CollectLedger, ready: impl Fn(&Rounds) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready(&ledgers.rounds()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rounds settled");
+    }
+
+    /// A lookup woken again and again while the round it waits for still lists (here by other
+    /// jobs' rounds that fail) does not count those wakes as listings: it waits for that round
+    /// and answers with a file written before it began.
+    #[tokio::test]
+    async fn wakes_while_a_round_lists_are_not_counted_as_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        let after = ledgers.rounds().begun;
+        let (start_l, (listed, release)) = (tokio::sync::Notify::new(), store.hold());
+        let (mut tm, mut tl) = (CollectTiming::default(), CollectTiming::default());
+        let (_, page, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(
+                ledgers.page_after(&store, "a", after, &mut tm),
+                async {
+                    start_l.notified().await;
+                    ledgers.page_after(&store, "b", after, &mut tl).await
+                },
+                async {
+                    listed.notified().await;
+                    start_l.notify_one();
+                    until(&ledgers, |r| r.waiting.len() == 1).await;
+                    for _ in 0..super::OVERLAP + 5 {
+                        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ledgers
+                            .page(&store, "a", &mut CollectTiming::default())
+                            .await
+                            .unwrap_err();
+                        until(&ledgers, |r| r.running.len() == 1 && r.waiting.len() == 1).await;
+                    }
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .expect("the lookups ended");
+        assert_eq!(page.unwrap().outstanding("b"), Some(&b));
+    }
+
+    /// A lookup that waits on round after round that fails does not count them as listings:
+    /// once they have all failed it lists for itself and answers with a file written before
+    /// it began.
+    #[tokio::test]
+    async fn shared_rounds_that_fail_are_not_counted_as_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        const FAILED: usize = 6;
+        store
+            .fail_held
+            .store(FAILED, std::sync::atomic::Ordering::SeqCst);
+        let after = ledgers.rounds().begun;
+        let starts: Vec<tokio::sync::Notify> =
+            (0..=FAILED).map(|_| tokio::sync::Notify::new()).collect();
+        // Each failing lookup begins when its round is the newest, so it lists for itself.
+        let failing = futures::future::join_all(starts[1..].iter().map(|start| async {
+            start.notified().await;
+            let begun = ledgers.rounds().begun;
+            ledgers
+                .page_after(&store, "a", begun, &mut CollectTiming::default())
+                .await
+        }));
+        let mut timing = CollectTiming::default();
+        let (failed, page, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(
+                failing,
+                async {
+                    starts[0].notified().await;
+                    ledgers.page_after(&store, "b", after, &mut timing).await
+                },
+                async {
+                    let (listed, mut release) = store.hold();
+                    starts[1].notify_one();
+                    listed.notified().await;
+                    starts[0].notify_one();
+                    until(&ledgers, |r| r.waiting.len() == 1).await;
+                    for start in &starts[2..] {
+                        let (listed, next) = store.hold();
+                        start.notify_one();
+                        listed.notified().await;
+                        release.notify_one();
+                        release = next;
+                        // The older round has ended and the lookup waits on the newer one.
+                        until(&ledgers, |r| r.running.len() == 1 && r.waiting.len() == 1).await;
+                    }
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .expect("the lookups ended");
+        assert!(failed.iter().all(Result::is_err));
+        assert_eq!(page.unwrap().outstanding("b"), Some(&b));
+        assert!(timing.ledger_listed >= 1, "{timing:?}");
+    }
+
+    /// A round that fails is not used by anyone: the next lookup runs one of its own.
+    #[tokio::test]
+    async fn a_failed_round_is_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap_err();
+        let mut timing = CollectTiming::default();
+        let page = ledgers.page(&store, "a", &mut timing).await.unwrap();
+        assert_eq!(page.outstanding("a"), Some(&a));
+        assert_eq!((timing.ledger_listed, timing.ledger_shared), (2, 0));
     }
 }
 

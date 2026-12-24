@@ -1057,11 +1057,12 @@ async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
     for (n, status) in ["0", "0", "10", "1"].into_iter().enumerate() {
         assert_eq!(status_of(n).as_deref(), Some(status), "job {n}");
     }
-    // The two published jobs each looked their page up. Each listed the ledger, to see what
-    // was written since the group's load, the first twice (its load, then a listing to see that
-    // nothing was written while it read), and no ledger file was read twice.
-    assert_eq!(curated.count("list:ocr-local/queued"), 3);
-    assert_eq!(curated.count("list:ocr-local/outcomes"), 3);
+    // The two published jobs each looked their page up. The first loaded the ledger and listed
+    // again to see that nothing was written while it read. The second listed once more, or, if
+    // it began during the load, shared that second listing. No ledger file was read twice.
+    let listings = curated.count("list:ocr-local/queued");
+    assert!((2..=3).contains(&listings), "{listings} listings");
+    assert_eq!(curated.count("list:ocr-local/outcomes"), listings);
     let read = curated.gets("ocr-local/queued/");
     assert!(!read.is_empty());
     assert_eq!(
@@ -1114,7 +1115,13 @@ async fn a_group_of_jobs_is_collected_with_one_ledger_and_a_status_for_each() {
             .lines()
             .find(|l| l.starts_with(&format!("boinc_collect_timing job={id} status={status} ")))
             .unwrap_or_else(|| panic!("no timing line for {id}: {stderr}"));
-        for field in ["ledger_secs=", "put_secs=", "total_secs="] {
+        for field in [
+            "ledger_secs=",
+            "ledger_listed=",
+            "ledger_shared=",
+            "put_secs=",
+            "total_secs=",
+        ] {
             assert!(line.contains(field), "{line}");
         }
     }
