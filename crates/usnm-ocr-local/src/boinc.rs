@@ -11,8 +11,8 @@ use super::{ledger, sync::Lease, LOCK};
 use usnm_state::state::{LockHeld, RunBatch, State};
 use usnm_store::ObjectStore;
 
-/// How long claim and export wait for another holder of `ocr-sync` before
-/// failing. The hourly `ocr-sync` pass held it for under a minute when the
+/// How long export and the other holders here wait for another holder of
+/// `ocr-sync` before failing ([`Held::take_within`] has its own limit). The hourly `ocr-sync` pass held it for under a minute when the
 /// wait was set at two minutes (#1133); on 7 December 2026 most passes held
 /// it for one to six minutes, and an export that gave up fell back to one
 /// run per batch, which took longer than the pass did (#2387).
@@ -459,6 +459,17 @@ impl Held {
         Ok(Self { lease, owner })
     }
 
+    /// Waits up to `max` while another owner holds the lock, and gives `None`
+    /// if it is still held then. Any other error fails.
+    pub async fn take_within(state: &State, max: Duration) -> anyhow::Result<Option<Self>> {
+        let owner = usnm_state::owner_id();
+        match take_waiting_for(state, &owner, max, HELD_WAIT_POLL).await {
+            Ok(lease) => Ok(Some(Self { lease, owner })),
+            Err(e) if e.downcast_ref::<LockHeld>().is_some() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Fails if the lock could not be renewed.
     pub fn check(&self) -> anyhow::Result<()> {
         self.lease.check()
@@ -582,6 +593,23 @@ mod tests {
         assert_eq!(held.holder, "ocr-sync-run");
         assert!(format!("{err:#}").contains("is held by `ocr-sync-run`"));
         assert!(err.to_string().starts_with("waited "));
+    }
+
+    #[tokio::test]
+    async fn take_within_gives_none_while_held_and_the_lock_once_free() {
+        let s = state();
+        s.lock(LOCK, "ocr-sync-run", chrono::Duration::minutes(15))
+            .await
+            .unwrap();
+        let max = Duration::from_millis(100);
+        assert!(Held::take_within(&s, max).await.unwrap().is_none());
+        // The holder still has it.
+        s.unlock(LOCK, "ocr-sync-run").await.unwrap();
+        let held = Held::take_within(&s, max).await.unwrap().expect("free");
+        held.check().unwrap();
+        assert!(Held::take_within(&s, max).await.unwrap().is_none());
+        held.release(&s).await.unwrap();
+        assert!(Held::take_within(&s, max).await.unwrap().is_some());
     }
 
     #[tokio::test]

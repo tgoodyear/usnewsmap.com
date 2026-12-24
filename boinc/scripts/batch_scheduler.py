@@ -2524,7 +2524,10 @@ class Transport:
         self.last_claim_summary = summary
         if failure:
             raise ClaimFailed(str(failure), summary["claims"]) from failure
-        settled = {key: summary.get(key) for key in ("received", "held", "hidden", "skipped", "budget_spent")
+        # `sync_lock_busy`: ocr-sync held its lock past claim pull's wait, so the step took nothing
+        # and the queues may not be dry. claim() stops there and the next tick asks again.
+        settled = {key: summary.get(key) for key in ("received", "held", "hidden", "skipped", "budget_spent",
+                                                     "sync_lock_busy")
                    if key in summary}
         if settled:
             try:

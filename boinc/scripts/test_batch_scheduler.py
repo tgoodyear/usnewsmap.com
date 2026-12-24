@@ -7375,6 +7375,31 @@ class QueueTransportTests(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "stale/concurrent"):
             self.transport.claim(1)
 
+    def test_a_claim_step_that_found_the_sync_lock_held_ends_the_claim(self):
+        # claim pull gives up on the ocr-sync lock with an empty summary: not a failure, the
+        # claims of the steps before it stay, no further step is asked for, and the event says why.
+        sent, steps = {}, []
+        full = [message(i) for i in range(batch.WIDE_STEP_IDS)]
+
+        def step(target, name, **variables):
+            sent.update(variables)
+            steps.append(variables["CLAIM_MAX"])
+
+        def blob(name):
+            busy = len(steps) > 1
+            return {"schema_version": 1, "nonce": sent["CLAIM_NONCE"], "received": 0 if busy else 500,
+                    "budget_spent": False, "sync_lock_busy": busy, "claims": [] if busy else full}
+
+        err = io.StringIO()
+        with patch.object(self.transport, "step", side_effect=step), \
+                patch.object(self.transport, "blob", side_effect=blob), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(self.transport.claim(batch.WIDE_STEP_IDS * 3), full)
+        self.assertEqual(len(steps), 2)
+        events = [json.loads(line) for line in err.getvalue().splitlines()
+                  if '"boinc_batch_claim_step"' in line]
+        self.assertEqual([event["sync_lock_busy"] for event in events], [False, True])
+
     def test_claim_recovery_preserves_later_receipt_write_warning(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         transport = batch.Transport(self.config, directory)
