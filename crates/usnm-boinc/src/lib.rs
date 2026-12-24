@@ -1561,10 +1561,21 @@ impl CollectLedger {
         doc_id: &str,
         timing: &mut CollectTiming,
     ) -> anyhow::Result<ledger::Ledger> {
-        use std::sync::atomic::Ordering::SeqCst;
         // Taken before anything is awaited: a round numbered above this one began its listing
         // after this lookup began.
-        let mut after = self.begun.load(SeqCst);
+        let after = self.begun.load(std::sync::atomic::Ordering::SeqCst);
+        self.page_after(curated, doc_id, after, timing).await
+    }
+
+    /// [`CollectLedger::page`] for a lookup that began when `after` rounds had begun.
+    async fn page_after(
+        &self,
+        curated: &dyn ObjectStore,
+        doc_id: &str,
+        mut after: u64,
+        timing: &mut CollectTiming,
+    ) -> anyhow::Result<ledger::Ledger> {
+        use std::sync::atomic::Ordering::SeqCst;
         let cache = std::env::var_os("USNM_LEDGER_CACHE").map(PathBuf::from);
         // A listing names the queued files, then the outcomes, before any is read, so a file
         // written while the new ones are read (a dead letter and its requeue, say) is not in
@@ -1576,7 +1587,11 @@ impl CollectLedger {
         const LISTINGS: usize = 5;
         for _ in 0..LISTINGS {
             let mut last = self.rounds.lock().await;
-            if last.number > after {
+            // Rounds begin only under the lock, so with it held, `begun` above `last` means a
+            // round began after `last` and did not end: it failed or was cancelled, maybe after
+            // merging some of the files it found. Its reads came after `last`'s listing, so
+            // `last` no longer stands for a listing made after every read, and is not shared.
+            if last.number > after && last.number == self.begun.load(SeqCst) {
                 // Another lookup's round, begun after this lookup needed one: its listing is
                 // as late as this lookup's own would have been.
                 timing.ledger_shared += 1;
@@ -1584,6 +1599,8 @@ impl CollectLedger {
                 // The round's number is taken under the lock, so it is above every round that
                 // ended, and every lookup that began before now waits for it or a later one.
                 let number = self.begun.fetch_add(1, SeqCst) + 1;
+                // Counted as it begins, so a job whose round fails still shows its listing.
+                timing.ledger_listed += 1;
                 let listed = ledger::list_files(curated).await?;
                 let new = self.tracked().unseen(listed);
                 let clean = new.is_empty();
@@ -1595,7 +1612,6 @@ impl CollectLedger {
                     self.tracked().merge(file);
                 }
                 *last = Round { number, clean };
-                timing.ledger_listed += 1;
             }
             if last.clean {
                 break;
@@ -2379,6 +2395,8 @@ mod collect_ledger_tests {
         hold: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         fail: std::sync::atomic::AtomicBool,
         on_read: std::sync::Mutex<Option<ledger::Queued>>,
+        /// Once set, reads of files whose path holds it fail.
+        fail_read: std::sync::Mutex<Option<String>>,
     }
 
     impl Gated {
@@ -2389,6 +2407,7 @@ mod collect_ledger_tests {
                 hold: Default::default(),
                 fail: Default::default(),
                 on_read: Default::default(),
+                fail_read: Default::default(),
             }
         }
 
@@ -2413,6 +2432,10 @@ mod collect_ledger_tests {
                 ledger::write_queued(&self.inner, std::slice::from_ref(&q), q.queued_at, "late")
                     .await
                     .unwrap();
+            }
+            let fail = self.fail_read.lock().unwrap().clone();
+            if fail.is_some_and(|f| path.contains(&f)) {
+                return Err(StoreError::Credential("read refused".into()));
             }
             self.inner.get(path).await
         }
@@ -2563,6 +2586,49 @@ mod collect_ledger_tests {
         let page = ledgers.page(&store, "a", &mut timing).await.unwrap();
         assert_eq!(page.outstanding("a"), Some(&again));
         assert_eq!((timing.ledger_listed, timing.ledger_shared), (3, 0));
+    }
+
+    /// A round that fails after merging some of its new files leaves the last clean round
+    /// behind it unshared: a lookup that began before that clean round, and waited past the
+    /// failed one, lists again rather than answer from reads no listing came after.
+    #[tokio::test]
+    async fn a_round_that_fails_part_way_stops_the_last_one_from_being_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let rounds = ledgers.begun.load(std::sync::atomic::Ordering::SeqCst);
+        // Two new files; the round merges one and fails reading the other.
+        write(
+            &store,
+            &queued("b", a.queued_at + chrono::Duration::seconds(1)),
+            "ok",
+        )
+        .await;
+        let c = queued("c", a.queued_at + chrono::Duration::seconds(2));
+        write(&store, &c, "refused").await;
+        *store.fail_read.lock().unwrap() = Some("refused".into());
+        let mut failed = CollectTiming::default();
+        ledgers.page(&store, "b", &mut failed).await.unwrap_err();
+        assert_eq!(
+            failed.ledger_listed, 1,
+            "a failed round still counts its listing"
+        );
+        *store.fail_read.lock().unwrap() = None;
+        // A lookup that began before the last clean round ended.
+        let mut timing = CollectTiming::default();
+        let page = ledgers
+            .page_after(&store, "c", rounds - 1, &mut timing)
+            .await
+            .unwrap();
+        assert_eq!(page.outstanding("c"), Some(&c));
+        assert_eq!(timing.ledger_shared, 0);
+        assert_eq!(timing.ledger_listed, 2);
     }
 
     /// A round that fails is not used by anyone: the next lookup runs one of its own.
