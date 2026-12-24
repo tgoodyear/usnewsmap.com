@@ -643,6 +643,63 @@ class SchedulerTests(unittest.TestCase):
         run(refill_first_under=6, prepare=reserve)
         self.assertIn(("submit", again), self.fake.actions)
         self.assertEqual([job for kind, job in self.fake.actions if kind == "collect"], [other])
+        # Nor does that old spool count as a result held at collection.
+        self.assertEqual(self.state["held_since"], {})
+
+    def test_a_refill_first_tick_collects_the_marker_of_a_job_the_submit_only_settled(self):
+        # #2600: submitting an exact-only job makes no workunit. Its journal stays reserved, and
+        # only a collect of the terminal marker in its spool settles it.
+        run = self.waiting()
+        marked = sorted(self.fake.jobs)[0]
+
+        def reserve(fake):
+            fake.jobs[marked].update(stage="reserved", spool_failed=True)
+            next(row for row in fake.rows if row["job"]["id"] == marked)["stage"] = "reserved"
+
+            def submit(job_id):
+                fake.actions.append(("submit", job_id))
+                if job_id != marked:
+                    fake.jobs[job_id] = {"stage": "submitted", "spool": None}
+            fake.submit = submit
+
+        run(refill_first_under=6, prepare=reserve)
+        self.assertIn(("collect", marked), self.fake.actions)
+
+    def test_a_refill_first_tick_saves_refilling_from_after_its_collect(self):
+        # The two waiting results fill the target of 2 until the collect publishes them. Saved
+        # before it, `refilling` would be False with nothing left out.
+        run = self.waiting()
+        run(refill_first_under=6, high_watermark=2, low_watermark=2)
+        self.assertEqual({row["stage"] for row in self.fake.rows}, {"published"})
+        self.assertIs(self.state["refilling"], True)
+
+    def test_a_budgeted_collect_starts_after_the_last_job_tried(self):
+        # Or a first group that fails on every tick keeps the ones after it uncollected.
+        run = self.waiting()
+        first, second = sorted(self.fake.jobs)[:2]
+        tried = []
+
+        def failing_first(fake):
+            def collect_batch(pairs, budget_seconds=None):
+                if not pairs:
+                    return pairs
+                tried.append(pairs[0][0])
+                if pairs[0][0] == first:
+                    error = RuntimeError("collect failed")
+                    error.tried = pairs[:1]
+                    raise error
+                fake.collect(*pairs[0])
+                return pairs[:1]
+            fake.collect_batch = collect_batch
+
+        with self.assertRaisesRegex(RuntimeError, "collect failed"):
+            run(collect_budget_secs=60, prepare=failing_first)
+        self.assertEqual(self.saved[-1]["collect_after"], first)
+        run(fresh=False, collect_budget_secs=60)
+        self.assertEqual(self.state["collect_after"], second)
+        with self.assertRaisesRegex(RuntimeError, "collect failed"):
+            run(fresh=False, collect_budget_secs=60)
+        self.assertEqual(tried, [first, second, first])
 
     def test_a_tick_leaves_what_the_collect_budget_did_not_reach(self):
         run = self.waiting()

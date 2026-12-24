@@ -6590,7 +6590,15 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # A gold tick collects one step's worth (STEP_IDS): a slow collect on top of gold (615 s on
     # 10 Nov, with blob-store timeouts) would take it past 15 minutes. The next tick takes the rest.
     collect_limit = min(collect_size, STEP_IDS) if gold_ran else collect_size
-    for page, record in owned.items():
+    waiting = list(owned.items())
+    if collect_budget_secs is not None:
+        # A time budget can end the collect early, so each one starts after the last job the one
+        # before it tried, in job id order, and wraps round. From the same first group every tick,
+        # one that keeps failing or running slow would keep the results behind it uncollected.
+        after_job = state.get("collect_after")
+        after_job = after_job if isinstance(after_job, str) else ""
+        waiting.sort(key=lambda item: (item[1]["job"]["id"] <= after_job, item[1]["job"]["id"]))
+    for page, record in waiting:
         job_id = record["job"]["id"]
         remote = server.get(job_id)
         require(not remote or remote["stage"] != "submitting",
@@ -6698,6 +6706,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if refill_first or after_refill_first:
         persist()
 
+    def mark_collected():
+        """Keep where this tick's budgeted collect got to, whether or not it failed."""
+        if collect_budget_secs is not None and to_collect:
+            state["collect_after"] = to_collect[-1][0]
+            persist()
+
     def run_collect():
         """Collect `to_collect` and read the journals again. Before the refill, or after it on a
         refill-first tick."""
@@ -6710,6 +6724,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                     transport.collect_batch(to_collect)
                 else:
                     to_collect = transport.collect_batch(to_collect, budget_seconds=collect_budget_secs)
+                    mark_collected()
             else:
                 attempted = []
                 for job_id, spool in to_collect:
@@ -6719,6 +6734,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             attempted = getattr(error, "attempted", attempted)
             # What a time budget left untried is backlog, not part of this failure.
             to_collect = getattr(error, "tried", to_collect)
+            mark_collected()
             if native and attempted is not None:
                 # A collect that stopped at its first failure never tried the jobs after it: the
                 # kept results among them go back on the list, so each still gets its one try.
@@ -7353,29 +7369,35 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if admission is not None:
         admission.release()
 
-    post_uncollected_not_pending = sum(
-        not settled(record) and record["job"]["id"] not in pending_jobs
-        for record in (owned.values() if native else records)
-    )
-    post_missing = sum(page not in owned and page not in conflicts for page in selected)
-    post_cohort_pending = ocr_in_flight + post_uncollected_not_pending + post_missing
-    if high_target == 0 or post_cohort_pending >= high_target:
-        state["refilling"] = False
-    else:
-        state["refilling"] = refilling
+    def save_refilling():
+        """Whether the next tick goes on refilling, from the journals as they are now."""
+        post_uncollected_not_pending = sum(
+            not settled(record) and record["job"]["id"] not in pending_jobs
+            for record in (owned.values() if native else records)
+        )
+        post_missing = sum(page not in owned and page not in conflicts for page in selected)
+        post_cohort_pending = ocr_in_flight + post_uncollected_not_pending + post_missing
+        state["refilling"] = refilling and high_target != 0 and post_cohort_pending < high_target
+
+    save_refilling()
+    # Jobs whose spool in the inventory is no longer their result: a page put back to reserved
+    # after its bundle failed (#1059) and submitted again by this tick. Not one whose own spool
+    # holds the terminal marker: a submit of an exact-only job (#2600) makes no workunit, and only
+    # a collect of that marker settles it.
+    resubmitted = {job_id for job_id in submitted_jobs
+                   if not server.get(job_id, {}).get("spool_failed")}
 
     if refill_first:
-        # The collect put off above, with the admission lock released. A page put back to reserved
-        # after its bundle failed (#1059) may just have been submitted again: its old spool is no
-        # longer its result, so it is left out.
+        # The collect put off above, with the admission lock released.
         del state["refill_first"]
         persist()
-        to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in submitted_jobs]
+        to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in resubmitted]
         run_collect()
         if CONTAINER_SPOT_KEY in config:
             container_spot_draw(config, state, persist, now, owned, server, [j for j, _ in to_collect])
         settle_failed(owned)
-        held = sum(not settled(record) and record["job"]["id"] not in submitted_jobs
+        save_refilling()  # what this collect published no longer counts
+        held = sum(not settled(record) and record["job"]["id"] not in resubmitted
                    and bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
 
     global_block = global_cap_reason(cohort_info, global_pending, budgeted_other)
@@ -7468,7 +7490,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                "error": outcome})
     held_count, oldest_held = held_results(state, {
         record["job"]["id"] for record in owned.values() if not settled(record)
-        and server.get(record["job"]["id"], {}).get("spool")}, now)
+        and record["job"]["id"] not in resubmitted and server.get(record["job"]["id"], {}).get("spool")}, now)
     scope_held = sum(kept_by_policy(record) for record in owned.values())
 
     # A passed-over page's own published journal still counts, or newly_published would count
