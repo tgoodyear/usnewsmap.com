@@ -1572,7 +1572,8 @@ struct Rounds {
     /// numbered at or below it listed before those reads ended, so a file written while they ran
     /// (a dead letter's requeue, say) may be missing from its listing, and it is not used.
     stale: u64,
-    /// The newest round that ended having merged all it found, nothing new included.
+    /// The highest-numbered round that merged all it found, or found nothing new. It is the
+    /// latest to begin of those rounds, not always the last to end.
     whole: u64,
     /// `begun` when a round last failed after its listing. It may have merged some of its files
     /// and not others, so until a round numbered above it is `whole` the copy may show part of a
@@ -1670,8 +1671,9 @@ impl CollectLedger {
         // this lookup began and after every read. A lookup still without one after `LISTINGS`
         // whole rounds begun after it began is answered from the copy as it is; `ocr-sync`
         // checks each part against the ledger again before it imports it. If a round failed part
-        // way since the last whole one, the copy may hold only some of its files, and the lookup
-        // fails instead: the job stays uncollected and a later collect takes it. Only whole rounds
+        // way and no round begun after that failure has been whole, the copy may hold only some of
+        // the failed round's files, and the lookup fails instead: the job stays uncollected and a
+        // later collect takes it. Only whole rounds
         // count, each once as it ends: a wait, or a round that failed, is not a listing the
         // copy was brought up to date from, so another job's failure is retried, not counted.
         const LISTINGS: u32 = 5;
