@@ -179,7 +179,7 @@ To roll back by hand, deploy an earlier commit:
 usnm-serving-update --registry crusnmprodffapzy --commit <sha>
 ```
 
-The image must be attested for that commit, and it must read the version being served: a commit from before #2639 can't load a version whose `ocr_local_pages.bin` is in format 2. This creates `/etc/usnm-serving/hold`, also when the commit serves already, and the timer leaves the API alone while the file exists. Delete it to follow `main` again. To apply a changed `api.env` without downtime, run `usnm-serving-update --registry crusnmprodffapzy --redeploy`.
+The image must be attested for that commit, and it must read the version being served: from a commit before #2639 the API can't load a version whose `ocr_local_pages.bin` is in format 2, the new color doesn't get ready and the old one stays. This creates `/etc/usnm-serving/hold`, also when the commit serves already, and the timer leaves the API alone while the file exists. Delete it to follow `main` again. To apply a changed `api.env` without downtime, run `usnm-serving-update --registry crusnmprodffapzy --redeploy`.
 
 ## Logs
 

@@ -8,7 +8,7 @@
 #   scripts/onprem/release.sh --run-dir DIR --step seed [--sample 1pct]
 #   scripts/onprem/release.sh --run-dir DIR --step release [--split-docs N] (--expect-revoked N | --no-db-holds)
 #   scripts/onprem/release.sh --run-dir DIR --step finish --index-version V [--split-docs N] (--expect-revoked N | --no-db-holds)
-#   scripts/onprem/release.sh --run-dir DIR --step publish (--dry-run | --cosmos-endpoint URL)
+#   scripts/onprem/release.sh --run-dir DIR --step publish (--dry-run | --cosmos-endpoint URL) --app-url URL --spare-url URL
 #   scripts/onprem/release.sh --run-dir DIR --step restore [--dry-run]
 #   scripts/onprem/release.sh --run-dir DIR --step ready --app-url URL --index-version V
 #   scripts/onprem/release.sh --run-dir DIR --step prune --app-url URL --index-version V [--delete]
@@ -92,6 +92,13 @@
 #          anything is copied. --dry-run copies and records nothing and needs
 #          no endpoint. A rerun continues a copy and keeps a run already
 #          recorded. Promotion is a separate operator step.
+#          An API that can't read the staged ocr_local_pages.bin can't load
+#          the version, so before anything is copied, a dry run included, the
+#          step asks /v1/meta of the public API (--app-url) and of the Azure
+#          spare (--spare-url) which format they read, and stops if either
+#          reads only an older one (#2639). It waits for an answer as the
+#          ready step does, and wakes the spare. The two URLs may be left out
+#          only when the version has no such file or it is in format 1.
 # restore  copies the version the lake already serves back to Azure, to serve
 #          from there again after Azure serving was retired (usnm-ingest
 #          publish-staged --restore; the disaster recovery runbook, 09 §9.6).
@@ -132,9 +139,9 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,131s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,138s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 EXPECT_REVOKED="" NO_DB_HOLDS=false
-RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
+RUN="" STEP="" SAMPLE="" LIST="" SPLIT_DOCS=60000 DRY_RUN=false VERSION="" APP_URL="" SPARE_URL="" DELETE=false COSMOS_ENDPOINT=${USNM_COSMOS_ENDPOINT:-}
 while [ $# -gt 0 ]; do
   case "$1" in
     --run-dir) RUN=${2:-}; shift 2 ;;
@@ -144,6 +151,7 @@ while [ $# -gt 0 ]; do
     --split-docs) SPLIT_DOCS=${2:-}; shift 2 ;;
     --index-version) VERSION=${2:-}; shift 2 ;;
     --app-url) APP_URL=${2:-}; shift 2 ;;
+    --spare-url) SPARE_URL=${2:-}; shift 2 ;;
     --cosmos-endpoint) COSMOS_ENDPOINT=${2:-}; shift 2 ;;
     --expect-revoked) EXPECT_REVOKED=${2:-}; shift 2 ;;
     --no-db-holds) NO_DB_HOLDS=true; shift ;;
@@ -165,6 +173,8 @@ fi
 APP_URL_PATTERN='^(https://[A-Za-z0-9.-]+|http://(localhost|127\.0\.0\.1))(:[0-9]+)?/?$'
 [ -z "$APP_URL" ] || [[ $APP_URL =~ $APP_URL_PATTERN ]] || die "--app-url: https://HOST (http only for localhost)"
 APP_URL=${APP_URL%/}
+[ -z "$SPARE_URL" ] || [[ $SPARE_URL =~ $APP_URL_PATTERN ]] || die "--spare-url: https://HOST (http only for localhost)"
+SPARE_URL=${SPARE_URL%/}
 MERGE_TIMEOUT=${USNM_MERGE_TIMEOUT_SECS:-14400}
 FINISH_TIMEOUT=${USNM_FINISH_MERGE_TIMEOUT_SECS:-86400}
 [[ $MERGE_TIMEOUT =~ ^[0-9]+$ ]] || die "USNM_MERGE_TIMEOUT_SECS: a number of seconds"
@@ -206,6 +216,32 @@ staged_version() {
 }
 # What the curate step leaves for seed, and for a reader: the batches it queued.
 CURATE_REPORT=$RUN/curate-report.tsv
+# The format of the staged version $1's ocr_local_pages.bin (usnm_state::ocr_local): the byte after
+# "USNMOLP". 0 when the version has no such file.
+staged_format() {
+  local file=$RUN/reference/$1/ocr_local_pages.bin head
+  [ -e "$file" ] || { echo 0; return; }
+  head=$(od -An -v -tx1 -N8 "$file" | tr -d ' \n')
+  [[ $head =~ ^55534e4d4f4c50([0-9a-f]{2})$ ]] || die "$file isn't a list of our OCR's pages"
+  echo "$((16#${BASH_REMATCH[1]}))"
+}
+# Waits until the API at $2 (named $1 in messages) answers /v1/meta, and dies unless it reads format
+# $3 of ocr_local_pages.bin. An API from before the field was added names none, and reads 1.
+reads_format() {
+  local name=$1 url=$2 want=$3 seen try
+  for ((try = 1; try <= READY_TRIES; try++)); do
+    if seen=$(curl -fsS --max-time 10 "$url/v1/meta" | jq -r 'if .index_version then .reads.ocr_local_pages // 1 else empty end') &&
+      [[ $seen =~ ^[0-9]+$ ]]; then
+      [ "$seen" -ge "$want" ] ||
+        die "$name ($url) reads format $seen of ocr_local_pages.bin and the staged version has format $want, so it couldn't load the version: deploy a newer API there first (docs/operations/search-serving.md, \"Rolling the spare\"). Nothing was copied"
+      echo "$name reads format $want of ocr_local_pages.bin"
+      return
+    fi
+    echo "try $try of $READY_TRIES: $name's /v1/meta doesn't answer" >&2
+    [ "$try" -ge "$READY_TRIES" ] || sleep "$READY_WAIT"
+  done
+  die "$name ($url) didn't answer /v1/meta in $READY_TRIES tries, so whether it can load the version isn't known. Nothing was copied"
+}
 # The batch records a listing queued in state file $1, one per line: the batch with its version,
 # a tab, and its status (curated only once the listed version is). seed-state's records name
 # their source "seeded:<version>", and enqueue replaces that with the listing's URL.
@@ -480,7 +516,17 @@ case "$STEP" in
       cosmos_re='^https://[a-z0-9-]+\.documents\.azure\.com(:443)?/?$'
       [[ $COSMOS_ENDPOINT =~ $cosmos_re ]] ||
         die "the Cosmos endpoint (--cosmos-endpoint or USNM_COSMOS_ENDPOINT) isn't https://<account>.documents.azure.com/"
+    fi
+    if [ "$STEP" = publish ]; then
       V=$(staged_version)
+      format=$(staged_format "$V")
+      if [ "$format" -gt 1 ]; then
+        [ -n "$APP_URL" ] && [ -n "$SPARE_URL" ] ||
+          die "$V has format $format of ocr_local_pages.bin, which an older API can't load: give --app-url (the public API) and --spare-url (the Azure spare), and the step checks that both read it"
+        [ "$APP_URL" != "$SPARE_URL" ] || die "--app-url and --spare-url name the same API"
+        reads_format "the public API" "$APP_URL" "$format"
+        reads_format "the Azure spare" "$SPARE_URL" "$format"
+      fi
     fi
     "$INGEST" --state-file "$RUN/state.json" --curated "$CURATED" --reference "$RUN/reference" \
       publish-staged --local-index-root "$RUN/qw" \

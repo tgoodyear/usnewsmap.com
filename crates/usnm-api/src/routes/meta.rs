@@ -96,6 +96,10 @@ pub(crate) fn meta_body(state: &AppState, snap: &crate::Snapshot) -> serde_json:
         // Whether `/v1/hits` lists a title's pages without `q` (#274,
         // `USNM_BROWSE_PAGES`): the site offers "Browse pages" only then.
         "browse_pages": state.config.browse_pages,
+        // The newest format this build reads of a snapshot file whose format
+        // has changed: `release.sh --step publish` checks it before a
+        // version that needs it is published.
+        "reads": { "ocr_local_pages": usnm_state::ocr_local::FORMAT },
         "capabilities": snap.backend.capabilities(),
         "limits": {
             "max_query_chars": query::MAX_QUERY_CHARS,
@@ -173,6 +177,9 @@ pub(crate) fn meta_schema(gen: &mut schemars::SchemaGenerator) -> serde_json::Va
             })),
         },
         "browse_pages": { "type": "boolean", "description": "`/v1/hits` lists one newspaper's pages without `q`." },
+        "reads": object(json!({
+            "ocr_local_pages": { "type": "integer", "minimum": 1, "description": "The newest format of the list of our OCR's pages this API reads. The release tools check it." },
+        })),
         "capabilities": gen.subschema_for::<usnm_search::Capabilities>(),
         "limits": object(limits.into()),
     }));

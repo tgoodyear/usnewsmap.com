@@ -199,7 +199,10 @@ class App(http.server.BaseHTTPRequestHandler):
             served["readyz_failures"] -= 1 if failing else 0
             self.reply(503 if failing else 200, b"not ready" if failing else b"ready")
         elif self.path == "/v1/meta":
-            body = json.dumps({"index_version": served["version"], "pages": 1}).encode()
+            meta = {"index_version": served["version"], "pages": 1}
+            if served["reads"] is not None:
+                meta["reads"] = {"ocr_local_pages": served["reads"]}
+            body = json.dumps(meta).encode()
             self.reply(200, body, advertised=len(body) + 100 if served["meta_cut"] else None)
         else:
             self.reply(404, b"")
@@ -215,12 +218,13 @@ class App(http.server.BaseHTTPRequestHandler):
 
 
 class Ready(ReleaseScript):
-    def serve(self, version=VERSION, readyz_failures=0, meta_cut=False):
+    def serve(self, version=VERSION, readyz_failures=0, meta_cut=False, reads=None):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
         server.served = {
             "version": version,
             "readyz_failures": readyz_failures,
             "meta_cut": meta_cut,
+            "reads": reads,
             "requests": [],
         }
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -297,6 +301,75 @@ class Ready(ReleaseScript):
         p = self.release("--step", "ready", "--app-url", "https://app.example",
                          "--index-version", VERSION, USNM_READY_TRIES="0")  # fmt: skip
         self.assertIn("USNM_READY_TRIES", p.stderr)
+
+
+class PublishReaders(ReleaseScript):
+    """A publish stops unless the APIs that will load the version read its list's format (#2639)."""
+
+    serve = Ready.serve
+
+    def staged(self, magic=b"USNMOLP\x02"):
+        self.stage()
+        snapshot = os.path.join(self.run_dir, "reference", VERSION)
+        os.makedirs(snapshot)
+        with open(os.path.join(snapshot, "ocr_local_pages.bin"), "wb") as f:
+            f.write(magic + b"rest")
+
+    def url(self, server):
+        return "http://127.0.0.1:%d" % server.server_address[1]
+
+    def publish(self, *args):
+        return self.release("--step", "publish", "--cosmos-endpoint", COSMOS_ENDPOINT, *args,
+                            USNM_READY_TRIES="2")  # fmt: skip
+
+    def refused(self, p, message):
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn(message, p.stderr)
+        self.assertFalse(os.path.exists(self.args_file), "usnm-ingest ran")
+
+    def test_both_readers_new_enough_publishes(self):
+        self.staged()
+        public, spare = self.serve(reads=2), self.serve(reads=3)
+        for extra in ([], ["--dry-run"]):
+            p = self.publish("--app-url", self.url(public), "--spare-url", self.url(spare), *extra)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("publish-staged", self.ingest_args())
+        self.assertEqual(spare.served["requests"], ["/v1/meta"] * 2)
+
+    def test_an_older_reader_stops_it_before_the_copy(self):
+        self.staged()
+        new = self.url(self.serve(reads=2))
+        for old in (self.serve(), self.serve(reads=1)):
+            old = self.url(old)
+            for extra in ([], ["--dry-run"]):
+                p = self.publish("--app-url", old, "--spare-url", new, *extra)
+                self.refused(p, "the public API (%s) reads format 1" % old)
+                p = self.publish("--app-url", new, "--spare-url", old, *extra)
+                self.refused(p, "the Azure spare (%s) reads format 1" % old)
+
+    def test_a_reader_that_does_not_answer_stops_it(self):
+        self.staged()
+        new, cut = self.serve(reads=2), self.serve(reads=2, meta_cut=True)
+        p = self.publish("--app-url", self.url(new), "--spare-url", self.url(cut))
+        self.refused(p, "didn't answer /v1/meta in 2 tries")
+        self.assertEqual(len(cut.served["requests"]), 2)
+
+    def test_it_needs_two_different_urls(self):
+        self.staged()
+        url = self.url(self.serve(reads=2))
+        for args in ([], ["--app-url", url], ["--spare-url", url]):
+            self.refused(self.publish(*args), "give --app-url")
+        self.refused(self.publish("--app-url", url, "--spare-url", url + "/"), "name the same API")
+        self.refused(self.publish("--app-url", url, "--spare-url", "ftp://x"), "--spare-url: https")
+
+    def test_an_unknown_file_stops_it(self):
+        self.staged(b"SOMETHING")
+        self.refused(self.publish(), "isn't a list of our OCR's pages")
+
+    def test_the_first_format_needs_no_urls(self):
+        self.staged(b"USNMOLP\x01")
+        p = self.publish()
+        self.assertEqual(p.returncode, 0, p.stderr)
 
 
 # A stand-in for `usnm-ingest prune`: logs one JSON line, as the real one does, then prints the

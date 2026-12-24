@@ -3,6 +3,7 @@ name: spare-roll
 # Rolls prod's Azure API, the cold spare (ADR-0029), onto an image CI has
 # already published. A push to main no longer rolls it, because each roll
 # cold-started the spare (#308). Run this after an index publish to the spare
+# (before it, when release.sh's publish step says the spare is too old)
 # and before a cold drill (docs/operations/search-serving.md, "The Azure cold
 # spare"):
 #
