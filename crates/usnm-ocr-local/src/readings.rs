@@ -36,6 +36,7 @@ use usnm_store::ObjectStore;
 
 use crate::boinc::{Held, Snapshot, MAX_COHORT_PAGES};
 use crate::checks::{self, Context, PartName};
+use crate::held_pages::HeldPages;
 use crate::ledger::{self, Ledger, Queued, Tracked};
 
 pub const SOURCE: &str = "usnm-claude-haiku";
@@ -94,6 +95,8 @@ pub struct Options {
     pub scans: Vec<PathBuf>,
     /// Write. Without it the run only checks and counts.
     pub apply: bool,
+    /// When the rows it reserves are queued.
+    pub now: DateTime<Utc>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
@@ -106,7 +109,8 @@ pub struct Report {
     pub waiting: usize,
     /// Pages whose reading an earlier run published and `ocr-sync` imported.
     pub imported: usize,
-    /// Pages left out: their OCR is settled, or they wait for a deliberate
+    /// Pages left out: their OCR is settled (in the ledger or on the BOINC
+    /// controller's held-pages lists), or they wait for a deliberate
     /// retry or a column-cut re-read.
     pub prior_work: usize,
     /// Pages that fail a check here or one of `ocr-sync`'s, by reason code.
@@ -496,6 +500,7 @@ fn classify(
     snapshot: &Snapshot,
     in_batch: &HashSet<String>,
     scan_faults: &HashMap<String, &'static str>,
+    settled: &HeldPages,
     fresh: impl FnOnce() -> Queued,
 ) -> anyhow::Result<Verdict> {
     let held = ledger.queued.get(&r.doc_id);
@@ -507,6 +512,11 @@ fn classify(
         .is_some_and(|o| o.outcome == ledger::IMPORTED && o.source == output.part_path)
     {
         return Ok(Verdict::Imported);
+    }
+    // The ledger still has a page outstanding whose BOINC result a trust scope
+    // holds: that work is done, and answering it would bar the held result.
+    if settled.contains_key(&r.doc_id) {
+        return Ok(Verdict::PriorWork);
     }
     let row = match held {
         None => fresh(),
@@ -548,9 +558,9 @@ pub async fn import(
     curated: &dyn ObjectStore,
     reference: &dyn ObjectStore,
     out: &dyn ObjectStore,
+    handoff: &dyn ObjectStore,
     readings: &[Reading],
     opts: &Options,
-    now: DateTime<Utc>,
 ) -> anyhow::Result<Report> {
     ensure!(
         usnm_store::is_safe_segment(&opts.plan),
@@ -574,13 +584,14 @@ pub async fn import(
     // Read before the first lock, so that a refresh under it is short.
     let mut ledger = Tracked::default();
     ledger.refresh(curated).await?;
+    let mut settled = settled_pages(handoff).await?;
     let mut report = Report {
         applied: opts.apply,
         pages: readings.len(),
         ..Report::default()
     };
     // The ledger keeps microseconds.
-    let queued_at = DateTime::from_timestamp_micros(now.timestamp_micros())
+    let queued_at = DateTime::from_timestamp_micros(opts.now.timestamp_micros())
         .context("the time is out of range")?;
     let run = Run {
         curated,
@@ -593,7 +604,7 @@ pub async fn import(
     };
     for cohort in readings.chunks(MAX_COHORT_PAGES) {
         if !opts.apply {
-            let (_, outputs) = run.classify(cohort, &ledger.ledger, &mut report)?;
+            let (_, outputs) = run.classify(cohort, &ledger.ledger, &settled, &mut report)?;
             run.free_or_same(&outputs, None).await?;
             continue;
         }
@@ -601,7 +612,9 @@ pub async fn import(
         let result = async {
             snapshot.ensure_current(state).await?;
             ledger.refresh(curated).await?;
-            run.cohort(cohort, &held, &ledger.ledger, &mut report).await
+            settled = settled_pages(handoff).await?;
+            run.cohort(cohort, &held, &ledger.ledger, &settled, &mut report)
+                .await
         }
         .await;
         let released = held.release(state).await;
@@ -609,6 +622,15 @@ pub async fn import(
         released?;
     }
     Ok(report)
+}
+
+/// The pages on the BOINC controller's held-pages lists. An unreadable list
+/// stops the import: any page might be on it.
+async fn settled_pages(handoff: &dyn ObjectStore) -> anyhow::Result<HeldPages> {
+    Ok(crate::held_pages::load_held_pages(handoff)
+        .await
+        .context("read the controller's held-pages lists")?
+        .unwrap_or_default())
 }
 
 /// What every cohort of one import shares.
@@ -629,6 +651,7 @@ impl Run<'_> {
         &self,
         cohort: &[Reading],
         ledger: &Ledger,
+        settled: &HeldPages,
         report: &mut Report,
     ) -> anyhow::Result<(Vec<Queued>, Vec<Output>)> {
         let (mut rows, mut outputs) = (Vec::new(), Vec::new());
@@ -654,6 +677,7 @@ impl Run<'_> {
                 self.snapshot,
                 self.in_batch,
                 self.scan_faults,
+                settled,
                 fresh,
             )? {
                 Verdict::Imported => report.imported += 1,
@@ -694,9 +718,10 @@ impl Run<'_> {
         cohort: &[Reading],
         held: &Held,
         ledger: &Ledger,
+        settled: &HeldPages,
         report: &mut Report,
     ) -> anyhow::Result<()> {
-        let (rows, outputs) = self.classify(cohort, ledger, report)?;
+        let (rows, outputs) = self.classify(cohort, ledger, settled, report)?;
         // Before the rows are reserved: a conflict would leave the rest of them
         // waiting for a result nobody writes.
         self.free_or_same(&outputs, Some(held)).await?;

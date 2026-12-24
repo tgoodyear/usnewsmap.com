@@ -5200,13 +5200,14 @@ async fn import_package(
         fx.stores.curated.as_ref(),
         fx.stores.reference.as_ref(),
         fx.out.as_ref(),
+        open(fx._dir.path(), "handoff").as_ref(),
         &crate::readings::parse(package)?,
         &crate::readings::Options {
             plan: "readings-test".into(),
             scans: vec![scans.path().join("absent"), scans.path().into()],
             apply,
+            now: Utc::now(),
         },
-        Utc::now(),
     )
     .await
 }
@@ -5289,6 +5290,37 @@ async fn block_readings_answer_waiting_pages_and_leave_settled_ones() {
     );
     let done = import_readings(&fx, &[1, 2], true).await.unwrap();
     assert_eq!((done.imported, done.written), (2, 0));
+}
+
+/// The ledger has a page outstanding for as long as a trust scope holds its result.
+#[tokio::test]
+async fn block_readings_leave_pages_the_controller_holds() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let handoff = open(fx._dir.path(), "handoff");
+    let list = |name: &str| format!("{}{name}.0000.json", crate::held_pages::HELD_PAGES_PREFIX);
+    let body = serde_json::json!({
+        "schema_version": 1,
+        "pages": {format!("{LCCN}_1890-05-03_ed-1_seq-1"): ["a".repeat(64)]},
+    });
+    handoff
+        .put_new(
+            &list("plan"),
+            body.to_string().into_bytes(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    for apply in [false, true] {
+        let r = import_readings(&fx, &[1, 2], apply).await.unwrap();
+        assert_eq!((r.fresh, r.prior_work), (1, 1), "{r:?}");
+        assert_eq!(r.written, usize::from(apply));
+    }
+    handoff
+        .put_new(&list("broken"), b"not json".to_vec(), "application/json")
+        .await
+        .unwrap();
+    assert!(import_readings(&fx, &[3], true).await.is_err());
+    assert_eq!(fx.out_paths().await.len(), 2);
 }
 
 #[tokio::test]

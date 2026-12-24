@@ -376,6 +376,10 @@ pub(crate) struct OcrReadingsImportArgs {
     scans: Vec<std::path::PathBuf>,
     #[arg(long, env = "USNM_OCR_OUT_URL")]
     out_url: String,
+    /// The BOINC controller's hand-off state, read only for its held-pages
+    /// lists: a page the controller has settled is left out.
+    #[arg(long, env = "USNM_OCR_HANDOFF_URL")]
+    handoff_url: String,
     /// The plan name recorded in the ledger. Repeat it to resume a run.
     #[arg(long)]
     plan: String,
@@ -934,6 +938,7 @@ pub(crate) async fn ocr_readings_import_command(
         package,
         scans,
         out_url,
+        handoff_url,
         plan,
         apply,
     } = args;
@@ -943,13 +948,14 @@ pub(crate) async fn ocr_readings_import_command(
         usnm_store::open(&cli.stores.curated)?.as_ref(),
         usnm_store::open(&cli.stores.reference)?.as_ref(),
         usnm_store::open(out_url)?.as_ref(),
+        usnm_store::open(handoff_url)?.as_ref(),
         &usnm_ocr_local::readings::parse(&text)?,
         &usnm_ocr_local::readings::Options {
             plan: plan.clone(),
             scans: scans.clone(),
             apply: *apply,
+            now: chrono::Utc::now(),
         },
-        chrono::Utc::now(),
     )
     .await?;
     println!("{}", serde_json::to_string_pretty(&report)?);
