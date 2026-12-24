@@ -23,7 +23,35 @@ runs:
       id: rust-toolchain
       shell: bash
       run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+    # The on-prem runners keep the pinned toolchain between jobs. When it and the components are
+    # already there, use them instead of asking the Rust release server again, so a slow or
+    # unreachable server can't fail a job that has nothing to download. GitHub-hosted runners
+    # always install.
+    - name: Use the pinned toolchain if this runner already has it
+      id: installed
+      if: runner.environment != 'github-hosted'
+      shell: bash
+      env:
+        CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        ready=false
+        if command -v rustup >/dev/null && rustup toolchain list | grep -q "^${CHANNEL}-"; then
+          ready=true
+          installed=$(rustup +"$CHANNEL" component list --installed)
+          for component in ${COMPONENTS//,/ }; do
+            grep -q "^${component}-" <<<"$installed" || ready=false
+          done
+        fi
+        if [ "$ready" = true ]; then
+          rustup default "$CHANNEL"
+          echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+          echo 'CARGO_TERM_COLOR=always' >> "$GITHUB_ENV"
+          echo "Rust $CHANNEL with '${COMPONENTS}' is already installed; skipping the install."
+        fi
+        echo "ready=$ready" >> "$GITHUB_OUTPUT"
     - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable branch
+      if: steps.installed.outputs.ready != 'true'
       with:
         toolchain: ${{ steps.rust-toolchain.outputs.channel }}
         components: ${{ inputs.components }}
