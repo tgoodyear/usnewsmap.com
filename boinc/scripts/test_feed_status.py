@@ -371,6 +371,29 @@ class DurationTest(unittest.TestCase):
                 self.assertEqual(check.get("unsent", "absent"), "absent" if record["unsent"] is None else record["unsent"])
                 at += 60
 
+    def test_archive_timer_stopped_is_opt_in_and_counts_from_the_stop(self):
+        self.assertNotIn("archive_timer_stopped", self.tick(0))
+        self.state = {}
+        self.facts["archive_timer_stopped"] = {"timers": {"enabled": 5, "stopped": 0, "stopped_since": None}}
+        check = self.tick(0)["archive_timer_stopped"]
+        self.assertEqual((check["state"], check["seconds"], check["reason"]), ("healthy", None, None))
+        # `now` of the tick at 60, whatever the test's clock starts from.
+        self.tick(60)
+        base = self.document["observed_at"] - 60
+        limit = F.ARCHIVE_TIMER_STOPPED_S
+        for at, age, state in ((120, limit - 1, "healthy"), (180, limit, "pending")):
+            self.facts["archive_timer_stopped"]["timers"] = {"enabled": 5, "stopped": 2, "stopped_since": base + at - age}
+            check = self.tick(at)["archive_timer_stopped"]
+            self.assertEqual((check["state"], check["seconds"], check["stopped"], check["enabled"]), (state, age, 2, 5))
+        for at in range(240, 180 + F.ARCHIVE_TIMER_HOLD_S, 60):
+            self.assertEqual(self.tick(at)["archive_timer_stopped"]["state"], "pending")
+        check = self.tick(180 + F.ARCHIVE_TIMER_HOLD_S)["archive_timer_stopped"]
+        self.assertEqual((check["state"], check["reason"], check["threshold_s"]),
+                         ("firing", "archive_timer_stopped", 600))
+        self.facts["archive_timer_stopped"]["timers"] = None
+        check = self.tick(240 + F.ARCHIVE_TIMER_HOLD_S)["archive_timer_stopped"]
+        self.assertEqual((check["state"], check["reason"]), ("unknown", "timer_state_not_reported"))
+
     def test_an_archive_runs_pauses_never_fire_main_timer_stopped_and_a_rotation_defers_it(self):
         # The held-page archive starts the timer again in the gap after each batch. Batches of 40
         # minutes, the longest on record, with 10-minute gaps, for three hours: never over the hold.

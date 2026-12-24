@@ -129,6 +129,15 @@ HANDOFF_R2_FAILED_HOLD_S = 45 * 60
 # within about 85 minutes. 90 minutes is past that and well inside the three hours
 # usnm_ocr_no_work can wait behind a run.
 MAIN_TIMER_STOPPED_HOLD_S = 90 * 60
+# An enabled held-page archive timer left stopped (#2052), on only when the config sets
+# "archive_timer_stopped". With no archive running the dispatch journals grow toward their cap. The
+# archive runs themselves stop controller timers only, but pause-timers.sh stops the archive timers
+# for maintenance: the longest of its pauses on 23 Dec 2026 took 3 h 50 min. Six hours is past that
+# and half of the 12 hours between two runs of the slowest plan's timer. It counts from when systemd
+# says the timer stopped, so a gap in evaluations does not start it again. The hold only covers a
+# timer enabled a moment before it is started, which counts as stopped since boot.
+ARCHIVE_TIMER_STOPPED_S = 6 * 3600
+ARCHIVE_TIMER_HOLD_S = 10 * 60
 # Free space on the server's root filesystem (#2508), on only when the config sets
 # "server_root_disk". A tick failed in submit once the filesystem that holds the hand-off root was
 # full, and nothing had said it was filling. The check fires as soon as less than the floor is
@@ -144,7 +153,8 @@ DEPENDS = (
     ("server", ("qwen_refill_window", "usnm_ocr_no_work", "usnm_qwen_no_work", "cpu_shortage",
                 "gpu_shortage", "feeder_allocation", "general_admission", "handoff_r2_copy",
                 "main_timer_stopped", "server_root_disk")),
-    ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped") + CONTROLLER_SIGNAL_CHECKS),
+    ("controller", ("controller_tick", "plan_discovery", "main_timer_stopped", "archive_timer_stopped")
+     + CONTROLLER_SIGNAL_CHECKS),
     ("backlog", ("usnm_ocr_no_work", "usnm_qwen_no_work")),
     ("clients", ("cpu_shortage", "gpu_shortage")),
     ("dbbackup", DB_CHECKS),
@@ -490,6 +500,9 @@ def evaluate(facts, previous, now, monotonic, boot_id, config_id, rotation=None)
     stopped = facts.get("main_timer_stopped")
     if stopped is not None:
         main_timer_check(check, stopped)
+    archives = facts.get("archive_timer_stopped")
+    if archives is not None:
+        archive_timer_check(check, archives["timers"], now)
     admission = facts.get("general_admission")
     if admission is not None:
         # Opt-in (#1715): a class the newest cohort journal left generally admitted that the policy
@@ -569,6 +582,20 @@ def main_timer_check(check, stopped):
     else:
         check("main_timer_stopped", True, MAIN_TIMER_STOPPED_HOLD_S, generation="timer_stopped",
               reason="timer_stopped", unsent=0)
+
+
+def archive_timer_check(check, timers, now):
+    """archive_timer_stopped (#2052): an enabled archive timer that has not been active for
+    ARCHIVE_TIMER_STOPPED_S. `seconds` is how long the one stopped longest has been, also while that
+    is under the limit; a timer an operator disabled is not counted."""
+    if timers is None:
+        check("archive_timer_stopped", None, reason="timer_state_not_reported")
+        return
+    since = timers["stopped_since"]
+    age = None if since is None else max(0, now - since)
+    check("archive_timer_stopped", age is not None and age >= ARCHIVE_TIMER_STOPPED_S, ARCHIVE_TIMER_HOLD_S,
+          seconds=age, enabled=timers["enabled"], stopped=timers["stopped"],
+          reason=None if age is None else "archive_timer_stopped")
 
 
 def root_disk_check(check, disk, limits=None):
