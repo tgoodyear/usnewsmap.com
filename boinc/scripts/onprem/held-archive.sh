@@ -31,7 +31,7 @@
 #
 #   held-archive.sh [--config FILE] [--state-dir DIR] [--archive-dir DIR] [--pages N]
 #                   [--min-age-hours N] [--max-batches N] [--wait-mins N] [--tool FILE]
-#                   [--check-state-dir DIR]... [--tick-lock FILE] [--gap-mins N]
+#                   [--check-state-dir DIR]... [--check-state-family DIR] [--tick-lock FILE] [--gap-mins N]
 #                   [--max-minutes N] [--batch-mins N] [--pre-batch-tick] [--lock-wait-mins N]
 #                   [--max-pause-mins N] [--bridge-lock-wait-mins N]
 #                   [--skip-if-busy] [--skip-if-idle]
@@ -100,6 +100,15 @@
 # archive's unit being active. Pair it with a small --pages, so a batch is short (a batch of
 # 1,000 pages was 35 minutes on native-feed-4, 15 Nov 2026).
 #
+# Two waits that pause no other plan let the archive lock go with the gap file written, so other
+# plans' ticks run (#2012): the closing dry run, which only reads, and, with --tick-lock and plans
+# side by side (the side-by-side file beside --config, #1836), the wait for this plan's own tick
+# to end before each pause. That wait keeps the lock otherwise: without a tick lock nothing would
+# drain a tick started meanwhile, and ticks that take the tick lock exclusively would only queue.
+# On 24 Dec 2026 the native-feed plans skipped much of each run of the main plan's archive while
+# that wait and the dry run held the lock, and the native app had no unsent work for hours. A
+# failed closing dry run (a tick changed a journal it read) only leaves the summary's counts out.
+#
 # --max-pause-mins N (#2156; default 0, off; needs --gap-mins) bounds how long the controller stays
 # paused for one batch. The gap ticks the controller only between batches, and a batch runs in the
 # full pause: a 1,000-page batch is 30-40 minutes, so on 26 Nov 2026 the main plan (whose timer
@@ -133,15 +142,18 @@
 #
 # --tick-lock (or USNM_HELD_ARCHIVE_TICK_LOCK) names a flock file that every plan's tick runs
 # under (controller/controller-tick.sh; usnm-boinc-held-archive.service sets it). Once the
-# controller tick it waited for has ended, the run takes that lock and holds it until it exits,
-# so another plan's tick that was already queued on the lock can't take the controller's lease
-# mid-run (the scan-fetch container, 11 Nov 2026: "the controller lease is leased" at dispatch). Without it,
-# nothing changes.
+# controller tick it waited for has ended, the run takes that lock and holds it until its last
+# batch is bridged (the closing dry run lets it go), so another plan's tick that was already
+# queued on the lock can't take the controller's lease mid-run (the scan-fetch container, 11 Nov
+# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes.
 #
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page
 # another plan has claimed or selected is never archived (#1713). Without --check-state-dir, every
 # sibling `<state dir>.*` with a state.json is used (the drain plans, e.g.
-# /var/lib/usnm-priority-controller.queue-feed-11).
+# /var/lib/usnm-priority-controller.queue-feed-11). --check-state-family DIR adds DIR and every
+# DIR.* with a state.json, other than --state-dir (held-archive-plan.sh passes main's). Both are
+# looked for again before each dispatch, so a plan that writes its first state.json while the
+# lock is let go is checked from the next batch on.
 #
 # --tool is the archive_history.py to run (default: the one beside this script's parent, which
 # imports the controller's own batch_scheduler.py beside it).
@@ -173,6 +185,7 @@ LEGACY_UNIT=usnm-boinc-priority-controller
 LOCK=${USNM_HELD_ARCHIVE_LOCK:-/run/usnm-boinc-held-archive.lock}
 TICK_LOCK=${USNM_HELD_ARCHIVE_TICK_LOCK:-}
 CHECK_DIRS=()
+CHECK_FAMILY=
 while [ $# -gt 0 ]; do
   case $1 in
     --config) [ $# -ge 2 ] || usage; CONFIG=$2; shift 2 ;;
@@ -184,6 +197,7 @@ while [ $# -gt 0 ]; do
     --wait-mins) [ $# -ge 2 ] || usage; WAIT_MINS=$2; shift 2 ;;
     --tool) [ $# -ge 2 ] || usage; TOOL=$2; shift 2 ;;
     --check-state-dir) [ $# -ge 2 ] || usage; CHECK_DIRS+=("$2"); shift 2 ;;
+    --check-state-family) [ $# -ge 2 ] || usage; CHECK_FAMILY=$2; shift 2 ;;
     --tick-lock) [ $# -ge 2 ] || usage; TICK_LOCK=$2; shift 2 ;;
     --gap-mins) [ $# -ge 2 ] || usage; GAP_MINS=$2; shift 2 ;;
     --max-minutes) [ $# -ge 2 ] || usage; MAX_MINUTES=$2; shift 2 ;;
@@ -200,13 +214,34 @@ while [ $# -gt 0 ]; do
 done
 # Without trailing slashes, so "$STATE_DIR".* names siblings, not entries inside it.
 while [ "${STATE_DIR%/}" != "$STATE_DIR" ] && [ "$STATE_DIR" != / ]; do STATE_DIR=${STATE_DIR%/}; done
-if [ ${#CHECK_DIRS[@]} -eq 0 ]; then
-  for dir in "$STATE_DIR".*; do
-    [ -f "$dir/state.json" ] && CHECK_DIRS+=("$dir")
+while [ "${CHECK_FAMILY%/}" != "$CHECK_FAMILY" ] && [ "$CHECK_FAMILY" != / ]; do CHECK_FAMILY=${CHECK_FAMILY%/}; done
+# Discovered again before each dispatch (refresh_checks), as the lock is let go between batches
+# and a plan can write its first state.json meanwhile: the siblings when no --check-state-dir is
+# given, and the --check-state-family directories in any case.
+DISCOVER_CHECKS=false
+[ ${#CHECK_DIRS[@]} -ne 0 ] || DISCOVER_CHECKS=true
+GIVEN_DIRS=(${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"})
+refresh_checks() {
+  local dir seen found=()
+  if $DISCOVER_CHECKS; then
+    for dir in "$STATE_DIR".*; do
+      [ -f "$dir/state.json" ] && found+=("$dir")
+    done
+  fi
+  if [ -n "$CHECK_FAMILY" ]; then
+    for dir in "$CHECK_FAMILY" "$CHECK_FAMILY".*; do
+      [ "$dir" != "$STATE_DIR" ] && [ -f "$dir/state.json" ] && found+=("$dir")
+    done
+  fi
+  CHECK_DIRS=(${GIVEN_DIRS[@]+"${GIVEN_DIRS[@]}"})
+  for dir in ${found[@]+"${found[@]}"}; do
+    for seen in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do [ "$seen" != "$dir" ] || continue 2; done
+    CHECK_DIRS+=("$dir")
   done
-fi
-CHECKS=()
-for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
+  CHECKS=()
+  for dir in ${CHECK_DIRS[@]+"${CHECK_DIRS[@]}"}; do CHECKS+=(--check-state-dir "$dir"); done
+}
+refresh_checks
 for n in "$PAGES" "$MIN_AGE" "$MAX_BATCHES" "$WAIT_MINS" "$GAP_MINS" "$MAX_MINUTES" "$BATCH_MINS" "$LOCK_WAIT_MINS" "$MAX_PAUSE_MINS" "$BRIDGE_LOCK_WAIT_MINS"; do
   [[ $n =~ ^[0-9]{1,5}$ ]] || die "--pages, --min-age-hours, --max-batches, --wait-mins, --gap-mins, --max-minutes, --batch-mins, --lock-wait-mins, --max-pause-mins and --bridge-lock-wait-mins are numbers"
 done
@@ -222,6 +257,18 @@ BRIDGE_LOCK_WAIT_MINS=$((10#$BRIDGE_LOCK_WAIT_MINS))
 # The run lock keeps two archives from overlapping for the whole run; the archive lock (fd 9)
 # is what other plans' ticks skip on, and --gap-mins lets it go between batches.
 GAP_FILE=$LOCK.gap
+# Whether the wait for this plan's own tick lets the archive lock go (pause_controller). Only with
+# a tick lock that plans take shared (side by side, #1836, the same file controller-tick.sh reads
+# beside the configs): the tick lock then drains any tick that started meanwhile before a batch.
+# Without a tick lock nothing would; with plans taking it exclusively, they would only queue
+# behind this plan's tick (and fail as lock_busy after a long one) instead of skipping.
+SIDE_BY_SIDE_FILE=${USNM_HELD_ARCHIVE_SIDE_BY_SIDE_FILE:-$(dirname "$CONFIG")/boinc-priority-controller.side-by-side}
+OWN_TICK_LETS_GO=false
+# And only when the checks are looked for again (refresh_checks): with a fixed --check-state-dir
+# list and no --check-state-family, a plan that writes its first state.json in the wait would not
+# be checked.
+if [ -n "$TICK_LOCK" ] && [ -f "$SIDE_BY_SIDE_FILE" ] && [ ! -L "$SIDE_BY_SIDE_FILE" ] &&
+  { $DISCOVER_CHECKS || [ -n "$CHECK_FAMILY" ]; }; then OWN_TICK_LETS_GO=true; fi
 # Takes the lock open on fd $1, waiting up to what is left of --lock-wait-mins (#2052). flock
 # runs as a waited-for child, so a stop during the wait is not deferred.
 LOCK_WAIT_START=$SECONDS
@@ -468,20 +515,41 @@ on_stop() {
 }
 trap resume EXIT
 trap on_stop TERM INT
-# Stops the timer, waits for a running tick and takes the tick lock (when there is one). Held
-# until the batch is done: resume() starts the controller again while it is still held, and that
-# tick waits on the lock for the moment this run ends. flock runs as a waited-for child so a
-# stop during the wait reaches on_stop at once (bash defers traps until a foreground command
-# ends); the lock belongs to fd 8's open file, so it stays held after the child exits.
+# Stops the timer, waits for a running tick, then takes the archive lock and the tick lock (when
+# there is one). Held until the batch is done; the closing dry run lets both go, and resume()
+# starts the controller again after it. flock runs as a
+# waited-for child so a stop during the wait reaches on_stop at once (bash defers traps until a
+# foreground command ends); the lock belongs to fd 8's open file, so it stays held after the
+# child exits.
+#
+# While this plan's own tick ends, which can take many minutes (a slow collect), nothing of the
+# other plans is paused yet, so with plans side by side and a tick lock (OWN_TICK_LETS_GO) the
+# archive lock is let go and the gap file says so: their ticks run (controller-tick.sh's
+# skip_reason). They skip from the moment the lock is taken back, before
+# the tick lock is waited for, so a batch still starts with no tick of any plan running (#2012).
+# Without this, every plan other than main skipped for the whole wait, at each pause of each of
+# the archive units, which all share the archive lock.
 pause_controller() {
   systemctl stop "$UNIT.timer"
   local allowed
   allowed=$(wait_secs)
   deadline=$((SECONDS + allowed))
+  if $OWN_TICK_LETS_GO; then
+    : > "$GAP_FILE"
+    flock -u 9
+  else
+    # After a gap or a tick before the batch the lock is free: take it back before the wait, so
+    # other plans skip through a tick that outlasts the gap.
+    flock -w 60 9 || die "the archive lock is held by another process after the gap"
+    rm -f "$GAP_FILE"
+  fi
   until state=$(systemctl is-active "$UNIT.service" || true); [ "$state" = inactive ] || [ "$state" = failed ]; do
     [ $SECONDS -lt $deadline ] || die "a controller tick is still running after $allowed seconds"
     sleep $((deadline - SECONDS < 5 ? deadline - SECONDS : 5))
   done
+  # Already held without OWN_TICK_LETS_GO; taking it again is a no-op then.
+  flock -w 60 9 || die "the archive lock is held by another process after the plan's tick"
+  rm -f "$GAP_FILE"
   if [ -n "$TICK_LOCK" ]; then
     exec 8> "$TICK_LOCK"
     flock -w $((deadline > SECONDS ? deadline - SECONDS : 0)) 8 &
@@ -539,8 +607,7 @@ tick_before_batch() {
   flock -u 9
   if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
   pre_batch_tick
-  flock -w 60 9 || die "the archive lock is held by another process after the tick"
-  rm -f "$GAP_FILE"
+  # pause_controller takes the archive lock back and clears the gap file.
   pause_controller
 }
 gap() {
@@ -584,8 +651,7 @@ gap() {
     host_lock_wait "$(wait_secs)"
     if over_budget; then BUDGET_ENDED=true; return 0; fi
   fi
-  flock -w 60 9 || die "the archive lock is held by another process after the gap"
-  rm -f "$GAP_FILE"
+  # pause_controller takes the archive lock back and clears the gap file.
   pause_controller
 }
 
@@ -716,6 +782,7 @@ for i in $(seq 1 "$MAX_BATCHES"); do
   if [ -n "$newest" ] && [ -f "$newest/manifest.json" ] && [ ! -f "$newest/receipts/dispatch.json" ]; then
     resumed=true
   fi
+  refresh_checks
   # In the background, so a stop can reach it. A background job starts with SIGINT ignored,
   # so the wrapper turns SIGTERM into KeyboardInterrupt: the tool's finally blocks then run.
   python3 -c '
@@ -760,7 +827,15 @@ if $BUDGET_ENDED; then
   exit 0
 fi
 # The counts after: a dry run for the journals and what is left, and the state file.
-# In the background as well, so a stop doesn't wait for it.
+# In the background as well, so a stop doesn't wait for it. It only reads, like the --skip-if-idle
+# dry run, which runs with nothing paused: the archive lock and the tick lock are let go first, so
+# the other plans tick while it reads (it can take minutes). This plan's timer stays stopped until
+# the run ends, and the run lock stays held, so no other archive starts. As a tick can change a
+# journal while the dry run reads it (which the tool refuses), a failed dry run only leaves the
+# counts out: every batch is already dispatched and bridged.
+: > "$GAP_FILE"
+flock -u 9
+if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
 python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
   --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
@@ -768,15 +843,21 @@ child=$!
 status=0
 wait "$child" || status=$?
 child=""
-[ "$status" -eq 0 ] || die "the closing dry run failed"
+if [ "$status" -ne 0 ]; then
+  echo "warning: the closing dry run failed (status $status); the summary has no counts" >&2
+  : > "$out"
+fi
 python3 -c '
 import json, sys
-d = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")][-1]
+lines = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+d = lines[-1] if lines else {}
 state = json.load(open(sys.argv[2]))
 batches = sys.argv[3].split()
-print(json.dumps({"event": "boinc_held_archive", "batches": batches, "pages": int(sys.argv[4]),
-                  "held": int(sys.argv[5]), "journals": d.get("journals"), "journal_cap": d.get("journal_cap"),
-                  "eligible_left": (d.get("pages") or {}).get("eligible"),
-                  "state": {k: len(state.get(k) or {}) for k in ("claims", "selected", "held_since", "archived_held")}},
-                 sort_keys=True))
+summary = {"event": "boinc_held_archive", "batches": batches, "pages": int(sys.argv[4]),
+           "held": int(sys.argv[5]), "journals": d.get("journals"), "journal_cap": d.get("journal_cap"),
+           "eligible_left": (d.get("pages") or {}).get("eligible"),
+           "state": {k: len(state.get(k) or {}) for k in ("claims", "selected", "held_since", "archived_held")}}
+if not lines:
+    summary["closing_dry_run"] = "failed"
+print(json.dumps(summary, sort_keys=True))
 ' "$out" "$STATE_DIR/state.json" "${batches[*]:-}" "$pages" "$held"

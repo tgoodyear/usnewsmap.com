@@ -186,7 +186,7 @@ class PlanScript(unittest.TestCase):
         for other in others:
             checks += ["--check-state-dir", str(main) + (f".{other}" if other else "")]
         return ["--config", str(self.etc / f"boinc-priority-controller.{plan}.json"),
-                "--state-dir", f"{main}.{plan}", *checks, *flags]
+                "--state-dir", f"{main}.{plan}", *checks, "--check-state-family", str(main), *flags]
 
     DEFAULTS = ["--skip-if-busy", "--skip-if-idle", "--pages", "2000", "--max-batches", "10", "--gap-mins", "10",
                 "--max-pause-mins", "30", "--max-minutes", "55", "--lock-wait-mins", "30"]
@@ -229,7 +229,8 @@ class PlanScript(unittest.TestCase):
     def test_a_flags_file_may_not_set_what_the_plans_name_decides(self):
         flags = self.etc / "boinc-held-archive.native-feed-7.flags"
         for line, flag in (("--config /etc/other.json", "--config"), ("--pages 5 --state-dir=/tmp/x", "--state-dir"),
-                           ("--check-state-dir /tmp/y", "--check-state-dir"), ("--tool /tmp/tool.py", "--tool")):
+                           ("--check-state-dir /tmp/y", "--check-state-dir"),
+                           ("--check-state-family=/tmp/y", "--check-state-family"), ("--tool /tmp/tool.py", "--tool")):
             with self.subTest(line=line):
                 flags.write_text(line + "\n")
                 done = self.run_script("native-feed-7")
