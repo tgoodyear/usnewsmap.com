@@ -217,7 +217,9 @@ def run(command, stdin=None):
 
 def journal(units, since):
     """The units' entries since `since`, oldest first, as (epoch seconds, unit, message)."""
-    command = ["journalctl", "--no-pager", "--quiet", "--output=json", f"--since=@{int(since)}"]
+    # Without --all, journalctl's JSON gives null for a field over 4096 bytes, and a tick's summary
+    # is longer than that (#1784).
+    command = ["journalctl", "--no-pager", "--quiet", "--all", "--output=json", f"--since=@{int(since)}"]
     for unit in units:
         command += ["--unit", unit]
     for line in run(command).splitlines():
