@@ -191,13 +191,29 @@ impl Inventory {
     }
 
     /// Move the page's scan from the path `from` to `to`, where `side` is its
-    /// sidecar. One that isn't the file recorded at `from` is only logged.
-    async fn try_move(&self, from: &str, to: &str, side: &Sidecar) -> Result<(), CallError> {
+    /// sidecar. `old_is_copy` keeps the file still at `from` on record as a
+    /// copy. One that isn't the file recorded at `from` is only logged.
+    async fn try_move(
+        &self,
+        from: &str,
+        to: &str,
+        old_is_copy: bool,
+        side: &Sidecar,
+    ) -> Result<(), CallError> {
         let size = i64::try_from(side.bytes).unwrap_or(i64::MAX);
         let (row, _) = self
             .call(
-                "SELECT usnm_fetch.move_scan($1, $2, $3, $4, $5, $6)",
-                &[&side.doc_id, &self.store, &from, &to, &size, &side.sha256],
+                "SELECT usnm_fetch.move_scan($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[
+                    &side.doc_id,
+                    &self.store,
+                    &from,
+                    &to,
+                    &size,
+                    &side.sha256,
+                    &old_is_copy,
+                    &WHO,
+                ],
             )
             .await?;
         if !row.get::<_, bool>(0) {
@@ -258,7 +274,12 @@ impl Inventory {
         let side: Sidecar = serde_json::from_slice(&side)
             .with_context(|| format!("the sidecar of {}", path.display()))?;
         let done = match &promoted {
-            Some((from, to)) => self.try_move(from, to, &side).await.map(|()| false),
+            Some((from, to)) => {
+                let old_is_copy = another_file(&out.join(from), &path).await?;
+                self.try_move(from, to, old_is_copy, &side)
+                    .await
+                    .map(|()| false)
+            }
             None => self
                 .try_record(out, &path, &side, &side.loc_url)
                 .await
@@ -363,6 +384,21 @@ fn promotion(out: &Path, path: &Path, at: &str) -> Option<(String, String)> {
     let name = to.strip_prefix(Set::Keep.dir())?;
     let from = at.strip_prefix(Set::Buffer.dir())?;
     (name == from).then(|| (at.to_owned(), to.to_owned()))
+}
+
+/// Whether there is a file at `old` that isn't the one at `new`: a promotion
+/// that couldn't make a hard link copied the scan, so its bytes are there twice.
+async fn another_file(old: &Path, new: &Path) -> anyhow::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let old = match tokio::fs::metadata(old).await {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", old.display())),
+    };
+    let new = tokio::fs::metadata(new)
+        .await
+        .with_context(|| format!("looking at {}", new.display()))?;
+    Ok((old.dev(), old.ino()) != (new.dev(), new.ino()))
 }
 
 /// Whether the database refused a row for what it says (classes 22 and 23, and
