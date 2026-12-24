@@ -270,6 +270,7 @@ async fn the_page_sitemap_leaves_out_a_page_whose_view_has_no_text() {
             hash: doc_hash(DOC),
             engine: 0,
             batch: 0,
+            read: None,
         }],
     };
     rd.ocr_local_doc_ids = vec![DOC.into()];

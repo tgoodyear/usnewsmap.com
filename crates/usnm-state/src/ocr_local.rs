@@ -3,11 +3,12 @@
 //! release writes and the API loads to mark those hits as our OCR.
 //!
 //! A version can hold hundreds of thousands of such pages, so the file is
-//! compact rather than JSON: about 11 bytes a page. Each entry is a page's
+//! compact rather than JSON: about 19 bytes a page. Each entry is a page's
 //! 64-bit doc_id hash ([`doc_hash`]), an index into the file's table of
-//! engines and the index of the batch whose copy holds our text in the
+//! engines, the index of the batch whose copy holds our text in the
 //! version's batch list (`batches.json`, in the manifest's
-//! `built_from.batches` order). A delta carries the published version's
+//! `built_from.batches` order) and a hash naming the stored ALTO the text
+//! came from ([`read_hash`]). A delta carries the published version's
 //! entries forward.
 //!
 //! Layout, little-endian:
@@ -17,7 +18,12 @@
 //!   `ocr_source`, then the same of its short engine key
 //!   (`<family>/<version> <profile>`, 13 §13.8.1);
 //! - `u32` entry count, then per entry `u64` hash, `u8` engine, `u16` batch,
-//!   sorted by hash with no hash twice.
+//!   `u64` read (0 when it isn't known), sorted by hash with no hash twice.
+//!
+//! A version 1 file has no `read`. It is still read, and a delta carries its
+//! entries forward without one.
+
+use std::num::NonZeroU64;
 
 use sha2::{Digest, Sha256};
 
@@ -38,16 +44,30 @@ pub const OCR_LOCAL_DOC_IDS_FILE: &str = "ocr_local_doc_ids.json";
 pub const OCR_LOCAL_FILE: &str = "ocr_local.json";
 
 /// The format's first 8 bytes; the last is its version.
-pub const MAGIC: [u8; 8] = *b"USNMOLP\x01";
+pub const MAGIC: [u8; 8] = *b"USNMOLP\x02";
+
+/// The first 8 bytes of a version 1 file, whose entries have no `read`.
+pub const MAGIC_V1: [u8; 8] = *b"USNMOLP\x01";
 
 /// Bytes per entry.
-pub const ENTRY_BYTES: usize = 11;
+pub const ENTRY_BYTES: usize = 19;
+
+/// Bytes per entry of a version 1 file.
+pub const ENTRY_BYTES_V1: usize = 11;
 
 /// A page's 64-bit key: the first 8 bytes of the SHA-256 of its doc_id,
 /// read big-endian.
 pub fn doc_hash(doc_id: &str) -> u64 {
     let d = Sha256::digest(doc_id.as_bytes());
     u64::from_be_bytes(d[..8].try_into().expect("8 bytes"))
+}
+
+/// Names one stored reading of a page, the ALTO
+/// `ocr-local/alto/<doc_id>.<node>.<stamp>.xml`: the first 8 bytes of the
+/// SHA-256 of `<node>.<stamp>`, read big-endian. It only has to tell one
+/// page's few files apart.
+pub fn read_hash(node: &str, stamp: &str) -> NonZeroU64 {
+    NonZeroU64::new(doc_hash(&format!("{node}.{stamp}"))).unwrap_or(NonZeroU64::MIN)
 }
 
 /// Who read a page.
@@ -67,6 +87,10 @@ pub struct Entry {
     pub engine: u8,
     /// Into the version's batch list.
     pub batch: u16,
+    /// The stored ALTO the version's text of the page came from
+    /// ([`read_hash`]). None in an entry of a version 1 file, or carried
+    /// from one.
+    pub read: Option<NonZeroU64>,
 }
 
 /// A version's `ocr_local_pages.bin`.
@@ -126,6 +150,7 @@ impl OcrLocalPages {
             out.extend_from_slice(&e.hash.to_le_bytes());
             out.push(e.engine);
             out.extend_from_slice(&e.batch.to_le_bytes());
+            out.extend_from_slice(&e.read.map_or(0, NonZeroU64::get).to_le_bytes());
         }
         Ok(out)
     }
@@ -134,9 +159,12 @@ impl OcrLocalPages {
     /// batch count, which every entry's batch must be under.
     pub fn decode(bytes: &[u8], batches: usize) -> Result<Self, String> {
         let mut r = Reader { bytes, at: 0 };
-        if r.take(8)? != MAGIC {
-            return Err("not an ocr_local_pages file of a version this code reads".into());
-        }
+        let magic: [u8; 8] = r.array()?;
+        let (has_read, entry_bytes) = match magic {
+            MAGIC => (true, ENTRY_BYTES),
+            MAGIC_V1 => (false, ENTRY_BYTES_V1),
+            _ => return Err("not an ocr_local_pages file of a version this code reads".into()),
+        };
         let n = u16::from_le_bytes(r.array()?);
         let mut engines = Vec::with_capacity(usize::from(n));
         for _ in 0..n {
@@ -150,10 +178,10 @@ impl OcrLocalPages {
             engines.push(Engine { source, engine });
         }
         let n = u32::from_le_bytes(r.array()?) as usize;
-        if r.left() != n * ENTRY_BYTES {
+        if r.left() != n * entry_bytes {
             return Err(format!(
                 "{n} entries need {} bytes; the file has {}",
-                n * ENTRY_BYTES,
+                n * entry_bytes,
                 r.left()
             ));
         }
@@ -163,6 +191,11 @@ impl OcrLocalPages {
             let hash = u64::from_le_bytes(r.array()?);
             let [engine] = r.array()?;
             let batch = u16::from_le_bytes(r.array()?);
+            let read = if has_read {
+                NonZeroU64::new(u64::from_le_bytes(r.array()?))
+            } else {
+                None
+            };
             if last.is_some_and(|l| l >= hash) {
                 return Err("entries aren't sorted by hash, or a hash repeats".into());
             }
@@ -174,6 +207,7 @@ impl OcrLocalPages {
                 hash,
                 engine,
                 batch,
+                read,
             });
         }
         Ok(Self { engines, entries })
@@ -211,7 +245,7 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Default)]
 pub struct Builder {
     engines: Vec<Engine>,
-    pages: std::collections::BTreeMap<u64, (u8, u16)>,
+    pages: std::collections::BTreeMap<u64, (u8, u16, Option<NonZeroU64>)>,
     /// The doc_ids known for pages, by hash ([`OCR_LOCAL_DOC_IDS_FILE`]).
     ids: std::collections::BTreeMap<u64, String>,
 }
@@ -229,14 +263,20 @@ impl Builder {
             let engine = pages
                 .engine(e)
                 .ok_or("an entry's engine isn't in the table")?;
-            b.add_hash(e.hash, engine.clone(), to)?;
+            b.add_hash(e.hash, engine.clone(), to, e.read)?;
         }
         Ok(b)
     }
 
-    pub fn add(&mut self, doc_id: &str, engine: Engine, batch: u16) -> Result<(), String> {
+    pub fn add(
+        &mut self,
+        doc_id: &str,
+        engine: Engine,
+        batch: u16,
+        read: Option<NonZeroU64>,
+    ) -> Result<(), String> {
         let hash = doc_hash(doc_id);
-        self.add_hash(hash, engine, batch)?;
+        self.add_hash(hash, engine, batch, read)?;
         self.ids.insert(hash, doc_id.to_owned());
         Ok(())
     }
@@ -264,7 +304,13 @@ impl Builder {
         ids
     }
 
-    fn add_hash(&mut self, hash: u64, engine: Engine, batch: u16) -> Result<(), String> {
+    fn add_hash(
+        &mut self,
+        hash: u64,
+        engine: Engine,
+        batch: u16,
+        read: Option<NonZeroU64>,
+    ) -> Result<(), String> {
         let i = match self.engines.iter().position(|e| *e == engine) {
             Some(i) => i,
             None => {
@@ -273,7 +319,7 @@ impl Builder {
             }
         };
         let i = u8::try_from(i).map_err(|_| "more than 256 engines")?;
-        self.pages.insert(hash, (i, batch));
+        self.pages.insert(hash, (i, batch, read));
         Ok(())
     }
 
@@ -286,7 +332,7 @@ impl Builder {
 
     /// The page's batch index, if it is in.
     pub fn batch_of(&self, doc_id: &str) -> Option<u16> {
-        self.pages.get(&doc_hash(doc_id)).map(|(_, b)| *b)
+        self.pages.get(&doc_hash(doc_id)).map(|(_, b, _)| *b)
     }
 
     pub fn len(&self) -> usize {
@@ -302,7 +348,7 @@ impl Builder {
         let mut used: Vec<Option<u8>> = vec![None; self.engines.len()];
         let mut engines = Vec::new();
         let mut entries = Vec::with_capacity(self.pages.len());
-        for (hash, (engine, batch)) in self.pages {
+        for (hash, (engine, batch, read)) in self.pages {
             let slot = &mut used[usize::from(engine)];
             let engine = *slot.get_or_insert_with(|| {
                 engines.push(self.engines[usize::from(engine)].clone());
@@ -312,6 +358,7 @@ impl Builder {
                 hash,
                 engine,
                 batch,
+                read,
             });
         }
         OcrLocalPages { engines, entries }
@@ -325,9 +372,9 @@ mod tests {
     #[test]
     fn doc_ids_follow_the_pages_and_carry_forward() {
         let mut b = Builder::default();
-        b.add("loc:b", engine("x"), 0).unwrap();
-        b.add("loc:a", engine("x"), 0).unwrap();
-        b.add("loc:gone", engine("x"), 0).unwrap();
+        b.add("loc:b", engine("x"), 0, None).unwrap();
+        b.add("loc:a", engine("x"), 0, None).unwrap();
+        b.add("loc:gone", engine("x"), 0, None).unwrap();
         b.remove("loc:gone");
         assert_eq!(b.doc_ids(), ["loc:a", "loc:b"]);
         // A delta: the published file's hashes, then its list of ids.
@@ -335,7 +382,7 @@ mod tests {
         let mut next = Builder::from_pages(&published, |e| Some(e.batch)).unwrap();
         assert!(next.doc_ids().is_empty());
         next.know_ids(["loc:a", "loc:b", "loc:not-in"]);
-        next.add("loc:c", engine("y"), 1).unwrap();
+        next.add("loc:c", engine("y"), 1, None).unwrap();
         assert_eq!(next.doc_ids(), ["loc:a", "loc:b", "loc:c"]);
     }
 
@@ -347,20 +394,27 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_at_eleven_bytes_a_page() {
+    fn round_trips_at_nineteen_bytes_a_page() {
         let mut b = Builder::default();
         b.add(
             "sn1_1900-01-01_ed-1_seq-1",
             engine("tesseract/5.5.1 deu"),
             0,
+            None,
         )
         .unwrap();
-        b.add("sn1_1900-01-01_ed-1_seq-2", engine("kraken/5.3 default"), 2)
-            .unwrap();
+        b.add(
+            "sn1_1900-01-01_ed-1_seq-2",
+            engine("kraken/5.3 default"),
+            2,
+            Some(read_hash("node1", "20261101T120000000000Z")),
+        )
+        .unwrap();
         b.add(
             "sn1_1900-01-01_ed-1_seq-3",
             engine("tesseract/5.5.1 deu"),
             1,
+            None,
         )
         .unwrap();
         let pages = b.finish();
@@ -379,6 +433,9 @@ mod tests {
         assert_eq!(back, pages);
         let e = back.get("sn1_1900-01-01_ed-1_seq-2").unwrap();
         assert_eq!(e.batch, 2);
+        assert_eq!(e.read, Some(read_hash("node1", "20261101T120000000000Z")));
+        let e1 = back.get("sn1_1900-01-01_ed-1_seq-1").unwrap();
+        assert_eq!(e1.read, None);
         assert_eq!(back.engine(e).unwrap().engine, "kraken/5.3 default");
         assert!(back.get("sn1_1900-01-01_ed-1_seq-4").is_none());
     }
@@ -386,7 +443,7 @@ mod tests {
     #[test]
     fn refuses_a_damaged_file() {
         let mut b = Builder::default();
-        b.add("a", engine("x"), 1).unwrap();
+        b.add("a", engine("x"), 1, None).unwrap();
         let bytes = b.finish().encode().unwrap();
         assert!(OcrLocalPages::decode(&bytes, 2).is_ok());
         assert!(OcrLocalPages::decode(&bytes, 1).is_err(), "batch range");
@@ -395,20 +452,58 @@ mod tests {
         longer.push(0);
         assert!(OcrLocalPages::decode(&longer, 2).is_err());
         let mut magic = bytes;
-        magic[7] = 2;
+        magic[7] = 3;
         assert!(OcrLocalPages::decode(&magic, 2).is_err());
+    }
+
+    /// `pages` as a version 1 file.
+    fn encode_v1(pages: &OcrLocalPages) -> Vec<u8> {
+        let v2 = pages.encode().unwrap();
+        let (head, entries) = v2.split_at(v2.len() - pages.len() * ENTRY_BYTES);
+        let mut v1 = head.to_vec();
+        v1[..8].copy_from_slice(&MAGIC_V1);
+        for e in entries.chunks(ENTRY_BYTES) {
+            v1.extend_from_slice(&e[..ENTRY_BYTES_V1]);
+        }
+        v1
+    }
+
+    /// A version published before the read was recorded still loads, and a
+    /// delta carries its entries beside its own, which name theirs.
+    #[test]
+    fn a_version_1_file_is_read_and_carried_without_its_reads() {
+        let mut b = Builder::default();
+        b.add("a", engine("x"), 0, None).unwrap();
+        b.add("b", engine("y"), 1, None).unwrap();
+        let before = b.finish();
+        let bytes = encode_v1(&before);
+        let back = OcrLocalPages::decode(&bytes, 2).unwrap();
+        assert_eq!(back, before);
+        assert!(OcrLocalPages::decode(&bytes[..bytes.len() - 1], 2).is_err());
+
+        let read = Some(read_hash("node1", "20261101T120000000000Z"));
+        let mut b = Builder::from_pages(&back, |e| Some(e.batch)).unwrap();
+        b.add("c", engine("x"), 2, read).unwrap();
+        let after = OcrLocalPages::decode(&b.finish().encode().unwrap(), 3).unwrap();
+        assert_eq!(after.get("a").unwrap().read, None);
+        assert_eq!(after.get("c").unwrap().read, read);
+        // The next delta keeps it.
+        let next = Builder::from_pages(&after, |e| Some(e.batch))
+            .unwrap()
+            .finish();
+        assert_eq!(next.get("c").unwrap().read, read);
     }
 
     #[test]
     fn carries_forward_with_batches_remapped_and_engines_pruned() {
         let mut b = Builder::default();
-        b.add("a", engine("x"), 0).unwrap();
-        b.add("b", engine("y"), 1).unwrap();
+        b.add("a", engine("x"), 0, None).unwrap();
+        b.add("b", engine("y"), 1, None).unwrap();
         let before = b.finish();
         let mut b = Builder::from_pages(&before, |e| (e.batch == 1).then_some(5)).unwrap();
         assert_eq!(b.batch_of("b"), Some(5));
         assert_eq!(b.batch_of("a"), None);
-        b.add("c", engine("y"), 6).unwrap();
+        b.add("c", engine("y"), 6, None).unwrap();
         let after = b.finish();
         assert_eq!(after.engines, vec![engine("y")]);
         assert_eq!(after.len(), 2);

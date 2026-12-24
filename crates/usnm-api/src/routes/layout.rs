@@ -18,6 +18,7 @@
 //! node, stamp and version.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ use tokio::sync::Semaphore;
 use usnm_alto::{Granularity, ParseOptions};
 use usnm_core::page_id::{PageId, Source};
 use usnm_core::params::RawParams;
+use usnm_state::ocr_local::read_hash;
 use usnm_store::ObjectStore;
 
 use super::page_text::SOURCE_HEADER;
@@ -230,6 +232,18 @@ fn newest<'a>(paths: &'a [String], doc_id: &str) -> Option<(&'a str, &'a str, &'
         .max_by(|a, b| (a.2.len(), a.2, a.1).cmp(&(b.2.len(), b.2, b.1)))
 }
 
+/// The ALTO among `paths` that `read` names.
+fn named<'a>(
+    paths: &'a [String],
+    doc_id: &str,
+    read: NonZeroU64,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    paths
+        .iter()
+        .filter_map(|p| node_and_stamp(p, doc_id).map(|(n, s)| (p.as_str(), n, s)))
+        .find(|(_, node, stamp)| read_hash(node, stamp) == read)
+}
+
 /// A file read at most `max` bytes: `None` if it isn't there.
 pub(super) async fn read_capped(
     store: &dyn ObjectStore,
@@ -284,7 +298,7 @@ fn with_cache(mut resp: Response, etag: &str, version: &str, source: &'static st
     resp
 }
 
-/// A page's newest stored ALTO file.
+/// One of a page's stored ALTO files.
 pub(super) struct Stored {
     pub id: PageId,
     /// The bare LoC id.
@@ -295,16 +309,18 @@ pub(super) struct Stored {
     pub stamp: String,
 }
 
-/// Finds the newest stored ALTO of the page `raw` names. A malformed id is
-/// a 400; an id of another source, a page with no stored ALTO and a replica
+/// Finds the stored ALTO `read` names (`usnm_state::ocr_local::read_hash`)
+/// of the page `raw` names, or the newest with no `read`. A malformed id is
+/// a 400; an id of another source, a page without that ALTO and a replica
 /// with no curated store are `not_found`'s 404.
 pub(super) async fn stored(
     state: &AppState,
     raw: &str,
+    read: Option<NonZeroU64>,
     not_found: impl Fn(&PageId) -> ApiError,
 ) -> Result<Stored, ApiError> {
     let id = page_id(raw)?;
-    match stored_of(state, &id).await? {
+    match stored_of(state, &id, read).await? {
         Some(found) => Ok(found),
         None => Err(not_found(&id)),
     }
@@ -316,9 +332,14 @@ fn page_id(raw: &str) -> Result<PageId, ApiError> {
         .map_err(|e: usnm_core::page_id::PageIdError| ApiError::BadRequest(e.to_string()))
 }
 
-/// The newest stored ALTO of ours for `id`: `None` for an id of another
-/// source, a page with no stored ALTO and a replica with no curated store.
-async fn stored_of(state: &AppState, id: &PageId) -> Result<Option<Stored>, ApiError> {
+/// The stored ALTO of ours for `id` that `read` names, or the newest with no
+/// `read`: `None` for an id of another source, a page without that ALTO and a
+/// replica with no curated store.
+async fn stored_of(
+    state: &AppState,
+    id: &PageId,
+    read: Option<NonZeroU64>,
+) -> Result<Option<Stored>, ApiError> {
     // Only LoC pages have stored ALTO under their bare id.
     if id.source() != Source::Loc {
         return Ok(None);
@@ -332,7 +353,11 @@ async fn stored_of(state: &AppState, id: &PageId) -> Result<Option<Stored>, ApiE
         .list_stem(&stem)
         .await
         .map_err(|e| ApiError::Backend(e.to_string()))?;
-    let Some((path, node, stamp)) = newest(&paths, &doc_id) else {
+    let found = match read {
+        Some(read) => named(&paths, &doc_id, read),
+        None => newest(&paths, &doc_id),
+    };
+    let Some((path, node, stamp)) = found else {
         return Ok(None);
     };
     let (path, node, stamp) = (path.to_owned(), node.to_owned(), stamp.to_owned());
@@ -368,7 +393,7 @@ pub async fn layout(
         }
     };
     let id = page_id(&raw)?;
-    let Some(found) = stored_of(&state, &id).await? else {
+    let Some(found) = stored_of(&state, &id, None).await? else {
         // One snapshot for the fallback: the index of LoC's ALTO is the one
         // its version is served with, and the `ETag` names that version.
         let snap = state.snapshot.load_full();

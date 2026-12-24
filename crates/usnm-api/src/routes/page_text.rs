@@ -2,8 +2,10 @@
 //! (06 §6.3.14, #1907): a page's text with its layout, as ALTO XML or as
 //! compact JSON, with the release and the source in response headers.
 //!
-//! A reading of ours is the same file as `/v1/pages/{doc_id}/layout`
-//! serves (§6.3.12): the newest ALTO our own OCR stored for the page. LoC's
+//! `source=ours` is the same file as `/v1/pages/{doc_id}/layout` serves
+//! (§6.3.12): the newest ALTO our own OCR stored for the page. `current` is
+//! the one the release took the page's text from, which the release's page
+//! list names (#2639). LoC's
 //! ALTO comes from the packs (`crate::loc_alto`) on a replica that has
 //! them, and is the fallback: `current` gives it only for a page whose text
 //! in the release isn't ours, and it is always labelled `loc`. The API
@@ -23,6 +25,7 @@ use serde::Serialize;
 use usnm_alto::ParseOptions;
 use usnm_core::page_id::{PageId, Source};
 use usnm_core::params::RawParams;
+use usnm_state::ocr_local::read_hash;
 
 use super::layout::{self, Fetch, Render, Stored, MAX_WORDS};
 use crate::error::ApiError;
@@ -57,7 +60,7 @@ enum Want {
 
 /// Where the text a request resolved to is.
 enum Text {
-    /// Our newest stored ALTO.
+    /// A stored ALTO of ours.
     Ours(Stored),
     /// LoC's ALTO, in the packs.
     Loc(LocPage),
@@ -70,7 +73,8 @@ struct Resolved {
     /// The served index version, which is the release.
     release: String,
     /// The engine key the release holds for the page, when it holds our
-    /// text for it and the text served is ours.
+    /// text for it and the file served is the one that text came from, as
+    /// far as the release says which.
     engine: Option<String>,
     /// The batch the release took the page from, likewise.
     batch: Option<String>,
@@ -95,6 +99,13 @@ pub(crate) fn reads_lines_only(key: &str) -> bool {
 
 fn no_reading(id: &usnm_core::page_id::PageId) -> ApiError {
     ApiError::NotFound(format!("no stored reading of ours for page `{id}`"))
+}
+
+fn no_release_reading(id: &PageId, release: &str) -> ApiError {
+    ApiError::NotFound(format!(
+        "the stored reading that release `{release}` took the text of page `{id}` from isn't \
+         there; `source=ours` gives our newest stored reading, if there is one"
+    ))
 }
 
 fn no_loc(id: &PageId) -> ApiError {
@@ -158,7 +169,10 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
     // holds our Latin-script reading. Its hits are marked as ours whether or
     // not the first list has it.
     let latin = id.source() == Source::Loc && snap.refdata.ja_latin.contains_key(id.local());
-    let ours = || layout::stored(state, raw_id, no_reading);
+    let ours = || layout::stored(state, raw_id, None, no_reading);
+    // The stored file the release's text came from. None for a release that
+    // doesn't say, whose text is taken to be the newest file's.
+    let read = entry.and_then(|e| e.read);
     let text = match (want, &engine, &loc_alto) {
         (Want::Ours, ..) => Text::Ours(ours().await?),
         (Want::Loc, _, Some(index)) => {
@@ -176,7 +190,13 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
                  of ours, which this API doesn't serve yet"
             )));
         }
-        (Want::Current, Some(_), _) => Text::Ours(ours().await?),
+        (Want::Current, Some(_), _) => Text::Ours(
+            layout::stored(state, raw_id, read, |id| match read {
+                Some(_) => no_release_reading(id, &release),
+                None => no_reading(id),
+            })
+            .await?,
+        ),
         // The release's text is that reading of ours, which no stored file
         // is known to be: not LoC's, so not the fallback either.
         (Want::Current, None, _) if latin => {
@@ -206,11 +226,16 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         }
     };
     let (etag, engine, batch) = match &text {
-        Text::Ours(found) => (
-            format!("\"{}.{}.{release}\"", found.node, found.stamp),
-            engine,
-            batch,
-        ),
+        Text::Ours(found) => {
+            // The release's engine and batch describe the file it read, not
+            // a later one that `source=ours` serves.
+            let same = read.is_none_or(|r| r == read_hash(&found.node, &found.stamp));
+            (
+                format!("\"{}.{}.{release}\"", found.node, found.stamp),
+                engine.filter(|_| same),
+                batch.filter(|_| same),
+            )
+        }
         // The release's engine and batch describe our text, not LoC's.
         Text::Loc(page) => (format!("\"loc.{}.{release}\"", page.place()), None, None),
     };

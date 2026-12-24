@@ -244,7 +244,9 @@ fn ops(config: &Config, gen: &mut SchemaGenerator) -> Vec<Op> {
                           for byte, in LoC's units; it is a 422 on a replica without the LoC \
                           ALTO packs, and the API never fetches it from loc.gov. \
                           `source=current` (the default) is ours when the text the served \
-                          release holds for the page is wholly ours, and otherwise falls back to \
+                          release holds for the page is wholly ours: the stored reading that \
+                          text came from, or our newest for a release that doesn't say which. \
+                          Otherwise it falls back to \
                           LoC's where the packs have it; a page whose text there is LoC's with \
                           some lines of ours, or our Latin-script reading, is a 404. `X-Usnm-Source` (`ours` or `loc`), \
                           `X-Usnm-Release` and `X-Usnm-Engine` say where the text came from.",
