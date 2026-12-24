@@ -747,10 +747,11 @@ loads the ledger once. Before each job reads its page, the process lists the led
 reads only the files written since, so a page that was dead-lettered and queued again while
 the group ran is refused as it would be by a process of its own.
 Jobs collected at once share that listing. Up to two listings run at once, so two jobs list
-side by side as before. A job waits for a listing only if that listing began after the job
-needed one, and then uses it instead of listing itself. When two listings are already running
-and neither began late enough, the job waits for one to end; the first job to look again
-starts the next listing, and the others waiting use it. A job collected alone, or with
+side by side as before. A job waits in two cases: a running listing began after the job needed
+one, or two listings are already running. When the listing it waited for ends, the job uses it
+instead of listing itself, but only if that listing found nothing new and began after every
+listing that read new files had ended. Otherwise the job looks again, and the first waiting
+job to find no usable listing starts the next one. A job collected alone, or with
 `COLLECT_PARALLEL=1`, lists for itself as before, so the saving grows with `COLLECT_PARALLEL`.
 Each job still has its own dispatch root and its own status, so one failed job does not stop the
 rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two

@@ -1563,8 +1563,16 @@ struct Rounds {
     /// numbered at or below it listed before those reads ended, so a file written while they ran
     /// (a dead letter's requeue, say) may be missing from its listing, and it is not used.
     stale: u64,
-    /// Lookups waiting for a running round to end.
-    waiting: Vec<futures::channel::oneshot::Sender<()>>,
+    /// Lookups waiting for a running round to end, each told which round ended and how.
+    waiting: Vec<futures::channel::oneshot::Sender<Ended>>,
+}
+
+/// A round that ended, as told to the lookups waiting.
+#[derive(Clone, Copy)]
+struct Ended {
+    number: u64,
+    /// It listed, then read and merged all it found new.
+    whole: bool,
 }
 
 /// What a lookup does next.
@@ -1572,7 +1580,7 @@ enum Step {
     /// Answer from the copy as it is.
     Answer,
     /// Wait for a running round to end, then look again.
-    Wait(futures::channel::oneshot::Receiver<()>),
+    Wait(futures::channel::oneshot::Receiver<Ended>),
     /// Run this round.
     Run(u64),
 }
@@ -1601,8 +1609,12 @@ impl Drop for Running<'_> {
             None if self.listed => rounds.stale = rounds.begun,
             None => {}
         }
+        let ended = Ended {
+            number: self.number,
+            whole: self.clean.is_some(),
+        };
         for waiting in rounds.waiting.drain(..) {
-            let _ = waiting.send(());
+            let _ = waiting.send(ended);
         }
     }
 }
@@ -1635,8 +1647,10 @@ impl CollectLedger {
         // So a round is used only if it found nothing new and began after every round that
         // read files had ended (`stale`): the page is then answered from a listing made after
         // this lookup began and after every read. A lookup still without one after `LISTINGS`
-        // rounds is answered from the copy as it is; `ocr-sync` checks each part against the
-        // ledger again before it imports it.
+        // whole rounds begun after it began is answered from the copy as it is; `ocr-sync`
+        // checks each part against the ledger again before it imports it. Only whole rounds
+        // count, each once as it ends: a wait, or a round that failed, is not a listing the
+        // copy was brought up to date from, so another job's failure is retried, not counted.
         const LISTINGS: u32 = 5;
         let mut used = 0;
         let mut mine = None;
@@ -1654,17 +1668,14 @@ impl CollectLedger {
                     Step::Answer
                 } else if used >= LISTINGS {
                     Step::Answer
-                } else if rounds.running.range(floor + 1..).next().is_some() {
-                    used += 1;
-                    let (send, wait) = futures::channel::oneshot::channel();
-                    rounds.waiting.push(send);
-                    Step::Wait(wait)
-                } else if rounds.running.len() >= OVERLAP {
+                } else if rounds.running.range(floor + 1..).next().is_some()
+                    || rounds.running.len() >= OVERLAP
+                {
+                    // A round new enough to use is running, or no more may run: wait for one.
                     let (send, wait) = futures::channel::oneshot::channel();
                     rounds.waiting.push(send);
                     Step::Wait(wait)
                 } else {
-                    used += 1;
                     rounds.begun += 1;
                     let number = rounds.begun;
                     rounds.running.insert(number);
@@ -1677,7 +1688,11 @@ impl CollectLedger {
                 Step::Wait(wait) => {
                     drop(merging);
                     // Sent, or dropped, as a round ends; look again either way.
-                    let _ = wait.await;
+                    if let Ok(ended) = wait.await {
+                        if ended.whole && ended.number > after {
+                            used += 1;
+                        }
+                    }
                 }
                 Step::Run(number) => {
                     drop(merging);
@@ -1685,6 +1700,7 @@ impl CollectLedger {
                     // Counted as it begins, so a job whose round fails still shows its listing.
                     timing.ledger_listed += 1;
                     self.run(curated, number).await?;
+                    used += 1;
                 }
             }
         }
@@ -2498,6 +2514,8 @@ mod collect_ledger_tests {
         on_read: std::sync::Mutex<Option<ledger::Queued>>,
         /// Once set, reads of files whose path holds it fail.
         fail_read: std::sync::Mutex<Option<String>>,
+        /// How many held listings still fail once released.
+        fail_held: std::sync::atomic::AtomicUsize,
     }
 
     impl Gated {
@@ -2509,6 +2527,7 @@ mod collect_ledger_tests {
                 fail: Default::default(),
                 on_read: Default::default(),
                 fail_read: Default::default(),
+                fail_held: Default::default(),
             }
         }
 
@@ -2559,6 +2578,14 @@ mod collect_ledger_tests {
             if let Some((made, release)) = hold {
                 made.notify_one();
                 release.notified().await;
+                let fail = self.fail_held.try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                );
+                if fail.is_ok() {
+                    return Err(StoreError::Credential("listing refused".into()));
+                }
             }
             listed
         }
@@ -2901,6 +2928,129 @@ mod collect_ledger_tests {
         assert_eq!(page.outstanding("c"), Some(&c));
         assert_eq!(timing.ledger_shared, 0);
         assert_eq!(timing.ledger_listed, 2);
+    }
+
+    /// Yields until `ready` holds of the rounds.
+    async fn until(ledgers: &CollectLedger, ready: impl Fn(&Rounds) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready(&ledgers.rounds()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the rounds settled");
+    }
+
+    /// A lookup woken again and again while the round it waits for still lists (here by other
+    /// jobs' rounds that fail) does not count those wakes as listings: it waits for that round
+    /// and answers with a file written before it began.
+    #[tokio::test]
+    async fn wakes_while_a_round_lists_are_not_counted_as_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        let after = ledgers.rounds().begun;
+        let (start_l, (listed, release)) = (tokio::sync::Notify::new(), store.hold());
+        let (mut tm, mut tl) = (CollectTiming::default(), CollectTiming::default());
+        let (_, page, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(
+                ledgers.page_after(&store, "a", after, &mut tm),
+                async {
+                    start_l.notified().await;
+                    ledgers.page_after(&store, "b", after, &mut tl).await
+                },
+                async {
+                    listed.notified().await;
+                    start_l.notify_one();
+                    until(&ledgers, |r| r.waiting.len() == 1).await;
+                    for _ in 0..super::OVERLAP + 5 {
+                        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ledgers
+                            .page(&store, "a", &mut CollectTiming::default())
+                            .await
+                            .unwrap_err();
+                        until(&ledgers, |r| r.running.len() == 1 && r.waiting.len() == 1).await;
+                    }
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .expect("the lookups ended");
+        assert_eq!(page.unwrap().outstanding("b"), Some(&b));
+    }
+
+    /// A lookup that waits on round after round that fails does not count them as listings:
+    /// once they have all failed it lists for itself and answers with a file written before
+    /// it began.
+    #[tokio::test]
+    async fn shared_rounds_that_fail_are_not_counted_as_listings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Gated::new(dir.path());
+        let a = queued("a", t0());
+        write(&store, &a, "first").await;
+        let ledgers = CollectLedger::default();
+        ledgers
+            .page(&store, "a", &mut CollectTiming::default())
+            .await
+            .unwrap();
+        let b = queued("b", a.queued_at + chrono::Duration::seconds(1));
+        write(&store, &b, "second").await;
+        const FAILED: usize = 6;
+        store
+            .fail_held
+            .store(FAILED, std::sync::atomic::Ordering::SeqCst);
+        let after = ledgers.rounds().begun;
+        let starts: Vec<tokio::sync::Notify> =
+            (0..=FAILED).map(|_| tokio::sync::Notify::new()).collect();
+        // Each failing lookup begins when its round is the newest, so it lists for itself.
+        let failing = futures::future::join_all(starts[1..].iter().map(|start| async {
+            start.notified().await;
+            let begun = ledgers.rounds().begun;
+            ledgers
+                .page_after(&store, "a", begun, &mut CollectTiming::default())
+                .await
+        }));
+        let mut timing = CollectTiming::default();
+        let (failed, page, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            futures::join!(
+                failing,
+                async {
+                    starts[0].notified().await;
+                    ledgers.page_after(&store, "b", after, &mut timing).await
+                },
+                async {
+                    let (listed, mut release) = store.hold();
+                    starts[1].notify_one();
+                    listed.notified().await;
+                    starts[0].notify_one();
+                    until(&ledgers, |r| r.waiting.len() == 1).await;
+                    for start in &starts[2..] {
+                        let (listed, next) = store.hold();
+                        start.notify_one();
+                        listed.notified().await;
+                        release.notify_one();
+                        release = next;
+                        // The older round has ended and the lookup waits on the newer one.
+                        until(&ledgers, |r| r.running.len() == 1 && r.waiting.len() == 1).await;
+                    }
+                    release.notify_one();
+                }
+            )
+        })
+        .await
+        .expect("the lookups ended");
+        assert!(failed.iter().all(Result::is_err));
+        assert_eq!(page.unwrap().outstanding("b"), Some(&b));
+        assert!(timing.ledger_listed >= 1, "{timing:?}");
     }
 
     /// A round that fails is not used by anyone: the next lookup runs one of its own.
