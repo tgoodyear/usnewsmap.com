@@ -628,7 +628,13 @@ async fn persisted_results_need_no_slot() {
         let state = second.clone();
         async move { get(&state, GOLD).await.0 }
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait for the search itself: a fixed pause is too short on a busy runner.
+    for _ in 0..200 {
+        if backend.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(second.flights.free_slots(), 0);
     let (status, _, body) = get(&second, silver).await;
     assert_eq!(status, StatusCode::OK, "{body}");
