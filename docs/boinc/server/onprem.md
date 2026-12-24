@@ -497,12 +497,13 @@ legacy score, so every such job fails on them with "job identity mismatch". `Job
 finds these jobs: the id is the exact identity and not the legacy one. A retry prepared now hashes
 the legacy score, so a child of one of these jobs runs anywhere.
 
-The server never submits such a job. `usnm-boinc submit` settles a reserved one that came off
-the work queues as failed with no output files (the server's own `usnm_<id>_no_output_files`
+The server never submits such a job. `usnm-boinc submit` settles a reserved first attempt that
+came off the work queues as failed with no output files (the server's own `usnm_<id>_no_output_files`
 marker in `results/0`), makes no workunit and prints `exact-only <id>`; for a native or targeted
 unit the bridge then skips setting its row's `max_error_results`, as there is no row. One of an
 explicit cohort has no claim to dead-letter, and a failed journal would stop its plan's tick, so
-its submit fails instead and the page must be prepared again. A bundle leaves them out, and a bundled one that fails in its bundle is settled
+its submit fails instead and the page must be prepared again. So does a reserved exact-only
+retry: every child has a ledger row, so the row does not say whether its plan is queue-fed. A bundle leaves them out, and a bundled one that fails in its bundle is settled
 the same way (the marker goes to the hand-off spool) instead of being requeued as a single. The
 controller then collects each as failed and dead-letters its claim, as it does for an errored or
 cancelled workunit. The cloud submit path skips them.

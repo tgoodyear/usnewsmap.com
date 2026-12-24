@@ -3023,6 +3023,16 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         r = run(RETRY_TARGET_HOST="9", STUB_UPDATED="0")
         self.assertEqual(r.returncode, 1)
         self.assertIn("does not have max_error_results 0", r.stderr)
+        # #2600: an exact-only job is settled with no workunit, so there is no row to set.
+        os.remove(self.log + ".sql")
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\nprintf "exact-only %s\\n" "$JOB_ID"\n')
+        r = run(RETRY_TARGET_HOST="9")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"exact-only {'1' * 64}\n")
+        self.assertFalse(os.path.exists(self.log + ".sql"))
+        with open(os.path.join(bindir, "usnm-boinc"), "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LOG"\n')
         for extra in ({"RETRY_TARGET_HOST": "0"}, {"RETRY_TARGET_HOST": "x"},
                       {"RETRY_TARGET_HOST": "9", "LINE_APP_VERSION": "108"},
                       {"RETRY_TARGET_HOST": "9", "NATIVE_TARGET_HOST": "13"}):

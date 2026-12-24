@@ -645,5 +645,28 @@ mod tests {
             crate::bundle::spool::settle_exact_only(&s.project.canonicalize().unwrap(), &r)
                 .is_err()
         );
+        // A retry has a ledger row even in a cohort's plan (#2626 review): it is refused too.
+        let mut r = load(&s.root, &id).unwrap();
+        let row = crate::LedgerRow::from_queued(&r.queued().unwrap());
+        r.ledger = Some(row.clone());
+        r.retry = Some(crate::retry::Retry {
+            previous_job: "d".repeat(64),
+            previous_attempt: 0,
+            previous_workunit: format!("usnm_{}", "d".repeat(64)),
+            previous_ledger: row,
+            terminal: crate::TerminalFailure::from_marker(None),
+            previous_error: "no output files".into(),
+            app_version_num: 106,
+            reviewed_reason: "test".into(),
+            native: None,
+            provenance: None,
+        });
+        // Submit and the bundle failure path ask the same question.
+        assert!(!r.settles_exact_only().unwrap());
+        assert!(
+            crate::bundle::spool::settle_exact_only(&s.project.canonicalize().unwrap(), &r)
+                .is_err()
+        );
+        assert!(!results.join("0").exists());
     }
 }
