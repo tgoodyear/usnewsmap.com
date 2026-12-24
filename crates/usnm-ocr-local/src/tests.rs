@@ -2581,6 +2581,30 @@ async fn every_import_gets_loc_scores_from_curated_text() {
     assert!(rows.iter().all(|r| r.loc.damage_rate.is_some()), "{rows:?}");
 }
 
+/// Two producers can answer a page between two syncs. Both reads are kept, each with LoC's
+/// scores, so the release's choice between them has what it needs.
+#[tokio::test]
+async fn two_reads_of_a_page_in_one_import_are_both_kept_and_scored() {
+    let fx = fixture(true).await;
+    fx.ask(&[queued(&key(3).doc_id(), BATCH, "bulk")]).await;
+    fx.node_writes(&row(3, &GERMAN.repeat(4)), ALTO, &stamp(1))
+        .await;
+    fx.node_writes(&row(3, &damaged()), ALTO, &stamp(2)).await;
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 2, "{:?}", status.last_run);
+    assert!(status.last_run.rejected.is_empty());
+    let c = &fx.stores.curated;
+    let mut rows = Vec::new();
+    for p in c.list(&format!("{ROOT}/pages/{LCCN}")).await.unwrap() {
+        let b = bytes::Bytes::from(c.get(&p).await.unwrap().unwrap());
+        rows.extend(pages::read_scores(b).unwrap());
+    }
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].ours.damage_rate, rows[1].ours.damage_rate);
+    assert!(rows[0].loc.damage_rate.is_some());
+    assert_eq!(rows[0].loc, rows[1].loc);
+}
+
 #[tokio::test]
 async fn an_alto_already_imported_with_other_bytes_stops_the_run() {
     let fx = fixture(false).await;

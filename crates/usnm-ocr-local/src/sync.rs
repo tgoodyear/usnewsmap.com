@@ -1328,8 +1328,9 @@ async fn import(
         }
     }
     for (i, _) in &mut accepted {
-        if let Some(s) = loc_scores.remove(&i.row.key.doc_id()) {
-            i.loc = s;
+        // Not `remove`: a chunk can hold two reads of one page.
+        if let Some(s) = loc_scores.get(&i.row.key.doc_id()) {
+            i.loc = s.clone();
         }
     }
 
