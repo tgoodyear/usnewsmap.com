@@ -336,14 +336,17 @@ pub async fn page_alto(
 /// A stored file parsed, if both routes may serve it: it has at most
 /// [`MAX_WORDS`] words and is a reading of ours of the whole page. A line
 /// job's file is LoC's page with some lines read again (#1621) and doesn't
-/// say which, so it can't be labelled `ours`, as a whole or line by line.
-fn checked(xml: &[u8], doc_id: &str) -> Result<usnm_alto::Page, ApiError> {
+/// say which, so it can't be labelled `ours`, as a whole or line by line. A
+/// reading that keeps LoC's words for whole blocks does say which: the second
+/// value has whether each of the page's blocks does.
+fn checked(xml: &[u8], doc_id: &str) -> Result<(usnm_alto::Page, Vec<bool>), ApiError> {
     // Our stored ALTO is in pixels of the full image already, so its boxes
     // need no conversion (LoC's `inch1200` would).
-    let page = usnm_alto::parse(xml, &ParseOptions::default()).map_err(|e| {
-        tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
-        ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
-    })?;
+    let (page, loc) =
+        usnm_alto::parse_with_loc_blocks(xml, &ParseOptions::default()).map_err(|e| {
+            tracing::error!(%doc_id, error = %e, "stored ALTO doesn't parse");
+            ApiError::Backend("a stored ALTO file doesn't parse".to_owned())
+        })?;
     let page = capped(page)?;
     if usnm_alto::is_line_merge(xml) {
         return Err(ApiError::NotFound(format!(
@@ -351,7 +354,7 @@ fn checked(xml: &[u8], doc_id: &str) -> Result<usnm_alto::Page, ApiError> {
              API doesn't serve yet"
         )));
     }
-    Ok(page)
+    Ok((page, loc))
 }
 
 /// `page`, if it has at most [`MAX_WORDS`] words.
@@ -435,7 +438,8 @@ struct LineOut {
     /// on to the next line (its `HYP`), as printed; absent when it doesn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     hyphen: Option<String>,
-    /// Whose reading the line is.
+    /// Whose reading the line is. A reading of ours can keep LoC's words for
+    /// some blocks, and their lines say `loc`.
     source: &'static str,
 }
 
@@ -519,8 +523,8 @@ pub(crate) async fn plain_text(state: &Arc<AppState>, raw_id: &str) -> Result<Pl
 
 /// The words response's validator: the file's, marked with the response's
 /// format revision, so a change in what the response holds (2: the line-end
-/// `hyphen`) makes a client's copy stale though the file is the same.
-const WORDS_FORMAT: u32 = 2;
+/// `hyphen`; 3: `loc` on the lines a reading of ours keeps from LoC's) makes a client's copy stale though the file is the same.
+const WORDS_FORMAT: u32 = 3;
 
 fn words_etag(file_etag: &str) -> String {
     let inner = file_etag.trim_matches('"');
@@ -612,8 +616,11 @@ fn build(
     source: SourceOut,
     whose: Whose,
 ) -> Result<Vec<u8>, ApiError> {
-    let (page, units) = match whose {
-        Whose::Ours => (checked(xml, &doc_id)?, "image_px"),
+    let (page, loc, units) = match whose {
+        Whose::Ours => {
+            let (page, loc) = checked(xml, &doc_id)?;
+            (page, loc, "image_px")
+        }
         // LoC's is mostly in `inch1200`, and the scan's dpi, which would
         // turn that into pixels, isn't known for every page. The boxes are
         // served in the file's unit and the response says which: the unit
@@ -631,15 +638,18 @@ fn build(
             let Some(units) = loc_units(&unit) else {
                 return Err(unreadable(format!("its unit is `{unit}`")));
             };
-            (capped(page)?, units)
+            let page = capped(page)?;
+            let loc = vec![true; page.blocks.len()];
+            (page, loc, units)
         }
     };
     let frame = (page.width.round() as u32, page.height.round() as u32);
     let lines = page
         .blocks
         .iter()
-        .flat_map(|b| &b.lines)
-        .map(|line| LineOut {
+        .zip(loc)
+        .flat_map(|(b, loc)| b.lines.iter().map(move |line| (line, loc)))
+        .map(|(line, loc)| LineOut {
             rect: layout::rect(&line.rect, frame),
             words: line
                 .words
@@ -653,10 +663,7 @@ fn build(
                 })
                 .collect(),
             hyphen: line.hyphen.clone(),
-            source: match whose {
-                Whose::Ours => "ours",
-                Whose::Loc => "loc",
-            },
+            source: if loc { "loc" } else { "ours" },
         })
         .collect();
     serde_json::to_vec(&WordsResponse {

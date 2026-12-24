@@ -1113,3 +1113,33 @@ source = "https://huggingface.co/xiaomi-research/Xiaomi-OCR-0"
 credit = "mmproj-xiaomi-ocr-0-f16.gguf — Xiaomi (Apache-2.0)"
 note = "The vision projector (F16) converted from the same revision; pinned in boinc/apps/qwen/weights.lock."
 fetched = 2026-11-17
+
+# Claude Haiku block readings (`usnm-claude-haiku`): scans read through Anthropic's service, a block
+# at a time, and imported by `usnm-ingest ocr-readings-import`. There is no container image and no
+# weights file, so nothing in engines.lock.json; the tag's digests are the prompt's sha256. Only the
+# titles whose languages are in ocr/engines/claude-languages.toml are accepted.
+[[engine]]
+id = "claude-haiku-5.5"
+family = "claude-haiku"
+production = false
+license = "none"
+author = "Anthropic"
+source = "https://www.anthropic.com/claude/haiku"
+credit = "Claude Haiku 5.5 — Anthropic (hosted service)"
+note = "A hosted model, used under Anthropic's terms (https://www.anthropic.com/legal/consumer-terms), which assign the output to the user. No software or weights are distributed."
+fetched = 2026-12-24
+
+[[engine.model]]
+name = "claude-haiku-5-5"
+version = "5.5"
+license = "none"
+author = "Anthropic"
+source = "https://www.anthropic.com/claude/haiku"
+credit = "claude-haiku-5-5 — Anthropic (hosted service)"
+note = "A hosted model, used under Anthropic's terms (https://www.anthropic.com/legal/consumer-terms), which assign the output to the user. The output may not be used to train a competing model."
+fetched = 2026-12-24
+
+[[engine.profile]]
+id = "blocks"
+languages = ["ces", "cho", "dan", "eng", "fin", "fra", "ita", "pol", "slk", "slv", "spa"]
+models = ["claude-haiku-5-5"]

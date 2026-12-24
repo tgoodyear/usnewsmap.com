@@ -72,6 +72,7 @@ enum Command {
     OcrAlternateAccounting(ocr::OcrAlternateAccountingArgs),
     OcrSeed(ocr::OcrSeedArgs),
     OcrEnqueue(ocr::OcrEnqueueArgs),
+    OcrReadingsImport(ocr::OcrReadingsImportArgs),
     OcrRequeue(ocr::OcrRequeueArgs),
     OcrWithdraw(ocr::OcrWithdrawArgs),
     CongressGlobe(congress::CongressGlobeArgs),
@@ -172,6 +173,7 @@ impl Command {
             Command::OcrAlternateAccounting { .. } => "ocr-alternate-accounting",
             Command::OcrSeed { .. } => "ocr-seed",
             Command::OcrEnqueue { .. } => "ocr-enqueue",
+            Command::OcrReadingsImport { .. } => "ocr-readings-import",
             Command::OcrRequeue { .. } => "ocr-requeue",
             Command::OcrWithdraw { .. } => "ocr-withdraw",
             Command::CongressGlobe { .. } => "congress-globe",
@@ -222,6 +224,7 @@ fn first_step(command: &Command) -> Option<Step> {
         | Command::OcrAlternateAccounting { .. }
         | Command::OcrSeed { .. }
         | Command::OcrEnqueue { .. }
+        | Command::OcrReadingsImport { .. }
         | Command::OcrRequeue { .. }
         | Command::OcrWithdraw { .. }
         | Command::CongressGlobe { .. }
@@ -329,6 +332,9 @@ async fn command(
         }
         Command::OcrSeed(args) => ocr::ocr_seed_command(cli, state, start, args).await,
         Command::OcrEnqueue(args) => ocr::ocr_enqueue_command(cli, state, args).await,
+        Command::OcrReadingsImport(args) => {
+            ocr::ocr_readings_import_command(cli, state, args).await
+        }
         Command::OcrRequeue(args) => ocr::ocr_requeue_command(cli, state, args).await,
         Command::OcrWithdraw(args) => ocr::ocr_withdraw_command(cli, state, args).await,
         Command::CongressGlobe(args) => {

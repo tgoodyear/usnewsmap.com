@@ -240,6 +240,11 @@ async fn fixture(with_tables: bool) -> Fx {
 }
 
 async fn fixture_with_batch(with_tables: bool, batch: &str) -> Fx {
+    fixture_with(with_tables, batch, &["ger"]).await
+}
+
+/// `languages`: those of the title LCCN.
+async fn fixture_with(with_tables: bool, batch: &str, languages: &[&str]) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let curated = open(dir.path(), "curated");
     let reference = open(dir.path(), "reference");
@@ -312,7 +317,7 @@ async fn fixture_with_batch(with_tables: bool, batch: &str) -> Fx {
         .put_new(
             "v1/titles.json",
             serde_json::to_vec(&serde_json::json!([
-                {"lccn": LCCN, "languages": ["ger"]},
+                {"lccn": LCCN, "languages": languages},
                 {"lccn": JA_LCCN, "languages": ["jpn", "eng"]},
             ]))
             .unwrap(),
@@ -937,6 +942,16 @@ async fn each_reject_goes_to_quarantine_with_its_reason() {
             }),
         ),
         (
+            "engine_tag",
+            Box::new(|r, _, _| {
+                r.ocr_engine = "claude-haiku/5.5 profile=blocks route=readings/1".into()
+            }),
+        ),
+        (
+            "engine_tag",
+            Box::new(|r, _, _| r.ocr_source = crate::readings::SOURCE.into()),
+        ),
+        (
             "reason",
             Box::new(|r, _, q| {
                 r.loc_text = "search".into();
@@ -1021,6 +1036,31 @@ async fn each_reject_goes_to_quarantine_with_its_reason() {
             .unwrap()
             .is_empty());
     }
+}
+
+/// Two issues' parts can share a node and a stamp: a rejected one takes its
+/// own ALTO to quarantine, not the other's.
+#[tokio::test]
+async fn a_reject_leaves_the_alto_of_another_issue_with_its_stamp() {
+    let fx = fixture(false).await;
+    let text = GERMAN.repeat(4);
+    fx.ask(&[queued(&key(3).doc_id(), BATCH, "bulk")]).await;
+    let (good_alto, _) = fx.node_writes(&row(3, &text), ALTO, &stamp(1)).await;
+    // Nobody asked for these pages, of issues before and after the good one.
+    let mut bad = Vec::new();
+    for days in [-1, 1] {
+        let mut r = row(3, &text);
+        r.key = PageKey::new(LCCN, day() + chrono::Duration::days(days), 1, 3).unwrap();
+        let (alto, part) = fx.node_writes(&r, ALTO, &stamp(1)).await;
+        bad.extend([alto, part]);
+    }
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 1, "{:?}", fx.records().await);
+    let mut sources: Vec<String> = fx.records().await.into_iter().map(|r| r.source).collect();
+    sources.sort();
+    bad.sort();
+    assert_eq!(sources, bad);
+    assert!(!sources.contains(&good_alto));
 }
 
 #[tokio::test]
@@ -2539,6 +2579,30 @@ async fn every_import_gets_loc_scores_from_curated_text() {
     }
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.loc.damage_rate.is_some()), "{rows:?}");
+}
+
+/// Two producers can answer a page between two syncs. Both reads are kept, each with LoC's
+/// scores, so the release's choice between them has what it needs.
+#[tokio::test]
+async fn two_reads_of_a_page_in_one_import_are_both_kept_and_scored() {
+    let fx = fixture(true).await;
+    fx.ask(&[queued(&key(3).doc_id(), BATCH, "bulk")]).await;
+    fx.node_writes(&row(3, &GERMAN.repeat(4)), ALTO, &stamp(1))
+        .await;
+    fx.node_writes(&row(3, &damaged()), ALTO, &stamp(2)).await;
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 2, "{:?}", status.last_run);
+    assert!(status.last_run.rejected.is_empty());
+    let c = &fx.stores.curated;
+    let mut rows = Vec::new();
+    for p in c.list(&format!("{ROOT}/pages/{LCCN}")).await.unwrap() {
+        let b = bytes::Bytes::from(c.get(&p).await.unwrap().unwrap());
+        rows.extend(pages::read_scores(b).unwrap());
+    }
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].ours.damage_rate, rows[1].ours.damage_rate);
+    assert!(rows[0].loc.damage_rate.is_some());
+    assert_eq!(rows[0].loc, rows[1].loc);
 }
 
 #[tokio::test]
@@ -5073,4 +5137,331 @@ fn a_marked_manifest_reservation_is_settled_only_by_its_own_message() {
     };
     assert!(!lists(&older).holds(&row));
     assert!(lists(&own).holds(&row));
+}
+
+/// A package of block readings of `seqs` of the fixture's issue, all read in
+/// the same second.
+fn readings_package(seqs: &[u32]) -> String {
+    seqs.iter()
+        .map(|seq| {
+            serde_json::json!({
+                "doc_id": format!("{LCCN}_1890-05-03_ed-1_seq-{seq}"),
+                "batch": BATCH,
+                "batch_version": 1,
+                "language": "fra",
+                "image_url": format!(
+                    "https://tile.loc.gov/image-services/iiif/service:ndnp:xx:batch_{BATCH}_ver01:data:{LCCN}:reel:1890050301:{seq:04}"
+                ),
+                "image_sha256": "a".repeat(64),
+                "width": 5000,
+                "height": 7000,
+                "read_at": "2026-12-23T18:00:00Z",
+                "effort": "low",
+                "prompt_sha256": crate::readings::PROMPT_SHA256,
+                "blocks": [
+                    {"box": [10, 20, 900, 400], "text": "Le conseil a décidé\nque l'école", "source": "haiku"},
+                    {"box": [10, 420, 900, 800], "text": "sera bâtie", "source": "loc"},
+                ],
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect()
+}
+
+async fn import_readings(
+    fx: &Fx,
+    seqs: &[u32],
+    apply: bool,
+) -> anyhow::Result<crate::readings::Report> {
+    import_package(fx, &readings_package(seqs), seqs, apply).await
+}
+
+/// Imports `package` against an archive holding the scans of `archived`.
+async fn import_package(
+    fx: &Fx,
+    package: &str,
+    archived: &[u32],
+    apply: bool,
+) -> anyhow::Result<crate::readings::Report> {
+    let scans = tempfile::tempdir().unwrap();
+    let dir = scans.path().join(BATCH).join(LCCN).join("1890-05-03/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (seq, line) in archived.iter().zip(readings_package(archived).lines()) {
+        let r: serde_json::Value = serde_json::from_str(line).unwrap();
+        let side = serde_json::json!({
+            "doc_id": r["doc_id"], "batch": BATCH, "batch_version": 1,
+            "iiif_base": r["image_url"], "sha256": r["image_sha256"], "format": "jp2",
+        });
+        std::fs::write(dir.join(format!("{seq}.jp2.json")), side.to_string()).unwrap();
+    }
+    crate::readings::import(
+        &fx.state,
+        fx.stores.curated.as_ref(),
+        fx.stores.reference.as_ref(),
+        fx.out.as_ref(),
+        open(fx._dir.path(), "handoff").as_ref(),
+        &crate::readings::parse(package)?,
+        &crate::readings::Options {
+            plan: "readings-test".into(),
+            scans: vec![scans.path().join("absent"), scans.path().into()],
+            apply,
+            now: Utc::now(),
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn block_readings_are_imported_by_the_next_sync() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let dry = import_readings(&fx, &[1, 2], false).await.unwrap();
+    assert_eq!((dry.fresh, dry.written, dry.applied), (2, 0, false));
+    assert!(dry.refused.is_empty(), "{dry:?}");
+    assert!(fx.out_paths().await.is_empty());
+    let ledger = crate::ledger::load(fx.stores.curated.as_ref())
+        .await
+        .unwrap();
+    assert!(ledger.queued.is_empty());
+
+    let first = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((first.fresh, first.written), (2, 2));
+    let paths = fx.out_paths().await;
+    assert_eq!(paths.len(), 4, "{paths:?}");
+    // A repeat before the sync finds its own rows and the same bytes.
+    let again = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((again.fresh, again.waiting, again.written), (0, 2, 2));
+    assert_eq!(fx.out_paths().await, paths);
+
+    let status = fx.sync().await;
+    assert_eq!(status.last_run.imported, 2, "{:?}", fx.records().await);
+    assert!(status.last_run.rejected.is_empty());
+    let done = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((done.imported, done.written), (2, 0));
+    assert!(fx.out_paths().await.is_empty());
+}
+
+#[tokio::test]
+async fn block_readings_answer_waiting_pages_and_leave_settled_ones() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let curated = fx.stores.curated.as_ref();
+    let row = |seq: u32, reason: &str| Queued {
+        doc_id: format!("{LCCN}_1890-05-03_ed-1_seq-{seq}"),
+        batch: BATCH.into(),
+        batch_version: 1,
+        reason: reason.into(),
+        language: "fra".into(),
+        plan: "another-plan".into(),
+        attempt: 1,
+        request_day: None,
+        queued_at: DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
+        retry_message_at: None,
+        retry_run: None,
+        column_cut_reread: None,
+        message_score: None,
+    };
+    let rows = [row(1, "bulk"), row(2, "user"), row(3, "bulk")];
+    ledger::write_queued(curated, &rows, rows[0].queued_at, "earlier")
+        .await
+        .unwrap();
+    // Page 3 waits for a deliberate retry's own result.
+    let mut retry = row(3, "bulk");
+    retry.queued_at += chrono::Duration::days(1);
+    retry.attempt = 2;
+    retry.retry_message_at = Some(retry.queued_at);
+    retry.retry_run = Some("run".into());
+    ledger::write_queued(curated, &[retry.clone()], retry.queued_at, "retry")
+        .await
+        .unwrap();
+
+    let r = import_readings(&fx, &[1, 2, 3], true).await.unwrap();
+    assert_eq!(
+        (r.fresh, r.waiting, r.prior_work, r.written),
+        (0, 2, 1, 2),
+        "{r:?}"
+    );
+    let ledger = ledger::load(curated).await.unwrap();
+    assert_eq!(ledger.queued[&rows[0].doc_id], rows[0]);
+    assert_eq!(
+        fx.sync().await.last_run.imported,
+        2,
+        "{:?}",
+        fx.records().await
+    );
+    let done = import_readings(&fx, &[1, 2], true).await.unwrap();
+    assert_eq!((done.imported, done.written), (2, 0));
+}
+
+/// The ledger has a page outstanding for as long as a trust scope holds its result.
+#[tokio::test]
+async fn block_readings_leave_pages_the_controller_holds() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let handoff = open(fx._dir.path(), "handoff");
+    let list = |name: &str| format!("{}{name}.0000.json", crate::held_pages::HELD_PAGES_PREFIX);
+    let body = serde_json::json!({
+        "schema_version": 1,
+        "pages": {format!("{LCCN}_1890-05-03_ed-1_seq-1"): ["a".repeat(64)]},
+    });
+    handoff
+        .put_new(
+            &list("plan"),
+            body.to_string().into_bytes(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    for apply in [false, true] {
+        let r = import_readings(&fx, &[1, 2], apply).await.unwrap();
+        assert_eq!((r.fresh, r.prior_work), (1, 1), "{r:?}");
+        assert_eq!(r.written, usize::from(apply));
+    }
+    handoff
+        .put_new(&list("broken"), b"not json".to_vec(), "application/json")
+        .await
+        .unwrap();
+    assert!(import_readings(&fx, &[3], true).await.is_err());
+    assert_eq!(fx.out_paths().await.len(), 2);
+}
+
+#[tokio::test]
+async fn block_readings_are_refused_for_a_title_in_an_unchecked_language() {
+    let german = fixture(false).await;
+    let refused = import_readings(&german, &[1], true).await.unwrap();
+    assert_eq!(
+        refused.refused.get("engine_language"),
+        Some(&1),
+        "{refused:?}"
+    );
+    assert_eq!(refused.written, 0);
+    assert!(german.out_paths().await.is_empty());
+}
+
+#[tokio::test]
+async fn block_readings_are_refused_for_a_page_the_batch_lacks() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    for apply in [false, true] {
+        let r = import_readings(&fx, &[1, 99], apply).await.unwrap();
+        assert_eq!(r.refused.get("not_in_batch"), Some(&1), "{r:?}");
+        assert_eq!((r.fresh, r.written), (1, usize::from(apply)));
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert_eq!(ledger.queued.len(), 1);
+}
+
+/// A reel frame isn't a page number: only the archive's sidecar ties a scan to
+/// its page.
+#[tokio::test]
+async fn block_readings_are_refused_for_another_pages_scan() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let one = readings_package(&[1]);
+    for (package, archived, code) in [
+        (one.replace(":0001", ":0002"), vec![1, 2], "other_scan"),
+        (
+            one.replace(&"a".repeat(64), &"b".repeat(64)),
+            vec![1],
+            "other_scan",
+        ),
+        (one.clone(), vec![2], "no_scan"),
+    ] {
+        assert!(package != one || code == "no_scan");
+        let r = import_package(&fx, &package, &archived, true)
+            .await
+            .unwrap();
+        assert_eq!(r.refused.get(code), Some(&1), "{r:?}");
+        assert_eq!((r.fresh, r.written), (0, 0));
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.queued.is_empty());
+    assert!(fx.out_paths().await.is_empty());
+}
+
+/// A conflict in `ocr-out` is found before any page is reserved, and by a dry
+/// run too.
+#[tokio::test]
+async fn block_readings_reserve_nothing_when_an_output_conflicts() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let other = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&other, &[2], true).await.unwrap();
+    for path in other.out_paths().await {
+        fx.out.put(&path, b"other".to_vec(), "x").await.unwrap();
+    }
+    for apply in [false, true] {
+        let e = import_readings(&fx, &[1, 2], apply).await.unwrap_err();
+        assert!(e.to_string().contains("other bytes"), "{e:#}");
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.queued.is_empty());
+    assert_eq!(fx.out_paths().await.len(), 2);
+}
+
+/// Each cohort is reserved and written under the `ocr-sync` lock, which is
+/// free again afterwards, also when the import fails.
+#[tokio::test]
+async fn block_readings_leave_the_lock_free() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    fx.state
+        .lock(crate::LOCK, "after", chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+    fx.state.unlock(crate::LOCK, "after").await.unwrap();
+    let part = fx.out.list("pages").await.unwrap().remove(0);
+    fx.out.put(&part, b"other".to_vec(), "x").await.unwrap();
+    import_readings(&fx, &[1], true).await.unwrap_err();
+    fx.state
+        .lock(crate::LOCK, "after", chrono::Duration::minutes(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn block_readings_name_the_scans_jp2_in_the_alto() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    let path = fx.out.list("alto").await.unwrap().remove(0);
+    let alto = String::from_utf8(fx.out.get(&path).await.unwrap().unwrap()).unwrap();
+    let jp2 = format!(
+        "https://tile.loc.gov/storage-services/service/ndnp/xx/batch_{BATCH}_ver01/data/{LCCN}/reel/1890050301/0001.jp2"
+    );
+    assert!(alto.contains(&jp2), "{alto}");
+}
+
+#[tokio::test]
+async fn block_readings_never_replace_other_bytes() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&fx, &[1], true).await.unwrap();
+    let part = fx.out.list("pages").await.unwrap().remove(0);
+    fx.out.put(&part, b"other".to_vec(), "x").await.unwrap();
+    let e = import_readings(&fx, &[1], true).await.unwrap_err();
+    assert!(e.to_string().contains("other bytes"), "{e:#}");
+}
+
+#[test]
+fn a_bad_readings_package_is_refused_without_quoting_it() {
+    let good = readings_package(&[1]);
+    assert_eq!(crate::readings::parse(&good).unwrap().len(), 1);
+    for (from, to) in [
+        ("[10,20,900,400]", "[10,20,9000,400]"),
+        ("[10,20,900,400]", "[900,20,10,400]"),
+        ("\"low\"", "\"high\""),
+        (crate::readings::PROMPT_SHA256, &*"b".repeat(64)),
+        ("\"haiku\"", "\"loc\""),
+        ("\"width\"", "\"wide\""),
+        // Another scan's URL: its batch, version, title, issue or host.
+        (&*format!("batch_{BATCH}_ver01"), "batch_nbu_other_ver01"),
+        ("_ver01", "_ver02"),
+        (&*format!(":{LCCN}:"), ":sn99999999:"),
+        ("1890050301", "1890050302"),
+        ("1890050301", "1890050401"),
+        ("https://tile.loc.gov/", "https://evil.example/"),
+        ("reel:", "reel:x:"),
+        ("reel:", "../:"),
+    ] {
+        let bad = good.replace(from, to);
+        assert_ne!(bad, good, "{from}");
+        let e = format!("{:#}", crate::readings::parse(&bad).unwrap_err());
+        assert!(e.contains("line 1") && !e.contains("conseil"), "{e}");
+    }
+    assert!(crate::readings::parse(&(good.clone() + &good)).is_err());
+    assert!(crate::readings::parse("").is_err());
 }

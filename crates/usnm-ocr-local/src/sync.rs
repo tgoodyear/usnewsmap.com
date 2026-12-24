@@ -411,6 +411,10 @@ async fn consumed_before(
     Ok(out)
 }
 
+/// ALTO paths by issue, node and stamp, so a rejected part's ALTO goes with
+/// it. Two issues' parts can share a node and a stamp.
+type AltoByRun = HashMap<(String, String, String), String>;
+
 /// LoC's scores for pages, from Step 6's tables for the published version,
 /// or from the curated text for batches the tables lack.
 struct LocScores {
@@ -496,6 +500,32 @@ impl LocScores {
             })
             .collect())
     }
+}
+
+/// Which of `pages` (doc ids by batch) the published version `version` holds,
+/// each in the batch named.
+pub(super) async fn pages_in_batches(
+    curated: &dyn ObjectStore,
+    version: &str,
+    batches: &[RunBatch],
+    titles: &HashMap<String, Vec<String>>,
+    pages: &HashMap<String, HashSet<String>>,
+) -> anyhow::Result<HashSet<String>> {
+    let mut loc = LocScores::new(curated, version).await?;
+    let mut found = HashSet::new();
+    for batch in batches {
+        let Some(wanted) = pages.get(&batch.batch) else {
+            continue;
+        };
+        let scores = loc.get(curated, batch, titles, wanted).await?;
+        found.extend(
+            scores
+                .into_iter()
+                .filter(|(_, s)| s.decision.is_some())
+                .map(|(doc_id, _)| doc_id),
+        );
+    }
+    Ok(found)
 }
 
 /// Score the wanted pages' LoC text from a batch's curated parts.
@@ -799,14 +829,17 @@ async fn run_locked(
         .filter(|r| !gone.contains(&r.path))
         .map(|r| (r.path.clone(), r))
         .collect();
-    // An ALTO's node and stamp, so a rejected part's ALTO goes with it.
-    let alto_by_run: HashMap<(String, String), String> = alto_by_path
+    let alto_by_run: AltoByRun = alto_by_path
         .keys()
         .filter_map(|p| {
             let name = p.strip_prefix("alto/")?.strip_suffix(".xml")?;
             let mut it = name.rsplitn(3, '.');
-            let (stamp, node) = (it.next()?, it.next()?);
-            Some(((node.to_owned(), stamp.to_owned()), p.clone()))
+            let (stamp, node, doc_id) = (it.next()?, it.next()?, it.next()?);
+            let (issue, _) = doc_id.rsplit_once("_seq-")?;
+            Some((
+                (issue.to_owned(), node.to_owned(), stamp.to_owned()),
+                p.clone(),
+            ))
         })
         .collect();
 
@@ -1104,7 +1137,7 @@ async fn import(
     loc: &mut LocScores,
     chunk: &[&ObjectInfo],
     alto_by_path: &HashMap<String, ObjectInfo>,
-    alto_by_run: &HashMap<(String, String), String>,
+    alto_by_run: &AltoByRun,
     runs_by_path: &HashMap<String, ObjectInfo>,
     counts: &mut Counts,
     taken: &mut HashSet<String>,
@@ -1295,8 +1328,9 @@ async fn import(
         }
     }
     for (i, _) in &mut accepted {
-        if let Some(s) = loc_scores.remove(&i.row.key.doc_id()) {
-            i.loc = s;
+        // Not `remove`: a chunk can hold two reads of one page.
+        if let Some(s) = loc_scores.get(&i.row.key.doc_id()) {
+            i.loc = s.clone();
         }
     }
 
@@ -1487,7 +1521,7 @@ async fn check_one(
     ctx: &CheckContext,
     part: &ObjectInfo,
     alto_by_path: &HashMap<String, ObjectInfo>,
-    alto_by_run: &HashMap<(String, String), String>,
+    alto_by_run: &AltoByRun,
     runs_by_path: &HashMap<String, ObjectInfo>,
 ) -> anyhow::Result<Checked> {
     // 1: name and size, before anything is read.
@@ -1511,7 +1545,7 @@ async fn check_one(
             })
         };
     let partner = alto_by_run
-        .get(&(name.node.clone(), name.stamp.clone()))
+        .get(&(name.issue(), name.node.clone(), name.stamp.clone()))
         .and_then(|p| alto_by_path.get(p))
         .map(|a| (a.clone(), None));
     if part.size > checks::MAX_PART_BYTES {
