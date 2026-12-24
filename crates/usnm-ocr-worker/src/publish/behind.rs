@@ -20,7 +20,7 @@ use anyhow::bail;
 use serde::Serialize;
 use usnm_ocr_contract::fetched::Fetched;
 
-use super::{keep_on_disk, read_index, read_scans_db};
+use super::{keep_on_disk, read_held, read_index};
 
 /// How many of the pages behind the report names.
 const EXAMPLES: usize = 5;
@@ -85,10 +85,11 @@ async fn on_disk(scan_server: &str, root: &Path) -> anyhow::Result<HashSet<Fetch
 }
 
 /// Compares the index at `scan_server`, less the scans no longer under `root`,
-/// with the inventory at `location`. Only reads.
+/// with the inventory at `location`. An inventory that holds nothing is behind
+/// by every page. Only reads.
 pub async fn check(scan_server: &str, root: &Path, location: &str) -> anyhow::Result<Behind> {
     let on_disk = on_disk(scan_server, root).await?;
-    let (held, ..) = read_scans_db(location).await?;
+    let (held, ..) = read_held(location).await?;
     Ok(compare(&on_disk, &held))
 }
 

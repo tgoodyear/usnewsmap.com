@@ -240,10 +240,20 @@ const HELD_IN_POOL: &str = "SELECT batch, doc_id FROM usnm_fetch.scans \
      AND sha256 IS NOT NULL \
      AND (relpath LIKE 'keep/%' OR relpath LIKE 'buffer/%')";
 
-/// The held scans in the inventory at `location`, read in one read-only
-/// transaction. Fails on any database error and when no scan is held, so a
-/// wrong or empty database never publishes an empty list.
+/// The held scans in the inventory at `location`. Fails on any database error
+/// and when no scan is held, so a wrong or empty database never publishes an
+/// empty list.
 pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, u64, u64)> {
+    let (pages, rows, skipped) = read_held(location).await?;
+    if pages.is_empty() {
+        bail!("the scan inventory has no held scan it can list ({rows} rows read)");
+    }
+    Ok((pages, rows, skipped))
+}
+
+/// The held scans in the inventory at `location`, read in one read-only
+/// transaction. There may be none.
+async fn read_held(location: &str) -> anyhow::Result<(HashSet<Fetched>, u64, u64)> {
     let (mut config, tls, what) = usnm_store::pgmq::connection_options(location)?;
     config
         .application_name("usnm-publish-fetched")
@@ -301,11 +311,7 @@ pub async fn read_scans_db(location: &str) -> anyhow::Result<(HashSet<Fetched>, 
     .with_context(|| format!("reading the held scans from the scan inventory ({what})"));
     drop(client);
     conn.abort();
-    let (pages, rows, skipped) = read?;
-    if pages.is_empty() {
-        bail!("the scan inventory ({what}) has no held scan it can list ({rows} rows read)");
-    }
-    Ok((pages, rows, skipped))
+    read
 }
 
 /// How many threads list the issue directories.
