@@ -288,7 +288,9 @@ why.
 The first rows come from an inventory of the stores. `scan_backfill.py` reads a
 list of `doc_id`, batch and path plus each file's sidecar, picks one scan per
 page (the scan pool's `keep/`, then its `buffer/`, then the other stores) and
-writes the rest as `duplicate` copies. It changes nothing on disk.
+writes the rest as `duplicate` copies. A hard link to the page's scan, which
+prefetch leaves in `buffer/` when it promotes a scan, is the same file and not a
+copy: it is counted as `hard_link` and left out. The script changes nothing on disk.
 
 ```sh
 scan_backfill.py --list local-scans.tsv --out /tmp/backfill
