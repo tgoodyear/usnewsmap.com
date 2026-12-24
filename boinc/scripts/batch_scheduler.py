@@ -1415,6 +1415,8 @@ class Transport:
         self.timings = timings or Timings()
         # The last claim step's summary: whether it stopped at its receive budget.
         self.last_claim_summary = None
+        # Whether the last claim() stopped at an ocr-sync lock that stayed held (#2640).
+        self.sync_lock_busy = False
         self._journal_snapshot = None
         self._journal_records = None
 
@@ -2402,6 +2404,7 @@ class Transport:
         stopping early once a step takes fewer than it asked for (the queues ran dry). A later
         step's failure keeps the claims the earlier ones made (ClaimFailed carries them all)."""
         claims = []
+        self.sync_lock_busy = False
         started = time.monotonic()
         while len(claims) < count:
             want = min(WIDE_STEP_IDS, count - len(claims))
@@ -2418,6 +2421,9 @@ class Transport:
                     raise ClaimFailed(message, claims) from error
                 raise
             claims += got
+            if (self.last_claim_summary or {}).get("sync_lock_busy") is True:
+                self.sync_lock_busy = True
+                break
             if time.monotonic() - started > CLAIM_SECONDS:
                 # Out of time: keep what was taken and start no new step.
                 break
@@ -6943,6 +6949,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                         "the admission inventory shows it done, allocation goes on")},
                          sort_keys=True), file=sys.stderr, flush=True)
     allocating = admitted and not deferred
+    sync_lock_busy = False
     if feed and admitted:
         # Every tick, so the list stays current when this one claims nothing (#1754).
         feed.settled_messages = settled_messages(records, claimed_messages(state.get("claims"), sibling_claims))
@@ -6953,11 +6960,12 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 feed.settled_messages = settled_messages(
                     records, claimed_messages(state.get("claims"), sibling_claims))
                 feed.fill(min(refill, free, journal_room()), selected, owned, now)
+                sync_lock_busy = getattr(transport, "sync_lock_busy", False)
                 # The fresh claims are allocated now: one another plan's journal is for is passed
                 # over and reported, even when nothing else is exported (#1685).
                 owned = own(records)
             fresh = [page for page in config["pages"] if page["page"] not in selected][
-                :min(refill, free, journal_room())]
+                :min(refill, free, journal_room())] if not sync_lock_busy else []
             for page in fresh:
                 selected[page["page"]] = now
             persist()
@@ -6982,8 +6990,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                   (page["page"] not in owned or retried(page) or
                    (owned[page["page"]]["stage"] == "prepared"
                     and not owned[page["page"]].get("retry")))]
-        if journal_capped:
-            # No new journals at the soft cap: claimed pages wait for the next tick under it.
+        if journal_capped or sync_lock_busy:
+            # No new journals at the soft cap: claimed pages wait for the next tick under it. Nor
+            # when the claim just found ocr-sync holding its lock (#2640): an export waits up to 15
+            # minutes for the same lock, with the hand-off lock held.
             export = []
         if export:
             # Never past the high mark (#2131): an exported page adds at most one journal (a

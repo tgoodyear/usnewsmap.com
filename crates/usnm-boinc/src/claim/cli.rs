@@ -10,9 +10,10 @@ use usnm_state::{
 
 /// How long `claim pull` waits for the `ocr-sync` lock. The controller's claim step holds the
 /// shared hand-off lock meanwhile, and another plan's step that needs that lock alone gives up
-/// after 100 s by default, so this stays well under it. A pull that gives up took nothing, and
-/// the next tick claims again.
-const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// after 100 s by default. The claim itself then takes about a minute (64 s at the 90th
+/// percentile, docs/boinc/server/host-locking-design.md), so the wait leaves room for it. A pull
+/// that gives up took nothing, and the next tick claims again.
+const PULL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The summary `claim pull` writes for the controller.
 fn pull_summary(
@@ -847,8 +848,8 @@ mod tests {
         assert_eq!(body["budget_spent"], false);
         assert_eq!(body["received"], 0);
         assert_eq!(body["claims"], serde_json::json!([]));
-        // The message is still there for the next pull.
-        assert_eq!(queue.approximate_count("ocr-bulk").await.unwrap(), 1);
+        // The message is still there, and not hidden, for the next pull.
+        assert_eq!(queue.peek("ocr-bulk", 32).await.unwrap(), ["a message"]);
     }
 
     #[test]

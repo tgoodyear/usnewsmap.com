@@ -16,7 +16,7 @@ snapshot objects are read.
 Export stages all selected jobs locally before reserving the cohort under one
 renewable `ocr-sync` lock. If another owner holds the lock (the hourly
 `ocr-sync` pickup usually holds it for a few minutes), export tries again every
-10 seconds for up to 15 minutes before it fails. A claim tries for one minute and
+10 seconds for up to 15 minutes before it fails. A claim tries for 30 seconds and
 then takes nothing, without failing the tick. Export reads the published metadata and native ledger
 once, validates the whole cohort, and writes one create-only queued part for
 fresh reservations. If any row conflicts, no new reservations are written. It
