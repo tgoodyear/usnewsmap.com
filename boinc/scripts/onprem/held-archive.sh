@@ -100,6 +100,13 @@
 # archive's unit being active. Pair it with a small --pages, so a batch is short (a batch of
 # 1,000 pages was 35 minutes on native-feed-4, 15 Nov 2026).
 #
+# With or without --gap-mins, the archive lock is held, and other plans' ticks skip, only while a
+# batch is dispatched or bridged and for the moment it takes to wait out ticks already running.
+# Two waits let it go with the gap file written: the wait for this plan's own tick to end before
+# each pause, and the closing dry run, which only reads (#2012). On 24 Dec 2026 the native-feed
+# plans skipped much of each run of the main plan's archive while that wait and the dry run held
+# the lock, and the native app had no unsent work for hours.
+#
 # --max-pause-mins N (#2156; default 0, off; needs --gap-mins) bounds how long the controller stays
 # paused for one batch. The gap ticks the controller only between batches, and a batch runs in the
 # full pause: a 1,000-page batch is 30-40 minutes, so on 26 Nov 2026 the main plan (whose timer
@@ -133,10 +140,10 @@
 #
 # --tick-lock (or USNM_HELD_ARCHIVE_TICK_LOCK) names a flock file that every plan's tick runs
 # under (controller/controller-tick.sh; usnm-boinc-held-archive.service sets it). Once the
-# controller tick it waited for has ended, the run takes that lock and holds it until it exits,
-# so another plan's tick that was already queued on the lock can't take the controller's lease
-# mid-run (the scan-fetch container, 11 Nov 2026: "the controller lease is leased" at dispatch). Without it,
-# nothing changes.
+# controller tick it waited for has ended, the run takes that lock and holds it until its last
+# batch is bridged (the closing dry run lets it go), so another plan's tick that was already
+# queued on the lock can't take the controller's lease mid-run (the scan-fetch container, 11 Nov
+# 2026: "the controller lease is leased" at dispatch). Without it, nothing changes.
 #
 # Other plans' state directories are passed to the dispatch step as --check-state-dir, so a page
 # another plan has claimed or selected is never archived (#1713). Without --check-state-dir, every
@@ -468,20 +475,32 @@ on_stop() {
 }
 trap resume EXIT
 trap on_stop TERM INT
-# Stops the timer, waits for a running tick and takes the tick lock (when there is one). Held
-# until the batch is done: resume() starts the controller again while it is still held, and that
-# tick waits on the lock for the moment this run ends. flock runs as a waited-for child so a
-# stop during the wait reaches on_stop at once (bash defers traps until a foreground command
-# ends); the lock belongs to fd 8's open file, so it stays held after the child exits.
+# Stops the timer, waits for a running tick, then takes the archive lock and the tick lock (when
+# there is one). Held until the batch is done; the closing dry run lets both go, and resume()
+# starts the controller again after it. flock runs as a
+# waited-for child so a stop during the wait reaches on_stop at once (bash defers traps until a
+# foreground command ends); the lock belongs to fd 8's open file, so it stays held after the
+# child exits.
+#
+# While this plan's own tick ends, which can take many minutes (a slow collect), nothing of the
+# other plans is paused yet, so the archive lock is let go and the gap file says so: their ticks
+# run (controller-tick.sh's skip_reason). They skip from the moment the lock is taken back, before
+# the tick lock is waited for, so a batch still starts with no tick of any plan running (#2012).
+# Without this, every plan other than main skipped for the whole wait, at each pause of each of
+# the archive units, which all share the archive lock.
 pause_controller() {
   systemctl stop "$UNIT.timer"
   local allowed
   allowed=$(wait_secs)
   deadline=$((SECONDS + allowed))
+  : > "$GAP_FILE"
+  flock -u 9
   until state=$(systemctl is-active "$UNIT.service" || true); [ "$state" = inactive ] || [ "$state" = failed ]; do
     [ $SECONDS -lt $deadline ] || die "a controller tick is still running after $allowed seconds"
     sleep $((deadline - SECONDS < 5 ? deadline - SECONDS : 5))
   done
+  flock -w 60 9 || die "the archive lock is held by another process after the plan's tick"
+  rm -f "$GAP_FILE"
   if [ -n "$TICK_LOCK" ]; then
     exec 8> "$TICK_LOCK"
     flock -w $((deadline > SECONDS ? deadline - SECONDS : 0)) 8 &
@@ -539,8 +558,7 @@ tick_before_batch() {
   flock -u 9
   if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
   pre_batch_tick
-  flock -w 60 9 || die "the archive lock is held by another process after the tick"
-  rm -f "$GAP_FILE"
+  # pause_controller takes the archive lock back and clears the gap file.
   pause_controller
 }
 gap() {
@@ -584,8 +602,7 @@ gap() {
     host_lock_wait "$(wait_secs)"
     if over_budget; then BUDGET_ENDED=true; return 0; fi
   fi
-  flock -w 60 9 || die "the archive lock is held by another process after the gap"
-  rm -f "$GAP_FILE"
+  # pause_controller takes the archive lock back and clears the gap file.
   pause_controller
 }
 
@@ -760,7 +777,13 @@ if $BUDGET_ENDED; then
   exit 0
 fi
 # The counts after: a dry run for the journals and what is left, and the state file.
-# In the background as well, so a stop doesn't wait for it.
+# In the background as well, so a stop doesn't wait for it. It only reads, like the --skip-if-idle
+# dry run, which runs with nothing paused: the archive lock and the tick lock are let go first, so
+# the other plans tick while it reads (it can take minutes). This plan's timer stays stopped until
+# the run ends, and the run lock stays held, so no other archive starts.
+: > "$GAP_FILE"
+flock -u 9
+if [ -n "$TICK_LOCK" ]; then flock -u 8; exec 8>&-; fi
 python3 "$TOOL" dispatch --include-held --min-age-hours "$MIN_AGE" --pages "$PAGES" \
   --config "$CONFIG" --state-dir "$STATE_DIR" --archive-dir "$ARCHIVE" --controller-unit "$UNIT" \
   ${CHECKS[@]+"${CHECKS[@]}"} > "$out" &
