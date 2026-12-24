@@ -440,6 +440,42 @@ BEGIN
   RAISE EXCEPTION 'scan %: already held at %/%', the_doc, r.store, r.relpath;
 END $$;
 
+-- Record that a page's scan is now at another path of its store: a scan promoted from the
+-- buffer to the kept set is one file with two names, and the buffer's may be removed. Only a
+-- scan held at the old path moves, and only to a file of its size and SHA-256, so a late call
+-- can't undo a newer path or point the page at other bytes. Returns whether the page is held
+-- at the new path. The old name of a hard link is no copy, but where the promotion had to copy
+-- the bytes, the caller gives the size of the file still there (`old_copy_size`, else null)
+-- and it is recorded as a `duplicate`, with no SHA-256: nobody has read it again.
+CREATE OR REPLACE FUNCTION usnm_fetch.move_scan(the_doc text, the_store text, from_relpath text,
+    to_relpath text, the_size bigint, the_sha256 text, old_copy_size bigint, who text) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  PERFORM FROM usnm_fetch.scans
+  WHERE doc_id = the_doc AND state = 'held' AND store = the_store AND relpath = from_relpath
+    AND size = the_size AND coalesce(sha256, the_sha256) = the_sha256
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN EXISTS (SELECT FROM usnm_fetch.scans
+      WHERE doc_id = the_doc AND state = 'held' AND store = the_store AND relpath = to_relpath
+        AND size = the_size AND sha256 = the_sha256);
+  END IF;
+  -- An inventory may have found the new file first and recorded it as a duplicate of the old
+  -- one. It is the scan now, so that row is closed. Any other claim on the path refuses the move.
+  UPDATE usnm_fetch.scan_copies SET removed_at = now()
+  WHERE doc_id = the_doc AND store = the_store AND relpath = to_relpath AND removed_at IS NULL
+    AND purpose = 'duplicate' AND size = the_size AND coalesce(sha256, the_sha256) = the_sha256;
+  -- A scan recorded with no SHA-256 takes the one its file now has.
+  UPDATE usnm_fetch.scans SET relpath = to_relpath, sha256 = the_sha256, updated_at = now()
+  WHERE doc_id = the_doc;
+  IF old_copy_size IS NOT NULL THEN
+    INSERT INTO usnm_fetch.scan_copies (doc_id, store, relpath, size, purpose, recorded_by)
+    VALUES (the_doc, the_store, from_relpath, old_copy_size, 'duplicate', who);
+  END IF;
+  RETURN true;
+END $$;
+
 -- Let a lost page be asked for again: its scan is gone. Only an operator does this; the
 -- grant is kept with who gave it and why, and is spent by the next request for the page,
 -- which starts a new run of attempts. A scan recorded under it closes it.
@@ -511,10 +547,12 @@ GRANT SELECT ON usnm_fetch.scans TO fetch_publisher;
 REVOKE ALL ON FUNCTION usnm_fetch.begin_request(text, text, text, text, interval, integer),
     usnm_fetch.finish_request(text, uuid, boolean, text),
     usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text),
+    usnm_fetch.move_scan(text, text, text, text, bigint, text, bigint, text),
     usnm_fetch.allow_refetch(text, text, text), usnm_fetch.one_role_per_file() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION usnm_fetch.begin_request(text, text, text, text, interval, integer),
     usnm_fetch.finish_request(text, uuid, boolean, text),
-    usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text)
+    usnm_fetch.record_scan(text, text, text, text, bigint, text, text, text, timestamptz, text),
+    usnm_fetch.move_scan(text, text, text, text, bigint, text, bigint, text)
     TO fetch_service;
 
 COMMIT;

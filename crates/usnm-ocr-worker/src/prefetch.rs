@@ -1108,6 +1108,7 @@ impl Run {
                         );
                         return Ok(Outcome::Done);
                     }
+                    self.record_found(&row, to).await?;
                 }
                 c.already_there.fetch_add(1, Ordering::SeqCst);
                 match set {
