@@ -5140,14 +5140,36 @@ async fn import_readings(
     seqs: &[u32],
     apply: bool,
 ) -> anyhow::Result<crate::readings::Report> {
+    import_package(fx, &readings_package(seqs), seqs, apply).await
+}
+
+/// Imports `package` against an archive holding the scans of `archived`.
+async fn import_package(
+    fx: &Fx,
+    package: &str,
+    archived: &[u32],
+    apply: bool,
+) -> anyhow::Result<crate::readings::Report> {
+    let scans = tempfile::tempdir().unwrap();
+    let dir = scans.path().join(BATCH).join(LCCN).join("1890-05-03/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (seq, line) in archived.iter().zip(readings_package(archived).lines()) {
+        let r: serde_json::Value = serde_json::from_str(line).unwrap();
+        let side = serde_json::json!({
+            "doc_id": r["doc_id"], "batch": BATCH, "batch_version": 1,
+            "iiif_base": r["image_url"], "sha256": r["image_sha256"], "format": "jp2",
+        });
+        std::fs::write(dir.join(format!("{seq}.jp2.json")), side.to_string()).unwrap();
+    }
     crate::readings::import(
         &fx.state,
         fx.stores.curated.as_ref(),
         fx.stores.reference.as_ref(),
         fx.out.as_ref(),
-        &crate::readings::parse(&readings_package(seqs))?,
+        &crate::readings::parse(package)?,
         &crate::readings::Options {
             plan: "readings-test".into(),
+            scans: vec![scans.path().join("absent"), scans.path().into()],
             apply,
         },
         Utc::now(),
@@ -5258,6 +5280,52 @@ async fn block_readings_are_refused_for_a_page_the_batch_lacks() {
     }
     let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
     assert_eq!(ledger.queued.len(), 1);
+}
+
+/// A reel frame isn't a page number: only the archive's sidecar ties a scan to
+/// its page.
+#[tokio::test]
+async fn block_readings_are_refused_for_another_pages_scan() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let one = readings_package(&[1]);
+    for (package, archived, code) in [
+        (one.replace(":0001", ":0002"), vec![1, 2], "other_scan"),
+        (
+            one.replace(&"a".repeat(64), &"b".repeat(64)),
+            vec![1],
+            "other_scan",
+        ),
+        (one.clone(), vec![2], "no_scan"),
+    ] {
+        assert!(package != one || code == "no_scan");
+        let r = import_package(&fx, &package, &archived, true)
+            .await
+            .unwrap();
+        assert_eq!(r.refused.get(code), Some(&1), "{r:?}");
+        assert_eq!((r.fresh, r.written), (0, 0));
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.queued.is_empty());
+    assert!(fx.out_paths().await.is_empty());
+}
+
+/// A conflict in `ocr-out` is found before any page is reserved, and by a dry
+/// run too.
+#[tokio::test]
+async fn block_readings_reserve_nothing_when_an_output_conflicts() {
+    let fx = fixture_with(false, BATCH, &["fre"]).await;
+    let other = fixture_with(false, BATCH, &["fre"]).await;
+    import_readings(&other, &[2], true).await.unwrap();
+    for path in other.out_paths().await {
+        fx.out.put(&path, b"other".to_vec(), "x").await.unwrap();
+    }
+    for apply in [false, true] {
+        let e = import_readings(&fx, &[1, 2], apply).await.unwrap_err();
+        assert!(e.to_string().contains("other bytes"), "{e:#}");
+    }
+    let ledger = ledger::load(fx.stores.curated.as_ref()).await.unwrap();
+    assert!(ledger.queued.is_empty());
+    assert_eq!(fx.out_paths().await.len(), 2);
 }
 
 /// Each cohort is reserved and written under the `ocr-sync` lock, which is

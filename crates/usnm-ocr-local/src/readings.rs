@@ -20,6 +20,7 @@
 //! anything that differs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context as _};
 use chrono::{DateTime, Utc};
@@ -88,6 +89,9 @@ pub struct Reading {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub plan: String,
+    /// The scan archive's sets (its `keep` and `buffer` directories), or copies
+    /// of their sidecars.
+    pub scans: Vec<PathBuf>,
     /// Write. Without it the run only checks and counts.
     pub apply: bool,
 }
@@ -105,7 +109,7 @@ pub struct Report {
     /// Pages left out: their OCR is settled, or they wait for a deliberate
     /// retry or a column-cut re-read.
     pub prior_work: usize,
-    /// Pages that fail `ocr-sync`'s own checks, by reason code.
+    /// Pages that fail a check here or one of `ocr-sync`'s, by reason code.
     pub refused: BTreeMap<String, usize>,
     /// Pages whose ALTO and part are in `ocr-out` after this run.
     pub written: usize,
@@ -136,8 +140,12 @@ fn validate(r: &Reading) -> anyhow::Result<()> {
         "language is not an ISO 639-3 code"
     );
     ensure!(
+        usnm_store::is_safe_segment(&r.batch),
+        "batch is not a plain name"
+    );
+    ensure!(
         is_own_scan(r, &key),
-        "image_url is not a scan of the page in its batch"
+        "image_url is not a scan of the page's issue in its batch"
     );
     ensure!(
         r.image_sha256.len() == 64
@@ -180,7 +188,8 @@ pub fn is_part(path: &str) -> bool {
     checks::parse_part_name(path).is_some_and(|name| name.node == NODE)
 }
 
-/// Whether `r.image_url` is the IIIF base of a scan of its own page: its path is
+/// Whether `r.image_url` is the IIIF base of a scan of its page's issue
+/// ([`scan_fault`] checks the page): its path is
 /// `ndnp:<awardee>:batch_<batch>_ver<NN>:data:<lccn>:<reel>:<YYYYMMDDEE>:<NNNN>`.
 fn is_own_scan(r: &Reading, key: &PageKey) -> bool {
     let Some(path) = r.image_url.strip_prefix(IIIF_ROOT) else {
@@ -203,6 +212,48 @@ fn is_own_scan(r: &Reading, key: &PageKey) -> bool {
         && plain(reel)
         && issue == format!("{}{:02}", key.date.format("%Y%m%d"), key.edition)
         && plain(file)
+}
+
+/// What a scan's sidecar says of it. The fetcher wrote it, and took the page's
+/// frame from the issue's METS.
+#[derive(Deserialize)]
+struct Sidecar {
+    doc_id: String,
+    batch: String,
+    batch_version: u16,
+    iiif_base: String,
+    sha256: String,
+}
+
+/// Why `r` can't be tied to its page's archived scan. A reel frame isn't a page
+/// number, so the package alone can't show that the scan is of this page.
+fn scan_fault(r: &Reading, scans: &[PathBuf]) -> anyhow::Result<Option<&'static str>> {
+    let key = PageKey::from_doc_id(&r.doc_id)?;
+    let file = Path::new(&r.batch)
+        .join(&key.lccn)
+        .join(key.date.to_string())
+        .join(key.edition.to_string())
+        .join(format!("{}.jp2.json", key.seq));
+    let mut fault = "no_scan";
+    for set in scans {
+        let bytes = match std::fs::read(set.join(&file)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("{}: scan sidecar", r.doc_id)),
+        };
+        let side: Sidecar = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{}: scan sidecar", r.doc_id))?;
+        if side.doc_id == r.doc_id
+            && side.batch == r.batch
+            && side.batch_version == r.batch_version
+            && side.iiif_base == r.image_url
+            && side.sha256 == r.image_sha256
+        {
+            return Ok(None);
+        }
+        fault = "other_scan";
+    }
+    Ok(Some(fault))
 }
 
 /// The JP2 the page was read from, which the ALTO names; the row keeps the
@@ -399,6 +450,15 @@ fn check(out: &Output, row: &Queued, snapshot: &Snapshot) -> Result<(), String> 
     Ok(())
 }
 
+/// Fails if `path` holds other bytes.
+async fn free_or_same(store: &dyn ObjectStore, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    ensure!(
+        store.get(path).await?.is_none_or(|b| b == bytes),
+        "{path} is in ocr-out with other bytes"
+    );
+    Ok(())
+}
+
 async fn put_same(
     store: &dyn ObjectStore,
     path: &str,
@@ -435,6 +495,7 @@ fn classify(
     ledger: &Ledger,
     snapshot: &Snapshot,
     in_batch: &HashSet<String>,
+    scan_faults: &HashMap<String, &'static str>,
     fresh: impl FnOnce() -> Queued,
 ) -> anyhow::Result<Verdict> {
     let held = ledger.queued.get(&r.doc_id);
@@ -463,6 +524,9 @@ fn classify(
     }
     if !in_batch.contains(&r.doc_id) {
         return Ok(Verdict::Refused("not_in_batch".into()));
+    }
+    if let Some(fault) = scan_faults.get(&r.doc_id) {
+        return Ok(Verdict::Refused((*fault).into()));
     }
     Ok(match check(&output, &row, snapshot) {
         Err(code) => Verdict::Refused(code),
@@ -501,6 +565,12 @@ pub async fn import(
             .insert(r.doc_id.clone());
     }
     let in_batch = snapshot.pages_in_batches(curated, &by_batch).await?;
+    let mut scan_faults = HashMap::new();
+    for r in readings {
+        if let Some(fault) = scan_fault(r, &opts.scans)? {
+            scan_faults.insert(r.doc_id.clone(), fault);
+        }
+    }
     // Read before the first lock, so that a refresh under it is short.
     let mut ledger = Tracked::default();
     ledger.refresh(curated).await?;
@@ -517,12 +587,14 @@ pub async fn import(
         out,
         snapshot: &snapshot,
         in_batch: &in_batch,
+        scan_faults: &scan_faults,
         plan: &opts.plan,
         queued_at,
     };
     for cohort in readings.chunks(MAX_COHORT_PAGES) {
         if !opts.apply {
-            run.classify(cohort, &ledger.ledger, &mut report)?;
+            let (_, outputs) = run.classify(cohort, &ledger.ledger, &mut report)?;
+            run.free_or_same(&outputs, None).await?;
             continue;
         }
         let held = Held::take(state).await?;
@@ -545,6 +617,7 @@ struct Run<'a> {
     out: &'a dyn ObjectStore,
     snapshot: &'a Snapshot,
     in_batch: &'a HashSet<String>,
+    scan_faults: &'a HashMap<String, &'static str>,
     plan: &'a str,
     queued_at: DateTime<Utc>,
 }
@@ -575,7 +648,14 @@ impl Run<'_> {
                 column_cut_reread: None,
                 message_score: None,
             };
-            match classify(r, ledger, self.snapshot, self.in_batch, fresh)? {
+            match classify(
+                r,
+                ledger,
+                self.snapshot,
+                self.in_batch,
+                self.scan_faults,
+                fresh,
+            )? {
                 Verdict::Imported => report.imported += 1,
                 Verdict::PriorWork => report.prior_work += 1,
                 Verdict::Refused(code) => {
@@ -596,6 +676,18 @@ impl Run<'_> {
         Ok((rows, outputs))
     }
 
+    /// Fails if `ocr-out` holds other bytes at any of the outputs' paths.
+    async fn free_or_same(&self, outputs: &[Output], held: Option<&Held>) -> anyhow::Result<()> {
+        for o in outputs {
+            if let Some(held) = held {
+                held.check()?;
+            }
+            free_or_same(self.out, &o.alto_path, &o.alto).await?;
+            free_or_same(self.out, &o.part_path, &o.part).await?;
+        }
+        Ok(())
+    }
+
     /// Reserves and writes a cohort under `held`; `ledger` was read under it.
     async fn cohort(
         &self,
@@ -605,6 +697,9 @@ impl Run<'_> {
         report: &mut Report,
     ) -> anyhow::Result<()> {
         let (rows, outputs) = self.classify(cohort, ledger, report)?;
+        // Before the rows are reserved: a conflict would leave the rest of them
+        // waiting for a result nobody writes.
+        self.free_or_same(&outputs, Some(held)).await?;
         if !rows.is_empty() {
             let run = crate::run_id(Utc::now());
             held.reserve(self.curated, self.snapshot, ledger, &rows, &run)
@@ -614,6 +709,9 @@ impl Run<'_> {
             held.check()?;
             // The ALTO first: a part without one is refused.
             put_same(self.out, &o.alto_path, &o.alto, "application/xml").await?;
+            // Without the lock an `ocr-sync` may have taken an earlier run's
+            // pair, and this part would come back without its ALTO.
+            held.check()?;
             put_same(
                 self.out,
                 &o.part_path,

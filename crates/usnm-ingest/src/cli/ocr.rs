@@ -369,6 +369,11 @@ pub(crate) struct OcrReadingsImportArgs {
     /// The package: JSONL, one page per line.
     #[arg(long)]
     package: std::path::PathBuf,
+    /// A set of the scan archive (`<archive>/keep`), or a copy of its
+    /// `.jp2.json` sidecars; repeat it for more. A page is refused unless a
+    /// sidecar there names the scan the page was read from.
+    #[arg(long, required = true)]
+    scans: Vec<std::path::PathBuf>,
     #[arg(long, env = "USNM_OCR_OUT_URL")]
     out_url: String,
     /// The plan name recorded in the ledger. Repeat it to resume a run.
@@ -927,6 +932,7 @@ pub(crate) async fn ocr_readings_import_command(
 ) -> anyhow::Result<Option<Published>> {
     let OcrReadingsImportArgs {
         package,
+        scans,
         out_url,
         plan,
         apply,
@@ -940,6 +946,7 @@ pub(crate) async fn ocr_readings_import_command(
         &usnm_ocr_local::readings::parse(&text)?,
         &usnm_ocr_local::readings::Options {
             plan: plan.clone(),
+            scans: scans.clone(),
             apply: *apply,
         },
         chrono::Utc::now(),
