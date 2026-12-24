@@ -97,7 +97,7 @@ pub struct Request<'a> {
     /// a directory holding `jobs/<id>/record.json`, `dispatch/jobs/<id>/record.json`,
     /// `<id>/record.json` or `record.json` itself.
     pub journal_dir: Option<&'a Path>,
-    /// The nonce `wu-terminal` was given.
+    /// The nonce `wu-terminal` was given; empty for an exact-identity retry, which reads none.
     pub nonce: &'a str,
     pub image: &'a str,
     pub app_version_num: u32,
@@ -256,6 +256,16 @@ fn child_timeout(
         (Reason::PlatformReroute, _) => anyhow::bail!(
             "a platform re-route is a native retry (usnm-boinc retry --parent-platform), not a container page's"
         ),
+        (Reason::ExactIdentity, Some(_)) => anyhow::bail!(
+            "an exact-identity retry keeps the parent's settings; --timeout-secs is for slow-class"
+        ),
+        (Reason::ExactIdentity, None) => {
+            ensure!(
+                parent.exact_only()?,
+                "an exact-identity retry (#2600) is for a job whose id hashes the exact score and not the legacy one"
+            );
+            Ok(None)
+        }
         (Reason::SegfaultOnce, None) => {
             ensure!(
                 parent.attempt == 0,
@@ -283,14 +293,25 @@ fn check_request(request: &Request<'_>) -> anyhow::Result<()> {
         (1..=i32::MAX as u32).contains(&request.app_version_num),
         "--app-version-num is the released usnm_ocr version"
     );
-    ensure!(
-        request.nonce.len() == 32
-            && request
-                .nonce
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "--nonce is the 32 hex the wu-terminal step was given"
-    );
+    if request.reason == Reason::ExactIdentity {
+        ensure!(
+            request.nonce.is_empty(),
+            "an exact-identity retry reads no wu-terminal proof; --nonce is for the other reasons"
+        );
+        ensure!(
+            request.target_hosts.is_empty(),
+            "an exact-identity retry keeps the parent's placement; --target-host is for the other reasons"
+        );
+    } else {
+        ensure!(
+            request.nonce.len() == 32
+                && request
+                    .nonce
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "--nonce is the 32 hex the wu-terminal step was given"
+        );
+    }
     ensure!(
         request.target_hosts.windows(2).all(|w| w[0] < w[1])
             && request.target_hosts.iter().all(|h| *h > 0)
@@ -328,6 +349,37 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     if let Some(bytes) = stores.handoff.get(&index).await? {
         let saved: Index = serde_json::from_slice(&bytes)?;
         ensure!(boinc::is_sha256(&saved.child), "the retry index is damaged");
+        if request.reason == Reason::ExactIdentity {
+            // A repeat still proves itself (#2600): the parent is exact-only and its child was
+            // made by an exact-identity retry, not one for another reason.
+            let (record_bytes, _) = parent_files(request, stores.handoff).await?;
+            let parent: Record = serde_json::from_slice(&record_bytes)?;
+            ensure!(
+                parent.job.id == id && parent.job.exact_only()?,
+                "{id} is not exact-only: an exact-identity retry is for a job whose id hashes the exact score and not the legacy one"
+            );
+            let child = stores
+                .handoff
+                .get(&format!("dispatch/jobs/{}/record.json", saved.child))
+                .await?
+                .with_context(|| {
+                    format!(
+                        "{id} was retried, but its child {} has no journal in the hand-off",
+                        saved.child
+                    )
+                })?;
+            let child: Record = serde_json::from_slice(&child)?;
+            let reason = child
+                .retry
+                .as_ref()
+                .and_then(|r| r.provenance.as_ref())
+                .map(|p| (p.retry_of.as_str(), p.reason));
+            ensure!(
+                reason == Some((id, Reason::ExactIdentity)),
+                "{id} was retried for another reason (child {}); an exact-identity retry does not take it over",
+                saved.child
+            );
+        }
         return Ok(Outcome::Prepared {
             child: saved.child,
             exported: false,
@@ -399,7 +451,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         spooled.outputs.join(", ")
     );
     ensure!(
-        !spooled.no_output_files,
+        !spooled.no_output_files || request.reason == Reason::ExactIdentity,
         "the parent's marker is no-output-files; use usnm-boinc retry --expected-no-output-files"
     );
     // A column-cut re-read (#2122) is queued for a page imported before: only an import of
@@ -421,49 +473,21 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
     };
     ensure!(!alto, "{doc_id} has a published ALTO: it has a result");
 
-    // Terminal proof: the BOINC database's error mask and no canonical result. When the
-    // assimilator's marker is in the hand-off it must say the same; otherwise the marker is the
-    // mask the database gave, which is what the assimilator would have written.
-    let proof_bytes = stores.handoff.get(WU_PROOF_PATH).await?.with_context(|| {
-        format!("no {WU_PROOF_PATH} in the hand-off: run the wu-terminal bridge step first")
-    })?;
-    ensure!(
-        proof_bytes.len() <= boinc::MAX_JSON,
-        "the proof is too large"
-    );
-    let proof: WuProof = serde_json::from_slice(&proof_bytes)?;
     let workunit = parent.job.workunit();
-    let mask = proof.terminal_mask(request.nonce, &workunit, Utc::now())?;
-    let marker = match &spooled.error_marker {
-        Some(real) => {
-            ensure!(
-                TerminalFailure::from_marker(Some(real)).error_mask == Some(mask),
-                "the assimilator's marker and the BOINC database disagree on the error mask ({mask:#x})"
-            );
-            real.clone()
-        }
-        None => format!("{mask:#x}\n").into_bytes(),
-    };
-    let terminal = TerminalFailure::from_marker(Some(&marker));
-    ensure!(
-        terminal.retryable(),
-        "unknown or zero error mask is not retryable"
-    );
-    let reason_text = crate::terminal_reason(Some(&marker), parent.job.engine.timeout_secs);
-    if parent.terminal.is_none() {
-        // A journal that predates terminal fields: the database's proof stands in for them, in
-        // scratch only. The archive is never written.
-        parent.terminal = Some(terminal.clone());
-        parent.error = Some(reason_text);
-        parent.stage = Stage::Failed;
-        save(&root, &parent)?;
+    let expected = if request.reason == Reason::ExactIdentity {
+        exact_identity_terminal(&parent, &spooled, &spool_dir, &workunit)?
     } else {
-        ensure!(
-            parent.stage == Stage::Failed,
-            "a submitted journal with terminal fields is inconsistent; reconcile it"
-        );
-    }
-    atomic(&spool_dir.join(format!("{workunit}_error")), &marker)?;
+        proof_terminal(
+            request,
+            stores,
+            &root,
+            &mut parent,
+            &spooled,
+            &spool_dir,
+            &workunit,
+        )
+        .await?
+    };
 
     if !request.target_hosts.is_empty() {
         let trust = stores
@@ -558,7 +582,7 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
             root: &root,
             spool: &spool_dir,
             previous_job: id,
-            expected: ExpectedTerminal::Mask(mask),
+            expected,
             app_version_num: request.app_version_num,
             image: request.image,
             reviewed_reason: request.reviewed_reason,
@@ -599,6 +623,112 @@ pub async fn run(request: &Request<'_>, stores: &Stores<'_>) -> anyhow::Result<O
         )
         .await?;
     Ok(Outcome::Prepared { child, exported })
+}
+
+/// The terminal proof of a slow-class or segfault-once parent: the BOINC database's error mask
+/// and no canonical result. When the assimilator's marker is in the hand-off it must say the
+/// same; otherwise the marker is the mask the database gave, which is what the assimilator would
+/// have written. The marker goes into the scratch spool `retry::prepare` reads.
+async fn proof_terminal(
+    request: &Request<'_>,
+    stores: &Stores<'_>,
+    root: &Path,
+    parent: &mut Record,
+    spooled: &Spool,
+    spool_dir: &Path,
+    workunit: &str,
+) -> anyhow::Result<ExpectedTerminal> {
+    let proof_bytes = stores.handoff.get(WU_PROOF_PATH).await?.with_context(|| {
+        format!("no {WU_PROOF_PATH} in the hand-off: run the wu-terminal bridge step first")
+    })?;
+    ensure!(
+        proof_bytes.len() <= boinc::MAX_JSON,
+        "the proof is too large"
+    );
+    let proof: WuProof = serde_json::from_slice(&proof_bytes)?;
+    let mask = proof.terminal_mask(request.nonce, workunit, Utc::now())?;
+    let marker = match &spooled.error_marker {
+        Some(real) => {
+            ensure!(
+                TerminalFailure::from_marker(Some(real)).error_mask == Some(mask),
+                "the assimilator's marker and the BOINC database disagree on the error mask ({mask:#x})"
+            );
+            real.clone()
+        }
+        None => format!("{mask:#x}\n").into_bytes(),
+    };
+    let terminal = TerminalFailure::from_marker(Some(&marker));
+    ensure!(
+        terminal.retryable(),
+        "unknown or zero error mask is not retryable"
+    );
+    let reason_text = crate::terminal_reason(Some(&marker), parent.job.engine.timeout_secs);
+    if parent.terminal.is_none() {
+        // A journal that predates terminal fields: the database's proof stands in for them, in
+        // scratch only. The archive is never written.
+        parent.terminal = Some(terminal.clone());
+        parent.error = Some(reason_text);
+        parent.stage = Stage::Failed;
+        save(root, parent)?;
+    } else {
+        ensure!(
+            parent.stage == Stage::Failed,
+            "a submitted journal with terminal fields is inconsistent; reconcile it"
+        );
+    }
+    atomic(&spool_dir.join(format!("{workunit}_error")), &marker)?;
+    Ok(ExpectedTerminal::Mask(mask))
+}
+
+/// The terminal proof of an exact-identity parent (#2600): its own journal, failed with the
+/// terminal fields its collected marker gives, and that marker still in the hand-off spool. No
+/// database proof is read: the parent's workunit is settled, by the assimilator for one that was
+/// submitted and by the server's own marker for one that never was. A journal without terminal
+/// fields, or a marker that is gone, is refused; nothing is rebuilt for it.
+fn exact_identity_terminal(
+    parent: &Record,
+    spooled: &Spool,
+    spool_dir: &Path,
+    workunit: &str,
+) -> anyhow::Result<ExpectedTerminal> {
+    ensure!(
+        spooled.error_marker.is_some() != spooled.no_output_files,
+        "the parent's hand-off spool holds no terminal marker (or two); collect it first"
+    );
+    let terminal = TerminalFailure::from_marker(spooled.error_marker.as_deref());
+    ensure!(
+        parent.stage == Stage::Failed
+            && parent.terminal.as_ref() == Some(&terminal)
+            // The reason collect wrote for that marker, as `retry::prepare` checks, so a dry run
+            // refuses what the real run would.
+            && parent.error.as_deref()
+                == Some(
+                    crate::terminal_reason(
+                        spooled.error_marker.as_deref(),
+                        parent.job.engine.timeout_secs,
+                    )
+                    .as_str(),
+                ),
+        "the parent's journal is not failed with the terminal its marker gives; collect it first"
+    );
+    ensure!(
+        terminal.retryable(),
+        "unknown or zero error mask is not retryable"
+    );
+    match &spooled.error_marker {
+        Some(real) => {
+            atomic(&spool_dir.join(format!("{workunit}_error")), real)?;
+            Ok(ExpectedTerminal::Mask(
+                terminal
+                    .error_mask
+                    .context("the marker has no error mask")?,
+            ))
+        }
+        None => {
+            atomic(&spool_dir.join(format!("{workunit}_no_output_files")), b"")?;
+            Ok(ExpectedTerminal::NoOutputFiles)
+        }
+    }
 }
 
 /// What an interrupted retry needs to be made again as it was: the time its child was made at,
@@ -842,9 +972,9 @@ pub struct ControllerRetryArgs {
     /// has none.
     #[arg(long)]
     journal_dir: Option<PathBuf>,
-    /// The nonce the `wu-terminal` step ran with (32 hex).
+    /// The nonce the `wu-terminal` step ran with (32 hex); not for exact-identity.
     #[arg(long)]
-    nonce: String,
+    nonce: Option<String>,
     /// The released worker's image digest, sha256:<64 hex>: the child's `engine.image`.
     #[arg(long)]
     image: String,
@@ -852,10 +982,11 @@ pub struct ControllerRetryArgs {
     #[arg(long)]
     app_version_num: u32,
     /// The child's page deadline, 1 to 3600: required for slow-class, longer than the parent's;
-    /// not allowed for segfault-once.
+    /// not allowed for segfault-once or exact-identity.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(crate::claim::MAX_TIMEOUT_SECS)))]
     timeout_secs: Option<u32>,
-    /// `slow-class` or `segfault-once`: noted in the journal and the published ALTO.
+    /// `slow-class`, `segfault-once` or `exact-identity` (#2600): noted in the journal and the
+    /// published ALTO.
     #[arg(long)]
     reason: Reason,
     #[arg(long)]
@@ -902,7 +1033,7 @@ pub async fn controller_retry(args: ControllerRetryArgs) -> anyhow::Result<()> {
         &Request {
             parent: &args.job,
             journal_dir: args.journal_dir.as_deref(),
-            nonce: &args.nonce,
+            nonce: args.nonce.as_deref().unwrap_or(""),
             image: &args.image,
             app_version_num: args.app_version_num,
             timeout_secs: args.timeout_secs,

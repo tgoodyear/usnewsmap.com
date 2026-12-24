@@ -359,6 +359,9 @@ fn skip_reason(record: &Record) -> Option<&'static str> {
         Some("bundled or unbundled")
     } else if record.job.lines.is_some() {
         Some("a line job")
+    } else if !matches!(record.job.exact_only(), Ok(false)) {
+        // Its id hashes the exact score (#2600): a worker built before #2574 refuses it.
+        Some("exact-only (#2600)")
     } else if record.held.is_some() {
         // A held result is settled without a stage change (trust/gate.rs).
         Some("its result is held")
@@ -1400,6 +1403,13 @@ mod tests {
             lines: vec![],
         });
         assert_eq!(skip_reason(&r), Some("a line job"));
+        // An exact-only id (#2600) is refused by the workers, so it is never sent.
+        let mut r = record(page, 1, |_| {});
+        r.job.message.score = Some(0.235_294_117_647_058_82);
+        r.job.id = r.job.exact_identity().unwrap();
+        assert_eq!(skip_reason(&r), Some("exact-only (#2600)"));
+        r.job.id = r.job.identity().unwrap();
+        assert_eq!(skip_reason(&r), None);
         let mut r = record(page, 1, |_| {});
         r.retry = Some(crate::retry::Retry {
             previous_job: "a".repeat(64),

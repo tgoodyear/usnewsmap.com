@@ -148,7 +148,9 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         if record.job.lines.is_some() {
             lines.insert(id.clone());
         }
-        if record.unbundled.is_some() || record.job.lines.is_some() {
+        // An exact-only page (#2600) fails in any bundle a worker built before #2574 reads,
+        // and its single-page submit settles it without a workunit: it goes alone.
+        if record.unbundled.is_some() || record.job.lines.is_some() || record.job.exact_only()? {
             alone.push(id.clone());
         } else {
             together.push((id.clone(), record.job.scan.bytes));
@@ -400,7 +402,7 @@ fn named(error: anyhow::Error, at: usize, units: &[Vec<String>]) -> anyhow::Erro
 }
 
 /// Creates one bundle of reserved pages `ids`, for a caller that holds the root's lock.
-async fn submit_bundle_locked(
+pub(super) async fn submit_bundle_locked(
     root: &Path,
     project: &Path,
     ids: &[String],
@@ -532,15 +534,42 @@ pub(crate) mod tests {
                 &project.join("bin/dir_hier_path"),
                 "#!/bin/sh\nprintf 'download/%s\\n' \"$1\"\n",
             );
-            let mut ids = vec![];
-            for n in ns {
-                let job = job(*n);
+            let server = Self {
+                _dir: dir,
+                root,
+                project,
+            };
+            let ids = ns.iter().map(|n| server.plain(*n)).collect();
+            server.tool(false);
+            (server, ids)
+        }
+        /// Reserves page `n` as an exact-only job (#2600): an exporter between #2574 and #2601
+        /// gave its id from the exact score, which workers built before #2574 read another way.
+        pub(crate) fn exact(&self, n: u8) -> String {
+            let mut job = job(n);
+            job.message.score = Some(0.235_294_117_647_058_82);
+            job.id = job.exact_identity().unwrap();
+            assert!(job.exact_only().unwrap());
+            let id = self.put(n, job);
+            // Off the work queues, as every exact-only job the server settles is.
+            let mut r = load(&self.root, &id).unwrap();
+            r.ledger = Some(crate::LedgerRow::from_queued(&r.queued().unwrap()));
+            save(&self.root, &r).unwrap();
+            id
+        }
+        /// Reserves page `n` as an ordinary job.
+        pub(crate) fn plain(&self, n: u8) -> String {
+            self.put(n, job(n))
+        }
+        fn put(&self, n: u8, job: usnm_ocr_contract::boinc::Job) -> String {
+            let root = &self.root;
+            {
                 let d = root.join("jobs").join(&job.id);
-                atomic(&d.join("page"), &scan(*n)).unwrap();
+                atomic(&d.join("page"), &scan(n)).unwrap();
                 atomic(&d.join("request.json"), &serde_json::to_vec(&job).unwrap()).unwrap();
-                ids.push(job.id.clone());
+                let id = job.id.clone();
                 save(
-                    &root,
+                    root,
                     &Record {
                         terminal: None,
                         retry: None,
@@ -560,14 +589,8 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
+                id
             }
-            let server = Self {
-                _dir: dir,
-                root,
-                project,
-            };
-            server.tool(false);
-            (server, ids)
         }
         pub(crate) fn tool(&self, fail: bool) {
             executable(

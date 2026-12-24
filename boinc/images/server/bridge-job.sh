@@ -941,8 +941,13 @@ submit_ocr_job() {
   # the workunit for good. Stock create_work refuses --max_error_results 0, so usnm-boinc creates
   # them with 1 and this sets the row to 0 (#1919); the unit is still unsent or just sent, so no
   # result has failed yet.
+  # An exact-only job (#2600) gets no workunit: submit settles it and prints `exact-only <id>`,
+  # and there is no row to edit.
   if [ -n "${NATIVE_TARGET_HOST:-}${RETRY_TARGET_HOST:-}" ]; then
-    usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --job "$JOB_ID" ${native_args[@]+"${native_args[@]}"} || return $?
+    local submitted
+    submitted=$(usnm-boinc submit --root "$HANDOFF_DIR" --project "$PROJ" --job "$JOB_ID" ${native_args[@]+"${native_args[@]}"}) || return $?
+    [ -z "$submitted" ] || printf '%s\n' "$submitted"
+    [ "$submitted" = "exact-only $JOB_ID" ] && return 0
     set_fail_for_good "usnm_$JOB_ID"
     return $?
   fi

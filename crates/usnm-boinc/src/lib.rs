@@ -555,6 +555,15 @@ impl LedgerRow {
     }
 }
 impl Record {
+    /// Whether this is an exact-only job (#2600) that the server settles as failed for an
+    /// exact-identity retry instead of submitting: a first attempt that came off the work
+    /// queues, so its plan can dead-letter it. Not one of an explicit cohort, as a failed record
+    /// would stop its plan's tick, and not a retry: every child has a ledger row, even one of a
+    /// cohort, so its ledger says nothing about its plan. Their submit fails instead.
+    pub fn settles_exact_only(&self) -> anyhow::Result<bool> {
+        Ok(self.retry.is_none() && self.ledger.is_some() && self.job.exact_only()?)
+    }
+
     pub fn queued(&self) -> anyhow::Result<Queued> {
         let key = self.job.message.key()?;
         if let Some(row) = &self.ledger {

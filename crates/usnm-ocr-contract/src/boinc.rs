@@ -253,6 +253,13 @@ impl Job {
     pub fn exact_identity(&self) -> anyhow::Result<String> {
         self.identity_with(self.message.score)
     }
+    /// Whether the job's id is [`Self::exact_identity`] and not [`Self::identity`] (#2600):
+    /// a workunit of it fails on every worker built before #2574, which hashes the score the
+    /// old way and finds the id wrong. A first attempt or a retry prepared between #2574 and
+    /// #2601 can be such a job, as both hash the score.
+    pub fn exact_only(&self) -> anyhow::Result<bool> {
+        Ok(self.id == self.exact_identity()? && self.id != self.identity()?)
+    }
     fn identity_with(&self, score: Option<f64>) -> anyhow::Result<String> {
         let legacy = (
             self.v,
@@ -1075,10 +1082,15 @@ mod column_cut_tests {
         let mut read = job.clone();
         read.message.score = Some(0.235_294_117_647_058_8);
         assert_eq!(read.exact_identity().unwrap(), new);
-        for id in [new, exact] {
+        for (id, only) in [(new, false), (exact, true)] {
             job.id = id;
             job.validate().unwrap();
+            assert_eq!(job.exact_only().unwrap(), only);
         }
+        // A score that reads the same both ways has one id, which is not exact-only.
+        let same: Job = serde_json::from_str(LEGACY.trim_end()).unwrap();
+        assert_eq!(same.identity().unwrap(), same.exact_identity().unwrap());
+        assert!(!same.exact_only().unwrap());
     }
 
     #[test]

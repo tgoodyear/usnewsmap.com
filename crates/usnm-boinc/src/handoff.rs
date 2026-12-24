@@ -431,6 +431,23 @@ pub async fn put_spool(
                     n += 1;
                 }
             }
+            // An exact-only page (#2600) would fail alone as it did in the bundle: it is
+            // settled as failed with no output files, for an exact-identity retry, instead.
+            PageOutput::Failed(why) if load(root, id)?.settles_exact_only()? => {
+                let note = format!(
+                    "{}failed in its bundle: {}\n",
+                    crate::bundle::spool::EXACT_ONLY_NOTE,
+                    why.chars().take(2000).collect::<String>()
+                );
+                store
+                    .put(
+                        &format!("spool/{id}/usnm_{id}_no_output_files"),
+                        note.into_bytes(),
+                        "application/octet-stream",
+                    )
+                    .await?;
+                n += 1;
+            }
             PageOutput::Failed(why) => {
                 let bundle = crate::bundle::spool::requeue(root, id, &why)?;
                 let note = format!("{bundle}\n{why}\n");
