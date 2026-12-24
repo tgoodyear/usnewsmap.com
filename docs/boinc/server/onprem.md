@@ -746,14 +746,16 @@ and each loaded the whole ledger and opened its stores to look up one page; the 
 loads the ledger once. Before each job reads its page, the process lists the ledger again and
 reads only the files written since, so a page that was dead-lettered and queued again while
 the group ran is refused as it would be by a process of its own.
-Jobs collected at once share that listing: a job that needs a listing while one that began
-after it needed one is running waits for that one and shares it, and a job that finds none
-starts its own, even while older listings run, so listings still overlap. A job collected alone, or with
+Jobs collected at once share that listing. Up to two listings run at once, so two jobs list
+side by side as before. A job waits for a listing only if that listing began after the job
+needed one, and then uses it instead of listing itself. When two listings are already running
+and neither began late enough, the job waits for one to end; the first job to look again
+starts the next listing, and the others waiting use it. A job collected alone, or with
 `COLLECT_PARALLEL=1`, lists for itself as before, so the saving grows with `COLLECT_PARALLEL`.
 Each job still has its own dispatch root and its own status, so one failed job does not stop the
 rest. Every collect logs a `boinc_collect_timing` line: the seconds its ledger load, its two
-puts and the whole job took, and how many ledger listings the job made itself
-(`ledger_listed`) and shared with another job (`ledger_shared`).
+puts and the whole job took, how many ledger listings the job started (`ledger_listed`), and
+whether its page came from a listing another job started (`ledger_shared`, 0 or 1).
 
 `COLLECT_GROUP_JOBS=<1 to 100>` is how many jobs are in a group, and so how many jobs' files
 are on disk at once: a group is copied down, collected and written back, and its files are
