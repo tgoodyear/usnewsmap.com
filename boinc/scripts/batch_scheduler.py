@@ -145,9 +145,12 @@ class FailureReceiptError(RuntimeError):
 def raise_transport_errors(errors):
     receipt_errors = [error for error in errors if isinstance(error, FailureReceiptError)]
     if receipt_errors:
-        raise FailureReceiptError("; ".join(dict.fromkeys(
+        combined = FailureReceiptError("; ".join(dict.fromkeys(
             str(error) for error in [errors[0], *receipt_errors]
         )))
+        if hasattr(errors[0], "tried"):  # a budgeted collect's (Transport.collect_budgeted)
+            combined.tried = errors[0].tried
+        raise combined
     errors[0].errors = list(errors)
     raise errors[0]
 
@@ -1089,6 +1092,9 @@ EXPORT_TOGETHER_BATCHES = 250
 # Every bridge and hand-off step takes at most STEP_IDS pages, jobs or doc ids per execution.
 # A tick may handle up to MAX_TICK_PAGES; the transport splits each list into steps of STEP_IDS.
 STEP_IDS = 100
+# --collect-budget-secs: the longest budget, and the flags its group-by-group collect needs.
+MAX_COLLECT_BUDGET_SECS = 7200
+COLLECT_BUDGET_NEEDS = "--collect-budget-secs needs --batch-spool-out and --batch-collect"
 # A queue-fed plan's `retire_settled` (stale-claim design, 13 Dec 2026): `off` (the default)
 # leaves settled claims as they were; `dry-run` runs the retire-settled step without its
 # confirmation, which only reports; `confirm` writes the receipts and takes the newer messages.
@@ -2730,14 +2736,18 @@ class Transport:
                       HANDOFF_URL=self.handoff_url)
 
     @timed("collect")
-    def collect_batch(self, pairs):
-        """Collect these (job, spool) pairs. With both flags off, exactly the per-job flow
+    def collect_batch(self, pairs, budget_seconds=None):
+        """Collect these (job, spool) pairs. `budget_seconds` (both flags on) is collect_budgeted's
+        time limit; it returns the pairs tried, all of them otherwise. With both flags off, exactly the per-job flow
         (spool-out then collect, job by job, stopping at the first failure). Batched, a failed
         spool-out doesn't stop collection: every job is still collected (one whose spool-out
         failed then fails in its own collect), and the first failure is raised only after all
         of them were tried, so one held page never keeps the others unpublished."""
         if not pairs:
-            return
+            return pairs
+        if budget_seconds is not None:
+            require(self.batch_spool_out and self.batch_collect, COLLECT_BUDGET_NEEDS)
+            return self.collect_budgeted(pairs, budget_seconds)
         if not (self.batch_spool_out or self.batch_collect):
             attempted = []
             for job_id, spool in pairs:
@@ -2748,16 +2758,12 @@ class Transport:
                     # The jobs after this one were not tried: the tick tells them by this.
                     error.attempted = attempted
                     raise
-            return
+            return pairs
         url = self.handoff_url
         errors = []
         if self.batch_spool_out:
             for group in chunks(pairs):
-                try:
-                    self.step("bridge", "spool-out",
-                              HANDOFF_SPOOLS=",".join(f"{j}={s}" for j, s in group), HANDOFF_URL=url)
-                except RuntimeError as error:
-                    errors.append(error)
+                self.spool_out_group(group, errors)
         else:
             for job_id, spool in pairs:
                 try:
@@ -2765,14 +2771,8 @@ class Transport:
                 except RuntimeError as error:
                     errors.append(error)
         if self.batch_collect:
-            parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
-            if self.collect_group_jobs is not None:
-                parallel["COLLECT_GROUP_JOBS"] = str(self.collect_group_jobs)
             for group in chunks(pairs):
-                try:
-                    self.step("handoff", "collect", JOB_IDS=",".join(j for j, _ in group), **parallel)
-                except RuntimeError as error:
-                    errors.append(error)
+                self.collect_group(group, errors)
         else:
             for job_id, _ in pairs:
                 try:
@@ -2781,6 +2781,42 @@ class Transport:
                     errors.append(error)
         if errors:
             raise_transport_errors(errors)
+        return pairs
+
+    def spool_out_group(self, group, errors):
+        try:
+            self.step("bridge", "spool-out",
+                      HANDOFF_SPOOLS=",".join(f"{j}={s}" for j, s in group), HANDOFF_URL=self.handoff_url)
+        except RuntimeError as error:
+            errors.append(error)
+
+    def collect_group(self, group, errors):
+        parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
+        if self.collect_group_jobs is not None:
+            parallel["COLLECT_GROUP_JOBS"] = str(self.collect_group_jobs)
+        try:
+            self.step("handoff", "collect", JOB_IDS=",".join(j for j, _ in group), **parallel)
+        except RuntimeError as error:
+            errors.append(error)
+
+    def collect_budgeted(self, pairs, budget_seconds):
+        """Collect group by group (spool-out, then collect), starting no new group once
+        `budget_seconds` have passed. The first group always runs and a started one is finished,
+        so every tick makes progress. Returns the pairs tried; a failure is raised after the last
+        group, as in collect_batch, with those pairs on it as `tried`."""
+        started = time.monotonic()
+        tried, errors = [], []
+        for group in chunks(pairs):
+            if tried and time.monotonic() - started >= budget_seconds:
+                break
+            tried += group
+            self.spool_out_group(group, errors)
+            self.collect_group(group, errors)
+        if errors:
+            for error in errors:
+                error.tried = tried
+            raise_transport_errors(errors)
+        return tried
 
     @timed("status")
     def server_status(self, url=None, path=None):
@@ -6079,6 +6115,17 @@ def container_spot_summary(config, state, step=None):
             "lock_busy": spot.get("lock_busy"), "step": step}
 
 
+def validate_refill_first(config, refill_first_under, collect_budget_secs):
+    """--refill-first-under and --collect-budget-secs, for container OCR plans only: a native
+    plan's collect decides whether the plan is paused, so its refill must come after it."""
+    for flag, value, limit in (("--refill-first-under", refill_first_under, MAX_JOBS),
+                               ("--collect-budget-secs", collect_budget_secs, MAX_COLLECT_BUDGET_SECS)):
+        if value is not None:
+            require(config.get("app") not in (SURYA_APP_NAME, NATIVE_APP_NAME),
+                    f"{flag} is for container OCR plans")
+            require(type(value) is int and 1 <= value <= limit, f"{flag} is 1 to {limit}")
+
+
 def tick(config, state, transport, persist, now=None, *, drain=False, dead_letter_failed=False,
          low_watermark=None, high_watermark=None, max_global_pending=None, server_status=None,
          refill_cap=None, other_app_budget=None, sibling_archived=None, sibling_claims=None,
@@ -6086,6 +6133,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
          release_spot_pages=None,
          resolution_log=None, loc_text=None, admission=None, refresh_sibling_claims=None,
          gold_refill_when_empty=False, backlog_refill_when_empty=False, backlog_refill_under=None,
+         refill_first_under=None, collect_budget_secs=None,
          sibling_live=None, sibling_claimed=None, sibling_deadline_retries=None,
          journal_high=None, journal_low=None, global_hard_cap=None, archive_dir=None):
     """One tick. `admission` (an Admission, #1836) is the lock of a plan that ticks beside others:
@@ -6096,6 +6144,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         require(admission is None, "--plan-scope is for hand-off plans")
         require(refill_cap is None, "--refill-cap is for OCR plans")
         require(backlog_refill_under is None, "--backlog-refill-under is for OCR plans")
+        validate_refill_first(config, refill_first_under, collect_budget_secs)
         require(other_app_budget is None, "--other-app-budget is for OCR plans")
         require(global_hard_cap is None, "--global-hard-cap is for OCR plans")
         return surya_tick(config, state, transport, persist, now, drain=drain,
@@ -6108,6 +6157,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     require(backlog_refill_under is None or
             (type(backlog_refill_under) is int and 1 <= backlog_refill_under <= MAX_JOBS),
             f"--backlog-refill-under is 1 to {MAX_JOBS}")
+    validate_refill_first(config, refill_first_under, collect_budget_secs)
     if resume_native:
         state.pop("native_paused", None)
         state.pop("native_lock_retry", None)
@@ -6626,63 +6676,96 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         return (all(stage and stage <= {"published", "failed", "nothing to publish"} for stage in given)
                 and any("failed" in stage for stage in given))
 
-    attempted = None  # the jobs a failed collect got to, when it stops at the first failure
-    collect_reported = False  # the failure path has already logged what the collect published
-    try:
-        if hasattr(transport, "collect_batch"):
-            transport.collect_batch(to_collect)
-        else:
-            attempted = []
-            for job_id, spool in to_collect:
-                attempted.append(job_id)
-                transport.collect(job_id, spool)
-    except RuntimeError as error:
-        attempted = getattr(error, "attempted", attempted)
-        if native and attempted is not None:
-            # A collect that stopped at its first failure never tried the jobs after it: the
-            # kept results among them go back on the list, so each still gets its one try.
-            untried = (recollect & {job_id for job_id, _ in to_collect}) - set(attempted)
-            if untried:
-                state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
-                persist()
-        if native:
-            # Whether the failure may be a kept result's one more try: the job a one-at-a-time
-            # collect stopped at, or any in a step collected together, which doesn't say which
-            # job failed. Such a failure fails the tick below, whatever else was collected.
-            tried = set(attempted[-1:]) if attempted is not None else {job_id for job_id, _ in to_collect}
-            recollect_failed = bool(recollect & tried & {job_id for job_id, _ in to_collect})
-        # Pages collected before the failure count too.
-        after = None
+    # --refill-first-under N: while BOINC has fewer than N of the plan's app unsent, the refill goes
+    # first and this tick's collect runs after it, so hosts don't run dry behind a long collect
+    # (24 Dec 2026: collects of 10 to 64 minutes). The waiting results still count against the caps.
+    # The marker stays in the state until the refill is through: a tick that fails in it leaves
+    # the next one to collect first, so a failing claim can't keep results uncollected.
+    refill_first = False
+    after_refill_first = bool(state.pop("refill_first", False))
+    if (refill_first_under is not None and not after_refill_first and not drain and not gold_ran
+            and not journal_capped and to_collect):
+        try:
+            early = _extract_status(snapshot, transport, server_status=server_status)
+            app = early["apps"].get(config.get("app", OCR_APP_NAME)) if early is not None else None
+            refill_first = app is not None and app["unsent"] < refill_first_under
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+            pass  # no status: collect first; the status read after it fails the tick as always
+    put_off = []
+    if refill_first:
+        put_off, to_collect = to_collect, []
+        state["refill_first"] = True
+    if refill_first or after_refill_first:
+        persist()
+
+    def run_collect():
+        """Collect `to_collect` and read the journals again. Before the refill, or after it on a
+        refill-first tick."""
+        nonlocal to_collect, collect_error, recollect_failed, records, owned
+        attempted = None  # the jobs a failed collect got to, when it stops at the first failure
+        collect_reported = False  # the failure path has already logged what the collect published
+        try:
+            if hasattr(transport, "collect_batch"):
+                if collect_budget_secs is None:
+                    transport.collect_batch(to_collect)
+                else:
+                    to_collect = transport.collect_batch(to_collect, budget_seconds=collect_budget_secs)
+            else:
+                attempted = []
+                for job_id, spool in to_collect:
+                    attempted.append(job_id)
+                    transport.collect(job_id, spool)
+        except RuntimeError as error:
+            attempted = getattr(error, "attempted", attempted)
+            # What a time budget left untried is backlog, not part of this failure.
+            to_collect = getattr(error, "tried", to_collect)
+            if native and attempted is not None:
+                # A collect that stopped at its first failure never tried the jobs after it: the
+                # kept results among them go back on the list, so each still gets its one try.
+                untried = (recollect & {job_id for job_id, _ in to_collect}) - set(attempted)
+                if untried:
+                    state["native_recollect"] = sorted(untried | set(state.get("native_recollect", ())))
+                    persist()
+            if native:
+                # Whether the failure may be a kept result's one more try: the job a one-at-a-time
+                # collect stopped at, or any in a step collected together, which doesn't say which
+                # job failed. Such a failure fails the tick below, whatever else was collected.
+                tried = set(attempted[-1:]) if attempted is not None else {job_id for job_id, _ in to_collect}
+                recollect_failed = bool(recollect & tried & {job_id for job_id, _ in to_collect})
+            # Pages collected before the failure count too.
+            after = None
+            if to_collect:
+                try:
+                    after = read_records()
+                    report_collected(after)
+                    collect_reported = True
+                except (RuntimeError, OSError, ValueError, KeyError):
+                    pass
+            # A native plan goes on below, if the failure left a result unpublished.
+            if not native:
+                # The collect step fails when a page's BOINC workunit failed for good, after marking
+                # its journal failed (#2340). With --dead-letter-failed, when that is all the failure
+                # left behind, the tick goes on: settle_failed below dead-letters the page now, and
+                # the refill is not lost to a tick the next one would only repeat.
+                if not (dead_letter_failed and feed is not None and only_terminal_failures(error, after)):
+                    raise
+                try:
+                    print(json.dumps({"event": "boinc_batch_collect_terminal_only", "schema_version": 1,
+                                      "at": int(now), "plan": config["plan"], "jobs": len(to_collect)},
+                                     sort_keys=True), file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass
+            else:
+                collect_error = error
         if to_collect:
-            try:
-                after = read_records()
-                report_collected(after)
-                collect_reported = True
-            except (RuntimeError, OSError, ValueError, KeyError):
-                pass
-        # A native plan goes on below, if the failure left a result unpublished.
-        if not native:
-            # The collect step fails when a page's BOINC workunit failed for good, after marking
-            # its journal failed (#2340). With --dead-letter-failed, when that is all the failure
-            # left behind, the tick goes on: settle_failed below dead-letters the page now, and
-            # the refill is not lost to a tick the next one would only repeat.
-            if not (dead_letter_failed and feed is not None and only_terminal_failures(error, after)):
-                raise
-            try:
-                print(json.dumps({"event": "boinc_batch_collect_terminal_only", "schema_version": 1,
-                                  "at": int(now), "plan": config["plan"], "jobs": len(to_collect)},
-                                 sort_keys=True), file=sys.stderr, flush=True)
-            except (OSError, ValueError):
-                pass
-        else:
-            collect_error = error
+            records = read_records()
+            owned = own(records)
+            if collect_error is None and not collect_reported:
+                report_collected(records)
+
+    run_collect()
     count = len(to_collect)
     native_pause_cleared = None
-    if count:
-        records = read_records()
-        owned = own(records)
-        if collect_error is None and not collect_reported:
-            report_collected(records)
     if native:
         # A native result a collect attempt didn't publish (the trust list doesn't admit its host
         # for the native build, or its collect failed), or one kept under a held scope, stays as
@@ -6864,6 +6947,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     # so hosts with nothing to send are fed however far collection is behind.
     if backlog_refill_under is not None and held <= backlog_refill_under:
         backlog_open = True
+    if refill_first:
+        backlog_open = True  # this tick's collect comes after the refill
 
     if high_target == 0:
         refilling = False
@@ -6895,6 +6980,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     global_free = max(0, global_room(cohort_info, global_pending, budgeted_other) - replay_reserve)
     free = min(cohort_free, global_free)
     submitted = 0
+    submitted_jobs = set()
     # A plan beside others (#1836): from here to the spot checks, one plan at a time. With the lock,
     # this tick reads every plan's journals, claims and workunits again, so what another plan
     # claimed, exported or submitted since this tick began is counted; without it, it claims,
@@ -7184,6 +7270,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
             for job_id in to_submit:
                 transport.submit(job_id)
         submitted += len(to_submit)
+        submitted_jobs.update(to_submit)
 
     spot_step = None
     if native and NATIVE_SPOT_KEY in config:
@@ -7276,6 +7363,20 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         state["refilling"] = False
     else:
         state["refilling"] = refilling
+
+    if refill_first:
+        # The collect put off above, with the admission lock released. A page put back to reserved
+        # after its bundle failed (#1059) may just have been submitted again: its old spool is no
+        # longer its result, so it is left out.
+        del state["refill_first"]
+        persist()
+        to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in submitted_jobs]
+        run_collect()
+        if CONTAINER_SPOT_KEY in config:
+            container_spot_draw(config, state, persist, now, owned, server, [j for j, _ in to_collect])
+        settle_failed(owned)
+        held = sum(not settled(record) and record["job"]["id"] not in submitted_jobs
+                   and bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
 
     global_block = global_cap_reason(cohort_info, global_pending, budgeted_other)
     if drain:
@@ -7440,6 +7541,8 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         "starvation_alert": starvation_alert,
         "alerts": alerts,
     }
+    if refill_first_under is not None:
+        event["refill_first"] = refill_first
     if native:
         targets = state.get("native_targets", {})
         event["native"] = {
@@ -7571,6 +7674,14 @@ def run_main(argv=None):
                              f"wait after the tick's collect (1-{MAX_JOBS}), whatever BOINC has unsent; "
                              "more than N waiting still stops the refill, unless --backlog-refill-when-empty "
                              "opens it")
+    parser.add_argument("--refill-first-under", type=int, default=None, metavar="N",
+                        help="while BOINC has fewer than N of the plan's app unsent, refill before "
+                             f"collecting instead of after (1-{MAX_JOBS}; per-app server status needed; "
+                             "container OCR plans; off by default)")
+    parser.add_argument("--collect-budget-secs", type=int, default=None, metavar="S",
+                        help="start no further group of 100 jobs once a tick's collect has run S seconds "
+                             f"(1-{MAX_COLLECT_BUDGET_SECS}); the next tick takes the rest. Needs "
+                             "--batch-spool-out and --batch-collect; container OCR plans; off by default")
     parser.add_argument("--journal-high-mark", type=int, default=None, metavar="N",
                         help=f"stop claiming and exporting new pages at N dispatch journals (default "
                              f"{JOURNAL_HIGH_PERCENT}%% of {MAX_JOBS}, where read-journals fails); collect, "
@@ -7724,6 +7835,9 @@ def run_main(argv=None):
             # Here as well as in tick: a dry run returns, and --local-lock takes the lock, before tick.
             require(config.get("app") != SURYA_APP_NAME, "--backlog-refill-under is for OCR plans")
             require(1 <= args.backlog_refill_under <= MAX_JOBS, f"--backlog-refill-under is 1 to {MAX_JOBS}")
+        validate_refill_first(config, args.refill_first_under, args.collect_budget_secs)
+        require(args.collect_budget_secs is None or (args.batch_spool_out and args.batch_collect),
+                COLLECT_BUDGET_NEEDS)
         if args.global_hard_cap is not None:
             require(config.get("app") != SURYA_APP_NAME, "--global-hard-cap is for OCR plans")
             require(args.other_app_budget is not None, "--global-hard-cap needs --other-app-budget")
@@ -7889,6 +8003,10 @@ def run_main(argv=None):
                 tick_kwargs["backlog_refill_when_empty"] = True
             if args.backlog_refill_under is not None:
                 tick_kwargs["backlog_refill_under"] = args.backlog_refill_under
+            if args.refill_first_under is not None:
+                tick_kwargs["refill_first_under"] = args.refill_first_under
+            if args.collect_budget_secs is not None:
+                tick_kwargs["collect_budget_secs"] = args.collect_budget_secs
             if args.journal_high_mark is not None:
                 tick_kwargs["journal_high"] = args.journal_high_mark
             if args.journal_low_mark is not None:
