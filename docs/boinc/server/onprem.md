@@ -800,8 +800,8 @@ one, or two listings are already running. When a listing ends, the job answers f
 listing that began after the job needed one, found nothing new, and began after every listing
 that read new files had ended. That need not be the listing it waited for. If there is none,
 the job looks again, and the first waiting job to find no usable listing starts the next one.
-After five listings that each found new files the job answers from what it has read, because
-`ocr-sync` checks every part again. If a listing's reads failed part way and none begun since
+After five complete refreshes without a usable listing the job answers from what it has read,
+because `ocr-sync` checks every part again. If a listing's reads failed part way and none begun since
 has finished, the job fails instead and is collected again later. A job collected alone, or with
 `COLLECT_PARALLEL=1`, lists for itself as before, so the saving grows with `COLLECT_PARALLEL`.
 Each job still has its own dispatch root and its own status, so one failed job does not stop the

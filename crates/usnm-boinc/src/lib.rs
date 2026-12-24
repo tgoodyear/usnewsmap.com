@@ -1692,8 +1692,8 @@ impl CollectLedger {
                 } else if used >= LISTINGS {
                     ensure!(
                         rounds.whole > rounds.partial,
-                        "the ledger was listed {LISTINGS} times with new files each time, and a \
-                         refresh has failed part way since; collect the job again"
+                        "{LISTINGS} complete refreshes of the ledger gave no usable listing, and one \
+                         has failed part way since; collect the job again"
                     );
                     Step::Answer
                 } else if rounds.running.range(floor + 1..).next().is_some()
