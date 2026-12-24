@@ -103,6 +103,13 @@ FEEDER_SHMEM_SLOTS = 4096
 MAX_STATUS_BYTES = 1024 * 1024
 MAX_FAILURE_OUTPUT_CHARS = 16384
 MAX_COLLECT_PARALLEL = 8  # handoff-job.sh's COLLECT_PARALLEL
+# Jobs of one batched collect execution fetched and collected together (handoff-job.sh's
+# COLLECT_GROUP_JOBS, 1 to 100; the script's default is 10, sized for the Azure job's 2 GiB of
+# scratch). Each group is one collect process, and each process decodes the whole ledger before
+# its first job: about 5 s from the execution's cache and 18 s for an execution's first group
+# (24 Dec 2026, about 12,800 ledger files), against about 0.1 s a job after that. At the default a
+# STEP_IDS execution pays for ten loads.
+MAX_COLLECT_GROUP_JOBS = 100
 OCR_APP_NAME = "usnm_ocr"
 # The native OCR build's app (#1780, docs/boinc/apps/native-ocr.md): a plan whose `app` it is
 # sends every unit to one of its `native_hosts`, as the trust list admits.
@@ -1291,7 +1298,7 @@ class Transport:
     def __init__(self, config, directory, *, status_url=None, status_file=None,
                  batch_submit=False, batch_spool_out=False, batch_collect=False, batch_export=False,
                  export_together=False, onprem_handoff=(), timings=None, rest_journals=False, collect_parallel=1,
-                 skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
+                 collect_group_jobs=None, skip_truncated=False, extra_claim_languages=(), skip_claim_languages=(),
                  step_lock_wait_secs=0, local_lock=False, ssh_reads=False, plan_scope=False):
         self.config = config
         # --plan-scope (#1836): the plan's own controller lease and reports, and PLAN_SCOPE on
@@ -1365,6 +1372,12 @@ class Transport:
         require(1 <= collect_parallel <= MAX_COLLECT_PARALLEL and (collect_parallel == 1 or batch_collect),
                 f"collect_parallel is 1 to {MAX_COLLECT_PARALLEL}, and above 1 only with batch_collect")
         self.collect_parallel = collect_parallel
+        # Jobs a batched collect fetches and collects together (COLLECT_GROUP_JOBS): the
+        # script's own default when None.
+        require(collect_group_jobs is None
+                or (1 <= collect_group_jobs <= MAX_COLLECT_GROUP_JOBS and batch_collect),
+                f"collect_group_jobs is 1 to {MAX_COLLECT_GROUP_JOBS}, and only with batch_collect")
+        self.collect_group_jobs = collect_group_jobs
         # One hand-off execution for all of a tick's export batches (HANDOFF_BATCHES), instead of
         # one per base batch: queued pages come from many batches.
         self.batch_export = batch_export
@@ -2744,6 +2757,8 @@ class Transport:
                     errors.append(error)
         if self.batch_collect:
             parallel = {"COLLECT_PARALLEL": str(self.collect_parallel)} if self.collect_parallel > 1 else {}
+            if self.collect_group_jobs is not None:
+                parallel["COLLECT_GROUP_JOBS"] = str(self.collect_group_jobs)
             for group in chunks(pairs):
                 try:
                     self.step("handoff", "collect", JOB_IDS=",".join(j for j, _ in group), **parallel)
@@ -7577,6 +7592,10 @@ def run_main(argv=None):
     parser.add_argument("--collect-parallel", type=int, default=1,
                         help=f"with --batch-collect, collect up to this many jobs at once (1 to {MAX_COLLECT_PARALLEL}, "
                              "default 1; needs a hand-off image whose collect takes COLLECT_PARALLEL, #1447)")
+    parser.add_argument("--collect-group-jobs", type=int,
+                        help=f"with --batch-collect, fetch and collect this many jobs together, each group one "
+                             f"collect process and one ledger load (COLLECT_GROUP_JOBS, 1 to {MAX_COLLECT_GROUP_JOBS}; "
+                             "default: the hand-off script's, 10)")
     parser.add_argument("--dead-letter-failed", action="store_true",
                         help="send a queue-fed page whose BOINC workunit failed for good to ocr-deadletter and go on "
                              "(#1154; needs the hand-off identity's sender role on ocr-deadletter); without it such a "
@@ -7723,6 +7742,9 @@ def run_main(argv=None):
                 f"a refill above {MARGIN_TICK_PAGES} pages needs as many journals between the high mark and "
                 "--max-journals")
         require(args.collect_parallel == 1 or args.batch_collect, "--collect-parallel needs --batch-collect")
+        require(args.collect_group_jobs is None or 1 <= args.collect_group_jobs <= MAX_COLLECT_GROUP_JOBS,
+                "invalid --collect-group-jobs")
+        require(args.collect_group_jobs is None or args.batch_collect, "--collect-group-jobs needs --batch-collect")
         require(not args.export_together or (args.batch_export and config.get("source") == "queue"),
                 "--export-together needs --batch-export and a queue plan")
         surya = config.get("app") == SURYA_APP_NAME
@@ -7816,7 +7838,8 @@ def run_main(argv=None):
                 batch_collect=args.batch_collect, batch_export=args.batch_export,
                 export_together=args.export_together,
                 onprem_handoff=tuple(args.onprem_handoff), rest_journals=args.rest_journals,
-                collect_parallel=args.collect_parallel, timings=timings,
+                collect_parallel=args.collect_parallel, collect_group_jobs=args.collect_group_jobs,
+                timings=timings,
                 skip_truncated=args.skip_truncated_scans,
                 extra_claim_languages=tuple(args.claim_language),
                 skip_claim_languages=tuple(args.skip_claim_language),

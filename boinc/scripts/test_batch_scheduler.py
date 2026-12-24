@@ -6475,6 +6475,22 @@ class BatchedStepsTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "collect_parallel"):
                 batch.Transport(queue_config(), Path("."), **bad)
 
+    def test_batched_collect_sets_its_group_size_only_when_asked(self):
+        # COLLECT_GROUP_JOBS goes to the batched collect only when set, with COLLECT_PARALLEL.
+        pairs = [(self.J1, self.S1), (self.J2, self.S2)]
+        for group, parallel, extra in ((None, 1, {}), (100, 1, {"COLLECT_GROUP_JOBS": "100"}),
+                                       (50, 8, {"COLLECT_PARALLEL": "8", "COLLECT_GROUP_JOBS": "50"})):
+            with self.subTest(group=group, parallel=parallel):
+                t = batch.Transport(queue_config(), Path("."), batch_collect=True, collect_parallel=parallel,
+                                    collect_group_jobs=group)
+                sent = self.steps(t, lambda: t.collect_batch(pairs))
+                self.assertEqual([v for _, name, v in sent if name == "collect"],
+                                 [{"JOB_IDS": f"{self.J1},{self.J2}", **extra}])
+        for bad in ({"collect_group_jobs": 50}, {"batch_collect": True, "collect_group_jobs": 0},
+                    {"batch_collect": True, "collect_group_jobs": 101}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "collect_group_jobs"):
+                batch.Transport(queue_config(), Path("."), **bad)
+
     def test_flags_reach_the_transport(self):
         seen = {}
 
@@ -6492,11 +6508,18 @@ class BatchedStepsTests(unittest.TestCase):
                             "--batch-submit", "--batch-collect", "--collect-parallel", "3"])
             self.assertEqual((seen["batch_submit"], seen["batch_spool_out"], seen["batch_collect"],
                               seen["collect_parallel"], seen["skip_truncated"]), (True, False, True, 3, False))
+            self.assertIsNone(seen["collect_group_jobs"])
+            with self.assertRaises(SystemExit):
+                batch.main(["--config", "c.json", "--state-dir", d, "--apply",
+                            "--batch-collect", "--collect-group-jobs", "100"])
+            self.assertEqual(seen["collect_group_jobs"], 100)
             with self.assertRaises(SystemExit):
                 batch.main(["--config", "c.json", "--state-dir", d, "--apply", "--skip-truncated-scans"])
             self.assertTrue(seen["skip_truncated"])
             for bad, message in ((["--batch-collect", "--collect-parallel", "9"], "invalid --collect-parallel"),
-                                 (["--collect-parallel", "2"], "needs --batch-collect")):
+                                 (["--collect-parallel", "2"], "needs --batch-collect"),
+                                 (["--batch-collect", "--collect-group-jobs", "101"], "invalid --collect-group-jobs"),
+                                 (["--collect-group-jobs", "50"], "--collect-group-jobs needs --batch-collect")):
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main(["--config", "c.json", "--state-dir", d, "--apply", *bad]), 1)
