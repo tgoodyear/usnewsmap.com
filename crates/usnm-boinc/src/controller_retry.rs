@@ -699,7 +699,16 @@ fn exact_identity_terminal(
     ensure!(
         parent.stage == Stage::Failed
             && parent.terminal.as_ref() == Some(&terminal)
-            && parent.error.is_some(),
+            // The reason collect wrote for that marker, as `retry::prepare` checks, so a dry run
+            // refuses what the real run would.
+            && parent.error.as_deref()
+                == Some(
+                    crate::terminal_reason(
+                        spooled.error_marker.as_deref(),
+                        parent.job.engine.timeout_secs,
+                    )
+                    .as_str(),
+                ),
         "the parent's journal is not failed with the terminal its marker gives; collect it first"
     );
     ensure!(

@@ -511,10 +511,13 @@ cancelled workunit. The cloud submit path skips them.
 Their pages are read again by one operator step, given an explicit list of job ids:
 
 ```sh
---target handoff --step retry --var RETRY_REASON=exact-identity --var RETRY_JOBS=<id>[,<id>...] \
+usnm-boinc-step --env prod --target handoff --step retry --wait-mins 15 \
+  --var RETRY_REASON=exact-identity --var RETRY_JOBS=<id>[,<id>...] \
   --var RETRY_IMAGE=sha256:<released worker> --var RETRY_APP_VERSION=<n> \
-  --var RETRY_REVIEWED=<text> [--var RETRY_DRY_RUN=1]
+  --var RETRY_REVIEWED='<what was reviewed>'
 ```
+
+Add `--var RETRY_DRY_RUN=1` first: it runs every check and reserves nothing.
 
 Each job must prove itself, or it is refused and the others go on: its id is exact-only; its
 journal is failed with terminal fields; its terminal marker (an error mask, for example 16 for an

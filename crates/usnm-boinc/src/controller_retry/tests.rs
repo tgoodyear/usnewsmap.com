@@ -1742,6 +1742,23 @@ async fn an_exact_identity_retry_refuses_a_job_that_does_not_prove_itself() {
         .unwrap();
     fx.refused(&exact_request(&fx), "not failed with the terminal")
         .await;
+    // Or with another reason than collect writes for it, in a dry run too.
+    let fx = exact_parent(marker).await;
+    let mut other = fx.parent.clone();
+    other.error = Some("stale reason".into());
+    fx.handoff
+        .put(
+            &format!("dispatch/jobs/{}/record.json", fx.id()),
+            serde_json::to_vec_pretty(&other).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    let dry = Request {
+        dry_run: true,
+        ..exact_request(&fx)
+    };
+    fx.refused(&dry, "not failed with the terminal").await;
     // No output anywhere.
     let fx = exact_parent(marker).await;
     let wu = fx.workunit();
