@@ -535,6 +535,12 @@ Volunteers see one entry per language. A configuration's `includes` names other 
 - **Disclosure.** From the deploy of this change, `de-read` answers also come through `/de` (one newspaper at a time, with the `/de` intro); #2127's closing analysis reports the estimate before and after that time as a sensitivity check.
 - **English.** `en` (#1867) has no tasks of its own yet. Sync creates a language that `includes` others even before it has tasks (`sync-languages.mjs`, with `PUT /admin/languages/<code>?create=only`, which inserts only while the row is absent, so a row `load.sh` made meanwhile keeps its examples), so `/en` is the English entry from the deploy of this change, serving the included sets. Blindness: no printed word may be in both `en` and `en-read`, by page and LoC's ALTO word (its `String` ID, or its box) rebuilt from each set's build inputs, since a word shown twice with one reading repeated reveals which reading is LoC's (a task id's word number counts within its crop, so ids can't be compared); hold any such copies with reason `cross-set-duplicate`. No `en-cover` page may be in `en` or `en-read`: a cover card shows our Tesseract reading of a block, so a pick from the same page could be told apart by its spelling. Whoever loads more `en`, `en-read` or `en-cover` tasks reruns both checks first, and when `en`'s own tasks are loaded posts the time (UTC) on #1867 and #2122. `en-gutter` shows no reading, so it needs no check. On 27 November 2026 `en` had no tasks, and `en-cover`'s 30 pages were in neither set.
 
+## Link-only languages
+
+A configuration with `"unlisted": true` is left out of `/api/languages`, so the home page doesn't show it. Its page, queue, answers and export work as for any other language, for anyone who has the address: this hides a set, it doesn't lock it. Use it for a set meant for one invited reader. Give such a set its own task ids, so its answers never count toward the words volunteers are checking (the clips can be shared). No other language may include it (`languages.test.mjs`).
+
+`yi-expert` is the first: 110 Yiddish words for a fluent reader (#2509).
+
 ## One newspaper at a time
 
 Fraktur type differs from paper to paper, so a language with `by_paper: true` in its configuration (German) serves its words one newspaper at a time, and a volunteer gets used to one paper's letters before moving on.

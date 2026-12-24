@@ -496,7 +496,9 @@ export async function queueOf(env, l, mix = true) {
 }
 // The home list: rows of {code, config, tasks, settled, held}. An included language is listed with `part_of`, and its figures are
 // added to the row of the language that includes it.
-export function languageList(rows) {
+// A language marked `unlisted` is left out (README.md, "Link-only languages").
+export function languageList(all) {
+  const rows = all.filter((r) => JSON.parse(r.config).unlisted !== true);
   const parent = new Map();
   for (const r of rows) for (const c of includesOf(r.config)) if (c !== r.code && !parent.has(c)) parent.set(c, r.code);
   const out = rows.map((r) => {
