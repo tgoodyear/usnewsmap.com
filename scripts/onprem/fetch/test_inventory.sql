@@ -64,6 +64,25 @@ BEGIN
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM NOT LIKE '%already held%' THEN RAISE; END IF;
   END;
+  -- A promoted scan's path moves, from the path it was held at and for the same bytes only.
+  IF usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/other.jp2', 'keep/xx_test/1.jp2', 100, sha)
+     OR usnm_fetch.move_scan(d, 'handoff-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, sha)
+     OR usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 101, sha)
+     OR usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, repeat('b', 64))
+     OR usnm_fetch.move_scan(e, 'ocr-scans', 'buffer/xx_test/2.jp2', 'keep/xx_test/2.jp2', 100, sha) THEN
+    RAISE EXCEPTION 'a scan moved from a path, store or bytes it was not held with';
+  END IF;
+  FOR i IN 1..2 LOOP -- the second call finds it moved
+    IF NOT usnm_fetch.move_scan(d, 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 'keep/xx_test/1.jp2', 100, sha) THEN
+      RAISE EXCEPTION 'a promoted scan did not move (call %)', i;
+    END IF;
+  END LOOP;
+  IF (SELECT array_agg(relpath) FROM usnm_fetch.scan_files WHERE doc_id = d) <> ARRAY['keep/xx_test/1.jp2'] THEN
+    RAISE EXCEPTION 'a moved scan''s files are wrong';
+  END IF;
+  IF NOT usnm_fetch.move_scan(d, 'ocr-scans', 'keep/xx_test/1.jp2', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2', 100, sha) THEN
+    RAISE EXCEPTION 'a scan did not move back';
+  END IF;
   -- Nor can one file be the scan of two pages.
   BEGIN
     PERFORM usnm_fetch.record_scan(e, 'xx_test', 'ocr-scans', 'buffer/xx_test/sn00000001/1900-01-01/1/1.jp2',

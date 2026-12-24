@@ -250,7 +250,7 @@ second copy exists only while a BOINC job uses it.
 | `scan_files`     | Every live file once, scan or copy; kept by triggers, so no file is both       |
 | `refetch_grants` | An operator's leave to ask again for a lost page, kept after it is used        |
 
-No role writes these tables directly. `fetch_service` uses three functions:
+No role writes these tables directly. `fetch_service` uses four functions:
 
 - `begin_request(doc, batch, source, asker[, lease, max_attempts])` before
   sending anything. It returns `(status, attempt)`: `go` with an attempt id
@@ -258,6 +258,9 @@ No role writes these tables directly. `fetch_service` uses three functions:
   `in_flight`, `fetched`, `lost` or `exhausted`.
 - `record_scan(...)` after a verified write. A page with a scan elsewhere is
   refused: the second file is a copy, not a scan.
+- `move_scan(doc, store, from, to, size, sha256)` when a scan gets another path
+  in its store, as one promoted from `buffer/` to `keep/` does. It moves only a
+  scan held at `from` with that size and SHA-256.
 - `finish_request(doc, attempt, ok[, error])` to settle. Only the latest
   attempt can: one whose lease ran out and was taken over gets `false`.
   Settling `ok` needs the scan recorded first.
@@ -270,7 +273,8 @@ the source `loc`, covers the bucket, the mirrors and LoC. It can't be used with
 the fetch queue options yet. It sets no limit on attempts: a page only LoC has
 fails in every no-LoC run. A page the inventory holds in another store isn't
 fetched. A scan already in the output directory is recorded if the inventory has
-none for its page.
+none for its page, and one held at its `buffer/` path is moved to its `keep/`
+path once it is there.
 
 `allow_refetch(doc, operator, reason)` is the owner's alone: it grants one more
 request for a page recorded as `lost`. The next `begin_request` spends the grant
