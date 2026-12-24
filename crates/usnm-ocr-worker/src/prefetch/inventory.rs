@@ -191,13 +191,14 @@ impl Inventory {
     }
 
     /// Move the page's scan from the path `from` to `to`, where `side` is its
-    /// sidecar. `old_is_copy` keeps the file still at `from` on record as a
-    /// copy. One that isn't the file recorded at `from` is only logged.
+    /// sidecar. `old_copy` is the size of a separate file still at `from`,
+    /// which stays on record as a copy. A scan that isn't the one recorded at
+    /// `from` is only logged.
     async fn try_move(
         &self,
         from: &str,
         to: &str,
-        old_is_copy: bool,
+        old_copy: Option<i64>,
         side: &Sidecar,
     ) -> Result<(), CallError> {
         let size = i64::try_from(side.bytes).unwrap_or(i64::MAX);
@@ -211,7 +212,7 @@ impl Inventory {
                     &to,
                     &size,
                     &side.sha256,
-                    &old_is_copy,
+                    &old_copy,
                     &WHO,
                 ],
             )
@@ -275,8 +276,8 @@ impl Inventory {
             .with_context(|| format!("the sidecar of {}", path.display()))?;
         let done = match &promoted {
             Some((from, to)) => {
-                let old_is_copy = another_file(&out.join(from), &path).await?;
-                self.try_move(from, to, old_is_copy, &side)
+                let old_copy = copy_left_at(&out.join(from), &path).await?;
+                self.try_move(from, to, old_copy, &side)
                     .await
                     .map(|()| false)
             }
@@ -386,19 +387,37 @@ fn promotion(out: &Path, path: &Path, at: &str) -> Option<(String, String)> {
     (name == from).then(|| (at.to_owned(), to.to_owned()))
 }
 
-/// Whether there is a file at `old` that isn't the one at `new`: a promotion
-/// that couldn't make a hard link copied the scan, so its bytes are there twice.
-async fn another_file(old: &Path, new: &Path) -> anyhow::Result<bool> {
-    use std::os::unix::fs::MetadataExt as _;
+/// The size of the file at `old` when it isn't the file at `new`: a promotion
+/// that couldn't make a hard link copied the scan, so there are two files. An
+/// empty file is no copy of a scan.
+async fn copy_left_at(old: &Path, new: &Path) -> anyhow::Result<Option<i64>> {
     let old = match tokio::fs::metadata(old).await {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("looking at {}", old.display())),
     };
     let new = tokio::fs::metadata(new)
         .await
         .with_context(|| format!("looking at {}", new.display()))?;
-    Ok((old.dev(), old.ino()) != (new.dev(), new.ino()))
+    if old.len() == 0 || same_file(&old, &new)? {
+        return Ok(None);
+    }
+    Ok(Some(i64::try_from(old.len()).unwrap_or(i64::MAX)))
+}
+
+/// Whether two names are hard links to one file.
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "hard links aren't told from copies on this platform",
+    ))
 }
 
 /// Whether the database refused a row for what it says (classes 22 and 23, and

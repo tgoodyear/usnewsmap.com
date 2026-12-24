@@ -258,11 +258,12 @@ No role writes these tables directly. `fetch_service` uses four functions:
   `in_flight`, `fetched`, `lost` or `exhausted`.
 - `record_scan(...)` after a verified write. A page with a scan elsewhere is
   refused: the second file is a copy, not a scan.
-- `move_scan(doc, store, from, to, size, sha256, old_is_copy, who)` when a scan
+- `move_scan(doc, store, from, to, size, sha256, old_copy_size, who)` when a scan
   gets another path in its store, as one promoted from `buffer/` to `keep/`
-  does. It moves only a scan held at `from` with that size and SHA-256. With
-  `old_is_copy`, the file still at `from` is recorded as a `duplicate` copy. A
-  hard link to the same file isn't one.
+  does. It moves only a scan held at `from` with that size and SHA-256. A
+  `duplicate` recorded at `to` with that size and SHA-256 is closed. With
+  `old_copy_size`, the file still at `from` is recorded as a `duplicate`. A hard
+  link to the same file isn't one.
 - `finish_request(doc, attempt, ok[, error])` to settle. Only the latest
   attempt can: one whose lease ran out and was taken over gets `false`.
   Settling `ok` needs the scan recorded first.
