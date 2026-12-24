@@ -371,6 +371,17 @@ class ControllerTests(unittest.TestCase):
         collector.collect_controller(w, entries)
         self.assertEqual(w.series["ocr_collect_pages"][2], 2 + 5)
 
+    def test_a_lost_summary_then_a_collect_that_logged_nothing_counts_all_three(self):
+        w = window()
+        at = THIS_HOUR + 100
+        # Two pages saved with their summary lost, three published by a tick that failed before
+        # its collect line, then a collect of five.
+        entries = [(at, "u", collected(at - 600, "live", 2, 100, 98)),
+                   (at + 10, "u", collected(at, "live", 5, 108, 100)),
+                   (at + 60, "u", tick(at, plan="live", published=8, total=108))]
+        collector.collect_controller(w, entries)
+        self.assertEqual(w.series["ocr_collect_pages"][2], 2 + 3 + 5)
+
     def test_a_failed_tick_that_persisted_nothing_is_still_credited_with_previous(self):
         w = window()
         at = THIS_HOUR + 100
