@@ -143,8 +143,9 @@ BOINC_NATIVE_RETRY_FIELDS = {"previous_image", "previous_timeout_secs", "target_
 # image it ran on, why it is read again and the hosts the child may go to (none: the pool).
 BOINC_PROVENANCE_FIELDS = {"retry_of", "parent_image", "reason", "target_hosts", "parent_platform"}
 # Mirrors usnm-boinc retry::Reason; platform-reroute is the native re-read of a page another
-# platform's build failed (#1919), and only it names the parent platform.
-BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute")
+# platform's build failed (#1919), and only it names the parent platform; exact-identity is the
+# legacy-id re-read of a first attempt whose id no deployed worker accepted (#2600).
+BOINC_RETRY_REASONS = ("slow-class", "segfault-once", "platform-reroute", "exact-identity")
 BOINC_PAGE = re.compile(r"([A-Za-z0-9-]+)/(\d{4}-\d\d-\d\d)/(ed-[1-9]\d*)/(seq-[1-9]\d*)\Z")
 BOINC_JOB_ID = re.compile(r"[0-9a-f]{64}\Z")
 BOINC_RECORD_BYTES = 1024 * 1024  # The bridge reads record.json up to twice its 512 KiB request limit.

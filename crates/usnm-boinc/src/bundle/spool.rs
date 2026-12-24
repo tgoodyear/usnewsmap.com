@@ -127,6 +127,43 @@ pub enum Settled {
 pub const SETTLED_NOTE: &str =
     "written by usnm-boinc handoff settle-missing-output: the workunit was assimilated without result.json or text.txt (#2518)\n";
 
+/// The text of the `_no_output_files` marker the server writes for an exact-only job (#2600),
+/// for audit. As for [`SETTLED_NOTE`], only the marker's name counts.
+pub const EXACT_ONLY_NOTE: &str =
+    "written by usnm-boinc on the server: the job id hashes the exact score, which workers built before #2574 read another way, so no worker can run it; settled as failed for an exact-identity retry (#2600)\n";
+
+/// Settles reserved exact-only job `id` (#2600) without a workunit, for a caller that holds
+/// the root's lock: writes `usnm_<id>_no_output_files` in the project's `results` directory,
+/// the marker BOINC leaves for a unit that returned no files. The inventory then reports that
+/// directory as the job's failed spool, and `spool-out` and the hand-off `collect` mark the
+/// job `failed`, as for a single-page unit that failed for good; `--dead-letter-failed` then
+/// dead-letters it and `controller-retry --reason exact-identity` can retry it under an id
+/// workers accept. The record stays `reserved`, so a later submit finds the marker and does
+/// nothing. Returns whether it wrote the marker.
+pub(crate) fn settle_exact_only(project: &Path, record: &crate::Record) -> anyhow::Result<bool> {
+    let id = &record.job.id;
+    ensure!(
+        record.job.exact_only()?,
+        "job {id} is not exact-only; submit it"
+    );
+    ensure!(
+        record.stage == Stage::Reserved && record.bundle.is_none(),
+        "job {id} is not a reserved page out of any bundle"
+    );
+    let results = project.join("results");
+    ensure!(
+        results.is_dir(),
+        "no results directory in {}",
+        project.display()
+    );
+    let marker = results.join(format!("usnm_{id}_no_output_files"));
+    if marker.try_exists()? {
+        return Ok(false);
+    }
+    crate::atomic(&marker, EXACT_ONLY_NOTE.as_bytes())?;
+    Ok(true)
+}
+
 /// Settles submitted single-page job `id`, whose own workunit BOINC assimilated without all of
 /// its outputs (#2518), as a terminal failure: writes `usnm_<id>_no_output_files` in its
 /// assimilator spool `spool`, the marker BOINC leaves for a unit that returned no files. The
@@ -459,5 +496,123 @@ mod tests {
         // The hand-off collect then takes it as a unit that returned no files.
         let terminal = crate::TerminalFailure::from_marker(None);
         assert!(terminal.no_output_files);
+    }
+
+    /// The hand-off collect of job `id` from spool `spool`: the job is failed for good, with
+    /// no output files, as for a single-page unit BOINC assimilated without them.
+    async fn collected_as_no_output(s: &Server, spool: &Path, id: &str) {
+        let curated = usnm_store::open(s.project.join("curated").to_str().unwrap()).unwrap();
+        let out = usnm_store::open(s.project.join("out").to_str().unwrap()).unwrap();
+        let error = crate::collect(&s.root, spool, id, curated.as_ref(), out.as_ref())
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::TerminalRecorded>(), "{error:#}");
+        let r = load(&s.root, id).unwrap();
+        assert_eq!(r.stage, Stage::Failed);
+        assert_eq!(r.terminal, Some(crate::TerminalFailure::from_marker(None)));
+    }
+
+    #[tokio::test]
+    async fn an_exact_only_page_that_fails_in_its_bundle_is_settled_not_requeued() {
+        // #2600: bundled before the server knew, its page fails on every worker built before
+        // #2574. Requeued, it would fail alone too; it is settled as failed instead.
+        use crate::handoff::{get_spool, put_spool, Spool, Spooled};
+        let (s, ids) = Server::new(&[1]);
+        let exact = s.exact(2);
+        let bundle_id = {
+            let _lock = Lock::take(&s.root).unwrap();
+            let pages = [ids[0].clone(), exact.clone()];
+            crate::bundle::submit::submit_bundle_locked(&s.root, &s.project, &pages, 106)
+                .await
+                .unwrap()
+        };
+        let spool = returned(&s, &bundle_id, vec![2]).await;
+        let container = usnm_store::open(s.project.join("container").to_str().unwrap()).unwrap();
+        let store = container.as_ref();
+        assert_eq!(
+            put_spool(store, Some(&s.root), &spool, &exact, None, None)
+                .await
+                .unwrap(),
+            Spooled::Files(1)
+        );
+        // The server journal is not requeued: no single-page unit follows.
+        let r = load(&s.root, &exact).unwrap();
+        assert_eq!(
+            (r.stage, r.bundle.as_deref(), r.unbundled),
+            (Stage::Submitted, Some(bundle_id.as_str()), None)
+        );
+        assert!(!store
+            .exists(&format!("spool/{exact}/{}", crate::handoff::REQUEUED))
+            .await
+            .unwrap());
+        let down = s.project.join("down");
+        assert_eq!(
+            get_spool(store, &exact, &down).await.unwrap(),
+            Spool::Files(None)
+        );
+        let marker =
+            std::fs::read_to_string(down.join(format!("usnm_{exact}_no_output_files"))).unwrap();
+        assert!(marker.starts_with(EXACT_ONLY_NOTE), "{marker}");
+        collected_as_no_output(&s, &down, &exact).await;
+        // The bundle's other page publishes as before.
+        assert_eq!(
+            put_spool(store, Some(&s.root), &spool, &ids[0], None, None)
+                .await
+                .unwrap(),
+            Spooled::Files(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reserved_exact_only_page_is_settled_without_a_workunit() {
+        // #2600: reserved, alone or requeued out of a bundle before this change, it is never
+        // given to BOINC. The marker in `results` is what the inventory reports as its spool.
+        let (s, ids) = Server::new(&[1]);
+        let (alone, requeued) = (s.exact(2), s.exact(3));
+        let mut r = load(&s.root, &requeued).unwrap();
+        r.unbundled = Some("b".repeat(64));
+        save(&s.root, &r).unwrap();
+        // No results directory: nothing is written and the step fails, submitting nothing.
+        assert!(
+            submit(&s.root, &s.project, std::slice::from_ref(&alone), Some(106))
+                .await
+                .is_err()
+        );
+        assert!(s.calls().is_empty());
+        let results = s.project.join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        for id in [&alone, &requeued] {
+            let out = submit(&s.root, &s.project, std::slice::from_ref(id), Some(106))
+                .await
+                .unwrap();
+            assert_eq!(out.alone, vec![id.clone()]);
+            let marker = results.join(format!("usnm_{id}_no_output_files"));
+            assert_eq!(std::fs::read(&marker).unwrap(), EXACT_ONLY_NOTE.as_bytes());
+            assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
+            // Again: the marker is there and nothing changes.
+            crate::submit::submit(&s.root, &s.project, id)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&marker).unwrap(), EXACT_ONLY_NOTE.as_bytes());
+        }
+        assert!(s.calls().is_empty());
+        // Beside other pages, it goes alone and the rest still make a bundle.
+        let (more, other) = (s.exact(4), s.plain(5));
+        let out = submit(
+            &s.root,
+            &s.project,
+            &[ids[0].clone(), more.clone(), other],
+            Some(106),
+        )
+        .await
+        .unwrap();
+        assert_eq!((out.alone, out.bundles.len()), (vec![more.clone()], 1));
+        let calls = s.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].contains(&more));
+        // The hand-off collect then fails it for good, as a unit with no output files.
+        for id in [&alone, &requeued, &more] {
+            collected_as_no_output(&s, &results, id).await;
+        }
     }
 }

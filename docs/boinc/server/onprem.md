@@ -422,7 +422,7 @@ Children already stranded that way are taken out of the live hand-off with
 **Reason and deadline.** `RETRY_REASON` is `slow-class` or `segfault-once`. A slow-class retry needs
 `RETRY_TIMEOUT_SECS` (`--timeout-secs`, up to 3600), longer than the parent's, since the same deadline
 runs out again. A segfault-once retry keeps the parent's settings, takes no deadline, and is for a
-first attempt only. The child uses the image and app version given (the current released worker's
+first attempt only. An `exact-identity` retry (#2600) is described below. The child uses the image and app version given (the current released worker's
 digest and its `usnm_ocr` version, as for `usnm-boinc retry`) and goes through normal validation: no
 trust shortcut, and the usual gold, spot-check and import checks apply to its result.
 
@@ -488,6 +488,38 @@ pass them publishes no `usnm_platform_family`. An import with no host id still p
 image and job id, and logs `boinc_import_no_host`. No worker release or parquet change is
 involved. Pages published before this carry none of it; the BOINC database has the host for them
 (workunit `usnm_<job id>`, canonical result's `hostid`).
+
+### Exact-identity retries (#2600)
+
+Between #2574 and #2601 the exporter named some first attempts by the job's exact identity, the
+hash of its exact score. Workers built before #2574 hash the legacy score, so every such job fails
+on them with "job identity mismatch". `Job::exact_only` finds these jobs: the id is the exact
+identity and not the legacy one. A retry's id always hashes the legacy score, so a child of one of
+these jobs runs anywhere.
+
+The server never submits such a job. `usnm-boinc submit` settles a reserved one as failed with no
+output files (the server's own `usnm_<id>_no_output_files` marker in the results directory) and
+makes no workunit. A bundle leaves them out, and a bundled one that fails in its bundle is settled
+the same way (the marker goes to the hand-off spool) instead of being requeued as a single. The
+controller then collects each as failed and dead-letters its claim, as it does for an errored or
+cancelled workunit. The cloud submit path skips them.
+
+Their pages are read again by one operator step, given an explicit list of job ids:
+
+```sh
+--target handoff --step retry --var RETRY_REASON=exact-identity --var RETRY_JOBS=<id>[,<id>...] \
+  --var RETRY_IMAGE=sha256:<released worker> --var RETRY_APP_VERSION=<n> \
+  --var RETRY_REVIEWED=<text> [--var RETRY_DRY_RUN=1]
+```
+
+Each job must prove itself, or it is refused and the others go on: its id is exact-only and it is
+a first attempt; its journal is failed with terminal fields; its terminal marker (an error mask,
+for example 16 for an operator's cancel, or no output files) is still in the hand-off spool and
+gives those same fields; it has no output anywhere (as for any retry from here); and its claim
+ended `dead_lettered`. No wu-terminal proof or nonce is read, and the reason takes no deadline or
+target hosts: the child keeps the parent's settings. The step prints `checked`, `retried` or
+`refused` with each id (and the child's id), then a count line, and fails if any was refused. A
+dry run reserves nothing.
 
 ## What runs on the host
 

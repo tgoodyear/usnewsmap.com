@@ -80,6 +80,17 @@ impl Fx {
         dead_lettered: bool,
         outcome_at: Option<DateTime<Utc>>,
     ) -> Self {
+        Self::build_with(queue_fed, dead_lettered, outcome_at, false).await
+    }
+
+    /// `exact` makes the parent an exact-only first attempt (#2600): a score the two identities
+    /// hash apart, and the exact one as its id.
+    async fn build_with(
+        queue_fed: bool,
+        dead_lettered: bool,
+        outcome_at: Option<DateTime<Utc>>,
+        exact: bool,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let open = |name: &str| usnm_store::open(temp.path().join(name).to_str().unwrap()).unwrap();
         let (handoff, curated, reference, out) = (
@@ -108,6 +119,11 @@ impl Fx {
         job.scan.bytes = page.len() as u64;
         job.scan.sha256 = boinc::sha256(&page);
         job.id = job.identity().unwrap();
+        if exact {
+            job.message.score = Some(0.235_294_117_647_058_82);
+            job.id = job.exact_identity().unwrap();
+            assert!(job.exact_only().unwrap());
+        }
         // Failed for good, but the journal predates terminal fields.
         let mut parent = Record {
             job,
@@ -1517,4 +1533,163 @@ async fn a_child_is_journaled_under_its_live_parents_journal_plan() {
     assert!(error.contains("lineage in plan slow-class"), "{error}");
     // A fixed page list keeps its pages, so its archived root is still retried.
     refuse_unowned(&Fx::new().await.parent).unwrap();
+}
+
+/// An exact-only parent (#2600) as the controller leaves it: collected as failed with the
+/// terminal fields `marker` gives (`None` is no output files), the marker in the hand-off spool,
+/// the claim dead-lettered and the journal live. The wu-terminal proof is gone: it is not read.
+async fn exact_parent(marker: Option<&[u8]>) -> Fx {
+    let mut fx = Fx::build_with(true, true, None, true).await;
+    fx.parent.terminal = Some(TerminalFailure::from_marker(marker));
+    fx.parent.error = Some(crate::terminal_reason(
+        marker,
+        fx.parent.job.engine.timeout_secs,
+    ));
+    let wu = fx.workunit();
+    let (name, bytes) = match marker {
+        Some(m) => (format!("{wu}_error"), m.to_vec()),
+        None => (format!("{wu}_no_output_files"), Vec::new()),
+    };
+    fx.handoff
+        .put(
+            &format!("spool/{}/{name}", fx.id()),
+            bytes,
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+    fx.put_claim(Some("dead_lettered")).await;
+    fx.put_live().await;
+    fx.remove(WU_PROOF_PATH);
+    fx
+}
+
+fn exact_request(fx: &Fx) -> Request<'_> {
+    Request {
+        nonce: "",
+        timeout_secs: None,
+        reason: Reason::ExactIdentity,
+        reviewed_reason: "reviewed: exact-only id, failed on every worker (#2600)",
+        ..fx.request(None)
+    }
+}
+
+#[tokio::test]
+async fn an_exact_only_parent_gets_a_legacy_id_child_from_its_journal_and_marker() {
+    // Cancelled by the operator (mask 16), failed on the workers (mask 2), or settled by the
+    // server without a workunit (no output files): one path for all three.
+    for marker in [Some(&b"0x10\n"[..]), Some(&b"0x2\n"[..]), None] {
+        let fx = exact_parent(marker).await;
+        let request = exact_request(&fx);
+        let dry = Request {
+            dry_run: true,
+            ..exact_request(&fx)
+        };
+        assert_eq!(fx.run(&dry).await.unwrap(), Outcome::Checked);
+        fx.assert_untouched().await;
+        let Outcome::Prepared { child, exported } = fx.run(&request).await.unwrap() else {
+            panic!("expected a prepared child");
+        };
+        assert!(exported);
+        let record: Record = serde_json::from_slice(
+            &fx.handoff
+                .get(&format!("dispatch/jobs/{child}/record.json"))
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        // The id every worker accepts, the parent's settings, the reason in the note.
+        assert_eq!(record.job.id, record.job.identity().unwrap());
+        assert!(!record.job.exact_only().unwrap());
+        assert_eq!(record.job.attempt, 1);
+        assert_eq!(record.job.retry_of.as_deref(), Some(fx.id()));
+        assert_eq!(
+            record.job.engine.timeout_secs,
+            fx.parent.job.engine.timeout_secs
+        );
+        assert_eq!(
+            record.retry.unwrap().provenance.unwrap().reason,
+            Reason::ExactIdentity
+        );
+        // A repeat finds the child and reserves nothing more.
+        assert_eq!(
+            fx.run(&request).await.unwrap(),
+            Outcome::Prepared {
+                child,
+                exported: false
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_exact_identity_retry_refuses_a_job_that_does_not_prove_itself() {
+    let marker = Some(&b"0x10\n"[..]);
+    // Not exact-only: an ordinary id is retried for its own reasons.
+    let mut fx = Fx::queue_fed().await;
+    fx.parent.terminal = Some(TerminalFailure::from_marker(marker));
+    fx.parent.error = Some(crate::terminal_reason(
+        marker,
+        fx.parent.job.engine.timeout_secs,
+    ));
+    fx.put_live().await;
+    fx.put_claim(Some("dead_lettered")).await;
+    fx.refused(&exact_request(&fx), "hashes the exact score")
+        .await;
+
+    let fx = exact_parent(marker).await;
+    for (request, why) in [
+        (
+            Request {
+                nonce: NONCE,
+                ..exact_request(&fx)
+            },
+            "reads no wu-terminal proof",
+        ),
+        (
+            Request {
+                timeout_secs: Some(3600),
+                ..exact_request(&fx)
+            },
+            "keeps the parent's settings",
+        ),
+    ] {
+        fx.refused(&request, why).await;
+    }
+    // The claim must be dead-lettered.
+    fx.put_claim(None).await;
+    fx.refused(&exact_request(&fx), "not conclusively deleted")
+        .await;
+    fx.put_claim(Some("dead_lettered")).await;
+    // The marker must still be in the hand-off; nothing is rebuilt for it.
+    let wu = fx.workunit();
+    fx.remove(&format!("spool/{}/{wu}_error", fx.id()));
+    fx.refused(&exact_request(&fx), "no terminal marker").await;
+    // Its journal must be failed with that marker's terminal fields.
+    let fx = exact_parent(marker).await;
+    let mut other = fx.parent.clone();
+    other.terminal = Some(TerminalFailure::from_marker(Some(b"0x2\n")));
+    fx.handoff
+        .put(
+            &format!("dispatch/jobs/{}/record.json", fx.id()),
+            serde_json::to_vec_pretty(&other).unwrap(),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    fx.refused(&exact_request(&fx), "not failed with the terminal")
+        .await;
+    // No output anywhere.
+    let fx = exact_parent(marker).await;
+    let wu = fx.workunit();
+    fx.handoff
+        .put(
+            &format!("spool/{}/{wu}__file_text.txt", fx.id()),
+            b"HELLO".to_vec(),
+            "text/plain",
+        )
+        .await
+        .unwrap();
+    fx.refused(&exact_request(&fx), "holds output").await;
 }

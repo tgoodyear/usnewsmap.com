@@ -453,6 +453,16 @@ async fn submit_unit(
         record.stage == Stage::Reserved,
         "job is not reserved; uncertain submissions require reconciliation"
     );
+    // An exact-only job (#2600) fails on every worker built before #2574: it gets no
+    // workunit, and is settled as failed for an exact-identity retry instead.
+    if record.bundle.is_none() && record.job.exact_only()? {
+        let wrote = crate::bundle::spool::settle_exact_only(&project, &record)?;
+        eprintln!(
+            "job {id} is exact-only (#2600); not submitted, {} as failed with no output files",
+            if wrote { "settled" } else { "already settled" }
+        );
+        return Ok(());
+    }
     let is_retry = record.retry.is_some();
     let pin = if is_retry {
         None
