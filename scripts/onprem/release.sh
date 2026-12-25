@@ -217,29 +217,38 @@ staged_version() {
 # What the curate step leaves for seed, and for a reader: the batches it queued.
 CURATE_REPORT=$RUN/curate-report.tsv
 # The format of the staged version $1's ocr_local_pages.bin (usnm_state::ocr_local): the byte after
-# "USNMOLP". 0 when the version has no such file.
+# "USNMOLP". 0 when the version has no such file, so a file that says 0 is refused.
 staged_format() {
   local file=$RUN/reference/$1/ocr_local_pages.bin head
   [ -e "$file" ] || { echo 0; return; }
   head=$(od -An -v -tx1 -N8 "$file" | tr -d ' \n')
-  [[ $head =~ ^55534e4d4f4c50([0-9a-f]{2})$ ]] || die "$file isn't a list of our OCR's pages"
+  [[ $head =~ ^55534e4d4f4c50([0-9a-f]{2})$ && ${BASH_REMATCH[1]} != 00 ]] || die "$file isn't a list of our OCR's pages"
   echo "$((16#${BASH_REMATCH[1]}))"
 }
 # Waits until the API at $2 (named $1 in messages) answers /v1/meta, and dies unless it reads format
-# $3 of ocr_local_pages.bin. An API from before the field was added names none, and reads 1.
+# $3 of ocr_local_pages.bin. An API from before the field was added names none, and reads 1. With
+# "primary" as $4, an answer the edge took from the Azure spare (X-USNM-Origin: azure) doesn't count.
 reads_format() {
-  local name=$1 url=$2 want=$3 seen try
+  local name=$1 url=$2 want=$3 primary=${4:-} seen try headers problem
+  headers=$(mktemp)
   for ((try = 1; try <= READY_TRIES; try++)); do
-    if seen=$(curl -fsS --max-time 10 "$url/v1/meta" | jq -r 'if .index_version then .reads.ocr_local_pages // 1 else empty end') &&
-      [[ $seen =~ ^[0-9]+$ ]]; then
+    problem="$name's /v1/meta doesn't answer"
+    if ! seen=$(curl -fsS --max-time 10 -D "$headers" "$url/v1/meta" | jq -r 'if .index_version then .reads.ocr_local_pages // 1 else empty end') ||
+      ! [[ $seen =~ ^[0-9]+$ ]]; then
+      :
+    elif [ -n "$primary" ] && grep -Eiq '^x-usnm-origin:[[:space:]]*azure[[:space:]]*$' "$headers"; then
+      problem="the Azure spare answered for $name"
+    else
+      rm -f "$headers"
       [ "$seen" -ge "$want" ] ||
         die "$name ($url) reads format $seen of ocr_local_pages.bin and the staged version has format $want, so it couldn't load the version: deploy a newer API there first (docs/operations/search-serving.md, \"Rolling the spare\"). Nothing was copied"
       echo "$name reads format $want of ocr_local_pages.bin"
       return
     fi
-    echo "try $try of $READY_TRIES: $name's /v1/meta doesn't answer" >&2
+    echo "try $try of $READY_TRIES: $problem" >&2
     [ "$try" -ge "$READY_TRIES" ] || sleep "$READY_WAIT"
   done
+  rm -f "$headers"
   die "$name ($url) didn't answer /v1/meta in $READY_TRIES tries, so whether it can load the version isn't known. Nothing was copied"
 }
 # The batch records a listing queued in state file $1, one per line: the batch with its version,
@@ -524,7 +533,7 @@ case "$STEP" in
         [ -n "$APP_URL" ] && [ -n "$SPARE_URL" ] ||
           die "$V has format $format of ocr_local_pages.bin, which an older API can't load: give --app-url (the public API) and --spare-url (the Azure spare), and the step checks that both read it"
         [ "$APP_URL" != "$SPARE_URL" ] || die "--app-url and --spare-url name the same API"
-        reads_format "the public API" "$APP_URL" "$format"
+        reads_format "the public API" "$APP_URL" "$format" primary
         reads_format "the Azure spare" "$SPARE_URL" "$format"
       fi
     fi

@@ -210,6 +210,8 @@ class App(http.server.BaseHTTPRequestHandler):
     def reply(self, status, body, advertised=None):
         self.send_response(status)
         self.send_header("Content-Length", str(len(body) if advertised is None else advertised))
+        if self.server.served["origin"]:
+            self.send_header("X-USNM-Origin", self.server.served["origin"])
         self.end_headers()
         self.wfile.write(body)
 
@@ -218,13 +220,14 @@ class App(http.server.BaseHTTPRequestHandler):
 
 
 class Ready(ReleaseScript):
-    def serve(self, version=VERSION, readyz_failures=0, meta_cut=False, reads=None):
+    def serve(self, version=VERSION, readyz_failures=0, meta_cut=False, reads=None, origin=None):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), App)
         server.served = {
             "version": version,
             "readyz_failures": readyz_failures,
             "meta_cut": meta_cut,
             "reads": reads,
+            "origin": origin,
             "requests": [],
         }
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -354,6 +357,17 @@ class PublishReaders(ReleaseScript):
         self.refused(p, "didn't answer /v1/meta in 2 tries")
         self.assertEqual(len(cut.served["requests"]), 2)
 
+    def test_the_spare_answering_for_the_public_api_stops_it(self):
+        self.staged()
+        spare = self.serve(reads=2, origin="azure")
+        p = self.publish("--app-url", self.url(spare), "--spare-url", self.url(self.serve(reads=2)))
+        self.refused(p, "the Azure spare answered for the public API")
+        self.assertIn("isn't known", p.stderr)
+        # On-prem's own answer through the edge counts, and so does the spare's as the spare.
+        public = self.serve(reads=2, origin="onprem")
+        p = self.publish("--app-url", self.url(public), "--spare-url", self.url(spare))
+        self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_it_needs_two_different_urls(self):
         self.staged()
         url = self.url(self.serve(reads=2))
@@ -364,6 +378,10 @@ class PublishReaders(ReleaseScript):
 
     def test_an_unknown_file_stops_it(self):
         self.staged(b"SOMETHING")
+        self.refused(self.publish(), "isn't a list of our OCR's pages")
+
+    def test_a_file_that_says_format_0_stops_it(self):
+        self.staged(b"USNMOLP\x00")
         self.refused(self.publish(), "isn't a list of our OCR's pages")
 
     def test_the_first_format_needs_no_urls(self):
