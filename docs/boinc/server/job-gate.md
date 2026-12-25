@@ -16,7 +16,7 @@ The refusal of exact-identity jobs ([onprem.md](onprem.md#exact-identity-retries
 
 ## The exporter build
 
-`exporter_build` in a job's `record.json` is the full commit of the `usnm-boinc` that made the job. The image build passes it in (`USNM_GIT_SHA`); a binary built without it writes no field. A record without the field loads as before, and is reported as made by build `unrecorded`. The build is not part of the job file, so job ids and what a worker reads do not change.
+`exporter_build` in a job's `record.json` is the commit, in full, from which the `usnm-boinc` that made the job was compiled. The image build passes it in (`USNM_GIT_SHA`); a binary built without it writes no field. It can be older than the commit of the server image: `build-boinc-images.sh` uses the last binary again when none of its inputs changed, and that binary still names its own commit. So take a build from the records, not from an image's tag. A record without the field loads as before, and is reported as made by build `unrecorded`. The build is not part of the job file, so job ids and what a worker reads do not change.
 
 Every reader of a record refuses a field it does not know, so turn it on in this order:
 
