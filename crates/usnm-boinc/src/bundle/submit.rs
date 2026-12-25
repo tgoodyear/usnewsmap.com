@@ -228,6 +228,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
                 "a bundle's pages belong to one plan"
             );
         }
+        Bundle::new(group.iter().map(|id| records[id].job.clone()).collect())?;
     }
     // A line job's pin is a docker_lines version, which serves only batch 1621 (#1621), and a
     // bundle's is a docker one: one --app-version-num can't serve both, so refuse before
@@ -1184,6 +1185,18 @@ pub(crate) mod tests {
         let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
         let error = format!("{:#}", refused.unwrap_err());
         assert!(error.contains("belong to one plan"), "{error}");
+        assert!(s.calls().is_empty());
+        // Pages that can't share a bundle, here for their deadlines.
+        let (s, mut ids) = Server::new(&[1, 2, 3]);
+        let mut other = job(4);
+        other.engine.timeout_secs -= 1;
+        other.id = other.identity().unwrap();
+        ids.push(s.put(4, other));
+        let units = vec![ids[0..2].to_vec(), ids[2..4].to_vec()];
+        let refused = submit_units(&s.root, &s.project, &units, Some(106), 1).await;
+        let error = format!("{:#}", refused.unwrap_err());
+        assert!(error.contains("unit 2 of 2"), "{error}");
+        assert!(error.contains("share one image"), "{error}");
         assert!(s.calls().is_empty());
         // A line job in one unit and a bundle in another: one version can't serve both.
         let (s, ids) = Server::new(&[1, 2, 3]);

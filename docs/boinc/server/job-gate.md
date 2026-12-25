@@ -63,7 +63,7 @@ A pairing is one exporter build, one worker version and one kind of job. With `U
 | `open`    | Sends them all                                                               |
 | `stopped` | Sends none, until an operator sets the pairing again                         |
 
-A trial pairing opens by itself when 3 of its first workunits have a valid result, from at least two computers. If 24 have gone out and it has not opened, it waits for an operator. A bundle counts as one workunit, and one in which any page failed does not count as a success: BOINC calls its result valid all the same.
+A trial pairing opens by itself when 3 of its first workunits have a valid result, from at least two computers. If 24 have gone out and it has not opened, it waits for an operator. A bundle counts as one workunit, and one in which any page failed does not count as a success: BOINC calls its result valid all the same. Nor does a workunit that BOINC failed or cancelled for good, even with a good result.
 
 A job that is not sent is refused as an untested kind is: it stays `reserved`, its reason is in `gate/refused/`, and the plan's next submit tries it again. No page is lost when a pairing closes. With the setting on, a bundle holds pages of one build only. A job with no pinned version must pass for every page worker listed.
 

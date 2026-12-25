@@ -200,7 +200,7 @@ impl Entry {
         let good: Vec<&Sent> = self
             .first_batch
             .values()
-            .filter(|s| !s.succeeded_on.is_empty())
+            .filter(|s| !s.failed && !s.succeeded_on.is_empty())
             .collect();
         let hosts: BTreeSet<&u64> = good.iter().flat_map(|s| &s.succeeded_on).collect();
         if self.state == State::Trial && good.len() >= OPEN_AFTER && hosts.len() >= COMPUTERS {
@@ -682,6 +682,9 @@ mod tests {
         };
         assert!(see(&s, &one("7:106"), "").await.is_empty());
         assert!(see(&s, &one("8:110"), "").await.is_empty());
+        // Nor one with a good result that BOINC failed or cancelled for good.
+        let failed = format!("usnm_{}\t1\t8:106\n", ids[4]);
+        assert!(see(&s, &failed, "").await.is_empty());
         assert_eq!(state(&s, &page), Some(State::Trial));
         let rows = one("7:106") + &format!("usnm_{}\t0\t8:106\n", ids[3]);
         let changed = see(&s, &rows, "").await;
