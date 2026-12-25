@@ -321,7 +321,10 @@ pub async fn close_if_behind(db: &Db, file: &Path) -> anyhow::Result<bool> {
             let mut out = std::fs::File::create(&new)?;
             out.write_all(&serde_json::to_vec(&now)?)?;
             out.sync_all()?;
-            std::fs::rename(&new, file)
+            std::fs::rename(&new, file)?;
+            // The new name has to survive a power cut too.
+            let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty());
+            std::fs::File::open(dir.unwrap_or(Path::new(".")))?.sync_all()
         };
         write().with_context(name)?;
     }

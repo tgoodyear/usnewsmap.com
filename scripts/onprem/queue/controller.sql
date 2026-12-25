@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS usnm_controller.ledger (
 INSERT INTO usnm_controller.ledger DEFAULT VALUES ON CONFLICT DO NOTHING;
 
 -- One row, which every plan locks before it reads, checks or changes room. event_no counts
--- reservations and settlements.
+-- reservations, settlements, page owners taken and new lease generations.
 CREATE TABLE IF NOT EXISTS usnm_controller.room_lock (
   one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row),
   event_no bigint NOT NULL DEFAULT 0

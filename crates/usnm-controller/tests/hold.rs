@@ -148,7 +148,7 @@ async fn pg_controller_a_killed_holder_is_replaced_and_a_stopped_one_releases() 
     let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
     let mut seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
     assert_eq!(seen["restore_no"], restore_no);
-    seen["event_no"] = (seen["event_no"].as_i64().unwrap() + 1).into();
+    seen["event_no"] = (seen["event_no"].as_i64().unwrap() + 1000).into();
     std::fs::write(dir.join("seen"), seen.to_string()).unwrap();
     let mut holder = hold(&dir);
     let mut state = serde_json::Value::Null;

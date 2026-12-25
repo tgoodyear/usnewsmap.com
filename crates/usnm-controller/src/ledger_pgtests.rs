@@ -553,6 +553,41 @@ async fn pg_controller_a_restore_stops_every_worker_until_the_rows_are_rebuilt()
     assert_eq!((open[0].generation, open[0].note.as_str()), (0, "job a"));
 }
 
+/// A snapshot that lost only a new generation, or only a page's owner, is behind the holder's file.
+#[tokio::test]
+async fn pg_controller_a_ledger_behind_the_holders_file_is_closed() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let file = std::env::temp_dir().join(format!("usnm-seen-{}", std::process::id()));
+    for lost in ["generation", "owner"] {
+        let Some(db) = opened(Mode::Live).await else {
+            return;
+        };
+        let _ = std::fs::remove_file(&file);
+        let look = async || restore::close_if_behind(&db, &file).await.unwrap();
+        let noted = || std::fs::read_to_string(&file).unwrap();
+        assert!(!look().await);
+        let mut before = noted();
+        let fence = worker(&db, "seen").await;
+        if lost == "owner" {
+            assert!(!look().await);
+            before = noted();
+            db.transaction(async |t| take_pages(t, &fence, &pages(&["p"])).await)
+                .await
+                .unwrap();
+        }
+        assert!(!look().await);
+        assert_ne!(noted(), before, "{lost}");
+
+        let back = "UPDATE usnm_controller.room_lock SET event_no = event_no - 1";
+        sql(&db, back).await;
+        assert!(look().await, "{lost}");
+        assert_eq!(restore::state(&db).await.unwrap().mode, "closed");
+        // Closing raised the restore number, so the ledger is not behind any more.
+        assert!(!look().await);
+    }
+    std::fs::remove_file(&file).unwrap();
+}
+
 #[test]
 fn a_restore_input_says_each_page_once_and_nothing_unknown() {
     let good = r#"{"restore_no":1,"pages":[{"plan":"a","page":"p"}],"charges":[{"plan":"a","journals":2,"note":""}]}"#;

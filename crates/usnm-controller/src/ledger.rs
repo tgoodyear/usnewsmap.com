@@ -320,8 +320,10 @@ async fn room_lock(t: &Transaction<'_>, restore_no: i64, ticket: &Ticket) -> any
     Ok(())
 }
 
-/// The next place in the order of events. The caller holds the room lock.
-async fn event(t: &Transaction<'_>) -> anyhow::Result<i64> {
+/// The next place in the order of events; locks the room. Whatever a restored copy of the database
+/// must not lose unnoticed takes one: a reservation, a settlement, a page's new owner, and a new
+/// generation (see [`crate::restore::close_if_behind`]).
+pub(crate) async fn event(t: &Transaction<'_>) -> anyhow::Result<i64> {
     Ok(t.query_one(
         "UPDATE usnm_controller.room_lock SET event_no = event_no + 1 RETURNING event_no",
         &[],
@@ -579,6 +581,7 @@ pub async fn take_pages(
     if fence.mode == Mode::Shadow {
         return Ok(Vec::new());
     }
+    event(t).await?;
     let mut others: BTreeSet<&str> = pages.iter().map(String::as_str).collect();
     // In one order, so two plans that take the same pages cannot wait for each other. The update
     // locks a row that is there already, whoever owns it, so no page is given up in between.

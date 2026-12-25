@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_postgres::Transaction;
 
 use crate::db::Db;
-use crate::ledger::gate;
+use crate::ledger::{event, gate};
 
 /// What an attempt at a lease found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +56,7 @@ pub async fn acquire(db: &Db, plan: &str, holder: &str, ttl: Duration) -> anyhow
             return Ok(Taken::Busy);
         }
         if !same {
+            event(t).await?;
             t.execute(
                 "DELETE FROM usnm_controller.lease_workers WHERE plan=$1",
                 &[&plan],
