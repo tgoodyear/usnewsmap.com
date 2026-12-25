@@ -4,6 +4,7 @@
 //! for the whole bundle (`crate::submit::reconcile`).
 use crate::{atomic, atomic_download, dir, load, read, save, Lock, Stage};
 use anyhow::{ensure, Context};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::process::Command;
@@ -188,19 +189,16 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     let mut bundles = vec![];
     // With the pairing gate on, a bundle holds the pages of one exporter build, so a build that
     // is refused holds back no other's.
-    let mut builds: Vec<(Option<&str>, Vec<(String, u64)>)> = vec![];
+    let mut builds: BTreeMap<Option<&str>, Vec<_>> = BTreeMap::new();
     for page in together {
         let build = (settings.pairings == crate::gate::Mode::On)
             .then(|| crate::gate::build_of(&records[&page.0]));
-        match builds.iter_mut().find(|(b, _)| *b == build) {
-            Some((_, pages)) => pages.push(page),
-            None => builds.push((build, vec![page])),
-        }
+        builds.entry(build).or_default().push(page);
     }
     let limit = boinc::bundle::MAX_PAGES_BYTES as u64;
     for mut group in builds
-        .into_iter()
-        .flat_map(|(_, pages)| by_bytes(pages, limit))
+        .into_values()
+        .flat_map(|pages| by_bytes(pages, limit))
     {
         // A bundle's id comes from its pages, so the pages of a bundle that failed as a whole,
         // claimed together again, would make that same bundle: its old workunit and failed

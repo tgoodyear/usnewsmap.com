@@ -158,7 +158,7 @@ impl Settings {
         pairings: Mode::Off,
     };
     pub fn from_env() -> anyhow::Result<Self> {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(settings) = tests::SETTINGS.get() {
             return Ok(settings);
         }
