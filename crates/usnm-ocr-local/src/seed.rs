@@ -1436,8 +1436,9 @@ pub async fn run(
     if opts.dry_run {
         return seed(state, stores, opts, None).await;
     }
+    // Not cut short by `opts.deadline`: that only ends the ranking of units, and what is ranked or
+    // fetched already is still seeded after it.
     let wait_until = Instant::now() + LOCK_WAIT;
-    let wait_until = opts.deadline.map_or(wait_until, |d| d.min(wait_until));
     let lease = Lease::take_waiting(state, owner, Some(wait_until)).await?;
     let result = seed(state, stores, opts, Some(&lease)).await;
     drop(lease);

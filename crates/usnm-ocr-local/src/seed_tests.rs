@@ -2563,3 +2563,16 @@ async fn a_run_gives_up_on_the_lock_with_time_left_and_queues_nothing() {
     assert!(waited > 14 * minute && waited <= 15 * minute, "{waited:?}");
     assert_eq!(fx.queue.approximate_count(BULK).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn a_run_past_its_ranking_deadline_still_takes_the_lock() {
+    let fx = fixture().await;
+    // Ranks and stores the units.
+    fx.seed(&plan(1)).await.unwrap();
+    let late = Options {
+        deadline: Some(tokio::time::Instant::now()),
+        ..plan(5)
+    };
+    let r = fx.seed(&late).await.unwrap();
+    assert!(r.queued > 0);
+}
