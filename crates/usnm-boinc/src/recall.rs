@@ -47,9 +47,9 @@ pub struct Filter {
     /// The job kind, as in boinc/project/served-ocr-workers.json.
     #[arg(long)]
     pub kind: Option<String>,
-    /// The worker version. A unit with no pinned version matches by the versions it is out with,
-    /// or every version while no computer holds it.
-    #[arg(long)]
+    /// The worker version. A unit with no pinned version matches by the version it is out with,
+    /// or, while no computer holds it, every listed worker that takes pages.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub app_version_num: Option<u32>,
 }
 
@@ -72,11 +72,15 @@ pub struct Unit {
 }
 
 impl Unit {
-    fn could_run_on(&self, version: u32) -> bool {
+    /// `takes_unpinned`: whether worker `version` can be sent a unit with no pinned version.
+    fn could_run_on(&self, version: u32, takes_unpinned: bool) -> bool {
         if self.pinned > 0 {
             return self.pinned == version;
         }
-        self.held_with.is_empty() || self.held_with.contains(&version)
+        if self.in_progress > 0 {
+            return self.held_with == BTreeSet::from([version]);
+        }
+        takes_unpinned
     }
 }
 
@@ -199,7 +203,8 @@ where
         }
     }
     if let Some(version) = filter.app_version_num {
-        units.retain(|u| u.could_run_on(version));
+        let takes_unpinned = gate::takes_unpinned(version)?;
+        units.retain(|u| u.could_run_on(version, takes_unpinned));
     }
     Ok(units)
 }
@@ -213,7 +218,8 @@ pub struct RecallArgs {
     pub database: Database,
     #[command(flatten)]
     pub filter: Filter,
-    /// Also take units a computer holds now; it is told to stop on its next request.
+    /// Also take units a computer holds now. It may finish the task, whose result nothing uses:
+    /// BOINC tells it to stop only if the project's config has `send_result_abort`.
     #[arg(long)]
     pub in_progress: bool,
     /// Cancel them. Without it the command only lists. Needs --build, --kind and
@@ -222,24 +228,66 @@ pub struct RecallArgs {
     pub apply: bool,
 }
 
+/// How long after its last cancel a recall looks at the cancelled units again, as
+/// `targeted-stranded.py` does.
+const LATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The results of `names` that can still run.
+fn live_sql(names: &[&String]) -> String {
+    let names = names
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "SELECT w.name, COUNT(*) FROM workunit w JOIN result r ON r.workunitid=w.id \
+         WHERE w.name IN ({names}) AND r.server_state IN (2,4) GROUP BY w.id, w.name"
+    )
+}
+
+/// The cancelled units with more live results than a computer held when they were listed. The
+/// scheduler reads a targeted unit before it makes its result, outside any transaction, so it
+/// can send one as the cancel commits.
+async fn late<Q>(cancelled: &BTreeMap<String, u64>, query: Q) -> anyhow::Result<Vec<String>>
+where
+    Q: AsyncFn(String) -> anyhow::Result<String>,
+{
+    let mut late = vec![];
+    let names: Vec<&String> = cancelled.keys().collect();
+    for names in names.chunks(NAMES_PER_QUERY) {
+        for line in query(live_sql(names)).await?.lines() {
+            let (name, live) = line.split_once('\t').context("unexpected result row")?;
+            let held = cancelled
+                .get(name)
+                .context("an unasked workunit came back")?;
+            if live.parse::<u64>()? > *held {
+                late.push(name.to_owned());
+            }
+        }
+    }
+    Ok(late)
+}
+
 /// Lists the open workunits of a pairing as JSON lines, with a summary last; cancels them only
 /// with `--apply`.
 pub async fn recall(args: RecallArgs) -> anyhow::Result<()> {
     let database = &args.database;
     let query = async |sql: String| database.query(&sql).await;
-    recall_with(&args, query, |line| println!("{line}")).await
+    recall_with(&args, query, LATE_WAIT, |line| println!("{line}")).await
 }
 
 async fn recall_with<Q>(
     args: &RecallArgs,
     query: Q,
+    late_wait: std::time::Duration,
     mut print: impl FnMut(serde_json::Value),
 ) -> anyhow::Result<()>
 where
     Q: AsyncFn(String) -> anyhow::Result<String>,
 {
     let units = open_units(&args.root, &args.filter, &query).await?;
-    let (mut jobs, mut held, mut cancelled, mut left) = (0, 0, 0, 0);
+    let (mut jobs, mut held, mut left) = (0, 0, 0);
+    let mut cancelled = BTreeMap::new();
     for unit in &units {
         jobs += unit.jobs;
         held += u64::from(unit.in_progress > 0);
@@ -250,17 +298,18 @@ where
         } else if !args.apply {
             "would cancel"
         } else {
-            let out = query(host_trust::cancel_sql(&unit.workunit, args.in_progress)?)
-                .await
-                .with_context(|| {
-                    format!(
-                        "cancelling {}, after {cancelled} cancelled; run it again for the rest",
-                        unit.workunit
-                    )
-                })?;
+            let version = args.filter.app_version_num;
+            let sql = host_trust::cancel_sql(&unit.workunit, args.in_progress, version)?;
+            let out = query(sql).await.with_context(|| {
+                format!(
+                    "cancelling {}, after {} cancelled; run it again for the rest",
+                    unit.workunit,
+                    cancelled.len()
+                )
+            })?;
             // It may have been sent out, or have come back good, since the inventory.
             if host_trust::cancelled(&out)? {
-                cancelled += 1;
+                cancelled.insert(unit.workunit.clone(), unit.in_progress);
                 "cancelled"
             } else {
                 left += 1;
@@ -271,10 +320,22 @@ where
         line["action"] = action.into();
         print(line);
     }
+    if !cancelled.is_empty() {
+        tokio::time::sleep(late_wait).await;
+    }
+    let late = late(&cancelled, &query)
+        .await
+        .context("looking at the cancelled units again")?;
     print(serde_json::json!({
         "summary": true, "apply": args.apply, "workunits": units.len(), "jobs": jobs,
-        "held_by_a_computer": held, "cancelled": cancelled, "left": left,
+        "held_by_a_computer": held, "cancelled": cancelled.len(), "left": left,
+        "sent_as_cancelled": late,
     }));
+    ensure!(
+        late.is_empty(),
+        "{} cancelled unit(s) were sent to a computer at the same moment; nothing uses their results",
+        late.len()
+    );
     Ok(())
 }
 
@@ -315,6 +376,9 @@ mod tests {
         let cancels = RefCell::new(vec![]);
         let mut lines = vec![];
         let query = async |sql: String| {
+            if sql.contains("server_state IN (2,4)") {
+                return Ok(String::new());
+            }
             if sql.starts_with("SELECT") {
                 return Ok(rows
                     .lines()
@@ -325,7 +389,7 @@ mod tests {
             cancels.borrow_mut().push(sql);
             Ok(format!("71\n{changed}\n"))
         };
-        recall_with(args, query, |line| lines.push(line))
+        recall_with(args, query, Default::default(), |line| lines.push(line))
             .await
             .unwrap();
         (lines, cancels.into_inner())
@@ -367,6 +431,7 @@ mod tests {
         assert_eq!(actions(&lines), ["cancelled", "left", "left"]);
         assert_eq!(cancels.len(), 1);
         assert!(cancels[0].contains(&units[0]) && cancels[0].contains("q.server_state=4"));
+        assert!(cancels[0].contains("w.app_version_num=106"));
 
         // The unit went out between the inventory and the cancel.
         let (lines, _) = run(&a, &rows, "0").await;
@@ -395,6 +460,61 @@ mod tests {
     }
 
     #[test]
+    fn an_unpinned_unit_matches_the_version_it_is_out_with_or_a_page_worker() {
+        let unit = |pinned, in_progress, held: &[u32]| Unit {
+            workunit: "usnm_a".into(),
+            jobs: 1,
+            builds: BTreeSet::new(),
+            kinds: BTreeSet::new(),
+            pinned,
+            held_with: held.iter().copied().collect(),
+            in_progress,
+            succeeded: 0,
+        };
+        assert!(unit(108, 0, &[]).could_run_on(108, false));
+        assert!(!unit(106, 0, &[]).could_run_on(108, true));
+        assert!(unit(0, 0, &[]).could_run_on(106, true));
+        assert!(!unit(0, 0, &[]).could_run_on(108, false));
+        assert!(unit(0, 1, &[106]).could_run_on(106, true));
+        // Out with another version, or with one BOINC has no row for.
+        assert!(!unit(0, 1, &[107]).could_run_on(106, true));
+        assert!(!unit(0, 1, &[]).could_run_on(106, true));
+    }
+
+    #[tokio::test]
+    async fn a_unit_sent_as_it_was_cancelled_fails_the_recall() {
+        let (s, ids) = Server::new(&[1, 2]);
+        let mut units: Vec<String> = ids.iter().map(|id| sent(&s, id, None)).collect();
+        units.sort();
+        let mut a = args(
+            &s.root,
+            Filter {
+                app_version_num: Some(106),
+                ..Filter::default()
+            },
+        );
+        (a.apply, a.in_progress) = (true, true);
+        // The second unit was held when listed: that result still running is no late one.
+        for (live, fails) in [(1, true), (0, false)] {
+            let mut summary = serde_json::Value::Null;
+            let query = async |sql: String| {
+                Ok(if sql.contains("server_state IN (2,4)") {
+                    format!("{}\t{live}\n{}\t1\n", units[0], units[1])
+                } else if sql.starts_with("SELECT") {
+                    format!("{}\t106\t0\t0\t\n{}\t106\t1\t0\t106\n", units[0], units[1])
+                } else {
+                    "1\n".into()
+                })
+            };
+            let done = recall_with(&a, query, Default::default(), |line| summary = line).await;
+            assert_eq!(done.is_err(), fails);
+            let late: Vec<&str> = units[..live].iter().map(String::as_str).collect();
+            assert_eq!(summary["sent_as_cancelled"], serde_json::json!(late));
+            assert_eq!(summary["cancelled"], 2);
+        }
+    }
+
+    #[test]
     fn applying_needs_a_whole_pairing() {
         #[derive(Debug, clap::Parser)]
         struct Cli {
@@ -417,6 +537,7 @@ mod tests {
         };
         assert!(!parse(&[]).unwrap().args.apply);
         assert!(parse(&["--apply", "--build", "x", "--kind", "page"]).is_err());
+        assert!(parse(&["--app-version-num", "0"]).is_err());
         let whole = ["--apply", "--build", "x", "--kind", "page"];
         assert!(
             parse(&[&whole[..], &["--app-version-num", "106"]].concat())

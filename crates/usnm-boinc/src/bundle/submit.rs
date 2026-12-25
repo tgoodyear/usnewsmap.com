@@ -169,14 +169,6 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         // that failed as a whole (`left_bundle`) may join another.
         if record.unbundled.is_some() || record.job.lines.is_some() || record.job.exact_only()? {
             alone.push(id.clone());
-        } else if crate::gate::refuse(
-            root,
-            &record,
-            app_version.filter(|v| *v > 0),
-            true,
-            settings,
-        )? {
-            continue;
         } else {
             together.push((id.clone(), record.job.scan.bytes));
         }
@@ -190,13 +182,24 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         // claimed together again, would make that same bundle: its old workunit and failed
         // spool would answer for the new attempt. The last page goes alone instead, which
         // gives the others a new id.
-        while group.len() > 1 && rejoins(&group, &records)? {
-            alone.extend(group.pop());
+        // Only pages still together are checked as a bundle's; one that goes alone is checked
+        // by its own submit. A refused page leaves, so the rest are looked at again.
+        loop {
+            while group.len() > 1 && rejoins(&group, &records)? {
+                alone.extend(group.pop());
+            }
+            if group.len() < 2 {
+                break;
+            }
+            let pages = group.len();
+            group = passing(root, group, &records, app_version, settings)?;
+            if group.len() == pages {
+                break;
+            }
         }
-        if group.len() == 1 {
-            alone.extend(group);
-        } else {
-            bundles.push(group);
+        match group.len() {
+            0 | 1 => alone.extend(group),
+            _ => bundles.push(group),
         }
     }
     for group in &bundles {
@@ -233,6 +236,24 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
         lines,
         app_version,
     })
+}
+
+/// The pages of a bundle `group` that the server's checks let into one.
+fn passing(
+    root: &Path,
+    group: Vec<String>,
+    records: &std::collections::HashMap<String, crate::Record>,
+    app_version: Option<u32>,
+    settings: crate::gate::Settings,
+) -> anyhow::Result<Vec<String>> {
+    let version = app_version.filter(|v| *v > 0);
+    let mut passing = vec![];
+    for id in group {
+        if !crate::gate::refuse(root, &records[&id], version, true, settings)? {
+            passing.push(id);
+        }
+    }
+    Ok(passing)
 }
 
 /// Submit reserved pages `ids` as one unit (2 to 32 pages, one image and one queue). A page
@@ -767,6 +788,25 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(staged.lines.is_some());
+    }
+
+    #[test]
+    fn only_the_refused_pages_leave_a_bundle() {
+        let (s, ids) = Server::new(&[1, 2, 3]);
+        let mut records: std::collections::HashMap<_, _> = ids
+            .iter()
+            .map(|id| (id.clone(), load(&s.root, id).unwrap()))
+            .collect();
+        records.get_mut(&ids[1]).unwrap().job.engine.column_cut = true;
+        let mut settings = crate::gate::Settings::OFF;
+        let all = passing(&s.root, ids.clone(), &records, Some(106), settings).unwrap();
+        assert_eq!(all, ids);
+        settings.untested = crate::gate::Mode::On;
+        let kept = passing(&s.root, ids.clone(), &records, Some(106), settings).unwrap();
+        assert_eq!(kept, [ids[0].clone(), ids[2].clone()]);
+        let refused = crate::gate::refused(&s.root).unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].kind, "bundle-column-cut");
     }
 
     #[tokio::test]
