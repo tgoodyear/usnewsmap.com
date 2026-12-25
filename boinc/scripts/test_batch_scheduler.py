@@ -79,6 +79,7 @@ class Fake:
                                             {job_id for job_id, job in self.jobs.items()
                                              if job["stage"] == "submitted"}),
                     "jobs": copy.deepcopy(self.jobs)}
+        snapshot["existing_workunits"] = len(snapshot["existing_jobs"])
         if self.other_app:
             by_app = snapshot["pending_workunits_by_app"] = {"usnm_ocr": len(pending)}
             by_app[self.other_app] = by_app.get(self.other_app, 0) + self.other
@@ -3370,6 +3371,7 @@ class NativePlanTests(unittest.TestCase):
         self.assertNotIn("native_paused", self.state)
         (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
         self.assertEqual(cleared["paused_at"], paused["at"])
+        self.assertIn("no job of the failed submission is left", cleared["message"])
         self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
         self.assertNotIn("native_pause_submitted", self.state)
 
@@ -3425,6 +3427,34 @@ class NativePlanTests(unittest.TestCase):
         self.fake.inventory = inventory
         self.tick()
         self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_stays_when_the_server_reports_no_workunit_count(self):
+        self.failed_submission_with_its_journals_gone()
+        inventory = self.fake.inventory
+        self.fake.inventory = lambda: {k: v for k, v in inventory().items() if k != "existing_workunits"}
+        self.tick()
+        self.assertIn("native_paused", self.state)
+        self.fake.inventory = lambda: {**inventory(), "existing_workunits": 0}
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_page_whose_scan_is_gone_after_a_submit_pause_is_given_back(self):
+        self.failed_submission_with_its_journals_gone()
+        exported, gone, export = [], [], self.fake.export
+        def without_one_scan(pages, job_ids=()):
+            gone[:] = [page["page"] for page in pages if page.get("restage")][:1]
+            self.fake.export_gone = set(gone)
+            pages = [page for page in pages if page["page"] not in gone]
+            exported.extend(page["page"] for page in pages)
+            return export(pages, job_ids)
+        self.fake.export = without_one_scan
+        self.tick()
+        self.assertEqual(len(gone), 1)
+        # The others are exported in the same tick; this one's message goes back to the queue.
+        self.assertTrue(exported)
+        self.assertNotIn(gone[0], self.state["claims"])
+        self.assertNotIn(gone[0], self.state["selected"])
+        self.assertTrue([a for a in self.fake.actions if a[0] == "release"])
 
     def failed_submission_with_its_journals_gone(self):
         self.fake.refuse = {13}
@@ -8259,6 +8289,19 @@ class QueueTransportTests(unittest.TestCase):
                 patch.object(t, "step"):
             t.export([page], [])
         push.assert_called_once_with([base])
+        # Its scan is gone: it is left out for the caller to give back, and the rest is exported.
+        other = {**page, "page": "sn1/1890-05-03/ed-1/seq-2", "scan_base": base[:-1] + "2",
+                 "scan": f"/tank/ocr/scans/{base[:-1]}2.jp2"}
+        del other["restage"]
+        with patch.object(t, "push_pages", return_value=({}, [base], {})), patch.object(t, "step") as step:
+            t.export([page, other], [])
+            self.assertEqual(t.export_gone, {page["page"]})
+            self.assertEqual(step.call_args.kwargs["HANDOFF_SCANS"], f"{base[:-1]}2.jp2")
+            # One with a job on record still waits for an operator.
+            step.reset_mock()
+            with self.assertRaisesRegex(ValueError, "gone from the scan server"):
+                t.export([{**page, "supersedes": "a" * 64}, other], [])
+            step.assert_not_called()
 
     def stale_export_fixture(self, skip_truncated):
         cfg = queue_config()

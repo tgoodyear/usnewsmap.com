@@ -2326,8 +2326,11 @@ class Transport:
         (checked as the first push is, with --skip-truncated-scans, #1457): they are not exported,
         and the caller settles them like a first push's. `job_ids` may be a {job id: page} map:
         each execution then reads only its own pages' journals, and a multi-batch one names each
-        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own."""
+        journal's page (HANDOFF_JOB_PAGES) so each base batch's run reads only its own. A
+        `restage` page whose scan the push no longer finds is not exported either: it is in
+        `export_gone` after the call, for the caller to give back."""
         queue = self.config.get("source") == "queue"
+        self.export_gone = set()
         truncated_pages = {}
         if queue:
             # A page whose scan went to another destination (the export moved on-prem, or back,
@@ -2345,7 +2348,14 @@ class Transport:
                 # Checked as a first push is (#1457): a scan that was cut short, or became so
                 # after its first push, is not sent again.
                 found, missing, truncated = self.push_pages(stale)
-                require(not missing, "a claimed page's scan is gone from the scan server; release it")
+                # Only a page that is claimed anew in effect, as a first push's: one with a job on
+                # record (`supersedes`), or whose export moved, still waits for an operator.
+                gone = {page["page"]: page["scan_base"] for page in pages if page.get("restage")
+                        and not page.get("supersedes") and page.get("scan_base") in missing}
+                require(not set(missing) - set(gone.values()),
+                        "a claimed page's scan is gone from the scan server; release it")
+                self.export_gone = set(gone)
+                pages = [page for page in pages if page["page"] not in gone]
                 truncated_pages = {page["page"]: truncated[page["scan_base"]] for page in pages
                                    if page.get("scan_base") in truncated}
                 pages = [page for page in pages if page["page"] not in truncated_pages]
@@ -3879,6 +3889,21 @@ class QueueFeed:
             for page in pages:
                 del self.claims[page]
             self.persist()
+
+    def settle_export_gone(self, gone, selected, journaled=None):
+        """Pages staged again after a submission pause cleared (`restage`) whose scan the push no
+        longer finds: given back as a first push's are (fill), and dropped from `selected` so
+        they aren't waited for. A page with a journal keeps its claim: stop for an operator."""
+        live = sorted(page for page in gone if page in (journaled or {}))
+        require(not live, f"the scan of {', '.join(live)} is gone from the scan server, but the plan holds a "
+                "journal for it; reconcile the journal before the next tick")
+        for page in gone:
+            self.claims[page]["release"] = True
+            self.claims[page]["scan"] = None
+            selected.pop(page, None)
+        self.persist()
+        self.retry_releases()
+        self.restore()
 
     def settle_export_truncated(self, truncated, selected, now, journaled=None):
         """Pages whose scan export found cut short when it pushed them again (#1457), `truncated`
@@ -6861,8 +6886,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         elif paused and not native_pause_from_collect(paused):
             # Nothing unpublished or kept any more: the submission pause goes on without it.
             changed = paused.pop("collect", None) is not None
+            # A server image that does not report the row count can't show the inventory is whole.
+            rows = existing_workunits if "existing_workunits" in snapshot else existing_limit
             gone = native_submit_pause_jobs(paused, state.get("native_pause_submitted"), existing_jobs,
-                                            existing_workunits, pending_jobs, server, existing_limit)
+                                            rows, pending_jobs, server, existing_limit)
             if gone and not count and not gone & {record["job"]["id"] for record in records}:
                 # Read again only when the pause could clear: every journal is read over ssh.
                 records = read_records()
@@ -7182,6 +7209,10 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 require(len(journals) <= WIDE_STEP_IDS,
                         "too many existing journals for selected pages; reconcile history")
                 truncated = transport.export(group, journals)
+                gone = getattr(transport, "export_gone", None)
+                if gone and feed:
+                    feed.settle_export_gone(gone, selected, owned)
+                    export = [page for page in export if page["page"] not in gone]
                 if truncated and feed:
                     feed.settle_export_truncated(truncated, selected, now, owned)
                     export = [page for page in export if page["page"] not in truncated]
@@ -7554,8 +7585,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                        "message": "native OCR paused; inspect the held results, then --resume-native"})
     for clear in native_pause_clears_owed:
         alerts.append({"code": "native_pause_cleared", "app": NATIVE_APP_NAME, **clear,
-                       "message": "native OCR pause cleared by the tick: its collect ran clean and "
-                                  "left nothing unpublished or kept"})
+                       "message": ("native OCR submission pause cleared by the tick: no job of the failed "
+                                   "submission is left on the server or in the hand-off container"
+                                   if clear.get("gone") else
+                                   "native OCR pause cleared by the tick: its collect ran clean and "
+                                   "left nothing unpublished or kept")})
     alerts += native_spot_alerts(config, state)
     alerts += container_spot_alerts(config, state, now)
     for run in gold_runs:
