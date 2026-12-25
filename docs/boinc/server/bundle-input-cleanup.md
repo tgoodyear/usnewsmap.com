@@ -30,8 +30,8 @@ counts it under the reason.
    the bundle until that work ends.
 5. **Every scan has a kept original on another storage pool.** The tool reads each scan's
    slice of the bundle and the kept file, and both must have the manifest's size and sha256.
-   A kept file that is a link into the download tree, the hand-off root, the dispatch records
-   or an archive does not count, because a cleanup step can remove its target.
+   A kept file that is a link counts only when it leads to a file inside a `--kept-root` and
+   outside the download tree, the hand-off root, the dispatch records and the archives.
 
 The archive's database step deletes finished rows after it exports them. When the database
 has no row, the tool reads that export instead, and only accepts a row that the step's

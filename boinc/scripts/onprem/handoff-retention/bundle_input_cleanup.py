@@ -547,11 +547,12 @@ class Throttle:
 
 def unproven(a, tree, pools, throttle, bundle, st, scans):
     """Why a scan has no proven original on another pool, or None. Both copies are read."""
-    # A kept copy that leads into any of these is a copy that a cleanup step can remove.
+    # A cleanup step can remove a copy in any of these. A link can lead out of them and back
+    # into a kept path, so a kept copy must also be inside a kept store itself.
     own = [tree.path, *hr.own_trees(a), a.dispatch_jobs, *a.archive]
     for sha, n, offset, job in scans:
         page, copies = hr.scan_digests(a, tree.file(bundle), list(hr.kept_paths({"job": job}, a.kept_root)),
-                                       n, own=own, offset=offset)
+                                       n, own=own, offset=offset, within=a.kept_root)
         throttle(n * (1 + len(copies)))
         if page is None or (page.get("dev"), page.get("ino")) != (st.st_dev, st.st_ino):
             return "it could not be read"

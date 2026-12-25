@@ -378,6 +378,23 @@ class DryRun(Case):
             self.kept("a scan has no matching original in the kept store")
             page.unlink()
             page.parent.rmdir()
+        # Nor does a link that leaves the kept store, also through a linked archive directory.
+        elsewhere = self.w.base / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "page").write_bytes(good)
+        linked = self.w.archive / "batches/0009/handoff/dispatch/jobs"
+        linked.parent.mkdir(parents=True)
+        linked.symlink_to(elsewhere)
+        for page in (elsewhere / "page", linked / "page"):
+            original.unlink()
+            original.symlink_to(page)
+            self.kept("a scan has no matching original in the kept store")
+        linked.unlink()
+        original.unlink()
+        # A link that stays inside the kept store does.
+        (self.w.kept / "same").write_bytes(good)
+        original.symlink_to(self.w.kept / "same")
+        self.assertEqual(self.w.run()["kept"], {})
         original.unlink()
         original.write_bytes(good)
         self.w.other_pool = None
