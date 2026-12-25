@@ -23,7 +23,11 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
 };
 use usnm_ocr_contract::boinc::{self, Job};
 
@@ -125,8 +129,19 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
     let Some((root, path)) = staged else {
         return copied("no staged scan");
     };
-    if !kept::holds(job, &scans.kept, &root) {
-        return copied("no kept copy to fall back to");
+    // The kept store is a mount of its own: one that stops answering must not hold up a pull
+    // that can copy the staged scan. After one wait the rest of this process's pages are copied.
+    if STALLED.load(Ordering::Relaxed) {
+        return copied("the kept store did not answer");
+    }
+    let (wanted, kept, file) = (job.clone(), scans.kept.clone(), path.clone());
+    match bounded(KEPT_WAIT, move || kept::holds(&wanted, &kept, &root, &file)) {
+        Some(true) => {}
+        Some(false) => return copied("no kept copy to fall back to"),
+        None => {
+            STALLED.store(true, Ordering::Relaxed);
+            return copied("the kept store did not answer");
+        }
     }
     Reference {
         v: 1,
@@ -138,6 +153,21 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
     .save(dir)?;
     note("pull: shared".into(), job.scan.bytes);
     Ok(true)
+}
+
+/// How long a pull waits for the kept store to show its copy of one scan.
+const KEPT_WAIT: Duration = Duration::from_secs(30);
+/// Set once the kept store kept a pull waiting that long.
+static STALLED: AtomicBool = AtomicBool::new(false);
+
+/// `f`'s answer, or None if it takes longer than `wait`. Its thread is then left behind: a read
+/// from a dead mount cannot be cancelled, and it ends with the process.
+fn bounded<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = answer.send(f());
+    });
+    answered.recv_timeout(wait).ok()
 }
 
 /// The kept copy of a job that was pulled sharing, for a pull that copies it after its staged
@@ -450,6 +480,10 @@ mod tests {
         assert!(!f.refer());
         std::os::unix::fs::symlink(&f.staged, &f.kept).unwrap();
         assert!(!f.refer());
+        // The staged file under a second name.
+        std::fs::remove_file(&f.kept).unwrap();
+        std::fs::hard_link(&f.staged, &f.kept).unwrap();
+        assert!(!f.refer());
         // No staged scan, or a link in its place.
         let f = fixture();
         std::fs::remove_file(&f.staged).unwrap();
@@ -524,6 +558,17 @@ mod tests {
             assert_eq!(std::fs::read(f.dir.join("page")).unwrap(), scan(1));
             assert_eq!(f.open().unwrap().path, f.dir.join("page"));
         }
+    }
+
+    #[test]
+    fn a_check_that_does_not_answer_is_given_up() {
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            bounded(Duration::from_millis(20), move || held.recv().is_ok()),
+            None
+        );
+        drop(hold);
+        assert_eq!(bounded(Duration::from_secs(30), || 7), Some(7));
     }
 
     #[test]

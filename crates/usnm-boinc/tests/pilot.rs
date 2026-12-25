@@ -2883,16 +2883,29 @@ async fn an_onprem_export_leaves_the_page_out_of_the_container() {
             std::fs::read(server.join("jobs").join(&id).join(name)).unwrap()
         );
     }
-    // With sharing off again and the staged scan pruned, the next pull copies the kept scan.
+    // With sharing off again and the staged scan unreadable, then pruned, the next pull copies
+    // the kept scan.
     scans.share = false;
-    scans.staged = None;
-    assert_eq!(
-        handoff::pull_with(container.as_ref(), &sharing, &id, scans)
-            .await
-            .unwrap(),
-        Pulled::Reserved
-    );
-    assert_eq!(std::fs::read(job.join("page")).unwrap(), page);
+    let locked = fx.tmp.path().join("locked");
+    let staged = locked.join("keep/test_pilot/sn00000001/1900-01-01/1/1.jpg");
+    std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    std::fs::write(&staged, &page).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    for tree in [Some(locked), None] {
+        scans.staged = tree;
+        assert_eq!(
+            handoff::pull_with(container.as_ref(), &sharing, &id, scans.clone())
+                .await
+                .unwrap(),
+            Pulled::Reserved
+        );
+        assert_eq!(std::fs::read(job.join("page")).unwrap(), page);
+        std::fs::remove_file(job.join("page")).unwrap();
+    }
 
     // After the staged scan is pruned: a retry of the reserved job uses the server's own
     // copy, and a job past reservation needs no page at all.

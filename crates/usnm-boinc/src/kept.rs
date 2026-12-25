@@ -109,13 +109,23 @@ fn find(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<(PathBuf, Vec<u8>
 }
 
 /// Whether the kept store holds the job's scan, read and checked as [`kept_scan`] does, in a
-/// file that isn't inside the staging tree `staged`: a link into it goes when it is pruned.
-pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], staged: &Path) -> bool {
-    let outside = |path: &Path| match (path.canonicalize(), staged.canonicalize()) {
-        (Ok(path), Ok(staged)) => !path.starts_with(staged),
-        _ => false,
+/// file that is neither inside the staging tree `tree` nor the staged file itself under another
+/// name (a hard link, or the tree mounted twice): the staging prune would take it too.
+pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf], tree: &Path, staged: &Path) -> bool {
+    let own = |path: &Path| -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (std::fs::metadata(path)?, std::fs::metadata(staged)?);
+            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                return Ok(false);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = staged;
+        Ok(!path.canonicalize()?.starts_with(tree.canonicalize()?))
     };
-    find(job, roots).is_ok_and(|(path, _)| outside(&path))
+    find(job, roots).is_ok_and(|(path, _)| own(&path).unwrap_or(false))
 }
 
 /// `<batch>/<lccn>/<date>/<ed>/<seq>` for the job's page, from its queue message. Each part is

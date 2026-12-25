@@ -277,7 +277,14 @@ async fn job_page(
         bytes.len() as u64 == job.scan.bytes && boinc::sha256(bytes) == job.scan.sha256
     };
     let mut page = match &scans.staged {
-        Some(dir) => staged_page(dir, job)?,
+        Some(dir) => match staged_page(dir, job) {
+            Ok(page) => page,
+            // A job that was sharing has no copy but the kept one.
+            Err(e) => match crate::scan_share::kept_page(target, job, scans)? {
+                Some(page) => Some(page),
+                None => return Err(e),
+            },
+        },
         None => None,
     };
     if page.is_none() && target.join("page").is_file() {
