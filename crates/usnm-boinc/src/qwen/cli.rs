@@ -66,8 +66,15 @@ pub enum QwenCommands {
         #[arg(long)]
         quality_root: PathBuf,
         /// Ordered JSON array of source doc_ids; never scan unrelated quality pages.
+        /// --max-pages still bounds the new ones, so a longer list takes several runs.
+        /// With --page-mode a list longer than --max-pages is refused.
         #[arg(long)]
         members: Option<PathBuf>,
+        /// Needed with --members and --bundle-size above 1: packing takes every staged page of the
+        /// root in no bundle yet, so a bundle can mix pages in and out of the list. `qwen submit
+        /// --members` refuses such a bundle: submit the whole root.
+        #[arg(long, requires = "members")]
+        pack_whole_root: bool,
         #[arg(long)]
         root: PathBuf,
         /// The worker image's registry digest (sha256:...).
@@ -433,6 +440,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
         QwenCommands::Stage {
             quality_root,
             members,
+            pack_whole_root,
             root,
             engine_image,
             engine_llama,
@@ -527,6 +535,7 @@ pub async fn run(command: QwenCommands) -> anyhow::Result<()> {
                     precut,
                 },
                 members.as_deref(),
+                pack_whole_root,
             )
             .await?;
             eprintln!("{s:?}");
