@@ -203,7 +203,12 @@
 #                               starts no item after the budget; its report goes to
 #                               scheduler/container-spot.json
 #   BRIDGE_STEP=gate            prints the jobs the server's checks refused, one JSON line each
-#                               (docs/boinc/server/job-gate.md); reads the hand-off root only
+#                               (docs/boinc/server/job-gate.md). GATE_ACTION=list prints the
+#                               pairings; GATE_ACTION=set sets one, with GATE_BUILD, GATE_KIND,
+#                               GATE_APP_VERSION and GATE_STATE=open|stopped|trial;
+#                               GATE_ACTION=observe reads the results that came back and opens or
+#                               stops pairings by them, as each submit does with
+#                               USNM_PAIRING_GATE=1. None cancels a workunit
 #   BRIDGE_STEP=recall          RECALL_BUILD=<40 hex>|unrecorded RECALL_KIND=<kind>
 #                               RECALL_APP_VERSION=<version_num>, each optional: lists the open
 #                               usnm_ocr workunits those jobs made. RECALL_APPLY=1 cancels them and
@@ -283,6 +288,21 @@ if [ "$step" = submit-remote ] && { [ -n "${JOB_IDS:-}" ] || [ -n "${JOB_UNITS:-
 elif [ "$step" = spool-out ] && [ -n "${HANDOFF_SPOOLS:-}" ]; then
   runtime_password
   export BRIDGE_SECRETS_READY=1
+fi
+# With the pairing gate set (docs/boinc/server/job-gate.md), a submit first reads what came back,
+# so a pairing whose jobs a worker refuses is closed before this step sends more of them. Once a
+# step. If it can't be read the submit goes on with the pairings as they were.
+if [ "$step" = submit ] || [ "$step" = submit-remote ]; then
+  case "${USNM_PAIRING_GATE:-}" in
+    "" | 0) ;;
+    1 | preview)
+      if [ -z "${PAIRINGS_OBSERVED:-}" ]; then
+        BRIDGE_STEP=gate GATE_ACTION=observe "${BASH_SOURCE[0]}" >&2 ||
+          log "could not read the pairings' results; submitting with the pairings as they were"
+        export PAIRINGS_OBSERVED=1
+      fi ;;
+    *) fail "USNM_PAIRING_GATE is 1, preview or 0" ;;
+  esac
 fi
 if [ "$step" = submit-remote ] && [ -n "${JOB_IDS:-}" ]; then
   [ -z "${JOB_ID:-}" ] || fail "set JOB_ID or JOB_IDS, not both"
@@ -792,7 +812,22 @@ PY
   )
 }
 if [ "$step" = gate ]; then
-  exec usnm-boinc gate refused --root "${HANDOFF_DIR:?}"
+  case "${GATE_ACTION:-refused}" in
+    refused | list) exec usnm-boinc gate "${GATE_ACTION:-refused}" --root "${HANDOFF_DIR:?}" ;;
+    set)
+      [[ "${GATE_BUILD:-}" =~ ^([0-9a-f]{40}|unrecorded)$ ]] || fail "GATE_BUILD is a full commit, or unrecorded"
+      [[ "${GATE_KIND:-}" =~ ^[a-z][a-z-]{0,63}$ ]] || fail "GATE_KIND is a job kind"
+      [[ "${GATE_APP_VERSION:-}" =~ ^[1-9][0-9]{0,8}$ ]] || fail "GATE_APP_VERSION is a usnm_ocr version_num"
+      [[ "${GATE_STATE:-}" =~ ^(open|stopped|trial)$ ]] || fail "GATE_STATE is open, stopped or trial"
+      exec usnm-boinc gate set --root "${HANDOFF_DIR:?}" --build "$GATE_BUILD" --kind "$GATE_KIND" \
+        --app-version-num "$GATE_APP_VERSION" --state "$GATE_STATE" ;;
+    observe)
+      write_mycnf
+      usnm-boinc gate observe --root "${HANDOFF_DIR:?}" --mysql-defaults-file "$mycnf" \
+        --mysql-ca-file /usr/local/share/usnm/mysql-ca.pem --database "$DB_NAME"
+      exit 0 ;;
+    *) fail "GATE_ACTION is refused, list, set or observe" ;;
+  esac
 fi
 if [ "$step" = work-volume ] || [ "$step" = batch-inventory ] || [ "$step" = wu-terminal ] ||
   [ "$step" = host-eligibility ] || [ "$step" = app-version-outcomes ] || [ "$step" = recall ]; then
