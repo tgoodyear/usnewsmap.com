@@ -15,8 +15,10 @@ import logging
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 # The first app version that reads each request version (qwen-auto-cohort.py keeps the same table
@@ -1314,6 +1316,41 @@ def crop_args(a):
     return args
 
 
+def stop_with_client(fd=0):
+    """Ends this preparation when the shipper that asked for it goes away. `podman exec` leaves
+    the process running after its client dies, and an orphan would keep the staging lock from
+    every later preparation. The shipper writes `hold` to stdin and keeps it open; a stdin that
+    doesn't start with that line (/dev/null, a shipper from before this) is not watched.
+    Stopping part-way is safe: staged files are renamed into place, a page's or unit's
+    qwen.json comes last, and the chunk stays READY for the next run."""
+    main_thread = threading.main_thread().ident
+
+    def gone(signum, frame):
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        raise SystemExit("the shipper went away; preparation stopped")
+
+    def watch():
+        try:
+            line = b""
+            while not line.endswith(b"\n"):
+                byte = os.read(fd, 1)
+                if not byte:
+                    return
+                line += byte
+            if line != b"hold\n":
+                return
+            while os.read(fd, 4096):
+                pass
+        except OSError:
+            return
+        # To the main thread by name: that interrupts a wait for the lock or for a child, and
+        # subprocess.run kills its child on the way out.
+        signal.pthread_kill(main_thread, signal.SIGUSR1)
+
+    signal.signal(signal.SIGUSR1, gone)
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--share", type=Path, default=Path("/project"))
@@ -1396,6 +1433,8 @@ def main():
         return
     if a.allow_english and a.prompt_version != XIAOMI_VERSION:
         ap.error("--allow-english is for a Xiaomi-OCR-0 root (--prompt-version 5) only")
+    if a.phase == "prepare":
+        stop_with_client()
     target, batch = route(a.prompt_version, getattr(a, "crop_res", None) or "half")
     state = inventory(a.share, a.project, batch, documents_held=a.inventory)
     if a.inventory:

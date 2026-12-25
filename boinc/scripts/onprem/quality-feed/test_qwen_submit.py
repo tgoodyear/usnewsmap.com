@@ -5,8 +5,10 @@ import io
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -38,6 +40,7 @@ class PhaseTest(unittest.TestCase):
         self.walks = []
         patches = (
             mock.patch.object(sys, "argv", argv),
+            mock.patch.object(qwen_submit, "stop_with_client"),
             mock.patch.object(qwen_submit, "inventory",
                               lambda share, project, batch=8, documents_held=False:
                               self.batches.append(("inventory", batch))
@@ -419,6 +422,72 @@ class PublishReadsTest(unittest.TestCase):
         self.assertEqual(sent, expected)
         self.assertEqual((result["verified_new"], result["verified_total"]), (3, 5))
         self.assertEqual(qwen_submit.audit(self.root, self.root, 8), {"verified_new": 0, "verified_total": 5})
+
+
+class ClientGoneTest(unittest.TestCase):
+    """stop_with_client in a process of its own, as the server runs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.share = Path(tmp.name)
+
+    def start(self, body, first=b"hold\n"):
+        script = ("import subprocess, sys, time\nfrom pathlib import Path\nimport qwen_submit\n"
+                  "share = Path(sys.argv[1])\nqwen_submit.stop_with_client()\n" + body)
+        child = subprocess.Popen([sys.executable, "-c", script, str(self.share)], cwd=HERE,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        child.stdin.write(first)
+        child.stdin.flush()
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
+    def assert_stops(self, child):
+        time.sleep(0.2)
+        self.assertIsNone(child.poll())
+        child.stdin.close()
+        self.assertEqual(child.wait(20), 1)
+        self.assertIn(b"the shipper went away", child.stderr.read())
+
+    def test_it_stops_waiting_for_the_staging_lock(self):
+        with qwen_submit.stage_roots_lock(self.share):
+            self.assert_stops(self.start(
+                "print('ready', flush=True)\nwith qwen_submit.stage_roots_lock(share):\n    pass\n"))
+
+    def test_it_stops_the_staging_child_and_frees_the_lock(self):
+        stage = "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w')); time.sleep(60)"
+        child = self.start(
+            "with qwen_submit.stage_roots_lock(share):\n    print('ready', flush=True)\n"
+            f"    subprocess.run([sys.executable, '-c', {stage!r}, str(share / 'pid')], check=True)\n")
+        deadline = time.monotonic() + 20
+        while not ((self.share / "pid").exists() and (self.share / "pid").read_text().endswith("\n")):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        self.assert_stops(child)
+        self.assertFalse(Path("/proc", (self.share / "pid").read_text().strip()).exists())
+        with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
+            pass
+
+    def test_a_stdin_that_does_not_ask_for_it_is_not_watched(self):
+        for first in (b"", b"other\n"):
+            with self.subTest(first=first):
+                child = self.start("print('ready', flush=True)\ntime.sleep(0.5)\n", first)
+                child.stdin.close()
+                self.assertEqual(child.wait(20), 0, child.stderr.read())
+
+    def test_only_a_preparation_watches(self):
+        for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0)):
+            with self.subTest(phase=phase), \
+                    mock.patch.object(sys, "argv", ["qwen_submit.py", "--phase", phase]), \
+                    mock.patch.object(qwen_submit, "inventory", side_effect=RuntimeError("far enough")), \
+                    mock.patch.object(qwen_submit, "stop_with_client") as watch:
+                with self.assertRaisesRegex(RuntimeError, "far enough"):
+                    qwen_submit.main()
+                self.assertEqual(watch.call_count, watches)
 
 
 if __name__ == "__main__":
