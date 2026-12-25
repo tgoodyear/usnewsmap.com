@@ -1089,7 +1089,7 @@ class JobGroupsTests(unittest.TestCase):
 
 
 class MoveTests(unittest.TestCase):
-    """move() reads a hard-linked file once, and a copy back from the archive."""
+    """move() reads the archived file back, linked or copied, before the source goes."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -1098,10 +1098,10 @@ class MoveTests(unittest.TestCase):
         self.source.write_bytes(b"page")
         self.entry = {"size": 4, "sha256": hashlib.sha256(b"page").hexdigest()}
 
-    def test_a_hard_link_is_hashed_once(self):
+    def test_a_hard_link_is_read_back(self):
         with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
             archive.move(self.source, self.target, self.entry)
-        self.assertEqual(hashed.call_count, 1)
+        self.assertEqual([call.args[0] for call in hashed.call_args_list], [self.source, self.target])
         self.assertEqual(self.target.read_bytes(), b"page")
         self.assertFalse(self.source.exists())
 
@@ -1138,6 +1138,21 @@ class MoveTests(unittest.TestCase):
                     with self.assertRaises(archive.Refused):
                         self.move_when(when, lambda: change(b"pag3"))
                     self.assertEqual(self.source.read_bytes(), b"pag3")
+
+    def test_a_rewrite_that_keeps_size_and_time_is_kept(self):
+        for when in ("before", "after"):
+            with self.subTest(when=when):
+                self.source.write_bytes(b"page")
+                self.target.unlink(missing_ok=True)
+                times = self.source.stat()
+
+                def rewrite():
+                    self.rewrite(b"pag3")
+                    os.utime(self.source, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+                with self.assertRaises(archive.Refused):
+                    self.move_when(when, rewrite)
+                self.assertEqual(self.source.read_bytes(), b"pag3")
 
     def test_a_source_replaced_by_the_same_bytes_is_read_again_and_moved(self):
         self.move_when("before", lambda: self.replace(b"page"))
