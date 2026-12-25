@@ -2237,6 +2237,25 @@ class GoldOnboardingTests(unittest.TestCase):
         self.assertEqual((event["backpressure_reason"], len(self.fake.jobs)), ("gold_tick", 0))
         self.assertFalse(event["gold_refilled"])
 
+    def test_a_gold_tick_refills_under_the_refill_first_mark(self):
+        # With --refill-first-under N too, a gold tick refills while fewer than N are unsent.
+        def tick(unsent):
+            self.fake.now = NOW
+            return batch.tick(self.config, self.state, self.fake, lambda: None, NOW,
+                              gold_refill_when_empty=True, refill_first_under=6,
+                              low_watermark=100, high_watermark=200,
+                              server_status=status_xml(ocr_unsent=unsent, qwen_unsent=0, quality_unsent=0,
+                                                       quality_in_progress=0, train_unsent=0))
+        state = copy.deepcopy(self.state)
+        event = tick(6)  # at the mark: gold only
+        self.assertEqual((event["backpressure_reason"], len(self.fake.jobs)), ("gold_tick", 0))
+        self.state = state
+        event = tick(5)
+        self.assertTrue(event["gold_onboarding"])  # gold still ran
+        self.assertNotEqual(event["backpressure_reason"], "gold_tick")
+        self.assertTrue(event["gold_refilled"])
+        self.assertEqual(len(self.fake.jobs), 2)
+
     def test_a_gold_tick_collects_at_most_one_step(self):
         self.tick()          # gold, no refill
         self.tick(at=60)     # refills: two jobs
