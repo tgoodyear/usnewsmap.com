@@ -6934,8 +6934,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     pending = cohort_pending if cohort_mode else global_pending
     # A gold tick skips the refill (a 15-minute tick limit that no longer applies to a finished
     # tick). With --gold-refill-when-empty it refills anyway while BOINC has none of the plan's
-    # work unsent, so hosts don't sit idle through a gold tick on top of a long refill cycle.
-    gold_holds = gold_ran and not (gold_refill_when_empty and has_ocr_attribution and ocr_unsent == 0)
+    # work unsent, so hosts don't sit idle through a gold tick on top of a long refill cycle. With
+    # --refill-first-under N as well, "none" is "fewer than N": every second tick was a gold tick
+    # that published about 100 pages while the queue ran dry (25 Dec 2026).
+    gold_holds = gold_ran and not (gold_refill_when_empty and has_ocr_attribution
+                                   and ocr_unsent < (refill_first_under or 1))
     # Results still waiting to be collected stop the refill (`held`, below), and a collect that
     # takes minutes leaves a tail on most ticks, so hosts sat idle for hours. With
     # --backlog-refill-when-empty the refill goes ahead anyway while BOINC has none of the plan's
@@ -7692,7 +7695,8 @@ def run_main(argv=None):
                              "least as many, and at least batch_size (#1447)")
     parser.add_argument("--gold-refill-when-empty", action="store_true",
                         help="refill on a gold tick too while BOINC has none of the plan's app unsent "
-                             "(per-app server status needed); a gold tick otherwise only collects")
+                             "(per-app server status needed), or with --refill-first-under N while it "
+                             "has fewer than N; a gold tick otherwise only collects")
     parser.add_argument("--backlog-refill-when-empty", action="store_true",
                         help="refill although results wait to be collected while BOINC has none of the "
                              "plan's app unsent (per-app server status needed); otherwise a tick with "
