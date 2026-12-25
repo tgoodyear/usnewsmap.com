@@ -260,7 +260,7 @@ async fn hand_off(
     let spooled = handoff::put_spool(store, None, dir, id, host_id, cfg.trust.as_deref()).await?;
     let outcome = match spooled {
         Spooled::Files(n) => format!("files:{n}"),
-        Spooled::Requeued(why) => format!("requeued:{why}"),
+        Spooled::Requeued { why, .. } => format!("requeued:{why}"),
     };
     // After the store has the objects, so a crash before this line repeats the (idempotent,
     // overwriting) put and loses nothing.

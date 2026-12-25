@@ -227,7 +227,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
 }
 
 /// Submit reserved pages `ids` as one unit (2 to 32 pages, one image and one queue). A page
-/// taken out of an earlier bundle, and a page left alone, go as single-page units.
+/// marked `unbundled`, and a page left on its own, go as single-page units.
 pub async fn submit(
     root: &Path,
     project: &Path,

@@ -83,6 +83,14 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<Share> {
                 )))
             }
         };
+    // Every page's outputs are in these two files, so a bad file is no page's own failure.
+    for (path, max) in [(&texts, MAX_TEXTS), (&layouts, MAX_LAYOUTS)] {
+        if let Err(e) = open_shared(path, max) {
+            return Ok(Share::Bundle(format!(
+                "the bundle's outputs are unreadable: {e:#}"
+            )));
+        }
+    }
     // Only this page's ranges are read: each page's spool-out runs on its own.
     let output = results.page_by(
         &bundle,
@@ -98,16 +106,22 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<Share> {
     })
 }
 
-/// `slice` of the regular file at `path` (at most `max` bytes in all), without reading the rest.
-fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
+/// The regular file at `path` (at most `max` bytes) and its length.
+fn open_shared(path: &Path, max: usize) -> anyhow::Result<(std::fs::File, u64)> {
     ensure!(
         std::fs::symlink_metadata(path)?.file_type().is_file(),
         "not a regular file"
     );
-    let mut f = std::fs::File::open(path)?;
+    let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     ensure!(len <= max as u64, "file over size limit");
+    Ok((f, len))
+}
+
+/// `slice` of the file at `path` (at most `max` bytes in all), without reading the rest.
+fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut f, len) = open_shared(path, max)?;
     let end = slice
         .offset
         .checked_add(slice.bytes)
@@ -119,12 +133,30 @@ fn read_range(path: &Path, max: usize, slice: Slice) -> anyhow::Result<Vec<u8>> 
     Ok(out)
 }
 
+/// What [`requeue`] did with a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requeued {
+    /// The bundle it left.
+    pub bundle: String,
+    /// Whether it goes alone from now on, rather than in one more bundle.
+    pub alone: bool,
+}
+
+/// Where a requeued page goes next, for messages.
+pub fn next_step(alone: bool) -> &'static str {
+    if alone {
+        "alone"
+    } else {
+        "for one more bundle"
+    }
+}
+
 /// Puts bundled page `id` back to `reserved`, out of its bundle. A page that failed by itself
 /// (`Failure::Page`) is marked `unbundled`, so it is only ever submitted alone. A page whose
 /// whole bundle failed (`Failure::Bundle`) is not a suspect: it is marked `left_bundle` and may
 /// join one more bundle; if it had left one that way before, it is marked `unbundled` too, so
-/// one bad page can't keep breaking bundles. Returns the bundle it left.
-pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Result<String> {
+/// one bad page can't keep breaking bundles.
+pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Result<Requeued> {
     let _lock = Lock::take(root)?;
     let mut record = load(root, id)?;
     let bundle = record.bundle.clone().context("job is not in a bundle")?;
@@ -140,14 +172,12 @@ pub fn requeue(root: &Path, id: &str, why: &str, failure: Failure) -> anyhow::Re
     } else {
         record.left_bundle = Some(bundle.clone());
     }
-    let next = if alone {
-        "alone"
-    } else {
-        "for one more bundle"
-    };
-    record.error = Some(format!("failed in bundle {bundle}: {why}; requeued {next}"));
+    record.error = Some(format!(
+        "failed in bundle {bundle}: {why}; requeued {}",
+        next_step(alone)
+    ));
     save(root, &record)?;
-    Ok(bundle)
+    Ok(Requeued { bundle, alone })
 }
 
 /// What [`settle_missing_output`] did.
@@ -326,7 +356,10 @@ mod tests {
         };
         assert_eq!(
             requeue(&s.root, &ids[1], &why, Failure::Page).unwrap(),
-            bundle_id
+            Requeued {
+                bundle: bundle_id.clone(),
+                alone: true
+            }
         );
         let r = load(&s.root, &ids[1]).unwrap();
         assert_eq!(
@@ -367,7 +400,10 @@ mod tests {
         };
         assert_eq!(
             requeue(&s.root, &ids[1], &why, Failure::Page).unwrap(),
-            bundle_id
+            Requeued {
+                bundle: bundle_id.clone(),
+                alone: true
+            }
         );
         let r = load(&s.root, &ids[1]).unwrap();
         assert_eq!(
@@ -417,6 +453,19 @@ mod tests {
             );
         }
         std::fs::write(spool.join(&r), good).unwrap();
+        // So does a shared output file that can't be used: here, one over its size limit.
+        let [_, t, l, ..] = spool_names(&bundle_id);
+        for (name, max) in [(t, MAX_TEXTS), (l, MAX_LAYOUTS)] {
+            let good = std::fs::read(spool.join(&name)).unwrap();
+            let file = std::fs::File::create(spool.join(&name)).unwrap();
+            file.set_len(max as u64 + 1).unwrap();
+            for id in &ids {
+                assert!(
+                    matches!(split(&s.root, &spool, id).unwrap(), Share::Bundle(w) if w.contains("size limit"))
+                );
+            }
+            std::fs::write(spool.join(&name), good).unwrap();
+        }
         // A terminal BOINC failure fails every page.
         std::fs::write(spool.join(e), b"").unwrap();
         for id in &ids {
@@ -448,7 +497,7 @@ mod tests {
                 put_spool(store, Some(&s.root), &spool, id, None, None)
                     .await
                     .unwrap(),
-                Spooled::Requeued(_)
+                Spooled::Requeued { alone: false, .. }
             ));
             let r = load(&s.root, id).unwrap();
             assert_eq!(
@@ -485,7 +534,7 @@ mod tests {
             put_spool(store, Some(&s.root), &spool, &ids[0], None, None)
                 .await
                 .unwrap(),
-            Spooled::Requeued(_)
+            Spooled::Requeued { alone: true, .. }
         ));
         let r = load(&s.root, &ids[0]).unwrap();
         assert_eq!(
@@ -596,7 +645,7 @@ mod tests {
             put_spool(store, Some(&s.root), &spool, &ids[1], Some(7), None)
                 .await
                 .unwrap(),
-            Spooled::Requeued(_)
+            Spooled::Requeued { alone: true, .. }
         ));
         // The hand-off side sees page 1 as an ordinary single-page spool, from the bundle's host.
         let down = s.project.join("down");

@@ -385,9 +385,9 @@ pub const REQUEUED: &str = "requeued";
 pub enum Spooled {
     /// It wrote this many spool files.
     Files(usize),
-    /// The page failed in its bundle and was put back to `reserved` on the server, to be
-    /// submitted alone; it wrote the `requeued` marker.
-    Requeued(String),
+    /// The page failed in its bundle for the reason `why` and was put back to `reserved` on the
+    /// server, to be submitted `alone` or in one more bundle; it wrote the `requeued` marker.
+    Requeued { why: String, alone: bool },
 }
 
 /// Server side: writes job `id`'s spool files from `spool` to `spool/<id>/`, the canonical
@@ -457,7 +457,8 @@ pub async fn put_spool(
                 n += 1;
             }
             PageOutput::Failed(why) => {
-                let bundle = crate::bundle::spool::requeue(root, id, &why, failure)?;
+                let crate::bundle::spool::Requeued { bundle, alone } =
+                    crate::bundle::spool::requeue(root, id, &why, failure)?;
                 let note = format!("{bundle}\n{why}\n");
                 store
                     .put(
@@ -466,7 +467,7 @@ pub async fn put_spool(
                         "text/plain",
                     )
                     .await?;
-                return Ok(Spooled::Requeued(why));
+                return Ok(Spooled::Requeued { why, alone });
             }
         }
     } else {
@@ -513,8 +514,8 @@ pub async fn put_spool(
 pub enum Spool {
     /// Its spool files (now in `spool`) and the host id the server recorded, if any.
     Files(Option<u64>),
-    /// Only the `requeued` marker: the page failed in its OCR bundle and goes to BOINC again
-    /// alone, so there is nothing to collect yet.
+    /// Only the `requeued` marker: the page failed in its OCR bundle and goes to BOINC again,
+    /// so there is nothing to collect yet.
     Requeued,
 }
 
