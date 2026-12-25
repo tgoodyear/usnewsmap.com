@@ -610,7 +610,9 @@ pub async fn give_pages(
     pages: &[String],
 ) -> anyhow::Result<u64> {
     fenced(t, fence).await?;
-    // Locked in the order of `take_pages`, which is by bytes.
+    // In the order of `take_pages`: the room, then the pages by their bytes.
+    t.execute("SELECT FROM usnm_controller.room_lock FOR UPDATE", &[])
+        .await?;
     Ok(t.execute(
         "DELETE FROM usnm_controller.page_owners WHERE page IN (
            SELECT page FROM usnm_controller.page_owners

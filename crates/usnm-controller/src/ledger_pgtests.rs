@@ -553,6 +553,43 @@ async fn pg_controller_a_restore_stops_every_worker_until_the_rows_are_rebuilt()
     assert_eq!((open[0].generation, open[0].note.as_str()), (0, "job a"));
 }
 
+/// Giving pages up locks the room first, as taking them does, whatever the transaction does next.
+#[tokio::test]
+async fn pg_controller_giving_and_taking_a_page_do_not_deadlock() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let Some(db) = opened(Mode::Live).await else {
+        return;
+    };
+    let fence = worker(&db, "give").await;
+    let page = pages(&["p"]);
+    db.transaction(async |t| take_pages(t, &fence, &page).await)
+        .await
+        .unwrap();
+    let room = inventory(ticket(&db).await.unwrap(), amounts([(WU, 9)]));
+    let id = reserve(&db, &fence, &room, &amounts([(WU, 9)]))
+        .await
+        .unwrap()
+        .unwrap();
+    let other = Db::new(&location().unwrap()).unwrap();
+    let (given, taken) = tokio::sync::oneshot::channel();
+    let giving = db.transaction(async |t| {
+        give_pages(t, &fence, &page).await?;
+        given.send(()).unwrap();
+        // Long enough for the other transaction to wait for its first lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unused(t, &fence, id, &amounts([(WU, 9)])).await
+    });
+    let taking = async {
+        taken.await.unwrap();
+        other
+            .transaction(async |t| take_pages(t, &fence, &page).await)
+            .await
+    };
+    let (gave, took) = tokio::join!(giving, taking);
+    gave.unwrap();
+    assert!(took.unwrap().is_empty());
+}
+
 /// A snapshot that lost only a new generation, or only a page's owner, is behind the holder's file.
 #[tokio::test]
 async fn pg_controller_a_ledger_behind_the_holders_file_is_closed() {
