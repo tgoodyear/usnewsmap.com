@@ -52,11 +52,11 @@ const KINDS: [&str; 12] = [
     "ndlocr-lite",
 ];
 
-/// What the worker says when it won't take a job, before it reads the scan or starts an
-/// engine: the checks of `Job::validate` and `Bundle::validate`, the request's own parse, and
-/// the profile the image has. A scan that arrived damaged, a missing model file and an engine's
+/// What the worker says when it won't take a job, before it reads a page: the checks of
+/// `Job::validate` and `Bundle::validate`, the request's own parse, and what the worker's image
+/// has (engine version, routes, models and profile). A scan that arrived damaged, a missing model file and an engine's
 /// failure are left out: those are the computer's or the page's.
-const REFUSALS: [&str; 30] = [
+const REFUSALS: [&str; 45] = [
     "job identity mismatch",
     "bundle identity mismatch",
     "unsupported BOINC job version or attempt",
@@ -83,11 +83,30 @@ const REFUSALS: [&str; 30] = [
     "bundles are Tesseract pages only",
     "bundle scan offsets are not contiguous",
     "bundle scans over size limit",
+    "a bundle's pages share one image",
+    "bundle size overflow",
+    "no line route for language",
+    "a line job reads 1 to",
+    "invalid line id",
+    "duplicate line id",
+    "invalid box for line",
+    "file over size limit",
     "profile digest mismatch",
+    "model not in lock",
+    "engine version/route differs from job",
+    "this worker only supports Tesseract jobs",
+    "the column cut is for Tesseract jobs only",
+    "the native worker does not take the column cut",
+    // serde's words, for a request this worker can't parse.
     "unknown field",
     "unknown variant",
     "missing field",
+    "invalid type",
+    "invalid value",
 ];
+/// How many of [`REFUSALS`], at its end, are serde's.
+#[cfg(test)]
+const SERDE_WORDS: usize = 5;
 
 /// Why the worker refused its job, from a failed result's stderr as BOINC stored it. `None`
 /// for any other failure: a crash, a timeout, an engine failure or a damaged download.
@@ -645,12 +664,28 @@ mod tests {
     fn the_contract_still_says_these_words() {
         let source = include_str!("../../../usnm-ocr-contract/src/boinc.rs");
         let worker = include_str!("../worker.rs");
-        for said in REFUSALS {
-            let serde = said.starts_with("unknown ") || said == "missing field";
-            assert!(
-                serde || source.contains(said) || worker.contains(said),
-                "{said}"
-            );
+        for said in &REFUSALS[..REFUSALS.len() - SERDE_WORDS] {
+            assert!(source.contains(said) || worker.contains(said), "{said}");
+        }
+        // And this file knows every check of the job and the bundle, a new one too.
+        let checks = |from: &str, to: &str| {
+            let start = source.find(from).expect(from);
+            let end = start + source[start..].find(to).expect(to);
+            &source[start..end]
+        };
+        for part in [
+            checks("impl LineRead {", "\n}\n"),
+            checks("\"unsupported BOINC job version", "\"invalid page deadline"),
+            checks(
+                "\"unsupported OCR bundle version",
+                "\"bundle scans over size limit",
+            ),
+        ] {
+            for said in part.split('"').skip(1).step_by(2) {
+                // Not a message: the prefix a digest must have.
+                let known = said == "sha256:" || REFUSALS.iter().any(|r| said.contains(r));
+                assert!(known, "{said:?} is not in REFUSALS");
+            }
         }
     }
 

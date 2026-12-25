@@ -67,7 +67,7 @@ A trial pairing opens by itself when 3 of its first workunits have a valid resul
 
 A job that is not sent is refused as an untested kind is: it stays `reserved`, its reason is in `gate/refused/`, and the plan's next submit tries it again. No page is lost when a pairing closes. With the setting on, a bundle holds pages of one build only. A job with no pinned version must pass for every page worker listed.
 
-**Each deployed commit is a new build**, for exports and for retries, so after a deploy its pairings start as trials. The jobs of the earlier build are still sent. To skip the first batch for a build that is known to be good, set its pairings open before the deploy.
+**A new exporter binary is a new build**, for exports and for retries, so after a deploy that recompiles one its pairings start as trials. (A server image that uses the last binary again keeps its build: [The exporter build](#the-exporter-build).) The jobs of the earlier build are still sent. To skip the first batch for a build that is known to be good, set its pairings open before the deploy.
 
 ## A stop on a pattern
 
@@ -85,7 +85,7 @@ Without the seeding in step 4, every pairing would start as a trial and the queu
 
 1. Turn on `USNM_RECORD_EXPORTER_BUILD` ([above](#the-exporter-build)). Without it every job is of build `unrecorded`, a new exporter looks the same as the old one, and the gate only guards new kinds and versions.
 2. Add `USNM_PAIRING_GATE=preview` to `bridge.env`. A submit now says which jobs would be refused, and `observe` may already write a stop to `gate/pairings.json`, which preview does not enforce.
-3. List the builds that have jobs on the host: `jq -r '.exporter_build // "unrecorded"' <hand-off root>/jobs/*/record.json | sort | uniq -c`. Add the commits of the hand-off and server images in use.
+3. List the builds that have jobs on the host: `jq -r '.exporter_build // "unrecorded"' <hand-off root>/jobs/*/record.json | sort | uniq -c`. Do this once the running images have made jobs with step 1 on, for exports and for retries: a build can be older than its image's tag, so the records are the only list to go by.
 4. Set the known good pairings open: each of those builds, with `page`, `page-score`, `retry` and `bundle` for version 106 and `lines` for 108.
 
    ```sh
