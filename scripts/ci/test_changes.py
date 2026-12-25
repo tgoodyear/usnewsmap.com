@@ -919,7 +919,8 @@ class BuildInputs(unittest.TestCase):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",
                      "crates/usnm-state/src/lib.rs", "rust-toolchain.toml",
-                     "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs"]:
+                     "scripts/onprem/fetch/setup.sql", "crates/usnm-ocr-worker/src/fetcher/pg.rs",
+                     "scripts/onprem/queue/controller.sql", "crates/usnm-controller/src/db.rs"]:
             with self.subTest(path=path):
                 self.assertIn("queue", self.select(path, event="pull_request"))
         # The queue's scripts are no crate's input, so they don't run the Rust job.

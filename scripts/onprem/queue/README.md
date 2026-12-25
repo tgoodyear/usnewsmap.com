@@ -30,6 +30,12 @@ into `_`: `ocr-priority`, `ocr-bulk` and `ocr-deadletter` are `ocr_priority`,
 | `ingest_producer` | Send to every queue; read and delete `ocr_deadletter`                                 |
 | `dash_reader`     | Metrics and peek                                                                      |
 
+`controller.sql` adds the BOINC controller's job table in its own schema,
+`usnm_controller`, and its role `controller_service`, which may use nothing
+else in the database
+([design](../../../docs/boinc/server/controller-workers-design.md)). It is run
+by hand in the same way and is not part of `setup.sql`.
+
 Each role logs in only with a certificate whose CN is the role
 (`queue-ct.sh --issue-client --role <name>`), and none has a password. Tested
 on 2026-10-22: each role did what its row says and was refused the rest. A
