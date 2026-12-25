@@ -129,19 +129,11 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
     let Some((root, path)) = staged else {
         return copied("no staged scan");
     };
-    // The kept store is a mount of its own: one that stops answering must not hold up a pull
-    // that can copy the staged scan. After one wait the rest of this process's pages are copied.
-    if STALLED.load(Ordering::Relaxed) {
-        return copied("the kept store did not answer");
-    }
     let (wanted, kept, file) = (job.clone(), scans.kept.clone(), path.clone());
-    match bounded(KEPT_WAIT, move || kept::holds(&wanted, &kept, &root, &file)) {
+    match ask_kept(move || kept::holds(&wanted, &kept, &root, &file)) {
         Some(true) => {}
         Some(false) => return copied("no kept copy to fall back to"),
-        None => {
-            STALLED.store(true, Ordering::Relaxed);
-            return copied("the kept store did not answer");
-        }
+        None => return copied(NO_ANSWER),
     }
     Reference {
         v: 1,
@@ -155,10 +147,30 @@ pub(crate) fn refer(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<bool
     Ok(true)
 }
 
-/// How long a pull waits for the kept store to show its copy of one scan.
+/// How long a step waits for the kept store to give one scan.
 const KEPT_WAIT: Duration = Duration::from_secs(30);
-/// Set once the kept store kept a pull waiting that long.
+/// Set once the kept store kept this process waiting that long.
 static STALLED: AtomicBool = AtomicBool::new(false);
+const NO_ANSWER: &str = "the kept store did not answer";
+
+/// What `f` reads from the kept store, or None if the store does not answer. It is a mount of its
+/// own: one that stops answering must not hold up a step that holds the hand-off lock. After one
+/// wait the process does not ask again.
+fn ask_kept<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    if STALLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let answer = bounded(KEPT_WAIT, f);
+    if answer.is_none() {
+        STALLED.store(true, Ordering::Relaxed);
+    }
+    answer
+}
+
+fn kept_scan(job: &Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>> {
+    let (job, roots) = (job.clone(), roots.to_vec());
+    ask_kept(move || kept::kept_scan(&job, &roots)).context(NO_ANSWER)?
+}
 
 /// `f`'s answer, or None if it takes longer than `wait`. Its thread is then left behind: a read
 /// from a dead mount cannot be cancelled, and it ends with the process.
@@ -174,7 +186,7 @@ fn bounded<T: Send + 'static>(wait: Duration, f: impl FnOnce() -> T + Send + 'st
 /// scan was pruned: neither the job folder nor the container holds the bytes then.
 pub(crate) fn kept_page(dir: &Path, job: &Job, scans: &Scans) -> anyhow::Result<Option<Vec<u8>>> {
     Ok(match Reference::load(dir)? {
-        Some(_) => kept::kept_scan(job, &scans.kept).ok(),
+        Some(_) => kept_scan(job, &scans.kept).ok(),
         None => None,
     })
 }
@@ -278,7 +290,7 @@ fn look(dir: &Path, job: &Job, roots: &[PathBuf]) -> anyhow::Result<Look> {
         }
         Err(e) => e,
     };
-    Ok(match kept::kept_scan(job, roots) {
+    Ok(match kept_scan(job, roots) {
         Ok(bytes) => Look::Kept(bytes),
         Err(e) => {
             let why = format!("staged scan: {staged:#}; kept scan: {e:#}");
