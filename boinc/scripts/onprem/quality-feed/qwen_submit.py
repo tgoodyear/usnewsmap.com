@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -1301,7 +1302,7 @@ def _stage_root(a, root, quality, new_pages):
              "--prompt-version", str(a.prompt_version), *model_args(a.prompt_version), *crop_args(a)]
     if a.page_records is not None:
         stage += ["--page-records", str(a.page_records)]
-    with held_run(root):
+    with whole_step(), held_run(root):
         subprocess.run(stage, check=True)
 
 
@@ -1316,35 +1317,59 @@ def crop_args(a):
     return args
 
 
+# This preparation's client: whether it is gone, and whether a step runs that must finish first.
+CLIENT = {"gone": False, "in_step": False}
+
+
+@contextlib.contextmanager
+def whole_step():
+    """Around a child that must not be killed half-way (staging, the shared models' copy): if the
+    client goes away meanwhile, the preparation stops when the step has ended."""
+    CLIENT["in_step"] = True
+    try:
+        yield
+    finally:
+        CLIENT["in_step"] = False
+    if CLIENT["gone"]:
+        raise SystemExit(CLIENT_GONE)
+
+
+CLIENT_GONE = "the shipper went away; preparation stopped"
+
+
 def stop_with_client(fd=0):
     """Ends this preparation when the shipper that asked for it goes away. `podman exec` leaves
-    the process running after its client dies, and an orphan would keep the staging lock from
-    every later preparation. The shipper writes `hold` to stdin and keeps it open; a stdin that
-    doesn't start with that line (/dev/null, a shipper from before this) is not watched.
-    Stopping part-way is safe: staged files are renamed into place, a page's or unit's
-    qwen.json comes last, and the chunk stays READY for the next run."""
+    the process running after its client dies, and an orphan would wait for the staging lock and
+    then keep it from every later preparation. The shipper writes `hold` to stdin, a pipe
+    (`podman exec -i`), and keeps it open. A pipe that closes before the whole line came counts as
+    gone too. A stdin that is no pipe (/dev/null: a shipper from before this) or that says
+    something else is not watched. A step that has begun finishes first (whole_step)."""
+    mode = os.fstat(fd).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        return
     main_thread = threading.main_thread().ident
 
     def gone(signum, frame):
-        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-        raise SystemExit("the shipper went away; preparation stopped")
+        CLIENT["gone"] = True
+        if not CLIENT["in_step"]:
+            signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+            raise SystemExit(CLIENT_GONE)
 
     def watch():
         try:
             line = b""
-            while not line.endswith(b"\n"):
+            while line != b"hold\n":
                 byte = os.read(fd, 1)
                 if not byte:
-                    return
+                    break
                 line += byte
-            if line != b"hold\n":
-                return
-            while os.read(fd, 4096):
-                pass
+                if not b"hold\n".startswith(line):
+                    return
+            while byte:
+                byte = os.read(fd, 4096)
         except OSError:
             return
-        # To the main thread by name: that interrupts a wait for the lock or for a child, and
-        # subprocess.run kills its child on the way out.
+        # To the main thread by name: that interrupts a wait for the lock.
         signal.pthread_kill(main_thread, signal.SIGUSR1)
 
     signal.signal(signal.SIGUSR1, gone)
@@ -1497,8 +1522,9 @@ def main():
     if a.phase == "prepare":
         # The shared model files are hashed here, outside the step lock; publication only checks
         # that they are staged.
-        subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
-                        "--target", target, "--model-dir", str(a.models), "--models-only"], check=True)
+        with whole_step():
+            subprocess.run([a.stage_binary, "qwen", "submit", "--root", str(root), "--project", str(a.project),
+                            "--target", target, "--model-dir", str(a.models), "--models-only"], check=True)
         print(json.dumps({"campaign": a.campaign, "phase": "prepared", "staged_unsent_units": unsubmitted_units(root),
                           "held_pages": held_pages(root) if a.bundle_size > 1 else 0}, sort_keys=True))
         return

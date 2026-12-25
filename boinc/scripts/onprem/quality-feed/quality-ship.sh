@@ -173,7 +173,7 @@ in_ct() {
 # A preparation runs without the step lock but holds the one that serializes staging, and a
 # `podman exec` keeps running on the server after its ssh client dies. So it gets a stdin that
 # says `hold` and then stays open for as long as this shipper and its ssh live: qwen_submit.py
-# stops when that stdin closes. The subshell drops the write end, or ssh would hold its own
+# goes no further once that stdin closes. The subshell drops the write end, or ssh would hold its own
 # stdin open.
 HOLD=
 prepare_on_server() {

@@ -458,26 +458,41 @@ class ClientGoneTest(unittest.TestCase):
             self.assert_stops(self.start(
                 "print('ready', flush=True)\nwith qwen_submit.stage_roots_lock(share):\n    pass\n"))
 
-    def test_it_stops_the_staging_child_and_frees_the_lock(self):
-        stage = "import os, sys, time; print(os.getpid(), file=open(sys.argv[1], 'w')); time.sleep(60)"
+    def test_a_step_that_has_begun_finishes_before_it_stops(self):
+        # Killed half-way, a stage can leave a page a retry refuses, and a model copy its temporary file.
+        stage = ("import sys, time; from pathlib import Path; share = Path(sys.argv[1]); "
+                 "(share / 'begun').touch(); time.sleep(1.5); (share / 'done').touch()")
         child = self.start(
-            "with qwen_submit.stage_roots_lock(share):\n    print('ready', flush=True)\n"
-            f"    subprocess.run([sys.executable, '-c', {stage!r}, str(share / 'pid')], check=True)\n")
+            "root = share / 'qwen' / 'root'\nroot.mkdir(parents=True)\nprint('ready', flush=True)\n"
+            "with qwen_submit.stage_roots_lock(share):\n    with qwen_submit.whole_step(), qwen_submit.held_run(root):\n"
+            f"        subprocess.run([sys.executable, '-c', {stage!r}, str(share)], check=True)\n"
+            "    (share / 'next step').touch()\n")
         deadline = time.monotonic() + 20
-        while not ((self.share / "pid").exists() and (self.share / "pid").read_text().endswith("\n")):
+        while not (self.share / "begun").exists():
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.02)
         self.assert_stops(child)
-        self.assertFalse(Path("/proc", (self.share / "pid").read_text().strip()).exists())
+        self.assertTrue((self.share / "done").exists())
+        self.assertFalse((self.share / "next step").exists())
+        # The step ended cleanly: its marker is cleared and the lock is free.
+        self.assertEqual(qwen_submit.held_runs(self.share / "qwen" / "root"), [])
         with qwen_submit.stage_roots_lock(self.share, wait_secs=0):
             pass
 
-    def test_a_stdin_that_does_not_ask_for_it_is_not_watched(self):
-        for first in (b"", b"other\n"):
+    def test_a_pipe_that_closes_before_the_whole_line_counts_as_gone(self):
+        for first in (b"", b"hol"):
             with self.subTest(first=first):
-                child = self.start("print('ready', flush=True)\ntime.sleep(0.5)\n", first)
-                child.stdin.close()
-                self.assertEqual(child.wait(20), 0, child.stderr.read())
+                self.assert_stops(self.start("print('ready', flush=True)\ntime.sleep(60)\n", first))
+
+    def test_a_stdin_that_does_not_ask_for_it_is_not_watched(self):
+        body = "print('ready', flush=True)\ntime.sleep(0.5)\n"
+        child = self.start(body, b"other\n")
+        child.stdin.close()
+        self.assertEqual(child.wait(20), 0, child.stderr.read())
+        script = "import qwen_submit, time\nqwen_submit.stop_with_client()\n" + body
+        done = subprocess.run([sys.executable, "-c", script], cwd=HERE, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=20)
+        self.assertEqual((done.returncode, done.stdout), (0, b"ready\n"), done.stderr)
 
     def test_only_a_preparation_watches(self):
         for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0)):
