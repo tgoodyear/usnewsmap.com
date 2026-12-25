@@ -495,6 +495,10 @@ def unfinished(units, now):
 
 def unsettled(a, archive, scans):
     """Why a member page may still need the bundle, or None."""
+    for directory in (os.path.join(a.root, "jobs"), a.dispatch_jobs):
+        # Gone or a link that leads nowhere, it would make every live record read as absent.
+        if not os.path.isdir(directory):
+            die(f"{directory} is not a directory now")
     for _, _, _, job in scans:
         paths = [os.path.join(root, job["id"], "record.json")
                  for root in (os.path.join(a.root, "jobs"), a.dispatch_jobs)]
@@ -520,6 +524,8 @@ def unsettled(a, archive, scans):
                 return "a page has no dispatch record"
         if dispatch.get("held") is not None:
             return "a page is held"
+        if there[0] and not hr.same_dispatch(journal, dispatch):
+            return "a page was dispatched again since its settled record"
         if dispatch["stage"] not in SETTLED:
             return "a page's result is not collected"
     return None

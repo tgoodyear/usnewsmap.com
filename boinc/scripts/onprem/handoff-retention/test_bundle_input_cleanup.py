@@ -114,7 +114,7 @@ class World:
     def record(self, job, stage="published", where=None, **more):
         d = (where or self.dispatch) / job["id"]
         d.mkdir(parents=True, exist_ok=True)
-        (d / "record.json").write_text(json.dumps({"job": job, "stage": stage, **more}))
+        (d / "record.json").write_text(json.dumps({"job": job, "plan": "p1", "stage": stage, **more}))
         return d
 
     def archive_rows(self, bundle, **changes):
@@ -336,6 +336,11 @@ class DryRun(Case):
         self.kept("a page is still being submitted")
         self.w.record(job, "submitted", journals, bundle=bundle)
         self.assertEqual(self.w.run()["bundles"], 1)
+        again = dict(job, message=dict(job["message"], queued_at="later"))
+        self.w.record(again, "submitted", journals, bundle=bundle)
+        self.kept("a page was dispatched again since its settled record")
+        self.w.record(job, "submitted", journals, bundle=bundle, plan="p2")
+        self.kept("a page was dispatched again since its settled record")
         (journals / job["id"] / "record.json").write_text("{")
         self.kept("a page's bridge journal is unreadable")
         (journals / job["id"] / "record.json").unlink()
@@ -553,6 +558,15 @@ class Apply(Case):
             self.w.apply(summary)
         self.assertTrue(self.w.pages(bundle).exists())
         self.assertEqual(self.w.journal.read_text(), "")
+
+    def test_a_jobs_directory_that_goes_while_the_scans_are_read_ends_the_run(self):
+        bundle, _ = self.w.bundle()
+        summary = self.w.planned()
+        jobs = self.w.root / "jobs"
+        with self.during_the_reads(lambda: (jobs.rmdir(), jobs.symlink_to(self.w.base / "nowhere"))), \
+                self.assertRaises(SystemExit):
+            self.w.apply(summary)
+        self.assertTrue(self.w.pages(bundle).exists())
 
     def test_a_replica_that_answers_after_a_failover_ends_the_run(self):
         bundle, _ = self.w.bundle()

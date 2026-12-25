@@ -25,7 +25,8 @@ counts it under the reason.
    scheduled. Every result is over and its report deadline has passed.
 3. **No other workunit names the file** in its `xml_doc`.
 4. **Every page is settled.** Each member's dispatch record is `published` or `failed` and
-   not held. No live bridge journal has the page at a stage before `submitted`. A page that was put back and is on its way through another workunit keeps
+   not held. No live bridge journal has the page at a stage before `submitted`, or names a later
+   dispatch than that record. A page that was put back and is on its way through another workunit keeps
    the bundle until that work ends.
 5. **Every scan has a kept original on another storage pool.** The tool reads each scan's
    slice of the bundle and the kept file, and both must have the manifest's size and sha256.
