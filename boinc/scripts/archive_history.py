@@ -1087,6 +1087,9 @@ def handoff_step(manifest, container, batch):
                     f"{name} copy does not match its Content-MD5")
         write_atomic(root / name, data)
         write_atomic(digests / (name + ".sha256"), (sha256_bytes(data) + "\n").encode())
+        # Read back: what was hashed is what was downloaded, and the blob is about to be deleted.
+        require(verified_copy(root / name, digests / (name + ".sha256"), blob),
+                f"the archived copy of {name} is not what was written; nothing of its job was deleted")
 
     def doomed(names):
         """The job's live blobs to delete, its record last, so a job is counted until all its
@@ -1104,7 +1107,7 @@ def handoff_step(manifest, container, batch):
     def archive_group(group):
         """Several whole jobs at once, for a store that takes many objects to a request, so that a
         batch does not pay an ssh session or two for each job while the controller is paused.
-        Every copy of the group is on disk and checked before its first delete."""
+        Every copy of the group is on disk and read back before its first delete."""
         names = [name for job in group for name in job]
         done = in_parallel(copied, names, FILE_WORKERS)
         todo = [name for name, there in zip(names, done) if not there]
@@ -2003,9 +2006,10 @@ def server_record(path):
 
 
 def mark_of(path):
-    """What tells a rewritten file from the one read before, without reading it again."""
+    """What tells a rewritten file from the one read before, without reading it again. A new link to
+    the file changes none of it."""
     found = path.lstat()
-    return found.st_ino, found.st_size, found.st_mtime_ns
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
 
 
 def job_entries(jobs_root, job, digest=True, marks=None):
@@ -2222,9 +2226,16 @@ def move(source, target, entry):
     """Moves one file into the archive, resumably: the archived copy is checked against the
     planned hash before the source goes."""
     if source.exists():
+        hashed = mark_of(source)  # before it is read, so that a later change shows
+
+        def is_planned(path):
+            """Whether the file is the one hashed below, unchanged, or holds the same bytes."""
+            return mark_of(path) == hashed or sha256_file(path) == entry["sha256"]
+
         require(source.is_file() and not source.is_symlink() and sha256_file(source) == entry["sha256"],
                 f"{source} changed since the batch was planned; stop and reconcile")
         if target.is_file() and sha256_file(target) == entry["sha256"]:
+            require(is_planned(source), f"{source} changed while it was moved; stop and reconcile")
             source.unlink()
             return
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2235,10 +2246,10 @@ def move(source, target, entry):
             os.replace(partial, target)
         except OSError:
             copy_atomic(source, target)
-        # A hard link is the file just hashed; a copy is read back.
-        require(os.path.samestat(source.lstat(), target.lstat()) or sha256_file(target) == entry["sha256"],
-                f"the archived copy of {source} does not match")
+        # A hard link is the file just hashed, unless that changed meanwhile; a copy is read back.
+        require(is_planned(target), f"the archived copy of {source} does not match")
         fsync_dir(target.parent)
+        require(is_planned(source), f"{source} changed while it was moved; stop and reconcile")
         source.unlink()
         return
     require(target.is_file() and sha256_file(target) == entry["sha256"],
@@ -3099,7 +3110,9 @@ def main(argv=None):
     two.add_argument("--slice-secs", type=slice_length,
                      help=f"hold the locks for about this many seconds at a time (1 to {MAX_SLICE_SECS}) and let them "
                           "go between, so the bridge's other steps and the controller's ticks run while the batch "
-                          "is archived. Needs --dispatch-root")
+                          "is archived. The batch is checked again at each hold, one read of the kept store gets "
+                          "at most half of it, and a move under way when the time is up is finished. "
+                          "Needs --dispatch-root")
     two.add_argument("--slice-gap-secs", type=slice_length, default=DEFAULT_SLICE_GAP_SECS,
                      help=f"how long the locks are let go between two slices (default: {DEFAULT_SLICE_GAP_SECS})")
     two.add_argument("--dispatch-root", type=Path,

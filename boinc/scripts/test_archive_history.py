@@ -244,6 +244,22 @@ class DispatchFixture(unittest.TestCase):
     def state_now(self):
         return json.loads((self.state_dir / "state.json").read_text())
 
+    @contextlib.contextmanager
+    def damaged_write(self):
+        """The first request.json copied into the archive lands with its last byte changed; yields
+        the names that were damaged."""
+        real, damaged, lock = archive.write_atomic, [], threading.Lock()
+
+        def write(path, data):
+            with lock:
+                bad = not damaged and "handoff" in path.parts and path.name == "request.json"
+                if bad:
+                    damaged.append(str(path)[str(path).index("dispatch/jobs/"):])
+            real(path, data[:-1] + b"!" if bad else data)
+
+        with mock.patch.object(archive, "write_atomic", write):
+            yield damaged
+
     def jobs_in_container(self):
         return {match[1] for match in map(archive.JOB_BLOB.fullmatch, self.container.blobs) if match}
 
@@ -286,6 +302,19 @@ class DispatchTests(DispatchFixture):
         self.assertEqual(sorted(set(asked)), ["usnm-boinc-priority-controller@main.service",
                                               "usnm-boinc-priority-controller@main.timer"])
         self.assertTrue(summary["controller"]["paused"])
+
+    def test_a_damaged_write_deletes_nothing_of_its_job_and_is_copied_again(self):
+        before = set(self.container.blobs)
+        with self.damaged_write() as damaged:
+            code, _, errors = self.apply(pages=3)
+        self.assertEqual(code, 1, errors)
+        self.assertIn(f"the archived copy of {damaged[0]}", errors[-1]["error"])
+        job = archive.JOB_BLOB.fullmatch(damaged[0])[1]
+        self.assertLessEqual({name for name in before if archive.JOB_BLOB.fullmatch(name)
+                              and archive.JOB_BLOB.fullmatch(name)[1] == job}, set(self.container.blobs))
+        code, receipt, _ = self.apply(pages=3)
+        self.assertEqual(code, 0, receipt)
+        self.assertNotIn(job, self.jobs_in_container())
 
     def test_apply_refuses_unless_the_controller_is_paused_and_idle(self):
         before = self.snapshot()
@@ -1012,19 +1041,33 @@ class OnpremBulkDispatchTests(OnpremMixin, DispatchTests):
         self.assertFalse(set(self.manifest()["jobs"]) & self.record_jobs())
 
     def test_an_object_changed_before_it_is_read_deletes_nothing_of_the_group(self):
-        real = self.disk.box.get_many
+        real, touched = self.disk.box.get_many, []
 
         def changed(items):
-            path = self.disk.root / sorted(name for name, _ in items)[-1]
-            data = path.read_bytes()
-            path.unlink()
-            path.write_bytes(data)
+            # The plan reads the records alone first; the group read is the one with other objects.
+            others = sorted(name for name, _ in items if not archive.RECORD_BLOB.fullmatch(name))
+            if others:
+                path = self.disk.root / others[-1]
+                data = path.read_bytes()
+                path.unlink()
+                path.write_bytes(data)
+                touched.append(others[-1])
             return real(items)
 
         before = set(self.disk.files())
         with mock.patch.object(self.disk.box, "get_many", changed):
             code, _, errors = self.apply(pages=3)
         self.assertEqual(code, 1, errors)
+        self.assertEqual(len(touched), 1)
+        self.assertIn(f"{touched[0]} changed while it was copied", errors[-1]["error"])
+        self.assertEqual(set(self.disk.files()), before)
+
+    def test_a_damaged_write_deletes_nothing_of_the_group(self):
+        before = set(self.disk.files())
+        with self.damaged_write() as damaged:
+            code, _, errors = self.apply(pages=3)
+        self.assertEqual(code, 1, errors)
+        self.assertEqual(len(damaged), 1)
         self.assertEqual(set(self.disk.files()), before)
 
     def test_the_groups_do_not_change_the_result(self):
@@ -1060,6 +1103,45 @@ class MoveTests(unittest.TestCase):
         with mock.patch.object(archive, "sha256_file", side_effect=archive.sha256_file) as hashed:
             archive.move(self.source, self.target, self.entry)
         self.assertEqual(hashed.call_count, 1)
+        self.assertEqual(self.target.read_bytes(), b"page")
+        self.assertFalse(self.source.exists())
+
+    def move_when(self, when, change):
+        """move(), with the source changed just before or just after it is linked."""
+        real = os.link
+
+        def link(source, target):
+            if when == "before":
+                change()
+            real(source, target)
+            if when == "after":
+                change()
+
+        with mock.patch.object(archive.os, "link", link):
+            archive.move(self.source, self.target, self.entry)
+
+    def rewrite(self, data):
+        with open(self.source, "r+b") as f:
+            f.write(data)
+        os.utime(self.source, ns=(1, 1))  # another time, even on a coarse clock
+
+    def replace(self, data):
+        other = self.source.with_name("other")
+        other.write_bytes(data)
+        os.replace(other, self.source)
+
+    def test_a_source_changed_between_the_hash_and_the_link_is_kept(self):
+        for change in (self.rewrite, self.replace):
+            for when in ("before", "after"):
+                with self.subTest(change=change.__name__, when=when):
+                    self.source.write_bytes(b"page")
+                    self.target.unlink(missing_ok=True)
+                    with self.assertRaises(archive.Refused):
+                        self.move_when(when, lambda: change(b"pag3"))
+                    self.assertEqual(self.source.read_bytes(), b"pag3")
+
+    def test_a_source_replaced_by_the_same_bytes_is_read_again_and_moved(self):
+        self.move_when("before", lambda: self.replace(b"page"))
         self.assertEqual(self.target.read_bytes(), b"page")
         self.assertFalse(self.source.exists())
 
