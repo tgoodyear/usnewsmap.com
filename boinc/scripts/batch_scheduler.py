@@ -2623,8 +2623,13 @@ class Transport:
         return found, missing, truncated
 
     @timed("release")
-    def release(self, doc_ids):
-        for group in chunks(doc_ids):
+    def release(self, claims):
+        """Give held claims' pages back to the queue: `claims` are (doc id, message sha256 or None,
+        claimed_at or None), as `renew` takes them. The step leaves a page alone whose claim is
+        another one by now (#2667); without a message it can't tell."""
+        entries = [":".join(part for part in (doc_id, message, claimed_at if message else None) if part)
+                   for doc_id, message, claimed_at in claims]
+        for group in chunks(entries):
             self.step("handoff", "release", HANDOFF_DOCS=",".join(group))
 
     @timed("renew")
@@ -3885,7 +3890,10 @@ class QueueFeed:
     def retry_releases(self):
         pages = sorted(page for page, claim in self.claims.items() if claim.get("release"))
         if pages:
-            self.transport.release([self.claims[page]["doc_id"] for page in pages])
+            # Named by claim: after a failed release the lease can run out, and the page be
+            # another plan's by the time this one tries again (#2667).
+            self.transport.release([(self.claims[page]["doc_id"], self.claims[page].get("message"),
+                                     self.claims[page].get("claimed_at")) for page in pages])
             for page in pages:
                 del self.claims[page]
             self.persist()
