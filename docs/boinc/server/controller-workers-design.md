@@ -1,6 +1,6 @@
 # BOINC controller: from one tick to separate workers
 
-Status, 25 Dec 2026: stage 1 is built. Stage 2 is built as the crate [`usnm-controller`](../../../crates/README.md); the last section says how to install it. The later stages are design only.
+Status, 25 Dec 2026: stage 1 is built. Stages 2 and 3 are built as the crate [`usnm-controller`](../../../crates/README.md); sections 9 and 10 say how to install them. Nothing uses the ledger of stage 3 yet: it is there for the stage 4 worker. The later stages are design only.
 
 The scheduler and the workers are written in Rust. The Python tick gets no new duties: each stage moves one from it to the Rust controller, and the tick is deleted when it has none left.
 
@@ -137,7 +137,7 @@ Each stage has a flag, a rollback and 24 hours of measurement before the next.
 0. **Bad-job checks.** Section 4, starting with the CI set (1), then the pattern stop (4), then the worker's acceptance program with the next worker release (2, 5) and the first batch (3). The exporter build is recorded on each job from the start: the stop and the recall command (6) both need it, though it checks nothing itself. These work with today's tick and wait for none of the stages below. No worker takes over submitting (stage 4) before checks 1 to 4 are live.
 1. **Refill first, inside today's tick.** When BOINC has fewer unsent jobs than a set number (at least 1, so an empty queue always qualifies), run the refill before collection, and give collection a time budget. This sets only the order: whether the refill claims anything is still decided at the inclusive low mark (section 3). No new process, table or lock. The backlog is still counted against the cap. Container plans only: a native plan's collect can find a result that must pause the plan, so its refill stays after it, in the later refill worker too, until an equal check runs before the refill. Rollback: drop the flag.
 2. **Job table in shadow.** A Rust scheduler reads BOINC's counts and writes a row when a plan is low. A Refill worker takes the row, reads the counts again and records what it would have done. The tick knows nothing of either, and nothing acts on the rows. The worker does not yet check the refill's other limits (the hard caps, the journal cap, a paused or draining plan), so "would refill" means only that the plan was low. Rollback: stop both services.
-3. **Reservation ledger.** Stages 1 and 2 of the locking design, with the ledger in PostgreSQL.
+3. **Reservation ledger.** Stages 1 and 2 of the locking design, with the ledger in PostgreSQL. The tick does not use it, so its admission lock stays, and the worker takes that lock too (section 10). Rollback: `restore --begin --apply` closes it.
 4. **Refill worker,** for the main plan first, then a native plan once it has the pause check from stage 1. Needs separate state, the lease holder and the ledger from section 5. The tick stops refilling a plan that has the flag. Rollback: clear the flag once the worker's reservations are settled.
 5. **Archive in slices.** Section 4 of the locking design, after its split of the host locks (L2). Only the plan being archived pauses.
 6. **Observe, collect and renew workers.** Observe comes first, since it writes the rows that wake the others. Renew needs the short claim-shard locks (L3), or it would wait behind whole hand-off steps. The timer then runs the periodic check that rebuilds missing rows, and gold and spot work until those have a worker.
@@ -183,3 +183,68 @@ One binary, `usnm-controller`, with one service per worker: separate services re
 5. Run `boinc/scripts/onprem/controller/install.sh`, then `systemctl enable --now usnm-controller-schedule.service usnm-controller-refill.service`.
 
 `usnm-controller report --database-file /etc/usnm/controller-service/location --days 1` prints one line per plan: how many times it ran low, how long the shadow worker took to decide, and how long the periods that ended lasted. A plan that is low now is counted apart (`still_low`, `still_low_secs`), and so is one that was taken out of the configuration while low (`retired`). To remove stage 2, disable both services and drop the schema.
+
+## 10. Running stage 3
+
+The ledger is seven tables in the schema `usnm_controller`, the service `usnm-controller hold`, and the command `usnm-controller restore`. The Rust API is `crates/usnm-controller/src/ledger.rs`; its first comment gives a worker's order of work.
+
+- **Room.** `reservations` and `room_charges` hold what each plan took of the workunit cap, the journal cap and each computer's slots. Every plan locks the one row of `room_lock`, takes all open charges off the room its inventory shows, and reserves all it asks for or nothing.
+- **When a charge ends.** A worker takes a ticket before it reads an inventory, and settles the units that inventory counts. Another plan may have read its own inventory before that work was created. So a settled charge still counts against every inventory whose ticket is older than the settlement. A ticket is refused after an hour.
+- **Pages.** `page_owners` has one row a page. A plan that asks for a page another plan owns is told so, and leaves it.
+- **Lease.** `hold` keeps each plan's row in `plan_leases` and renews it three times in its length (120 s by default). Workers join the lease and get its generation. A new holder takes over only once the lease ran out, raises the generation, and waits for open transactions. The same holder coming back under its name keeps the generation, so restarting the service stops no worker. On SIGTERM it gives back each lease that no worker is under.
+- **A dead worker's charges stay.** Neither a takeover nor time frees them. The next worker lists them (`open_charges`), lets the old steps end, settles its uncertain submissions, and then marks the units counted or unused.
+
+The lease fences what is written in PostgreSQL. It does not replace the plan's lease on the BOINC host, which the tick takes and which fences the hand-off steps there. Stage 4 has to settle how the worker gets that one.
+
+### While the tick still refills
+
+The tick cannot see the ledger, and it is not changed. What keeps it and a worker from spending the same room is the tick's own admission lock (`--admission-lock`):
+
+1. The worker takes that lock (`Admission` in `admission.rs`) before its ticket and inventory, with the tick's `<lock>.waiting` marker, so a priority plan still goes first.
+2. It keeps the lock until its submit has ended. Holding it only for the reservation is not enough: a tick that took the lock before the submit would find neither the journals nor the workunits.
+3. On taking the lock, a tick reads the inventory and every plan's journals again, so it counts what the worker exported and submitted. In the same way the worker's inventory, read under the lock, counts the tick's work.
+4. `page_owners` knows only pages that workers took and those a restore listed. Under the lock, the worker therefore also reads every plan's journals and leaves the pages the tick's plans hold, as the tick itself does.
+
+If the worker is killed, the lock goes with its process, its charge stays, and the tick sees the journals it had written. A step it had already started on the BOINC host can still be running then, as when a tick is killed today.
+
+This works only while the ticks run with `--admission-lock`, on the same host as the worker. A worker's service must be able to write the lock file and its marker. The lock can go when no tick refills any plan.
+
+### Modes
+
+The ledger is `closed` until it is opened, also right after installing it, and no holder or worker can take a lease then. In `shadow` a reservation is recorded as `shadow`, or as `refused` when it did not fit, and takes no room; no page gets an owner. A worker that joins in shadow must claim, export and submit nothing. In `live` reservations hold room. Changing the mode always goes through closing it, which starts from empty tables.
+
+### Install
+
+1. As the database's owner, run [`controller.sql`](../../../scripts/onprem/queue/controller.sql) again. It adds the tables, and grants the role `controller_service` what it needs on them. No other grant is needed. Stage 2's services can keep running.
+2. Install the new `usnm-controller` binary and run `install.sh` as in section 9. It places `usnm-controller-hold.service` and does not enable it.
+3. Open the ledger in shadow:
+
+   ```sh
+   L=/etc/usnm/controller-service/location
+   usnm-controller restore --database-file $L --begin          # says what it would do
+   usnm-controller restore --database-file $L --begin --apply
+   usnm-controller restore --database-file $L --mode shadow --apply
+   systemctl enable --now usnm-controller-hold.service
+   ```
+
+To take it out of use, run `restore --begin --apply`: every worker is refused from then on, at its next write. Then disable the service. The tables can stay. Do not drop them while a charge is open, unless that plan's submissions are reconciled first.
+
+### Going live, and after a restore of the database
+
+The same steps do both. A ledger notices by itself when its database was restored from the write-ahead log, failed over or loaded from a dump, and then refuses every worker as if it were closed. It cannot notice when only the rows of its tables were put back, so always start with step 1 after any restore.
+
+1. `usnm-controller restore --database-file $L --begin --apply`. It closes the ledger, raises every generation above any that was ever given out, and prints `restore_no`.
+2. Let every step in flight end. Stop the ticks of the plans, or hold the admission lock, so that nothing new starts.
+3. Write the input from the journals, the bridge's records and a new inventory. `pages` has every page with an unsettled job. `charges` has work that is or may be submitted and that the inventory does not count, by plan; every number can be left out.
+
+   ```json
+   {
+     "restore_no": 1798000000,
+     "pages": [{ "plan": "queue-1", "page": "sn00000000_1900-01-01_ed-1_seq-1" }],
+     "charges": [{ "plan": "queue-1", "workunits": 3, "journals": 3, "hosts": { "7": 2 }, "note": "jobs a, b, c" }]
+   }
+   ```
+
+4. `usnm-controller restore --database-file $L --mode live --input input.json`, then again with `--apply`. It refuses an input with another `restore_no`. It replaces all reservations and owners in one transaction.
+
+There is no tool yet that writes the input. It comes with the worker of stage 4, which reads the same journals.

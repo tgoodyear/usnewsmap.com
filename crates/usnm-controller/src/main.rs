@@ -1,14 +1,18 @@
-//! `usnm-controller schedule | refill --shadow | report`: one service per worker.
+//! `usnm-controller schedule | refill --shadow | hold | restore | report`: one service per worker.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use usnm_controller::config::Config;
 use usnm_controller::db::Db;
+use usnm_controller::lease::{self, Taken};
+use usnm_controller::ledger::{self, Mode};
 use usnm_controller::refill::{self, Step};
 use usnm_controller::report;
+use usnm_controller::restore::{self, Input};
 use usnm_controller::scheduler;
 use usnm_controller::status::StatusPage;
 
@@ -60,6 +64,37 @@ enum Command {
         #[arg(long)]
         shadow: bool,
     },
+    /// Hold the lease of every plan in the configuration, for the workers to join.
+    Hold {
+        #[command(flatten)]
+        database: Database,
+        /// The plans (JSON).
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        /// This holder's name. A holder that comes back under its name goes on with its leases.
+        #[arg(long, default_value = "hold", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        holder: String,
+        /// Another holder may take a lease over when it was not renewed for this many seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(30..=3600))]
+        lease_secs: u64,
+    },
+    /// Close the reservation ledger, or open it from what is true now. Without --apply it only
+    /// says what it would do.
+    Restore {
+        #[command(flatten)]
+        database: Database,
+        /// Close the ledger and raise every lease generation. Every worker stops.
+        #[arg(long, required_unless_present = "mode", conflicts_with_all = ["mode", "input"])]
+        begin: bool,
+        /// Open the closed ledger in this mode.
+        #[arg(long)]
+        mode: Option<OpenMode>,
+        /// The page owners and charges to open it with (JSON), for the live mode.
+        #[arg(long, value_name = "FILE", required_if_eq("mode", "live"))]
+        input: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+    },
     /// The low periods of the last days, as one JSON line per plan: how long the shadow worker
     /// took to decide, and how long the plan stayed low.
     Report {
@@ -68,6 +103,13 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OpenMode {
+    /// Record what would be reserved, and hold nothing.
+    Shadow,
+    Live,
 }
 
 fn open(database: &Database) -> anyhow::Result<Db> {
@@ -145,6 +187,123 @@ async fn refill(worker: &Worker) -> anyhow::Result<()> {
     }
 }
 
+/// Renews every lease three times in its length, until a signal; then gives back those that no
+/// worker works under. The others run out unless this holder comes back first.
+async fn hold(
+    database: &Database,
+    config: &Path,
+    holder: &str,
+    ttl: Duration,
+) -> anyhow::Result<()> {
+    let config = Config::read(config)?;
+    let db = open(database)?;
+    let mut held: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut last: BTreeMap<&str, Taken> = BTreeMap::new();
+    let mut pruned: Option<Instant> = None;
+    let stop = stopped();
+    tokio::pin!(stop);
+    let mut every = tokio::time::interval(ttl / 3);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            signal = &mut stop => {
+                signal?;
+                break;
+            }
+            _ = every.tick() => {}
+        }
+        for plan in config.plans.iter().map(|p| p.plan.as_str()) {
+            let look = async {
+                if let Some(generation) = held.get(plan) {
+                    if lease::renew(&db, plan, holder, *generation, ttl).await? {
+                        return Ok(Taken::Held(*generation));
+                    }
+                }
+                lease::acquire(&db, plan, holder, ttl).await
+            }
+            .await;
+            match look {
+                Ok(taken) => {
+                    match taken {
+                        Taken::Held(generation) => held.insert(plan, generation),
+                        Taken::Busy | Taken::Closed => held.remove(plan),
+                    };
+                    if last.insert(plan, taken) != Some(taken) {
+                        tracing::info!(plan, ?taken, "lease");
+                    }
+                }
+                // The lease may still be held, so it is renewed at the next look.
+                Err(error) => {
+                    tracing::warn!(
+                        plan,
+                        error = format!("{error:#}"),
+                        "lease look failed; trying again"
+                    )
+                }
+            }
+        }
+        if pruned.is_none_or(|at| at.elapsed() > Duration::from_secs(86_400)) {
+            match ledger::prune(&db).await {
+                Ok(_) => pruned = Some(Instant::now()),
+                Err(error) => {
+                    tracing::warn!(error = format!("{error:#}"), "prune failed; trying again")
+                }
+            }
+        }
+    }
+    for (plan, generation) in held {
+        let released = lease::release(&db, plan, holder, generation).await?;
+        tracing::info!(plan, generation, released, "stopping");
+    }
+    Ok(())
+}
+
+async fn restore(
+    database: &Database,
+    mode: Option<OpenMode>,
+    input: Option<&Path>,
+    apply: bool,
+) -> anyhow::Result<()> {
+    let input = input
+        .map(|path| {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            Input::parse(&text).with_context(|| format!("in {}", path.display()))
+        })
+        .transpose()?;
+    let mode = mode.map(|mode| match mode {
+        OpenMode::Shadow => Mode::Shadow,
+        OpenMode::Live => Mode::Live,
+    });
+    ensure!(
+        input.is_none() || mode == Some(Mode::Live),
+        "--input is for --mode live: in shadow nothing is held"
+    );
+    let db = open(database)?;
+    let before = restore::state(&db).await?;
+    if mode.is_some() {
+        restore::openable(&before.mode, before.restore_no, input.as_ref())?;
+    }
+    let after = match (apply, mode) {
+        (false, _) => None,
+        (true, None) => Some(restore::close(&db).await?),
+        (true, Some(mode)) => Some(restore::open(&db, mode, input.as_ref()).await?),
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "step": if mode.is_some() { "open" } else { "begin" },
+            "applied": apply,
+            "before": before,
+            "input": input.map(|i| serde_json::json!({
+                "pages": i.pages.len(), "charges": i.charges.len(),
+            })),
+            "after": after,
+        })
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -154,8 +313,27 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    let command = Cli::parse().command;
+    // It has something to do after the signal.
+    if let Command::Hold {
+        database,
+        config,
+        holder,
+        lease_secs,
+    } = &command
+    {
+        return hold(database, config, holder, Duration::from_secs(*lease_secs)).await;
+    }
     let work = async {
-        match &Cli::parse().command {
+        match &command {
+            Command::Hold { .. } => unreachable!("handled above"),
+            Command::Restore {
+                database,
+                begin: _,
+                mode,
+                input,
+                apply,
+            } => restore(database, *mode, input.as_deref(), *apply).await,
             Command::Schedule { worker, again_secs } => {
                 schedule(worker, Duration::from_secs(*again_secs)).await
             }
