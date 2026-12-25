@@ -3308,15 +3308,17 @@ def with_refill_worker(state):
     takes them into the state (QueueFeed.take_over)."""
     if not isinstance(state, dict) or not state.get("refill_worker_file"):
         return state
-    claims, added = dict(state.get("claims", {})), {}
+    claims = dict(state.get("claims", {}))
     for numbered in refill_worker_entries(state):
         entry = numbered["entry"]
         if entry.get("item"):
             page, claim = QueueFeed.checked(entry["item"])
             if page not in claims and page not in state.get("archived_held", {}):
-                claims[page] = added[page] = {**claim, **QueueFeed.leased(entry["item"], time.time())}
-        elif entry["page"] in added and added[entry["page"]]["message"] == entry.get("message"):
-            refill_worker_scan(added[entry["page"]], entry)
+                claims[page] = {**claim, **QueueFeed.leased(entry["item"], time.time())}
+        elif entry["page"] in claims and claims[entry["page"]]["message"] == entry.get("message"):
+            # The claim may be the state's own, which this view must not change.
+            claims[entry["page"]] = dict(claims[entry["page"]])
+            refill_worker_scan(claims[entry["page"]], entry)
     return {**state, "claims": claims}
 
 

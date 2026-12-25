@@ -60,11 +60,13 @@ pub async fn sync(db: &Db, fence: &Fence, file: &[Numbered], taken: i64) -> anyh
             &[plan, &taken],
         )
         .await?;
-        for (seq, entry) in file.iter().filter(|(seq, _)| *seq > taken) {
+        let newer: Vec<_> = file.iter().filter(|(seq, _)| *seq > taken).collect();
+        if !newer.is_empty() {
             t.execute(
-                "INSERT INTO usnm_controller.refill_entries(plan, seq, entry) VALUES ($1, $2, $3)
+                "INSERT INTO usnm_controller.refill_entries(plan, seq, entry)
+                 SELECT $1, (e->>0)::bigint, e->1 FROM jsonb_array_elements($2) AS all_of(e)
                  ON CONFLICT DO NOTHING",
-                &[plan, seq, &serde_json::to_value(entry)?],
+                &[plan, &serde_json::to_value(&newer)?],
             )
             .await?;
         }
@@ -198,18 +200,31 @@ pub async fn submitting(db: &Db, fence: &Fence, slice: i64, jobs: &[String]) -> 
     .await
 }
 
-/// Every submit step of the slice ended well, or (`looked_up`) the inventory and the journals say
-/// how many of its jobs BOINC has.
-pub async fn settled(
+/// Every submit step of the slice ended well, and BOINC took this many of its jobs. With `whole`
+/// nothing is left to look up: each of its pages had a job.
+pub async fn sent(
     t: &Transaction<'_>,
     slice: i64,
     submitted: usize,
-    looked_up: bool,
+    whole: bool,
 ) -> anyhow::Result<()> {
+    let submitted = i32::try_from(submitted)?;
     t.execute(
-        "UPDATE usnm_controller.refill_slices SET submitted=$2, reconciled_at=now(),
-           submitted_at = CASE WHEN $3 THEN NULL ELSE now() END WHERE id=$1",
-        &[&slice, &i32::try_from(submitted)?, &looked_up],
+        "UPDATE usnm_controller.refill_slices SET submitted=$2::integer,
+           submitted_at = CASE WHEN $2::integer > 0 THEN now() END,
+           reconciled_at = CASE WHEN $3 THEN now() END WHERE id=$1",
+        &[&slice, &submitted, &whole],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The inventory and the journals say how many of the slice's jobs BOINC has.
+pub async fn looked_up(t: &Transaction<'_>, slice: i64, submitted: usize) -> anyhow::Result<()> {
+    let submitted = i32::try_from(submitted)?;
+    t.execute(
+        "UPDATE usnm_controller.refill_slices SET submitted=$2, reconciled_at=now() WHERE id=$1",
+        &[&slice, &submitted],
     )
     .await?;
     Ok(())

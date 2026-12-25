@@ -1,10 +1,11 @@
 //! The refill worker for a plan it owns: it claims, exports and submits
 //! (`docs/boinc/server/controller-workers-design.md`, stage 4).
 //!
-//! One job is a run of *holds*. A hold takes the locks, reads the inventory and the journals once,
+//! One job is a run of *holds*. A hold takes the locks, reads the inventory and the journals,
 //! settles what earlier work left, and then makes a few slices ready, exports and submits them:
 //! while one slice is exported and submitted, the next one is claimed and its scans are put in
-//! place. The locks are given back between holds, so ticks and other workers get their turn. The
+//! place. The journals are read again after each export, whole, because only they say which jobs it
+//! made. The locks are given back between holds, so ticks and other workers get their turn. The
 //! job ends with the first hold that finds nothing to do.
 //!
 //! What may be killed at any point, and what the next hold then does:
@@ -30,7 +31,7 @@ use crate::db::Db;
 use crate::host::{self, Host, Runner, RENEW};
 use crate::jobs::{self, Claimed};
 use crate::ledger::{self, Amounts, Fence, Mode, Resource};
-use crate::rules::{self, stop, Claims, Entry, Journal, Journals, Limits, Ready, View};
+use crate::rules::{self, stop, Claims, Entry, Journal, Journals, Limits, Ready, View, Waiting};
 use crate::scans::{Pushed, Scan, ScanStore};
 use crate::settings::Settings;
 use crate::status::StatusPage;
@@ -50,6 +51,10 @@ const BETWEEN: Duration = if cfg!(test) {
 pub(crate) const IN_SHADOW: &str = "ledger_in_shadow";
 /// The host's claim step takes no more.
 const CLAIM_MOST: usize = 500;
+/// How long the claims for one slice may go on, as the tick has it.
+const CLAIM_SECS: Duration = Duration::from_secs(1200);
+/// A hold begins no further slice after this. The ledger takes a ticket for an hour.
+const HOLD_MOST: Duration = Duration::from_secs(50 * 60);
 
 /// The worker was told to stop, and stops between two steps.
 #[derive(Debug)]
@@ -97,6 +102,8 @@ pub struct Worker<'a, R> {
     /// Set from outside to stop the worker after its running steps.
     pub stopping: &'a Cell<bool>,
     lost: Cell<bool>,
+    /// The plan was on its way to its high mark at the last look.
+    refilling: Cell<bool>,
     fence: RefCell<Option<Fence>>,
 }
 
@@ -179,6 +186,7 @@ async fn tick_lock(path: &Path, at_most: Duration) -> anyhow::Result<Option<File
 
 /// What one hold works with, from its first reading.
 struct Work<'w, R> {
+    from: Instant,
     host: &'w Host<'w, R>,
     settings: &'w Settings,
     fence: &'w Fence,
@@ -190,7 +198,7 @@ struct Work<'w, R> {
     /// Not taken by the tick yet: what the hand-over file has.
     entries: RefCell<Vec<Numbered>>,
     /// Claimed pages of earlier holds and of the tick, to be exported first.
-    waiting: RefCell<VecDeque<String>>,
+    waiting: RefCell<Waiting>,
 }
 
 #[derive(Default)]
@@ -198,7 +206,9 @@ struct Prepared {
     ready: Vec<Ready>,
     /// Pages looked at, ready or not.
     taken: usize,
-    /// Of those, the ones without a scan to read: they are not asked for again.
+    /// Of those, the ones that no limit counts yet.
+    new: usize,
+    /// Of the pages looked at, the ones without a scan to read: they are not asked for again.
     gone: usize,
     /// The fetcher had its lock, so the claim took nothing.
     busy: bool,
@@ -211,19 +221,12 @@ enum Out<'j> {
     Ready(Vec<Ready>),
 }
 
-impl Out<'_> {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Exported(jobs) => jobs.is_empty(),
-            Self::Ready(pages) => pages.is_empty(),
-        }
-    }
-}
-
+#[derive(Default)]
 struct Sent {
+    /// Jobs that BOINC took.
     pages: usize,
-    /// Not every page fitted under the caps.
-    full: bool,
+    /// Why the hold ends with this slice.
+    ends: Option<&'static str>,
 }
 
 impl<'a, R: Runner> Worker<'a, R> {
@@ -245,6 +248,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             who,
             stopping,
             lost: Cell::new(false),
+            refilling: Cell::new(false),
             fence: RefCell::new(None),
         }
     }
@@ -409,14 +413,15 @@ impl<'a, R: Runner> Worker<'a, R> {
         let from = Instant::now();
         let ticks = tick_lock(&refill.tick_lock, LOCK_WAIT).await?;
         waits.tick_lock = Some(from.elapsed().as_secs_f64());
-        let _ticks = ticks.context("the tick lock stayed taken")?;
+        let ticks = ticks.context("the tick lock stayed taken")?;
         self.go()?;
         let from = Instant::now();
         let admission =
             Admission::acquire(&refill.admission_lock, refill.priority, LOCK_WAIT).await?;
         waits.admission = Some(from.elapsed().as_secs_f64());
         let admission = admission.context("the admission lock stayed taken")?;
-        self.runner.keep(Some(admission.share()?));
+        self.runner
+            .keep(Some([admission.share()?, ticks.try_clone()?]));
         let _kept = Kept(self.runner);
         self.go()?;
         let host = Host::new(self.runner, settings);
@@ -451,6 +456,7 @@ impl<'a, R: Runner> Worker<'a, R> {
         hold: i64,
         waits: &mut Waits,
     ) -> anyhow::Result<Hold> {
+        // Before the ticket.
         let from = Instant::now();
         // Another holder of the locks may have paused the timers meanwhile.
         if let Some(why) = Self::paused(refill, settings)? {
@@ -493,6 +499,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             state: &own,
         };
         let mut work = Work {
+            from,
             host,
             settings,
             fence,
@@ -509,14 +516,20 @@ impl<'a, R: Runner> Worker<'a, R> {
             waiting: RefCell::default(),
         };
         if let Some(nonce) = left.claim {
-            self.claimed(&work, &nonce).await?;
+            // An earlier worker's claim step. Its end is known now, so without its summary it took
+            // nothing, or the leases of what it took run out by themselves.
+            match host.claimed(&nonce).await? {
+                Some(found) => drop(self.took(&work, found).await?),
+                None => self.record(&work, Vec::new(), true).await?,
+            }
         }
         write_handover(&refill.handover, &fence.plan, &work.entries.borrow())?;
         waits.reading = Some(from.elapsed().as_secs_f64());
 
         work.view.consistent(&journals)?;
         self.reconcile(&work).await?;
-        let limits = work.view.limits(&journals, counts);
+        let limits = work.view.limits(&journals, counts, self.refilling.get());
+        self.refilling.set(limits.refilling);
         let settled = self.settle(&work).await?;
         tracing::info!(plan = fence.plan, ?limits, "refill");
         // The ledger takes what was settled under this ticket off once more, though this
@@ -555,7 +568,7 @@ impl<'a, R: Runner> Worker<'a, R> {
             self.db
                 .transaction(async |t| {
                     ledger::give_pages(t, work.fence, &slice.pages).await?;
-                    store::settled(t, slice.id, sent, true).await
+                    store::looked_up(t, slice.id, sent).await
                 })
                 .await?;
         }
@@ -593,62 +606,88 @@ impl<'a, R: Runner> Worker<'a, R> {
         work: &Work<'_, R>,
         limits: &Limits,
     ) -> anyhow::Result<Hold> {
-        let cap = work.settings.refill_cap;
-        // Their journals are counted already, so past a cap only the excess has to wait.
-        let mut exported = if limits.no_submit {
-            Vec::new()
-        } else {
-            work.view
-                .unsent(work.journals, &work.claims.borrow(), None)?
-        };
-        let fit = exported.len() as i64 + limits.plan_room.min(limits.global_room);
-        exported.truncate(fit.clamp(0, cap) as usize);
-        let left = limits
-            .plan_room
-            .min(limits.global_room)
-            .min(limits.journal_room)
-            .min(cap - exported.len() as i64)
-            .min((refill.hold_slices * refill.slice_pages) as i64);
-        let mut left = if limits.closed.is_some() {
+        let whole = |n: i64| n.max(0) as usize;
+        let cap = whole(work.settings.refill_cap);
+        let (mut exported, mut waiting) = (Vec::new(), Waiting::default());
+        if !limits.no_submit {
+            let claims = work.claims.borrow();
+            exported = work.view.unsent(work.journals, &claims, None)?;
+            waiting = work.view.waiting(work.journals, &claims)?;
+        }
+        let (mut refused, mut exported): (Vec<_>, Vec<_>) =
+            exported.into_iter().partition(|j| work.view.refused(j));
+        // The journals of all these are counted already, so past a cap only the excess waits.
+        let room = limits.plan_room.min(limits.global_room);
+        let counted = exported.len() + waiting.counted.len() + refused.len();
+        let mut fit = whole(counted as i64 + room);
+        let mut most = cap.min(refill.hold_slices * refill.slice_pages);
+        exported.truncate(fit.min(most));
+        fit -= exported.len();
+        most -= exported.len();
+        waiting.counted.truncate(fit.min(most));
+        fit -= waiting.counted.len();
+        // One more try for a few, which must not keep the others from their turn.
+        refused.truncate(fit.min(cap).min(refill.slice_pages));
+        let mut room = if limits.closed.is_some() {
             0
         } else {
-            left.max(0) as usize
+            whole(room.min(limits.journal_room))
         };
         let mut why = limits.closed.unwrap_or("dry");
-        if left > 0 {
-            *work.waiting.borrow_mut() = work
-                .view
-                .waiting(work.journals, &work.claims.borrow())?
-                .into();
-        }
+        *work.waiting.borrow_mut() = waiting;
+        let mut queue: VecDeque<Out> = exported
+            .chunks(refill.slice_pages)
+            .chain(refused.chunks(refill.slice_pages))
+            .map(|jobs| Out::Exported(jobs.to_vec()))
+            .collect();
         let (mut pages, mut settled) = (0, 0);
-        let mut out = Out::Exported(exported);
         loop {
-            let beside = !out.is_empty();
+            let out = queue.pop_front();
+            let beside = out.is_some();
+            let more = queue.is_empty();
             let (next, sent) = tokio::join!(
-                self.prepare(refill, work, left.min(refill.slice_pages)),
-                self.send(work, out)
+                async {
+                    if more {
+                        let most = most.min(refill.slice_pages);
+                        self.prepare(refill, work, room, most).await
+                    } else {
+                        Ok(Prepared::default())
+                    }
+                },
+                async {
+                    match out {
+                        Some(out) => self.send(work, out).await,
+                        None => Ok(Sent::default()),
+                    }
+                }
             );
             // Both ended, so neither error leaves a step running.
             let sent = sent?;
             let next = next?;
             pages += sent.pages;
             settled += next.gone;
-            left = if sent.full { 0 } else { left };
             // One more look at the queues, when only the lock kept the claim from them.
-            let again = next.busy && beside && !sent.full;
+            let again = next.busy && beside;
             if next.busy && !again {
                 why = "claims_locked";
             }
-            if sent.full {
-                why = "ledger_full";
+            if let Some(ended) = sent.ends {
+                why = ended;
                 break;
             }
-            if next.taken == 0 && !again {
+            if more && next.taken == 0 && !again {
                 break;
             }
-            left = left.saturating_sub(next.taken);
-            out = Out::Ready(next.ready);
+            // A room is only as good as its ticket, and the locks have others waiting.
+            if work.from.elapsed() >= HOLD_MOST {
+                why = "too_slow";
+                break;
+            }
+            most = most.saturating_sub(next.taken);
+            room = room.saturating_sub(next.new);
+            if !next.ready.is_empty() {
+                queue.push_back(Out::Ready(next.ready));
+            }
         }
         if pages == 0 && settled == 0 {
             return Ok(Hold::Nothing(why));
@@ -671,88 +710,131 @@ impl<'a, R: Runner> Worker<'a, R> {
         Ok(())
     }
 
-    /// Records what the claim step of `nonce` took. None when its summary is gone: the leases of
-    /// what it may have taken run out by themselves.
-    async fn claimed(
+    /// Records what a claim step took, and returns its pages.
+    async fn took(
         &self,
         work: &Work<'_, R>,
-        nonce: &str,
-    ) -> anyhow::Result<Option<(Vec<String>, bool)>> {
-        let found = work.host.claimed(nonce).await?;
-        let (entries, busy) = match found {
-            Some(found) => (
-                found
-                    .claims
-                    .into_iter()
-                    .map(Entry::claimed)
-                    .collect::<anyhow::Result<Vec<_>>>()?,
-                Some(found.sync_lock_busy),
-            ),
-            None => (Vec::new(), None),
-        };
+        found: host::Claimed,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let entries = found
+            .claims
+            .into_iter()
+            .map(Entry::claimed)
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let pages = entries.iter().map(|e| e.page.clone()).collect();
         self.record(work, entries, true).await?;
-        Ok(busy.map(|busy| (pages, busy)))
+        Ok(pages)
     }
 
-    /// Claims pages and puts their scans in place, up to `want` with those that wait already.
-    async fn prepare(
+    /// Claims up to `want` pages. The host's step ends early when its time is spent; it is asked
+    /// again then, as the tick does.
+    async fn claim(
         &self,
         refill: &Refill,
         work: &Work<'_, R>,
         want: usize,
-    ) -> anyhow::Result<Prepared> {
-        let mut pages: Vec<String> = {
-            let mut waiting = work.waiting.borrow_mut();
-            let most = want.min(waiting.len());
-            waiting.drain(..most).collect()
-        };
-        let mut made = Prepared {
-            taken: pages.len(),
-            ..Prepared::default()
-        };
-        let more = (want - pages.len()).min(CLAIM_MOST);
-        if more > 0 {
+    ) -> anyhow::Result<(BTreeSet<String>, bool)> {
+        let from = Instant::now();
+        let mut pages = BTreeSet::new();
+        while pages.len() < want {
             self.go()?;
+            let pull = (want - pages.len()).min(CLAIM_MOST);
             let nonce = host::nonce()?;
             store::claiming(self.db, work.fence, &nonce).await?;
-            let ran = work.host.claim(&nonce, more).await;
-            // A failed step may have taken pages: they are recorded first.
-            let claimed = self.claimed(work, &nonce).await;
+            let ran = work.host.claim(&nonce, pull).await;
+            // A failed step may have taken pages: they are recorded first. Without its summary the
+            // nonce stays written, and the next hold looks for it again.
+            let found = work.host.claimed(&nonce).await;
+            let (mut busy, mut spent, mut got) = (false, false, 0);
+            let known = match found {
+                Ok(Some(found)) => {
+                    (busy, spent) = (found.sync_lock_busy, found.budget_spent);
+                    let new = self.took(work, found).await?;
+                    got = new.len();
+                    pages.extend(new);
+                    Ok(())
+                }
+                Ok(None) => Err(anyhow::anyhow!("the claim left no summary")),
+                Err(error) => Err(error),
+            };
             write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
             ran?;
-            let (new, busy) = claimed?.context("the claim left no summary")?;
-            made.busy = busy && new.is_empty();
-            made.taken += new.len();
-            let new: BTreeSet<String> = new.into_iter().collect();
-            pages.extend(
-                work.view
-                    .waiting(work.journals, &work.claims.borrow())?
-                    .into_iter()
-                    .filter(|page| new.contains(page)),
-            );
+            known?;
+            if busy {
+                return Ok((pages, true));
+            }
+            if (got < pull && !spent) || from.elapsed() > CLAIM_SECS {
+                break;
+            }
+        }
+        Ok((pages, false))
+    }
+
+    /// Makes up to `most` pages ready, of which `room` may be new: those that wait already, and
+    /// then claimed ones.
+    async fn prepare(
+        &self,
+        refill: &Refill,
+        work: &Work<'_, R>,
+        room: usize,
+        most: usize,
+    ) -> anyhow::Result<Prepared> {
+        let mut pages: Vec<(String, bool)> = Vec::new();
+        {
+            let mut waiting = work.waiting.borrow_mut();
+            let counted = most.min(waiting.counted.len());
+            let new = room.min(most - counted).min(waiting.new.len());
+            pages.extend(waiting.counted.drain(..counted).map(|page| (page, true)));
+            pages.extend(waiting.new.drain(..new).map(|page| (page, false)));
+        }
+        let mut made = Prepared {
+            taken: pages.len(),
+            new: pages.iter().filter(|(_, counted)| !counted).count(),
+            ..Prepared::default()
+        };
+        let more = (room - made.new).min(most - made.taken);
+        if more > 0 {
+            let (claimed, busy) = self.claim(refill, work, more).await?;
+            made.busy = busy && claimed.is_empty();
+            made.taken += claimed.len();
+            made.new += claimed.len();
+            let waiting = work.view.waiting(work.journals, &work.claims.borrow())?;
+            let of = |all: Vec<String>, counted| {
+                all.into_iter()
+                    .filter(|page| claimed.contains(page))
+                    .map(move |page| (page, counted))
+                    .collect::<Vec<_>>()
+            };
+            pages.extend(of(waiting.counted, true));
+            pages.extend(of(waiting.new, false));
         }
         if pages.is_empty() {
             return Ok(made);
         }
         self.go()?;
-        let asked: Vec<(String, rules::Claim)> = {
+        let asked: Vec<(String, bool, rules::Claim)> = {
             let claims = work.claims.borrow();
             let mut asked = Vec::new();
-            for page in pages {
+            for (page, counted) in pages {
                 let claim = claims.get(&page).context("a page without its claim")?;
-                asked.push((page, claim.clone()));
+                asked.push((page, counted, claim.clone()));
             }
             asked
         };
-        let bases: Vec<String> = asked.iter().map(|(_, c)| c.scan_base.clone()).collect();
+        let bases: Vec<String> = asked.iter().map(|(_, _, c)| c.scan_base.clone()).collect();
         let store = Pushed {
             runner: work.host.runner,
             settings: work.settings,
+            go: &|| {
+                self.go()?;
+                work.host.check()
+            },
         };
         let mut scans = store.ready(&bases).await?;
+        let root = work.settings.controller.scans_root.trim_end_matches('/');
         let mut entries = Vec::new();
-        for (page, claim) in asked {
+        let mut lost = None;
+        for (page, counted, claim) in asked {
             let mut entry = Entry {
                 page: page.clone(),
                 message: claim.message,
@@ -761,17 +843,24 @@ impl<'a, R: Runner> Worker<'a, R> {
                 release: false,
                 source_truncated: None,
             };
-            match scans
+            let scan = scans
                 .remove(&claim.scan_base)
-                .context("a scan is unaccounted for")?
-            {
+                .context("a scan is unaccounted for")?;
+            match scan {
                 Scan::Found(scan) => {
-                    entry.scan = Some(scan.clone());
+                    // As the tick's own claims have it.
+                    entry.scan = Some(format!("{root}/{scan}"));
                     made.ready.push(Ready {
                         page,
                         batch: claim.batch,
                         scan,
+                        counted,
                     });
+                }
+                // The page has a journal, so its claim must not be given up.
+                _ if counted => {
+                    lost = Some(page);
+                    continue;
                 }
                 Scan::Missing => {
                     entry.release = true;
@@ -787,16 +876,13 @@ impl<'a, R: Runner> Worker<'a, R> {
         self.record(work, entries, false).await?;
         // Before the export: a tick that finds the new journals finds their claims too.
         write_handover(&refill.handover, &work.fence.plan, &work.entries.borrow())?;
+        if let Some(page) = lost {
+            return stop(format!("{page} has a prepared journal and no usable scan"));
+        }
         Ok(made)
     }
 
     async fn send(&self, work: &Work<'_, R>, out: Out<'_>) -> anyhow::Result<Sent> {
-        if out.is_empty() {
-            return Ok(Sent {
-                pages: 0,
-                full: false,
-            });
-        }
         self.go()?;
         match out {
             Out::Exported(jobs) => {
@@ -817,51 +903,70 @@ impl<'a, R: Runner> Worker<'a, R> {
                     .into_iter()
                     .filter(|j| !others.iter().any(|page| page == j.page()))
                     .collect();
-                self.submit(work, slice, &jobs)
-                    .await
-                    .map(|pages| Sent { pages, full: false })
+                let pages = self.submit(work, slice, &jobs, true).await?;
+                Ok(Sent { pages, ends: None })
             }
             Out::Ready(ready) => self.export(work, ready).await,
         }
     }
 
-    /// Reserves room for the pages, exports them, and submits the jobs the journals then have.
+    /// Reserves room for the new pages, exports all, and submits the jobs the journals then have.
     async fn export(&self, work: &Work<'_, R>, mut ready: Vec<Ready>) -> anyhow::Result<Sent> {
         let all = ready.len();
         let pages: Vec<String> = ready.iter().map(|r| r.page.clone()).collect();
-        let (slice, mine) = self
+        let new: BTreeSet<&String> = ready
+            .iter()
+            .filter(|r| !r.counted)
+            .map(|r| &r.page)
+            .collect();
+        let (slice, mine, full) = self
             .db
             .transaction(async |t| {
                 // The room's lock goes before the pages', as the ledger has it.
-                let mut room = ledger::open_room(t, work.fence, &work.room).await?;
+                let mut room = if new.is_empty() {
+                    None
+                } else {
+                    Some(ledger::open_room(t, work.fence, &work.room).await?)
+                };
                 let others = ledger::take_pages(t, work.fence, &pages).await?;
-                let mut mine: Vec<String> = pages
+                let (mut fresh, mut mine): (Vec<String>, Vec<String>) = pages
                     .iter()
                     .filter(|p| !others.contains(p))
                     .cloned()
-                    .collect();
-                let fit = room
-                    .left(Resource::Workunits)
-                    .min(room.left(Resource::Journals));
-                let over = mine.split_off(mine.len().min(fit as usize));
-                ledger::give_pages(t, work.fence, &over).await?;
-                if mine.is_empty() {
-                    return Ok((None, (mine, !over.is_empty())));
+                    .partition(|p| new.contains(p));
+                let mut reservation = None;
+                let mut over = Vec::new();
+                if let Some(room) = &mut room {
+                    let fit = room
+                        .left(Resource::Workunits)
+                        .min(room.left(Resource::Journals));
+                    over = fresh.split_off(fresh.len().min(fit.max(0) as usize));
+                    ledger::give_pages(t, work.fence, &over).await?;
+                    let units = fresh.len() as i64;
+                    if units > 0 {
+                        let want = Amounts::from([
+                            (Resource::Workunits, units),
+                            (Resource::Journals, units),
+                        ]);
+                        reservation = Some(
+                            room.reserve(t, &want, "refill")
+                                .await?
+                                .context("the room was there a moment ago")?,
+                        );
+                    }
                 }
-                let units = mine.len() as i64;
-                let want =
-                    Amounts::from([(Resource::Workunits, units), (Resource::Journals, units)]);
-                let reservation = room
-                    .reserve(t, &want, "refill")
-                    .await?
-                    .context("the room was there a moment ago")?;
-                let slice = store::add_slice(t, work.hold, Some(reservation), &mine).await?;
-                Ok((Some(slice), (mine, !over.is_empty())))
+                mine.extend(fresh);
+                let slice = if mine.is_empty() {
+                    None
+                } else {
+                    Some(store::add_slice(t, work.hold, reservation, &mine).await?)
+                };
+                Ok((slice, mine, !over.is_empty()))
             })
             .await?;
-        let (mine, full) = mine;
+        let ends = full.then_some("ledger_full");
         let Some(slice) = slice else {
-            return Ok(Sent { pages: 0, full });
+            return Ok(Sent { pages: 0, ends });
         };
         let among: BTreeSet<String> = mine.into_iter().collect();
         ready.retain(|r| among.contains(&r.page));
@@ -882,37 +987,52 @@ impl<'a, R: Runner> Worker<'a, R> {
             .view
             .unsent(&journals, &work.claims.borrow(), Some(&among))?;
         tracing::info!(slice, asked = all, exported = jobs.len(), "exported");
-        let pages = self.submit(work, slice, &jobs).await?;
+        // A page without a job may still get its journal: the next hold looks it up.
+        let whole = exported.is_ok() && jobs.len() == among.len();
+        let pages = self.submit(work, slice, &jobs, whole).await?;
         exported?;
-        if pages == 0 {
+        if jobs.is_empty() {
             return stop("an export made no job");
         }
-        Ok(Sent { pages, full })
+        // More of the same would only fill the journals.
+        let ends = if pages == 0 {
+            Some("jobs_refused")
+        } else {
+            ends
+        };
+        Ok(Sent { pages, ends })
     }
 
-    /// Submits the slice's jobs. After an error its end is looked up by the next hold.
+    /// Submits the slice's jobs, and says how many BOINC took. After an error, and when the slice
+    /// is not `whole`, its end is looked up by the next hold.
     async fn submit(
         &self,
         work: &Work<'_, R>,
         slice: i64,
         jobs: &[&Journal],
+        whole: bool,
     ) -> anyhow::Result<usize> {
+        let mut refused = BTreeSet::new();
         let units = work.view.units(jobs)?;
         if !units.is_empty() {
             self.go()?;
             store::submitting(self.db, work.fence, slice, &units.concat()).await?;
             for step in rules::steps(&units) {
                 self.go()?;
-                work.host.submit(&step).await?;
+                refused.extend(work.host.submit(&step).await?);
             }
         }
+        if !refused.is_empty() {
+            tracing::warn!(slice, ?refused, "the BOINC host's checks refused jobs");
+        }
+        let taken = jobs.iter().filter(|j| !refused.contains(&j.job.id)).count();
         let pages: Vec<String> = jobs.iter().map(|j| j.page().to_owned()).collect();
         self.db
             .transaction(async |t| {
                 ledger::give_pages(t, work.fence, &pages).await?;
-                store::settled(t, slice, jobs.len(), units.is_empty()).await
+                store::sent(t, slice, taken, whole).await
             })
             .await?;
-        Ok(jobs.len())
+        Ok(taken)
     }
 }

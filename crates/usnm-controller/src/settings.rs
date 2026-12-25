@@ -24,9 +24,10 @@ const UNALLOCATED: [&str; 11] = [
     "unit_pages_now",
 ];
 /// Settings for work only the tick knows how to refill.
-const TICK_ONLY: [&str; 5] = [
+const TICK_ONLY: [&str; 6] = [
     "native_hosts",
     "gold_onboarding",
+    "cohort",
     "cohorts",
     "reread_list",
     "reread_list_sha256",
@@ -57,6 +58,7 @@ pub struct Controller {
     batch_size: i64,
     max_pending: i64,
     pages_per_host: i64,
+    low_watermark: Option<i64>,
     high_watermark: Option<i64>,
     max_global_pending: Option<i64>,
     pub page_deadline_secs: Option<i64>,
@@ -90,6 +92,7 @@ pub struct Settings {
     pub journal_high: i64,
     pub journal_low: i64,
     pub refill_cap: i64,
+    explicit_low: Option<i64>,
     explicit_high: Option<i64>,
     explicit_global: Option<i64>,
     pub other_app_budget: Option<i64>,
@@ -329,7 +332,8 @@ impl Settings {
             (1..=MAX_TICK_PAGES).contains(&c.batch_size)
                 && c.max_pending >= 0
                 && c.pages_per_host >= 0
-                && (1..=168).contains(&c.lease_hours),
+                // A claim that ends within the hour is not exported.
+                && (2..=168).contains(&c.lease_hours),
             "the plan's configuration has a limit out of range"
         );
         let units = c.pages_per_unit.values().chain(c.unit_pages_now.values());
@@ -383,7 +387,23 @@ impl Settings {
             "--refill-cap is out of range"
         );
         let explicit_global = whole(&flags, "--max-global-pending")?.or(c.max_global_pending);
+        let explicit_high = whole(&flags, "--high-watermark")?.or(c.high_watermark);
+        let explicit_low = whole(&flags, "--low-watermark")?.or(c.low_watermark);
+        ensure!(
+            explicit_low
+                .is_none_or(|low| (0..=explicit_high.unwrap_or(c.max_pending)).contains(&low)),
+            "the low mark is out of range"
+        );
         let other_app_budget = whole(&flags, "--other-app-budget")?;
+        // Without any of these the tick counts every app's work against the plan's high mark.
+        ensure!(
+            has("--server-status-url")
+                || has("--server-status-file")
+                || [explicit_low, explicit_high, explicit_global, other_app_budget]
+                    .iter()
+                    .any(Option::is_some),
+            "a plan without --server-status-url, a mark or a global cap is refilled by the tick only"
+        );
         let hard = whole(&flags, "--global-hard-cap")?;
         ensure!(
             hard.is_none() || other_app_budget.is_some(),
@@ -441,7 +461,8 @@ impl Settings {
             journal_high,
             journal_low,
             refill_cap,
-            explicit_high: whole(&flags, "--high-watermark")?.or(c.high_watermark),
+            explicit_low,
+            explicit_high,
             explicit_global,
             other_app_budget,
             hard_cap,
@@ -472,6 +493,11 @@ impl Settings {
                 .max_pending
                 .min(active_hosts.saturating_mul(self.controller.pages_per_host))
         })
+    }
+
+    /// A refill begins at this many pages in flight or fewer, and goes on to `high`.
+    pub fn low(&self, high: i64) -> i64 {
+        self.explicit_low.map_or(high / 2, |low| low.min(high))
     }
 
     /// The most in flight for every plan together.
@@ -530,6 +556,9 @@ pub(crate) mod tests {
         let s = settings(&config(), "").unwrap();
         assert_eq!((s.high(0), s.high(3), s.high(99)), (0, 300, 1000));
         assert_eq!((s.global_cap(300), s.refill_cap), (5000, 100));
+        assert_eq!((s.low(300), s.low(0)), (150, 0));
+        let low = settings(&config(), "--low-watermark 200").unwrap();
+        assert_eq!((low.low(300), low.low(100)), (200, 100));
         assert_eq!((s.journal_high, s.journal_low), (9000, 8500));
         assert_eq!(
             (s.unit_pages("ocr-bulk"), s.unit_pages("ocr-priority")),
@@ -561,6 +590,8 @@ pub(crate) mod tests {
             "--journal-high-mark 10 --journal-low-mark 10",
             "--max-journals 150001",
             "--claim-language x,y",
+            "--low-watermark 1001",
+            "--low-watermark 6 --high-watermark 5",
             "--check-state-dir here",
         ] {
             assert!(settings(&config(), more).is_err(), "{more}");
@@ -568,7 +599,9 @@ pub(crate) mod tests {
         for (key, value) in [
             ("source", serde_json::json!("pages")),
             ("native_hosts", serde_json::json!({})),
+            ("cohort", serde_json::json!({"a": 1})),
             ("cohorts", serde_json::json!({"a": {}})),
+            ("lease_hours", serde_json::json!(1)),
             ("reread_list_sha256", serde_json::json!("x")),
             ("plan", serde_json::json!("plan-2")),
             ("app", serde_json::json!("other")),
@@ -580,7 +613,12 @@ pub(crate) mod tests {
             config[key] = value;
             assert!(settings(&config, "").is_err(), "{key}");
         }
-        for needed in ["--batch-export", "--local-lock", "--onprem-handoff claim"] {
+        for needed in [
+            "--batch-export",
+            "--local-lock",
+            "--onprem-handoff claim",
+            "--max-global-pending 5000",
+        ] {
             let flags = FLAGS.replace(needed, "");
             assert!(
                 Settings::parse("plan-1", "usnm_ocr", &config().to_string(), &flags).is_err(),

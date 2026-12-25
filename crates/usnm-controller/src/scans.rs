@@ -34,6 +34,8 @@ pub trait ScanStore {
 pub struct Pushed<'a, R> {
     pub runner: &'a R,
     pub settings: &'a Settings,
+    /// Asked before each push whether the worker may go on.
+    pub go: &'a dyn Fn() -> anyhow::Result<()>,
 }
 
 impl<R: Runner> Pushed<'_, R> {
@@ -112,6 +114,7 @@ impl<R: Runner> ScanStore for Pushed<'_, R> {
     async fn ready(&self, bases: &[String]) -> anyhow::Result<BTreeMap<String, Scan>> {
         let mut all = BTreeMap::new();
         for group in bases.chunks(STEP_IDS) {
+            (self.go)()?;
             let done = self.runner.run(&self.argv(group)?, PUSH_LIMIT).await?;
             // 3: some scans are missing.
             if !matches!(done.code, Some(0 | 3)) {
@@ -176,6 +179,7 @@ mod tests {
             let push = Pushed {
                 runner: &runner,
                 settings: &s,
+                go: &|| Ok(()),
             };
             assert_eq!(push.argv(&["keep/a/1".into()]).unwrap(), tick);
             assert!(push.argv(&["other/a/1".into()]).is_err());

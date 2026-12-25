@@ -10623,6 +10623,12 @@ class RefillWorkerTests(unittest.TestCase):
         merged = batch.with_refill_worker(self.state)
         self.assertEqual(self.state["claims"], {})
         self.assertTrue(merged["claims"][page]["scan"])
+        # The state has the claim already, and the scan is news to it.
+        self.tick()
+        self.state["claims"][page].pop("scan")
+        self.state["refill_worker_seq"] = 1
+        self.assertTrue(batch.with_refill_worker(self.state)["claims"][page]["scan"])
+        self.assertNotIn("scan", self.state["claims"][page])
         plain = {"claims": {}}
         self.assertIs(batch.with_refill_worker(plain), plain)
 

@@ -18,10 +18,10 @@ pub const WIDE_STEP_IDS: usize = 500;
 const EXPORT_TOGETHER_BATCHES: usize = 250;
 const EXPORT_BATCHES: usize = 20;
 
-/// The refill can't go on, for a reason an operator or the next hold resolves.
 /// Of each platform and plan class: the versions published, and those the feeder loads.
 type Served<'a> = BTreeMap<(&'a str, &'a str), (BTreeSet<i64>, BTreeSet<i64>)>;
 
+/// The refill can't go on, for a reason an operator or the next hold resolves.
 #[derive(Debug)]
 pub struct Stopped(pub String);
 
@@ -61,6 +61,8 @@ struct Remote {
     spool: Option<Value>,
     #[serde(default)]
     spool_failed: bool,
+    /// When the host's checks last refused the job a workunit. It stays `reserved`.
+    refused_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -305,6 +307,9 @@ pub struct State {
     archived_runs: BTreeMap<String, Value>,
     #[serde(default)]
     journal_soft_cap: Value,
+    /// The plan was below its low mark and has not reached its high mark since.
+    #[serde(default)]
+    refilling: Value,
     /// The tick's `--refill-worker`. Absent while the tick refills by itself.
     refill_worker_file: Option<String>,
     /// The last hand-over entry the tick took. It stays when the refill goes back to the tick.
@@ -368,14 +373,23 @@ impl Entry {
 }
 
 /// A claimed page nothing has been exported for, or whose journal says so.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Claim {
     pub batch: String,
     /// Where the fetcher files the scan, without its extension.
     pub scan_base: String,
     pub message: Option<String>,
+    /// In Unix seconds, when it is known.
+    lease_until: Option<f64>,
     /// The tick settles it; the worker leaves it alone.
     skip: bool,
+}
+
+impl Claim {
+    /// The page could be another plan's soon: the tick renews or releases it.
+    fn ends_by(&self, now: f64) -> bool {
+        self.lease_until.is_some_and(|until| until < now + 3600.0)
+    }
 }
 
 fn page_key(page: &str) -> Option<(&str, &str, &str, &str)> {
@@ -434,6 +448,9 @@ fn checked(item: &Value) -> anyhow::Result<(String, Claim)> {
             message: text("message_sha256")
                 .filter(|m| hex64(m))
                 .map(str::to_owned),
+            lease_until: text("lease_until")
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.timestamp() as f64),
             skip: false,
         },
     ))
@@ -445,6 +462,7 @@ pub struct Claims {
     pages: BTreeMap<String, Claim>,
     /// Pages with an archived result, here or in a sibling plan: never new work.
     archived: BTreeSet<String>,
+    now: f64,
 }
 
 impl Claims {
@@ -464,29 +482,30 @@ impl Claims {
             .iter()
             .filter_map(|(page, claim)| {
                 let text = |key: &str| claim.get(key).and_then(Value::as_str);
-                Some((
-                    page.clone(),
-                    Claim {
-                        batch: text("batch")?.to_owned(),
-                        scan_base: text("scan_base")?.to_owned(),
-                        message: text("message").map(str::to_owned),
-                        skip: SETTLED_BY_THE_TICK.iter().any(|k| claim.get(*k).is_some())
-                            || claim
-                                .get("lease_until")
-                                .and_then(Value::as_f64)
-                                .is_some_and(|until| until < now + 3600.0),
-                    },
-                ))
+                let mut taken = Claim {
+                    batch: text("batch")?.to_owned(),
+                    scan_base: text("scan_base")?.to_owned(),
+                    message: text("message").map(str::to_owned),
+                    lease_until: claim.get("lease_until").and_then(Value::as_f64),
+                    skip: SETTLED_BY_THE_TICK.iter().any(|k| claim.get(*k).is_some()),
+                };
+                taken.skip |= taken.ends_by(now);
+                Some((page.clone(), taken))
             })
             .collect();
-        Self { pages, archived }
+        Self {
+            pages,
+            archived,
+            now,
+        }
     }
 
     /// Takes one entry in, in its order. A page the plan claimed before, and one with an archived
     /// result, are the tick's to settle.
     pub fn apply(&mut self, entry: &Entry) -> anyhow::Result<()> {
         if let Some(item) = &entry.item {
-            let (page, claim) = checked(item)?;
+            let (page, mut claim) = checked(item)?;
+            claim.skip = claim.ends_by(self.now);
             match self.pages.get_mut(&page) {
                 Some(held) if held.message.is_some() && held.message == claim.message => {}
                 Some(held) => held.skip = true,
@@ -524,6 +543,16 @@ pub struct Limits {
     pub closed: Option<&'static str>,
     /// Exported jobs are not submitted either: a reason that does not come from the room.
     pub no_submit: bool,
+    /// Below the low mark, or on the way from there to the high mark.
+    pub refilling: bool,
+}
+
+/// Claimed pages to export.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Waiting {
+    /// An export left their journals `prepared`, so the limits count them already.
+    pub counted: Vec<String>,
+    pub new: Vec<String>,
 }
 
 /// What a refill knows of the server and the journals.
@@ -547,6 +576,16 @@ impl View<'_> {
         journal.over()
             || journal.kept()
             || (self.own(journal) && self.state.archived_runs.contains_key(&journal.job.id))
+    }
+
+    /// When the BOINC host's checks last refused the job.
+    fn refused_at(&self, journal: &Journal) -> Option<&str> {
+        let remote = self.inventory.jobs.get(&journal.job.id)?;
+        remote.refused_at.as_deref()
+    }
+
+    pub fn refused(&self, journal: &Journal) -> bool {
+        self.refused_at(journal).is_some()
     }
 
     /// The BOINC host failed the job's bundle before any of it was submitted.
@@ -597,7 +636,8 @@ impl View<'_> {
                 .is_some_and(|j| !matches!(j.stage.as_str(), "prepared" | "reserved"))
     }
 
-    pub fn limits(&self, journals: &Journals, app: Option<&AppCounts>) -> Limits {
+    /// `going_on`: this worker was refilling the plan at its last look.
+    pub fn limits(&self, journals: &Journals, app: Option<&AppCounts>, going_on: bool) -> Limits {
         let s = self.settings;
         let i = self.inventory;
         let (hosts, count) = (i.hosts(), journals.len() as i64);
@@ -615,7 +655,7 @@ impl View<'_> {
             .iter()
             .filter(|(id, j)| !self.settled(j) && !i.pending_jobs.contains(*id))
             .count() as i64;
-        let all = in_flight + bundled + uncollected;
+        let all = in_flight + uncollected;
         let counted = match s.other_app_budget {
             Some(budget) => all - (i.others(&s.controller.app) - budget).max(0),
             None => all,
@@ -639,7 +679,11 @@ impl View<'_> {
         } else {
             (s.journal_high - count).max(0)
         };
-        let plan_room = high - ocr - uncollected;
+        let pending = ocr + uncollected;
+        let plan_room = high - pending;
+        let refilling = high > 0
+            && (pending <= s.low(high)
+                || (pending < high && (going_on || truthy(&self.state.refilling))));
         let closed = if s.drain {
             Some("draining")
         } else if capped {
@@ -652,6 +696,8 @@ impl View<'_> {
             Some("global_cap")
         } else if plan_room <= 0 {
             Some("high_mark")
+        } else if !refilling {
+            Some("above_low_mark")
         } else {
             None
         };
@@ -665,6 +711,7 @@ impl View<'_> {
             journal_room,
             closed,
             no_submit: s.drain || (backlog > 0 && !open) || high == 0,
+            refilling,
         }
     }
 
@@ -699,18 +746,20 @@ impl View<'_> {
 
     /// Claimed pages to export: none has a journal, but for one of this plan that an export left
     /// `prepared`.
-    pub fn waiting(&self, journals: &Journals, claims: &Claims) -> anyhow::Result<Vec<String>> {
+    pub fn waiting(&self, journals: &Journals, claims: &Claims) -> anyhow::Result<Waiting> {
         let roots = self.roots(journals, claims)?;
-        let mut other = BTreeSet::new();
+        let (mut mine, mut other) = (BTreeSet::new(), BTreeSet::new());
         for journal in journals.values() {
             let prepared = journal.stage == "prepared"
                 && !journal.is_retry()
                 && matches!(roots.get(journal.page()), Some(Some(root)) if root.job.id == journal.job.id);
-            if !prepared {
+            if prepared {
+                mine.insert(journal.page());
+            } else {
                 other.insert(journal.page());
             }
         }
-        Ok(claims
+        let (counted, new) = claims
             .pages
             .iter()
             .filter(|(page, claim)| {
@@ -720,18 +769,19 @@ impl View<'_> {
                     && !other.contains(page.as_str())
             })
             .map(|(page, _)| page.clone())
-            .collect())
+            .partition(|page| mine.contains(page.as_str()));
+        Ok(Waiting { counted, new })
     }
 
-    /// The plan's exported jobs that BOINC does not have. `among` names the pages to look at, or
-    /// all of them.
+    /// The plan's exported jobs that BOINC does not have, those its host refused last and the
+    /// oldest refusal first. `among` names the pages to look at, or all of them.
     pub fn unsent<'j>(
         &self,
         journals: &'j Journals,
         claims: &Claims,
         among: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<Vec<&'j Journal>> {
-        let jobs: Vec<&Journal> = self
+        let mut jobs: Vec<&Journal> = self
             .roots(journals, claims)?
             .into_iter()
             .filter_map(|(page, root)| root.map(|journal| (page, journal)))
@@ -743,6 +793,7 @@ impl View<'_> {
             })
             .map(|(_, journal)| journal)
             .collect();
+        jobs.sort_by_key(|journal| self.refused_at(journal).unwrap_or(""));
         if self.settings.controller.column_cut
             && jobs
                 .iter()
@@ -814,6 +865,8 @@ pub struct Ready {
     pub batch: String,
     /// Under the scans root.
     pub scan: String,
+    /// Its journal is there already, so it takes no more room.
+    pub counted: bool,
 }
 
 /// The export steps' variables: pages in the order of their batches, so many batches a step.
@@ -972,11 +1025,11 @@ mod tests {
             unsent: 0,
             in_progress: 1,
         };
-        let limits = view.limits(&journals, Some(&counts));
-        // In flight 41 units + 2 more pages; the journals of 4 and 5 are not collected.
+        let limits = view.limits(&journals, Some(&counts), false);
+        // 41 workunits in flight, one of them with 3 pages. The journals of 4 and 5 are not collected.
         assert_eq!(limits.plan_room, 500 - (1 + 2) - 2);
         // The feeder's slots are fewer than the 5000 without the other app's budget.
-        assert_eq!(limits.global_room, 4096 - 45);
+        assert_eq!(limits.global_room, 4096 - 43);
         assert_eq!(limits.journal_room, 9000 - 5);
         assert_eq!(limits.closed, Some("collection_backlog"));
         // An empty queue, or a short one, goes before the backlog.
@@ -990,7 +1043,11 @@ mod tests {
                 settings: &s,
                 ..view
             };
-            assert_eq!(view.limits(&journals, Some(&counts)).closed, None, "{more}");
+            assert_eq!(
+                view.limits(&journals, Some(&counts), false).closed,
+                None,
+                "{more}"
+            );
         }
         for (more, why) in [
             ("--drain --backlog-refill-under 1", "draining"),
@@ -998,15 +1055,19 @@ mod tests {
                 "--journal-high-mark 5 --journal-low-mark 1",
                 "journal_soft_cap",
             ),
-            ("--max-global-pending 45", "global_cap"),
+            ("--max-global-pending 43", "global_cap"),
             ("--high-watermark 5", "high_mark"),
+            ("--high-watermark 9", "above_low_mark"),
         ] {
             let s = settings(&config(), &format!("{more} --backlog-refill-under 1")).unwrap();
             let view = View {
                 settings: &s,
                 ..view
             };
-            assert_eq!(view.limits(&journals, Some(&counts)).closed, Some(why));
+            assert_eq!(
+                view.limits(&journals, Some(&counts), false).closed,
+                Some(why)
+            );
         }
         let none = inventory(json!({"active_hosts": 9, "cohort_active_hosts": 0}));
         let view = View {
@@ -1014,7 +1075,7 @@ mod tests {
             ..view
         };
         assert_eq!(
-            view.limits(&Journals::new(), None).closed,
+            view.limits(&Journals::new(), None, true).closed,
             Some("no_active_hosts")
         );
     }
@@ -1039,7 +1100,81 @@ mod tests {
                 inventory: &i,
                 state,
             };
-            assert_eq!(view.limits(journals, None).closed.is_some(), closed);
+            assert_eq!(view.limits(journals, None, false).closed.is_some(), closed);
+        }
+    }
+
+    #[test]
+    fn a_refill_begins_at_the_low_mark_and_ends_at_the_high_mark() {
+        let i = inventory(json!({}));
+        let was = State::parse(r#"{"refilling": true}"#).unwrap();
+        let not = State::default();
+        for (flags, state, going_on, pending, refilling) in [
+            ("--high-watermark 4", &not, false, 2, true),
+            ("--high-watermark 4", &not, false, 3, false),
+            ("--high-watermark 4", &not, true, 3, true),
+            ("--high-watermark 4", &was, false, 3, true),
+            ("--high-watermark 4", &was, true, 4, false),
+            (
+                "--high-watermark 4 --low-watermark 0",
+                &not,
+                false,
+                1,
+                false,
+            ),
+            ("--high-watermark 4 --low-watermark 0", &not, false, 0, true),
+        ] {
+            let s = settings(&config(), flags).unwrap();
+            let view = View {
+                settings: &s,
+                inventory: &i,
+                state,
+            };
+            let journals: Journals = (1..=pending)
+                .map(|n| journal(n, "plan-1", "reserved", json!({})))
+                .collect();
+            let limits = view.limits(&journals, None, going_on);
+            assert_eq!(limits.refilling, refilling, "{flags} {going_on} {pending}");
+            assert_eq!(limits.closed.is_none(), refilling);
+            assert!(!limits.no_submit);
+        }
+    }
+
+    #[test]
+    fn a_refused_job_goes_after_the_others() {
+        let s = settings(&config(), "").unwrap();
+        let state = State::default();
+        let refused = |at: &str| json!({"stage": "reserved", "refused_at": at});
+        let i = inventory(json!({"jobs": {
+            id(1): refused("2026-12-25T02:00:00Z"), id(2): refused("2026-12-25T01:00:00Z")}}));
+        let view = View {
+            settings: &s,
+            inventory: &i,
+            state: &state,
+        };
+        let journals: Journals = (1..=3)
+            .map(|n| journal(n, "plan-1", "reserved", json!({})))
+            .collect();
+        let jobs = view.unsent(&journals, &Claims::default(), None).unwrap();
+        let ids: Vec<_> = jobs.iter().map(|j| j.job.id.clone()).collect();
+        assert_eq!(ids, [id(3), id(2), id(1)]);
+        assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
+    }
+
+    #[test]
+    fn a_claim_that_ends_within_the_hour_is_the_ticks() {
+        let now = 1_798_160_400.0; // 2026-12-25T01:00:00Z
+        for (until, skip) in [
+            (json!("2026-12-25T01:59:00Z"), true),
+            (json!("2026-12-25T02:01:00.5+00:00"), false),
+            (json!("2026-12-25T02:59:00+01:00"), true),
+            (Value::Null, false),
+        ] {
+            let mut claims = Claims::new(&State::default(), BTreeSet::new(), now);
+            let mut item = item(1, 1);
+            item["lease_until"] = until.clone();
+            claims.apply(&Entry::claimed(item).unwrap()).unwrap();
+            assert_eq!(claims.get(&page(1)).unwrap().skip, skip, "{until}");
         }
     }
 
@@ -1121,7 +1256,10 @@ mod tests {
         .into();
         assert_eq!(
             view.waiting(&journals, &claims).unwrap(),
-            [page(1), page(11), page(2)]
+            Waiting {
+                counted: vec![page(2)],
+                new: vec![page(1), page(11)],
+            }
         );
         let unsent = view.unsent(&journals, &claims, None).unwrap();
         assert_eq!(
@@ -1202,6 +1340,7 @@ mod tests {
             page: page(n),
             batch: batch.into(),
             scan: format!("keep/{n}.jp2"),
+            counted: false,
         };
         let journals: Journals = [journal(1, "plan-1", "prepared", json!({}))].into();
         let vars = exports(&s, &journals, &[ready(2, "dlc_b"), ready(1, "dlc_a")]);
