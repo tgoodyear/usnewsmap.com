@@ -91,7 +91,7 @@ impl FailedResult {
     }
 }
 
-fn unhex(hex: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(hex: &str) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) || !hex.is_ascii() {
         return None;
     }
@@ -121,7 +121,7 @@ fn escaped_byte(text: &[u8]) -> Option<u8> {
 /// not part of a character there stays as text, because the task may have printed those six
 /// characters itself. The client doesn't mark its own escapes, so a task's own text that
 /// spells a whole character this way is read as that character.
-fn client_unescaped(stderr: &[u8]) -> Vec<u8> {
+pub(crate) fn client_unescaped(stderr: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(stderr.len());
     let mut at = 0;
     while at < stderr.len() {

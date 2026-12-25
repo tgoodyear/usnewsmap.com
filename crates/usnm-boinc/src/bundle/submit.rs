@@ -113,7 +113,8 @@ pub struct Units {
     pub error: Option<anyhow::Error>,
 }
 
-/// How one unit's pages go: which alone, which together, and the version that reads them.
+/// How one unit's pages go: which alone, which together, and the version that reads them. A
+/// page the server's checks refused is in neither.
 struct Plan {
     alone: Vec<String>,
     bundles: Vec<Vec<String>>,
@@ -185,7 +186,22 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
     // Split by the bundle's byte limit as well as its page count, in order; a page left on
     // its own goes alone.
     let mut bundles = vec![];
-    for mut group in by_bytes(together, boinc::bundle::MAX_PAGES_BYTES as u64) {
+    // With the pairing gate on, a bundle holds the pages of one exporter build, so a build that
+    // is refused holds back no other's.
+    let mut builds: Vec<(Option<&str>, Vec<(String, u64)>)> = vec![];
+    for page in together {
+        let build = (settings.pairings == crate::gate::Mode::On)
+            .then(|| crate::gate::build_of(&records[&page.0]));
+        match builds.iter_mut().find(|(b, _)| *b == build) {
+            Some((_, pages)) => pages.push(page),
+            None => builds.push((build, vec![page])),
+        }
+    }
+    let limit = boinc::bundle::MAX_PAGES_BYTES as u64;
+    for mut group in builds
+        .into_iter()
+        .flat_map(|(_, pages)| by_bytes(pages, limit))
+    {
         // A bundle's id comes from its pages, so the pages of a bundle that failed as a whole,
         // claimed together again, would make that same bundle: its old workunit and failed
         // spool would answer for the new attempt. The last page goes alone instead, which
@@ -199,6 +215,7 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
             bundles.push(group);
         }
     }
+    let mut names = vec![];
     for group in &bundles {
         let first = &records[&group[0]];
         for id in group {
@@ -211,7 +228,8 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
                 "a bundle's pages belong to one plan"
             );
         }
-        Bundle::new(group.iter().map(|id| records[id].job.clone()).collect())?;
+        let jobs = group.iter().map(|id| records[id].job.clone()).collect();
+        names.push(Bundle::new(jobs)?.workunit());
     }
     // A line job's pin is a docker_lines version, which serves only batch 1621 (#1621), and a
     // bundle's is a docker one: one --app-version-num can't serve both, so refuse before
@@ -227,9 +245,16 @@ fn plan(root: &Path, ids: &[String], app_version: Option<u32>) -> anyhow::Result
             "a bundle or a line job needs --app-version-num, the usnm_ocr version whose worker reads it",
         )?,
     };
+    let mut kept = vec![];
+    for (group, name) in bundles.into_iter().zip(names) {
+        let pages: Vec<&crate::Record> = group.iter().map(|id| &records[id]).collect();
+        if !crate::gate::refuse_bundle(root, &pages, &name, app_version, settings)? {
+            kept.push(group);
+        }
+    }
     Ok(Plan {
         alone,
-        bundles,
+        bundles: kept,
         lines,
         app_version,
     })
