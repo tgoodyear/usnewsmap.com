@@ -600,7 +600,7 @@ fn kind(e: &ApiError) -> &'static str {
     match e {
         ApiError::Params(_) | ApiError::BadRequest(_) => "bad_parameter",
         ApiError::Unsupported(_) => "unsupported",
-        ApiError::NotFound(_) => "not_found",
+        ApiError::NotFound(_) | ApiError::ReadingMissing(_) => "not_found",
         ApiError::TooBroad(_) => "too_broad",
         ApiError::PageTooLarge(_) => "page_too_large",
         ApiError::Unavailable(_) => "unavailable",

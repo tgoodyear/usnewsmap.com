@@ -12,7 +12,7 @@ use serde_json::Value;
 use usnm_core::text::TextStatus;
 use usnm_store::ObjectStore;
 
-use super::{main_doc, page_doc, DocFormat, LocalReplaced, LocalRun, SideTexts};
+use super::{main_doc, page_doc, DocFormat, LocalPage, LocalRun, SideTexts};
 use crate::american_stories;
 use crate::catalog::Catalog;
 use crate::curated::{read_part, CuratedRow};
@@ -189,7 +189,7 @@ pub(super) struct PartDocs {
     pub(super) lines: Vec<Vec<u8>>,
     pub(super) replaced: Vec<(String, JaLatinPage)>,
     pub(super) tally: ocr_local::replace::Tally,
-    pub(super) local_replaced: LocalReplaced,
+    pub(super) local_replaced: Vec<LocalPage>,
     pub(super) with_as: u64,
     pub(super) only_as: u64,
     pub(super) without_locs: u64,
@@ -346,8 +346,12 @@ fn build_row(ctx: &PartContext<'_>, row: &CuratedRow, out: &mut PartDocs) -> any
                 }
                 if verdict.is_ok() {
                     local_text = Some(c.text.as_str());
-                    out.local_replaced
-                        .push((doc_id.clone(), c.engine(), b.batch.clone()));
+                    out.local_replaced.push(LocalPage {
+                        doc_id: doc_id.clone(),
+                        engine: c.engine(),
+                        batch: b.batch.clone(),
+                        read: c.row.read,
+                    });
                 }
             }
         } else {
@@ -462,6 +466,7 @@ mod tests {
                 ocr_engine: "tesseract/5 profile=fast".into(),
                 ocr_reason: "bulk".into(),
                 node: "node1".into(),
+                read: None,
                 metric_version: usnm_core::damage::VERSION,
                 ocred_at: 0,
                 ours: Default::default(),
@@ -725,7 +730,7 @@ mod tests {
         let replaced: BTreeSet<&str> = one
             .local_replaced
             .iter()
-            .map(|(id, ..)| id.as_str())
+            .map(|p| p.doc_id.as_str())
             .collect();
         let mut with_original = 0;
         for doc in &loc.docs {

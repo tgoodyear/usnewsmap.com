@@ -268,6 +268,7 @@ async fn the_engine_is_the_one_the_served_version_holds() {
             hash: doc_hash(LAYOUT_DOC),
             engine: 0,
             batch: 0,
+            read: None,
         }],
     };
     let s = Arc::new(
@@ -300,6 +301,7 @@ async fn a_new_version_gets_its_own_cache_entry_and_etag() {
             hash: doc_hash(LAYOUT_DOC),
             engine: 0,
             batch: 0,
+            read: None,
         }],
     };
     s.snapshot.store(Arc::new(Snapshot {

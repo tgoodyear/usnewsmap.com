@@ -460,6 +460,9 @@ async fn page_view(
             | ApiError::Unsupported(_)
             | ApiError::PageTooLarge(_),
         ) => return Ok((body, false)),
+        // The release has text for the page, but the file it came from isn't
+        // in the store now. The page stays in the sitemap and indexed.
+        Err(ApiError::ReadingMissing(why)) => return Err(ApiError::Unavailable(why)),
         Err(error) => return Err(error),
     };
     let running = page::running_text(&text.lines);

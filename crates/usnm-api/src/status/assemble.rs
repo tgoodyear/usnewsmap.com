@@ -411,6 +411,7 @@ mod tests {
             hash,
             engine,
             batch: 0,
+            read: None,
         };
         rd.ocr_local = usnm_state::ocr_local::OcrLocalPages {
             engines: vec![

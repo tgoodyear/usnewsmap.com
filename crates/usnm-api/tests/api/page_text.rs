@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
 use usnm_api::{app, AppState};
-use usnm_state::ocr_local::{doc_hash, Engine, Entry, OcrLocalPages};
+use usnm_state::ocr_local::{doc_hash, read_hash, Engine, Entry, OcrLocalPages};
 use usnm_store::LocalStore;
 
 use crate::common::{
@@ -66,6 +66,7 @@ async fn state_holding(engine: &str) -> Arc<AppState> {
             hash: doc_hash(LAYOUT_DOC),
             engine: 0,
             batch: 0,
+            read: None,
         }],
     };
     Arc::new(
@@ -190,6 +191,83 @@ async fn current_is_served_only_where_the_release_holds_our_whole_reading() {
     // The fixture's stored file is a whole reading, not a merge, so it is still ours.
     let (status, _, body) = get(&merged, &uri(LAYOUT_DOC, "words?source=ours")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A page read again after the release was built has two stored files.
+/// `current` is the one the release's text came from, `ours` the newer one,
+/// which the release's engine and batch don't describe.
+#[tokio::test]
+async fn current_is_the_reading_the_release_took_and_ours_the_newest() {
+    const LATER: &str = "20261201T120000Z";
+    let later = String::from_utf8(fixture_xml())
+        .unwrap()
+        .replace("Gazette", "Later");
+    let dir = tempfile::tempdir().unwrap();
+    let alto = dir.path().join("ocr-local/alto");
+    std::fs::create_dir_all(&alto).unwrap();
+    let file = |node: &str, stamp: &str| alto.join(format!("{LAYOUT_DOC}.{node}.{stamp}.xml"));
+    std::fs::write(file("node1", STAMP), fixture_xml()).unwrap();
+    std::fs::write(file("node2", LATER), &later).unwrap();
+    let state = |read| {
+        let dir = dir.path().to_owned();
+        async move {
+            let mut rd = refdata().await;
+            rd.batches = vec!["batch_fixture_ver01".into()];
+            rd.ocr_local = OcrLocalPages {
+                engines: vec![Engine {
+                    source: "usnm-tesseract".into(),
+                    engine: "tesseract/5.5.0 eng".into(),
+                }],
+                entries: vec![Entry {
+                    hash: doc_hash(LAYOUT_DOC),
+                    engine: 0,
+                    batch: 0,
+                    read,
+                }],
+            };
+            Arc::new(
+                AppState::new(config(), Arc::new(fixture_backend()), rd)
+                    .with_alto_store(Arc::new(LocalStore::new(dir))),
+            )
+        }
+    };
+    let of_release = json!({"kind": "ours", "engine": "tesseract/5.5.0 eng",
+        "batch": "batch_fixture_ver01", "stamp": STAMP, "node": "node1"});
+
+    let s = state(Some(read_hash("node1", STAMP))).await;
+    let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], of_release);
+    assert_eq!(body["lines"][0]["words"][1]["t"], "Gazette");
+    assert_eq!(header_of(&headers, "x-usnm-engine"), "tesseract/5.5.0 eng");
+    let (_, headers, body) = bytes(&s, &uri(LAYOUT_DOC, "alto"), None).await;
+    assert_eq!(body, fixture_xml());
+    assert_eq!(header_of(&headers, "x-usnm-engine"), "tesseract/5.5.0 eng");
+    let (status, headers, body) = get(&s, &uri(LAYOUT_DOC, "words?source=ours")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["source"],
+        json!({"kind": "ours", "engine": null, "batch": null, "stamp": LATER, "node": "node2"})
+    );
+    assert_eq!(body["lines"][0]["words"][1]["t"], "Later");
+    assert!(!headers.contains_key("x-usnm-engine"));
+    let (_, _, body) = bytes(&s, &uri(LAYOUT_DOC, "alto?source=ours"), None).await;
+    assert_eq!(body, later.as_bytes());
+
+    // A release that doesn't say which file it read: the newest, as before.
+    let s = state(None).await;
+    let (_, _, body) = get(&s, &uri(LAYOUT_DOC, "words")).await;
+    assert_eq!(body["source"]["stamp"], LATER);
+    assert_eq!(body["source"]["engine"], "tesseract/5.5.0 eng");
+
+    // The file it read isn't there: a 404, never the other reading.
+    std::fs::remove_file(file("node1", STAMP)).unwrap();
+    let s = state(Some(read_hash("node1", STAMP))).await;
+    for route in ["alto", "words"] {
+        let (status, _, body) = get(&s, &uri(LAYOUT_DOC, route)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+        assert!(body["detail"].as_str().unwrap().contains("source=ours"));
+    }
 }
 
 /// A curated store in a temp directory whose only file is `xml`, stored as
@@ -513,6 +591,7 @@ pub(crate) async fn state_with_packs(engine: Option<&str>) -> (Arc<AppState>, te
                 hash: doc_hash(LAYOUT_DOC),
                 engine: 0,
                 batch: 0,
+                read: None,
             }],
         };
     }
