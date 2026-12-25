@@ -80,6 +80,8 @@ struct World {
     /// Pages whose jobs the host settles as failed, and those jobs.
     exact_only: BTreeSet<usize>,
     failed: BTreeSet<String>,
+    /// The tick collected the failed jobs.
+    collected: bool,
     /// Claims that end at their time limit after so many pages.
     spent: Option<usize>,
     /// Claims that find the fetcher at work.
@@ -221,6 +223,8 @@ impl World {
                     .map(|n| {
                         let stage = if self.prepared.contains(n) {
                             "prepared"
+                        } else if self.collected && self.failed.contains(&id(*n)) {
+                            "failed"
                         } else {
                             "reserved"
                         };
@@ -851,6 +855,24 @@ async fn pg_controller_a_job_the_host_settled_is_not_counted() {
     let result = bench.result().await;
     assert_eq!(result["refill"]["submitted"], PAGES - 3, "{result}");
     bench.all_done(4..=PAGES, "").await;
+}
+
+#[tokio::test]
+async fn pg_controller_a_lookup_does_not_count_a_job_the_host_settled() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    for collected in [false, true] {
+        let Some(bench) = Bench::new(10, Mode::Live, "").await else {
+            return;
+        };
+        bench.fake.world.borrow_mut().exact_only = (1..=3).collect();
+        assert!(bench.killed(("submit-remote", 1, true)).await);
+        bench.fake.world.borrow_mut().collected = collected;
+        bench.settle(true).await.unwrap();
+        let slices = "SELECT coalesce(sum(submitted), 0)::bigint
+             FROM usnm_controller.refill_slices s JOIN usnm_controller.refill_holds h ON h.id = s.hold
+             WHERE h.plan = $1";
+        assert_eq!(bench.one::<i64>(slices).await, 7, "collected: {collected}");
+    }
 }
 
 /// The plan may have no refill job for long, or go back to the tick.

@@ -592,8 +592,9 @@ impl<'a, R: Runner> Worker<'a, R> {
                 .iter()
                 .flatten()
                 .filter(|job| {
-                    // The host settled some without a workunit.
-                    let never = |j| work.view.never_submitted(j);
+                    // The host settled some without a workunit. Once the tick collected such a
+                    // job it looks like any that failed, so no failed job counts.
+                    let never = |j: &Journal| j.stage == "failed" || work.view.never_submitted(j);
                     work.view.sent(work.journals, job)
                         && !work.journals.get(*job).is_some_and(never)
                 })

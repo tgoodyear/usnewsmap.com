@@ -3305,11 +3305,13 @@ def refill_worker_scan(claim, entry):
 def with_refill_worker(state):
     """`state` with the claims its refill worker made since the last tick, for whoever reads a plan's
     claims from its state.json: the archive and the other plans' ticks. The plan's own next tick
-    takes them into the state (QueueFeed.take_over)."""
+    takes them into the state (QueueFeed.take_over); until then state.json has other claims for the
+    pages in `refill_worker_pending`."""
     if not isinstance(state, dict) or not state.get("refill_worker_file"):
         return state
-    claims = dict(state.get("claims", {}))
+    claims, pending = dict(state.get("claims", {})), set()
     for numbered in refill_worker_entries(state):
+        pending.add(numbered["entry"]["page"])
         entry = numbered["entry"]
         if entry.get("item"):
             page, claim = QueueFeed.checked(entry["item"])
@@ -3324,7 +3326,7 @@ def with_refill_worker(state):
             # The claim may be the state's own, which this view must not change.
             claims[entry["page"]] = dict(claims[entry["page"]])
             refill_worker_scan(claims[entry["page"]], entry)
-    return {**state, "claims": claims}
+    return {**state, "claims": claims, "refill_worker_pending": sorted(pending)}
 
 
 class QueueFeed:

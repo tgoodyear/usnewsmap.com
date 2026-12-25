@@ -649,10 +649,12 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
     gone, that plan would export it again under the same deterministic job id, whose workunit
     row still exists, and every tick would refuse with an SQL/journal mismatch (#1713). A page
     in `passed`, an ownership conflict this plan's tick passes over (#1685), stays too, every
-    plan's journals of it, for reconcile."""
+    plan's journals of it, for reconcile. So does one the plan's refill worker has news of: its
+    claim in state.json, which the batch moves out, changes at the next tick."""
     queue = config.get("source") == "queue"
     kept = kept_result(blobs) if include_held else set()
     claims, selected = state.get("claims", {}), state.get("selected", {})
+    pending = frozenset(state.get("refill_worker_pending", ()))
     # A fixed plan's configured pages are allocated whether or not they are selected yet.
     configured = set() if queue else {page["page"] for page in config.get("pages", [])}
     by_page = {}
@@ -697,6 +699,9 @@ def choose(config, state, records, blobs, now, *, pages, min_age_hours, include_
             continue
         if page in others:
             skip("claimed_by_another_plan")
+            continue
+        if page in pending:
+            skip("waits_for_the_next_tick")
             continue
         if plan == config["plan"]:
             if not queue:
