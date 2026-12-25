@@ -6966,6 +6966,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if refill_first:
         backlog_open = True  # this tick's collect comes after the refill
 
+    was_refilling = bool(state.get("refilling", False))
     if high_target == 0:
         refilling = False
     elif pending <= low_target:
@@ -6973,7 +6974,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     elif pending >= high_target:
         refilling = False
     else:
-        refilling = bool(state.get("refilling", False))
+        refilling = was_refilling
 
     cohort_free = max(0, high_target - pending) if refilling else 0
     # Room under the global cap kept for queued spot replays (#2081), when the cap the replay step
@@ -7369,7 +7370,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     if admission is not None:
         admission.release()
 
-    def save_refilling():
+    def save_refilling(going_on):
         """Whether the next tick goes on refilling, from the journals as they are now."""
         post_uncollected_not_pending = sum(
             not settled(record) and record["job"]["id"] not in pending_jobs
@@ -7377,9 +7378,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         )
         post_missing = sum(page not in owned and page not in conflicts for page in selected)
         post_cohort_pending = ocr_in_flight + post_uncollected_not_pending + post_missing
-        state["refilling"] = refilling and high_target != 0 and post_cohort_pending < high_target
+        state["refilling"] = going_on and high_target != 0 and post_cohort_pending < high_target
 
-    save_refilling()
+    save_refilling(refilling)
     # Jobs whose spool in the inventory is no longer their result: a page put back to reserved
     # after its bundle failed (#1059) and submitted again by this tick. Not one whose own spool
     # holds the terminal marker: a submit of an exact-only job (#2600) makes no workunit, and only
@@ -7396,7 +7397,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
         if CONTAINER_SPOT_KEY in config:
             container_spot_draw(config, state, persist, now, owned, server, [j for j, _ in to_collect])
         settle_failed(owned)
-        save_refilling()  # what this collect published no longer counts
+        # What this collect published no longer counts. If only that work had this tick at its high
+        # mark, the refill it came in with goes on, as it would have with the collect first.
+        save_refilling(refilling or was_refilling)
         held = sum(not settled(record) and record["job"]["id"] not in resubmitted
                    and bool(server.get(record["job"]["id"], {}).get("spool")) for record in owned.values())
 

@@ -673,6 +673,20 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual({row["stage"] for row in self.fake.rows}, {"published"})
         self.assertIs(self.state["refilling"], True)
 
+    def test_a_refill_first_tick_at_its_high_mark_keeps_the_refilling_it_came_in_with(self):
+        # One job running and one waiting reach the high mark of 2, so this tick refills nothing.
+        # The collect leaves 1, between the marks, where the next tick goes by the saved state.
+        run = self.waiting()
+        for came_in in (True, False):
+            def prepare(fake, came_in=came_in):
+                fake.jobs[sorted(fake.jobs)[1]]["spool"] = None
+                self.state["refilling"] = came_in
+            with self.subTest(came_in=came_in):
+                run(refill_first_under=6, low_watermark=0, high_watermark=2, prepare=prepare)
+                self.assertEqual(self.kinds(), ["collect"])
+                self.assertEqual([row["stage"] for row in self.fake.rows].count("published"), 1)
+                self.assertIs(self.state["refilling"], came_in)
+
     def test_a_budgeted_collect_starts_after_the_last_job_tried(self):
         # Or a first group that fails on every tick keeps the ones after it uncollected.
         run = self.waiting()
