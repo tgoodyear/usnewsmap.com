@@ -2086,6 +2086,15 @@ def first_object(directory):
                  and (path.is_symlink() or not path.is_dir())), None)
 
 
+def directory_id(path):
+    """The device and inode of a directory, or None when there is none."""
+    try:
+        found = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (found.st_dev, found.st_ino) if stat.S_ISDIR(found.st_mode) else None
+
+
 class BatchGuard:
     """What has to stay true of a batch while its files are moved, looked at again under every
     lock hold of the bridge step (check): between two holds the controller and the bridge's other
@@ -2094,8 +2103,9 @@ class BatchGuard:
 
     `marks` is what the files of the batch looked like when the plan was made (confirm_plan)."""
 
-    def __init__(self, manifest, handoff_dir, results=None, root=None):
+    def __init__(self, manifest, handoff_dir, results=None, root=None, batch=None):
         self.jobs, self.jobs_root = set(manifest["jobs"]), handoff_dir / "jobs"
+        self.batch = batch  # the batch's archive directory and its directory_id() when the step began
         self.results, self.root = results, root  # the hand-off root, when known
         self.seen, self.marks = {}, {}
         self.roots = None  # root_ids(), from before the plan was made or a resume's first check
@@ -2124,8 +2134,8 @@ class BatchGuard:
         one of them, so no export or restore is writing an object just now. The assimilator takes no
         lock (unplanned_outputs).
 
-        - The journals, the results and the hand-off's directories are the ones the plan was made
-          with, before and after the rest was looked at (roots_in_place), and dispatch/jobs/ is not
+        - The batch's archive directory is the one the step began with, and the journals, the
+          results and the hand-off's directories are the ones the plan was made with, before and after the rest was looked at (roots_in_place), and dispatch/jobs/ is not
           empty while journals of other jobs are left: in a root that has gone nothing is found,
           which is no proof.
         - The hand-off has no object of any job of the batch. An export writes record.json first;
@@ -2173,7 +2183,12 @@ class BatchGuard:
     def roots_in_place(self, plan, said):
         """Refuses when a root is gone, or is another directory than before: a mount that is lost
         leaves the empty directory it was mounted on. The plan keeps the inodes only, for a reboot
-        can change the device number."""
+        can change the device number. The archive has to be the directory this run began with: in
+        another one the receipt would stand without the files it is for."""
+        if self.batch is not None:
+            path, began = self.batch
+            require(directory_id(path) == began, f"{path} is gone or another directory since the step began "
+                                                 "(is the archive's mount missing?); put it back and run the step again")
         now = self.root_ids()
         self.roots = self.roots or now
         for path in map(str, self.root_paths()):
@@ -2798,6 +2813,7 @@ def bridge(args):
     jobs_root = handoff_dir / "jobs"
     for root in (jobs_root, results):
         require(not batch.is_relative_to(root), "--batch-dir must be outside the bridge journals and results")
+    batch_began = directory_id(batch)  # before anything is read from it
     manifest = dispatched(batch)
     manifest_sha256 = sha256_file(batch / "manifest.json")
     plan_path = batch / "bridge-plan.json"
@@ -2866,7 +2882,7 @@ def bridge(args):
     # as live and leave the bundle's outputs behind.
     with flocked([batch.parent / BRIDGE_RUN_LOCK], wait_secs=args.lock_wait_mins * 60, step="bridge-run",
                  plan=manifest.get("plan", "")), contextlib.nullcontext() if sliced else hold():
-        guard = BatchGuard(manifest, handoff_dir, results, dispatch_root)
+        guard = BatchGuard(manifest, handoff_dir, results, dispatch_root, (batch, batch_began))
         resumed = plan_path.is_file()
         if resumed:
             plan = planned()

@@ -2544,6 +2544,29 @@ class SlicedBridgeTests(BridgeTests):
                 self.tearDown()
                 self.setUp()
 
+    def test_an_archive_that_goes_between_slices_gets_no_receipt(self):
+        # In the empty directory a lost mount leaves, a receipt would stand without the files.
+        for hold in (1, 2, 3, 4):
+            for left in (False, True):
+                with self.subTest(hold=hold, directory_left=left):
+                    away = self.batch.with_name("away")
+
+                    def lose():
+                        self.batch.rename(away)
+                        if left:
+                            self.batch.mkdir()
+
+                    with self.between_slices(lose, hold):
+                        self.refused(str(self.batch), "is the archive's mount missing")
+                    self.assertEqual(list(self.batch.rglob("*")) if left else self.batch.exists(), [] if left else False)
+                    if left:
+                        self.batch.rmdir()
+                    away.rename(self.batch)
+                    self.assertFalse((self.batch / "receipts/bridge.json").exists())
+                    self.finish()
+                self.tearDown()
+                self.setUp()
+
     def test_a_hand_off_that_was_empty_from_the_start_is_not_believed(self):
         # Job 6 stays, so the hand-off has its objects.
         shutil.rmtree(self.dispatch / "dispatch/jobs" / job_id(6))
