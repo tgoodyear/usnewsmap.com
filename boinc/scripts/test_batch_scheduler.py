@@ -3371,6 +3371,43 @@ class NativePlanTests(unittest.TestCase):
         (cleared,) = [a for a in event["alerts"] if a["code"] == "native_pause_cleared"]
         self.assertEqual(cleared["paused_at"], paused["at"])
         self.assertTrue(self.state["native_pause_clears"][-1]["gone"])
+        self.assertNotIn("native_pause_submitted", self.state)
+
+    def test_a_submit_pause_waits_for_the_jobs_past_the_five_it_names(self):
+        self.config["pages_per_host"] = 24
+        self.fake.refuse = {13}
+        self.tick()
+        paused = self.state["native_paused"]
+        submitted = self.state["native_pause_submitted"]["jobs"]
+        self.assertEqual(paused["jobs"], submitted[:5])
+        self.assertEqual(paused["count"], len(submitted))
+        self.assertGreater(len(submitted), 5)
+        self.fake.refuse = set()
+        # The five are gone, a sixth still has its journal.
+        rows = self.fake.rows
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted[:5]]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        # A pause recorded without the full list can't show that there was no sixth.
+        full = self.state.pop("native_pause_submitted")
+        rows[:] = [row for row in rows if row["job"]["id"] not in submitted]
+        event = self.tick()
+        self.assertEqual(event["backpressure_reason"], "native_paused")
+        self.state["native_pause_submitted"] = full
+        self.tick()
+        self.assertNotIn("native_paused", self.state)
+
+    def test_a_submit_pause_with_a_settled_collect_clears_in_the_same_tick(self):
+        self.fake.refuse = {13}
+        self.tick()
+        named = set(self.state["native_pause_submitted"]["jobs"])
+        self.fake.refuse = set()
+        # An earlier tick recorded a kept result beside the pause; it has since been settled.
+        self.state["native_paused"]["collect"] = {"at": 1, "cause": "collect", "jobs": ["x"]}
+        self.fake.rows[:] = [row for row in self.fake.rows if row["job"]["id"] not in named]
+        event = self.tick()
+        self.assertNotIn("native_paused", self.state)
+        self.assertEqual(len([a for a in event["alerts"] if a["code"] == "native_pause_cleared"]), 1)
 
     def test_a_submit_pause_stays_while_the_workunit_inventory_is_at_its_limit(self):
         self.fake.refuse = {13}

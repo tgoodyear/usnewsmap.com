@@ -4527,14 +4527,20 @@ def native_pause_from_collect(paused):
     return str(paused.get("reason", "")).startswith(NATIVE_COLLECT_PAUSE)
 
 
-def native_submit_pause_gone(paused, records, existing_jobs, existing_workunits, pending_jobs, server,
-                             existing_limit):
-    """Whether a failed submission's pause names only jobs that no longer exist anywhere: no
-    hand-off journal in `records`, no BOINC workunit, no pending result and no bridge journal.
-    Such a pause has nothing left to reconcile, and --resume-native would only lift it. A pause
-    with no jobs named, or a workunit inventory at its limit (counting archived bundles that have
-    no journal), is never proof."""
+def native_submit_pause_gone(paused, submitted, records, existing_jobs, existing_workunits, pending_jobs,
+                             server, existing_limit):
+    """Whether no job of a failed submission exists anywhere any more: no hand-off journal in
+    `records`, no BOINC workunit, no pending result and no bridge journal. Such a pause has
+    nothing left to reconcile, and --resume-native would only lift it. `submitted` is the state's
+    native_pause_submitted, every job of the submission: the pause itself names the first five. A
+    pause recorded without that list counts only if it names fewer than five. A pause with no
+    jobs named, or a workunit inventory at its limit (counting archived bundles that have no
+    journal), is never proof."""
     jobs = paused.get("jobs")
+    if isinstance(submitted, dict) and submitted.get("at") == paused.get("at"):
+        jobs = submitted.get("jobs")
+    elif isinstance(jobs, list) and len(jobs) >= 5:
+        return False
     if not isinstance(jobs, list) or not jobs or max(len(existing_jobs), existing_workunits) >= existing_limit:
         return False
     named = {record["job"]["id"] for record in records}
@@ -6186,6 +6192,7 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
     validate_refill_first(config, refill_first_under, collect_budget_secs)
     if resume_native:
         state.pop("native_paused", None)
+        state.pop("native_pause_submitted", None)
         state.pop("native_lock_retry", None)
         # The operator has looked: results kept under a hold are collected once more below, so
         # one whose hold was released since is published rather than pausing the plan again
@@ -6849,26 +6856,28 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                 # that tried it must say so: it fails with the collect's error, the pause above
                 # on record, even when another result of the same collect is unpublished too.
                 raise collect_error
-        elif paused and not native_pause_from_collect(paused) and "collect" in paused:
+        elif paused and not native_pause_from_collect(paused):
             # Nothing unpublished or kept any more: the submission pause goes on without it.
-            del paused["collect"]
-            persist()
-        elif paused and not native_pause_from_collect(paused) and native_submit_pause_gone(
-                paused, records if count else read_records(), existing_jobs, existing_workunits,
-                pending_jobs, server, existing_limit):
-            # A failed submission's jobs have since left the hand-off container and the server
-            # holds nothing for them: they can never be submitted, and no workunit is there to
-            # reconcile. The pause clears by itself, alerted and kept on record like a collect
-            # pause's (#1961). Reserved jobs it didn't name are submitted as after --resume-native.
-            native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
-                                    "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
-                                    "count": paused.get("count"), "collected": count, "gone": True}
-            del state["native_paused"]
-            state.pop("native_lock_retry", None)
-            state["native_pause_clears"] = (state.get("native_pause_clears", [])
-                                            + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
-            state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
-            persist()
+            changed = paused.pop("collect", None) is not None
+            if native_submit_pause_gone(paused, state.get("native_pause_submitted"),
+                                        records if count else read_records(), existing_jobs,
+                                        existing_workunits, pending_jobs, server, existing_limit):
+                # The failed submission's jobs have since left the hand-off container and the
+                # server holds nothing for them: they can never be submitted, and no workunit is
+                # there to reconcile. The pause clears by itself, alerted and kept on record like
+                # a collect pause's (#1961).
+                native_pause_cleared = {"at": int(now), "paused_at": paused.get("at"),
+                                        "reason": paused.get("reason"), "jobs": paused.get("jobs", []),
+                                        "count": paused.get("count"), "collected": count, "gone": True}
+                del state["native_paused"]
+                state.pop("native_pause_submitted", None)
+                state.pop("native_lock_retry", None)
+                state["native_pause_clears"] = (state.get("native_pause_clears", [])
+                                                + [native_pause_cleared])[-NATIVE_PAUSE_CLEARS:]
+                state["native_pause_clear_pending"] = owed_native_pause_clears(state) + [native_pause_cleared]
+                changed = True
+            if changed:
+                persist()
         elif paused and native_pause_from_collect(paused) and collect_error is None and not collect_truncated:
             # The collect pause clears by itself (#1961), and fails closed: only in a tick whose
             # collect step ran without an error and took every result waiting (none left past
@@ -7305,7 +7314,9 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                                        else "; could not prove that no workunit was created")
                     if not lock_retry:
                         state["native_paused"] = {"at": int(now), "reason": reason, "cause": "submit",
-                                                  "jobs": to_submit[:5]}
+                                                  "jobs": to_submit[:5], "count": len(to_submit)}
+                        # All of them, for the check that they are gone (native_submit_pause_gone).
+                        state["native_pause_submitted"] = {"at": int(now), "jobs": list(to_submit)}
                         persist()
                         native_paused = state["native_paused"]
                     to_submit = []
