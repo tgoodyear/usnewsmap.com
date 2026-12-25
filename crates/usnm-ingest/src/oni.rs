@@ -87,6 +87,9 @@ pub struct Fetched {
     /// Issues fetched, and issues left out by date.
     pub issues: usize,
     pub issues_later: usize,
+    /// Copies left out because the batch lists their issue again
+    /// ([`served_copies`]).
+    pub issues_repeated: usize,
     /// Pages in the archive.
     pub pages: usize,
     /// Pages whose METS lists no OCR file.
@@ -182,6 +185,21 @@ pub fn batch_issues(xml: &str) -> anyhow::Result<Vec<Issue>> {
             _ => {}
         }
     }
+}
+
+/// Which of `issues` to take, by position. A batch can list one LCCN, date
+/// and edition twice, from two reels, sometimes with different papers under
+/// it. A page key holds one page, and the site's `ocr.txt` for it is the copy
+/// listed last (seen in `batch_pst_centrereporter1_ver01`, 1887-12-15), so
+/// taking that copy keeps scan and text together.
+fn served_copies(issues: &[Issue]) -> HashSet<usize> {
+    issues
+        .iter()
+        .enumerate()
+        .map(|(i, issue)| ((&issue.lccn, issue.date, issue.edition), i))
+        .collect::<HashMap<_, _>>()
+        .into_values()
+        .collect()
 }
 
 /// A page from its METS: sequence number, OCR presence and the service JP2
@@ -533,9 +551,14 @@ pub async fn fetch_batch(
     }
     let mut archive = Archive::new(tmp)?;
     let (mut lccns, mut seen_text) = (BTreeSet::new(), HashSet::new());
+    let served = served_copies(&issues);
     for (i, issue) in issues.iter().enumerate() {
         if issue.date >= opts.issued_before {
             run.done.issues_later += 1;
+            continue;
+        }
+        if !served.contains(&i) {
+            run.leave_out_repeat(issue);
             continue;
         }
         let mets = utf8(run.read(&issue.mets, Some(md5(&issue.mets)?)).await?)?;
@@ -727,13 +750,29 @@ impl Run<'_> {
         Ok(Some(text))
     }
 
+    fn leave_out_repeat(&mut self, issue: &Issue) {
+        tracing::warn!(
+            batch = %self.name, lccn = %issue.lccn, date = %issue.date, edition = issue.edition,
+            mets = %issue.mets, "the batch lists this issue again; this copy left out"
+        );
+        self.done.issues_repeated += 1;
+    }
+
     async fn materialize_stored_scans(
         &mut self,
         issues: &[Issue],
         issued_before: NaiveDate,
         md5s: &HashMap<String, String>,
     ) -> anyhow::Result<()> {
-        for issue in issues.iter().filter(|issue| issue.date < issued_before) {
+        let served = served_copies(issues);
+        for (i, issue) in issues.iter().enumerate() {
+            if issue.date >= issued_before {
+                continue;
+            }
+            if !served.contains(&i) {
+                self.leave_out_repeat(issue);
+                continue;
+            }
             let mets_md5 = md5s
                 .get(&issue.mets)
                 .with_context(|| format!("the bag's manifest doesn't list {}", issue.mets))?;
@@ -1654,6 +1693,64 @@ mod tests {
         .unwrap_err();
         assert!(format!("{error:#}").contains("MD5"));
         assert!(!options.scans_root.unwrap().exists());
+    }
+
+    /// An issue listed from two reels: the site's text is the last copy's, so
+    /// the scans must be too, on the first run and on a rerun.
+    #[tokio::test]
+    async fn an_issue_listed_twice_keeps_the_copy_listed_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("store");
+        let to = to.to_str().unwrap();
+        let store = usnm_store::open(to).unwrap();
+        let mut site = site();
+        let batch_path = format!("{BAG}/data/BATCH.xml");
+        let batch = String::from_utf8(site.files[&batch_path].clone()).unwrap();
+        let repeat = r#"  <issue lccn="sn84035968" issueDate="1861-10-08" editionOrder="1">./sn84035968/000002004/1861100801/1861100801.xml</issue>
+</batch>"#;
+        site.files
+            .insert(batch_path, batch.replace("</batch>", repeat).into_bytes());
+        let second = format!("{BAG}/data/sn84035968/000002004/1861100801");
+        for (file, body) in [
+            ("1861100801.xml", mets().into_bytes()),
+            ("1024.jp2", b"second reel, page one".to_vec()),
+            ("1024.xml", b"<alto/>".to_vec()),
+            ("1025.jp2", b"second reel, page two".to_vec()),
+        ] {
+            site.files.insert(format!("{second}/{file}"), body);
+        }
+        reseal_bag(&mut site);
+        let scans_root = dir.path().join("scans");
+        let mut options = opts();
+        options.scans_root = Some(scans_root.clone());
+
+        for _ in 0..2 {
+            let (_, fetched) = fetch_batch(
+                &site,
+                store.as_ref(),
+                to,
+                &options,
+                "batch_pst_test_ver01",
+                &dir.path().join("tmp"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(fetched.issues_repeated, 1);
+            for (page, expected) in [(1, "second reel, page one"), (2, "second reel, page two")] {
+                let image = scans_root.join(format!(
+                    "keep/psu_pst_test_ver01/sn84035968/1861-10-08/1/{page}.jp2"
+                ));
+                assert_eq!(std::fs::read_to_string(image).unwrap(), expected);
+            }
+        }
+        // Nothing of the copy left out was asked for.
+        assert!(!site
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|url| url.contains("/000002003/1861100801/")));
     }
 
     #[tokio::test]
