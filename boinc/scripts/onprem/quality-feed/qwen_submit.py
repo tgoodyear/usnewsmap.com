@@ -1343,8 +1343,12 @@ def stop_with_client(fd=0):
     then keep it from every later preparation. The shipper writes `hold` to stdin, a pipe
     (`podman exec -i`), and keeps it open. A pipe that closes before the whole line came counts as
     gone too. A stdin that is no pipe (/dev/null: a shipper from before this) or that says
-    something else is not watched. A step that has begun finishes first (whole_step)."""
-    mode = os.fstat(fd).st_mode
+    something else is not watched, nor is a closed one. A step that has begun finishes first
+    (whole_step)."""
+    try:
+        mode = os.fstat(fd).st_mode
+    except OSError:
+        return
     if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
         return
     main_thread = threading.main_thread().ident

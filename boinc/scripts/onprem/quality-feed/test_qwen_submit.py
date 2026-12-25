@@ -493,6 +493,9 @@ class ClientGoneTest(unittest.TestCase):
         done = subprocess.run([sys.executable, "-c", script], cwd=HERE, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=20)
         self.assertEqual((done.returncode, done.stdout), (0, b"ready\n"), done.stderr)
+        closed = subprocess.run(["sh", "-c", 'exec "$0" -c "$1" <&-', sys.executable, script], cwd=HERE,
+                                capture_output=True, timeout=20)
+        self.assertEqual((closed.returncode, closed.stdout), (0, b"ready\n"), closed.stderr)
 
     def test_only_a_preparation_watches(self):
         for phase, watches in (("prepare", 1), ("publish", 0), ("all", 0)):
