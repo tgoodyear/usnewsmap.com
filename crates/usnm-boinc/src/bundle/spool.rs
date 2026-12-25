@@ -83,9 +83,12 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<Share> {
                 )))
             }
         };
-    // A result that lists no page at all says nothing about any one of them.
-    if results.pages.is_empty() {
-        return Ok(Share::Bundle("the bundle's result lists no pages".into()));
+    // A result that lists none of the bundle's pages says nothing about any one of them.
+    let listed = |id: &str| results.pages.iter().any(|p| p.job_id == id);
+    if !bundle.pages.iter().any(|p| listed(&p.job.id)) {
+        return Ok(Share::Bundle(
+            "the bundle's result lists none of its pages".into(),
+        ));
     }
     // Every page's outputs are in these two files, so a bad file is no page's own failure.
     for (path, max) in [(&texts, MAX_TEXTS), (&layouts, MAX_LAYOUTS)] {
@@ -611,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_result_that_lists_no_pages_fails_the_bundle_and_a_missing_entry_its_page() {
+    async fn a_result_that_lists_none_of_its_pages_fails_the_bundle_and_a_missing_entry_its_page() {
         let (s, ids) = Server::new(&[1, 2]);
         let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
             .await
@@ -631,13 +634,17 @@ mod tests {
             split(&s.root, &spool, &ids[1]).unwrap(),
             Share::Page(PageOutput::Failed(w)) if w.contains("no entry")
         ));
-        results.pages.clear();
-        std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
-        for id in &ids {
-            assert!(matches!(
-                split(&s.root, &spool, id).unwrap(),
-                Share::Bundle(w) if w.contains("lists no pages")
-            ));
+        // Only a page of some other bundle, then no page at all.
+        results.pages[0].job_id = "f".repeat(64);
+        for _ in 0..2 {
+            std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
+            for id in &ids {
+                assert!(matches!(
+                    split(&s.root, &spool, id).unwrap(),
+                    Share::Bundle(w) if w.contains("lists none of its pages")
+                ));
+            }
+            results.pages.clear();
         }
     }
 
