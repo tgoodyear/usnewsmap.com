@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -558,6 +559,191 @@ class SchedulerTests(unittest.TestCase):
                            backlog_refill_when_empty=True)
         self.assertNotEqual(event["backpressure_reason"], "collection_backlog")
         self.assertGreater(len(self.fake.jobs), len(base_fake.jobs))
+
+    def waiting(self):
+        """Two pages out with their results waiting, and `run`, which ticks a copy of that."""
+        self.tick()
+        for job in self.fake.jobs.values():
+            job["spool"] = "/project/usnmocr/results/batch1"
+        base = copy.deepcopy((self.state, self.fake))
+
+        def run(unsent=5, fresh=True, prepare=lambda fake: None, **kwargs):
+            if fresh:
+                self.state, self.fake = copy.deepcopy(base)
+            prepare(self.fake)
+            self.fake.actions, self.saved = [], []
+            if unsent is not None:
+                kwargs["server_status"] = status_xml(ocr_unsent=unsent)
+            return batch.tick(self.config, self.state, self.fake,
+                              lambda: self.saved.append(copy.deepcopy(self.state)), NOW, **kwargs)
+
+        return run
+
+    def kinds(self):
+        return [kind for kind, _ in itertools.groupby(action[0] for action in self.fake.actions)]
+
+    def test_a_low_queue_is_refilled_before_the_collect_only_when_asked(self):
+        run = self.waiting()
+        waiting = sorted(self.fake.jobs)
+        event = run()
+        self.assertEqual(self.kinds()[0], "collect")
+        self.assertNotIn("refill_first", event)
+        event = run(refill_first_under=6)
+        self.assertEqual(self.kinds(), ["export", "submit", "collect"])
+        self.assertEqual(sorted(job for kind, job in self.fake.actions if kind == "collect"), waiting)
+        self.assertIs(event["refill_first"], True)
+        self.assertEqual((event["newly_published"], event["collection_backlog"]), (2, 0))
+        self.assertNotIn("refill_first", self.state)
+        # The limit is "fewer than": at it, and without a status that can say, collect goes first.
+        for unsent in (5, None):
+            event = run(unsent, refill_first_under=5)
+            self.assertEqual(self.kinds()[0], "collect")
+            self.assertIs(event["refill_first"], False)
+        # A drain never refills, so there is nothing to put first.
+        self.assertIs(run(0, refill_first_under=5, drain=True)["refill_first"], False)
+        self.assertEqual(self.kinds(), ["collect"])
+
+    def test_a_refill_that_fails_leaves_the_next_tick_to_collect_first(self):
+        # Or a claim that fails on every tick would keep finished results uncollected for good.
+        run = self.waiting()
+
+        def crash(fake):
+            fake.crash_export = True
+
+        with self.assertRaisesRegex(RuntimeError, "interrupted export"):
+            run(refill_first_under=6, prepare=crash)
+        self.assertNotIn("collect", self.kinds())
+        self.assertIs(self.saved[-1]["refill_first"], True)
+        event = run(fresh=False, refill_first_under=6)
+        self.assertEqual(self.kinds()[0], "collect")
+        self.assertIs(event["refill_first"], False)
+        self.assertNotIn("refill_first", self.saved[-1])
+
+    def test_a_collect_that_fails_after_the_refill_keeps_the_refill(self):
+        run = self.waiting()
+
+        def hold(fake):
+            fake.hold = True
+
+        with self.assertRaisesRegex(RuntimeError, "trust gate"):
+            run(refill_first_under=6, prepare=hold)
+        self.assertEqual(self.kinds(), ["export", "submit", "collect"])
+        # The refill was through, so the next tick may put it first again.
+        self.assertNotIn("refill_first", self.saved[-1])
+
+    def test_a_page_the_refill_submitted_again_is_not_collected_from_its_old_spool(self):
+        # #1059: a bundle failure puts its pages back to reserved with the old spool still named.
+        run = self.waiting()
+        again, other = sorted(self.fake.jobs)[:2]
+
+        def reserve(fake):
+            fake.jobs[again]["stage"] = "reserved"
+            next(row for row in fake.rows if row["job"]["id"] == again)["stage"] = "reserved"
+
+        run(refill_first_under=6, prepare=reserve)
+        self.assertIn(("submit", again), self.fake.actions)
+        self.assertEqual([job for kind, job in self.fake.actions if kind == "collect"], [other])
+        # Nor does that old spool count as a result held at collection.
+        self.assertEqual(self.state["held_since"], {})
+
+    def test_a_refill_first_tick_collects_the_marker_of_a_job_the_submit_only_settled(self):
+        # #2600: submitting an exact-only job makes no workunit. Its journal stays reserved, and
+        # only a collect of the terminal marker in its spool settles it.
+        run = self.waiting()
+        marked = sorted(self.fake.jobs)[0]
+
+        def reserve(fake):
+            fake.jobs[marked].update(stage="reserved", spool_failed=True)
+            next(row for row in fake.rows if row["job"]["id"] == marked)["stage"] = "reserved"
+
+            def submit(job_id):
+                fake.actions.append(("submit", job_id))
+                if job_id != marked:
+                    fake.jobs[job_id] = {"stage": "submitted", "spool": None}
+            fake.submit = submit
+
+        run(refill_first_under=6, prepare=reserve)
+        self.assertIn(("collect", marked), self.fake.actions)
+
+    def test_a_refill_first_tick_saves_refilling_from_after_its_collect(self):
+        # The two waiting results fill the target of 2 until the collect publishes them. Saved
+        # before it, `refilling` would be False with nothing left out.
+        run = self.waiting()
+        run(refill_first_under=6, high_watermark=2, low_watermark=2)
+        self.assertEqual({row["stage"] for row in self.fake.rows}, {"published"})
+        self.assertIs(self.state["refilling"], True)
+
+    def test_a_refill_first_tick_at_its_high_mark_keeps_the_refilling_it_came_in_with(self):
+        # One job running and one waiting reach the high mark of 2, so this tick refills nothing.
+        # The collect leaves 1, between the marks, where the next tick goes by the saved state.
+        run = self.waiting()
+        for came_in in (True, False):
+            def prepare(fake, came_in=came_in):
+                fake.jobs[sorted(fake.jobs)[1]]["spool"] = None
+                self.state["refilling"] = came_in
+            with self.subTest(came_in=came_in):
+                run(refill_first_under=6, low_watermark=0, high_watermark=2, prepare=prepare)
+                self.assertEqual(self.kinds(), ["collect"])
+                self.assertEqual([row["stage"] for row in self.fake.rows].count("published"), 1)
+                self.assertIs(self.state["refilling"], came_in)
+
+    def test_a_budgeted_collect_starts_after_the_last_job_tried(self):
+        # Or a first group that fails on every tick keeps the ones after it uncollected.
+        run = self.waiting()
+        first, second = sorted(self.fake.jobs)[:2]
+        tried = []
+
+        def failing_first(fake):
+            def collect_batch(pairs, budget_seconds=None):
+                if not pairs:
+                    return pairs
+                tried.append(pairs[0][0])
+                if pairs[0][0] == first:
+                    error = RuntimeError("collect failed")
+                    error.tried = pairs[:1]
+                    raise error
+                fake.collect(*pairs[0])
+                return pairs[:1]
+            fake.collect_batch = collect_batch
+
+        with self.assertRaisesRegex(RuntimeError, "collect failed"):
+            run(collect_budget_secs=60, prepare=failing_first)
+        self.assertEqual(self.saved[-1]["collect_after"], first)
+        run(fresh=False, collect_budget_secs=60)
+        self.assertEqual(self.state["collect_after"], second)
+        with self.assertRaisesRegex(RuntimeError, "collect failed"):
+            run(fresh=False, collect_budget_secs=60)
+        self.assertEqual(tried, [first, second, first])
+
+    def test_a_tick_leaves_what_the_collect_budget_did_not_reach(self):
+        run = self.waiting()
+        budgets = []
+
+        def one_only(fake):
+            def collect_batch(pairs, budget_seconds=None):
+                budgets.append(budget_seconds)
+                if not pairs:
+                    return pairs
+                fake.collect(*pairs[0])
+                return pairs[:1]
+            fake.collect_batch = collect_batch
+
+        event = run(collect_budget_secs=60, prepare=one_only)
+        self.assertEqual((event["newly_published"], event["collection_backlog"]), (1, 1))
+        self.assertEqual(budgets, [60])
+
+    def test_refill_first_and_the_collect_budget_are_checked(self):
+        run = self.waiting()
+        for name, flag, most in (("refill_first_under", "--refill-first-under", batch.MAX_JOBS),
+                                 ("collect_budget_secs", "--collect-budget-secs", batch.MAX_COLLECT_BUDGET_SECS)):
+            for bad in (0, -1, True, 2.0, most + 1):
+                with self.subTest(flag=flag, bad=bad), self.assertRaisesRegex(ValueError, f"{flag} is 1 to {most}"):
+                    run(**{name: bad})
+            for app in (batch.NATIVE_APP_NAME, batch.SURYA_APP_NAME):
+                with self.subTest(flag=flag, app=app), \
+                        self.assertRaisesRegex(ValueError, f"{flag} is for container OCR plans"):
+                    batch.validate_refill_first({"app": app}, **{
+                        "refill_first_under": None, "collect_budget_secs": None, name: 1})
 
     def test_interrupted_export_recovers_authoritative_records(self):
         self.fake.crash_export = True
@@ -3652,6 +3838,36 @@ class QueueModeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "collect failed"):
             tick("left", "submitted", ([terminal], 1))
 
+    def test_what_a_collect_budget_left_untried_is_no_part_of_its_failure(self):
+        # The one page tried failed for good, and the other was not reached: the tick goes on.
+        self.tick()
+        terminal, other = sorted(self.fake.jobs)[:2]
+        for job_id in (terminal, other):
+            self.fake.jobs[job_id]["spool"] = "/project/usnmocr/results/batch1"
+        fresh = copy.deepcopy((self.state, self.fake.rows, self.fake.jobs))
+
+        def tick(say_tried):
+            self.state, self.fake.rows, self.fake.jobs = copy.deepcopy(fresh)
+
+            def collect_batch(pairs, budget_seconds):
+                next(row for row in self.fake.rows if row["job"]["id"] == terminal)["stage"] = "failed"
+                error = RuntimeError("collect failed; inspect the execution privately before retrying")
+                if say_tried:
+                    error.tried = [pair for pair in pairs if pair[0] == terminal]
+                raise error
+
+            self.fake.collect_batch = collect_batch
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                batch.tick(self.config, self.state, self.fake, lambda: None, NOW, dead_letter_failed=True,
+                           collect_budget_secs=60)
+            return [json.loads(line) for line in stderr.getvalue().splitlines() if line.startswith("{")]
+
+        self.assertEqual([e["jobs"] for e in tick(True)
+                          if e.get("event") == "boinc_batch_collect_terminal_only"], [1])
+        with self.assertRaisesRegex(RuntimeError, "collect failed"):
+            tick(False)
+
     def test_a_collect_that_counts_a_failed_page_as_handled_needs_no_failure_to_settle_it(self):
         # #2518: the collect step now ends well when all it found was a page that failed for
         # good. The tick settles the page from its journal, as it does after a failed collect.
@@ -6475,6 +6691,38 @@ class BatchedStepsTests(unittest.TestCase):
         self.assertEqual([(x[0], x[1]) for x in sent],
                          [("bridge", "spool-out"), ("handoff", "collect"), ("handoff", "collect")])
 
+    def test_a_collect_budget_stops_between_groups_and_says_what_it_tried(self):
+        t = batch.Transport(queue_config(), Path("."), batch_spool_out=True, batch_collect=True)
+        pairs = [(self.J1, self.S1), (self.J2, self.S2), ("3" * 64, self.S1)]
+
+        def collect(step_seconds, budget, fail=()):
+            clock, sent = [0.0], []
+
+            def step(target, name, **v):
+                sent.append(name)
+                clock[0] += step_seconds
+                if len(sent) in fail:
+                    raise RuntimeError(f"{name} failed")
+
+            with patch.object(batch, "STEP_IDS", 1), patch.object(t, "step", side_effect=step), \
+                    patch.object(batch.time, "monotonic", side_effect=lambda: clock[0]):
+                try:
+                    return sent, t.collect_batch(pairs, budget_seconds=budget), None
+                except RuntimeError as error:
+                    return sent, error.tried, error
+
+        group = ["spool-out", "collect"]
+        self.assertEqual(collect(1, 100), (group * 3, pairs, None))
+        self.assertEqual(collect(10, 30), (group * 2, pairs[:2], None))
+        # The first group runs however short the budget is.
+        self.assertEqual(collect(10, 1), (group, pairs[:1], None))
+        # A failed group doesn't stop the next one, and the failure says which pairs were tried.
+        sent, tried, error = collect(10, 30, fail=(1,))
+        self.assertEqual((sent, tried, str(error)), (group * 2, pairs[:2], "spool-out failed"))
+        for flags in ({}, {"batch_spool_out": True}, {"batch_collect": True}):
+            with self.assertRaisesRegex(ValueError, "--collect-budget-secs needs"):
+                batch.Transport(queue_config(), Path("."), **flags).collect_batch(pairs, budget_seconds=5)
+
     def test_empty_batches_start_nothing(self):
         t = batch.Transport(queue_config(), Path("."), batch_submit=True, batch_spool_out=True,
                             batch_collect=True)
@@ -8675,7 +8923,11 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                     # A dry run refuses a bad tail limit too: it returns before the tick's check.
                     (["--backlog-refill-under", "0"], f"--backlog-refill-under is 1 to {batch.MAX_JOBS}"),
                     (["--backlog-refill-under", str(batch.MAX_JOBS + 1)],
-                     f"--backlog-refill-under is 1 to {batch.MAX_JOBS}")):
+                     f"--backlog-refill-under is 1 to {batch.MAX_JOBS}"),
+                    (["--refill-first-under", "0"], f"--refill-first-under is 1 to {batch.MAX_JOBS}"),
+                    (["--collect-budget-secs", "0"],
+                     f"--collect-budget-secs is 1 to {batch.MAX_COLLECT_BUDGET_SECS}"),
+                    (["--collect-budget-secs", "60"], batch.COLLECT_BUDGET_NEEDS)):
                 err = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                     self.assertEqual(batch.main([
@@ -8686,8 +8938,12 @@ class CohortWatermarksAndStarvationTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(batch.main([
                     "--config", str(cfg_path), "--state-dir", str(directory), "--apply", *hard,
-                    "--backlog-refill-under", "2000", "--server-status-file", str(status_path)]), 0)
+                    "--backlog-refill-under", "2000", "--refill-first-under", "3000",
+                    "--collect-budget-secs", "1200", "--batch-spool-out", "--batch-collect",
+                    "--server-status-file", str(status_path)]), 0)
             self.assertEqual(mock_tick.call_args.kwargs["backlog_refill_under"], 2000)
+            self.assertEqual(mock_tick.call_args.kwargs["refill_first_under"], 3000)
+            self.assertEqual(mock_tick.call_args.kwargs["collect_budget_secs"], 1200)
             transport_arg = mock_tick.call_args.args[2]
             with contextlib.redirect_stderr(io.StringIO()):  # its timings report the status phase
                 self.assertEqual(transport_arg.server_status()["apps"]["usnm_qwen"]["unsent"], 456)
