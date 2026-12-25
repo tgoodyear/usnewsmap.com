@@ -79,6 +79,9 @@ struct Resolved {
     /// The batch the release took the page from, likewise.
     batch: Option<String>,
     etag: String,
+    /// The file is the one the release names, so its text is the release's
+    /// even if the file can't be found.
+    recorded: bool,
 }
 
 /// Whether `key` (the release's short engine key, `<family>/<version>
@@ -247,6 +250,7 @@ async fn resolve(state: &AppState, raw_id: &str, query: &str) -> Result<Resolved
         engine,
         batch,
         etag,
+        recorded: want == Want::Current && read.is_some(),
     })
 }
 
@@ -331,12 +335,17 @@ pub async fn page_alto(
     // running, so they keep the permit, not the request.
     let id = r.id;
     let text = r.text;
+    let (recorded, release) = (r.recorded, r.release);
     let xml = layout::holding(permit, async move {
         match text {
             Text::Ours(found) => {
                 let Some(xml) = Fetch::from(found).read().await? else {
                     // Gone since the listing.
-                    return Err(no_reading(&id));
+                    return Err(if recorded {
+                        no_release_reading(&id, &release)
+                    } else {
+                        no_reading(&id)
+                    });
                 };
                 let doc = id.to_string();
                 tokio::task::spawn_blocking(move || checked(&xml, &doc).map(|_| xml))
@@ -579,6 +588,8 @@ fn line_text(line: &serde_json::Value) -> String {
 /// The words response of a resolved page, from the response cache or built.
 async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, ApiError> {
     let doc = r.id.to_string();
+    // Mapped after the build, which a `source=ours` request may share.
+    let gone = r.recorded.then(|| no_release_reading(&r.id, &r.release));
     let (key, source, fetch, whose) = match r.text {
         Text::Ours(found) => (
             format!("words|{}|{}", r.release, found.path),
@@ -614,7 +625,12 @@ async fn words_body(state: &Arc<AppState>, r: Resolved) -> Result<Arc<Vec<u8>>, 
         let head = (doc.clone(), r.release);
         Box::new(move |xml: &[u8]| build(xml, head.0, head.1, source, whose))
     };
-    layout::built(state, key, fetch, doc, render).await
+    match (layout::built(state, key, fetch, doc, render).await, gone) {
+        (Err(ApiError::NotFound(why)), Some(gone)) if why.starts_with(layout::NO_STORED) => {
+            Err(gone)
+        }
+        (body, _) => body,
+    }
 }
 
 /// Whose ALTO a words response is built from.

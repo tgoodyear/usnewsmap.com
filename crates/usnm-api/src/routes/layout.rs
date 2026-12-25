@@ -765,7 +765,7 @@ impl Job {
 }
 
 /// How the 404 of a file that wasn't there when it was read starts.
-const NO_STORED: &str = "no stored ALTO for page";
+pub(super) const NO_STORED: &str = "no stored ALTO for page";
 
 /// The response body for one ALTO file of ours.
 fn build(

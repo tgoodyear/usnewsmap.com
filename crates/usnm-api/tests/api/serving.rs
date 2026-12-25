@@ -318,16 +318,28 @@ async fn a_page_whose_release_reading_is_missing_stays_in_the_sitemap() {
     let mut cfg = config();
     cfg.site_dir = Some(site_dir("reading-missing"));
     let curated = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(curated.path().join("ocr-local/alto")).unwrap();
+    let alto = curated.path().join("ocr-local/alto");
+    std::fs::create_dir_all(&alto).unwrap();
     let s = Arc::new(
         AppState::new(cfg, Arc::new(fixture_backend()), rd)
             .with_alto_store(Arc::new(usnm_store::LocalStore::new(curated.path()))),
     );
-    let (status, _, _) = get_site(&s, &format!("/v1/pages/{DOC}/words"), None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, headers, body) = get_site(&s, &format!("/page/{DOC}"), None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert!(!headers.contains_key("x-robots-tag"));
+    for listed in [false, true] {
+        if listed {
+            // A link to nothing is listed, but the read finds no file, as
+            // when the file goes between the two.
+            let file = alto.join(format!("{DOC}.node1.20261101T120000Z.xml"));
+            std::os::unix::fs::symlink(curated.path().join("gone"), file).unwrap();
+        }
+        for route in ["alto", "words"] {
+            let (status, _, body) = get_site(&s, &format!("/v1/pages/{DOC}/{route}"), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+            assert!(body.contains("that release `"), "{route}: {body}");
+        }
+        let (status, headers, body) = get_site(&s, &format!("/page/{DOC}"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!headers.contains_key("x-robots-tag"));
+    }
     let (_, _, body) = get_site(&s, "/sitemap-pages-1.xml", None).await;
     assert!(
         body.contains(&format!("<loc>https://usnewsmap.com/page/{DOC}</loc>")),
