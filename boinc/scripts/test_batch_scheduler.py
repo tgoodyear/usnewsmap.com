@@ -5172,6 +5172,22 @@ class QueueModeTests(unittest.TestCase):
                          [("sn12345678_1900-01-01_ed-1_seq-1", f"{1:064x}", "2026-10-20T00:00:00Z")])
         self.assertNotIn("sn12345678/1900-01-01/ed-1/seq-1", self.state["claims"])
 
+    def test_a_lost_claim_is_dropped_without_a_release(self):
+        # #2667: it may carry the `claimed_at` of the plan that holds the page now.
+        lost, kept = (f"sn12345678/1900-01-01/ed-1/seq-{n}" for n in (1, 2))
+        self.fake.uncached = {f"keep/test_batch/sn12345678/1900-01-01/1/{n}" for n in (1, 2)}
+        original = self.fake.release
+        self.fake.release = lambda ids: (_ for _ in ()).throw(RuntimeError("release failed"))
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            self.tick()
+        self.fake.release = original
+        self.fake.uncached = set()
+        self.state["claims"][lost]["lease_lost"] = {"at": int(NOW), "why": "claimed_elsewhere"}
+        self.tick()
+        self.assertEqual(self.fake.released, [kept.replace("/", "_")])
+        self.assertNotIn(lost, self.state["claims"])
+        self.assertNotIn(kept, self.state["claims"])
+
     def test_a_page_whose_jp2_loc_holds_cut_short_is_dead_lettered_never_exported(self):
         # #1457: the push names it (--skip-truncated); it is listed for LoC and another page
         # takes its place.

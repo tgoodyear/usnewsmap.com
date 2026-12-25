@@ -564,6 +564,9 @@ pub enum Released {
     /// The claim file is another claim of the page's, as [`Renewed::ClaimedAgain`]. It is left
     /// as it is.
     ClaimedAgain,
+    /// The claim's receipt no longer holds its message (deleted, or taken again after the lease
+    /// ran out). Nothing was sent, and the claim file is left as it is.
+    LeaseLost,
 }
 
 impl Released {
@@ -573,9 +576,14 @@ impl Released {
             Released::Released => "released",
             Released::Already => "already ended",
             Released::ClaimedAgain => "claimed again",
+            Released::LeaseLost => "lease lost",
         }
     }
 }
+
+/// How long [`release`] holds the message while it gives it back. If it stops half-way, the
+/// message comes back by itself after this.
+const RELEASE_HOLD: Duration = Duration::from_secs(60);
 
 /// Give a claimed page back to the queue, for the nodes: its scan turned
 /// out not to be on the scan server after all, or the cohort was abandoned.
@@ -598,7 +606,16 @@ pub async fn release(
     if claim.ended.is_some() {
         return Ok(Released::Already);
     }
-    send_back(queue, &claim.received()).await?;
+    // [`Queue::release`] may send its copy before it looks at the receipt, and another plan can
+    // hold the message before its claim file is written: so prove the receipt first.
+    let received = match queue.extend(&claim.received(), RELEASE_HOLD).await {
+        Ok(received) => received,
+        Err(e) if e.downcast_ref::<LeaseLost>().is_some() => return Ok(Released::LeaseLost),
+        // This queue can't tell; release it as it is.
+        Err(e) if e.downcast_ref::<ExtendRefused>().is_some() => claim.received(),
+        Err(e) => return Err(e),
+    };
+    send_back(queue, &received).await?;
     claim.ended = Some("released".into());
     save(handoff, doc_id, &claim).await?;
     Ok(Released::Released)

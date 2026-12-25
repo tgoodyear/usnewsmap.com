@@ -711,7 +711,8 @@ case "${HANDOFF_STEP:-}" in
     exit "$rc" ;;
   release)
     [ -n "${QUEUE_URL:-}" ] || fail "QUEUE_URL is not set (the job's own setting)"
-    [ -n "${HANDOFF_DOCS:-}" ] || fail "HANDOFF_DOCS names the pages to give back"
+    # The whole value first: `read` stops at a newline, which would drop an entry's claim.
+    [[ ${HANDOFF_DOCS:-} =~ ^[A-Za-z0-9_,:.+-]+$ ]] || fail "HANDOFF_DOCS is a comma-separated list of pages"
     IFS=, read -r -a docs <<< "$HANDOFF_DOCS"
     [ "${#docs[@]}" -le 100 ] || fail "HANDOFF_DOCS is at most 100 pages"
     doc_args=()

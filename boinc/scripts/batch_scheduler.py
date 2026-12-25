@@ -3892,8 +3892,12 @@ class QueueFeed:
         if pages:
             # Named by claim: after a failed release the lease can run out, and the page be
             # another plan's by the time this one tries again (#2667).
-            self.transport.release([(self.claims[page]["doc_id"], self.claims[page].get("message"),
-                                     self.claims[page].get("claimed_at")) for page in pages])
+            # One its renewal found lost has nothing to give back, and may carry the `claimed_at`
+            # of the plan that holds the page now (`claimed_elsewhere`): it is only dropped.
+            held = [(claim["doc_id"], claim.get("message"), claim.get("claimed_at"))
+                    for claim in map(self.claims.get, pages) if "lease_lost" not in claim]
+            if held:
+                self.transport.release(held)
             for page in pages:
                 del self.claims[page]
             self.persist()

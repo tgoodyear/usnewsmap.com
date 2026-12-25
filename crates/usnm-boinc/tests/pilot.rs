@@ -6277,12 +6277,30 @@ mod queue_feed {
         let report = pull(&f, &second_dir, Duration::from_secs(3600)).await;
         assert_eq!(report.claims.len(), 1, "{:?}", report.skipped);
         let second = report.claims[0].clone();
-        publish_claim(&f, &second_dir).await;
         // The same message, so only `claimed_at` tells the two claims apart.
         assert_eq!(second.text, first.text);
         assert_ne!(second.claimed_at, first.claimed_at);
 
+        // Before the second plan's claim file is written, the first one's still matches: its
+        // receipt is what shows the message is held by another.
         let sha = usnm_ocr_contract::boinc::sha256(first.text.as_bytes());
+        let stale = handoff_claim(&f).await;
+        for held in [Some((sha.as_str(), Some(first.claimed_at.as_str()))), None] {
+            assert_eq!(
+                claim::release(f.handoff.as_ref(), q, DOC, held)
+                    .await
+                    .unwrap(),
+                claim::Released::LeaseLost
+            );
+            assert_eq!(handoff_claim(&f).await, stale);
+            assert!(q
+                .receive(BULK, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .is_none());
+        }
+        publish_claim(&f, &second_dir).await;
+
         let other = "0".repeat(64);
         let before = serde_json::to_value(handoff_claim(&f).await).unwrap();
         for held in [

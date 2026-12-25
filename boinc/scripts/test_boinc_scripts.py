@@ -1886,6 +1886,7 @@ class HandoffAndBridgeQualitySteps(unittest.TestCase):
         (call,) = self.calls()
         self.assertIn(f"--claim {first} --claim {second} --doc-id a_b", call)
         for bad in ("a:" + "D" * 64, "a:" + "d" * 63, "a:" + "d" * 64 + ":yesterday", "a:", "a,,b", "",
+                    "a\n:" + "d" * 64, "a:" + "d" * 64 + "\nb",
                     ",".join(["a:" + "d" * 64] * 101)):
             self.assertNotEqual(self.handoff("release", QUEUE_URL=queue, HANDOFF_DOCS=bad).returncode, 0, bad)
         self.assertEqual(len(self.calls()), 1)
