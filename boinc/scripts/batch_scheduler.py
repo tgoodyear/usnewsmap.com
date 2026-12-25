@@ -7389,8 +7389,11 @@ def tick(config, state, transport, persist, now=None, *, drain=False, dead_lette
                    if not server.get(job_id, {}).get("spool_failed")}
 
     if refill_first:
-        # The collect put off above, with the admission lock released.
+        # The collect put off above, with the admission lock released. If it fails part way, the
+        # count above still holds what it published, so the next tick decides from its own count
+        # and the refilling this tick came in with.
         del state["refill_first"]
+        state["refilling"] = high_target != 0 and (refilling or was_refilling)
         persist()
         to_collect = [(job_id, spool) for job_id, spool in put_off if job_id not in resubmitted]
         run_collect()
