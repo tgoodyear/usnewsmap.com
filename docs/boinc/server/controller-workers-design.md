@@ -257,14 +257,16 @@ While every tick and worker refills under the admission lock, the lists may be e
 
 ### How it works
 
-A refill job runs as a series of _holds_. In a hold, the worker takes the tick lock (shared), the admission lock and its own lock records on the BOINC host, in that order. It reads the inventory and the journals, looks up how earlier uncertain submits ended, and then works through up to `hold_slices` slices of up to `slice_pages` pages. After each export it reads the journals again, all of them, because only they say which jobs the export made. Pages with an unfinished journal come before new claims: the limits count them already, so they go on at a full cap. It begins no further slice when a hold has lasted 50 minutes. While one slice is exported and submitted, the next one is claimed and its scans are put in place. It gives all locks back between holds. The job ends with the first hold that finds nothing to do.
+A refill job runs as a series of _holds_. In a hold, the worker takes the tick lock (shared), the admission lock and its own lock records on the BOINC host, in that order. It reads the inventory and the journals, looks up how earlier uncertain submits ended, and then works through up to `hold_slices` slices of up to `slice_pages` pages. After each export it reads the journals again, all of them, because only they say which jobs the export made. Pages with an unfinished journal come before new claims: the limits count them already, so they go on at a full cap. When a hold has lasted 50 minutes, it sends the slice that is ready and prepares no other. While one slice is exported and submitted, the next one is claimed and its scans are put in place. It gives all locks back between holds. The job ends with the first hold that finds nothing to do.
+
+When no refill job waits, the service looks for plans whose last hold left something open: a submit whose end was not seen, a charge against the ledger's room, or a claim step without its summary. Such a plan gets a hold that only settles, at most every ten minutes. It claims and submits nothing.
 
 - **Lock record.** The worker's records on the BOINC host are `<plan>-refill` and, for the claim step, `<plan>-claim`. The plan's tick can therefore run beside it, and collects while the worker refills. The worker takes and renews both records together, and goes on only while it has both. A running step keeps the tick lock and the admission lock, even when the worker is killed.
-- **Limits.** The worker reads the plan's own configuration, flags and state files and follows the same limits in the same order. It refuses a flag it does not know and a plan with native hosts, gold onboarding, cohorts or a re-read list. It also refuses a plan without cohort marks and one with a lease of less than two hours. As the tick, it begins below the low mark and goes on to the high mark.
-- **Refused jobs.** A job that the BOINC host's checks refuse stays `reserved` in its journal. The other jobs go out, and each hold offers up to one slice of refused jobs again, after all others. When the host refuses a whole new slice, the job ends with `jobs_refused`.
+- **Limits.** The worker reads the plan's own configuration, flags and state files and follows the same limits in the same order. It refuses a flag it does not know and a plan with native hosts, gold onboarding, cohorts or a re-read list. It also refuses a plan without cohort marks and one with a lease of less than two hours. As the tick, it begins below the low mark and goes on to the high mark. BOINC's own counts come from where the tick reads them: `--server-status-file`, `--server-status-url` or the plan configuration's `server_status_url`. The URL must be the `server_status_url` of `/etc/usnm/boinc-controller.json`, or the worker stops. For a file, the worker reads that URL itself. Without any of them it goes by the inventory alone, as the tick does.
+- **Refused jobs.** A job that the BOINC host's checks refuse stays `reserved` in its journal. The other jobs go out, and each hold offers refused jobs again, after all others: up to one slice, and up to half of what the hold has left. When the host refuses a whole new slice, the job ends with `jobs_refused`. A job that the host settles as failed without a workunit (`exact-only`) is not counted as submitted. The tick collects it.
 - **Pauses.** No hold starts while the plan drains, while the timers are paused, or without the side-by-side switch.
 - **Uncertain submits.** The jobs of a slice are written to PostgreSQL before the first submit. If the end of a submit is not known, the next hold looks each job up in the inventory and the journals. A job that is still `submitting` stops the worker until the BOINC host knows its end. No job is submitted again on a guess.
-- **Claims.** The worker writes the pages it claimed to the hand-over file before it exports them. The tick and the held-page archive read that file, so a new journal always has its claim. A tick takes the entries into its own state, and the worker then drops them.
+- **Claims.** The worker writes the pages it claimed to the hand-over file before it exports them. The tick and the held-page archive read that file, so a new journal always has its claim. A tick takes the entries into its own state, and the worker then drops them. The worker leaves a page to the tick when its lease ends within the hour, when it has no claim, or when another plan has a journal of it.
 
 ### Settings
 
@@ -314,8 +316,20 @@ Between steps 4 and 5 nobody refills the plan, so keep that time short or start 
 ### Handing it back
 
 1. `systemctl disable --now usnm-controller-refill-live.service`. It ends after its running steps, which can take more than half an hour in the worst case. If it is killed, its steps still run to their end with the admission lock.
-2. Remove `--refill-worker` from the plan's flags file. The next tick takes over the claims that are left in the hand-over file, submits exported jobs that BOINC lacks, and refills again. Leave the hand-over file where it is.
-3. Set `live` to `false`, and enable the shadow service again if it should watch.
+2. Settle what the last hold left, while the plan's flags and settings are still the worker's:
+
+   ```sh
+   systemd-run --wait --pipe --working-directory=/opt/usnm \
+     --setenv=HOME=/root --setenv=USNM_SETTINGS_HOME=/root/.config/usnewsmap \
+     /usr/local/bin/usnm-controller refill --settle \
+     --database-file /etc/usnm/controller-service/location \
+     --config /etc/usnm/boinc-controller.json
+   ```
+
+   It claims and submits nothing. If it fails, it says for which plan and why. After "is being submitted, or its submit is uncertain", wait for the BOINC host to settle the job and run it again. An open charge does not stop the tick, but it takes room from the ledger's other plans until a later settling.
+
+3. Remove `--refill-worker` from the plan's flags file. The next tick takes over the claims that are left in the hand-over file, submits exported jobs that BOINC lacks, and refills again. Leave the hand-over file where it is.
+4. Set `live` to `false`, and enable the shadow service again if it should watch.
 
 A later take-over starts at step 3 of the list above.
 

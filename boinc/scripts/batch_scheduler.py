@@ -3313,8 +3313,13 @@ def with_refill_worker(state):
         entry = numbered["entry"]
         if entry.get("item"):
             page, claim = QueueFeed.checked(entry["item"])
-            if page not in claims and page not in state.get("archived_held", {}):
-                claims[page] = {**claim, **QueueFeed.leased(entry["item"], time.time())}
+            held, leased = claims.get(page), QueueFeed.leased(entry["item"], time.time())
+            if held is None:
+                if page not in state.get("archived_held", {}):
+                    claims[page] = {**claim, **leased}
+            elif claim["message"] and held.get("message") == claim["message"]:
+                # Claimed again: the lease is the new claim's, as QueueFeed.record has it.
+                claims[page] = {**{key: held[key] for key in held if key not in LEASE_KEYS}, **leased}
         elif entry["page"] in claims and claims[entry["page"]]["message"] == entry.get("message"):
             # The claim may be the state's own, which this view must not change.
             claims[entry["page"]] = dict(claims[entry["page"]])

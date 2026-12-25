@@ -172,13 +172,30 @@ fn nothing_ran(stderr: &str) -> bool {
             .any(|l| l.contains("the controller lock ") && l.trim_end().ends_with(" not run"))
 }
 
-/// The jobs that a submit step says it refused: `refused <job id>`, one on a line.
-fn refused(said: &str) -> Vec<String> {
-    said.lines()
-        .filter_map(|line| line.trim().strip_prefix("refused "))
-        .filter(|id| hex64(id))
-        .map(str::to_owned)
-        .collect()
+/// The jobs of a submit step that got no workunit.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NotSent {
+    /// `refused <job id>`: the host's checks refused them. They may be submitted again.
+    pub refused: Vec<String>,
+    /// `exact-only <job id>`: the host settled them as failed, for the tick to collect.
+    pub settled: Vec<String>,
+}
+
+impl NotSent {
+    /// One job on a line.
+    fn parse(said: &str) -> Self {
+        let of = |what: &str| {
+            said.lines()
+                .filter_map(|line| line.trim().strip_prefix(what))
+                .filter(|id| hex64(id))
+                .map(str::to_owned)
+                .collect()
+        };
+        Self {
+            refused: of("refused "),
+            settled: of("exact-only "),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -551,7 +568,7 @@ impl<'a, R: Runner> Host<'a, R> {
 
     /// Submits the units of one step. The jobs that the host's checks refused are returned: they
     /// have no workunit, and may be submitted again.
-    pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<Vec<String>> {
+    pub async fn submit(&self, units: &[&[String]]) -> anyhow::Result<NotSent> {
         let vars = if units.iter().any(|unit| unit.len() > 1) {
             let pin = self
                 .settings
@@ -573,7 +590,7 @@ impl<'a, R: Runner> Host<'a, R> {
             vec![("JOB_IDS", units.concat().join(","))]
         };
         let said = self.step("bridge", "submit-remote", &vars).await?;
-        Ok(refused(&said))
+        Ok(NotSent::parse(&said))
     }
 }
 
@@ -667,11 +684,15 @@ print(json.dumps([t._step_argv(target, step, {"A": 1})[:2] for target, step in s
     }
 
     #[test]
-    fn a_submit_names_the_jobs_it_refused() {
-        let (a, b) = ("a".repeat(64), "b".repeat(64));
-        let said = format!("submitted {a}\nrefused {b}\nrefused something else\n");
-        assert_eq!(refused(&said), [b]);
-        assert!(refused("").is_empty());
+    fn a_submit_names_the_jobs_without_a_workunit() {
+        let [a, b, c] = ["a", "b", "c"].map(|x| x.repeat(64));
+        let said = format!("submitted {a}\nrefused {b}\nrefused something else\nexact-only {c}\n");
+        let expected = NotSent {
+            refused: vec![b],
+            settled: vec![c],
+        };
+        assert_eq!(NotSent::parse(&said), expected);
+        assert_eq!(NotSent::parse(""), NotSent::default());
     }
 
     /// One lost record stops the steps of both.

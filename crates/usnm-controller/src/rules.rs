@@ -2,6 +2,7 @@
 //! Each rule is the Python tick's (`tick` and `owned_records` in `boinc/scripts/batch_scheduler.py`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::{bail, ensure, Context};
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,6 @@ pub struct Inventory {
     pub existing_jobs: BTreeSet<String>,
     pending_ocr_workunits: Option<i64>,
     pending_workunits_by_app: Option<BTreeMap<String, i64>>,
-    #[serde(default)]
     jobs: BTreeMap<String, Remote>,
     ocr_app_versions: Option<Versions>,
 }
@@ -314,6 +314,9 @@ pub struct State {
     refill_worker_file: Option<String>,
     /// The last hand-over entry the tick took. It stays when the refill goes back to the tick.
     refill_worker_seq: Option<i64>,
+    /// See [`State::mark_elsewhere`].
+    #[serde(skip)]
+    elsewhere: BTreeSet<String>,
 }
 
 impl State {
@@ -321,12 +324,38 @@ impl State {
         serde_json::from_str(text).context("in the tick's state")
     }
 
-    /// The last hand-over entry the tick took. An error while the tick still refills by itself.
-    pub fn merged(&self) -> anyhow::Result<i64> {
+    /// The last entry of this hand-over file that the tick took. An error while the tick still
+    /// refills by itself, or reads another file.
+    pub fn merged(&self, handover: &Path) -> anyhow::Result<i64> {
         match (&self.refill_worker_file, self.refill_worker_seq) {
-            (Some(_), Some(seq)) => Ok(seq),
+            (Some(file), Some(seq)) if Path::new(file) == handover => Ok(seq),
+            (Some(_), Some(_)) => stop("the last tick read another --refill-worker file"),
             _ => stop("no tick has run with --refill-worker yet"),
         }
+    }
+
+    /// Notes the plan's reserved jobs whose held result a sibling plan has archived: the page is
+    /// done, though this plan's journal does not say so.
+    pub fn mark_elsewhere(&mut self, siblings: &[State], journals: &Journals, claims: &Claims) {
+        fn text<'v>(held: &'v Value, key: &str) -> Option<&'v str> {
+            held.get(key)?.as_str()
+        }
+        self.elsewhere = journals
+            .values()
+            .filter(|j| j.plan.is_some() && j.plan == self.plan)
+            .filter(|j| j.stage == "reserved" && !j.kept())
+            .filter(|j| {
+                let message = claims.get(j.page()).and_then(|c| c.message.as_deref());
+                message.is_some()
+                    && siblings
+                        .iter()
+                        .filter_map(|s| s.archived_held.get(j.page()))
+                        .any(|held| {
+                            text(held, "job") == Some(&j.job.id) && text(held, "message") == message
+                        })
+            })
+            .map(|j| j.job.id.clone())
+            .collect();
     }
 
     pub fn archived(&self) -> impl Iterator<Item = &String> {
@@ -381,14 +410,17 @@ pub struct Claim {
     pub message: Option<String>,
     /// In Unix seconds, when it is known.
     lease_until: Option<f64>,
+    /// The tick gave the lease up. A new claim of the same message brings it back.
+    lease_lost: bool,
     /// The tick settles it; the worker leaves it alone.
     skip: bool,
 }
 
 impl Claim {
-    /// The page could be another plan's soon: the tick renews or releases it.
-    fn ends_by(&self, now: f64) -> bool {
-        self.lease_until.is_some_and(|until| until < now + 3600.0)
+    /// Whether the worker may export and submit the page. A lease that ends within the hour is
+    /// left to the tick, which renews it: the page could be another plan's soon.
+    pub fn usable(&self, now: f64) -> bool {
+        !self.skip && !self.lease_lost && self.lease_until.is_none_or(|until| until >= now + 3600.0)
     }
 }
 
@@ -451,6 +483,7 @@ fn checked(item: &Value) -> anyhow::Result<(String, Claim)> {
             lease_until: text("lease_until")
                 .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
                 .map(|t| t.timestamp() as f64),
+            lease_lost: false,
             skip: false,
         },
     ))
@@ -462,18 +495,15 @@ pub struct Claims {
     pages: BTreeMap<String, Claim>,
     /// Pages with an archived result, here or in a sibling plan: never new work.
     archived: BTreeSet<String>,
-    now: f64,
 }
 
 impl Claims {
-    /// `now` leaves out a claim whose lease ends within the hour.
-    pub fn new(state: &State, archived: BTreeSet<String>, now: f64) -> Self {
-        const SETTLED_BY_THE_TICK: [&str; 7] = [
+    pub fn new(state: &State, archived: BTreeSet<String>) -> Self {
+        const SETTLED_BY_THE_TICK: [&str; 6] = [
             "release",
             "source_truncated",
             "export_truncated",
             "cut_short",
-            "lease_lost",
             "retired",
             "supersedes",
         ];
@@ -482,32 +512,31 @@ impl Claims {
             .iter()
             .filter_map(|(page, claim)| {
                 let text = |key: &str| claim.get(key).and_then(Value::as_str);
-                let mut taken = Claim {
+                let taken = Claim {
                     batch: text("batch")?.to_owned(),
                     scan_base: text("scan_base")?.to_owned(),
                     message: text("message").map(str::to_owned),
                     lease_until: claim.get("lease_until").and_then(Value::as_f64),
+                    lease_lost: claim.get("lease_lost").is_some(),
                     skip: SETTLED_BY_THE_TICK.iter().any(|k| claim.get(*k).is_some()),
                 };
-                taken.skip |= taken.ends_by(now);
                 Some((page.clone(), taken))
             })
             .collect();
-        Self {
-            pages,
-            archived,
-            now,
-        }
+        Self { pages, archived }
     }
 
     /// Takes one entry in, in its order. A page the plan claimed before, and one with an archived
     /// result, are the tick's to settle.
     pub fn apply(&mut self, entry: &Entry) -> anyhow::Result<()> {
         if let Some(item) = &entry.item {
-            let (page, mut claim) = checked(item)?;
-            claim.skip = claim.ends_by(self.now);
+            let (page, claim) = checked(item)?;
             match self.pages.get_mut(&page) {
-                Some(held) if held.message.is_some() && held.message == claim.message => {}
+                // The same message again: its lease is the new claim's.
+                Some(held) if held.message.is_some() && held.message == claim.message => {
+                    held.lease_until = claim.lease_until;
+                    held.lease_lost = false;
+                }
                 Some(held) => held.skip = true,
                 None if self.archived.contains(&page) => {}
                 None => {
@@ -575,7 +604,9 @@ impl View<'_> {
     fn settled(&self, journal: &Journal) -> bool {
         journal.over()
             || journal.kept()
-            || (self.own(journal) && self.state.archived_runs.contains_key(&journal.job.id))
+            || (self.own(journal)
+                && (self.state.archived_runs.contains_key(&journal.job.id)
+                    || self.state.elsewhere.contains(&journal.job.id)))
     }
 
     /// When the BOINC host's checks last refused the job.
@@ -589,7 +620,7 @@ impl View<'_> {
     }
 
     /// The BOINC host failed the job's bundle before any of it was submitted.
-    fn never_submitted(&self, journal: &Journal) -> bool {
+    pub fn never_submitted(&self, journal: &Journal) -> bool {
         journal.stage == "reserved"
             && !journal.is_retry()
             && self.inventory.jobs.get(&journal.job.id).is_some_and(|r| {
@@ -746,7 +777,12 @@ impl View<'_> {
 
     /// Claimed pages to export: none has a journal, but for one of this plan that an export left
     /// `prepared`.
-    pub fn waiting(&self, journals: &Journals, claims: &Claims) -> anyhow::Result<Waiting> {
+    pub fn waiting(
+        &self,
+        journals: &Journals,
+        claims: &Claims,
+        now: f64,
+    ) -> anyhow::Result<Waiting> {
         let roots = self.roots(journals, claims)?;
         let (mut mine, mut other) = (BTreeSet::new(), BTreeSet::new());
         for journal in journals.values() {
@@ -763,7 +799,7 @@ impl View<'_> {
             .pages
             .iter()
             .filter(|(page, claim)| {
-                !claim.skip
+                claim.usable(now)
                     && claim.message.is_some()
                     && !claims.archived.contains(*page)
                     && !other.contains(page.as_str())
@@ -775,12 +811,21 @@ impl View<'_> {
 
     /// The plan's exported jobs that BOINC does not have, those its host refused last and the
     /// oldest refusal first. `among` names the pages to look at, or all of them.
+    ///
+    /// A page that another plan has a journal of is the tick's to settle, and so is one without a
+    /// usable claim.
     pub fn unsent<'j>(
         &self,
         journals: &'j Journals,
         claims: &Claims,
+        now: f64,
         among: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<Vec<&'j Journal>> {
+        let others: BTreeSet<&str> = journals
+            .values()
+            .filter(|j| !self.own(j))
+            .map(Journal::page)
+            .collect();
         let mut jobs: Vec<&Journal> = self
             .roots(journals, claims)?
             .into_iter()
@@ -789,7 +834,9 @@ impl View<'_> {
                 journal.stage == "reserved"
                     && among.is_none_or(|pages| pages.contains(*page))
                     && !self.sent(journals, &journal.job.id)
-                    && claims.get(page).is_none_or(|c| !c.skip)
+                    && !self.settled(journal)
+                    && !others.contains(page)
+                    && claims.get(page).is_some_and(|c| c.usable(now))
             })
             .map(|(_, journal)| journal)
             .collect();
@@ -956,7 +1003,8 @@ mod tests {
 
     fn inventory(more: Value) -> Inventory {
         let mut all = json!({"schema_version": 1, "nonce": "n", "created_at": 1000.0,
-            "pending_workunits": 0, "active_hosts": 5, "pending_jobs": [], "existing_jobs": []});
+            "pending_workunits": 0, "active_hosts": 5, "pending_jobs": [], "existing_jobs": [],
+            "jobs": {}});
         all.as_object_mut()
             .unwrap()
             .extend(more.as_object().unwrap().clone());
@@ -981,7 +1029,8 @@ mod tests {
     #[test]
     fn a_stale_or_odd_inventory_is_refused() {
         let text = json!({"schema_version": 1, "nonce": "n", "created_at": 1000.0,
-            "pending_workunits": 0, "active_hosts": 5, "pending_jobs": ["a"], "existing_jobs": ["a"]})
+            "pending_workunits": 0, "active_hosts": 5, "pending_jobs": ["a"], "existing_jobs": ["a"],
+            "jobs": {}})
         .to_string();
         assert!(Inventory::parse(&text, 1000.0).is_ok());
         for (now, from, to) in [
@@ -994,6 +1043,7 @@ mod tests {
                 "\"pending_workunits\":-1",
             ),
             (1000.0, "\"schema_version\":1", "\"schema_version\":2"),
+            (1000.0, "\"jobs\":{}", "\"other\":{}"),
         ] {
             assert!(Inventory::parse(&text.replace(from, to), now).is_err());
         }
@@ -1155,7 +1205,11 @@ mod tests {
         let journals: Journals = (1..=3)
             .map(|n| journal(n, "plan-1", "reserved", json!({})))
             .collect();
-        let jobs = view.unsent(&journals, &Claims::default(), None).unwrap();
+        let mut claims = Claims::default();
+        for n in 1..=3 {
+            claims.apply(&Entry::claimed(item(n, n)).unwrap()).unwrap();
+        }
+        let jobs = view.unsent(&journals, &claims, 0.0, None).unwrap();
         let ids: Vec<_> = jobs.iter().map(|j| j.job.id.clone()).collect();
         assert_eq!(ids, [id(3), id(2), id(1)]);
         assert!(!view.refused(jobs[0]) && view.refused(jobs[1]));
@@ -1164,18 +1218,68 @@ mod tests {
     #[test]
     fn a_claim_that_ends_within_the_hour_is_the_ticks() {
         let now = 1_798_160_400.0; // 2026-12-25T01:00:00Z
-        for (until, skip) in [
-            (json!("2026-12-25T01:59:00Z"), true),
-            (json!("2026-12-25T02:01:00.5+00:00"), false),
-            (json!("2026-12-25T02:59:00+01:00"), true),
-            (Value::Null, false),
+        for (until, usable) in [
+            (json!("2026-12-25T01:59:00Z"), false),
+            (json!("2026-12-25T02:01:00.5+00:00"), true),
+            (json!("2026-12-25T02:59:00+01:00"), false),
+            (Value::Null, true),
         ] {
-            let mut claims = Claims::new(&State::default(), BTreeSet::new(), now);
+            let mut claims = Claims::default();
             let mut item = item(1, 1);
             item["lease_until"] = until.clone();
             claims.apply(&Entry::claimed(item).unwrap()).unwrap();
-            assert_eq!(claims.get(&page(1)).unwrap().skip, skip, "{until}");
+            let claim = claims.get(&page(1)).unwrap();
+            assert_eq!(claim.usable(now), usable, "{until}");
+            assert!(claim.usable(now - 7200.0));
         }
+    }
+
+    /// The tick lost the lease, and the worker claimed the message again.
+    #[test]
+    fn a_new_claim_of_the_same_message_brings_the_page_back() {
+        for (more, usable) in [("lease_lost", true), ("release", false)] {
+            let state = json!({"claims": {page(1): {"batch": "dlc_a", "scan_base": "keep/1",
+                "message": id(1), "lease_until": 1000, more: true}}});
+            let state = State::parse(&state.to_string()).unwrap();
+            let mut claims = Claims::new(&state, BTreeSet::new());
+            assert!(!claims.get(&page(1)).unwrap().usable(5000.0));
+            let mut item = item(1, 1);
+            item["lease_until"] = json!("2026-12-25T01:59:00Z");
+            claims.apply(&Entry::claimed(item).unwrap()).unwrap();
+            let claim = claims.get(&page(1)).unwrap();
+            assert_eq!(claim.usable(5000.0), usable, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_job_that_a_sibling_archived_is_settled() {
+        let s = settings(&config(), "").unwrap();
+        let i = inventory(json!({"existing_jobs": [id(1)]}));
+        let journals: Journals = [journal(1, "plan-1", "reserved", json!({}))].into();
+        let mut claims = Claims::default();
+        claims.apply(&Entry::claimed(item(1, 5)).unwrap()).unwrap();
+        for (job, message, settled) in [(1, 5, true), (2, 5, false), (1, 6, false)] {
+            let held = json!({"job": id(job), "message": id(message)});
+            let sibling = json!({"archived_held": {page(1): held}});
+            let sibling = State::parse(&sibling.to_string()).unwrap();
+            let mut own = State::parse(r#"{"plan": "plan-1"}"#).unwrap();
+            own.mark_elsewhere(&[sibling], &journals, &claims);
+            let view = View {
+                settings: &s,
+                inventory: &i,
+                state: &own,
+            };
+            assert_eq!(view.consistent(&journals).is_ok(), settled);
+        }
+    }
+
+    #[test]
+    fn the_tick_must_have_read_this_handover_file() {
+        let merged = |text: &str| State::parse(text).unwrap().merged(Path::new("/a/b.json"));
+        let read = r#"{"refill_worker_file": "/a/b.json", "refill_worker_seq": 4}"#;
+        assert_eq!(merged(read).unwrap(), 4);
+        assert!(merged(&read.replace("/a/", "/c/")).is_err());
+        assert!(merged(r#"{"refill_worker_seq": 4}"#).is_err());
     }
 
     #[test]
@@ -1227,8 +1331,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let mut claims = Claims::new(&state, BTreeSet::from([page(9)]), 1000.0);
-        for n in [2, 3, 4, 5, 9, 10, 11] {
+        let mut claims = Claims::new(&state, BTreeSet::from([page(9)]));
+        for n in [2, 3, 4, 5, 9, 10, 11, 12] {
             claims.apply(&Entry::claimed(item(n, n)).unwrap()).unwrap();
         }
         // Another message for a page the plan has is the tick's to settle, and so is a page
@@ -1252,16 +1356,23 @@ mod tests {
             journal(3, "plan-1", "reserved", json!({})),
             journal(4, "plan-1", "reserved", json!({})),
             journal(5, "plan-2", "published", json!({})),
+            // Another plan gave page 12 up, and page 13 has no claim here: the tick's.
+            journal(12, "plan-1", "reserved", json!({})),
+            (
+                id(112),
+                journal(12, "plan-2", "reserved", json!({"abandoned": true})).1,
+            ),
+            journal(13, "plan-1", "reserved", json!({})),
         ]
         .into();
         assert_eq!(
-            view.waiting(&journals, &claims).unwrap(),
+            view.waiting(&journals, &claims, 1000.0).unwrap(),
             Waiting {
                 counted: vec![page(2)],
                 new: vec![page(1), page(11)],
             }
         );
-        let unsent = view.unsent(&journals, &claims, None).unwrap();
+        let unsent = view.unsent(&journals, &claims, 1000.0, None).unwrap();
         assert_eq!(
             unsent.iter().map(|j| &j.job.id).collect::<Vec<_>>(),
             [&id(3)]
@@ -1271,7 +1382,10 @@ mod tests {
         let moved: Journals =
             [journal(3, "plan-1", "reserved", json!({"job": {"id": id(3),
                 "message": {"page": page(3), "batch": "dlc_b"}, "engine": {"image": config()["image"]}}}))].into();
-        assert!(view.waiting(&moved, &claims).unwrap_err().is::<Stopped>());
+        assert!(view
+            .waiting(&moved, &claims, 0.0)
+            .unwrap_err()
+            .is::<Stopped>());
     }
 
     #[test]

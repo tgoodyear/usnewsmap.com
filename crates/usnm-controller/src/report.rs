@@ -22,6 +22,7 @@ const REFILLS: &str = "
       WHERE started_at > now() - make_interval(days => $1)
     ), s AS (
       SELECT h.plan, sum(s.submitted) AS pages,
+        sum(s.submitted) FILTER (WHERE h.ended_at IS NOT NULL) AS timed,
         count(*) FILTER (WHERE s.reconciled_at IS NULL) AS open
       FROM usnm_controller.refill_slices s JOIN h ON h.id = s.hold GROUP BY h.plan
     ), first AS (
@@ -35,7 +36,7 @@ const REFILLS: &str = "
     SELECT h.plan, json_build_object('holds', count(*),
       'refilled_pages', coalesce((SELECT pages FROM s WHERE s.plan = h.plan), 0),
       'open_slices', coalesce((SELECT open FROM s WHERE s.plan = h.plan), 0),
-      'pages_per_hour', (SELECT pages FROM s WHERE s.plan = h.plan) * 3600
+      'pages_per_hour', (SELECT timed FROM s WHERE s.plan = h.plan) * 3600
         / nullif(sum(h.secs), 0),
       'lock_wait_secs_p50', percentile_cont(0.5) WITHIN GROUP (ORDER BY waited),
       'lock_wait_secs_p90', percentile_cont(0.9) WITHIN GROUP (ORDER BY waited),

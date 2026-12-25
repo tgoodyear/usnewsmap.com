@@ -67,6 +67,10 @@ enum Command {
         /// Only record what would be done, for every plan.
         #[arg(long)]
         shadow: bool,
+        /// Settle once what the last holds of every live plan left, refill nothing, and exit. For
+        /// the way back to the tick.
+        #[arg(long, conflicts_with = "shadow")]
+        settle: bool,
     },
     /// Hold the lease of every plan in the configuration, for the workers to join.
     Hold {
@@ -173,7 +177,7 @@ async fn schedule(worker: &Worker, again_after: Duration) -> anyhow::Result<()> 
 
 /// Refills until a signal. A step that runs on the BOINC host then is not cut off: the worker
 /// ends after it, and the next one goes on from there.
-async fn refill(worker: &Worker, shadow: bool) -> anyhow::Result<()> {
+async fn refill(worker: &Worker, shadow: bool, settle: bool) -> anyhow::Result<()> {
     let config = Config::read(&worker.config)?;
     let page = StatusPage::new(&config.server_status_url)?;
     let db = open(&worker.database)?;
@@ -186,6 +190,9 @@ async fn refill(worker: &Worker, shadow: bool) -> anyhow::Result<()> {
         stopping: &stopping,
     };
     let work = async {
+        if settle {
+            return refill::settle_plans(&db, &config, &page, &who, &live, true).await;
+        }
         while !stopping.get() {
             let step = refill::step_with(&db, &config, &page, &who, (!shadow).then_some(&live));
             let step = step.await;
@@ -195,7 +202,14 @@ async fn refill(worker: &Worker, shadow: bool) -> anyhow::Result<()> {
             match step {
                 // Another job may be waiting.
                 Ok(Step::Decided(_) | Step::PutBack | Step::Lost) => continue,
-                Ok(Step::Idle) => {}
+                Ok(Step::Idle) if shadow => {}
+                Ok(Step::Idle) => {
+                    let settled =
+                        refill::settle_plans(&db, &config, &page, &who, &live, false).await;
+                    if let Err(error) = settled {
+                        tracing::warn!(error = format!("{error:#}"), "trying again later");
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(
                         error = format!("{error:#}"),
@@ -376,8 +390,13 @@ async fn main() -> anyhow::Result<()> {
         let ttl = Duration::from_secs(*lease_secs);
         return hold(database, config, holder, ttl, seen_file).await;
     }
-    if let Command::Refill { worker, shadow } = &command {
-        return refill(worker, *shadow).await;
+    if let Command::Refill {
+        worker,
+        shadow,
+        settle,
+    } = &command
+    {
+        return refill(worker, *shadow, *settle).await;
     }
     let work = async {
         match &command {

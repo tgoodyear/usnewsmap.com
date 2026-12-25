@@ -13,6 +13,7 @@ use crate::host::{Commands, Runner};
 use crate::jobs::{self, Claimed, Kind};
 use crate::live;
 use crate::status::StatusPage;
+use crate::store;
 
 /// Long enough for one read of the status page and one write.
 const LEASE: Duration = Duration::from_secs(120);
@@ -144,7 +145,7 @@ pub async fn step_with<R: Runner>(
         };
         decided(db, &job).await?;
         let runner = (live.runner)(refill);
-        let done = live::Worker::new(db, page, &runner, &job, plan, who, live.stopping)
+        let done = live::Worker::new(db, page, &runner, Some(&job), plan, who, live.stopping)
             .run()
             .await?;
         // Nothing may be held, so nothing was done.
@@ -185,6 +186,48 @@ pub async fn step_with<R: Runner>(
         "refill"
     );
     Ok(Step::Decided(decision))
+}
+
+/// Settles what the last holds of the live plans left: submits whose end was not seen, charges
+/// against the ledger's room, and a claim step's pages. Such a plan may have no refill job for
+/// long. With `all`, every live plan has its turn at once, and one that is not settled is an error.
+pub async fn settle_plans<R: Runner>(
+    db: &Db,
+    config: &Config,
+    page: &StatusPage,
+    who: &str,
+    live: &Live<'_, R>,
+    all: bool,
+) -> anyhow::Result<()> {
+    let mut plans = 0;
+    let mut unsettled = Vec::new();
+    for plan in &config.plans {
+        let Some(refill) = plan.refill.as_ref().filter(|r| r.live) else {
+            continue;
+        };
+        plans += 1;
+        if !all && !store::owes(db, &plan.plan).await? {
+            continue;
+        }
+        let runner = (live.runner)(refill);
+        let done = live::Worker::new(db, page, &runner, None, plan, who, live.stopping)
+            .run()
+            .await;
+        match done {
+            Ok(done) if done.ended == live::SETTLED => {
+                tracing::info!(plan = plan.plan, "settled the earlier holds")
+            }
+            Ok(done) => unsettled.push(format!("{}: {}", plan.plan, done.ended)),
+            Err(error) => unsettled.push(format!("{}: {error:#}", plan.plan)),
+        }
+    }
+    anyhow::ensure!(!all || plans > 0, "no plan is live");
+    anyhow::ensure!(
+        unsettled.is_empty(),
+        "not settled: {}",
+        unsettled.join("; ")
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

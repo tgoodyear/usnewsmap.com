@@ -76,10 +76,21 @@ pub struct Controller {
     pub claim_queues: Vec<String>,
     pub lease_hours: i64,
     claim_languages: Option<Vec<String>>,
+    server_status_url: Option<String>,
 }
 
 fn ocr_app() -> String {
     "usnm_ocr".into()
+}
+
+/// Where the tick reads BOINC's own counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Nowhere: its limits go by the inventory alone.
+    Unread,
+    Url(String),
+    /// A copy of the status page on the controller's disk.
+    File,
 }
 
 /// The configuration and the flags together: what one refill goes by.
@@ -88,6 +99,7 @@ pub struct Settings {
     pub controller: Controller,
     /// What the tick's state says the configuration was when the plan began.
     pub digest: String,
+    pub status: Status,
     pub max_journals: i64,
     pub journal_high: i64,
     pub journal_low: i64,
@@ -369,6 +381,15 @@ impl Settings {
                 "the tick's flags have no --onprem-handoff {step}"
             );
         }
+        // In the tick's own order.
+        let status = if has("--server-status-file") {
+            Status::File
+        } else {
+            values("--server-status-url")
+                .pop()
+                .or_else(|| c.server_status_url.clone())
+                .map_or(Status::Unread, Status::Url)
+        };
         let max_journals = whole(&flags, "--max-journals")?.unwrap_or(DEFAULT_MAX_JOURNALS);
         ensure!(
             (1..=MAX_JOURNALS_CEILING).contains(&max_journals),
@@ -397,8 +418,7 @@ impl Settings {
         let other_app_budget = whole(&flags, "--other-app-budget")?;
         // Without any of these the tick counts every app's work against the plan's high mark.
         ensure!(
-            has("--server-status-url")
-                || has("--server-status-file")
+            status != Status::Unread
                 || [explicit_low, explicit_high, explicit_global, other_app_budget]
                     .iter()
                     .any(Option::is_some),
@@ -457,6 +477,7 @@ impl Settings {
         );
         Ok(Self {
             digest: digest(&value)?,
+            status,
             max_journals,
             journal_high,
             journal_low,
@@ -577,6 +598,31 @@ pub(crate) mod tests {
         assert_eq!((s.journal_high, s.journal_low), (108_000, 102_000));
         assert_eq!(s.languages.unwrap(), ["eng", "fra"]);
         assert!(s.drain);
+    }
+
+    #[test]
+    fn the_counts_come_from_where_the_tick_reads_them() {
+        let url = |url: &str| Status::Url(url.into());
+        for (configured, flags, expected) in [
+            (None, "", Status::Unread),
+            (Some("https://a"), "", url("https://a")),
+            (
+                Some("https://a"),
+                "--server-status-url https://b",
+                url("https://b"),
+            ),
+            (
+                None,
+                "--server-status-url https://b --server-status-file /c",
+                Status::File,
+            ),
+        ] {
+            let mut config = config();
+            if let Some(configured) = configured {
+                config["server_status_url"] = configured.into();
+            }
+            assert_eq!(settings(&config, flags).unwrap().status, expected);
+        }
     }
 
     #[test]

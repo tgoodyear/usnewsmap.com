@@ -920,6 +920,10 @@ class BuildInputs(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("image", self.select(path))
 
+    def test_the_tick_runs_the_tests_of_the_controller_that_follows_it(self):
+        self.assertIn("rust", self.select("boinc/scripts/batch_scheduler.py", event="pull_request"))
+        self.assertNotIn("rust", self.select("boinc/scripts/archive_history.py", event="pull_request"))
+
     def test_the_queue_job_runs_for_its_crates_and_schemas_only(self):
         for path in ["scripts/onprem/queue/setup.sql", "scripts/onprem/queue/ci-fixture.sh",
                      "scripts/onprem/quality/load.py", "crates/usnm-store/src/lib.rs",

@@ -10632,6 +10632,18 @@ class RefillWorkerTests(unittest.TestCase):
         plain = {"claims": {}}
         self.assertIs(batch.with_refill_worker(plain), plain)
 
+    def test_others_see_the_lease_of_a_message_claimed_again(self):
+        self.tick()
+        page = self.worker_job(1)
+        self.tick()
+        self.state["claims"][page].update(lease_until=5, lease_lost=True)
+        self.claim({**message(1), "claimed_at": "2026-12-25T00:00:00Z", "lease_until": "2026-12-27T00:00:00Z"})
+        claim = batch.with_refill_worker(self.state)["claims"][page]
+        self.assertEqual(claim["lease_until"], int(batch.rfc3339_seconds("2026-12-27T00:00:00Z")))
+        self.assertNotIn("lease_lost", claim)
+        self.assertTrue(claim["scan"])
+        self.assertTrue(self.state["claims"][page]["lease_lost"])
+
     def test_where_it_is_refused(self):
         with self.assertRaisesRegex(ValueError, "refill.worker"):
             batch.tick(self.config, self.state, self.fake, lambda: None, NOW, refill_worker=self.file)

@@ -251,6 +251,34 @@ pub async fn open_slices(db: &Db, plan: &str) -> anyhow::Result<Vec<Slice>> {
     .await
 }
 
+/// Whether the plan's last hold left something that only another reading settles, and it is time
+/// for one: ten minutes after a hold, or an hour after the start of one that recorded no end.
+pub async fn owes(db: &Db, plan: &str) -> anyhow::Result<bool> {
+    db.transaction(async |t| {
+        Ok(t.query_one(
+            "SELECT (EXISTS (
+                 SELECT FROM usnm_controller.refill_slices s
+                 JOIN usnm_controller.refill_holds h ON h.id = s.hold
+                 WHERE s.reconciled_at IS NULL AND h.plan=$1)
+               OR EXISTS (
+                 SELECT FROM usnm_controller.room_charges c
+                 JOIN usnm_controller.reservations r ON r.id = c.reservation
+                 WHERE c.state = 'open' AND r.plan=$1)
+               OR EXISTS (
+                 SELECT FROM usnm_controller.refill_plans
+                 WHERE plan=$1 AND claim_nonce IS NOT NULL))
+             AND NOT EXISTS (
+               SELECT FROM usnm_controller.refill_holds WHERE plan=$1
+               AND coalesce(ended_at + interval '10 minutes', started_at + interval '1 hour')
+                 > now())",
+            &[&plan],
+        )
+        .await?
+        .get(0))
+    })
+    .await
+}
+
 /// Removes the records of holds that ended over 90 days ago, as long as the report looks back.
 pub async fn prune(db: &Db) -> anyhow::Result<u64> {
     db.transaction(async |t| {
