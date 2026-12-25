@@ -207,6 +207,8 @@ The tick cannot see the ledger, and it is not changed. What keeps it and a worke
 
 If the worker is killed, the lock goes with its process, its charge stays, and the tick sees the journals it had written. A step it had already started on the BOINC host can still be running then, as when a tick is killed today.
 
+This leaves one gap: the lock is free while such a step still runs, so a tick can miss the journals it is about to write, and pass a cap by up to that one export. The ledger cannot close it, because the tick does not read the ledger. Before the first plan goes live, stage 4 has to: the step must end with the worker (or by a deadline that the next holder of the lock waits for), or the worker's restart must hold the lock until the step has ended.
+
 This works only while the ticks run with `--admission-lock`, on the same host as the worker. A worker's service must be able to write the lock file and its marker. The lock can go when no tick refills any plan.
 
 ### Modes
@@ -231,7 +233,7 @@ To take it out of use, run `restore --begin --apply`: every worker is refused fr
 
 ### Going live, and after a restore of the database
 
-The same steps do both. A ledger notices by itself when its database was restored from the write-ahead log, failed over or loaded from a dump, and then refuses every worker as if it were closed. It cannot notice when only the rows of its tables were put back, so always start with step 1 after any restore.
+The same steps do both. A ledger notices by itself when its database was restored from the write-ahead log, failed over or loaded from a dump, and then refuses every worker as if it were closed. Nothing in the database shows that its disk was put back from a snapshot. For that, `hold` notes how far the ledger has come in a file of its own (`--seen-file`), and closes a ledger that is behind it. That file must not be on the database's disk. It still misses what changed after the holder's last look, and it is not watching while the service is stopped, so always start with step 1 after any restore, before the workers start.
 
 1. `usnm-controller restore --database-file $L --begin --apply`. It closes the ledger, raises every generation above any that was ever given out, and prints `restore_no`.
 2. Let every step in flight end. Stop the ticks of the plans, or hold the admission lock, so that nothing new starts.
@@ -239,7 +241,7 @@ The same steps do both. A ledger notices by itself when its database was restore
 
    ```json
    {
-     "restore_no": 1798000000,
+     "restore_no": 1798000000000000,
      "pages": [{ "plan": "queue-1", "page": "sn00000000_1900-01-01_ed-1_seq-1" }],
      "charges": [{ "plan": "queue-1", "workunits": 3, "journals": 3, "hosts": { "7": 2 }, "note": "jobs a, b, c" }]
    }

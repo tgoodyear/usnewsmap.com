@@ -77,6 +77,10 @@ enum Command {
         /// Another holder may take a lease over when it was not renewed for this many seconds.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(30..=3600))]
         lease_secs: u64,
+        /// Where this holder notes how far the ledger has come. It must not be on the database's
+        /// disk: a ledger that is behind the note was put back, and the holder closes it.
+        #[arg(long, value_name = "FILE")]
+        seen_file: PathBuf,
     },
     /// Close the reservation ledger, or open it from what is true now. Without --apply it only
     /// says what it would do.
@@ -194,6 +198,7 @@ async fn hold(
     config: &Path,
     holder: &str,
     ttl: Duration,
+    seen: &Path,
 ) -> anyhow::Result<()> {
     let config = Config::read(config)?;
     let db = open(database)?;
@@ -211,6 +216,21 @@ async fn hold(
                 break;
             }
             _ = every.tick() => {}
+        }
+        match restore::close_if_behind(&db, seen).await {
+            Ok(false) => {}
+            Ok(true) => tracing::error!(
+                "the ledger went back in time, so the database was restored: closed it. Rebuild it \
+                 with `usnm-controller restore`"
+            ),
+            // Without the check no lease is renewed.
+            Err(error) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "cannot compare the ledger with the last look; trying again"
+                );
+                continue;
+            }
         }
         for plan in config.plans.iter().map(|p| p.plan.as_str()) {
             let look = async {
@@ -282,7 +302,7 @@ async fn restore(
     let db = open(database)?;
     let before = restore::state(&db).await?;
     if mode.is_some() {
-        restore::openable(&before.mode, before.restore_no, input.as_ref())?;
+        restore::openable(&before, input.as_ref())?;
     }
     let after = match (apply, mode) {
         (false, _) => None,
@@ -320,9 +340,11 @@ async fn main() -> anyhow::Result<()> {
         config,
         holder,
         lease_secs,
+        seen_file,
     } = &command
     {
-        return hold(database, config, holder, Duration::from_secs(*lease_secs)).await;
+        let ttl = Duration::from_secs(*lease_secs);
+        return hold(database, config, holder, ttl, seen_file).await;
     }
     let work = async {
         match &command {

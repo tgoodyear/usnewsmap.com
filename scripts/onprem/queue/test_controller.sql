@@ -47,6 +47,8 @@ BEGIN
 END $$;
 UPDATE usnm_controller.jobs SET state = 'done';
 INSERT INTO usnm_controller.jobs(kind, plan) VALUES ('refill', 'p');
+-- What tells the ledger from a restored copy (`ledger::CLUSTER`), read as the service.
+SELECT FROM pg_control_system(), pg_walfile_name(pg_current_wal_lsn());
 INSERT INTO usnm_controller.page_owners(page, plan, generation) VALUES ('a', 'p', 1);
 DO $$
 BEGIN

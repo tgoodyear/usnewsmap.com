@@ -5,12 +5,17 @@
 //! rows with it.
 
 use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
 
 use anyhow::{ensure, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 use crate::ledger::{charge, Amounts, Mode, Resource, CLUSTER};
+
+/// The table takes 18 digits.
+const MAX_HOST: i64 = 999_999_999_999_999_999;
 
 /// What is true once every step in flight has ended, from the journals, the bridge's records and
 /// the inventory.
@@ -63,6 +68,23 @@ impl Charge {
 impl Input {
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let input: Self = serde_json::from_str(text)?;
+        // As the tables check them, so that a dry run finds what --apply would refuse.
+        let plans = input.pages.iter().map(|p| &p.plan);
+        for plan in plans.chain(input.charges.iter().map(|c| &c.plan)) {
+            ensure!(
+                (1..=80).contains(&plan.len())
+                    && plan
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "{plan:?} is not a plan's name"
+            );
+        }
+        for PageOwner { plan, page } in &input.pages {
+            ensure!(
+                (1..=300).contains(&page.chars().count()) && !page.contains('\0'),
+                "{page:?} of plan {plan} is not a page: it needs 1 to 300 characters"
+            );
+        }
         let mut owners = BTreeMap::new();
         for PageOwner { plan, page } in &input.pages {
             let before = owners.insert(page, plan);
@@ -80,6 +102,20 @@ impl Input {
                 charge.note,
                 charge.plan
             );
+            ensure!(
+                !charge.note.contains('\0'),
+                "the note {:?} of plan {} has a NUL character",
+                charge.note,
+                charge.plan
+            );
+            for id in charge.hosts.keys() {
+                ensure!(
+                    (0..=MAX_HOST).contains(id),
+                    "the charge {:?} of plan {} names host {id}, which is no BOINC host id",
+                    charge.note,
+                    charge.plan
+                );
+            }
         }
         Ok(input)
     }
@@ -89,7 +125,8 @@ impl Input {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct State {
     pub mode: String,
-    /// The database is the one the ledger was opened in. If not, it counts as closed.
+    /// The database is the one the ledger was last closed or opened in. If not, it is a copy, and
+    /// counts as closed until it is closed anew.
     pub same_database: bool,
     pub restore_no: i64,
     pub leases_held: i64,
@@ -133,13 +170,18 @@ pub async fn state(db: &Db) -> anyhow::Result<State> {
 /// looked at until [`open`].
 pub async fn close(db: &Db) -> anyhow::Result<State> {
     db.transaction(async |t| {
-        // Waits for every open transaction of a worker or holder.
+        // Waits for every open transaction of a worker or holder. The number is the clock's
+        // microseconds, and a generation goes on from it one lease at a time: neither can meet a
+        // number that the lost part of a restored database gave out.
         let restore_no: i64 = t
             .query_one(
-                "UPDATE usnm_controller.ledger SET mode='closed', cluster=NULL, updated_at=now(),
-                   restore_no = greatest(restore_no + 1,
-                                         extract(epoch FROM clock_timestamp())::bigint)
-                 RETURNING restore_no",
+                &format!(
+                    "UPDATE usnm_controller.ledger
+                     SET mode='closed', cluster={CLUSTER}, updated_at=now(),
+                       restore_no = greatest(restore_no + 1,
+                         (extract(epoch FROM clock_timestamp()) * 1000000)::bigint)
+                     RETURNING restore_no"
+                ),
                 &[],
             )
             .await?
@@ -164,14 +206,9 @@ pub async fn open(db: &Db, mode: Mode, input: Option<&Input>) -> anyhow::Result<
         "the live mode, and only that, is opened from an input file"
     );
     db.transaction(async |t| {
-        let row = t
-            .query_one(
-                "SELECT mode, restore_no FROM usnm_controller.ledger FOR UPDATE",
-                &[],
-            )
+        t.query_one("SELECT FROM usnm_controller.ledger FOR UPDATE", &[])
             .await?;
-        let restore_no: i64 = row.get(1);
-        openable(row.get(0), restore_no, input)?;
+        openable(&read(t).await?, input)?;
         let event_no: i64 = t
             .query_one(
                 "UPDATE usnm_controller.room_lock SET event_no = event_no + 1 RETURNING event_no",
@@ -221,10 +258,18 @@ pub async fn open(db: &Db, mode: Mode, input: Option<&Input>) -> anyhow::Result<
 }
 
 /// Whether [`open`] would go on, for its dry run too.
-pub fn openable(mode: &str, restore_no: i64, input: Option<&Input>) -> anyhow::Result<()> {
+pub fn openable(state: &State, input: Option<&Input>) -> anyhow::Result<()> {
+    let State {
+        mode, restore_no, ..
+    } = state;
+    let restore_no = *restore_no;
     ensure!(
         mode == "closed" && restore_no > 0,
         "the ledger was not closed with --begin first (mode {mode}, restore number {restore_no})"
+    );
+    ensure!(
+        state.same_database,
+        "the ledger was closed in another copy of this database: run --begin here first"
     );
     if let Some(input) = input {
         ensure!(
@@ -234,4 +279,51 @@ pub fn openable(mode: &str, restore_no: i64, input: Option<&Input>) -> anyhow::R
         );
     }
     Ok(())
+}
+
+/// How far the ledger had come when a holder last looked, kept in a file outside the database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+struct Seen {
+    restore_no: i64,
+    event_no: i64,
+}
+
+/// Closes the ledger when it is behind what `file` says it once was: then the database's disk was
+/// put back, which nothing inside the database shows. Otherwise moves the file on. True when it
+/// closed the ledger.
+pub async fn close_if_behind(db: &Db, file: &Path) -> anyhow::Result<bool> {
+    let name = || format!("the holder's file {}", file.display());
+    let seen: Option<Seen> = match std::fs::read_to_string(file) {
+        Ok(text) => Some(serde_json::from_str(&text).with_context(name)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(name),
+    };
+    let row = db
+        .transaction(async |t| {
+            Ok(t.query_one(
+                "SELECT restore_no, event_no FROM usnm_controller.ledger, usnm_controller.room_lock",
+                &[],
+            )
+            .await?)
+        })
+        .await?;
+    let now = Seen {
+        restore_no: row.get(0),
+        event_no: row.get(1),
+    };
+    if seen.is_some_and(|seen| now < seen) {
+        close(db).await?;
+        return Ok(true);
+    }
+    if seen != Some(now) {
+        let new = file.with_extension("new");
+        let write = || {
+            let mut out = std::fs::File::create(&new)?;
+            out.write_all(&serde_json::to_vec(&now)?)?;
+            out.sync_all()?;
+            std::fs::rename(&new, file)
+        };
+        write().with_context(name)?;
+    }
+    Ok(false)
 }

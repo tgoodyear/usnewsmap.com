@@ -7,7 +7,8 @@ ConditionPathExists=/etc/usnm/controller-service/location
 [Service]
 # It holds leases only while the reservation ledger is open (usnm-controller restore). Restarting
 # it stops no worker: it goes on with the leases it had.
-ExecStart=/usr/local/bin/usnm-controller hold --database-file /etc/usnm/controller-service/location --config /etc/usnm/boinc-controller.json
+ExecStart=/usr/local/bin/usnm-controller hold --database-file /etc/usnm/controller-service/location --config /etc/usnm/boinc-controller.json --seen-file /var/lib/usnm-controller-hold/seen.json
+StateDirectory=usnm-controller-hold
 Restart=on-failure
 RestartSec=15
 Nice=10

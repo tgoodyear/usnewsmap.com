@@ -39,6 +39,8 @@ fn hold(dir: &Path) -> Child {
     command("hold", dir)
         .arg("--config")
         .arg(dir.join("config.json"))
+        .arg("--seen-file")
+        .arg(dir.join("seen"))
         .stderr(Stdio::null())
         .spawn()
         .unwrap()
@@ -141,5 +143,25 @@ async fn pg_controller_a_killed_holder_is_replaced_and_a_stopped_one_releases() 
     assert!(holder.wait().unwrap().success());
     assert_eq!(join(&db, PLAN, "w", TTL).await.unwrap(), None);
     assert_eq!(other().await.unwrap(), Taken::Held(last.generation + 1));
+
+    // The database's disk was put back: the ledger is behind the holder's note, and is closed.
+    let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
+    let mut seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!(seen["restore_no"], restore_no);
+    seen["event_no"] = (seen["event_no"].as_i64().unwrap() + 1).into();
+    std::fs::write(dir.join("seen"), seen.to_string()).unwrap();
+    let mut holder = hold(&dir);
+    let mut state = serde_json::Value::Null;
+    for _ in 0..400 {
+        state = restore(&dir, &["--begin"]).unwrap()["before"].take();
+        if state["mode"] == "closed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert_eq!(state["mode"], "closed");
+    assert!(state["restore_no"].as_i64().unwrap() > restore_no);
     std::fs::remove_dir_all(&dir).unwrap();
 }

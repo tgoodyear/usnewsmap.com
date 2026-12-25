@@ -531,6 +531,12 @@ async fn pg_controller_a_restore_stops_every_worker_until_the_rows_are_rebuilt()
     assert!(restore::open(&db, Mode::Live, None).await.is_err());
     refused("still closed").await;
     let input = Input::parse(&text(closed.restore_no)).unwrap();
+    // A backup from while the ledger was closed: it needs a restore number of its own.
+    let copy = "UPDATE usnm_controller.ledger SET cluster = 'x' || cluster";
+    sql(&db, copy).await;
+    assert!(restore::open(&db, Mode::Live, Some(&input)).await.is_err());
+    let undo = "UPDATE usnm_controller.ledger SET cluster = substr(cluster, 2)";
+    sql(&db, undo).await;
     let live = restore::open(&db, Mode::Live, Some(&input)).await.unwrap();
     assert_eq!((live.mode.as_str(), live.same_database), ("live", true));
     assert_eq!((live.open_charges, live.pages), (2, 1));
@@ -557,6 +563,16 @@ fn a_restore_input_says_each_page_once_and_nothing_unknown() {
         (r#""journals":2"#, r#""journals":-2"#),
         (r#""journals""#, r#""jobs""#),
         (r#""restore_no":1,"#, ""),
+        // What the tables would refuse.
+        (r#""plan":"a","journals""#, r#""plan":"a b","journals""#),
+        (r#""plan":"a","page""#, r#""plan":"","page""#),
+        (r#""page":"p""#, r#""page":"""#),
+        (r#""page":"p""#, &format!(r#""page":"{}""#, "p".repeat(301))),
+        (r#""journals""#, r#""hosts":{"-1":1},"journals""#),
+        (
+            r#""journals""#,
+            r#""hosts":{"1000000000000000000":1},"journals""#,
+        ),
     ] {
         assert!(Input::parse(&good.replace(from, to)).is_err(), "{to}");
     }

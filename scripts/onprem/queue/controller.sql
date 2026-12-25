@@ -1,6 +1,7 @@
 -- The BOINC controller's job table and reservation ledger
 -- (docs/boinc/server/controller-workers-design.md, stages 2 and 3), in the queue database beside
--- pgmq, so that a later stage can claim pages and reserve room in one transaction. Run as the database's owner; safe to run again.
+-- pgmq, so that a later stage can claim pages and reserve room in one transaction. Run as the database's
+-- owner; safe to run again.
 --
 -- Role: controller_service, the Rust scheduler and its workers (crates/usnm-controller). It logs
 -- in only with a client certificate whose CN is the role.
@@ -77,7 +78,7 @@ CREATE TABLE IF NOT EXISTS usnm_controller.ledger (
   one_row boolean PRIMARY KEY DEFAULT true CHECK (one_row),
   -- shadow: reservations are recorded and hold no room. live: they do.
   mode       text NOT NULL DEFAULT 'closed' CHECK (mode IN ('closed', 'shadow', 'live')),
-  -- Raised when the ledger is closed for a restore, never below the clock (seconds since 1970).
+  -- Raised when the ledger is closed for a restore, never below the clock (microseconds since 1970).
   -- Lease generations go on from it, so none that a lost copy of this database gave out is given
   -- out again.
   restore_no bigint NOT NULL DEFAULT 0,
