@@ -228,6 +228,12 @@ class PhaseTest(unittest.TestCase):
         (self.share / "quality/camp/pages").rmdir()
         self.assertEqual(self.stage_chunk([1], quality="units"), ("2", ["sn1_1900-01-01_ed-1_seq-1"]))
 
+    def test_a_page_only_under_units_is_staged_beside_pages(self):
+        old = self.share / "quality/camp/units/sn1_1900-01-01_ed-1_seq-9"
+        old.mkdir(parents=True)
+        (old / "quality.json").write_text(json.dumps({"doc_id": old.name, "language": "rus"}))
+        self.assertEqual(self.stage_chunk([1, 9]), ("2", ["sn1_1900-01-01_ed-1_seq-1", old.name]))
+
     def test_a_run_with_no_page_of_its_own_stages_none(self):
         self.assertEqual(self.stage_chunk([9]), ("0", None))
 

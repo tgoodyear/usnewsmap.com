@@ -527,20 +527,10 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
     } else {
         crate::quality::units(&opts.quality_root)
     };
-    let mut pages: Vec<PathBuf> = std::fs::read_dir(&src)
-        .with_context(|| format!("reading {}", src.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.join(crate::quality::JOB_FILE).exists())
-        .collect();
-    pages.sort();
-    if let Some(members) = members {
-        let docs = crate::selection::members(members)?;
-        ensure!(
-            docs.len() <= opts.max_pages,
-            "membership exceeds --max-pages"
-        );
-        pages = docs
+    // Named members are looked up one by one: listing a large campaign's pages takes long on a
+    // shared filesystem, and the caller may hold a lock meanwhile. So may a run that stages none.
+    let pages: Vec<PathBuf> = if let Some(members) = members {
+        crate::selection::members(members)?
             .into_iter()
             .map(|doc| {
                 let mut page = src.join(&doc);
@@ -553,8 +543,19 @@ pub async fn run_selected(opts: &Options, members: Option<&Path>) -> anyhow::Res
                 );
                 Ok(page)
             })
-            .collect::<anyhow::Result<_>>()?;
-    }
+            .collect::<anyhow::Result<_>>()?
+    } else if opts.max_pages == 0 {
+        Vec::new()
+    } else {
+        let mut pages: Vec<PathBuf> = std::fs::read_dir(&src)
+            .with_context(|| format!("reading {}", src.display()))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.join(crate::quality::JOB_FILE).exists())
+            .collect();
+        pages.sort();
+        pages
+    };
     let mut summary = Summary::default();
     for page in pages {
         if summary.staged + summary.no_crops + summary.too_large >= opts.max_pages {
@@ -859,19 +860,17 @@ fn pack_bundles(
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(page_dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.path())
+        // A page's directory is named after it, so a bundled page needs no file checks or read.
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|doc| !bundled_docs.contains(doc) || retry.contains(doc))
+        })
         .filter(|p| p.join(JOB_FILE).exists() && !p.join(TOO_LARGE).exists())
         .collect();
     candidates.sort();
     let mut unbundled: Vec<(String, PathBuf, Job)> = Vec::new();
     for p in candidates {
-        // A page's directory is named after it, so a bundled page's job needs no read.
-        let bundled = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|doc| bundled_docs.contains(doc) && !retry.contains(doc));
-        if bundled {
-            continue;
-        }
         let pj: Job = serde_json::from_slice(&read(&p.join(JOB_FILE), MAX_JOB_JSON)?)
             .with_context(|| format!("reading {}/qwen.json", p.display()))?;
         if !bundled_docs.contains(&pj.doc_id) || retry.contains(&pj.doc_id) {
@@ -2228,11 +2227,10 @@ pub(crate) mod tests {
             &serde_json::to_vec(&[selected, unrelated]).unwrap(),
         )
         .unwrap();
-        assert!(run_selected(&opts, Some(&members))
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds"));
+        // --max-pages bounds the new pages, not the list: a staged one takes none of it.
+        let s = run_selected(&opts, Some(&members)).await.unwrap();
+        assert_eq!((s.staged, s.already), (1, 1));
+        assert!(units(&opts.root).join(unrelated).exists());
     }
 
     #[tokio::test]

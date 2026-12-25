@@ -1284,14 +1284,15 @@ def chunk_jobs(a, quality):
         return []
     if getattr(a, "sample", None) is None:
         return [*quality.glob("pages/*/quality.json"), *quality.glob("units/*/quality.json")]
-    # qwen stage reads units/ only when the campaign has no pages/.
-    source = quality / ("pages" if (quality / "pages").is_dir() else "units")
     paths = []
     for doc in dict.fromkeys(json.loads(line)["doc_id"] for line in a.sample.read_text().splitlines()):
         if not re.fullmatch(r"[a-z0-9]+_\d{4}-\d{2}-\d{2}_ed-\d+_seq-\d+", doc):
             raise RuntimeError("Invalid source document identity")
-        if (source / doc / "quality.json").exists():
-            paths.append(source / doc / "quality.json")
+        # As in qwen stage --members: a page not under pages/ may be an older one under units/.
+        path = next((p for p in (quality / layout / doc / "quality.json" for layout in ("pages", "units"))
+                     if p.exists()), None)
+        if path is not None:
+            paths.append(path)
     return paths
 
 
