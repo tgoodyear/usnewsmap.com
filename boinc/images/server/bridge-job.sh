@@ -265,9 +265,15 @@ PULL_PARALLEL=${USNM_PULL_PARALLEL:-4}
 # its bridge.env (1 to 16).
 SUBMIT_PARALLEL=${USNM_SUBMIT_PARALLEL:-1}
 [[ $SUBMIT_PARALLEL =~ ^([1-9]|1[0-6])$ ]] || fail "USNM_SUBMIT_PARALLEL is a count from 1 to 16"
+# Whether a pulled job refers to its staged scan instead of copying it (usnm-boinc handoff pull
+# --share-scans, #2653, docs/boinc/server/batch-scheduler.md). Off unless the host's bridge.env
+# sets USNM_SHARE_SCANS=1. Submit needs no setting: it follows what the pull left.
+SHARE_SCANS=${USNM_SHARE_SCANS:-0}
+[[ $SHARE_SCANS =~ ^[01]$ ]] || fail "USNM_SHARE_SCANS is 0 or 1"
 scan_args=()
 if [ -d /project/handoff-scans/keep ]; then
   scan_args=(--scans /project/handoff-scans)
+  [ "$SHARE_SCANS" = 0 ] || scan_args+=(--share-scans)
 fi
 if [ "$step" = submit-remote ] && { [ -n "${JOB_IDS:-}" ] || [ -n "${JOB_UNITS:-}" ] || [ -n "${NATIVE_UNITS:-}" ]; }; then
   fetch_secrets

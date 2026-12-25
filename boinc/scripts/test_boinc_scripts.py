@@ -3498,6 +3498,32 @@ INSERT INTO result VALUES (1, 7, 3, 41, 100, UNHEX('{older.hex()}'), 3),
                 else:
                     self.assertIn("USNM_SUBMIT_PARALLEL is a count from 1 to 16", r.stderr)
                     self.assertEqual(calls, [])
+        # Sharing the staged scans (#2653) is off unless the host's bridge.env turns it on, and is
+        # asked for only where scans are staged.
+        with open(bridge) as f:
+            text = f.read()
+        staged = os.path.join(self.tmp, "handoff-scans")
+        os.makedirs(os.path.join(staged, "keep"))
+        self.assertIn("/project/handoff-scans", text)
+        for share, scans, args in ((None, True, f"--scans {staged}"), ("0", True, f"--scans {staged}"),
+                                   ("1", True, f"--scans {staged} --share-scans"), ("1", False, ""), ("yes", True, None)):
+            with self.subTest(share=share, scans=scans):
+                with open(bridge, "w") as f:
+                    f.write(text.replace("/project/handoff-scans", staged) if scans else text)
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                setting = {} if share is None else {"USNM_SHARE_SCANS": share}
+                r = subprocess.run([bridge], cwd=ROOT, env={**env, **units, **setting}, capture_output=True, text=True)
+                pulls = [c for c in self.calls() if c.startswith("handoff pull ")]
+                if args is None:
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("USNM_SHARE_SCANS is 0 or 1", r.stderr)
+                    self.assertEqual(pulls, [])
+                else:
+                    self.assertEqual(len(pulls), 1, r.stderr)
+                    self.assertTrue(pulls[0].strip().endswith(f"--job {j4} {args}".strip()), pulls[0])
+        with open(bridge, "w") as f:
+            f.write(text)
         # A step whose pages are all past reserved submits nothing and succeeds.
         if os.path.exists(self.log):
             os.remove(self.log)

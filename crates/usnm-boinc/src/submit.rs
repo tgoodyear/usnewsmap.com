@@ -557,12 +557,7 @@ async fn submit_unit(
         usnm_ocr_contract::boinc::MAX_REQUEST,
     )?)?;
     ensure!(job == record.job, "staged request changed");
-    let scan = read(&input.join("page"), usnm_ocr_contract::boinc::MAX_SCAN)?;
-    ensure!(
-        scan.len() as u64 == job.scan.bytes
-            && usnm_ocr_contract::boinc::sha256(&scan) == job.scan.sha256,
-        "staged scan changed"
-    );
+    let scan = crate::scan_share::open(&input, &job)?;
     let submission = |lease: Option<usnm_ocr_local::boinc::SubmissionLease>| async move {
         // A native retry's signed build is the one `native_version` found in the project; the
         // container's signed Dockerfile check doesn't apply to it.
@@ -586,7 +581,7 @@ async fn submit_unit(
             );
         }
         let remote = if let Some(download) = download {
-            Some(download.prepare(&scan, &job.scan.sha256).await?)
+            Some(download.prepare(&scan.bytes, &job.scan.sha256).await?)
         } else {
             None
         };
@@ -618,7 +613,11 @@ async fn submit_unit(
                 } else {
                     project.join(path)
                 };
-                atomic_download(&path, &read(&dir(root, id)?.join(logical), limit)?)?;
+                if logical == "page" {
+                    scan.publish(&path)?;
+                } else {
+                    atomic_download(&path, &read(&dir(root, id)?.join(logical), limit)?)?;
+                }
             }
             let (delay_bound, priority) = schedule(job.message.reason);
             let mut command = Command::new(project.join("bin/create_work"));

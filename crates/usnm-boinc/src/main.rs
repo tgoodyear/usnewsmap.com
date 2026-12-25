@@ -174,6 +174,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::DocsMigrate(args) => migrate::docs_migrate(args).await,
         Commands::QueueMove(args) => migrate::queue_move(args).await,
     };
+    usnm_boinc::scan_share::report();
     if let Err(error) = &result {
         if error.downcast_ref::<qwen::retain::CaptureError>().is_some() {
             eprintln!("{error:#}");

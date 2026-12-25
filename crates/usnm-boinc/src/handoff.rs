@@ -15,7 +15,7 @@
 //! Page bytes reach the BOINC server only from this container, never from LoC or the
 //! scan cache. `pull` checks them against the request's size and sha256, and `submit`
 //! checks again before it stages them as a BOINC download.
-use crate::{dir, load, read, Lock, Stage};
+use crate::{dir, load, read, scan_share::Scans, Lock, Stage};
 use anyhow::{ensure, Context};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -172,19 +172,14 @@ pub enum Pulled {
 /// hand-off root `root`. A job the server already has must be the same job; one past
 /// reservation is left as it is, so a repeated run submits nothing.
 pub async fn pull(store: &dyn ObjectStore, root: &Path, id: &str) -> anyhow::Result<Pulled> {
-    pull_with(store, root, id, None).await
+    pull_with(store, root, id, Scans::default()).await
 }
 
 /// The staged copy of a job's scan in `scans` (`keep/<batch>/<lccn>/<date>/<ed>/<seq>.<ext>`,
 /// as the controller's push puts it on the BOINC host, #1116), if one is there and is the page
 /// the job was exported with (size and sha256).
 fn staged_page(scans: &Path, job: &boinc::Job) -> anyhow::Result<Option<Vec<u8>>> {
-    let key = job.message.key()?;
-    for ext in ["jp2", "jpg"] {
-        let path = scans.join(format!(
-            "keep/{}/{}/{}/{}/{}.{ext}",
-            job.message.batch, key.lccn, key.date, key.edition, key.seq
-        ));
+    for path in crate::scan_share::staged_paths(scans, job)? {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
@@ -201,16 +196,18 @@ fn staged_page(scans: &Path, job: &boinc::Job) -> anyhow::Result<Option<Vec<u8>>
 
 /// [`pull`], taking the page from `scans` (the scans the controller pushed to the BOINC host)
 /// when it holds the job's page, and only otherwise from the container: an export on the
-/// BOINC host leaves the page out of the container, so it never travels through Azure.
+/// BOINC host leaves the page out of the container, so it never travels through Azure. With
+/// `scans.share` the job refers to the staged scan instead of copying it, where it can
+/// ([`crate::scan_share`]).
 pub async fn pull_with(
     store: &dyn ObjectStore,
     root: &Path,
     id: &str,
-    scans: Option<&Path>,
+    scans: impl Into<Scans>,
 ) -> anyhow::Result<Pulled> {
     dir(root, id)?;
     let _lock = Lock::take(root)?;
-    pull_locked(store, root, id, scans).await
+    pull_locked(store, root, id, &scans.into()).await
 }
 
 /// The most jobs [`pull_many`] copies at once.
@@ -226,7 +223,7 @@ pub async fn pull_many(
     store: Arc<dyn ObjectStore>,
     root: &Path,
     ids: &[String],
-    scans: Option<&Path>,
+    scans: impl Into<Scans>,
     parallel: usize,
 ) -> anyhow::Result<Vec<Pulled>> {
     ensure!(
@@ -238,15 +235,16 @@ pub async fn pull_many(
         dir(root, id)?;
         ensure!(seen.insert(id), "job {id} is listed twice");
     }
+    let scans = scans.into();
     let _lock = Lock::take(root)?;
     let gate = Arc::new(tokio::sync::Semaphore::new(parallel));
     let mut tasks = tokio::task::JoinSet::new();
     for (at, id) in ids.iter().enumerate() {
         let (store, gate, id) = (store.clone(), gate.clone(), id.clone());
-        let (root, scans) = (root.to_path_buf(), scans.map(Path::to_path_buf));
+        let (root, scans) = (root.to_path_buf(), scans.clone());
         tasks.spawn(async move {
             let _permit = gate.acquire_owned().await;
-            let pulled = pull_locked(store.as_ref(), &root, &id, scans.as_deref()).await;
+            let pulled = pull_locked(store.as_ref(), &root, &id, &scans).await;
             (at, pulled)
         });
     }
@@ -265,12 +263,56 @@ pub async fn pull_many(
         .collect()
 }
 
+/// The page of a job that keeps its own copy: the staged scan, else the copy the server already
+/// holds for this job (a retry after the staged scan was pruned), else the kept scan if the job
+/// was sharing it, else the container's.
+async fn job_page(
+    store: &dyn ObjectStore,
+    src: &str,
+    target: &Path,
+    job: &boinc::Job,
+    scans: &Scans,
+) -> anyhow::Result<Vec<u8>> {
+    let is_page = |bytes: &[u8]| {
+        bytes.len() as u64 == job.scan.bytes && boinc::sha256(bytes) == job.scan.sha256
+    };
+    let mut page = match &scans.staged {
+        Some(dir) => staged_page(dir, job)?,
+        None => None,
+    };
+    if page.is_none() && target.join("page").is_file() {
+        page = Some(read(&target.join("page"), boinc::MAX_SCAN)?).filter(|b| is_page(b));
+    }
+    if page.is_none() {
+        page = crate::scan_share::kept_page(target, job, scans)?;
+    }
+    let page = match page {
+        Some(bytes) => bytes,
+        None => {
+            let bytes = store
+                .get(&format!("{src}/page"))
+                .await?
+                .with_context(|| format!("{src}/page is not in the hand-off container"))?;
+            ensure!(
+                bytes.len() <= boinc::MAX_SCAN,
+                "{src}/page is over its size limit"
+            );
+            bytes
+        }
+    };
+    ensure!(
+        is_page(&page),
+        "the container's page is not the one exported (size or sha256 differ)"
+    );
+    Ok(page)
+}
+
 /// One job's copy, for a caller that holds the root's lock.
 async fn pull_locked(
     store: &dyn ObjectStore,
     root: &Path,
     id: &str,
-    scans: Option<&Path>,
+    scans: &Scans,
 ) -> anyhow::Result<Pulled> {
     let target = dir(root, id)?;
     let src = join(DISPATCH, &format!("jobs/{id}"));
@@ -312,36 +354,6 @@ async fn pull_locked(
             return Ok(Pulled::Already(old.stage));
         }
     }
-    let is_page = |bytes: &[u8]| {
-        bytes.len() as u64 == request.scan.bytes && boinc::sha256(bytes) == request.scan.sha256
-    };
-    // The page: the staged scan, else the copy the server already holds for this job (a
-    // retry after the staged scan was pruned), else the container's.
-    let mut page = match scans {
-        Some(dir) => staged_page(dir, &request)?,
-        None => None,
-    };
-    if page.is_none() && target.join("page").is_file() {
-        page = Some(read(&target.join("page"), boinc::MAX_SCAN)?).filter(|b| is_page(b));
-    }
-    let page = match page {
-        Some(bytes) => bytes,
-        None => {
-            let bytes = store
-                .get(&format!("{src}/page"))
-                .await?
-                .with_context(|| format!("{src}/page is not in the hand-off container"))?;
-            ensure!(
-                bytes.len() <= boinc::MAX_SCAN,
-                "{src}/page is over its size limit"
-            );
-            bytes
-        }
-    };
-    ensure!(
-        is_page(&page),
-        "the container's page is not the one exported (size or sha256 differ)"
-    );
     // Only a reservation that export completed can be submitted: a prepared entry's ledger
     // reservation may have been refused.
     ensure!(
@@ -359,7 +371,10 @@ async fn pull_locked(
         record.left_bundle = old.left_bundle;
         record.error = old.error;
     }
-    crate::atomic(&target.join("page"), &page)?;
+    if !crate::scan_share::refer(&target, &request, scans)? {
+        let page = job_page(store, &src, &target, &request, scans).await?;
+        crate::atomic(&target.join("page"), &page)?;
+    }
     crate::atomic(&target.join("request.json"), &got[1].1)?;
     crate::save(root, &record)?;
     Ok(Pulled::Reserved)

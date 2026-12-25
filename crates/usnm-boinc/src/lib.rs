@@ -56,6 +56,7 @@ pub mod quality;
 pub mod qwen;
 pub mod reject;
 pub mod retry;
+pub mod scan_share;
 pub mod scans;
 mod selection;
 pub mod submit;

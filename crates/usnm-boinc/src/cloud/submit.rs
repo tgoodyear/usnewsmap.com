@@ -596,13 +596,9 @@ fn inputs(root: &Path, record: &Record, cap: usize) -> anyhow::Result<Vec<Upload
     let request = read(&input.join("request.json"), boinc::MAX_REQUEST)?;
     let job: boinc::Job = serde_json::from_slice(&request)?;
     ensure!(job == record.job, "staged request changed");
-    let page = read(&input.join("page"), boinc::MAX_SCAN)?;
-    ensure!(
-        page.len() as u64 == job.scan.bytes && boinc::sha256(&page) == job.scan.sha256,
-        "staged scan changed"
-    );
+    let page = crate::scan_share::open(&input, &job)?;
     Ok(vec![
-        Upload::of(format!("{id}_page"), page, &input.join("page"), cap),
+        Upload::of(format!("{id}_page"), page.bytes, &page.path, cap),
         Upload::of(
             format!("{id}_request_json"),
             request,

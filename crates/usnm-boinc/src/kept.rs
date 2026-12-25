@@ -101,6 +101,22 @@ pub fn kept_scan(job: &boinc::Job, roots: &[PathBuf]) -> anyhow::Result<Vec<u8>>
     )
 }
 
+/// Whether the kept store has a file of the scan's size under the job's name. Nothing is read:
+/// [`kept_scan`] checks the bytes when they are needed.
+pub(crate) fn holds(job: &boinc::Job, roots: &[PathBuf]) -> bool {
+    let Ok(relative) = relative(job) else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        SETS.iter().any(|set| {
+            EXTENSIONS.iter().any(|extension| {
+                std::fs::metadata(root.join(set).join(&relative).with_extension(extension))
+                    .is_ok_and(|m| m.is_file() && m.len() == job.scan.bytes)
+            })
+        })
+    })
+}
+
 /// `<batch>/<lccn>/<date>/<ed>/<seq>` for the job's page, from its queue message. Each part is
 /// checked: none can name a parent directory.
 fn relative(job: &boinc::Job) -> anyhow::Result<PathBuf> {

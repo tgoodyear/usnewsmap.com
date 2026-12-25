@@ -435,6 +435,7 @@ pub(super) async fn submit_bundle_locked(
     let mut records = Vec::with_capacity(ids.len());
     let mut jobs: Vec<Job> = Vec::with_capacity(ids.len());
     let mut scans = Vec::new();
+    let mut all_shared = true;
     for id in ids {
         let record = load(root, id)?;
         ensure!(
@@ -451,19 +452,22 @@ pub(super) async fn submit_bundle_locked(
         let job: Job =
             serde_json::from_slice(&read(&input.join("request.json"), boinc::MAX_REQUEST)?)?;
         ensure!(job == record.job, "staged request changed");
-        let scan = read(&input.join("page"), boinc::MAX_SCAN)?;
-        ensure!(
-            scan.len() as u64 == job.scan.bytes && boinc::sha256(&scan) == job.scan.sha256,
-            "staged scan changed"
-        );
-        scans.extend(scan);
+        let scan = crate::scan_share::open(&input, &job)?;
+        if scan.shared() {
+            crate::scan_share::note("submit: read into a bundle".into(), job.scan.bytes);
+        }
+        all_shared &= scan.shared();
+        scans.extend(scan.bytes);
         jobs.push(job);
         records.push(record);
     }
     let bundle = Bundle::new(jobs)?;
     let bundle_json = serde_json::to_vec_pretty(&bundle)?;
     let held = bundle_dir(root, &bundle.id)?;
-    atomic(&held.join(PAGES_FILE), &scans)?;
+    // No step reads the held scans back; pages that share theirs are not copied for it (#2653).
+    if !all_shared {
+        atomic(&held.join(PAGES_FILE), &scans)?;
+    }
     atomic(&held.join(JOB_FILE), &bundle_json)?;
     for record in &mut records {
         record.stage = Stage::Submitting;
@@ -683,6 +687,109 @@ pub(crate) mod tests {
         // A second call submits nothing: the pages are past reserved.
         assert!(submit(&s.root, &s.project, &ids, Some(106)).await.is_err());
         assert_eq!(s.calls().len(), 1);
+    }
+
+    /// Makes page `n`'s job share its scan, as a sharing pull leaves it (#2653).
+    #[cfg(target_os = "linux")]
+    fn share(s: &Server, id: &str, n: u8) {
+        let base = s.root.parent().unwrap();
+        let scans = crate::scan_share::Scans {
+            staged: Some(base.join("staged")),
+            kept: vec![base.join("kept")],
+            share: true,
+        };
+        let job = load(&s.root, id).unwrap().job;
+        for tree in ["staged", "kept"] {
+            let paths = crate::scan_share::staged_paths(&base.join(tree), &job).unwrap();
+            atomic(&paths[0], &scan(n)).unwrap();
+        }
+        let d = dir(&s.root, id).unwrap();
+        std::fs::remove_file(d.join("page")).unwrap();
+        assert!(crate::scan_share::refer(&d, &job, &scans).unwrap());
+    }
+
+    /// What volunteers and BOINC see of a submission: each download file's name, mode, size,
+    /// SHA-256 and MD5, and the `create_work` calls.
+    #[cfg(target_os = "linux")]
+    fn published(s: &Server) -> (Vec<String>, Vec<String>) {
+        use md5::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let mut files: Vec<_> = std::fs::read_dir(s.project.join("download"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let meta = std::fs::symlink_metadata(&path).unwrap();
+                assert!(meta.is_file());
+                let bytes = std::fs::read(&path).unwrap();
+                format!(
+                    "{} {:o} {} {} {:?}",
+                    path.file_name().unwrap().to_str().unwrap(),
+                    meta.permissions().mode(),
+                    bytes.len(),
+                    boinc::sha256(&bytes),
+                    md5::Md5::digest(&bytes)
+                )
+            })
+            .collect();
+        files.sort();
+        (files, s.calls())
+    }
+
+    /// #2653: a released worker can't tell a unit whose pages were shared from one whose pages
+    /// were copied, alone or bundled.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sharing_the_scans_changes_nothing_a_worker_sees() {
+        // All copied, all shared, and one of each.
+        let mut seen = Vec::new();
+        for shared in [vec![], vec![0, 1, 2], vec![1]] {
+            let (s, ids) = Server::new(&[1, 2, 3]);
+            for i in &shared {
+                share(&s, &ids[*i], *i as u8 + 1);
+            }
+            let out = submit(&s.root, &s.project, &ids, Some(106)).await.unwrap();
+            for i in &shared {
+                assert!(!dir(&s.root, &ids[*i]).unwrap().join("page").exists());
+            }
+            // The server's own copy of the bundle's scans goes only when no page was copied.
+            let held = bundle_dir(&s.root, &out.bundles[0]).unwrap();
+            assert_eq!(held.join(PAGES_FILE).exists(), shared.len() < 3);
+            assert!(held.join(JOB_FILE).exists());
+            seen.push(published(&s));
+        }
+        assert_eq!(seen[0].0.len(), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(seen[0], seen[2]);
+
+        let mut seen = Vec::new();
+        for shared in [false, true] {
+            let (s, ids) = Server::new(&[1]);
+            if shared {
+                share(&s, &ids[0], 1);
+            }
+            crate::submit::submit(&s.root, &s.project, &ids[0])
+                .await
+                .unwrap();
+            assert_eq!(load(&s.root, &ids[0]).unwrap().stage, Stage::Submitted);
+            seen.push(published(&s));
+        }
+        assert_eq!(seen[0].0.len(), 2);
+        assert_eq!(seen[0].1.len(), 1);
+        assert_eq!(seen[0], seen[1]);
+    }
+
+    /// A shared scan with no copy left stops the page before BOINC hears of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lost_shared_scan_leaves_its_page_reserved() {
+        let (s, ids) = Server::new(&[1, 2]);
+        share(&s, &ids[0], 1);
+        std::fs::remove_dir_all(s.root.parent().unwrap().join("staged")).unwrap();
+        assert!(submit(&s.root, &s.project, &ids, Some(106)).await.is_err());
+        assert!(s.calls().is_empty());
+        for id in &ids {
+            assert_eq!(load(&s.root, id).unwrap().stage, Stage::Reserved);
+        }
     }
 
     /// Server page `n` made a line job (#1621), journaled under its new id; returns the id.
