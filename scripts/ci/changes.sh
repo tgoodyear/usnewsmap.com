@@ -253,8 +253,9 @@ image_ingest="$rust_files|^(docker/Dockerfile\.ingest$|\.dockerignore$|infra/qui
 # shellcheck disable=SC2034 # read by name through ${!part}
 image_ja_ocr='^(docker/Dockerfile\.ja-ocr$|\.dockerignore$|ocr/ja-ocr/|scripts/ci/check-ja-ocr-image\.sh$|scripts/data/build-page-language-words\.py$|crates/usnm-core/(data/page-language-words\.txt|tests/data/(damage|page-language)-parity\.jsonl\.zst)$)'
 # The BOINC integration tests execute this wrapper at run time. Its changes
-# need the Rust tests, but it is not an input to the serving/ingest images above.
-rust="$rust|^boinc/images/server/bridge-job\.sh$|^scripts/ci/rust-test-times\.py$|^\.config/nextest\.toml$"
+# need the Rust tests, but it is not an input to the serving/ingest images above. So do changes
+# to the released workers' list and the script that runs the tests' jobs in them.
+rust="$rust|^boinc/images/server/bridge-job\.sh$|^boinc/project/served-ocr-workers\.json$|^scripts/ci/(rust-test-times|released-workers)\.py$|^\.config/nextest\.toml$"
 # The queue job: usnm-store and usnm-state (by closure, below) against PostgreSQL + pgmq, with
 # the queue's schema and fixture (#967) and the OCR-quality results database's schema and
 # loader (#962), and usnm-ocr-worker's fetch queue against its schema (#1413). No crate reads

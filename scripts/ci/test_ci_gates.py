@@ -22,7 +22,7 @@ def job(name):
 class Gates(unittest.TestCase):
     def worker_gate(self, outputs=None, results=None, event="pull_request"):
         text = job("worker-contrib")
-        flags = dict.fromkeys(("contrib", "boinc_pages", "ocr_worker", "ocr_dash"), "false")
+        flags = dict.fromkeys(("contrib", "boinc_pages", "ocr_worker", "ocr_dash", "rust"), "false")
         flags.update(outputs or {})
         names = re.findall(r"^      - ([a-z0-9-]+)$", text, re.M)
         needs = {name: {"result": "skipped"} for name in names}
@@ -51,7 +51,7 @@ class Gates(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_worker_gate_is_skipped_unless_a_child_was_selected(self):
-        # #1585: every child's `if:` reads one of four outputs, so with all four false the gate
+        # #1585: every child's `if:` reads one of five outputs, so with all five false the gate
         # would only confirm that everything is skipped, in a runner slot of its own. A skipped
         # job satisfies the required check.
         gate = job("worker-contrib")
@@ -66,7 +66,7 @@ class Gates(unittest.TestCase):
             text = job(child)
             read_by_children |= set(re.findall(r"needs\.changes\.outputs\.(\w+)", text.split("steps:", 1)[0]))
         self.assertEqual(in_condition, read_by_children)
-        self.assertEqual(in_condition, {"contrib", "boinc_pages", "ocr_worker", "ocr_dash"})
+        self.assertEqual(in_condition, {"contrib", "boinc_pages", "ocr_worker", "ocr_dash", "rust"})
 
     def test_worker_gate_accepts_successful_selected_checks(self):
         contrib = {name: "success" for name in (
@@ -80,6 +80,7 @@ class Gates(unittest.TestCase):
                 "ocr-worker-el9": "success", "ocr-worker-check": "success",
             }, "pull_request"),
             ({"ocr_dash": "true"}, {"ocr-worker-el9": "success"}, "pull_request"),
+            ({"rust": "true"}, {"released-workers": "success"}, "pull_request"),
         ]
         for event in ("push", "workflow_dispatch"):
             cases.append(({"ocr_dash": "true"}, {
@@ -94,8 +95,9 @@ class Gates(unittest.TestCase):
         children = (
             "contrib-compute", "boinc-pages", "boinc-db-tls", "boinc-mysql84-db-tls",
             "boinc-node-client", "contrib-images", "ocr-worker-el9", "ocr-worker-check",
+            "released-workers",
         )
-        flags = dict.fromkeys(("contrib", "boinc_pages", "ocr_worker", "ocr_dash"), "true")
+        flags = dict.fromkeys(("contrib", "boinc_pages", "ocr_worker", "ocr_dash", "rust"), "true")
         for child in children:
             for state in ("failure", "cancelled", "skipped", None):
                 with self.subTest(child=child, state=state):

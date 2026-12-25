@@ -243,6 +243,7 @@ HAND_PARSED = {
     "crates/usnm-ingest/examples/page_language_fixture.rs": 1,
     "crates/usnm-ingest/examples/place-report.rs": 1,
     "crates/usnm-ingest/examples/single_field_fixture.rs": 1,
+    "crates/usnm-ocr-contract/examples/check_job_outputs.rs": 1,
 }
 
 # A supervisor must pass an opaque child command and its flags through after

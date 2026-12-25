@@ -29,6 +29,8 @@ const ALTO: &str = r#"<alto xmlns="http://www.loc.gov/standards/alto/ns-v3#"><De
 #[cfg(unix)]
 #[path = "support/host_trust_followups.rs"]
 mod host_trust_followups;
+#[path = "support/job_set.rs"]
+mod job_set;
 struct Fixture {
     tmp: tempfile::TempDir,
     state: State,
