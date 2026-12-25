@@ -67,6 +67,7 @@ pub enum QwenCommands {
         quality_root: PathBuf,
         /// Ordered JSON array of source doc_ids; never scan unrelated quality pages.
         /// --max-pages still bounds the new ones, so a longer list takes several runs.
+        /// With --page-mode a list longer than --max-pages is refused.
         #[arg(long)]
         members: Option<PathBuf>,
         /// Needed with --members and --bundle-size above 1: packing takes every staged page of the
