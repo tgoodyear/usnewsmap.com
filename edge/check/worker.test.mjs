@@ -1502,6 +1502,34 @@ test("a language that includes others serves their words too, says each word's l
   assert.deepEqual(list.map((r) => [r.code, r.tasks, r.settled, r.part_of]), [["de", 2, 1, undefined], ["de-read", 1, 0, "de"], ["sr", 1, 0, undefined]]);
 });
 
+test("a whole-line check is served through the English page, and takes answers, only from a page that shows its own rules", async () => {
+  const { ANSWER_SQL } = await import("./worker.mjs");
+  const { db, DB } = await sqliteD1();
+  const lang = (code, cfg) => db.prepare("INSERT INTO languages (code, config) VALUES (?, ?)").run(code, JSON.stringify({ name: code, ...cfg }));
+  lang("en", { includes: ["en-read", "en-lines"] });
+  lang("en-read", {});
+  lang("en-lines", { question: "Which reading matches the whole printed line?" });
+  const task = (id, l, n) => db.prepare("INSERT INTO tasks (id, lang, set_name, body, n) VALUES (?, ?, 's', ?, ?)").run(id, l, JSON.stringify({ page: "sn1/1900-01-01/ed-1/seq-1", label: "P, 1 May 1900, page 1", private: { a_is: "x" } }), n);
+  task("en-lines/s/1", "en-lines", 2); // nearest to settling, so first in line for a page that may have it
+  task("en-read/s/1", "en-read", 0);
+  const auth = { authorization: "Bearer " + (await signSession(env.SESSION_KEY, "c1")) };
+  const E = { ...env, DB };
+  const next = async (q) => (await (await worker.fetch(new Request("https://check.usnewsmap.com/api/next?" + q, { headers: auth }), E, {})).json()).task?.id;
+  const answer = async (display) => (await worker.fetch(new Request("https://check.usnewsmap.com/api/answers", { method: "POST", headers: auth, body: JSON.stringify({ task: "en-lines/s/1", choice: "a", display }) }), E, {})).status;
+  for (const old of ["", "&display=3", "&display=x"]) {
+    assert.equal(await next("lang=en&mix=1" + old), "en-read/s/1", "an older page still gets the other words" + old);
+    assert.equal(await next("lang=en&mix=1&paper=sn1&skip=en-read/s/1" + old), undefined);
+  }
+  assert.equal(await next(`lang=en&mix=1&display=${DISPLAY_REVISION}`), "en-lines/s/1");
+  assert.equal(await next("lang=en-lines"), "en-lines/s/1", "its own page still gets it, and is told to reload when it answers");
+  for (const display of [undefined, 3]) assert.equal(await answer(display), 426, String(display));
+  assert.equal(db.prepare(ANSWER_SQL).run("en-lines/s/1", "c2", "a", 0, 3, "unknown", "unknown").changes, 0, "the statement refuses it too");
+  assert.equal(await answer(DISPLAY_REVISION), 200);
+  // the page sends its revision with every request for a task
+  const app = readFileSync(new URL("./public/app.js", import.meta.url), "utf8");
+  assert.match(app, /new URLSearchParams\(\{ lang, display: DISPLAY \}\)/);
+});
+
 test("serve_last words come only after every other open word of the page's queue", async () => {
   const { DatabaseSync } = await import("node:sqlite");
   const { lastOf } = await import("./worker.mjs");

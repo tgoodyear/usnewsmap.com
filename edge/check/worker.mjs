@@ -85,10 +85,13 @@ const DISPUTE_AT = 7; // answers after which a word that never agreed is closed 
 // otherwise count as a new one once the word is reopened. An answer to a gutter task whose line leans (line.x1) must come
 // from revision 2 or later too: an older page ignores x1 and draws a vertical line, so its answer judges a different line.
 // Revision 3 adds the English rule that joined letters (ct, fi, fl, ff, ſt) are typed as their separate letters.
+// Revision 4 shows an included reading pick's own question and rules in place of the page's: an older /en page would show a
+// whole-line check (en-lines, where capitals and punctuation count) under rules that say they don't, so it is neither served
+// one nor allowed to answer one.
 // Raise both together when a display change needs the same.
-export const DISPLAY_REVISION = 3;
+export const DISPLAY_REVISION = 4;
 // SQL for "this task needs an up-to-date page" (the conditions above), on a row of `tasks`.
-const NEEDS_CURRENT_PAGE = `(confusable_display = 1 OR (json_extract(body, '$.kind') = 'gutter' AND json_type(body, '$.line.x1') IS NOT NULL))`;
+const NEEDS_CURRENT_PAGE = `(confusable_display = 1 OR lang = 'en-lines' OR (json_extract(body, '$.kind') = 'gutter' AND json_type(body, '$.line.x1') IS NOT NULL))`;
 const enc = new TextEncoder();
 
 export default {
@@ -302,14 +305,18 @@ async function api(request, env, url) {
     // Included languages named in `serve_last` come only after every other open word this visitor could get (README.md, "One
     // entry per language"), so a set that builds truth never takes answers from a test sharing its volunteers.
     const last = langs.length > 1 ? await serveLastOf(env, l, langs) : [];
+    // An included task that needs an up-to-date page is not offered to an older one, which would send an answer only to have it
+    // refused. On the task's own page it still is, so that visitor is told to reload.
+    const current = Number(url.searchParams.get("display")) >= DISPLAY_REVISION;
     const row = await env.DB.prepare(
       `SELECT id, lang, body, n FROM tasks t WHERE lang IN (SELECT value FROM json_each(?)) AND settled = 0 AND held = 0
          AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.task_id = t.id AND a.contributor = ?)
+         ${current ? "" : `AND (lang = ? OR NOT ${NEEDS_CURRENT_PAGE})`}
          ${paper ? `AND ${PAPER_OF} = ?` : ""}
          ${skip.length ? `AND id NOT IN (${holes})` : ""}
        ORDER BY lang IN (SELECT value FROM json_each(?)), n DESC, random() LIMIT 1`,
     )
-      .bind(JSON.stringify(langs), c, ...(paper ? [paper] : []), ...skip, JSON.stringify(last))
+      .bind(JSON.stringify(langs), c, ...(current ? [] : [l]), ...(paper ? [paper] : []), ...skip, JSON.stringify(last))
       .first();
     const mine = await env.DB.prepare("SELECT COUNT(*) AS k FROM answers WHERE contributor = ?").bind(c).first();
     // `lang` says which language's configuration draws the word: one of an including language's own sets may differ.
