@@ -313,8 +313,8 @@ async fn cancel_workunit(c: &Config, workunit: &str) -> anyhow::Result<bool> {
 }
 
 /// The transaction of `cancel_workunit`. With `held` it also takes a unit a client holds; one
-/// that has succeeded it never takes. With `version` it takes only a unit pinned to that app
-/// version, or an unpinned one no client holds with another.
+/// that has succeeded it never takes. With `version`, as a recall has, it takes only a unit that
+/// is still open, and pinned to that app version or unpinned and held by no client with another.
 pub(crate) fn cancel_sql(
     workunit: &str,
     held: bool,
@@ -323,7 +323,8 @@ pub(crate) fn cancel_sql(
     checked_workunit(workunit)?;
     let of_version = version.map_or(String::new(), |v| {
         format!(
-            " AND (w.app_version_num={v} OR (w.app_version_num=0 AND NOT EXISTS \
+            " AND w.error_mask=0 AND w.canonical_resultid=0 AND w.assimilate_state=0 \
+             AND (w.app_version_num={v} OR (w.app_version_num=0 AND NOT EXISTS \
              (SELECT 1 FROM result h LEFT JOIN app_version v ON v.id=h.app_version_id \
               WHERE h.workunitid=w.id AND h.server_state={SERVER_STATE_IN_PROGRESS} \
               AND (v.version_num IS NULL OR v.version_num<>{v}))))"

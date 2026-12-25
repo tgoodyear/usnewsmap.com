@@ -232,36 +232,49 @@ pub struct RecallArgs {
 /// `targeted-stranded.py` does.
 const LATE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The results of `names` that can still run.
-fn live_sql(names: &[&String]) -> String {
+/// Every result of `names`, finished ones too.
+fn results_sql(names: &[&String]) -> String {
     let names = names
         .iter()
         .map(|n| format!("'{n}'"))
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "SELECT w.name, COUNT(*) FROM workunit w JOIN result r ON r.workunitid=w.id \
-         WHERE w.name IN ({names}) AND r.server_state IN (2,4) GROUP BY w.id, w.name"
+        "SELECT w.name, r.id FROM workunit w JOIN result r ON r.workunitid=w.id \
+         WHERE w.name IN ({names}) ORDER BY w.name, r.id"
     )
 }
 
-/// The cancelled units with more live results than a computer held when they were listed. The
+/// The result ids a cancel printed, which are those it had locked; its row count comes last.
+fn locked(out: &str) -> anyhow::Result<BTreeSet<u64>> {
+    let mut lines: Vec<&str> = out.lines().collect();
+    lines.pop();
+    lines
+        .into_iter()
+        .map(|id| id.trim().parse().context("invalid result id"))
+        .collect()
+}
+
+/// The cancelled units with a result their cancel had not locked, by the ids it printed. The
 /// scheduler reads a targeted unit before it makes its result, outside any transaction, so it
-/// can send one as the cancel commits.
-async fn late<Q>(cancelled: &BTreeMap<String, u64>, query: Q) -> anyhow::Result<Vec<String>>
+/// can send one as the cancel commits. That result may even be back by now.
+async fn late<Q>(
+    cancelled: &BTreeMap<String, BTreeSet<u64>>,
+    query: Q,
+) -> anyhow::Result<BTreeSet<String>>
 where
     Q: AsyncFn(String) -> anyhow::Result<String>,
 {
-    let mut late = vec![];
+    let mut late = BTreeSet::new();
     let names: Vec<&String> = cancelled.keys().collect();
     for names in names.chunks(NAMES_PER_QUERY) {
-        for line in query(live_sql(names)).await?.lines() {
-            let (name, live) = line.split_once('\t').context("unexpected result row")?;
-            let held = cancelled
+        for line in query(results_sql(names)).await?.lines() {
+            let (name, id) = line.split_once('\t').context("unexpected result row")?;
+            let locked = cancelled
                 .get(name)
                 .context("an unasked workunit came back")?;
-            if live.parse::<u64>()? > *held {
-                late.push(name.to_owned());
+            if !locked.contains(&id.parse()?) {
+                late.insert(name.to_owned());
             }
         }
     }
@@ -307,9 +320,9 @@ where
                     cancelled.len()
                 )
             })?;
-            // It may have been sent out, or have come back good, since the inventory.
+            // Since the inventory it may have been sent out, come back good or failed for good.
             if host_trust::cancelled(&out)? {
-                cancelled.insert(unit.workunit.clone(), unit.in_progress);
+                cancelled.insert(unit.workunit.clone(), locked(&out)?);
                 "cancelled"
             } else {
                 left += 1;
@@ -376,7 +389,7 @@ mod tests {
         let cancels = RefCell::new(vec![]);
         let mut lines = vec![];
         let query = async |sql: String| {
-            if sql.contains("server_state IN (2,4)") {
+            if sql.starts_with("SELECT w.name, r.id") {
                 return Ok(String::new());
             }
             if sql.starts_with("SELECT") {
@@ -432,6 +445,9 @@ mod tests {
         assert_eq!(cancels.len(), 1);
         assert!(cancels[0].contains(&units[0]) && cancels[0].contains("q.server_state=4"));
         assert!(cancels[0].contains("w.app_version_num=106"));
+        // It may have failed or been accepted since the inventory.
+        assert!(cancels[0]
+            .contains("w.error_mask=0 AND w.canonical_resultid=0 AND w.assimilate_state=0"));
 
         // The unit went out between the inventory and the cancel.
         let (lines, _) = run(&a, &rows, "0").await;
@@ -494,21 +510,23 @@ mod tests {
             },
         );
         (a.apply, a.in_progress) = (true, true);
-        // The second unit was held when listed: that result still running is no late one.
-        for (live, fails) in [(1, true), (0, false)] {
+        // Each cancel locked result 71. A result 72 was made as the cancel committed, and is
+        // reported whether it is still out or already back.
+        for (late, fails) in [(1, true), (0, false)] {
             let mut summary = serde_json::Value::Null;
             let query = async |sql: String| {
-                Ok(if sql.contains("server_state IN (2,4)") {
-                    format!("{}\t{live}\n{}\t1\n", units[0], units[1])
+                Ok(if sql.starts_with("SELECT w.name, r.id") {
+                    assert!(!sql.contains("server_state"));
+                    format!("{}\t{}\n{}\t71\n", units[0], 71 + late, units[1])
                 } else if sql.starts_with("SELECT") {
                     format!("{}\t106\t0\t0\t\n{}\t106\t1\t0\t106\n", units[0], units[1])
                 } else {
-                    "1\n".into()
+                    "71\n1\n".into()
                 })
             };
             let done = recall_with(&a, query, Default::default(), |line| summary = line).await;
             assert_eq!(done.is_err(), fails);
-            let late: Vec<&str> = units[..live].iter().map(String::as_str).collect();
+            let late: Vec<&str> = units[..late].iter().map(String::as_str).collect();
             assert_eq!(summary["sent_as_cancelled"], serde_json::json!(late));
             assert_eq!(summary["cancelled"], 2);
         }
