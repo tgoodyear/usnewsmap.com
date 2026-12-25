@@ -112,8 +112,8 @@ unit fails the whole task: a missing or short `pages`, an invalid manifest, or n
   `spool-out` puts it back to `reserved` on the server and writes `spool/<id>/requeued`. A
   page that failed by itself (its own entry is `error` or its bytes don't match) is the
   suspect: it is marked `unbundled` and goes alone from then on. When the whole bundle failed
-  (its workunit failed or returned nothing, or its result is unreadable or for another
-  bundle), no page is a suspect: each is marked `left_bundle` and may join one more bundle.
+  (its workunit failed or returned nothing, or its result is unreadable, lists no pages or is
+  for another bundle), no page is a suspect: each is marked `left_bundle` and may join one more bundle.
   A page whose bundle fails as a whole a second time is marked `unbundled` too, so one bad
   page can't keep breaking bundles. The hand-off `collect` sees only the marker, changes
   nothing and succeeds. The dispatch record stays `reserved`, so the next tick submits the

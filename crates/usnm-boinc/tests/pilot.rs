@@ -3012,6 +3012,27 @@ async fn remote_handoff_round_trip_through_the_container() {
         std::fs::read(server.join("jobs").join(&id).join("page")).unwrap(),
         page
     );
+    // Bundle retry marks live only on the server's record. A repeated pull of a requeued page
+    // keeps them, so it can't join more bundles than it is allowed.
+    let reserved = usnm_boinc::load(&server, &id).unwrap();
+    for (unbundled, left_bundle) in [(None, Some("a".repeat(64))), (Some("b".repeat(64)), None)] {
+        let mut requeued = reserved.clone();
+        (requeued.unbundled, requeued.left_bundle) = (unbundled, left_bundle);
+        requeued.error = Some("requeued".into());
+        usnm_boinc::save(&server, &requeued).unwrap();
+        assert_eq!(
+            handoff::pull(container.as_ref(), &server, &id)
+                .await
+                .unwrap(),
+            Pulled::Reserved
+        );
+        let kept = usnm_boinc::load(&server, &id).unwrap();
+        assert_eq!(
+            (&kept.unbundled, &kept.left_bundle, &kept.error),
+            (&requeued.unbundled, &requeued.left_bundle, &requeued.error)
+        );
+    }
+    usnm_boinc::save(&server, &reserved).unwrap();
     let mut submitted = usnm_boinc::load(&server, &id).unwrap();
     assert_eq!(submitted.stage, Stage::Reserved);
     submitted.stage = Stage::Submitted;

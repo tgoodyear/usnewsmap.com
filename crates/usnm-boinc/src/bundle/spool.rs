@@ -83,6 +83,10 @@ pub fn split(root: &Path, spool: &Path, id: &str) -> anyhow::Result<Share> {
                 )))
             }
         };
+    // A result that lists no page at all says nothing about any one of them.
+    if results.pages.is_empty() {
+        return Ok(Share::Bundle("the bundle's result lists no pages".into()));
+    }
     // Every page's outputs are in these two files, so a bad file is no page's own failure.
     for (path, max) in [(&texts, MAX_TEXTS), (&layouts, MAX_LAYOUTS)] {
         if let Err(e) = open_shared(path, max) {
@@ -604,6 +608,37 @@ mod tests {
             (Some(bundle_id.as_str()), Some("b".repeat(64)))
         );
         assert!(r.error.unwrap().ends_with("requeued alone"));
+    }
+
+    #[tokio::test]
+    async fn a_result_that_lists_no_pages_fails_the_bundle_and_a_missing_entry_its_page() {
+        let (s, ids) = Server::new(&[1, 2]);
+        let bundle_id = submit(&s.root, &s.project, &ids, Some(106))
+            .await
+            .unwrap()
+            .bundles
+            .remove(0);
+        let spool = returned(&s, &bundle_id, vec![]).await;
+        let path = spool.join(&spool_names(&bundle_id)[0]);
+        let mut results: Results = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        results.pages.retain(|p| p.job_id == ids[0]);
+        std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
+        assert!(matches!(
+            split(&s.root, &spool, &ids[0]).unwrap(),
+            Share::Page(PageOutput::Ok { .. })
+        ));
+        assert!(matches!(
+            split(&s.root, &spool, &ids[1]).unwrap(),
+            Share::Page(PageOutput::Failed(w)) if w.contains("no entry")
+        ));
+        results.pages.clear();
+        std::fs::write(&path, serde_json::to_vec(&results).unwrap()).unwrap();
+        for id in &ids {
+            assert!(matches!(
+                split(&s.root, &spool, id).unwrap(),
+                Share::Bundle(w) if w.contains("lists no pages")
+            ));
+        }
     }
 
     #[test]
