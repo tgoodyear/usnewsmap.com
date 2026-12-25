@@ -5,9 +5,11 @@
 //! Stage 2, all there is so far, only watches: [`scheduler`] adds a refill job when a plan runs
 //! low, and [`refill`] records what it would do about it.
 
+pub mod admission;
 pub mod config;
 pub mod db;
 pub mod jobs;
+pub mod ledger;
 pub mod refill;
 pub mod report;
 pub mod scheduler;
